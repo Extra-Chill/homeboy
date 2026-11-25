@@ -23,6 +23,9 @@ pub struct BatchLandArgs {
     /// Check names that must exist and succeed (repeatable).
     #[arg(long = "required-check")]
     pub required_checks: Vec<String>,
+    /// Full operator commit SHA explicitly trusted in addition to base merges (repeatable).
+    #[arg(long = "allow-operator-commit")]
+    pub allowed_operator_commits: Vec<String>,
     #[arg(long, default_value_t = 1)]
     pub max_reruns: usize,
     #[arg(long, default_value_t = 1)]
@@ -191,15 +194,23 @@ fn repair(child: &mut Child, args: &BatchLandArgs, sha: &str, message: &str) -> 
         .iter()
         .any(|e| e["action"] == "repair" && e["detail"]["sha"] == sha)
     {
-        return Ok(());
+        return child.record(
+            "waiting",
+            json!({"reason": "Cook repair already queued", "sha": sha}),
+        );
     }
     if child.count("repair") >= args.max_repairs {
         return Err(Error::internal_unexpected("Cook repair budget exhausted"));
     }
     child.record("repair", json!({"sha": sha, "feedback": message}))?;
+    // Feedback is bound to the gated Cook candidate, even when publication
+    // recreated that commit or an approved operator updated the PR head.
+    let record = homeboy::agents::agent_task_lifecycle::exact_record(&child.run)?;
+    let candidate = homeboy::agents::agent_task_feedback::candidate_sha(&record)
+        .ok_or_else(|| Error::internal_unexpected("Cook repair has no gated candidate"))?;
     let (feedback, _) = super::feedback::feedback(CookFeedbackArgs {
         cook_id: child.cook.clone(),
-        candidate: Some(sha.into()),
+        candidate: Some(candidate),
         text: Some(message.into()),
         file: None,
         stdin: false,
@@ -231,7 +242,7 @@ fn advance(child: &mut Child, args: &BatchLandArgs) -> Result<()> {
         "view",
         &child.url,
         "--json",
-        "state,isDraft,headRefOid,mergeStateStatus,statusCheckRollup,files",
+        "state,isDraft,headRefOid,baseRefOid,mergeStateStatus,statusCheckRollup,files",
     ])?;
     if pr["state"] == "MERGED" {
         child.record("merged", json!({}))?;
@@ -246,12 +257,29 @@ fn advance(child: &mut Child, args: &BatchLandArgs) -> Result<()> {
         .ok_or_else(|| Error::internal_unexpected("PR has no head SHA"))?;
     let selected = homeboy::agents::agent_task_service::select_cook_candidate(&child.cook)?;
     if selected.incomplete || selected.run_id.is_empty() {
-        return Ok(());
+        return child.record(
+            "waiting",
+            json!({"reason": "Cook has no unique completed candidate"}),
+        );
+    }
+    if selected.run_id != child.run {
+        return Err(Error::internal_unexpected(
+            "Cook candidate run changed; restart landing to bind the new publication",
+        ));
     }
     let record = homeboy::agents::agent_task_lifecycle::exact_record(&selected.run_id)?;
-    if homeboy::agents::agent_task_feedback::candidate_sha(&record).as_deref() != Some(sha) {
-        return Ok(());
-    }
+    let publication = publication_sha(&record.metadata).ok_or_else(|| {
+        Error::internal_unexpected(format!(
+            "head mismatch: PR head {sha}; Cook has no verified pushed publication SHA"
+        ))
+    })?;
+    validate_head(
+        &child.repo,
+        publication,
+        sha,
+        pr["baseRefOid"].as_str().unwrap_or_default(),
+        &args.allowed_operator_commits,
+    )?;
     if pr["mergeStateStatus"] == "DIRTY" {
         return repair(child, args, sha, "Landing found merge conflicts. Rebase onto the PR base, repair conflicts, rerun gates and update this same PR.");
     }
@@ -259,11 +287,14 @@ fn advance(child: &mut Child, args: &BatchLandArgs) -> Result<()> {
         .as_array()
         .ok_or_else(|| Error::internal_unexpected("missing check rollup"))?;
     if checks.is_empty() || checks.iter().any(pending) {
-        return Ok(());
+        return child.record("waiting", json!({"reason": if checks.is_empty() { "required check rollup empty" } else { "checks pending" }, "checks": checks.iter().filter(|c| pending(c)).map(check_name).collect::<Vec<_>>(), "sha": sha}));
     }
     for required in &args.required_checks {
         if !checks.iter().any(|c| check_name(c) == required) {
-            return Ok(());
+            return child.record(
+                "waiting",
+                json!({"reason": "required check missing", "check": required, "sha": sha}),
+            );
         }
     }
     if checks.iter().all(green) {
@@ -368,7 +399,10 @@ fn advance(child: &mut Child, args: &BatchLandArgs) -> Result<()> {
         .iter()
         .any(|e| e["detail"]["fingerprint"] == fingerprint)
     {
-        return Ok(());
+        return child.record(
+            "waiting",
+            json!({"reason": "check set already acted on; awaiting new results", "sha": sha}),
+        );
     }
     for (test, _) in &failures {
         child.record("flake", json!({"test": test, "sha": sha}))?;
@@ -395,6 +429,98 @@ fn advance(child: &mut Child, args: &BatchLandArgs) -> Result<()> {
     }
     Ok(())
 }
+// Prefer the explicit post-push identity; older receipts already retain the remote read-back.
+fn publication_sha(metadata: &Value) -> Option<&str> {
+    let proof = &metadata["cook_delivery"]["artifacts"]["finalization"]["publication_proof"];
+    [
+        "/publication_sha",
+        "/git_tracking/verified_remote_sha",
+        "/binding/remote_sha",
+    ]
+    .into_iter()
+    .find_map(|path| {
+        proof
+            .pointer(path)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    })
+}
+
+fn parents(commit: &Value) -> Vec<&str> {
+    commit["parents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["sha"].as_str())
+        .collect()
+}
+
+fn same_commit_content(left: &Value, right: &Value) -> bool {
+    left["commit"]["tree"]["sha"].as_str().is_some()
+        && left["commit"]["tree"]["sha"] == right["commit"]["tree"]["sha"]
+        && parents(left) == parents(right)
+}
+
+fn validate_head(
+    repo: &str,
+    publication: &str,
+    head: &str,
+    base: &str,
+    allowed: &[String],
+) -> Result<()> {
+    validate_head_with(publication, head, base, allowed, |path| {
+        gh_json(&["api", &format!("repos/{repo}/{path}")])
+    })
+}
+
+fn validate_head_with(
+    publication: &str,
+    head: &str,
+    base: &str,
+    allowed: &[String],
+    mut fetch: impl FnMut(&str) -> Result<Value>,
+) -> Result<()> {
+    let mismatch = |reason: &str| {
+        Error::internal_unexpected(format!(
+            "head mismatch: PR head {head}, Cook publication {publication}: {reason}"
+        ))
+    };
+    if publication == head {
+        return Ok(());
+    }
+    let original = fetch(&format!("commits/{publication}"))?;
+    let mut cursor = head.to_string();
+    // Walk the first-parent publication lineage, never trusting author names or commit messages.
+    for _ in 0..1000 {
+        if cursor == publication {
+            return Ok(());
+        }
+        let commit = fetch(&format!("commits/{cursor}"))?;
+        if same_commit_content(&original, &commit) {
+            return Ok(());
+        }
+        let ps = parents(&commit);
+        if ps.is_empty() {
+            return Err(mismatch("head does not descend from publication"));
+        }
+        if !allowed.iter().any(|sha| sha == &cursor) {
+            if ps.len() < 2 {
+                return Err(mismatch(&format!("unapproved operator commit {cursor}")));
+            }
+            for side in &ps[1..] {
+                let comparison = fetch(&format!("compare/{side}...{base}"))?;
+                if comparison["status"] != "ahead" && comparison["status"] != "identical" {
+                    return Err(mismatch(&format!(
+                        "merge {cursor} includes non-base parent {side}"
+                    )));
+                }
+            }
+        }
+        cursor = ps[0].to_string();
+    }
+    Err(mismatch("publication ancestry exceeds 1000 commits"))
+}
+
 fn check_name(c: &Value) -> &str {
     c["name"]
         .as_str()
@@ -438,6 +564,68 @@ mod tests {
         assert!(!untouched_test(&json!({"path": "src/lib.rs"}), &changed));
         assert!(!untouched_test(&json!({}), &changed));
     }
+    fn commit(tree: &str, ps: &[&str]) -> Value {
+        json!({"commit": {"tree": {"sha": tree}}, "parents": ps.iter().map(|sha| json!({"sha": sha})).collect::<Vec<_>>()})
+    }
+
+    #[test]
+    fn published_identity_is_remote_not_candidate() {
+        let metadata = json!({"cook_delivery": {"artifacts": {"finalization": {"publication_proof": {
+            "binding": {"candidate_sha": "pre-push", "remote_sha": "pushed"}
+        }}}}});
+        assert_eq!(publication_sha(&metadata), Some("pushed"));
+        assert_eq!(publication_sha(&json!({})), None);
+    }
+
+    #[test]
+    fn equivalent_recreated_commit_requires_tree_and_all_parents() {
+        assert!(same_commit_content(
+            &commit("tree", &["parent"]),
+            &commit("tree", &["parent"])
+        ));
+        assert!(!same_commit_content(
+            &commit("tree", &["parent"]),
+            &commit("tree", &["other"])
+        ));
+        assert!(!same_commit_content(
+            &commit("tree", &["parent"]),
+            &commit("changed", &["parent"])
+        ));
+        assert!(!same_commit_content(&json!({}), &json!({})));
+    }
+
+    #[test]
+    fn lineage_accepts_only_base_merges_or_explicit_operator_commits() {
+        let original = commit("published", &["parent"]);
+        let merged = commit("merged", &["pub", "base-parent"]);
+        let operator = commit("formatted", &["pub"]);
+        for (head, allowed, base_status, expected) in [
+            ("pub", vec![], "ahead", true),
+            ("equivalent", vec![], "ahead", true),
+            ("merge", vec![], "ahead", true),
+            ("merge", vec![], "diverged", false),
+            ("operator", vec![], "ahead", false),
+            ("operator", vec!["operator".to_string()], "ahead", true),
+            ("unrelated", vec!["unrelated".to_string()], "ahead", false),
+        ] {
+            let result = validate_head_with("pub", head, "base", &allowed, |path| {
+                Ok(match path {
+                    "commits/pub" | "commits/equivalent" => original.clone(),
+                    "commits/merge" => merged.clone(),
+                    "commits/operator" => operator.clone(),
+                    "commits/unrelated" => commit("unrelated", &[]),
+                    "compare/base-parent...base" => json!({"status": base_status}),
+                    _ => panic!("unexpected request {path}"),
+                })
+            });
+            assert_eq!(result.is_ok(), expected, "{head}: {result:?}");
+            if let Err(error) = result {
+                assert!(error.message.contains("PR head"));
+                assert!(error.message.contains("Cook publication pub"));
+            }
+        }
+    }
+
     #[test]
     fn pending_and_failed_checks_never_merge() {
         assert!(pending(&json!({"status": "IN_PROGRESS"})));

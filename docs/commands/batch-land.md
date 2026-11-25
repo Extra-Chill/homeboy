@@ -15,8 +15,19 @@ The same argument vector can be used as a workflow `homeboy` step after
 publication. `--admin` explicitly permits administrator merges; it is off by
 default. All reported checks must finish successfully (including neutral or
 skipped conclusions); named required checks must exist. Empty rollups never
-merge. Merges are pinned to the checked head SHA, which must match the Cook's
-selected candidate.
+merge. Merges are pinned to the checked head SHA. Landing uses the selected
+Cook's verified remote publication SHA, not its pre-publication candidate.
+A recreated commit with the same tree and parents is equivalent. Subsequent
+first-parent commits must be merges whose other parents are ancestors of the
+current base, or full SHAs explicitly trusted with repeatable
+`--allow-operator-commit SHA`. Author names and commit messages never grant trust.
+Unapproved commits, missing publication receipts and unrelated heads produce a
+`blocked` event naming the mismatch instead of polling until the deadline.
+
+Every observation that waits records a durable `waiting` event with its reason,
+including pending checks, missing required checks and previously queued repairs.
+New publication proofs record `publication_sha` from the post-push remote read-back;
+older receipts use their verified remote tracking or binding SHA.
 
 A failure is eligible for a flake rerun only when check annotations identify
 failures in test files the PR did not change. Missing or truncated evidence,
