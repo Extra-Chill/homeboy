@@ -29,10 +29,13 @@ including pending checks, missing required checks and previously queued repairs.
 New publication proofs record `publication_sha` from the post-push remote read-back;
 older receipts use their verified remote tracking or binding SHA.
 
-A failure is eligible for a flake rerun only when check annotations identify
-failures in test files the PR did not change. Missing or truncated evidence,
-non-test failures and touched tests go to Cook feedback instead. This deliberately
-does not guess test ownership from an arbitrary job name. Actions check the
+A failed test check is eligible for a flake rerun only when the same named check
+passed on main and CI-exported `homeboy-observations-*-review-test-*` bundles
+account for every failing test on the candidate SHA. Classification uses structured
+test identities and test files, with explicit Rust panic sites as a fallback for
+sidecars whose test file is empty. GitHub wrapper annotations are not evidence.
+Missing, stale or incomplete evidence, non-test failures and touched test files
+go to Cook feedback instead. Actions check the
 configured lifetime budgets retained in the original child Cook's
 `metadata.landing_events`; repeated invocations reuse those budgets.
 
@@ -42,6 +45,11 @@ The command observes the PR while recovery runs. Unsupported repair admission,
 remote command failures, exhausted budgets and observation deadlines produce an
 explicit per-child `operator_reason` and a nonzero exit.
 
+`complete` and `all_merged` are true only when every child merged. Each child
+reports `state` (`merged` or `blocked`), an `operator_reason` when blocked, and
+its durable events so reruns and merges can be quoted. Invalid child arguments
+and non-unique Cook candidates return `validation_invalid_argument`.
+
 The JSON result includes every child outcome and a cross-PR `flake_ledger` with
 test identity, occurrence count and PR URLs, reconstructed from durable events.
 Actions are recorded before their remote effects. A crash in that window consumes
@@ -50,7 +58,10 @@ intent and GitHub state before retrying a blocked child.
 
 ## Acceptance evidence
 
-The required live three-child run with injected flake and conflict has **not**
-been performed in this checkout. Local classifier tests do not substitute for
-that run. A dedicated test repository, three runnable child Cook records and
-provider/runner credentials are needed before claiming that acceptance result.
+The operator-requested live run landing 2–3 real PRs, including an untouched-file
+flake, has **not** been performed in this checkout. The regression fixture is
+reduced from exported observations in run `46074521986`; it is not a landing run
+and does not demonstrate reruns or merges. Local classifier tests do not substitute
+for live acceptance. Provisioned, merge-approved child PRs and their runnable Cook
+records are needed before quoting reruns, merges and `flake_ledger` as acceptance
+evidence.

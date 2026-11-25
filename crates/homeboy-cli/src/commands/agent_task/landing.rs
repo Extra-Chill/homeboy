@@ -1,7 +1,10 @@
 //! Workflow-callable batch landing. Unknown failures are never assumed flaky.
 use super::{args::CookFeedbackArgs, CmdResult};
+#[path = "landing_observations.rs"]
+mod observations;
 use clap::Args;
 use homeboy::core::{Error, Result};
+use observations::{main_check_passed, observation_failures};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -37,6 +40,10 @@ pub struct BatchLandArgs {
     pub timeout_seconds: u64,
     #[arg(long, default_value_t = 30)]
     pub poll_seconds: u64,
+}
+
+fn invalid_child(message: &str) -> Error {
+    Error::validation_invalid_argument("--child", message, None, None)
 }
 
 fn gh(args: &[&str]) -> Result<String> {
@@ -84,31 +91,14 @@ impl Child {
 
 pub(crate) fn land(args: BatchLandArgs) -> CmdResult<Value> {
     let mut children = Vec::new();
-    let mut seen = BTreeSet::new();
     // Validate all identities before performing any remote mutations.
-    for input in &args.children {
-        let (cook, url) = input
-            .split_once('=')
-            .ok_or_else(|| Error::internal_unexpected("expected COOK_ID=PR_URL"))?;
-        let path = url
-            .strip_prefix("https://github.com/")
-            .unwrap_or_default()
-            .split('/')
-            .collect::<Vec<_>>();
-        if path.len() != 4
-            || path[2] != "pull"
-            || path[3].parse::<u64>().is_err()
-            || !seen.insert(url.to_string())
-        {
-            return Err(Error::internal_unexpected(
-                "expected a unique GitHub PR URL",
-            ));
-        }
+    for (cook, url, repo) in parse_children(&args.children)? {
         let selection = homeboy::agents::agent_task_service::select_cook_candidate(cook)?;
-        if selection.incomplete || selection.run_id.is_empty() {
-            return Err(Error::internal_unexpected(
-                "child has no unique Cook candidate",
-            ));
+        if selection.incomplete
+            || selection.run_id.is_empty()
+            || selection.selected_candidate_sha.is_none()
+        {
+            return Err(invalid_child("child has no unique Cook candidate"));
         }
         let record = homeboy::agents::agent_task_lifecycle::exact_record(&selection.run_id)?;
         let events = record.metadata["landing_events"]
@@ -122,7 +112,7 @@ pub(crate) fn land(args: BatchLandArgs) -> CmdResult<Value> {
         children.push(Child {
             cook: cook.into(),
             url: url.into(),
-            repo: format!("{}/{}", path[0], path[1]),
+            repo,
             run: selection.run_id,
             events,
             reason: None,
@@ -135,6 +125,9 @@ pub(crate) fn land(args: BatchLandArgs) -> CmdResult<Value> {
             .iter_mut()
             .filter(|c| !c.merged && c.reason.is_none())
         {
+            if Instant::now() >= deadline {
+                break;
+            }
             if let Err(error) = advance(child, &args) {
                 child.record("blocked", json!({"reason": error.message}))?;
                 child.reason = Some(error.message);
@@ -179,12 +172,50 @@ pub(crate) fn land(args: BatchLandArgs) -> CmdResult<Value> {
         .map(|(test, prs)| json!({"count": counts[&test], "test": test, "prs": prs}))
         .collect::<Vec<_>>();
     let merged = children.iter().all(|c| c.merged);
-    Ok((
-        json!({"schema": "homeboy/batch-landing/v1", "complete": true, "all_merged": merged,
-        "children": children.iter().map(|c| json!({"cook_id": c.cook, "pr": c.url, "merged": c.merged, "operator_reason": c.reason})).collect::<Vec<_>>(),
-        "flake_ledger": flakes}),
-        if merged { 0 } else { 1 },
-    ))
+    Ok((batch_result(&children, flakes), if merged { 0 } else { 1 }))
+}
+
+fn parse_children(inputs: &[String]) -> Result<Vec<(&str, &str, String)>> {
+    let mut seen = BTreeSet::new();
+    let mut children = Vec::new();
+    for input in inputs {
+        let (cook, url) = input
+            .split_once('=')
+            .ok_or_else(|| invalid_child("expected COOK_ID=PR_URL"))?;
+        let path = url
+            .strip_prefix("https://github.com/")
+            .unwrap_or_default()
+            .split('/')
+            .collect::<Vec<_>>();
+        if cook.trim().is_empty()
+            || path.len() != 4
+            || path[0].is_empty()
+            || path[1].is_empty()
+            || path[2] != "pull"
+            || path[3].parse::<u64>().ok().filter(|n| *n > 0).is_none()
+        {
+            return Err(invalid_child("expected a unique GitHub PR URL"));
+        }
+        let number = path[3].parse::<u64>().expect("validated PR number");
+        if !seen.insert(format!(
+            "{}/{}/{number}",
+            path[0].to_ascii_lowercase(),
+            path[1].to_ascii_lowercase()
+        )) {
+            return Err(invalid_child("expected a unique GitHub PR URL"));
+        }
+        children.push((cook, url, format!("{}/{}", path[0], path[1])));
+    }
+    Ok(children)
+}
+
+fn batch_result(children: &[Child], flakes: Vec<Value>) -> Value {
+    let merged = children.iter().all(|c| c.merged);
+    json!({"schema": "homeboy/batch-landing/v1", "complete": merged, "all_merged": merged,
+        "children": children.iter().map(|c| json!({"cook_id": c.cook, "pr": c.url,
+            "merged": c.merged, "state": if c.merged { "merged" } else { "blocked" },
+            "operator_reason": c.reason, "events": c.events})).collect::<Vec<_>>(),
+        "flake_ledger": flakes})
 }
 
 fn repair(child: &mut Child, args: &BatchLandArgs, sha: &str, message: &str) -> Result<()> {
@@ -242,7 +273,7 @@ fn advance(child: &mut Child, args: &BatchLandArgs) -> Result<()> {
         "view",
         &child.url,
         "--json",
-        "state,isDraft,headRefOid,baseRefOid,mergeStateStatus,statusCheckRollup,files",
+        "state,isDraft,headRefOid,baseRefOid,mergeStateStatus,statusCheckRollup",
     ])?;
     if pr["state"] == "MERGED" {
         child.record("merged", json!({}))?;
@@ -322,14 +353,15 @@ fn advance(child: &mut Child, args: &BatchLandArgs) -> Result<()> {
         gh(&flags)?;
         return Ok(());
     }
-    let changed = pr["files"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|f| f["path"].as_str())
-        .collect::<BTreeSet<_>>();
+    // `pr view files` is capped; use the complete diff path list for ownership.
+    let changed_paths = gh(&["pr", "diff", &child.url, "--name-only"])?;
+    let changed = changed_paths.lines().collect::<BTreeSet<_>>();
     let endpoint = format!("repos/{}/commits/{sha}/check-runs?per_page=100", child.repo);
     let runs = gh_json(&["api", &endpoint])?;
+    let main = gh_json(&[
+        "api",
+        &format!("repos/{}/commits/main/check-runs?per_page=100", child.repo),
+    ])?;
     let mut failures = Vec::new();
     for check in checks.iter().filter(|c| !green(c)) {
         let run = runs["check_runs"]
@@ -348,25 +380,13 @@ fn advance(child: &mut Child, args: &BatchLandArgs) -> Result<()> {
                 ),
             );
         };
-        let annotations = gh_json(&[
-            "api",
-            &format!(
-                "repos/{}/check-runs/{}/annotations?per_page=100",
-                child.repo, run["id"]
-            ),
-        ])?;
-        let annotations = annotations
-            .as_array()
-            .ok_or_else(|| Error::internal_unexpected("invalid check annotations"))?;
-        let relevant = annotations
-            .iter()
-            .filter(|a| a["annotation_level"] == "failure")
-            .collect::<Vec<_>>();
-        if annotations.len() >= 100
-            || relevant.is_empty()
-            || relevant.iter().any(|a| !untouched_test(a, &changed))
-        {
-            return repair(child, args, sha, &format!("Landing check failed: {}. Evidence: {annotations:?}. Repair and republish this same PR.", check_name(check)));
+        if !main_check_passed(&main, check_name(check)) {
+            return repair(
+                child,
+                args,
+                sha,
+                "Failed check has no successful main baseline; repair this same PR.",
+            );
         }
         let run_id = run["details_url"]
             .as_str()
@@ -381,15 +401,12 @@ fn advance(child: &mut Child, args: &BatchLandArgs) -> Result<()> {
                 "Failed check cannot be rerun automatically; diagnose and repair.",
             );
         };
-        for a in relevant {
-            failures.push((
-                format!(
-                    "{}:{}",
-                    a["path"].as_str().unwrap_or_default(),
-                    a["title"].as_str().unwrap_or(check_name(check))
-                ),
-                run_id.to_string(),
-            ));
+        let evidence = observation_failures(&child.repo, run_id, sha, check_name(check), &changed);
+        match evidence {
+            Ok(tests) if !tests.is_empty() => {
+                failures.extend(tests.into_iter().map(|test| (test, run_id.to_string())));
+            }
+            other => return repair(child, args, sha, &format!("Landing failed check {} lacks untouched-test evidence: {other:?}. Repair this same PR.", check_name(check))),
         }
     }
     // A failed run is acted on once per observed check set, not once per poll.
@@ -404,8 +421,12 @@ fn advance(child: &mut Child, args: &BatchLandArgs) -> Result<()> {
             json!({"reason": "check set already acted on; awaiting new results", "sha": sha}),
         );
     }
+    let failures = failures.into_iter().collect::<BTreeSet<_>>();
     for (test, _) in &failures {
-        child.record("flake", json!({"test": test, "sha": sha}))?;
+        child.record(
+            "flake",
+            json!({"test": test, "sha": sha, "fingerprint": fingerprint}),
+        )?;
     }
     if pr["mergeStateStatus"] == "BEHIND" && child.count("update") < args.max_updates {
         child.record("update", json!({"sha": sha, "fingerprint": fingerprint}))?;
@@ -540,29 +561,56 @@ fn pending(c: &Value) -> bool {
         c["state"] == "PENDING" || c["state"] == "EXPECTED"
     }
 }
-fn untouched_test(a: &Value, changed: &BTreeSet<&str>) -> bool {
-    a["path"].as_str().is_some_and(|path| {
-        (path.contains("/tests/")
-            || path.starts_with("tests/")
-            || path.ends_with("_test.rs")
-            || path.ends_with("_tests.rs"))
-            && !changed.contains(path)
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn only_explicit_untouched_test_evidence_is_flaky() {
-        let changed = BTreeSet::from(["tests/touched.rs"]);
-        assert!(untouched_test(&json!({"path": "tests/flake.rs"}), &changed));
-        assert!(!untouched_test(
-            &json!({"path": "tests/touched.rs"}),
-            &changed
-        ));
-        assert!(!untouched_test(&json!({"path": "src/lib.rs"}), &changed));
-        assert!(!untouched_test(&json!({}), &changed));
+    fn input_errors_are_validation_errors() {
+        for inputs in [
+            vec!["bad".into()],
+            vec!["=https://github.com/o/r/pull/1".into()],
+            vec![
+                "a=https://github.com/o/r/pull/1".into(),
+                "b=https://github.com/O/R/pull/01".into(),
+            ],
+        ] {
+            assert_eq!(
+                parse_children(&inputs).unwrap_err().code,
+                homeboy::core::ErrorCode::ValidationInvalidArgument
+            );
+        }
+        assert_eq!(
+            invalid_child("child has no unique Cook candidate").code,
+            homeboy::core::ErrorCode::ValidationInvalidArgument
+        );
+    }
+    #[test]
+    fn batch_reports_blocked_and_deadline_reasons() {
+        let mut child = Child {
+            cook: "cook".into(),
+            url: "pr".into(),
+            repo: "repo".into(),
+            run: "run".into(),
+            events: vec![],
+            reason: Some("landing observation deadline exceeded".into()),
+            merged: false,
+        };
+        let result = batch_result(std::slice::from_ref(&child), vec![]);
+        assert_eq!(result["complete"], false);
+        assert_eq!(result["all_merged"], false);
+        assert_eq!(result["children"][0]["state"], "blocked");
+        assert_eq!(
+            result["children"][0]["operator_reason"],
+            "landing observation deadline exceeded"
+        );
+        child.reason = Some("Cook repair budget exhausted".into());
+        assert_eq!(
+            batch_result(std::slice::from_ref(&child), vec![])["children"][0]["operator_reason"],
+            "Cook repair budget exhausted"
+        );
+        child.merged = true;
+        child.reason = None;
+        assert_eq!(batch_result(&[child], vec![])["complete"], true);
     }
     fn commit(tree: &str, ps: &[&str]) -> Value {
         json!({"commit": {"tree": {"sha": tree}}, "parents": ps.iter().map(|sha| json!({"sha": sha})).collect::<Vec<_>>()})
