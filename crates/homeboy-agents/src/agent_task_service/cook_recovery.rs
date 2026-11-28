@@ -1945,6 +1945,7 @@ fn finish_performed_step(
                     .get("latest_run_id")
                     .or_else(|| value.get("run_id"))
                     .or_else(|| value.pointer("/run/id"))
+                    .or_else(|| value.pointer("/record/run_id"))
                     .and_then(Value::as_str)
                 {
                     report.run_id = run_id.to_string();
@@ -1953,6 +1954,7 @@ fn finish_performed_step(
                     .get("status")
                     .or_else(|| value.get("state"))
                     .or_else(|| value.pointer("/run/state"))
+                    .or_else(|| value.pointer("/record/lifecycle/execution/state"))
                     .and_then(Value::as_str)
                 {
                     report.status = status.to_string();
