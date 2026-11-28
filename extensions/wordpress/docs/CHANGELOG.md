@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [3.57.1] - 2026-11-28
+
+### Fixed
+- keep lockless Composer hydration from dirtying release worktrees
+
 ## [3.57.0] - 2026-11-28
 
 ### Added
