@@ -549,6 +549,14 @@ fn creates_new_pr_after_green_gates() {
     assert!(report.finalization_outcome.pushed);
     assert!(report.finalization_outcome.published);
     assert_eq!(
+        report.publication_proof.publication_sha.as_deref(),
+        report
+            .publication_proof
+            .git_tracking
+            .as_ref()
+            .map(|tracking| tracking.verified_remote_sha.as_str())
+    );
+    assert_eq!(
         report
             .publication_proof
             .git_identity

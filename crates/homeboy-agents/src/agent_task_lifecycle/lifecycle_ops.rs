@@ -3359,6 +3359,23 @@ pub fn record_cook_progress_with_activity_in_store(
     record.ok_or_else(|| Error::internal_unexpected("Cook progress record was unchanged"))
 }
 
+/// Append a landing decision to the child Cook before performing its side effect.
+pub fn record_cook_landing_event_in_store(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    run_id: &str,
+    event: Value,
+) -> Result<AgentTaskRunRecord> {
+    lifecycle_store
+        .mutate_record(run_id, |record| {
+            record.landing_events.push(AgentTaskLandingEvent {
+                at: now_timestamp(),
+                event,
+            });
+            true
+        })?
+        .ok_or_else(|| Error::internal_unexpected("Cook landing event record was unchanged"))
+}
+
 pub fn record_cook_observer_event_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     run_id: &str,

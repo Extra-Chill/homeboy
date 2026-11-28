@@ -1,0 +1,25 @@
+{
+  "source": "https://github.com/Extra-Chill/homeboy/actions/runs/46074521986",
+  "runs": [
+    {
+      "id": "781366dc-3aeb-45d4-bf2f-e2c79721c9a9",
+      "kind": "test",
+      "status": "fail",
+      "git_sha": "2360391f88",
+      "metadata_json": { "test_counts": { "failed": 1 } }
+    }
+  ],
+  "test_failures": [
+    {
+      "run_id": "781366dc-3aeb-45d4-bf2f-e2c79721c9a9",
+      "metadata": {
+        "test_file": "",
+        "test_name": "homeboy-agents::lib::homeboy_agents::agent_task_gate::verdict::tests::exact_tree_command_and_environment_reuse_only_passes"
+      },
+      "raw": {
+        "stdout_excerpt": "\nthread 'agent_task_gate::verdict::tests::exact_tree_command_and_environment_reuse_only_passes' (75228) panicked at crates/homeboy-agents/src/agent_task_gate/verdict/tests.rs:163:91:\ncalled `Option::unwrap()` on a `None` value\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace"
+      }
+    }
+  ],
+  "note": "Reduced to one of the three exported failures; failed count adjusted to one. Not live batch-landing acceptance evidence."
+}
