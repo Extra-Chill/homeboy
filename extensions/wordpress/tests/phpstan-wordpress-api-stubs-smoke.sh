@@ -8,8 +8,38 @@ trap 'rm -rf "$TMPDIR"' EXIT
 
 COMPONENT_DIR="${TMPDIR}/component"
 OUTPUT_FILE="${TMPDIR}/phpstan-output.txt"
+RESOLVE_CONTEXT_HELPER="${TMPDIR}/resolve-context.sh"
+SIDECAR_WRITER_HELPER="${TMPDIR}/sidecar-writer.sh"
 
 mkdir -p "${COMPONENT_DIR}/inc"
+
+# Supply the runtime helpers normally injected by Homeboy so this smoke can
+# run in a standalone extension worktree. It checks stdout, not sidecars.
+cat > "$RESOLVE_CONTEXT_HELPER" <<'SH'
+homeboy_resolve_context() {
+    EXTENSION_PATH="$HOMEBOY_EXTENSION_PATH"
+    COMPONENT_PATH="$HOMEBOY_COMPONENT_PATH"
+    PLUGIN_PATH="$HOMEBOY_COMPONENT_PATH"
+    COMPONENT_ID="$HOMEBOY_COMPONENT_ID"
+}
+SH
+
+cat > "$SIDECAR_WRITER_HELPER" <<'SH'
+homeboy_sidecar_merge_json_array() {
+    return 0
+}
+SH
+
+run_phpstan() {
+    HOMEBOY_EXTENSION_PATH="$ROOT_DIR" \
+    HOMEBOY_COMPONENT_PATH="$COMPONENT_DIR" \
+    HOMEBOY_COMPONENT_ID="phpstan-wordpress-api-stubs" \
+    HOMEBOY_RUNTIME_RESOLVE_CONTEXT="$RESOLVE_CONTEXT_HELPER" \
+    HOMEBOY_RUNTIME_SIDECAR_WRITER="$SIDECAR_WRITER_HELPER" \
+    HOMEBOY_SUMMARY_MODE=1 \
+    HOMEBOY_PHPSTAN_THREADS=1 \
+    "$PHPSTAN_RUNNER" >"$OUTPUT_FILE" 2>&1
+}
 
 cat > "${COMPONENT_DIR}/inc/issue-375.php" <<'PHP'
 <?php
@@ -97,17 +127,7 @@ if [ ! -x "${ROOT_DIR}/vendor/bin/phpstan" ]; then
 	exit 1
 fi
 
-set +e
-HOMEBOY_EXTENSION_PATH="$ROOT_DIR" \
-HOMEBOY_COMPONENT_PATH="$COMPONENT_DIR" \
-HOMEBOY_COMPONENT_ID="phpstan-wordpress-api-stubs" \
-HOMEBOY_SUMMARY_MODE=1 \
-HOMEBOY_PHPSTAN_THREADS=1 \
-"$PHPSTAN_RUNNER" >"$OUTPUT_FILE" 2>&1
-exit_code=$?
-set -e
-
-if [ "$exit_code" -ne 0 ]; then
+if ! run_phpstan; then
 	echo "FAIL: representative WordPress/WP-CLI API calls should pass PHPStan" >&2
 	cat "$OUTPUT_FILE" >&2
 	exit 1
@@ -133,17 +153,7 @@ class Homeboy_Issue_Abspath_Body_Analysis {
 }
 PHP
 
-set +e
-HOMEBOY_EXTENSION_PATH="$ROOT_DIR" \
-HOMEBOY_COMPONENT_PATH="$COMPONENT_DIR" \
-HOMEBOY_COMPONENT_ID="phpstan-wordpress-api-stubs" \
-HOMEBOY_SUMMARY_MODE=1 \
-HOMEBOY_PHPSTAN_THREADS=1 \
-"$PHPSTAN_RUNNER" >"$OUTPUT_FILE" 2>&1
-exit_code=$?
-set -e
-
-if [ "$exit_code" -eq 0 ]; then
+if run_phpstan; then
 	echo "FAIL: ABSPATH-guarded method body should still be analyzed" >&2
 	cat "$OUTPUT_FILE" >&2
 	exit 1
