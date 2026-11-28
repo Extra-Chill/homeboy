@@ -14,9 +14,9 @@
 //!
 //! Non-terminal writes are fenced the same way. A caller-held snapshot is
 //! committed only as [`AgentTaskTransition::Annotate`], which may not change
-//! the run state, the Lab handoff or workspace ownership; those move only
-//! through a typed [`AgentTaskTransition::Advance`], which validates the
-//! state it leaves against the stored record.
+//! the run state, Lab handoff, execution custody or workspace ownership.
+//! A typed [`AgentTaskTransition::Advance`] validates those changes against
+//! the stored record.
 //! `mutate_record` re-reads under the config lock and commits at the revision
 //! it read, so no production writer can commit a stale snapshot.
 //!
@@ -86,6 +86,8 @@ pub enum AgentTaskAdvance {
     Start,
     /// Return a live run to the queue before provider work begins.
     Requeue,
+    /// Register a Cook attempt, inheriting its parent's supervisor reference.
+    InheritExecutionSupervisor,
     /// Publish or refresh the controller's pending Lab handoff.
     PendLabHandoff,
     /// Bind the runner daemon's accepted job, moving the run to `Running`.
@@ -102,6 +104,7 @@ impl AgentTaskAdvance {
             Self::Submit => "submit",
             Self::Start => "start",
             Self::Requeue => "requeue",
+            Self::InheritExecutionSupervisor => "inherit_execution_supervisor",
             Self::PendLabHandoff => "pend_lab_handoff",
             Self::BindLabHandoff => "bind_lab_handoff",
             Self::ReleaseLabHandoff => "release_lab_handoff",
@@ -117,6 +120,16 @@ impl AgentTaskAdvance {
     ) -> Option<&'static str> {
         let handoff_state =
             |record: &AgentTaskRunRecord| record.lab_handoff.as_ref().map(|h| h.state);
+        if stored.execution_step_process() != prepared.execution_step_process()
+            && !matches!(self, Self::Submit | Self::Start | Self::Requeue)
+        {
+            return Some("this transition cannot change the execution-step process");
+        }
+        if stored.execution_supervisor() != prepared.execution_supervisor()
+            && !matches!(self, Self::Submit | Self::InheritExecutionSupervisor)
+        {
+            return Some("this transition cannot change the execution supervisor");
+        }
         match self {
             Self::Submit => None,
             Self::Start => (stored.state().is_terminal()
@@ -125,6 +138,15 @@ impl AgentTaskAdvance {
             Self::Requeue => (stored.state().is_terminal()
                 || prepared.state() != RunExecutionState::Queued)
                 .then_some("requeue must return a live run to the queue"),
+            Self::InheritExecutionSupervisor => (prepared.state() != stored.state()
+                || stored.execution_supervisor().is_some()
+                || !matches!(
+                    prepared.execution_supervisor(),
+                    Some(ExecutionSupervisor::Inherited { .. })
+                ))
+            .then_some(
+                "an inherited supervisor can only fill an empty binding without changing run state",
+            ),
             Self::PendLabHandoff => (stored.state().is_terminal()
                 || prepared.state() != stored.state()
                 || accepted(stored).is_some()
@@ -185,6 +207,8 @@ pub(super) fn ownership_change(
         Some("the run state")
     } else if prepared.lab_handoff != stored.lab_handoff {
         Some("the Lab handoff")
+    } else if prepared.execution_custody() != stored.execution_custody() {
+        Some("execution custody")
     } else if prepared.workspace_identity != stored.workspace_identity
         || prepared.workspace_claim != stored.workspace_claim
         || lease_owner(prepared) != lease_owner(stored)
@@ -265,8 +289,10 @@ impl AgentTaskTransition {
                     "project_aggregate",
                     "an aggregate projection",
                 )?;
+                let mut record = *prepared;
+                record.preserve_execution_custody_from(Some(&stored));
                 Ok((
-                    keep_committed_cancellation(&stored, *prepared),
+                    keep_committed_cancellation(&stored, record),
                     Some(*aggregate),
                 ))
             }
@@ -277,8 +303,10 @@ impl AgentTaskTransition {
                     "commit_record",
                     "a terminal record commit",
                 )?;
+                let mut record = *prepared;
+                record.preserve_execution_custody_from(Some(&stored));
                 Ok((
-                    keep_committed_cancellation(&stored, *prepared),
+                    keep_committed_cancellation(&stored, record),
                     stored_aggregate,
                 ))
             }
@@ -581,9 +609,9 @@ pub(crate) fn reset_for_requeue(record: &mut AgentTaskRunRecord) {
     for task in &mut record.tasks {
         task.write_state(ControlPlaneState::Queued, AUTHORITY);
     }
+    record.clear_execution_step_process();
     let metadata = record.ensure_metadata_object();
     for key in [
-        "execution_step_owner",
         "runner_pid",
         "runner_process_start_identity",
         "runner_started_at",

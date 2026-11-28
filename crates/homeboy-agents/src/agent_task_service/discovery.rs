@@ -1522,12 +1522,11 @@ mod tests {
                 "submitted_at": "2026-01-01T00:00:00Z",
                 "updated_at": "2026-01-01T00:00:00Z",
                 "plan_path": "plan.json",
-                "metadata": {
-                    "cook_id": "cook",
-                    "local_cook_supervisor": {
-                        "job_id": job_id.to_string(),
-                        "job_type": homeboy_core::daemon::step_job::STEP_JOB_TYPE,
-                    },
+                "metadata": { "cook_id": "cook" },
+                "execution_custody": {
+                    "supervisor": agent_task_lifecycle::ExecutionSupervisor::supervising(
+                        job_id.to_string(), &format!("cook-{index}")
+                    ),
                 },
             }))
             .expect("supervisor record")
@@ -1542,7 +1541,7 @@ mod tests {
         let summary = liveness_summary_for_records(&records, now, &SupervisorJobs::default());
         assert_eq!(
             summary.active, 0,
-            "an empty observation confirms no supervisor"
+            "an unavailable observation cannot confirm a live supervisor"
         );
     }
 }

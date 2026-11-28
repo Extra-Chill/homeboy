@@ -181,11 +181,9 @@ impl CookRecipeStore {
     ///
     /// Exactly one controller may advance a Cook at a time: a foreground
     /// supervisor, a detached child, a continuation consumer or a
-    /// `agent-task recover`. Before this, ownership was inferred per attempt from
-    /// metadata — a timed `local_cook_supervisor` lease that a detached
-    /// handoff never writes — so the continuation scheduler judged a
-    /// supervised Cook unowned and drove it beside its live supervisor,
-    /// double-dispatching the same gate fix (#15562).
+    /// `agent-task recover`. Attempt custody isn't a mission-wide lock: a
+    /// continuation scheduler can otherwise drive a Cook beside its live
+    /// supervisor and double-dispatch a gate fix (#15562).
     ///
     /// The lock is an OS advisory lock on one file per Cook, so it needs no
     /// renewal, cannot outlive its holder, and cannot be fooled by PID reuse.
@@ -5906,19 +5904,11 @@ mod tests {
                 })
                 .unwrap();
             store.enqueue_terminal_continuation("cook", "run").unwrap();
-            lifecycle_store
-                .mutate_record("run", |record| {
-                    record.set_state_for_test(
-                        homeboy_lifecycle_contract::RunExecutionState::Succeeded,
-                    );
-                    record
-                        .metadata
-                        .as_object_mut()
-                        .unwrap()
-                        .extend(agent_task_lifecycle::execution_step_owner_fixture("cook"));
-                    true
-                })
-                .unwrap();
+            agent_task_lifecycle::rewrite_record_for_test("run", |record| {
+                record.set_state_for_test(homeboy_lifecycle_contract::RunExecutionState::Succeeded);
+                agent_task_lifecycle::record_execution_step_fixture(record, "cook");
+            })
+            .unwrap();
 
             let error = preflight_continuation_claim("cook", "run", false)
                 .expect_err("active supervisor must retain continuation ownership");

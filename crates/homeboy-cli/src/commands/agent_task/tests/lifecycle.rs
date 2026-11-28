@@ -6884,8 +6884,8 @@ fn competing_retry_run_consumers_dispatch_a_queued_cook_replacement_exactly_once
         assert_eq!(record.metadata["retry_of"], source_run_id);
         assert_eq!(record.metadata["cook_id"], cook_id);
         assert_eq!(
-            record.metadata["execution_step_owner"]["intent_id"],
-            replacement.record.metadata["execution_scheduling"]["current_intent_id"]
+            Some(record.execution_step_process().unwrap().intent_id.as_str()),
+            replacement.record.metadata["execution_scheduling"]["current_intent_id"].as_str()
         );
     });
 }

@@ -150,7 +150,7 @@ fn execution_step_admission_exact_child_expands_verified_inputs_once_and_stale_i
         let record = store.read_record("step-inputs").unwrap();
         assert_eq!(record.state(), RunExecutionState::Running);
         assert_eq!(
-            record.metadata["execution_step_owner"]["intent_id"],
+            record.execution_step_process().unwrap().intent_id,
             intent.intent_id
         );
     });
@@ -825,16 +825,13 @@ fn orphan_claimed_admission(store: &agent_task_lifecycle::AgentTaskLifecycleStor
     let dead_pid = child.id();
     child.wait().unwrap();
     let identity = homeboy_core::process::process_start_identity(std::process::id()).unwrap();
-    store
-        .mutate_record(subject, |record| {
-            record.metadata["execution_step_owner"]["pid"] = serde_json::json!(dead_pid);
-            record.metadata["execution_step_owner"]["process_start_identity"] =
-                serde_json::json!(identity);
-            record.metadata["runner_pid"] = serde_json::json!(dead_pid);
-            record.metadata["runner_process_start_identity"] = serde_json::json!(identity);
-            true
-        })
-        .unwrap();
+    let mut record = store.read_record(subject).unwrap();
+    let step = record.execution_custody_mut().step.as_mut().unwrap();
+    step.pid = dead_pid;
+    step.process_start_identity = identity.clone();
+    record.metadata["runner_pid"] = serde_json::json!(dead_pid);
+    record.metadata["runner_process_start_identity"] = serde_json::json!(identity);
+    store.write_record(&record).unwrap();
 }
 
 /// #18377 acceptance: a queued, not-yet-materialized Cook is daemon work. Its
@@ -872,7 +869,7 @@ fn queued_cook_admission_survives_its_owner_exiting_and_dispatches_when_unblocke
             requeued.metadata
         );
         assert!(requeued.metadata.get("runner_pid").is_none());
-        assert!(requeued.metadata.get("execution_step_owner").is_none());
+        assert!(requeued.execution_step_process().is_none());
         assert_eq!(
             requeued.metadata["unmaterialized_cook_admission"]["state"],
             "queued"
@@ -4047,11 +4044,7 @@ fn idle_runner_evidence_does_not_reclaim_live_or_ambiguous_queued_records() {
                     }
                     "queued-supervised" => {
                         record.metadata["cook_id"] = serde_json::json!("supervised-cook");
-                        record
-                            .metadata
-                            .as_object_mut()
-                            .unwrap()
-                            .extend(agent_task_lifecycle::execution_step_owner_fixture("cook"));
+                        agent_task_lifecycle::record_execution_step_fixture(record, "cook");
                     }
                     _ => unreachable!(),
                 }

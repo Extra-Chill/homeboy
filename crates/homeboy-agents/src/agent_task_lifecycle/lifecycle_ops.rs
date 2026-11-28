@@ -2164,19 +2164,19 @@ where
     if let Ok(existing) = lifecycle_store.read_record_bounded(&run_id) {
         if existing.metadata["execution_scheduling"].is_object() && !existing.state().is_terminal()
         {
-            let owner = &existing.metadata["execution_step_owner"];
             let current_job = std::env::var(homeboy_core::daemon::step_job::STEP_JOB_ID_ENV).ok();
-            if existing.state() != RunExecutionState::Running
-                || owner["pid"].as_u64() != Some(u64::from(std::process::id()))
-                || owner["job_id"].as_str() != current_job.as_deref()
-                || owner["process_start_identity"]
-                    != json!(
-                        homeboy_core::process::process_start_identity(std::process::id())
+            let pid = std::process::id();
+            let authorized = if let Some(owner) = existing.current_execution_step_process() {
+                existing.state() == RunExecutionState::Running
+                    && owner.pid == pid
+                    && owner.job_id == current_job
+                    && owner.process_start_identity
+                        == homeboy_core::process::process_start_identity(pid)
                             .map_err(Error::internal_unexpected)?
-                    )
-                || owner["intent_id"]
-                    != existing.metadata["execution_scheduling"]["current_intent_id"]
-            {
+            } else {
+                false
+            };
+            if !authorized {
                 return Err(Error::validation_invalid_argument("run_id",
                     "execution intent owns this run; observe its canonical step instead of submitting it again",
                     Some(run_id), None));
@@ -2341,19 +2341,6 @@ where
             .expect("submission metadata is an object")
             .extend(submission_metadata);
     }
-    if let Ok(job_id) =
-        std::env::var(homeboy_core::daemon::step_job::LOCAL_COOK_SUPERVISOR_JOB_ID_ENV)
-    {
-        if !job_id.trim().is_empty() {
-            metadata["local_cook_supervisor"] = json!({
-                "state": "supervising",
-                "job_id": job_id,
-                "job_type": homeboy_core::daemon::step_job::STEP_JOB_TYPE,
-                "pinned_run_id": run_id,
-            });
-        }
-    }
-
     let mut record = AgentTaskRunRecord::new_queued(
         run_id.clone(),
         plan.plan_id.clone(),
@@ -2366,6 +2353,14 @@ where
     record.workspace_lifecycle_revision = plan.workspace_lifecycle_revision;
     record.workspace_owner_lease = plan.workspace_owner_lease.clone();
     record.metadata = metadata;
+    if let Ok(job_id) =
+        std::env::var(homeboy_core::daemon::step_job::LOCAL_COOK_SUPERVISOR_JOB_ID_ENV)
+    {
+        if !job_id.trim().is_empty() {
+            record.execution_custody_mut().supervisor =
+                Some(ExecutionSupervisor::supervising(job_id, &run_id));
+        }
+    }
     let mut preserved_controller_runtime = None;
     let mut pre_execution_recovery = false;
     let mut controller_pre_execution_recovery = false;
@@ -2422,12 +2417,10 @@ where
         // fields but must not erase Cook-owned execution identity. In particular,
         // a local retry's supervisor is reserved before the child re-enters this
         // path, and its exact pinned run remains the owner through terminalization.
-        for key in [
-            "cook_id",
-            "cook_attempt",
-            "cook_progress",
-            "local_cook_supervisor",
-        ] {
+        if let Some(supervisor) = existing.execution_supervisor() {
+            record.execution_custody_mut().supervisor = Some(supervisor.clone());
+        }
+        for key in ["cook_id", "cook_attempt", "cook_progress"] {
             if let Some(value) = existing.metadata.get(key) {
                 record.metadata[key] = value.clone();
             }
@@ -2494,8 +2487,8 @@ where
             record.workspace_owner_lease = existing.workspace_owner_lease;
         }
     }
-    if record.metadata["local_cook_supervisor"]["state"] == "supervising"
-        && record.metadata["local_cook_supervisor"]["pinned_run_id"] == run_id
+    if matches!(record.execution_supervisor(),
+        Some(ExecutionSupervisor::Supervising { pinned_run_id, .. }) if pinned_run_id == &run_id)
     {
         // This process is the daemon-supervised local executor. Publish its
         // identity in the first visible record rather than leaving a queued or
@@ -6389,23 +6382,27 @@ pub(crate) fn record_cook_attempt_locked_in_store(
     let metadata = record.ensure_metadata_object();
     metadata.insert("cook_id".to_string(), json!(&cook_id));
     metadata.insert("cook_attempt".to_string(), json!(attempt));
-    if !metadata.contains_key("local_cook_supervisor") {
-        if let Ok(parent) = lifecycle_store.read_record(&cook_id) {
-            if let Some(supervisor) = parent.metadata["detached_cook_handoff"]
-                .get("supervisor_job_id")
-                .cloned()
-            {
-                metadata.insert(
-                    "local_cook_supervisor".to_string(),
-                    json!({
-                        "job_id": supervisor,
-                        "reattach_command": format!("homeboy agent-task status {cook_id}"),
-                    }),
-                );
-            }
-        }
-    }
-    let committed = lifecycle_store.commit_record_locked_without_terminal_projection(&record)?;
+    let inherited_job = if record.execution_supervisor().is_none() {
+        lifecycle_store
+            .read_record(&cook_id)
+            .ok()
+            .and_then(|parent| {
+                parent.metadata["detached_cook_handoff"]["supervisor_job_id"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+    } else {
+        None
+    };
+    let committed = if let Some(job_id) = inherited_job {
+        record.execution_custody_mut().supervisor = Some(ExecutionSupervisor::Inherited { job_id });
+        lifecycle_store.advance_record_locked_without_terminal_projection(
+            &record,
+            AgentTaskAdvance::InheritExecutionSupervisor,
+        )?
+    } else {
+        lifecycle_store.commit_record_locked_without_terminal_projection(&record)?
+    };
     // Completion can precede Cook registration during handoff recovery. Re-read
     // its persisted aggregate after the Cook identity is durable, then commit the
     // attempt and substantive pointer in the same index write.

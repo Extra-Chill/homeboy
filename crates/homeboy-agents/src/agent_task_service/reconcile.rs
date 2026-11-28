@@ -1457,12 +1457,7 @@ mod tests {
         };
         let publish_supervisor_lease = |run_id: &str| {
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-                record.metadata["cook_id"] = serde_json::json!("cook");
-                record
-                    .metadata
-                    .as_object_mut()
-                    .unwrap()
-                    .extend(agent_task_lifecycle::execution_step_owner_fixture("cook"));
+                agent_task_lifecycle::record_execution_step_fixture(record, "cook");
             })
             .expect("publish supervisor lease");
         };
@@ -1501,26 +1496,23 @@ mod tests {
     fn parallel_local_supervised_submissions_survive_daemon_reconciliation() {
         with_isolated_home(|_| {
             register_orchestration_driver();
+            let job_id = uuid::Uuid::new_v4().to_string();
+            let _supervisor = homeboy_core::test_support::EnvVarGuard::set(
+                homeboy_core::daemon::step_job::LOCAL_COOK_SUPERVISOR_JOB_ID_ENV,
+                &job_id,
+            );
             let run_ids = ["reconcile-parallel-local-a", "reconcile-parallel-local-b"];
             std::thread::scope(|scope| {
                 for run_id in run_ids {
                     scope.spawn(move || {
                         let plan = AgentTaskPlan::new("parallel-local-cook", Vec::new());
-                        let metadata = serde_json::Map::from_iter([(
-                            "local_cook_supervisor".to_string(),
-                            serde_json::json!({
-                                "state": "supervising",
-                                "job_id": uuid::Uuid::new_v4(),
-                                "job_type": homeboy_core::daemon::step_job::STEP_JOB_TYPE,
-                                "pinned_run_id": run_id,
-                            }),
-                        )]);
+
                         agent_task_lifecycle::submit_plan_with_runtime_admission_in_store(
                             &test_lifecycle_store(),
                             &plan,
                             Some(run_id),
                             None,
-                            Some(metadata),
+                            None,
                             None,
                             |_| Ok(serde_json::json!({ "build": "test" })),
                         )
@@ -1535,89 +1527,17 @@ mod tests {
             for run_id in run_ids {
                 let record = agent_task_lifecycle::reconcile_status(run_id).expect("retained");
                 assert!(!record.state().is_terminal(), "{run_id} was terminalized");
+                assert_eq!(
+                    record.execution_supervisor(),
+                    Some(&agent_task_lifecycle::ExecutionSupervisor::supervising(
+                        job_id.clone(),
+                        run_id
+                    )),
+                );
                 assert_eq!(record.metadata["runner_pid"], std::process::id());
                 assert!(record.owner_process_is_running());
                 assert!(record.metadata.get("cancel_reason").is_none());
             }
-        });
-    }
-
-    #[test]
-    fn projected_local_retry_supervisor_keeps_lease_ownership_before_runner_pid() {
-        with_isolated_home(|_| {
-            register_orchestration_driver();
-            let run_id = "reconcile-projected-local-retry";
-            let cook_id = "reconcile-projected-local-retry-cook";
-            let plan = AgentTaskPlan::new("projected-local-retry", Vec::new());
-            let metadata = agent_task_lifecycle::execution_step_owner_fixture(cook_id);
-            agent_task_lifecycle::submit_plan_with_runtime_admission_in_store(
-                &test_lifecycle_store(),
-                &plan,
-                Some(run_id),
-                None,
-                Some(metadata),
-                None,
-                |_| Ok(serde_json::json!({ "build": "test" })),
-            )
-            .expect("reserve retry");
-
-            let supervised = agent_task_lifecycle::exact_record(run_id).expect("projected");
-            assert!(supervised.has_live_execution_step_owner());
-            assert!(supervised.metadata.get("runner_pid").is_none());
-
-            let report = homeboy_core::daemon::orchestration::reconcile_stale_active_runs()
-                .expect("tick after supervisor projection");
-            assert_eq!(report["reconciled"], 0, "{report}");
-            let retained = agent_task_lifecycle::reconcile_status(run_id).expect("retained");
-            assert!(!retained.state().is_terminal());
-            assert!(retained.metadata.get("cancel_reason").is_none());
-            assert!(retained.has_live_execution_step_owner());
-        });
-    }
-
-    #[test]
-    fn live_local_retry_child_survives_reconcile_when_daemon_supervisor_is_unavailable() {
-        with_isolated_home(|_| {
-            register_orchestration_driver();
-            let run_id = "reconcile-live-local-retry-child";
-            let plan = AgentTaskPlan::new("live-local-retry-child", Vec::new());
-            agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("submitted");
-            agent_task_lifecycle::mark_running(run_id).expect("running");
-            let child_pid = std::process::id();
-            let child_start_identity = homeboy_core::process::process_start_identity(child_pid)
-                .expect("read process start identity")
-                .expect("current process identity");
-            agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-                record
-                    .metadata
-                    .as_object_mut()
-                    .expect("metadata object")
-                    .remove("runner_pid");
-                record
-                    .metadata
-                    .as_object_mut()
-                    .expect("metadata object")
-                    .remove("runner_process_start_identity");
-                record.metadata["cook_id"] = serde_json::json!("live-local-retry-cook");
-                record.metadata["local_cook_supervisor"] = serde_json::json!({
-                    "state": "supervising",
-                    "pinned_run_id": run_id,
-                    "child_pid": child_pid,
-                    "child_start_identity": child_start_identity,
-                });
-                record.updated_at =
-                    Some((chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339());
-            })
-            .expect("persist retry child identity");
-
-            let record = agent_task_lifecycle::exact_record(run_id).expect("retry record");
-            assert!(!record.owner_process_is_running());
-            let report = homeboy_core::daemon::orchestration::reconcile_stale_active_runs()
-                .expect("reconcile after observer/daemon outage");
-            assert_eq!(report["reconciled"], 0, "{report}");
-            let retained = agent_task_lifecycle::exact_record(run_id).expect("retained run");
-            assert!(!retained.state().is_terminal());
-            assert!(retained.metadata.get("cancel_reason").is_none());
         });
     }
 

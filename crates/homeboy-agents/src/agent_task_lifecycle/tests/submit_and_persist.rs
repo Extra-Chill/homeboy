@@ -18,18 +18,6 @@ fn test_lifecycle_store() -> AgentTaskLifecycleStore {
     AgentTaskLifecycleStore::from_environment().expect("lifecycle store")
 }
 
-fn supervising_submission_metadata(run_id: &str) -> serde_json::Map<String, Value> {
-    serde_json::Map::from_iter([(
-        "local_cook_supervisor".to_string(),
-        json!({
-            "state": "supervising",
-            "job_id": uuid::Uuid::new_v4(),
-            "job_type": homeboy_core::daemon::step_job::STEP_JOB_TYPE,
-            "pinned_run_id": run_id,
-        }),
-    )])
-}
-
 #[test]
 fn detached_admission_preserves_live_launcher_past_deadline_until_supervision() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -214,42 +202,6 @@ fn detached_admission_without_observable_launcher_identity_uses_deadline() {
         })
         .expect("expire fallback lease");
     assert!(expire_detached_cook_admission_in_store(&store, cook_id).unwrap());
-}
-
-#[test]
-fn parallel_local_cook_submissions_publish_their_runner_pid_atomically() {
-    let context = homeboy_core::test_support::HermeticTestContext::new();
-    let store = Arc::new(AgentTaskLifecycleStore::new(context.path_roots()));
-    let runs = ["parallel-local-cook-a", "parallel-local-cook-b"];
-
-    std::thread::scope(|scope| {
-        let handles = runs.map(|run_id| {
-            let store = Arc::clone(&store);
-            scope.spawn(move || {
-                submit_plan_with_runtime_admission_in_store(
-                    &store,
-                    &test_plan(),
-                    Some(run_id),
-                    None,
-                    Some(supervising_submission_metadata(run_id)),
-                    None,
-                    |_| Ok(json!({ "build": "test" })),
-                )
-                .expect("submit supervised local Cook")
-            })
-        });
-        for handle in handles {
-            let record = handle.join().expect("submission thread");
-            assert_eq!(record.metadata["runner_pid"], std::process::id());
-            assert!(record.owner_process_is_running());
-        }
-    });
-
-    for run_id in runs {
-        let persisted = store.read_record(run_id).expect("persisted local Cook");
-        assert_eq!(persisted.metadata["runner_pid"], std::process::id());
-        assert!(persisted.owner_process_is_running());
-    }
 }
 
 #[test]

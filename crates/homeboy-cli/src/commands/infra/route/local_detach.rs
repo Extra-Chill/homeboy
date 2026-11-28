@@ -901,8 +901,11 @@ fn durable_attempt_id(cook_id: &str, supervisor_job_id: Option<&str>) -> Option<
     let plan = agent_task_lifecycle::load_plan(&run_id).ok()?;
     (!run_id.trim().is_empty()
         && !plan.tasks.is_empty()
-        && supervisor_job_id
-            .is_none_or(|job_id| record.metadata["local_cook_supervisor"]["job_id"] == job_id))
+        && supervisor_job_id.is_none_or(|job_id| {
+            record
+                .execution_supervisor()
+                .is_some_and(|supervisor| supervisor.job_id() == job_id)
+        }))
     .then_some(run_id)
 }
 
@@ -1036,7 +1039,9 @@ fn durable_run_id_for_cook(cook_id: &str, supervisor_job_id: Option<&str>) -> Op
     let record = agent_task_lifecycle::exact_record(&run_id).ok()?;
     supervisor_job_id
         .is_none_or(|job_id| {
-            record.metadata["local_cook_supervisor"]["job_id"] == job_id
+            record
+                .execution_supervisor()
+                .is_some_and(|supervisor| supervisor.job_id() == job_id)
                 || handoff.is_some_and(|value| value["supervisor_job_id"] == job_id)
         })
         .then_some(run_id)
