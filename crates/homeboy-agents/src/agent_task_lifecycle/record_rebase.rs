@@ -14,7 +14,7 @@
 //! take the later value.
 //!
 //! Only progress is rebased over. When the concurrent writer changed the run
-//! state, the Lab handoff, or workspace ownership, the caller decided from a
+//! state, the Lab handoff, execution custody, or workspace ownership, the caller decided from a
 //! run that no longer exists and its commit keeps the conflict.
 
 use serde_json::{Map, Value};

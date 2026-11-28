@@ -368,7 +368,10 @@ fn assert_detached_cook_materializes_attempt(force_pressure: bool) {
         .read_record(&attempt_id)
         .expect("read accepted attempt record");
     assert_eq!(
-        attempt_record.metadata["local_cook_supervisor"]["job_id"],
+        attempt_record
+            .execution_supervisor()
+            .expect("supervisor binding")
+            .job_id(),
         supervisor_job_id.to_string(),
         "the executable run and controller job are linked before acceptance"
     );

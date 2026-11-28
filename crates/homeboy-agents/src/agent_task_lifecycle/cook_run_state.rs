@@ -201,8 +201,8 @@ pub(crate) fn classify_liveness(
     if record.owner_process_is_running()
         || crate::agent_task_service::live_cook_continuation(record).is_some()
         || record.has_live_execution_step_owner()
-        || live_local_cook_retry_supervisor(record, live)
-        || live_local_cook_retry_child(record)
+        || RunOwner::execution_supervisor(record, live)
+            .is_some_and(|owner| run_owner_liveness(&owner) == OwnerLiveness::Live)
     {
         return AgentTaskLiveness::Active;
     }
@@ -271,25 +271,6 @@ fn durable_queued_retry_is_live(record: &AgentTaskRunRecord) -> bool {
         && record.metadata["retry_of"]
             .as_str()
             .is_some_and(|run_id| !run_id.is_empty())
-}
-
-fn live_local_cook_retry_supervisor(record: &AgentTaskRunRecord, live: &SupervisorJobs) -> bool {
-    let supervisor = &record.metadata["local_cook_supervisor"];
-    if supervisor["job_type"].as_str() != Some(homeboy_core::daemon::step_job::STEP_JOB_TYPE) {
-        return false;
-    }
-    RunOwner::daemon_job(&supervisor["job_id"], live)
-        .is_some_and(|owner| run_owner_liveness(&owner) == OwnerLiveness::Live)
-}
-
-fn live_local_cook_retry_child(record: &AgentTaskRunRecord) -> bool {
-    let supervisor = &record.metadata["local_cook_supervisor"];
-    if supervisor["state"].as_str() != Some("supervising")
-        || supervisor["pinned_run_id"].as_str() != Some(record.run_id.as_str())
-    {
-        return false;
-    }
-    super::run_owner::detached_process_liveness(RunOwner::detached_child(supervisor)) == Some(true)
 }
 
 /// Where one Cook run is in its lifecycle.
