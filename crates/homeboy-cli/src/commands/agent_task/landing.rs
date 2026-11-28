@@ -14,7 +14,8 @@ use std::{
 
 #[derive(Args, Debug)]
 pub struct BatchLandArgs {
-    /// Published children as COOK_ID=https://github.com/OWNER/REPO/pull/N (repeatable).
+    /// Published children as a PR URL, or COOK_ID=PR_URL to pin the Cook (repeatable).
+    /// A bare URL binds to the newest Cook that published to that PR.
     #[arg(long = "child", required = true)]
     pub children: Vec<String>,
     /// Merge strategy: squash, merge, or rebase.
@@ -93,7 +94,12 @@ pub(crate) fn land(args: BatchLandArgs) -> CmdResult<Value> {
     let mut children = Vec::new();
     // Validate all identities before performing any remote mutations.
     for (cook, url, repo) in parse_children(&args.children)? {
-        let selection = homeboy::agents::agent_task_service::select_cook_candidate(cook)?;
+        let cook = match cook {
+            Some(cook) => cook.to_string(),
+            None => homeboy::agents::agent_task_service::resolve_published_cook_id(url)?
+                .ok_or_else(|| invalid_child("no recorded Cook publication for this PR"))?,
+        };
+        let selection = homeboy::agents::agent_task_service::select_cook_candidate(&cook)?;
         if selection.incomplete
             || selection.run_id.is_empty()
             || selection.selected_candidate_sha.is_none()
@@ -110,7 +116,7 @@ pub(crate) fn land(args: BatchLandArgs) -> CmdResult<Value> {
             .cloned()
             .collect();
         children.push(Child {
-            cook: cook.into(),
+            cook,
             url: url.into(),
             repo,
             run: selection.run_id,
@@ -175,19 +181,20 @@ pub(crate) fn land(args: BatchLandArgs) -> CmdResult<Value> {
     Ok((batch_result(&children, flakes), if merged { 0 } else { 1 }))
 }
 
-fn parse_children(inputs: &[String]) -> Result<Vec<(&str, &str, String)>> {
+fn parse_children(inputs: &[String]) -> Result<Vec<(Option<&str>, &str, String)>> {
     let mut seen = BTreeSet::new();
     let mut children = Vec::new();
     for input in inputs {
-        let (cook, url) = input
-            .split_once('=')
-            .ok_or_else(|| invalid_child("expected COOK_ID=PR_URL"))?;
+        let (cook, url) = match input.split_once('=') {
+            Some((cook, url)) => (Some(cook), url),
+            None => (None, input.as_str()),
+        };
         let path = url
             .strip_prefix("https://github.com/")
             .unwrap_or_default()
             .split('/')
             .collect::<Vec<_>>();
-        if cook.trim().is_empty()
+        if cook.is_some_and(|cook| cook.trim().is_empty())
             || path.len() != 4
             || path[0].is_empty()
             || path[1].is_empty()
@@ -211,11 +218,20 @@ fn parse_children(inputs: &[String]) -> Result<Vec<(&str, &str, String)>> {
 
 fn batch_result(children: &[Child], flakes: Vec<Value>) -> Value {
     let merged = children.iter().all(|c| c.merged);
+    // A nonzero exit names its cause through the generic `failure.summary`.
+    let failure = (!merged).then(|| {
+        let blocked = children
+            .iter()
+            .filter(|c| !c.merged)
+            .map(|c| format!("{}: {}", c.url, c.reason.as_deref().unwrap_or("not merged")))
+            .collect::<Vec<_>>();
+        json!({"summary": format!("{} of {} children not merged; {}", blocked.len(), children.len(), blocked.join("; "))})
+    });
     json!({"schema": "homeboy/batch-landing/v1", "complete": merged, "all_merged": merged,
         "children": children.iter().map(|c| json!({"cook_id": c.cook, "pr": c.url,
             "merged": c.merged, "state": if c.merged { "merged" } else { "blocked" },
             "operator_reason": c.reason, "events": c.events})).collect::<Vec<_>>(),
-        "flake_ledger": flakes})
+        "flake_ledger": flakes, "failure": failure})
 }
 
 fn repair(child: &mut Child, args: &BatchLandArgs, sha: &str, message: &str) -> Result<()> {
@@ -273,7 +289,7 @@ fn advance(child: &mut Child, args: &BatchLandArgs) -> Result<()> {
         "view",
         &child.url,
         "--json",
-        "state,isDraft,headRefOid,baseRefOid,mergeStateStatus,statusCheckRollup",
+        "state,isDraft,headRefName,headRefOid,baseRefOid,mergeStateStatus,statusCheckRollup",
     ])?;
     if pr["state"] == "MERGED" {
         child.record("merged", json!({}))?;
@@ -343,7 +359,6 @@ fn advance(child: &mut Child, args: &BatchLandArgs) -> Result<()> {
             "merge",
             &child.url,
             &method,
-            "--delete-branch",
             "--match-head-commit",
             sha,
         ];
@@ -351,6 +366,17 @@ fn advance(child: &mut Child, args: &BatchLandArgs) -> Result<()> {
             flags.push("--admin");
         }
         gh(&flags)?;
+        // `gh --delete-branch` also deletes the local branch and fails when a
+        // worktree holds it, after the merge already happened. Delete only the
+        // remote head; the next poll reads the merged state from GitHub.
+        if let Some(branch) = pr["headRefName"].as_str() {
+            let _ = gh(&[
+                "api",
+                "-X",
+                "DELETE",
+                &format!("repos/{}/git/refs/heads/{branch}", child.repo),
+            ]);
+        }
         return Ok(());
     }
     // `pr view files` is capped; use the complete diff path list for ownership.
@@ -570,6 +596,10 @@ mod tests {
             vec!["bad".into()],
             vec!["=https://github.com/o/r/pull/1".into()],
             vec![
+                "https://github.com/o/r/pull/1".into(),
+                "a=https://github.com/O/R/pull/1".into(),
+            ],
+            vec![
                 "a=https://github.com/o/r/pull/1".into(),
                 "b=https://github.com/O/R/pull/01".into(),
             ],
@@ -579,6 +609,11 @@ mod tests {
                 homeboy::core::ErrorCode::ValidationInvalidArgument
             );
         }
+        let bare = vec!["https://github.com/o/r/pull/7".to_string()];
+        assert_eq!(
+            parse_children(&bare).unwrap(),
+            vec![(None, "https://github.com/o/r/pull/7", "o/r".to_string())]
+        );
         assert_eq!(
             invalid_child("child has no unique Cook candidate").code,
             homeboy::core::ErrorCode::ValidationInvalidArgument

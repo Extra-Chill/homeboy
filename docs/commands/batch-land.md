@@ -2,11 +2,12 @@
 
 `homeboy agent-task batch-land` is an opt-in, workflow-callable landing step
 for already-published child Cooks. Existing `fanout cook-batch` behavior is
-unchanged. Supply the published PR and durable Cook identity for every child:
+unchanged. Supply each child's published PR URL. A bare URL binds to the newest
+Cook that published to that PR; `COOK_ID=PR_URL` pins a specific Cook:
 
 ```sh
 homeboy agent-task batch-land \
-  --child cook-one=https://github.com/OWNER/REPO/pull/1 \
+  --child https://github.com/OWNER/REPO/pull/1 \
   --child cook-two=https://github.com/OWNER/REPO/pull/2 \
   --required-check test --method squash --max-reruns 1 --max-updates 1
 ```
@@ -15,7 +16,8 @@ The same argument vector can be used as a workflow `homeboy` step after
 publication. `--admin` explicitly permits administrator merges; it is off by
 default. All reported checks must finish successfully (including neutral or
 skipped conclusions); named required checks must exist. Empty rollups never
-merge. Merges are pinned to the checked head SHA. Landing uses the selected
+merge. Merges are pinned to the checked head SHA. Landing deletes only the remote
+head branch, so a local worktree holding the branch cannot fail a merge. Landing uses the selected
 Cook's verified remote publication SHA, not its pre-publication candidate.
 A recreated commit with the same tree and parents is equivalent. Subsequent
 first-parent commits must be merges whose other parents are ancestors of the
