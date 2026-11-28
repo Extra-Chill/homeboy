@@ -705,8 +705,8 @@ fn defined_symbol_delta(file: &str, diff: &str) -> FileSymbolDelta {
 /// A relocation refactor moves a symbol (fn/struct/enum/trait) from one file to
 /// another without changing its name or behavior. From a coverage standpoint
 /// this is neutral: the symbol was already tested (or untested) before the move
-/// and remains so after. The changed-scope test gate must not fail closed on
-/// such a move, because there is no new untested surface to cover. (#8927)
+/// and remains so after. A pure move need not trigger a full-suite fallback
+/// because there is no new untested surface to cover. (#8927)
 ///
 /// Returns the subset of `source_files` that are coverage-neutral relocations —
 /// every symbol they removed reappears (added) in another changed source file,

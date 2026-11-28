@@ -189,10 +189,13 @@ Owns CI reproduction profile and action-support utilities:
 
 ## Scope flags
 
-- `--changed-since <REF>`: Run lint and test only against files changed
-  since this git ref (branch, tag, or SHA). Triple-dot diff against `HEAD`,
-  excludes deletes, handles shallow CI clones automatically. Mutually exclusive
-  with `--changed-only`.
+- `--changed-since <REF>`: Scope lint and test to changes since this git ref
+  (branch, tag, or SHA). Triple-dot diff against `HEAD`, excludes deletes, and
+  handles shallow CI clones automatically. Mutually exclusive with `--changed-only`.
+  Rust test-support files such as `src/test_support.rs` select the owning crate's
+  tests. When changed source or test-harness files map to no tests, `review test`
+  runs the full suite instead. Changes that don't affect source, tests, or the
+  test harness can still skip test execution.
 - `--changed-only`: Run against files modified in the working tree (staged,
   unstaged, untracked). **Only the lint stage scopes natively** — test
   does not currently accept working-tree-only scoping, so they run against the
