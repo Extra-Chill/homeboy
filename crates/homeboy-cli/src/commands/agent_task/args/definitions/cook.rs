@@ -316,9 +316,8 @@ pub struct VerifyGateArgs {
     /// Deterministic verification command that must pass before the cook
     /// promotes its work (e.g. `--verify "cargo fmt --check"`). Required unless
     /// `--private-verify` is given — a cook that cannot verify its work cannot
-    /// promote it. Runs at the destination worktree's repository root, even
-    /// for a sub-component. Use repository-relative paths. Repeat to require
-    /// multiple gates; every one must pass. Output is included in the review evidence.
+    /// promote it. Runs from the repo root. Repeat to require multiple gates;
+    /// every one must pass. Its output is included in the review evidence.
     #[arg(long = "verify", value_name = "COMMAND")]
     pub verify: Vec<String>,
     /// Defer full verification to the PR's required CI checks. Cheap --verify
@@ -327,9 +326,8 @@ pub struct VerifyGateArgs {
     pub verify_ci: bool,
     /// Read one public verification shell program from a file. Prefer this for
     /// loops, quotes, multiline programs, or `$variables`; Homeboy snapshots the
-    /// exact file bytes before submission. The file path is relative to the
-    /// controller's invocation directory; the program runs at the destination
-    /// repository root with repository-relative paths. Example: `--verify-file quality-gate.sh` containing
+    /// exact file bytes before submission. Relative paths use the controller's
+    /// invocation directory. Example: `--verify-file quality-gate.sh` containing
     /// `for file in src/*.rs; do cargo fmt --check -- "$file"; done`. The
     /// program runs under non-login POSIX `sh -c` (dash on Debian/Ubuntu) and a shebang
     /// is ignored, so bash-only syntax such as `set -o pipefail` fails as an
