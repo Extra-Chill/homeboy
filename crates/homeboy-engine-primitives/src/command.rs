@@ -827,22 +827,7 @@ impl ControllerChildGuard {
         identity: ExecutionIdentity,
     ) -> io::Result<ExecutionOutcome> {
         let deadline = std::time::Instant::now() + PROCESS_TREE_CLEANUP_DEADLINE;
-        #[cfg(all(unix, not(target_os = "linux")))]
-        {
-            let status = self.terminate_and_reap(child, deadline)?;
-            let mut outcome = self.outcome_after_wait(status, identity)?;
-            outcome.signals = ExecutionSignals {
-                term_delivered: Some(false),
-                kill_delivered: Some(true),
-            };
-            return Ok(outcome);
-        }
-        #[cfg(windows)]
-        {
-            let status = self.terminate_and_reap(child, deadline)?;
-            return self.outcome_after_wait(status, identity);
-        }
-        #[cfg(not(any(unix, windows)))]
+        #[cfg(not(target_os = "linux"))]
         {
             let status = self.terminate_and_reap(child, deadline)?;
             self.outcome_after_wait(status, identity)

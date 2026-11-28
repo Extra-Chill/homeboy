@@ -712,6 +712,7 @@ mod tests {
         clean_stale_replace_clone_temps, relink, replace, replace_with_revision,
         unique_replace_clone_temp,
     };
+    use crate::error::ErrorCode;
     use crate::extension::catalog::load_extension;
     use crate::extension::lifecycle::{install, read_source_revision, read_source_url};
 
@@ -1112,8 +1113,8 @@ mod tests {
             let err = relink("swift", &new_source.join("swift").to_string_lossy())
                 .expect_err("relink should fail when setup fails");
 
-            assert_eq!(err.message, "IO error");
-            assert!(err.details.to_string().contains("Setup command failed"));
+            assert_eq!(err.code, ErrorCode::InternalIoError);
+            assert!(err.message.starts_with("Setup command failed"));
             let installed_path = home.join(".config/homeboy/extensions/swift");
             assert!(installed_path.is_symlink());
             assert_eq!(
