@@ -4,6 +4,29 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.503.0] - 2026-11-28
+
+### Changed
+- unbreak main after the job inventory probe
+- verify offline curl exits with stdin open
+- store execution custody in one typed field
+- make offline release fixtures independent of stdin
+
+### Fixed
+- resolve publishing Cooks from pull request URLs
+- render multi-line operator evidence and validate it before attesting
+- follow monorepo release tags on update
+- reject stale default-branch release plans
+- resolve validation dependencies before lint
+- initialize ci_job in the baseline dispatch test
+- preserve extension setup timeout diagnostics
+- resolve stale task worktrees with the controller manifest
+- make --replace env replace the configured map
+- bound high-cardinality JSON detail
+- prevent JSON output from overwriting fetched artifacts
+- notify routed Cook terminal failures
+- reject misplaced helper names before planning
+
 ## [0.502.1] - 2026-11-28
 
 ### Fixed
