@@ -843,7 +843,11 @@ impl RunnerStatusReport {
                 .daemon_freshness
                 .as_ref()
                 .and_then(|report| report.runtime_paths.as_ref())
-                .and_then(|paths| paths.pressure.clone()),
+                .and_then(|paths| {
+                    let mut pressure = paths.pressure.clone()?;
+                    pressure.pressure_thresholds = Some(paths.pressure_thresholds.clone());
+                    Some(pressure)
+                }),
             runner_id: self.runner_id.clone(),
             connected,
             daemon_fresh,

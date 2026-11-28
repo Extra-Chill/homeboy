@@ -3900,19 +3900,18 @@ fn enqueue_exec_request(
     let mut run_ref_metadata =
         canonical_run_ref_metadata(lifecycle.as_ref(), workload.as_ref(), execution_metadata)
             .unwrap_or_else(|| json!({}));
-    run_ref_metadata["pressure_thresholds"] = request
+    let thresholds: crate::runner_pressure::PressureThresholds = request
         .runner
         .as_ref()
         .and_then(|runner| runner.pointer("/settings/pressure_thresholds"))
-        .cloned()
-        .unwrap_or_else(|| json!(crate::runner_pressure::PressureThresholds::default()));
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+        .unwrap_or_default();
+    run_ref_metadata["pressure_thresholds"] = json!(thresholds);
     if execution_metadata
         .and_then(|metadata| metadata.get("admission_no_wait"))
         .and_then(serde_json::Value::as_bool)
         == Some(true)
     {
-        let thresholds = serde_json::from_value(run_ref_metadata["pressure_thresholds"].clone())
-            .unwrap_or_default();
         let pressure = crate::runner_pressure::sample(&thresholds);
         if pressure.admission_reason.is_some() {
             return Err(pressure.admission_refusal());
