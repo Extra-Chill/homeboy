@@ -7,15 +7,54 @@
 //! and load mostly counts the Lab's own admitted jobs, so both are reported as
 //! telemetry only (#18058, #19176, #19204). A host without PSI falls back to
 //! load per logical CPU, its only available signal.
-use serde::{Deserialize, Serialize};
+use serde::{ser::SerializeStruct, Deserialize, Serialize, Serializer};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct PressureThresholds {
     pub cpu: u32,
     pub io: u32,
     pub memory: u32,
     #[serde(default = "default_load_threshold")]
     pub load_per_cpu: u32,
+}
+
+impl Serialize for PressureThresholds {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.serialize_fields(serializer, true)
+    }
+}
+
+impl PressureThresholds {
+    // Runner settings are persisted as plain numbers; units belong to evidence.
+    pub(crate) fn serialize_settings<S: Serializer>(
+        &self,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        self.serialize_fields(serializer, false)
+    }
+
+    fn serialize_fields<S: Serializer>(
+        &self,
+        serializer: S,
+        include_units: bool,
+    ) -> Result<S::Ok, S::Error> {
+        let mut fields =
+            serializer.serialize_struct("PressureThresholds", 4 + usize::from(include_units))?;
+        fields.serialize_field("cpu", &self.cpu)?;
+        fields.serialize_field("io", &self.io)?;
+        fields.serialize_field("memory", &self.memory)?;
+        fields.serialize_field("load_per_cpu", &self.load_per_cpu)?;
+        if include_units {
+            fields.serialize_field(
+                "units",
+                &serde_json::json!({
+                    "cpu": "whole_percent", "io": "whole_percent", "memory": "whole_percent",
+                    "load_per_cpu": "percent of 1.0 load per logical CPU (100 = 1.0)"
+                }),
+            )?;
+        }
+        fields.end()
+    }
 }
 
 fn default_load_threshold() -> u32 {
@@ -48,8 +87,9 @@ pub struct RunnerPressure {
     pub observed_load_per_cpu: Option<u32>,
     pub logical_cpus: Option<usize>,
     pub admission_reason: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub reservation: Option<serde_json::Value>,
+    /// Applied limits, when paired with this sample in an admission summary.
+    pub pressure_thresholds: Option<PressureThresholds>,
 }
 
 impl Serialize for RunnerPressure {
@@ -68,6 +108,9 @@ impl Serialize for RunnerPressure {
         });
         if let Some(reservation) = &self.reservation {
             value["reservation"] = reservation.clone();
+        }
+        if let Some(thresholds) = &self.pressure_thresholds {
+            value["pressure_thresholds"] = serde_json::json!(thresholds);
         }
         value.serialize(serializer)
     }
@@ -222,6 +265,37 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<RunnerPressure>(wire).unwrap(),
             pressure
+        );
+    }
+
+    #[test]
+    fn threshold_units_round_trip_without_changing_stored_settings() {
+        let legacy = serde_json::json!({"cpu": 20, "io": 10, "memory": 5});
+        let thresholds: PressureThresholds = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(thresholds.load_per_cpu, 100);
+        let evidence = serde_json::to_value(&thresholds).unwrap();
+        assert_eq!(evidence["units"]["io"], "whole_percent");
+        assert!(evidence["units"]["load_per_cpu"]
+            .as_str()
+            .unwrap()
+            .contains("100 = 1.0"));
+        assert_eq!(
+            serde_json::from_value::<PressureThresholds>(evidence).unwrap(),
+            thresholds
+        );
+
+        let settings: crate::server::RunnerSettings =
+            serde_json::from_value(serde_json::json!({"pressure_thresholds": legacy})).unwrap();
+        let stored = serde_json::to_value(&settings).unwrap();
+        assert_eq!(
+            stored["pressure_thresholds"],
+            serde_json::json!({
+                "cpu": 20, "io": 10, "memory": 5, "load_per_cpu": 100
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<crate::server::RunnerSettings>(stored).unwrap(),
+            settings
         );
     }
 

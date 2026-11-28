@@ -228,6 +228,18 @@ pub(crate) fn route_after_parse_with_provenance(
         return Ok(Some(0));
     }
 
+    // A cook-batch coordinator runs on this controller and each child Cook owns
+    // its own Lab admission. A busy, pressured, or unobserved Lab is a wait
+    // condition for those children, so it must not refuse the batch (#19177).
+    if fanout_batch_awaits_lab_admission(
+        &cli.command,
+        cli.placement,
+        inferred_runner_id.as_deref(),
+        lab_readiness,
+    ) {
+        return Ok(None);
+    }
+
     // A split-placement coordinator honors `--placement lab`; it must never fall
     // through to the generic local-only portability rejection, which contradicts
     // the documented guidance for Cook waves (#9373).
@@ -2667,6 +2679,28 @@ fn cook_runner_readiness_label(
 ///
 /// `--placement lab-or-local` intentionally does not reach here: it authorizes
 /// controller execution when Lab cannot be served.
+/// A `--placement lab` cook-batch with no selectable runner whose Lab readiness
+/// only awaits admission. Its children queue for Lab admission exactly as a
+/// single `--placement lab` Cook does; hard refusals (disconnected, missing
+/// capabilities) still fail the batch.
+fn fanout_batch_awaits_lab_admission(
+    command: &Commands,
+    placement: homeboy::cli_surface::Placement,
+    inferred_runner_id: Option<&str>,
+    readiness: Option<&homeboy::core::parsed_command_preflight::LabReadinessSnapshot>,
+) -> bool {
+    placement == homeboy::cli_surface::Placement::Lab
+        && inferred_runner_id.is_none()
+        && matches!(
+            command,
+            Commands::AgentTask(crate::commands::agent_task::AgentTaskArgs {
+                command: crate::commands::agent_task::AgentTaskCommand::Fanout(_),
+            })
+        )
+        && readiness
+            .is_some_and(homeboy::core::parsed_command_preflight::lab_readiness_awaits_admission)
+}
+
 fn split_placement_lab_runner_unavailable_error(
     command: &Commands,
     placement: homeboy::cli_surface::Placement,

@@ -14,7 +14,17 @@ Foreground `runner exec` reports queued admission changes on stderr, with a hear
 
 Use `runner exec --no-wait <runner> -- <command>` to refuse a queue wait, or `--max-queue-wait 45s` to bound it separately from command execution time. A refusal returns resource exit code 20 with the admission reason and blocker; if already submitted, cancellation is requested and its response is retained in the error. The default remains an unbounded admission wait. Workspace preparation and transport operations retain their own timeouts.
 
-Pressure JSON retains the existing numeric fields and adds `units`: PSI fields are hundredths of percent, and `observed_load_per_cpu` is five-minute load per logical CPU in ten-thousandths (10000 = 1.0), not milli-load. Status reapplies the configured exec pressure thresholds to its observation.
+Pressure JSON includes `units`: PSI readings are hundredths of a percent and
+`observed_load_per_cpu` is five-minute load per logical CPU in ten-thousandths
+(10000 = 1.0). When `load_fallback` is true, the `cpu` slot holds load rather
+than CPU PSI. `runner status` reapplies the configured exec limits and reports
+them under `admission_summary.pressure.pressure_thresholds`. Threshold JSON also
+includes `units`: CPU, IO, and memory limits are whole percentages, and
+`load_per_cpu` is a percentage of 1.0 load per logical CPU (100 = 1.0). Runner
+settings continue to store just the numeric limits.
+
+`agent-task status --human` shows readings and limits as percentages or load
+per CPU and identifies readings over their limits when waiting on pressure.
 
 `runner` manages durable execution backends. SSH runners are a capability on a `homeboy server` record, so the common Lab flow uses one ID for the machine and its runner. Local runners remain standalone because they describe this machine rather than an SSH server. Both storage shapes share the same runner capability contract: workspace root, settings, environment, secret references, resources, and policy.
 

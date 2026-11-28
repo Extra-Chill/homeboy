@@ -4,6 +4,19 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.504.0] - 2026-11-28
+
+### Added
+- add workflow-callable batch landing
+
+### Changed
+- make detached handoff a typed lifecycle transition
+
+### Fixed
+- make admission pressure units explicit
+- recognize detached Cook roots by their typed handoff
+- run monorepo sub-component gates from the repository root
+
 ## [0.503.0] - 2026-11-28
 
 ### Changed
