@@ -5277,9 +5277,19 @@ pub(crate) fn cook_failure_context_with_probe_policy(
         .as_ref()
         .and_then(|record| record.metadata.get("cook_continuation_admission"))
         .cloned();
+    let post_agent_failure = record
+        .as_ref()
+        .filter(|record| record.has_cook_agent_progress())
+        .and_then(|record| {
+            record
+                .metadata
+                .get("transport_follow_up_failure")
+                .or_else(|| record.metadata.get("pre_execution_failure"))
+        });
     let controller_diagnostic = record
         .as_ref()
         .and_then(|record| record.metadata.get("cook_controller_failure"))
+        .or(post_agent_failure)
         .cloned();
     let live_reserve_failure = record
         .as_ref()
@@ -5576,6 +5586,7 @@ pub(crate) fn cook_failure_context_with_probe_policy(
                 agent_incomplete_reason(lifecycle_store, record_run_id).as_deref(),
                 adoptable_candidate_ref.as_deref(),
                 delivered_candidate,
+                post_agent_failure.and_then(|failure| failure["message"].as_str()),
                 no_progress.as_ref(),
                 record.as_ref().and_then(lab_handoff_runtime_recovery),
                 record
@@ -6266,6 +6277,7 @@ fn cook_recovery_actions(
         None,
         DeliveredCandidateFacts::default(),
         None,
+        None,
         lab_runtime_recovery,
         None,
     )
@@ -6291,6 +6303,7 @@ fn cook_recovery_actions_with_prefix(
     agent_incomplete_reason: Option<&str>,
     adoptable_candidate_ref: Option<&str>,
     delivered_candidate: DeliveredCandidateFacts,
+    post_agent_failure: Option<&str>,
     no_progress: Option<&super::cook_recovery::CookRecoveryNoProgress>,
     lab_runtime_recovery: Option<agent_task_lifecycle::AgentTaskLabRuntimeRecovery>,
     prefix: Option<String>,
@@ -6320,6 +6333,7 @@ fn cook_recovery_actions_with_prefix(
             applied_gate_failure: delivered_candidate.applied_gate_failure,
             regate_ready: delivered_candidate.regate_ready,
             verified_unpublished: delivered_candidate.verified_unpublished,
+            post_agent_failure,
             no_progress,
         });
     if !recovery_legal {

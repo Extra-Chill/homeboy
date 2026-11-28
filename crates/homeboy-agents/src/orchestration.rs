@@ -4759,8 +4759,12 @@ fn phase(record: &AgentTaskRunRecord) -> Option<String> {
         RunExecutionState::Failed | RunExecutionState::PartialFailure
     ) {
         return Some(
-            if record.metadata["pre_execution_failure"].is_object() {
+            if record.metadata["pre_execution_failure"].is_object()
+                && !record.has_cook_agent_progress()
+            {
                 "pre_execution_failure"
+            } else if crate::agent_task_lifecycle::CookRunState::of(record).recoverable {
+                "candidate_recoverable"
             } else {
                 "failed"
             }
@@ -5008,8 +5012,13 @@ fn blocker(
     if let Some(blocker) = delivery.and_then(|delivery| delivery.blocker.as_ref()) {
         return Some(delivery_blocker(blocker));
     }
-    // Diagnose prefers the durable pre-execution cause over controller history.
-    if let Some(failure) = record.metadata.get("pre_execution_failure") {
+    // Retain the original failure message even when agent evidence disproves
+    // a legacy pre-execution classification.
+    if let Some(failure) = record
+        .metadata
+        .get("transport_follow_up_failure")
+        .or_else(|| record.metadata.get("pre_execution_failure"))
+    {
         if let Some(message) = failure["message"]
             .as_str()
             .filter(|message| !message.trim().is_empty())
@@ -7241,7 +7250,9 @@ mod tests {
 
     #[test]
     fn terminal_staging_failure_overrides_in_flight_progress() {
-        let mut record = record(AGENT_TASK_RUN);
+        let mut record =
+            AgentTaskRunRecord::new_queued(AGENT_TASK_RUN, "plan", "/plan", "2026-01-01T00:00:00Z");
+        let mut active = record.clone();
         record.set_state_for_test(RunExecutionState::Failed);
         record.metadata["phase"] = json!("in_flight");
         record.metadata["cook_progress"] = json!({"phase": "in_flight"});
@@ -7258,7 +7269,6 @@ mod tests {
         assert_eq!(blocker.code.as_deref(), Some("checkpoint.stage_intent"));
         assert_eq!(blocker.message, "checkpoint.stage_intent failed closed");
 
-        let mut active = self::record(AGENT_TASK_RUN);
         active.set_state_for_test(RunExecutionState::Running);
         active.metadata["cook_progress"] = json!({"phase": "in_flight"});
         let resource = project_record(&active, None, None).expect("project staging attempt");

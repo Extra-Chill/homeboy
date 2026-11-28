@@ -200,6 +200,8 @@ pub(crate) struct CookRecoveryInputs<'a> {
     pub continuation_refusal: Option<&'a str>,
     /// Authoritative observation has no provider outcome to continue.
     pub provider_outcome_missing: bool,
+    /// A dispatch or continuation error recorded after the agent ran.
+    pub post_agent_failure: Option<&'a str>,
     /// The attempt whose recorded review form is consulted below.
     pub run_id: &'a str,
     /// `incomplete_reason` of a recorded review form that declares the task
@@ -367,6 +369,20 @@ format!(
     // candidate. Publication validates and uses its immutable candidate commit.
     if inputs.exact_checkpoint_candidate_mismatch && inputs.retry_admitted {
         return CookRecoveryStep::ForkReplacement;
+    }
+    if let Some(blocker) = inputs.post_agent_failure {
+        if regate_failed_candidate {
+            return CookRecoveryStep::Regate;
+        }
+        if !status.as_ref().is_some_and(status_is_settled)
+            && (inputs.provider_outcome_missing || inputs.continuation_refusal.is_some())
+        {
+            return CookRecoveryStep::none(format!(
+                "The agent ran, but recovery cannot continue its candidate: {}. Original blocker: {blocker}. Inspect the retained work with `homeboy agent-task diagnose {}`.",
+                inputs.continuation_refusal.unwrap_or("no durable provider outcome is available"),
+                inputs.run_id
+            ));
+        }
     }
     if recoverable && inputs.continuation_completed {
         if regate_failed_candidate {
