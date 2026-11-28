@@ -876,9 +876,8 @@ pub(crate) fn controller_upgrade_admission_for_records(
     let mut invalid_handoff_parents = BTreeSet::new();
     for record in &records {
         if let Some(attempt) = record
-            .metadata
-            .pointer("/detached_cook_handoff/attempt_run_id")
-            .and_then(serde_json::Value::as_str)
+            .detached_handoff()
+            .and_then(|handoff| handoff.attempt_run_id.as_deref())
         {
             let linked_attempt = records.iter().find(|candidate| candidate.run_id == attempt);
             let belongs_to_parent = linked_attempt
@@ -1063,14 +1062,16 @@ impl ControllerUpgradeAdmissionProvider for AgentTaskControllerUpgradeAdmissionP
             .iter()
             .flat_map(|record| {
                 [
-                    record.metadata.get("cook_id"),
                     record
                         .metadata
-                        .pointer("/detached_cook_handoff/attempt_run_id"),
+                        .get("cook_id")
+                        .and_then(serde_json::Value::as_str),
+                    record
+                        .detached_handoff()
+                        .and_then(|handoff| handoff.attempt_run_id.as_deref()),
                 ]
                 .into_iter()
                 .flatten()
-                .filter_map(serde_json::Value::as_str)
                 .map(str::to_owned)
             })
             .collect::<BTreeSet<_>>();

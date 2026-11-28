@@ -190,7 +190,6 @@ decisional cook_workspace_identity
 decisional cook_workspace_identity_predecessor
 decisional current_phase
 decisional dependency_rebase
-decisional detached_cook_handoff
 decisional detached_cook_handoff_cancellation
 decisional execution_placement_decision
 decisional execution_placement_inherited

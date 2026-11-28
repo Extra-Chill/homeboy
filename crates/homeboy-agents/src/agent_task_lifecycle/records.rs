@@ -235,6 +235,8 @@ pub struct AgentTaskRunRecord {
     /// Custody is local to this execution; older rows have no recorded custody.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     execution_custody: Option<ExecutionCustody>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    detached_handoff: Option<DetachedHandoff>,
     /// Controller-owned progress for an externally prepared candidate being
     /// verified against this durable cook run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -689,6 +691,7 @@ impl AgentTaskRunRecord {
             lifecycle: RunLifecycleRecord::with_execution_state(RunExecutionState::Queued),
             lab_handoff: None,
             execution_custody: None,
+            detached_handoff: None,
             candidate_adoption: None,
             adoption_run_id: None,
             acceptance: None,
@@ -956,6 +959,29 @@ impl AgentTaskRunRecord {
 
     pub fn execution_supervisor(&self) -> Option<&ExecutionSupervisor> {
         self.execution_custody.as_ref()?.supervisor.as_ref()
+    }
+
+    pub fn detached_handoff(&self) -> Option<&DetachedHandoff> {
+        self.detached_handoff.as_ref()
+    }
+
+    pub fn detached_admission(&self) -> Option<&DetachedAdmission> {
+        self.detached_handoff().map(|handoff| &handoff.admission)
+    }
+
+    pub(crate) fn set_detached_handoff(&mut self, handoff: Option<DetachedHandoff>) {
+        self.detached_handoff = handoff;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn detached_handoff_for_test(&mut self) -> &mut DetachedHandoff {
+        self.detached_handoff
+            .get_or_insert_with(|| DetachedHandoff::new(DetachedAdmission::PreSupervisor))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_detached_handoff_for_test(&mut self, handoff: Option<DetachedHandoff>) {
+        self.set_detached_handoff(handoff);
     }
 
     pub(crate) fn execution_custody(&self) -> Option<&ExecutionCustody> {

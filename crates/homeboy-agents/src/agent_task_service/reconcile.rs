@@ -1079,11 +1079,8 @@ mod tests {
                 let metadata = record.metadata.as_object_mut().expect("metadata");
                 metadata.remove("runner_pid");
                 metadata.remove("runner_process_start_identity");
-                record.metadata["detached_cook_handoff"] = serde_json::json!({
-                    "cook_id": run_id,
-                    "state": "pending",
-                    "admission_state": "unmaterialized",
-                });
+                record.detached_handoff_for_test().admission =
+                    agent_task_lifecycle::DetachedAdmission::Unmaterialized;
                 record.metadata["unmaterialized_cook_admission"] =
                     serde_json::json!({ "state": "queued" });
                 record.metadata["execution_scheduling"] =
@@ -1116,8 +1113,8 @@ mod tests {
             )
             .expect("persist detached admission");
             agent_task_lifecycle::rewrite_record_for_test(cook_id, |record| {
-                record.metadata["detached_cook_handoff"]["admission_deadline_at"] =
-                    serde_json::json!("2000-01-01T00:00:00+00:00");
+                record.detached_handoff_for_test().deadline =
+                    Some("2000-01-01T00:00:00+00:00".parse().unwrap());
             })
             .expect("expire admission lease");
             let record = agent_task_lifecycle::exact_record(cook_id).expect("record");
@@ -1832,63 +1829,38 @@ mod tests {
                 homeboy_lifecycle_contract::RunExecutionState::Queued
             );
             assert_eq!(
-                parent.metadata["detached_cook_handoff"]["admission_state"],
-                "pre_supervisor"
+                parent.detached_admission(),
+                Some(&agent_task_lifecycle::DetachedAdmission::PreSupervisor)
             );
         });
     }
 
     #[test]
-    fn expired_unattached_and_legacy_detached_admissions_terminalize() {
+    fn expired_unattached_detached_admission_terminalizes() {
         with_isolated_home(|_| {
-            for (cook_id, legacy) in [
-                ("expired-pre-supervisor", false),
-                ("expired-legacy-pending", true),
-            ] {
-                agent_task_lifecycle::record_detached_cook_handoff_parent_in_store(
-                    &test_lifecycle_store(),
-                    cook_id,
-                )
-                .expect("persist detached admission");
-                agent_task_lifecycle::rewrite_record_for_test(cook_id, |record| {
-                    // The writer is gone; only the lease decides.
-                    record.metadata["detached_cook_handoff"]
-                        .as_object_mut()
-                        .expect("handoff metadata")
-                        .remove("launcher_pid");
-                    if legacy {
-                        record.metadata["detached_cook_handoff"]
-                            .as_object_mut()
-                            .expect("handoff metadata")
-                            .remove("admission_state");
-                        record.submitted_at = "2000-01-01T00:00:00+00:00".to_string();
-                        record.metadata["detached_cook_handoff"]
-                            .as_object_mut()
-                            .expect("handoff metadata")
-                            .remove("admission_deadline_at");
-                    } else {
-                        record.metadata["detached_cook_handoff"]["admission_deadline_at"] =
-                            serde_json::json!("2000-01-01T00:00:00+00:00");
-                    }
-                })
-                .expect("expire admission lease");
-            }
-
-            let report = reconcile_stale_active_runs(false).expect("reconcile expired admissions");
-
-            assert_eq!(report.reconciled, 2, "{report:#?}");
-            for cook_id in ["expired-pre-supervisor", "expired-legacy-pending"] {
-                let parent =
-                    agent_task_lifecycle::reconcile_status(cook_id).expect("read terminal parent");
-                assert_eq!(
-                    parent.state(),
-                    homeboy_lifecycle_contract::RunExecutionState::Failed
-                );
-                assert_eq!(
-                    parent.metadata["detached_cook_handoff"]["admission_state"],
-                    "failed"
-                );
-            }
+            let cook_id = "expired-pre-supervisor";
+            agent_task_lifecycle::record_detached_cook_handoff_parent_in_store(
+                &test_lifecycle_store(),
+                cook_id,
+            )
+            .unwrap();
+            agent_task_lifecycle::rewrite_record_for_test(cook_id, |record| {
+                let handoff = record.detached_handoff_for_test();
+                handoff.launcher = None;
+                handoff.deadline = Some("2000-01-01T00:00:00Z".parse().unwrap());
+            })
+            .unwrap();
+            let report = reconcile_stale_active_runs(false).unwrap();
+            assert_eq!(report.reconciled, 1, "{report:#?}");
+            let parent = agent_task_lifecycle::reconcile_status(cook_id).unwrap();
+            assert_eq!(
+                parent.state(),
+                homeboy_lifecycle_contract::RunExecutionState::Failed
+            );
+            assert!(matches!(
+                parent.detached_admission(),
+                Some(agent_task_lifecycle::DetachedAdmission::Failed { .. })
+            ));
         });
     }
 
@@ -1918,8 +1890,8 @@ mod tests {
             )
             .expect("attach supervisor");
             agent_task_lifecycle::rewrite_record_for_test(cook_id, |record| {
-                record.metadata["detached_cook_handoff"]["admission_deadline_at"] =
-                    serde_json::json!("2000-01-01T00:00:00+00:00");
+                record.detached_handoff_for_test().deadline =
+                    Some("2000-01-01T00:00:00+00:00".parse().unwrap());
             })
             .expect("expire old admission lease");
 
@@ -1929,8 +1901,8 @@ mod tests {
             assert_eq!(
                 agent_task_lifecycle::reconcile_status(cook_id)
                     .expect("read protected parent")
-                    .metadata["detached_cook_handoff"]["admission_state"],
-                "supervising"
+                    .detached_admission(),
+                Some(&agent_task_lifecycle::DetachedAdmission::Supervising)
             );
         });
     }

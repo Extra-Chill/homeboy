@@ -201,7 +201,9 @@ fn placement_update_availability(
     if record.metadata["provider_executions"]
         .as_array()
         .is_some_and(|executions| !executions.is_empty())
-        || record.metadata["detached_cook_handoff"]["materializing_attempt_run_id"].is_string()
+        || record
+            .detached_handoff()
+            .is_some_and(|handoff| handoff.materializing_attempt_run_id.is_some())
     {
         return unavailable("execution ownership has crossed the placement-update safety boundary");
     }
@@ -270,8 +272,8 @@ fn resume_availability(
     }
     if super::has_pending_detached_cook_handoff(record)
         && matches!(
-            record.metadata["detached_cook_handoff"]["admission_state"].as_str(),
-            Some("pre_supervisor") | None
+            record.detached_admission(),
+            Some(super::DetachedAdmission::PreSupervisor | super::DetachedAdmission::StepAdmitted)
         )
     {
         return unavailable(

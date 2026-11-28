@@ -27,7 +27,12 @@ pub const MAX_RUN_PAGE_LIMIT: i64 = 1000;
 /// answer. A wrong answer is worse than a loud one.
 pub const MAX_EXHAUSTIVE_RUN_ROWS: i64 = 100_000;
 
-const ACTIVE_TASK_SCOPE_QUERY: &str = r#"
+// Each branch names a predicate shared by the existing and fresh partial
+// indexes. A single OR with a subset of the old predicates does not imply
+// the old index predicate to SQLite's query planner.
+macro_rules! active_task_scope_branch {
+    ($predicate:literal) => {
+        concat!(r#"
     SELECT id,
            COALESCE(
                json_extract(metadata_json, '$.agent_task_run.metadata.caller_workspace.repository'),
@@ -41,12 +46,21 @@ const ACTIVE_TASK_SCOPE_QUERY: &str = r#"
     WHERE kind = 'agent-task'
       AND json_extract(metadata_json, '$.agent_task_run.state') IN ('queued', 'running')
       AND json_extract(metadata_json, '$.agent_task_run.metadata.client_context.caller_context') = ?1
-      AND (json_type(metadata_json, '$.agent_task_run.metadata.caller_workspace') IS NOT NULL
-           OR json_type(metadata_json, '$.agent_task_run.metadata.detached_cook_handoff') = 'object'
-           OR json_type(metadata_json, '$.agent_task_run.metadata.unmaterialized_cook_admission') = 'object'
-           OR json_type(metadata_json, '$.agent_task_run.metadata.cook_id') = 'text')
-    LIMIT 33
-"#;
+      AND "#, $predicate)
+    };
+}
+
+const ACTIVE_TASK_SCOPE_QUERY: &str = concat!(
+    active_task_scope_branch!("json_type(metadata_json, '$.agent_task_run.metadata.caller_workspace') IS NOT NULL"),
+    " UNION ALL ",
+    active_task_scope_branch!("json_type(metadata_json, '$.agent_task_run.metadata.unmaterialized_cook_admission') = 'object'
+        AND json_type(metadata_json, '$.agent_task_run.metadata.caller_workspace') IS NULL"),
+    " UNION ALL ",
+    active_task_scope_branch!("json_type(metadata_json, '$.agent_task_run.metadata.cook_id') = 'text'
+        AND json_type(metadata_json, '$.agent_task_run.metadata.caller_workspace') IS NULL
+        AND json_type(metadata_json, '$.agent_task_run.metadata.unmaterialized_cook_admission') IS NOT 'object'"),
+    " LIMIT 33",
+);
 
 /// Whether any live agent-task record holds an unmaterialized Cook admission.
 ///
@@ -2943,14 +2957,10 @@ mod tests {
                 serde_json::json!(["owner"])
             );
             let mut pending_cook = scoped_run("pending-cook", "caller", "queued", None);
-            let metadata = pending_cook.metadata_json["agent_task_run"]["metadata"]
-                .as_object_mut()
-                .unwrap();
-            metadata.remove("caller_workspace");
-            metadata.insert(
-                "detached_cook_handoff".into(),
-                serde_json::json!({"state": "pending"}),
-            );
+            // A detached root publishes a caller workspace slot even while its
+            // checkout is not known, so its active scope is reported as pending.
+            pending_cook.metadata_json["agent_task_run"]["metadata"]["caller_workspace"] =
+                serde_json::Value::Null;
             store.upsert_imported_run(&pending_cook).unwrap();
             assert_eq!(
                 store.active_task_scope("caller").unwrap()["pending_run_ids"],

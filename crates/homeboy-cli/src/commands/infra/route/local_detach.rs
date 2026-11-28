@@ -436,9 +436,10 @@ fn intercept_local_detached_cook_once(
         store
             .read_record_bounded(&cook_id)
             .map(|record| {
-                let handoff = &record.metadata["detached_cook_handoff"];
-                handoff["admission_state"] == "supervising"
-                    && handoff["supervisor_job_id"] == job_id.as_str()
+                record.detached_handoff().is_some_and(|handoff| {
+                    handoff.admission == agent_task_lifecycle::DetachedAdmission::Supervising
+                        && handoff.supervisor_job_id.as_deref() == Some(job_id.as_str())
+                })
             })
             .unwrap_or(false)
     })?;
@@ -595,9 +596,10 @@ fn step_log_path(job_id: &str) -> PathBuf {
 }
 
 fn bound_child_pid(cook_id: &str) -> Option<u32> {
-    agent_task_lifecycle::exact_record(cook_id).ok()?.metadata["detached_cook_handoff"]["child_pid"]
-        .as_u64()
-        .and_then(|pid| u32::try_from(pid).ok())
+    agent_task_lifecycle::exact_record(cook_id)
+        .ok()?
+        .detached_handoff()?
+        .child_pid()
 }
 
 /// Stream the step's log until the step ends, returning the child's exit code.
@@ -1021,16 +1023,16 @@ fn durable_run_id_for_cook(cook_id: &str, supervisor_job_id: Option<&str>) -> Op
     let parent = agent_task_lifecycle::exact_record(cook_id).ok();
     let handoff = parent
         .as_ref()
-        .map(|record| &record.metadata["detached_cook_handoff"]);
+        .and_then(agent_task_lifecycle::AgentTaskRunRecord::detached_handoff);
     let run_id = agent_task_lifecycle::cook_index(cook_id)
         .ok()
         .map(|index| index.latest_run_id)
-        .or_else(|| handoff.and_then(|value| value["attempt_run_id"].as_str().map(str::to_string)))
         .or_else(|| {
-            handoff.and_then(|value| {
-                value["materializing_attempt_run_id"]
-                    .as_str()
-                    .map(str::to_string)
+            handoff.and_then(|handoff| {
+                handoff
+                    .attempt_run_id
+                    .clone()
+                    .or_else(|| handoff.materializing_attempt_run_id.clone())
             })
         })?;
     if run_id.trim().is_empty() {
@@ -1042,7 +1044,8 @@ fn durable_run_id_for_cook(cook_id: &str, supervisor_job_id: Option<&str>) -> Op
             record
                 .execution_supervisor()
                 .is_some_and(|supervisor| supervisor.job_id() == job_id)
-                || handoff.is_some_and(|value| value["supervisor_job_id"] == job_id)
+                || handoff
+                    .is_some_and(|handoff| handoff.supervisor_job_id.as_deref() == Some(job_id))
         })
         .then_some(run_id)
 }
@@ -1609,16 +1612,19 @@ mod tests {
                 homeboy_lifecycle_contract::RunExecutionState::Queued
             );
             assert_eq!(
-                agent_task_lifecycle::CookAdmissionPhase::of(&parent)
-                    .map(agent_task_lifecycle::CookAdmissionPhase::handoff_label),
+                parent
+                    .detached_admission()
+                    .map(agent_task_lifecycle::DetachedAdmission::handoff_label),
                 Some("pending")
             );
             assert_eq!(
-                parent.metadata["detached_cook_handoff"]["admission_state"],
-                "pre_supervisor"
+                parent.detached_admission(),
+                Some(&agent_task_lifecycle::DetachedAdmission::PreSupervisor)
             );
-            assert!(parent.metadata["detached_cook_handoff"]["launcher_id"]
-                .as_str()
+            assert!(parent
+                .detached_handoff()
+                .unwrap()
+                .launcher_id()
                 .is_some_and(|id| !id.is_empty()));
 
             drop(first);
@@ -1628,10 +1634,7 @@ mod tests {
                 parent.state(),
                 homeboy_lifecycle_contract::RunExecutionState::Failed
             );
-            assert_eq!(
-                parent.metadata["detached_cook_handoff"]["admission_state"],
-                "failed"
-            );
+            assert_eq!(parent.detached_admission().unwrap().label(), "failed");
         });
     }
 
@@ -1651,8 +1654,9 @@ mod tests {
 
             assert_eq!(status.run_id, "cook-pending");
             assert_eq!(
-                agent_task_lifecycle::CookAdmissionPhase::of(&status)
-                    .map(agent_task_lifecycle::CookAdmissionPhase::handoff_label),
+                status
+                    .detached_admission()
+                    .map(agent_task_lifecycle::DetachedAdmission::handoff_label),
                 Some("pending")
             );
             assert_eq!(logs.run.as_str(), "cook-pending");
@@ -1661,52 +1665,6 @@ mod tests {
                     .expect("pending handoff cancel command resolves")
                     .run_id,
                 "cook-pending"
-            );
-        });
-    }
-
-    #[test]
-    fn handoff_admission_transitions_from_parent_to_child_to_supervisor() {
-        crate::test_support::with_isolated_home(|_| {
-            let cook_id = "cook-admission-transitions";
-            let parent = agent_task_lifecycle::record_detached_cook_handoff_parent_in_store(
-                &test_lifecycle_store(),
-                cook_id,
-            )
-            .expect("persist pre-supervisor parent");
-            assert_eq!(
-                parent.metadata["detached_cook_handoff"]["admission_state"],
-                "pre_supervisor"
-            );
-            let child = agent_task_lifecycle::record_detached_cook_handoff_child_in_store(
-                &test_lifecycle_store(),
-                cook_id,
-                1,
-                homeboy::core::process::ProcessStartIdentity::Macos {
-                    start_seconds: 1,
-                    start_microseconds: 1,
-                },
-            )
-            .expect("attach child identity");
-            assert_eq!(
-                child.metadata["detached_cook_handoff"]["admission_state"],
-                "child_attached"
-            );
-            agent_task_lifecycle::record_detached_cook_supervisor_in_store(
-                &test_lifecycle_store(),
-                cook_id,
-                "supervisor-1",
-            )
-            .expect("attach supervisor");
-            let supervised =
-                agent_task_lifecycle::exact_record(cook_id).expect("read supervised handoff");
-            assert_eq!(
-                supervised.metadata["detached_cook_handoff"]["admission_state"],
-                "supervising"
-            );
-            assert_eq!(
-                supervised.metadata["detached_cook_handoff"]["supervisor_job_id"],
-                "supervisor-1"
             );
         });
     }
@@ -1787,8 +1745,12 @@ mod tests {
                 homeboy_lifecycle_contract::RunExecutionState::Cancelled
             );
             assert_eq!(
-                cancelled.metadata["detached_cook_handoff"]["supervisor_job_id"],
-                "supervisor-pre-materialization"
+                cancelled
+                    .detached_handoff()
+                    .unwrap()
+                    .supervisor_job_id
+                    .as_deref(),
+                Some("supervisor-pre-materialization")
             );
             assert!(
                 cancelled
@@ -1829,7 +1791,7 @@ mod tests {
             let record = agent_task_lifecycle::exact_record(cook_id)
                 .expect("unrelated run remains readable");
             assert!(
-                record.metadata.get("detached_cook_handoff").is_none(),
+                record.detached_handoff().is_none(),
                 "collision must not overwrite unrelated metadata"
             );
         });
@@ -1870,16 +1832,18 @@ mod tests {
             let parent = agent_task_lifecycle::exact_record(cook_id)
                 .expect("read materialized handoff parent");
             assert_eq!(
-                agent_task_lifecycle::CookAdmissionPhase::of(&parent),
-                Some(agent_task_lifecycle::CookAdmissionPhase::Materialized)
+                parent.detached_admission(),
+                Some(&agent_task_lifecycle::DetachedAdmission::Materialized)
             );
             assert_eq!(
-                parent.metadata["detached_cook_handoff"]["attempt_run_id"],
-                attempt_id
+                parent.detached_handoff().unwrap().attempt_run_id.as_deref(),
+                Some(attempt_id)
             );
             assert_ne!(
-                parent.metadata["detached_cook_handoff"]["reason"],
-                "stale detached child exit observation"
+                parent
+                    .detached_admission()
+                    .and_then(agent_task_lifecycle::DetachedAdmission::reason),
+                Some("stale detached child exit observation")
             );
         });
     }
@@ -1929,8 +1893,8 @@ mod tests {
                 homeboy_lifecycle_contract::RunExecutionState::Succeeded
             );
             assert_eq!(
-                agent_task_lifecycle::CookAdmissionPhase::of(&parent),
-                Some(agent_task_lifecycle::CookAdmissionPhase::Materialized)
+                parent.detached_admission(),
+                Some(&agent_task_lifecycle::DetachedAdmission::Materialized)
             );
             assert!(
                 agent_task_lifecycle::cook_index_exists_in_store(

@@ -1413,10 +1413,8 @@ mod tests {
                 .unwrap();
             store
                 .mutate_record(cook_id, |record| {
-                    record.metadata["detached_cook_handoff"] = serde_json::json!({
-                        "state": "pending",
-                        "cook_id": cook_id,
-                    });
+                    record.detached_handoff_for_test().admission =
+                        agent_task_lifecycle::DetachedAdmission::PreSupervisor;
                     true
                 })
                 .unwrap();

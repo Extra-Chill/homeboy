@@ -518,8 +518,7 @@ mod tests {
             .unwrap();
             store
                 .mutate_record(cook_id, |record| {
-                    record.metadata["detached_cook_handoff"]["admission_state"] =
-                        serde_json::json!("failed");
+                    record.detached_handoff_for_test().admission = homeboy::agents::agent_task_lifecycle::DetachedAdmission::Failed { reason: String::new(), boundary: homeboy::agents::agent_task_lifecycle::DetachedFailureBoundary::Launch };
                     record.metadata["execution_step_failure"] = serde_json::json!({
                         "code": "internal.io_error",
                         "message": "admission inputs could not be read after upgrade",

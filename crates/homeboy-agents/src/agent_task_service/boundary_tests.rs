@@ -350,9 +350,14 @@ fn execution_step_concurrent_rearm_placement_and_cancel_fence_all_old_children()
                 );
                 assert!(store.read_cook_index(subject).is_err());
                 assert_eq!(
-                    store.read_record(subject).unwrap().metadata["detached_cook_handoff"]
-                        ["materializing_attempt_run_id"],
-                    reserved_child
+                    store
+                        .read_record(subject)
+                        .unwrap()
+                        .detached_handoff()
+                        .unwrap()
+                        .materializing_attempt_run_id
+                        .as_deref(),
+                    Some(reserved_child.as_str())
                 );
             } else {
                 execute_and_assert_one_initial_attempt(subject);

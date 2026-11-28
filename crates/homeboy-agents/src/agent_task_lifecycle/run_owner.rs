@@ -11,6 +11,22 @@ use uuid::Uuid;
 
 use super::{AgentTaskRunRecord, ExecutionStepProcess, ExecutionSupervisor};
 
+/// Durable identity of a local process, observed through `RunOwner`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProcessOwner {
+    pub pid: u32,
+    pub start_identity: Option<ProcessStartIdentity>,
+}
+
+impl ProcessOwner {
+    pub(crate) fn observed_owner(&self) -> RunOwner<'static> {
+        RunOwner::Process {
+            pid: self.pid,
+            start_identity: ProcessEvidence::StartIdentity(self.start_identity.clone()),
+        }
+    }
+}
+
 pub(crate) enum RunOwner<'a> {
     Process {
         pid: u32,
@@ -44,13 +60,6 @@ impl<'a> RunOwner<'a> {
         }
     }
 
-    pub(crate) fn identified_process(pid: u32, start_identity: ProcessStartIdentity) -> Self {
-        Self::Process {
-            pid,
-            start_identity: ProcessEvidence::StartIdentity(Some(start_identity)),
-        }
-    }
-
     /// Field names belong to the existing object's schema, not a role string.
     pub(crate) fn from_process_metadata(value: &Value, pid: &str, identity: &str) -> Option<Self> {
         Some(Self::Process {
@@ -59,10 +68,6 @@ impl<'a> RunOwner<'a> {
                 serde_json::from_value(value[identity].clone()).ok(),
             ),
         })
-    }
-
-    pub(crate) fn detached_child(value: &Value) -> Option<Self> {
-        Self::from_process_metadata(value, "child_pid", "child_start_identity")
     }
 
     fn has_start_identity(&self) -> bool {

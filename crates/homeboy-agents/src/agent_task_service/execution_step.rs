@@ -10,9 +10,7 @@ use homeboy_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::agent_task_lifecycle::{
-    AgentTaskLifecycleStore, AgentTaskRunRecord, CookAdmissionPhase,
-};
+use crate::agent_task_lifecycle::{AgentTaskLifecycleStore, AgentTaskRunRecord, DetachedAdmission};
 use crate::agent_task_scheduler::AgentTaskPlan;
 
 pub const EXECUTION_STEP_KIND: &str = "agent-task-execution-step";
@@ -132,7 +130,7 @@ impl ExecutionStepIntent {
                 == Some(self.intent_id.as_str())
             // A cancelled detached handoff parent is fenced.
             && !(record.state() == RunExecutionState::Cancelled
-                && record.metadata["detached_cook_handoff"]["cook_id"] == record.run_id.as_str())
+                && record.detached_handoff().is_some())
     }
 
     pub fn work_intent(&self) -> Result<WorkIntent> {
@@ -812,18 +810,19 @@ pub(super) fn consume_execution_terminal_in_store(
         if stored.metadata["execution_scheduling"]["current_intent_id"].as_str()
             != Some(&delivery.key)
             || (stored.state().is_terminal()
-                && CookAdmissionPhase::of(stored) != Some(CookAdmissionPhase::Materialized))
+                && stored.detached_admission() != Some(&DetachedAdmission::Materialized))
         {
             return None;
         }
         // Published admissions have transferred ownership to the reserved
         // attempt. Inspect it before permitting any pre-publication replay.
         let mut execution_record = stored.clone();
-        if let Some(child) = stored.metadata["detached_cook_handoff"]
-            ["materializing_attempt_run_id"]
-            .as_str()
-            .or_else(|| stored.metadata["detached_cook_handoff"]["attempt_run_id"].as_str())
-        {
+        if let Some(child) = stored.detached_handoff().and_then(|handoff| {
+            handoff
+                .materializing_attempt_run_id
+                .as_deref()
+                .or(handoff.attempt_run_id.as_deref())
+        }) {
             match store.record_exists(child).and_then(|exists| {
                 if exists {
                     store.read_record(child).map(Some)
@@ -862,7 +861,7 @@ pub(super) fn consume_execution_terminal_in_store(
             return None;
         }
         if !delivery.cancelled
-            && CookAdmissionPhase::of(stored) == Some(CookAdmissionPhase::Materialized)
+            && stored.detached_admission() == Some(&DetachedAdmission::Materialized)
         {
             // A published attempt already owns a deferral or its durable
             // terminal result. Never manufacture another initial admission.
@@ -1083,7 +1082,7 @@ pub(super) fn consume_execution_terminal_in_store(
     let record = store.read_record(subject)?;
     let cook_id = record.metadata["cook_id"]
         .as_str()
-        .or_else(|| record.metadata["detached_cook_handoff"]["cook_id"].as_str());
+        .or_else(|| record.detached_handoff().map(|_| record.run_id.as_str()));
     if let Some(cook_id) = cook_id {
         if let Err(error) = super::cook_driver::finish_cook_terminal(store, cook_id) {
             homeboy_core::log_status!(
