@@ -216,11 +216,13 @@ fn in_process_connect_authority_keeps_its_owned_tunnel_alive_through_admission_a
     let listener = TcpListener::bind("127.0.0.1:0").expect("daemon listener");
     let address = listener.local_addr().expect("daemon address");
     let daemon = std::thread::spawn(move || {
+        // Health counts no restart blockers; the describe snapshot still
+        // shows restart-safe work occupying capacity.
         serve_preflight_probe(&listener, "/health", PREFLIGHT_HEALTH);
         serve_preflight_probe(
             &listener,
             "/runner/describe",
-            &preflight_describe_body(0, false),
+            &preflight_describe_body(1, true),
         );
     });
     let tunnel = Arc::new(Mutex::new(None));
