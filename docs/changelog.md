@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.504.1] - 2026-11-28
+
+### Fixed
+- run owning crate tests for Rust fixture changes
+- retry transient Cook admission failures
+- prevent Cook recovery from deadlocking on retry
+- queue --placement lab cook-batch on a waiting Lab instead of refusing
+
 ## [0.504.0] - 2026-11-28
 
 ### Added
