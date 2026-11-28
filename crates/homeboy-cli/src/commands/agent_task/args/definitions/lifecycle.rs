@@ -45,7 +45,7 @@ pub struct PlacementUpdateArgs {
 #[cfg_attr(test, derive(Default))]
 #[derive(Args, Debug, Clone)]
 pub struct StatusArgs {
-    /// Durable run or Cook ID whose status to inspect.
+    /// Durable run ID, Cook ID, or published GitHub pull request URL.
     pub run_id: String,
     /// Include the complete lifecycle and eligibility report.
     #[arg(long)]

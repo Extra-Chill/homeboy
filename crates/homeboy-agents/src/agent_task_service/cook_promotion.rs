@@ -35,8 +35,8 @@ use crate::agent_task_promotion::{
     AgentTaskPromotionReport, AgentTaskPromotionRequest, AgentTaskPromotionStatus,
 };
 use crate::agent_task_review_dossier::{
-    resolve_review_profile, AgentTaskReviewAiAssistance, AgentTaskReviewDossier,
-    AgentTaskReviewEvidence, AgentTaskReviewOverride,
+    resolve_review_profile, AgentTaskReviewAiAssistance, AgentTaskReviewCookRun,
+    AgentTaskReviewDossier, AgentTaskReviewEvidence, AgentTaskReviewOverride,
 };
 use crate::agent_task_scheduler::AgentTaskAggregate;
 use homeboy_core::{Error, Result};
@@ -3991,6 +3991,10 @@ fn cook_review_dossier_with_stores_and_review_form(
         // provenance that changes how a reviewer should read the result.
         evidence,
         verified_commands,
+        cook_run: Some(AgentTaskReviewCookRun {
+            cook_id: options.identity.cook_id.clone(),
+            attempt_run_id: successful_run_id.to_string(),
+        }),
         failed_gate_output: promotion
             .deterministic_gates
             .iter()
