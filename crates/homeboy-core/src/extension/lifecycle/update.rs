@@ -13,7 +13,10 @@ use homeboy_core::git;
 use homeboy_core::paths;
 
 use super::install_sources::{install_linked_shared_assets, rename_dir, resolve_cloned_extension};
-use super::source::{dirty_path_from_status_line, is_generated_extension_metadata_path};
+use super::source::{
+    dirty_path_from_status_line, is_generated_extension_metadata_path, managed_snapshot_path,
+    managed_snapshot_source,
+};
 use super::{source_metadata, UpdateResult};
 use crate::extension::catalog::{is_extension_linked, load_extension};
 use homeboy_extension_contract::update_output::ExtensionSourceUpdate;
@@ -60,12 +63,19 @@ pub fn resolve_update_revisions(
         let Ok(dir) = paths::extension(id) else {
             continue;
         };
-        if is_extension_linked(id) || dir.join(".git").exists() {
+        let requested_ref = read_source_requested_ref(&dir);
+        // Release lines must select their checkout revision by version, not by
+        // the exact pin. Snapshots need source recovery instead of a lookup.
+        if is_extension_linked(id)
+            || dir.join(".git").exists()
+            || managed_snapshot_path(&dir).is_some()
+            || release_line_version(id, requested_ref.as_deref()).is_some()
+        {
             continue;
         }
         if let Ok(source) = source_metadata::resolve_source_url_read_only(id) {
             groups
-                .entry((source, read_source_requested_ref(&dir)))
+                .entry((source, requested_ref))
                 .or_default()
                 .push(id.clone());
         }
@@ -103,10 +113,10 @@ pub fn update(
         return Err(Error::extension_not_found(extension_id.to_string(), vec![]));
     }
 
-    // Linked extensions: resolve the symlink target and pull the source repo.
-    // The target may be a subdirectory of a larger repo (e.g. an extensions
-    // monorepo/<extension-id>), so we find the git root and pull from there.
-    if is_extension_linked(extension_id) {
+    let snapshot = managed_snapshot_path(&extension_dir);
+    // Linked development installs update their checkout in place. Managed
+    // snapshots instead use the same dirtiness gate as extracted installs.
+    if snapshot.is_none() && is_extension_linked(extension_id) {
         return update_linked_extension(extension_id, &extension_dir, force);
     }
 
@@ -125,6 +135,10 @@ pub fn update(
                 None,
             ));
         }
+    }
+
+    if let Some(snapshot) = snapshot {
+        return update_managed_snapshot(extension_id, &extension_dir, &snapshot);
     }
 
     let source = source_metadata::resolve_source_url(extension_id)?;
@@ -190,16 +204,17 @@ pub fn update(
     }
 
     let old_revision = super::read_source_metadata_value(&extension_dir, "revision");
+    let requested_ref = read_source_requested_ref(&extension_dir);
+    let release = resolve_extension_release(extension_id, &source_url, requested_ref.as_deref())?;
     let resolved;
     let remote_revision = if force {
         None
+    } else if let Some(release) = &release {
+        Some(release.commit.as_str())
     } else if let Some(revision) = remote_revision {
         revision
     } else {
-        resolved = git::remote_revision(
-            &source_url,
-            read_source_requested_ref(&extension_dir).as_deref(),
-        );
+        resolved = git::remote_revision(&source_url, requested_ref.as_deref());
         resolved.as_deref()
     };
     let unchanged = old_revision
@@ -207,7 +222,13 @@ pub fn update(
         .zip(remote_revision)
         .is_some_and(|(old, remote)| !old.is_empty() && remote.starts_with(old));
     if !unchanged {
-        update_extracted_extension(extension_id, &extension_dir, &source_url)?;
+        update_extracted_extension(
+            extension_id,
+            &extension_dir,
+            &source_url,
+            requested_ref.as_deref(),
+            release.as_ref().map(|release| release.commit.as_str()),
+        )?;
     }
     let new_revision = super::read_source_metadata_value(&extension_dir, "revision");
 
@@ -225,6 +246,118 @@ pub fn update(
             ..Default::default()
         },
         repaired_source_metadata: source_repair,
+    })
+}
+
+/// A stable `<id>-vX.Y.Z` pin selects that extension's release line on
+/// update. All other refs remain exact, including explicitly qualified branches.
+fn release_line_version(id: &str, requested_ref: Option<&str>) -> Option<semver::Version> {
+    let requested_ref = requested_ref?;
+    let tag = requested_ref
+        .strip_prefix("refs/tags/")
+        .unwrap_or(requested_ref);
+    let version = semver::Version::parse(tag.strip_prefix(&format!("{id}-v"))?).ok()?;
+    (version.pre.is_empty() && version.build.is_empty()).then_some(version)
+}
+
+fn resolve_extension_release(
+    id: &str,
+    url: &str,
+    requested_ref: Option<&str>,
+) -> Result<Option<git::RemoteReleaseCoordinate>> {
+    let Some(pinned) = release_line_version(id, requested_ref) else {
+        return Ok(None);
+    };
+    if let Some(branch) = requested_ref.filter(|name| !name.starts_with("refs/tags/")) {
+        // Clone prefers a branch over a tag with the same short name.
+        if git::remote_revision(url, Some(&format!("refs/heads/{branch}"))).is_some() {
+            return Ok(None);
+        }
+    }
+    let latest =
+        git::latest_remote_extension_release(url, id, super::EXTENSION_SOURCE_PREPARE_TIMEOUT)?;
+    Ok(latest.filter(|release| {
+        semver::Version::parse(&release.version).is_ok_and(|version| version >= pinned)
+    }))
+}
+
+fn update_managed_snapshot(
+    id: &str,
+    extension_dir: &Path,
+    snapshot: &Path,
+) -> Result<UpdateResult> {
+    let manifest = load_extension(id)?;
+    let recorded_url = super::read_source_url(extension_dir);
+    let requested_ref = read_source_requested_ref(extension_dir);
+    let is_origin =
+        |url: &str| super::is_git_url(url) && managed_snapshot_source(Path::new(url)).is_none();
+    let origin = recorded_url
+        .as_deref()
+        .into_iter()
+        .chain(manifest.source_url.as_deref())
+        .map(str::trim)
+        .find(|url| is_origin(url))
+        .map(str::to_owned)
+        .or_else(|| {
+            let root = PathBuf::from(git::get_git_root(&snapshot.to_string_lossy()).ok()?);
+            // Do not mistake an ancestor of the Homeboy config for the source.
+            managed_snapshot_source(&root)?;
+            git::remote_origin_url(&root).filter(|url| is_origin(url))
+        });
+    let Some(url) = origin else {
+        let ref_arg = requested_ref.as_deref().map_or(String::new(), |reference| {
+            format!(
+                " --ref {}",
+                homeboy_engine_primitives::shell::shell_arg(reference)
+            )
+        });
+        return Err(Error::validation_invalid_argument(
+            "extension_id",
+            format!("Extension '{id}' cannot update: {} is a managed local snapshot with no recoverable Git origin.", snapshot.display()),
+            Some(id.to_owned()),
+            None,
+        )
+        .with_hint(format!("Reinstall from the original Git URL: homeboy extension install <git-url> --id {id} --replace{ref_arg}")));
+    };
+
+    // Older snapshots sometimes lost the requested ref. Use the installed
+    // version to recover its release line when that line exists on the origin.
+    let inferred_ref = format!("{id}-v{}", manifest.version);
+    let release =
+        resolve_extension_release(id, &url, requested_ref.as_deref().or(Some(&inferred_ref)))?;
+    let requested_ref = requested_ref
+        .as_deref()
+        .or(release.as_ref().map(|_| inferred_ref.as_str()));
+    let old_revision = super::read_source_revision(id);
+    update_extracted_extension(
+        id,
+        extension_dir,
+        &url,
+        requested_ref,
+        release.as_ref().map(|release| release.commit.as_str()),
+    )?;
+    Ok(UpdateResult {
+        extension_id: id.to_owned(),
+        path: extension_dir.to_owned(),
+        url: url.clone(),
+        linked: false,
+        source_path: None,
+        git_root: None,
+        source_update: ExtensionSourceUpdate {
+            old_source_revision: old_revision,
+            new_source_revision: super::read_source_revision(id),
+            ..Default::default()
+        },
+        repaired_source_metadata: Some(
+            homeboy_extension_contract::source_metadata_repair::SourceMetadataRepair {
+                repair_command: format!(
+                    "homeboy extension install {} --id {id} --replace",
+                    homeboy_engine_primitives::shell::shell_arg(&url)
+                ),
+                source_url: url,
+                reason: "replaced managed local snapshot with a Git-backed install".to_owned(),
+            },
+        ),
     })
 }
 
@@ -333,6 +466,8 @@ fn update_extracted_extension(
     extension_id: &str,
     extension_dir: &Path,
     source_url: &str,
+    requested_ref: Option<&str>,
+    release_revision: Option<&str>,
 ) -> Result<()> {
     let extensions_dir = paths::extensions()?;
     let clone_dir = extensions_dir.join(format!(".update-clone-tmp-{}", extension_id));
@@ -340,21 +475,25 @@ fn update_extracted_extension(
     let backup_dir = extensions_dir.join(format!(".update-backup-tmp-{}", extension_id));
 
     for stale in [&clone_dir, &staged_dir, &backup_dir] {
-        if stale.exists() {
-            std::fs::remove_dir_all(stale).map_err(|e| {
-                Error::internal_io(
-                    e.to_string(),
-                    Some("clean stale extension update dir".to_string()),
-                )
-            })?;
-        }
+        let removed = if stale.is_symlink() {
+            std::fs::remove_file(stale)
+        } else if stale.exists() {
+            std::fs::remove_dir_all(stale)
+        } else {
+            continue;
+        };
+        removed.map_err(|e| {
+            Error::internal_io(
+                e.to_string(),
+                Some("clean stale extension update dir".to_string()),
+            )
+        })?;
     }
 
-    let requested_ref = read_source_requested_ref(extension_dir);
     if let Err(err) = super::sparse_clone::clone_extension(
         source_url,
         &clone_dir,
-        requested_ref.as_deref(),
+        release_revision.or(requested_ref),
         extension_id,
     ) {
         if clone_dir.exists() {
@@ -371,7 +510,7 @@ fn update_extracted_extension(
     result?;
 
     write_source_metadata(&staged_dir, source_url, source_revision.clone());
-    write_requested_source_ref(&staged_dir, requested_ref.as_deref());
+    write_requested_source_ref(&staged_dir, requested_ref);
 
     rename_dir(extension_dir, &backup_dir)?;
     if let Err(err) = rename_dir(&staged_dir, extension_dir) {
@@ -398,9 +537,12 @@ fn update_extracted_extension(
         return Err(err);
     }
 
-    if backup_dir.exists() {
+    if backup_dir.is_symlink() {
+        let _ = std::fs::remove_file(&backup_dir);
+    } else if backup_dir.exists() {
         let _ = std::fs::remove_dir_all(&backup_dir);
     }
+    super::source::clear_linked_source_metadata(extension_dir);
 
     Ok(())
 }

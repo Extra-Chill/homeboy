@@ -35,6 +35,9 @@ pub fn update_all(
         };
         if homeboy_core::extension::catalog::is_extension_linked_in_root(config_root, id) {
             let path = homeboy_core::paths::extension_in_root(config_root, id);
+            if super::source::managed_snapshot_path(&path).is_some() {
+                continue;
+            }
             if let Ok(source) = std::fs::canonicalize(path) {
                 if let Ok(root) = homeboy_core::git::get_git_root(&source.to_string_lossy()) {
                     linked_groups.entry(root).or_default().push(id.clone());

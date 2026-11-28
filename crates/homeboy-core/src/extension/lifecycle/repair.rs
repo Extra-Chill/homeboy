@@ -123,6 +123,7 @@ fn replace_from_checkout(
         return Err(error);
     }
     remove_existing_install(&backup_dir)?;
+    super::source::clear_linked_source_metadata(&extension_dir);
     let manifest_path = paths::extension_manifest(extension_id)?;
 
     Ok(ReplaceResult {
