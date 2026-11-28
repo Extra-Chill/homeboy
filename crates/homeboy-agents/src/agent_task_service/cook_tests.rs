@@ -6052,7 +6052,10 @@ fn control_plane_recover_retries_pre_execution_failure() {
         let source = &options.identity.initial_run_id;
         let plan = crate::agent_task_service::plan_cook_recovery(cook_id).unwrap();
         assert_eq!(plan.status, "pre_execution_failure");
-        assert_eq!(plan.step, crate::agent_task_service::CookRecoveryStep::Retry);
+        assert_eq!(
+            plan.step,
+            crate::agent_task_service::CookRecoveryStep::Retry
+        );
         let request = ControlPlaneActionRequest {
             schema: CONTROL_PLANE_ACTION_REQUEST_SCHEMA.into(),
             effect_id: action_effect_id("test", cook_id, "recover", "recover-18809"),
