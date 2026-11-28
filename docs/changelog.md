@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.502.1] - 2026-11-28
+
+### Fixed
+- probe the job inventory without the full /jobs ledger
+
 ## [0.502.0] - 2026-11-28
 
 ### Added
