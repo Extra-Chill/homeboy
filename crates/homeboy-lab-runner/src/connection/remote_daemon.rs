@@ -1936,8 +1936,12 @@ pub(super) fn probe_remote_daemon_endpoint_until(
         );
     }
     let command = format!(
-        "curl --fail --silent --show-error --max-time 2 {}/jobs",
-        posix_quote_arg(&format!("http://{}", daemon.address))
+        "curl --fail --silent --show-error --max-time 2 {}",
+        posix_quote_arg(&format!(
+            "http://{}{}",
+            daemon.address,
+            crate::connection::RUNNER_JOB_INVENTORY_PATH
+        ))
     );
     let timeout = deadline.saturating_duration_since(std::time::Instant::now());
     if timeout.is_zero() {

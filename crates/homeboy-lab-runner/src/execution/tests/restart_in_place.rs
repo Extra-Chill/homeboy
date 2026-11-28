@@ -112,7 +112,7 @@ impl RestartedDaemon {
                         "200 OK",
                         serde_json::json!({"success": true, "data": {"body": {}}}),
                     ),
-                    "/jobs" => (
+                    "/jobs" | "/jobs?jobs=omit" => (
                         "200 OK",
                         serde_json::json!({"success": true, "data": {"body": {"active_runner_jobs": [{"job_id": job.id, "re_adoptable": true}], "stale_runner_jobs": []}}}),
                     ),

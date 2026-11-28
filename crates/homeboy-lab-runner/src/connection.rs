@@ -1978,7 +1978,7 @@ pub(crate) fn pre_describe_upgrade_status(
         })?)
         .build()
         .map_err(|error| Error::internal_unexpected(error.to_string()))?;
-    let jobs = daemon_get(&client, url, "/jobs")?;
+    let jobs = daemon_get(&client, url, RUNNER_JOB_INVENTORY_PATH)?;
     let active: Vec<ActiveRunnerJobSummary> =
         serde_json::from_value(jobs["body"]["active_runner_jobs"].clone()).map_err(|error| {
             Error::internal_unexpected(format!("upgrade active job inventory unavailable: {error}"))
@@ -2228,7 +2228,7 @@ fn runner_jobs_with_client(
     let started = Instant::now();
     let result: Result<(Vec<ActiveRunnerJobSummary>, Vec<ActiveRunnerJobSummary>)> = (|| {
         let (body, source) = if let Some(local_url) = session.local_url.as_deref() {
-            let data = daemon_get(client, local_url, "/jobs")?;
+            let data = daemon_get(client, local_url, RUNNER_JOB_INVENTORY_PATH)?;
             (
                 data.get("body").cloned().ok_or_else(|| {
                     Error::internal_unexpected("daemon jobs response missing data.body")
@@ -2763,6 +2763,13 @@ pub fn persisted_statuses() -> Result<Vec<RunnerStatusReport>> {
         .map(|runner| persisted_status(&runner.id))
         .collect()
 }
+
+/// The daemon's `/jobs` view without the full job ledger: only the active and
+/// stale runner-job inventory every lab caller reads. The ledger grows with
+/// history, so fetching it made ownership probes time out on busy runners
+/// (#19333). A daemon that predates the query returns the full body, which
+/// still carries both inventory arrays.
+pub(crate) const RUNNER_JOB_INVENTORY_PATH: &str = "/jobs?jobs=omit";
 
 /// A latency-bounded snapshot of each runner's active jobs — a single `/jobs`
 /// query on the current session, with no daemon freshness probe.
