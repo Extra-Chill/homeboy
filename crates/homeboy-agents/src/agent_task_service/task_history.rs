@@ -203,8 +203,9 @@ fn cook_id(record: &AgentTaskRunRecord) -> &str {
         .unwrap_or(&record.run_id)
 }
 
+/// Only a detached Cook root carries the typed handoff; its attempts do not.
 fn is_detached_root(record: &AgentTaskRunRecord) -> bool {
-    record.metadata["detached_cook_handoff"]["cook_id"] == record.run_id.as_str()
+    record.detached_handoff().is_some()
 }
 
 fn history_task_url(record: &AgentTaskRunRecord, recipes: &CookRecipeStore) -> Option<String> {
@@ -327,5 +328,33 @@ fn history_entry(record: AgentTaskRunRecord, task_url: Option<String>) -> AgentT
         pr_url,
         summary: summary.chars().take(HISTORY_SUMMARY_MAX_CHARS).collect(),
         run_id: record.run_id,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_task_lifecycle::{DetachedAdmission, DetachedHandoff};
+
+    /// The typed handoff is the only root marker; the retired metadata key
+    /// is not authority (#19364).
+    #[test]
+    fn detached_root_is_recognized_only_by_its_typed_handoff() {
+        let typed = DetachedHandoff::new(DetachedAdmission::PreSupervisor);
+        let legacy = serde_json::json!({"cook_id": "cook"});
+        let rows: [(Option<DetachedHandoff>, Option<Value>, bool); 3] = [
+            (Some(typed), None, true),
+            (None, Some(legacy), false),
+            (None, None, false),
+        ];
+        for (handoff, legacy_metadata, expected) in rows {
+            let mut record =
+                AgentTaskRunRecord::new_queued("cook", "plan", "/plan", "now".to_string());
+            record.set_detached_handoff_for_test(handoff);
+            if let Some(legacy) = legacy_metadata {
+                record.metadata["detached_cook_handoff"] = legacy;
+            }
+            assert_eq!(is_detached_root(&record), expected);
+        }
     }
 }
