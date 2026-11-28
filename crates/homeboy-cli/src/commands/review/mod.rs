@@ -2017,28 +2017,32 @@ mod tests {
     }
 
     #[test]
+    fn review_action_projection_routes_extension_override_to_build() {
+        let review = projected_review(&[
+            "homeboy",
+            "review",
+            "--extension",
+            "fixture",
+            "build",
+            "fixture",
+        ]);
+        let Some(ReviewCommand::Build(args)) = review.command else {
+            panic!("expected build action");
+        };
+        assert_eq!(args.extension_override.extensions, ["fixture"]);
+    }
+
+    #[test]
     fn review_action_projection_rejects_options_not_shared_by_the_action() {
-        for argv in [
-            ["homeboy", "review", "--summary", "build", "fixture"].as_slice(),
-            [
-                "homeboy",
-                "review",
-                "--extension",
-                "fixture",
-                "build",
-                "fixture",
-            ]
-            .as_slice(),
-        ] {
-            let mut cli = Cli::try_parse_from(argv).expect("command parses before projection");
-            let Commands::Review(review) = &mut cli.command else {
-                panic!("expected review command");
-            };
-            let error = review
-                .project_effective_child_args()
-                .expect_err("unsupported child option must fail before routing");
-            assert!(error.message.contains("not supported"), "{error}");
-        }
+        let mut cli = Cli::try_parse_from(["homeboy", "review", "--summary", "build", "fixture"])
+            .expect("command parses before projection");
+        let Commands::Review(review) = &mut cli.command else {
+            panic!("expected review command");
+        };
+        let error = review
+            .project_effective_child_args()
+            .expect_err("unsupported child option must fail before routing");
+        assert!(error.message.contains("not supported"), "{error}");
 
         assert!(
             Cli::try_parse_from(["homeboy", "review", "test", "fixture", "--changed-only"])

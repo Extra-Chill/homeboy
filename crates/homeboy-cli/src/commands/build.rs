@@ -52,13 +52,10 @@ pub struct BuildArgs {
 
 pub fn run(args: BuildArgs) -> CmdResult<build::BuildResult> {
     if args.ci_job.is_some() || !args.extension_override.extensions.is_empty() {
-        if args.json.is_some()
-            || args.all
-            || !args.component_ids.is_empty()
-            || args
-                .scope
-                .selection()
-                .is_some_and(|scope| !matches!(scope, Scope::Path { .. }))
+        if args
+            .scope
+            .selection()
+            .is_some_and(|scope| !matches!(scope, Scope::Path { .. }))
         {
             return Err(homeboy::core::Error::validation_invalid_argument(
                 "build",
