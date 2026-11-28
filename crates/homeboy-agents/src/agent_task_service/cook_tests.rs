@@ -12370,7 +12370,10 @@ fn operator_verified_incomplete_cook_publishes_complete() {
             .record_run_aggregate(run_id, &options.identity.initial_plan, &aggregate)
             .unwrap();
         let request = crate::agent_task_service::CookPublishRequest {
-            evidence: Some("Live Lab acceptance passed with the candidate build.".into()),
+            // Operator evidence is usually a multi-line list.
+            evidence: Some(
+                "- Live Lab acceptance passed with the candidate build.\n\n- History lists the detached Cook.\n".into(),
+            ),
             ..Default::default()
         };
         let promotion = promotion_with_existing_path(run_id, target.path());
@@ -12415,6 +12418,26 @@ fn operator_verified_incomplete_cook_publishes_complete() {
                 run_id, &request, preflight, backend,
             )
         };
+        // Unrenderable evidence is refused before the immutable receipt is written.
+        let markup = crate::agent_task_service::CookPublishRequest {
+            evidence: Some("passed </details>".into()),
+            ..Default::default()
+        };
+        assert!(
+            super::super::cook_promotion::publish_operator_verified_cook_with(
+                run_id,
+                &markup,
+                false,
+                &mut backend
+            )
+            .is_err()
+        );
+        assert!(test_lifecycle_store()
+            .read_record(run_id)
+            .unwrap()
+            .metadata
+            .get("operator_acceptance")
+            .is_none());
         assert_eq!(
             publish(true, &mut backend).unwrap().0["status"],
             "validated"
@@ -12433,6 +12456,13 @@ fn operator_verified_incomplete_cook_publishes_complete() {
             backend
                 .body
                 .contains("Operator-verified acceptance: Live Lab acceptance passed"),
+            "{}",
+            backend.body
+        );
+        assert!(
+            backend
+                .body
+                .contains("Operator-verified acceptance: History lists the detached Cook."),
             "{}",
             backend.body
         );
