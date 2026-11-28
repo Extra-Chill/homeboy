@@ -426,7 +426,7 @@
     },
     "result_parse": {
       "extension_script": "scripts/test/parse-test-results.sh",
-      "adapters": ["wp-codebox-json", "node-test"]
+      "adapters": ["wp-codebox-json", "node-test", "phpunit"]
     },
     "changed_file_routing": {
       "strategy": "exclusive_env",
@@ -770,7 +770,7 @@
       "label": "WP Codebox PHPUnit bootstrap mode",
       "type": "string",
       "default": "auto",
-      "description": "How the WP Codebox PHPUnit backend prepares WordPress tests. Use 'managed' for the Homeboy-managed WordPress test bootstrap, 'project' for the component's native PHPUnit bootstrap, or 'auto' to use project mode when phpunit.xml(.dist) declares a bootstrap attribute."
+      "description": "Use 'managed' for the Homeboy-managed WordPress bootstrap or 'project' to use the component's own bootstrap in the sandbox. With 'auto' and no declared suites, a readable bootstrap inferred to run without WordPress sends the default suite to the host. Otherwise sandbox suites use project bootstrap when the config declares one, and managed bootstrap when it does not."
     },
     {
       "id": "wp_codebox_multisite",
@@ -812,7 +812,7 @@
       "label": "WP Codebox PHPUnit suites",
       "type": "array",
       "default": [],
-      "description": "Optional ordered list of named PHPUnit suites, each { name, config, runtime?, preload_files? }, run in one pass and reported individually. runtime is 'sandbox' (default) or 'host'; a host suite runs against the component checkout with its own PHPUnit for tests that bootstrap without WordPress. preload_files replaces wp_codebox_phpunit_preload_files for that suite, which a sandbox suite needs when managed bootstrap means its config's own bootstrap never runs. Use instead of wp_codebox_phpunit_config when a component's tests span several configs; setting both is an error."
+      "description": "Optional ordered list of named PHPUnit suites, each { name, config, runtime?, preload_files? }, run in one pass and reported individually. runtime is 'sandbox' (default) or 'host'; a host suite runs against the component checkout with its own vendor/bin/phpunit for tests that bootstrap without WordPress. A list may contain only host suites, in which case no WP Codebox sandbox is used. preload_files replaces wp_codebox_phpunit_preload_files for that suite, which a sandbox suite needs when managed bootstrap means its config's own bootstrap never runs. Use instead of wp_codebox_phpunit_config when a component's tests span several configs; setting both is an error."
     },
     {
       "id": "wp_codebox_phpunit_cwd",

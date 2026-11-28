@@ -1166,7 +1166,7 @@ wordpress/
 ## Requirements
 
 - **bash 4.0+** (macOS users: `brew install bash`; system bash 3.2 is rejected at runtime)
-- **PHP** — host PHP only required for the `host-smoke` backend, lint, and build verbs. PHPUnit itself runs through WP Codebox.
+- **PHP** — host PHP is required for host PHPUnit suites, the `host-smoke` backend, lint, and build verbs. WordPress integration PHPUnit suites run through WP Codebox.
 - **Node.js 18.12+** (WP Codebox tooling and ESLint)
 - **Composer** (PHP toolchain install)
 
@@ -1177,19 +1177,24 @@ szepeviktor/phpstan-wordpress `^2.0`, wp-phpunit/wp-phpunit `^6.8`.
 
 ## Migration from local infrastructure
 
-If a component carries its own bootstrap or PHPUnit config, the runner
-warns and ignores it:
+With `wp_codebox_phpunit_bootstrap_mode: "auto"` (the default) and no
+`wp_codebox_phpunit_suites` entries, the runner checks the resolved PHPUnit
+config (`phpunit.xml` takes precedence over `phpunit.xml.dist` by default).
+If its readable bootstrap is inferred to run without WordPress, the runner
+uses the component's `vendor/bin/phpunit` on the host. This is appropriate
+for suites that stub WordPress functions rather than load WordPress.
+WordPress integration configs stay in the sandbox, as does the default suite
+in explicit `managed` or `project` mode.
 
-```text
-⚠ Warning: Local bootstrap.php found and will be IGNORED
-  Location: /path/to/plugin/tests/bootstrap.php
-  Homeboy WordPress extension provides complete test infrastructure.
-```
+For multiple configs or explicit routing, set `wp_codebox_phpunit_suites`
+with a `name`, `config`, and optional `runtime` (`sandbox` by default, or
+`host`). A list may contain only host suites; those runs do not resolve WP
+Codebox or install WordPress. Install the component's Composer development
+dependencies to provide `vendor/bin/phpunit`. A missing binary or a host
+suite that executes zero tests fails the run.
 
-Files safe to remove after migration:
-
-- `tests/bootstrap.php`
-- `phpunit.xml` / `phpunit.xml.dist`
+When migrating to a managed WordPress bootstrap, remove local configs or
+bootstrap files only if your tests no longer need them.
 - Local `phpcs.xml`, `phpstan.neon`, `.eslintrc*` (the extension owns these)
 
 The one exception is `phpstan-baseline.neon` — components may keep one

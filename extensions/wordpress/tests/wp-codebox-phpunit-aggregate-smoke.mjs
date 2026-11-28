@@ -47,6 +47,8 @@ final class SecondTest extends TestCase {
 }
 `);
 await writeFile(path.join(component, 'tests', 'override.php'), '<?php require_once __DIR__ . "/bootstrap.php";\n');
+// Keep the standalone fixture for the native PHPUnit check; the sandbox
+// reporting checks below use an integration bootstrap for auto routing.
 await writeFile(path.join(component, 'phpunit.xml.dist'), '<phpunit bootstrap="tests/bootstrap.php"><testsuites><testsuite name="suite"><directory>tests</directory></testsuite></testsuites></phpunit>\n');
 await writeFile(path.join(dependency, 'dependency.php'), '<?php /* Plugin Name: Dependency */\n');
 await writeFile(path.join(dataMachine, 'data-machine.php'), '<?php /* Plugin Name: Data Machine */\n');
@@ -80,6 +82,7 @@ try {
   const nativeSuite = spawnSync(path.join(extension, 'vendor', 'bin', 'phpunit'), ['--configuration', path.join(component, 'phpunit.xml.dist')], { encoding: 'utf8' });
   assert.equal(nativeSuite.status, 0, nativeSuite.stderr || nativeSuite.stdout);
   assert.match(nativeSuite.stdout, /OK \(2 tests, 2 assertions\)/);
+  await writeFile(path.join(component, 'tests', 'bootstrap.php'), '<?php require getenv("WP_TESTS_DIR") . "/includes/bootstrap.php";\n');
 
   const unknownSidecar = { schema: 'wp-codebox/test-results/v1', status: 'unknown', summary: { total: 0, passed: 0, failed: 0, skipped: 0 } };
   const tenPassingSidecar = { schema: 'wp-codebox/test-results/v1', status: 'passed', summary: { total: 10, passed: 10, failed: 0, skipped: 0 }, suites: [], rawLogReferences: [] };
@@ -161,7 +164,7 @@ try {
     assert.equal(options.bootstrapMode, testCase.bootstrapMode || (testCase.settings?.wp_codebox_phpunit_bootstrap_mode === 'managed' ? 'managed' : 'project'));
     assert.equal(options.projectBootstrap || '', testCase.projectBootstrap || '');
     assert.deepEqual(options.preloadFiles || [], options.bootstrapMode === 'managed' ? ['/wp-codebox-wp-cli-bootstrap.php'] : []);
-    assert.equal(profile.phpunit.environment, testCase.noBootstrap ? 'wordpress-integration' : 'standalone-php');
+    assert.equal(profile.phpunit.environment, 'wordpress-integration');
     assert.deepEqual(provenance.source_refs, [
       { slug: 'component', source: component, source_subpath: null },
       { slug: 'dependency', source: dependency },
