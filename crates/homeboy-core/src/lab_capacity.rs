@@ -87,17 +87,16 @@ pub fn is_gate(job: &crate::api_jobs::Job) -> bool {
         .is_some_and(|projection| projection.kind == "runner.exec")
 }
 
-/// Reserved gates ignore bulk CPU/IO pressure, but retain the memory guard.
+/// Gates are judged by the same pressure predicate as Cook steps, then by
+/// their reserved slots. A lane that bypasses pressure the other lane waits on
+/// keeps the host above it and starves the waiter indefinitely (#19204).
 pub fn gate_admission_reason(
     pressure: &crate::runner_pressure::RunnerPressure,
     thresholds: &crate::runner_pressure::PressureThresholds,
     active: usize,
     slots: usize,
 ) -> Option<String> {
-    if pressure
-        .memory
-        .is_some_and(|value| value > thresholds.memory.saturating_mul(100))
-    {
+    if pressure.above(thresholds) {
         Some("pressure".into())
     } else if active >= slots {
         Some("gate_slot".into())
