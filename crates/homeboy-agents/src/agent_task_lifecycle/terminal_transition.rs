@@ -33,6 +33,11 @@ use homeboy_lifecycle_contract::RunExecutionState;
 /// the expected revision, never to a caller-held snapshot of unknown age.
 #[derive(Debug, Clone)]
 pub enum AgentTaskTransition {
+    /// Terminalize a detached admission with its typed outcome.
+    EndDetachedHandoff {
+        handoff: super::DetachedHandoff,
+        metadata: serde_json::Map<String, Value>,
+    },
     /// Terminalize the run. `metadata` entries replace the same top-level
     /// metadata keys (a `null` value removes the key); every other field of
     /// the stored record is preserved.
@@ -81,6 +86,8 @@ pub enum AgentTaskAdvance {
     /// Create the run from a plan submission, or replace its plan-derived
     /// fields on re-submission.
     Submit,
+    /// Advance a detached admission or reclaim a failed launch.
+    DetachedHandoff,
     /// A consumer claimed the run: `Queued` -> `Running`, or a new owner
     /// reclaimed a running run whose owner is gone.
     Start,
@@ -102,6 +109,7 @@ impl AgentTaskAdvance {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Submit => "submit",
+            Self::DetachedHandoff => "detached_handoff",
             Self::Start => "start",
             Self::Requeue => "requeue",
             Self::InheritExecutionSupervisor => "inherit_execution_supervisor",
@@ -130,8 +138,19 @@ impl AgentTaskAdvance {
         {
             return Some("this transition cannot change the execution supervisor");
         }
+        if prepared.detached_handoff() != stored.detached_handoff() && self != Self::DetachedHandoff
+        {
+            return Some("this transition cannot change detached admission");
+        }
         match self {
             Self::Submit => None,
+            Self::DetachedHandoff => (stored.detached_handoff().is_none()
+                || prepared.detached_handoff().is_none()
+                || (prepared.state() != stored.state()
+                    && !(matches!(stored.detached_admission(), Some(super::DetachedAdmission::Failed { .. }))
+                        && stored.state() == RunExecutionState::Failed
+                        && prepared.state() == RunExecutionState::Queued)))
+                .then_some("detached admission must advance an existing handoff or reclaim a failed launch"),
             Self::Start => (stored.state().is_terminal()
                 || prepared.state() != RunExecutionState::Running)
                 .then_some("start must move a live run to running"),
@@ -207,6 +226,8 @@ pub(super) fn ownership_change(
         Some("the run state")
     } else if prepared.lab_handoff != stored.lab_handoff {
         Some("the Lab handoff")
+    } else if prepared.detached_handoff() != stored.detached_handoff() {
+        Some("detached admission")
     } else if prepared.execution_custody() != stored.execution_custody() {
         Some("execution custody")
     } else if prepared.workspace_identity != stored.workspace_identity
@@ -222,7 +243,7 @@ pub(super) fn ownership_change(
 impl AgentTaskTransition {
     pub(crate) fn name(&self) -> &'static str {
         match self {
-            Self::Terminate { .. } => "terminate",
+            Self::Terminate { .. } | Self::EndDetachedHandoff { .. } => "terminate",
             Self::ProjectAggregate { .. } => "project_aggregate",
             Self::CommitRecord { .. } => "commit_record",
             Self::Annotate { .. } => "annotate",
@@ -242,6 +263,10 @@ impl AgentTaskTransition {
     pub fn target_state(&self) -> RunExecutionState {
         match self {
             Self::Terminate { outcome, .. } => *outcome,
+            Self::EndDetachedHandoff { handoff, .. } => match handoff.admission {
+                super::DetachedAdmission::Materialized => RunExecutionState::Succeeded,
+                _ => RunExecutionState::Failed,
+            },
             Self::ProjectAggregate { prepared, .. }
             | Self::CommitRecord { prepared }
             | Self::Annotate { prepared }
@@ -257,6 +282,38 @@ impl AgentTaskTransition {
         stored_aggregate: Option<AgentTaskAggregate>,
     ) -> Result<(AgentTaskRunRecord, Option<AgentTaskAggregate>)> {
         match self {
+            Self::EndDetachedHandoff { handoff, metadata } => {
+                let outcome = match handoff.admission {
+                    super::DetachedAdmission::Materialized => RunExecutionState::Succeeded,
+                    super::DetachedAdmission::Failed { .. } => RunExecutionState::Failed,
+                    _ => {
+                        return Err(illegal_transition(
+                            &stored,
+                            stored.state(),
+                            "terminate",
+                            "expected a terminal detached admission",
+                        ))
+                    }
+                };
+                if stored.detached_handoff().is_none()
+                    || (stored.state().is_terminal()
+                        && !(outcome == RunExecutionState::Failed
+                            && stored.state() != RunExecutionState::Cancelled
+                            && stored.detached_admission()
+                                == Some(&super::DetachedAdmission::Materialized)))
+                {
+                    return Err(illegal_transition(
+                        &stored,
+                        outcome,
+                        "terminate",
+                        "expected a live detached admission",
+                    ));
+                }
+                let (mut record, aggregate) =
+                    Self::Terminate { outcome, metadata }.apply(stored, stored_aggregate)?;
+                record.set_detached_handoff(Some(handoff));
+                Ok((record, aggregate))
+            }
             Self::Terminate { outcome, metadata } => {
                 if !outcome.is_terminal() || outcome == RunExecutionState::Unknown {
                     return Err(illegal_transition(
@@ -291,6 +348,7 @@ impl AgentTaskTransition {
                 )?;
                 let mut record = *prepared;
                 record.preserve_execution_custody_from(Some(&stored));
+                record.set_detached_handoff(stored.detached_handoff().cloned());
                 Ok((
                     keep_committed_cancellation(&stored, record),
                     Some(*aggregate),
@@ -305,6 +363,7 @@ impl AgentTaskTransition {
                 )?;
                 let mut record = *prepared;
                 record.preserve_execution_custody_from(Some(&stored));
+                record.set_detached_handoff(stored.detached_handoff().cloned());
                 Ok((
                     keep_committed_cancellation(&stored, record),
                     stored_aggregate,

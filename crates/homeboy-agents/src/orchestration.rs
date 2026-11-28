@@ -4969,11 +4969,10 @@ fn blocker(
             }
         }
     }
-    if record.state().is_terminal()
-        && record.metadata["detached_cook_handoff"]["admission_state"] == "failed"
-    {
-        if let Some(reason) = record.metadata["detached_cook_handoff"]["reason"]
-            .as_str()
+    if record.state().is_terminal() {
+        if let Some(reason) = record
+            .detached_admission()
+            .and_then(crate::agent_task_lifecycle::DetachedAdmission::reason)
             .filter(|reason| !reason.trim().is_empty())
         {
             return Some(ControlPlaneBlocker {

@@ -30,13 +30,19 @@ fn detached_admission_preserves_live_launcher_past_deadline_until_supervision() 
         .expect("read launcher process identity")
         .expect("launcher identity is observable");
     assert_eq!(
-        claimed.metadata["detached_cook_handoff"]["launcher_start_identity"],
-        json!(identity)
+        claimed
+            .detached_handoff()
+            .unwrap()
+            .launcher
+            .as_ref()
+            .unwrap()
+            .start_identity,
+        Some(identity.clone())
     );
     store
         .mutate_record(cook_id, |record| {
-            record.metadata["detached_cook_handoff"]["admission_deadline_at"] =
-                json!("2020-01-01T00:00:00Z");
+            record.detached_handoff_for_test().deadline =
+                Some("2020-01-01T00:00:00Z".parse().unwrap());
             true
         })
         .expect("simulate runtime sealing longer than the initial lease");
@@ -55,8 +61,8 @@ fn detached_admission_preserves_live_launcher_past_deadline_until_supervision() 
     )
     .expect("the original launcher can still publish supervision");
     assert_eq!(
-        supervised.metadata["detached_cook_handoff"]["admission_state"],
-        "supervising"
+        supervised.detached_admission(),
+        Some(&DetachedAdmission::Supervising)
     );
     assert!(!supervised.state().is_terminal());
 }
@@ -71,8 +77,8 @@ fn unclaimed_placeholder_survives_its_lease_while_its_writer_lives() {
     record_detached_cook_handoff_parent_in_store(&store, cook_id).expect("write placeholder");
     store
         .mutate_record(cook_id, |record| {
-            record.metadata["detached_cook_handoff"]["admission_deadline_at"] =
-                json!("2020-01-01T00:00:00Z");
+            record.detached_handoff_for_test().deadline =
+                Some("2020-01-01T00:00:00Z".parse().unwrap());
             true
         })
         .expect("simulate a claim delayed past the lease");
@@ -84,8 +90,8 @@ fn unclaimed_placeholder_survives_its_lease_while_its_writer_lives() {
     let claimed = claim_detached_cook_handoff_parent_in_store(&store, cook_id, "late-launcher")
         .expect("the delayed claim still lands");
     assert_eq!(
-        claimed.metadata["detached_cook_handoff"]["launcher_id"],
-        "late-launcher"
+        claimed.detached_handoff().unwrap().launcher_id(),
+        Some("late-launcher")
     );
     assert!(!claimed.state().is_terminal());
 }
@@ -107,9 +113,11 @@ fn admitted_step_keeps_custody_after_launcher_exit_before_child_binding() {
     owner.wait().unwrap();
     store
         .mutate_record(cook_id, |record| {
-            let handoff = &mut record.metadata["detached_cook_handoff"];
-            handoff["launcher_pid"] = json!(pid);
-            handoff["launcher_start_identity"] = json!(identity);
+            let handoff = record.detached_handoff_for_test();
+            handoff.launcher = Some(ProcessOwner {
+                pid,
+                start_identity: Some(identity),
+            });
             true
         })
         .unwrap();
@@ -137,8 +145,8 @@ fn admitted_step_keeps_custody_after_launcher_exit_before_child_binding() {
     )
     .expect("admitted child can still bind");
     assert_eq!(
-        bound.metadata["detached_cook_handoff"]["admission_state"],
-        "supervising"
+        bound.detached_admission(),
+        Some(&DetachedAdmission::Supervising)
     );
 }
 
@@ -161,11 +169,12 @@ fn detached_admission_expires_dead_launcher_even_before_fallback_deadline() {
     child.wait().expect("reap owner");
     store
         .mutate_record(cook_id, |record| {
-            let handoff = &mut record.metadata["detached_cook_handoff"];
-            handoff["launcher_pid"] = json!(pid);
-            handoff["launcher_start_identity"] = json!(identity);
-            handoff["admission_deadline_at"] =
-                json!((chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339());
+            let handoff = record.detached_handoff_for_test();
+            handoff.launcher = Some(ProcessOwner {
+                pid,
+                start_identity: Some(identity),
+            });
+            handoff.deadline = Some(chrono::Utc::now() + chrono::Duration::hours(1));
             true
         })
         .expect("persist dead owner with an unexpired fallback lease");
@@ -187,17 +196,26 @@ fn detached_admission_without_observable_launcher_identity_uses_deadline() {
         .expect("claim launcher custody");
     store
         .mutate_record(cook_id, |record| {
-            record.metadata["detached_cook_handoff"]["launcher_start_identity"] = Value::Null;
-            record.metadata["detached_cook_handoff"]["admission_deadline_at"] =
-                json!((chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339());
+            record
+                .detached_handoff_for_test()
+                .launcher
+                .as_mut()
+                .unwrap()
+                .start_identity = None;
+            record.detached_handoff_for_test().deadline = Some(
+                (chrono::Utc::now() + chrono::Duration::hours(1))
+                    .to_rfc3339()
+                    .parse()
+                    .unwrap(),
+            );
             true
         })
         .expect("persist unavailable process identity");
     assert!(!expire_detached_cook_admission_in_store(&store, cook_id).unwrap());
     store
         .mutate_record(cook_id, |record| {
-            record.metadata["detached_cook_handoff"]["admission_deadline_at"] =
-                json!("2020-01-01T00:00:00Z");
+            record.detached_handoff_for_test().deadline =
+                Some("2020-01-01T00:00:00Z".parse().unwrap());
             true
         })
         .expect("expire fallback lease");
@@ -250,14 +268,9 @@ fn seed_unmaterialized_admission_parent(store: &AgentTaskLifecycleStore, cook_id
         .expect("submit admission parent");
     store
         .mutate_record(cook_id, |record| {
-            record.metadata["detached_cook_handoff"] = json!({
-                "state": "pending",
-                "admission_state": "pre_supervisor",
-                "admission_deadline_at": (chrono::Utc::now()
-                    + chrono::Duration::hours(1))
-                    .to_rfc3339(),
-                "cook_id": cook_id,
-            });
+            record.detached_handoff_for_test().admission = DetachedAdmission::PreSupervisor;
+            record.detached_handoff_for_test().deadline =
+                Some(chrono::Utc::now() + chrono::Duration::hours(1));
             true
         })
         .expect("seed admission parent");
@@ -543,7 +556,7 @@ fn unmaterialized_cook_admission_refuses_identity_rebinding_and_cancels_without_
     )
     .expect("cancel admission");
     assert_eq!(cancelled.state(), RunExecutionState::Cancelled);
-    assert!(cancelled.metadata["detached_cook_handoff"]["child_pid"].is_null());
+    assert!(cancelled.detached_handoff().unwrap().child_pid().is_none());
 }
 
 #[test]
@@ -555,19 +568,28 @@ fn a_claimed_handoff_parent_always_carries_the_owner_pid() {
         .expect("record and claim the handoff parent atomically");
 
     assert_eq!(
-        CookAdmissionPhase::of(&record).map(CookAdmissionPhase::handoff_label),
+        record
+            .detached_admission()
+            .map(DetachedAdmission::handoff_label),
         Some("pending")
     );
     assert_eq!(
-        record.metadata["detached_cook_handoff"]["launcher_id"],
-        "bootstrap-launcher"
+        record.detached_handoff().unwrap().launcher_id(),
+        Some("bootstrap-launcher")
     );
     assert_eq!(
-        record.metadata["detached_cook_handoff"]["launcher_pid"],
-        u64::from(std::process::id()),
+        record.detached_handoff().unwrap().launcher_pid(),
+        Some(std::process::id()),
         "a pending handoff must never be published without an owning PID"
     );
-    assert!(record.metadata["detached_cook_handoff"]["launcher_start_identity"].is_object());
+    assert!(record
+        .detached_handoff()
+        .unwrap()
+        .launcher
+        .as_ref()
+        .unwrap()
+        .start_identity
+        .is_some());
     let stored = store.read_record(cook_id).expect("re-read parent");
     let phase = stored
         .metadata
@@ -606,10 +628,10 @@ fn only_the_claiming_launcher_can_publish_detached_child_supervision() {
     .is_err());
     let pending = store.read_record(cook_id).expect("read fenced parent");
     assert_eq!(
-        pending.metadata["detached_cook_handoff"]["admission_state"],
-        "pre_supervisor"
+        pending.detached_admission(),
+        Some(&DetachedAdmission::PreSupervisor)
     );
-    assert!(pending.metadata["detached_cook_handoff"]["child_pid"].is_null());
+    assert!(pending.detached_handoff().unwrap().child_pid().is_none());
 
     let supervised = record_claimed_detached_cook_handoff_supervision_in_store(
         &store,
@@ -621,16 +643,20 @@ fn only_the_claiming_launcher_can_publish_detached_child_supervision() {
     )
     .expect("owner publishes complete supervision handoff");
     assert_eq!(
-        supervised.metadata["detached_cook_handoff"]["admission_state"],
-        "supervising"
+        supervised.detached_admission(),
+        Some(&DetachedAdmission::Supervising)
     );
     assert_eq!(
-        supervised.metadata["detached_cook_handoff"]["child_pid"],
-        4242
+        supervised.detached_handoff().unwrap().child_pid(),
+        Some(4242)
     );
     assert_eq!(
-        supervised.metadata["detached_cook_handoff"]["supervisor_job_id"],
-        "supervisor-active"
+        supervised
+            .detached_handoff()
+            .unwrap()
+            .supervisor_job_id
+            .as_deref(),
+        Some("supervisor-active")
     );
 }
 
@@ -685,9 +711,18 @@ fn replacement_launcher_reclaims_a_dead_pre_supervisor_owner() {
         .expect("launcher owner has stable identity");
     store
         .mutate_record(cook_id, |record| {
-            record.metadata["detached_cook_handoff"]["launcher_pid"] = json!(owner.id());
-            record.metadata["detached_cook_handoff"]["launcher_start_identity"] =
-                serde_json::to_value(identity).unwrap();
+            record
+                .detached_handoff_for_test()
+                .launcher
+                .as_mut()
+                .unwrap()
+                .pid = owner.id();
+            record
+                .detached_handoff_for_test()
+                .launcher
+                .as_mut()
+                .unwrap()
+                .start_identity = Some(identity);
             true
         })
         .unwrap();
@@ -699,12 +734,12 @@ fn replacement_launcher_reclaims_a_dead_pre_supervisor_owner() {
             .expect("dead launcher ownership is reclaimable");
 
     assert_eq!(
-        reclaimed.metadata["detached_cook_handoff"]["launcher_id"],
-        "replacement-launcher"
+        reclaimed.detached_handoff().unwrap().launcher_id(),
+        Some("replacement-launcher")
     );
     assert_eq!(
-        reclaimed.metadata["detached_cook_handoff"]["launcher_pid"],
-        std::process::id()
+        reclaimed.detached_handoff().unwrap().launcher_pid(),
+        Some(std::process::id())
     );
 }
 
@@ -739,16 +774,20 @@ fn owning_launcher_can_reclaim_after_publishing_supervision() {
         .expect("owning launcher re-enters the handoff it already holds");
 
     assert_eq!(
-        admitted.metadata["detached_cook_handoff"]["admission_state"],
-        "supervising"
+        admitted.detached_admission(),
+        Some(&DetachedAdmission::Supervising)
     );
     assert_eq!(
-        admitted.metadata["detached_cook_handoff"]["launcher_id"],
-        launcher_id
+        admitted.detached_handoff().unwrap().launcher_id(),
+        Some(launcher_id)
     );
     assert_eq!(
-        admitted.metadata["detached_cook_handoff"]["supervisor_job_id"],
-        "supervisor-owned"
+        admitted
+            .detached_handoff()
+            .unwrap()
+            .supervisor_job_id
+            .as_deref(),
+        Some("supervisor-owned")
     );
     reserve_detached_cook_handoff_materialization_in_store(
         &store,
@@ -1460,14 +1499,8 @@ fn claim_family_siblings_skip_expire_and_notify() {
         }
         lifecycle_store
             .mutate_record(handoff_cook_id, |record| {
-                record.ensure_metadata_object().insert(
-                    "detached_cook_handoff".to_string(),
-                    json!({
-                        "cook_id": handoff_cook_id,
-                        "state": "pending",
-                        "admission_deadline_at": "2020-01-01T00:00:00Z",
-                    }),
-                );
+                record.detached_handoff_for_test().deadline =
+                    Some("2020-01-01T00:00:00Z".parse().unwrap());
                 true
             })
             .expect("seed an expired detached Cook admission");
@@ -1604,14 +1637,7 @@ fn claim_family_siblings_skip_expire_and_notify() {
         .read_record(handoff_cook_id)
         .expect("read the detached parent back");
     assert_eq!(expired.state(), RunExecutionState::Failed);
-    assert_eq!(
-        CookAdmissionPhase::of(&expired),
-        Some(CookAdmissionPhase::ExitedBeforeHandoff)
-    );
-    assert_eq!(
-        expired.metadata["detached_cook_handoff"]["admission_state"],
-        "failed"
-    );
+    assert_eq!(expired.detached_admission().unwrap().label(), "failed");
     assert!(notification_claim_path(&seeded).exists());
     assert!(notification_path(&seeded).exists());
     // A blank Cook id must not have minted a durable Cook directory beside the
@@ -1662,17 +1688,8 @@ fn detached_handoff_siblings_attach_supervision_and_enforce_admission_guards() {
                 .expect("submit a detached handoff parent identity");
             lifecycle_store
                 .mutate_record(cook_id, |record| {
-                    record.ensure_metadata_object().insert(
-                        "detached_cook_handoff".to_string(),
-                        json!({
-                            "state": "pending",
-                            "admission_state": "pre_supervisor",
-                            "admission_deadline_at": (chrono::Utc::now()
-                                + chrono::Duration::seconds(3_600))
-                            .to_rfc3339(),
-                            "cook_id": cook_id,
-                        }),
-                    );
+                    record.detached_handoff_for_test().deadline =
+                        Some(chrono::Utc::now() + chrono::Duration::hours(1));
                     true
                 })
                 .expect("seed the pre-supervisor handoff shape");
@@ -1698,8 +1715,8 @@ fn detached_handoff_siblings_attach_supervision_and_enforce_admission_guards() {
         .expect("re-record the live handoff parent in the injected store");
     assert_eq!(readmitted.run_id, handoff_cook_id);
     assert_eq!(
-        readmitted.metadata["detached_cook_handoff"]["admission_state"],
-        "pre_supervisor"
+        readmitted.detached_admission(),
+        Some(&DetachedAdmission::PreSupervisor)
     );
     assert!(
         readmitted.metadata.get("cook_progress").is_none(),
@@ -1749,12 +1766,12 @@ fn detached_handoff_siblings_attach_supervision_and_enforce_admission_guards() {
     )
     .expect("attach the child identity in the injected store");
     assert_eq!(
-        attached.metadata["detached_cook_handoff"]["admission_state"],
-        "child_attached"
+        attached.detached_admission(),
+        Some(&DetachedAdmission::ChildAttached)
     );
     assert_eq!(
-        attached.metadata["detached_cook_handoff"]["child_pid"],
-        child_pid
+        attached.detached_handoff().unwrap().child_pid(),
+        Some(child_pid)
     );
 
     record_detached_cook_supervisor_in_store(&seeded, handoff_cook_id, "daemon-job-rooted")
@@ -1765,16 +1782,16 @@ fn detached_handoff_siblings_attach_supervision_and_enforce_admission_guards() {
         .read_record(handoff_cook_id)
         .expect("read the injected store's handoff parent back");
     assert_eq!(
-        supervised.metadata["detached_cook_handoff"]["supervisor_job_id"],
-        "daemon-job-rooted"
+        supervised
+            .detached_handoff()
+            .unwrap()
+            .supervisor_job_id
+            .as_deref(),
+        Some("daemon-job-rooted")
     );
     assert_eq!(
-        supervised.metadata["detached_cook_handoff"]["admission_state"],
-        "supervising"
-    );
-    assert_eq!(
-        supervised.metadata["detached_cook_handoff"]["reattach_command"],
-        format!("homeboy agent-task status {handoff_cook_id}")
+        supervised.detached_admission(),
+        Some(&DetachedAdmission::Supervising)
     );
     // A supervised admission is live without consulting the process table, so
     // the predicates are decided by the record alone.

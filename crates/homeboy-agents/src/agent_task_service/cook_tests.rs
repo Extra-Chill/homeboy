@@ -5942,11 +5942,7 @@ fn recover_removed_runner_settles_and_dispatches_in_one_call() {
         })
         .unwrap();
         agent_task_lifecycle::rewrite_record_for_test(run, |record| {
-            record
-                .metadata
-                .as_object_mut()
-                .unwrap()
-                .remove("detached_cook_handoff");
+            record.set_detached_handoff_for_test(None);
             record.submitted_at = "2000-01-01T00:00:00+00:00".into();
             record.updated_at = Some("2000-01-01T00:00:00+00:00".into());
         })

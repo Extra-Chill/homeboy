@@ -1270,6 +1270,12 @@ impl AgentTaskLifecycleStore {
             record.revision = stored.as_ref().map_or(0, |stored| stored.revision);
             // Remote execution identity is not custody on this controller.
             record.preserve_execution_custody_from(stored.as_ref());
+            record.set_detached_handoff(
+                stored
+                    .as_ref()
+                    .and_then(AgentTaskRunRecord::detached_handoff)
+                    .cloned(),
+            );
             let committed = write_record_fenced(
                 self,
                 record,
@@ -1287,14 +1293,6 @@ impl AgentTaskLifecycleStore {
         self.project_terminal_record_after_unlock(&committed.run_id)?;
         record.revision = committed.revision;
         Ok(())
-    }
-
-    /// [`Self::commit_record`] without generated progress events.
-    pub(crate) fn commit_record_without_events(
-        &self,
-        record: &mut AgentTaskRunRecord,
-    ) -> Result<()> {
-        self.commit_prepared(record, None, false)
     }
 
     fn commit_prepared(
@@ -1425,6 +1423,7 @@ impl AgentTaskLifecycleStore {
 
             let mut rebound = record.clone();
             rebound.preserve_execution_custody_from(Some(&existing));
+            rebound.set_detached_handoff(existing.detached_handoff().cloned());
             rebound.metadata["pre_execution_recovery"] = serde_json::json!({
                 "schema": "homeboy/pre-execution-recovery/v1",
                 "reason": "retryable_pre_execution_failure",
@@ -1488,6 +1487,7 @@ impl AgentTaskLifecycleStore {
         // transition would validate against.
         let mut record = self.read_record(run_id)?;
         let custody = record.execution_custody().cloned();
+        let handoff = record.detached_handoff().cloned();
         if !mutate(&mut record) {
             return Ok(None);
         }
@@ -1497,6 +1497,16 @@ impl AgentTaskLifecycleStore {
                 record.state(),
                 "mutate_record",
                 "execution custody must change through a typed transition",
+            ));
+        }
+        if record.detached_handoff() != handoff.as_ref()
+            && !cfg!(any(test, feature = "test-support"))
+        {
+            return Err(super::terminal_transition::illegal_transition(
+                &record,
+                record.state(),
+                "mutate_record",
+                "detached handoff must change through a typed transition",
             ));
         }
         write_record_fenced(
@@ -2363,8 +2373,10 @@ pub(super) fn write_record_guarded(
 /// A Cook handed off to its attempts: its own record holds the handoff, and
 /// its progress is its latest attempt's.
 fn is_redirected_cook(record: &AgentTaskRunRecord) -> bool {
-    let handoff = &record.metadata["detached_cook_handoff"];
-    handoff["cook_id"] == record.run_id && super::handoff_materialized(handoff)
+    matches!(
+        record.detached_admission(),
+        Some(super::DetachedAdmission::Materialized)
+    )
 }
 
 /// The durable record a row's status follows, read before the pure
@@ -2502,8 +2514,7 @@ pub(crate) fn reproject_cook_root(
     let Some(root) = store.get_run(&cook_id)? else {
         return Ok(());
     };
-    let handoff = &root.metadata_json["agent_task_run"]["metadata"]["detached_cook_handoff"];
-    let redirected = handoff["cook_id"] == cook_id.as_str() && super::handoff_materialized(handoff);
+    let redirected = is_redirected_cook(&snapshot_from_run(&resolve_run_payloads(store, root)?)?);
     if !redirected
         && !lifecycle_store
             .cook_dir(&cook_id)

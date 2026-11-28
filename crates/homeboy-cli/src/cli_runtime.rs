@@ -139,11 +139,17 @@ impl CookStartupAdmission {
             }
         }
         std::env::set_var(COOK_STARTUP_LAUNCHER_ID_ENV, &launcher_id);
-        let handoff = &record.metadata["detached_cook_handoff"];
+        let Some(handoff) = record.detached_handoff() else {
+            return Ok(None);
+        };
         let progress_is_current = record.metadata["cook_progress"]["phase"] == "pre_supervisor";
         if !record.state().is_terminal()
-            && handoff["admission_state"] == "pre_supervisor"
-            && handoff["launcher_id"] == launcher_id
+            && matches!(
+                handoff.admission,
+                homeboy::agents::agent_task_lifecycle::DetachedAdmission::PreSupervisor
+                    | homeboy::agents::agent_task_lifecycle::DetachedAdmission::StepAdmitted
+            )
+            && handoff.launcher_id() == Some(launcher_id.as_str())
             && !progress_is_current
         {
             if let Err(error) = homeboy::agents::agent_task_lifecycle::record_cook_progress_in_store(
@@ -188,15 +194,18 @@ impl CookStartupAdmission {
         let Ok(record) = self.store.read_record_bounded(&self.cook_id) else {
             return;
         };
-        let handoff = &record.metadata["detached_cook_handoff"];
+        let Some(handoff) = record.detached_handoff() else {
+            return;
+        };
         // This process may fail only the startup claim it owns. A replay
         // or a transferred local launcher has a different token and must retain
         // its own handoff custody.
         if record.state().is_terminal()
-            || handoff["admission_state"] != "pre_supervisor"
-            || handoff["launcher_id"] != self.launcher_id
-            || handoff["launcher_pid"].as_u64() != Some(u64::from(std::process::id()))
-            || handoff["materializing_attempt_run_id"].is_string()
+            || handoff.admission
+                != homeboy::agents::agent_task_lifecycle::DetachedAdmission::PreSupervisor
+            || handoff.launcher_id() != Some(self.launcher_id.as_str())
+            || handoff.launcher_pid() != Some(std::process::id())
+            || handoff.materializing_attempt_run_id.is_some()
         {
             return;
         }

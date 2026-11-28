@@ -111,8 +111,9 @@ pub(crate) fn run_command_output(
                             .read_record(&cook_id)
                             .ok()
                             .and_then(|record| {
-                                record.metadata["detached_cook_handoff"]["launcher_id"]
-                                    .as_str()
+                                record
+                                    .detached_handoff()
+                                    .and_then(|handoff| handoff.launcher_id())
                                     .filter(|id| !id.is_empty())
                                     .map(str::to_string)
                             })
