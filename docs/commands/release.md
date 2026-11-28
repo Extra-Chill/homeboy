@@ -120,6 +120,8 @@ External CI artifacts must also provide `manifest.json`; bare directories are re
 
 `release artifact-source-authority` writes this inventory for a completed artifact directory. It recursively records every publication file (except `manifest.json`) in stable path order and binds its SHA-256 bytes to the supplied release identity. Use it after all platform artifacts have been assembled and before `--from-artifacts` finalization.
 
+Release lint runs extension-provided linters in strict validation-dependency mode, including on a first release without a prior tag. Extensions still resolve their own dependencies; a stale-checkout warning blocks the release rather than silently affecting the lint result.
+
 Risky real release modes require explicit `--apply`: `--deploy`, `--recover`, `--retag`, `--head`, and bare `--skip-checks`. Dry-run previews never require `--apply`, and granular skips such as `--skip-checks=lint` keep the normal release flow because other quality gates remain active.
 
 When `--bump` requests a lower keyword bump than Homeboy detects from releasable commits, release execution requires confirmation in an interactive terminal. Non-interactive runs must pass `--force-lower-bump`; otherwise Homeboy refuses before creating release artifacts, commits, tags, or pushes. Dry-run still returns the plan and semver recommendation for review.
