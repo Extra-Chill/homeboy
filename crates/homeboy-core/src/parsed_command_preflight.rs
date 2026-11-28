@@ -613,7 +613,9 @@ fn lab_readiness_fallback_reason(readiness: &LabReadinessSnapshot) -> Option<Str
 /// (`capacity_blocked`), momentarily ineligible (`connected_ineligible`), or
 /// its readiness is not observed yet. Each flaps with Lab load, so they share
 /// one queued path.
-fn lab_readiness_awaits_admission(readiness: &LabReadinessSnapshot) -> bool {
+/// Whether Lab readiness is a wait condition (busy, pressured, or unobserved)
+/// rather than a hard substrate refusal.
+pub fn lab_readiness_awaits_admission(readiness: &LabReadinessSnapshot) -> bool {
     matches!(
         readiness.state.as_str(),
         "capacity_blocked" | "connected_ineligible" | READINESS_UNOBSERVED
