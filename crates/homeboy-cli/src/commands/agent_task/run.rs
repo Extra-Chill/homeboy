@@ -133,6 +133,7 @@ pub(super) fn lint_components_in_checkout(
 /// Resolve scope in the candidate workspace, not the controller checkout:
 /// before the provider runs there may be no changed paths to inspect. Snapshot
 /// registration paths into the gate so Lab does not need the controller registry.
+/// Both the diff pathspec and the lint path are relative to the repository root.
 pub(super) fn changed_component_lint_gate(
     components: &[homeboy::core::component::Component],
     base: &str,
@@ -200,8 +201,8 @@ pub(super) fn component_lint_gate(component_id: &str, component_cwd: &str, base:
     )
 }
 
-/// Component defaults, scoped to the component directory. A subshell scopes
-/// compound commands too.
+/// Cook starts gates at the repository root. Component defaults explicitly
+/// enter the package directory in a subshell, including for compound commands.
 pub(super) fn component_default_gates(defaults: &[String], component_cwd: &str) -> Vec<String> {
     defaults
         .iter()

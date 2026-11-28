@@ -1185,7 +1185,6 @@ fn compare_failed_gates_to_verified_base(
                 promotion,
                 &options.gates.repro,
                 std::path::Path::new(&repository_root),
-                std::path::Path::new(&repository_root),
                 &base_sha,
                 options.gates.gate_timeout(),
                 options

@@ -256,6 +256,15 @@ pub(crate) fn preview_cook(
 pub(super) fn preflight_cook_gates(args: &AgentTaskCookArgs) -> homeboy::core::Result<()> {
     let mut gates: homeboy::agents::agent_task_gate::VerifyGateOptions = args.gates.clone().into();
     let workspace = cook_gate_preflight_workspace(args)?;
+    gates.gate_environment.component_cwd = args
+        .repository_identity
+        .as_ref()
+        .and_then(|identity| identity["component_cwd"].as_str())
+        .map(str::to_owned);
+    gates.gate_environment.admitted_component_id =
+        homeboy::agents::agent_task_service::admitted_component_id(
+            args.repository_identity.as_ref(),
+        );
     preflight_resolved_cook_gates(&mut gates, &workspace)
 }
 

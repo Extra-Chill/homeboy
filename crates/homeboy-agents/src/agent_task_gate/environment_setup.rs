@@ -137,6 +137,7 @@ pub(super) fn selected_gate_environment(
     let gate_tmpdir = runtime_tmpdir.map(gate_temp_root).transpose()?;
     let runtime_tmpdir = gate_tmpdir.as_deref();
     let mut report = AgentTaskGateEnvironment {
+        component_cwd: policy.component_cwd.clone(),
         mode: policy.mode,
         ..AgentTaskGateEnvironment::default()
     };

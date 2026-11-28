@@ -512,7 +512,8 @@ impl VerifyGateOptions {
     /// Check declared gate toolchains and targets in their execution placement
     /// before admitting a run. Runner-backed environments use the runner probe.
     pub fn preflight(&self, workspace: &Path) -> Result<()> {
-        preflight_verify_gate_options(workspace, self)
+        let root = homeboy_core::git::repo_root(workspace);
+        preflight::preflight_verify_gate_options(root.as_deref().unwrap_or(workspace), self)
     }
 
     pub fn gate_timeout(&self) -> Duration {
@@ -568,6 +569,8 @@ impl VerifyGateOptions {
     /// Reject repository-owned npm gate declarations that no candidate patch can
     /// repair before a provider is admitted.
     pub(crate) fn preflight_declarations(&self, workspace: &Path) -> Result<()> {
+        let root = homeboy_core::git::repo_root(workspace);
+        let workspace = root.as_deref().unwrap_or(workspace);
         for command in self.verify.iter().chain(&self.private_verify) {
             let Some(script) = npm_run_script(command) else {
                 continue;
@@ -895,6 +898,9 @@ pub enum AgentTaskGateDifferentialResult {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentTaskGateEnvironment {
+    /// Repository-relative package path retained for dependency setup and gate replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component_cwd: Option<String>,
     /// Time waiting for local host admission, excluded from execution budgets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admission_wait_ms: Option<u128>,
@@ -1115,7 +1121,7 @@ impl AgentTaskGateEnvironment {
             hydrate_dependencies: true,
             shared_cargo_target: self.cargo_target.as_ref().map(|_| true),
             admitted_component_id: None,
-            component_cwd: None,
+            component_cwd: self.component_cwd.clone(),
             data_inputs: self.data_inputs.clone(),
             extension_inputs: self
                 .extension_inputs
@@ -1826,7 +1832,9 @@ pub(crate) fn huge_review_test_failure_capture() -> (String, String) {
 }
 
 mod dependency_setup;
-pub(crate) use dependency_setup::hydrate_gate_dependency_roots_for_component;
+pub(crate) use dependency_setup::{
+    hydrate_gate_dependencies, hydrate_gate_dependency_roots_for_component,
+};
 
 mod diagnostics;
 pub(crate) use diagnostics::ingest_gate_diagnostic_sidecars;
@@ -1867,7 +1875,8 @@ mod cargo_selection_admission;
 
 mod preflight;
 pub use preflight::preflight_gate_toolchains;
-pub(crate) use preflight::preflight_verify_gate_options;
+#[cfg(test)]
+use preflight::preflight_verify_gate_options;
 use preflight::*;
 
 mod failure_evidence;
