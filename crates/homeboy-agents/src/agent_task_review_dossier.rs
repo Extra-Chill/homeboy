@@ -140,6 +140,9 @@ pub struct AgentTaskReviewDossier {
     pub evidence: Vec<AgentTaskReviewEvidence>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verified_commands: Vec<AgentTaskReviewVerifiedCommand>,
+    /// The durable Cook and the attempt that supplied the published candidate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cook_run: Option<AgentTaskReviewCookRun>,
     /// Orchestrator-owned plain-text tails of failed deterministic gates.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed_gate_output: Vec<(String, String)>,
@@ -174,6 +177,12 @@ pub struct AgentTaskReviewDossier {
     /// records it; manual finalization omits it (#18931).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completion: Option<AiReviewCompletion>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentTaskReviewCookRun {
+    pub cook_id: String,
+    pub attempt_run_id: String,
 }
 
 /// Repro evidence for a candidate. Only `verified` proves the issue.
@@ -1231,6 +1240,9 @@ pub fn render_review_dossier(
             }
         }
     }
+    if dossier.cook_run.is_some() && hidden(&AgentTaskReviewSectionId::Verification) {
+        blocks.extend(render_cook_run(dossier));
+    }
     for section in &profile.additional_sections {
         if !section.content.is_empty() {
             blocks.push(format!(
@@ -1586,11 +1598,19 @@ fn render_verification(dossier: &AgentTaskReviewDossier) -> Option<String> {
         visible.push(format!("{repro}- CI: pending"));
     }
     visible.extend(output_blocks);
-    if !dossier.verified_commands.is_empty() {
-        // Reviewer-resolvable labels only: `gate.id` is an internal positional
-        // id (`gate-1`) a reviewer cannot use, so each entry is labeled by its
-        // 1-based position among the visible gate lines above. (#16316)
-        let provenance = dossier
+    visible.extend(render_cook_run(dossier));
+    (!visible.is_empty()).then(|| visible.join("\n\n"))
+}
+
+fn render_cook_run(dossier: &AgentTaskReviewDossier) -> Option<String> {
+    let mut lines = Vec::new();
+    if let Some(run) = &dossier.cook_run {
+        lines.push(format!("- Cook ID: `{}`", code(&run.cook_id)));
+        lines.push(format!("- Attempt run ID: `{}`", code(&run.attempt_run_id)));
+    }
+    // Match the visible gate numbers, not internal positional IDs (#16316).
+    lines.extend(
+        dossier
             .verified_commands
             .iter()
             .enumerate()
@@ -1606,14 +1626,14 @@ fn render_verification(dossier: &AgentTaskReviewDossier) -> Option<String> {
                     position + 1,
                     code(&command.candidate_tree),
                 )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        visible.push(format!(
-            "<a id=\"cook-run\"></a>\n<details><summary>Cook run</summary>\n\n{provenance}\n\n</details>"
-        ));
-    }
-    (!visible.is_empty()).then(|| visible.join("\n\n"))
+            }),
+    );
+    (!lines.is_empty()).then(|| {
+        format!(
+            "<a id=\"cook-run\"></a>\n<details><summary>Cook run</summary>\n\n{}\n\n</details>",
+            lines.join("\n")
+        )
+    })
 }
 
 /// A gate command as a runnable shell block. Newlines are preserved; local
@@ -2599,6 +2619,7 @@ mod tests {
             }],
             evidence: Vec::new(),
             verified_commands: Vec::new(),
+            cook_run: None,
             failed_gate_output: Vec::new(),
             changed_public_contracts: Vec::new(),
             public_contract_evidence: None,
@@ -2619,6 +2640,39 @@ mod tests {
             repro: None,
             delivery: Vec::new(),
             completion: None,
+        }
+    }
+
+    #[test]
+    fn cook_run_names_the_cook_and_attempt_even_without_gates_or_template_section() {
+        let worktree = tempfile::tempdir().unwrap();
+        let mut value = dossier();
+        value.cook_run = Some(AgentTaskReviewCookRun {
+            cook_id: "cook-detached-example".into(),
+            attempt_run_id: "cook-detached-example-attempt-2".into(),
+        });
+        let profile = default_profile();
+        for template in [
+            None,
+            Some("## Summary\nDescribe the change.\n"),
+            Some("## Verification\n"),
+        ] {
+            if let Some(template) = template {
+                std::fs::write(worktree.path().join("PULL_REQUEST_TEMPLATE.md"), template).unwrap();
+            }
+            let body = render_review_dossier_for_worktree(&value, &profile, worktree.path());
+            assert_eq!(
+                body.matches("<details><summary>Cook run</summary>").count(),
+                1
+            );
+            assert!(
+                body.contains("- Cook ID: `cook-detached-example`"),
+                "{body}"
+            );
+            assert!(
+                body.contains("- Attempt run ID: `cook-detached-example-attempt-2`"),
+                "{body}"
+            );
         }
     }
 

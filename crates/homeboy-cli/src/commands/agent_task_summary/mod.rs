@@ -1014,6 +1014,9 @@ fn render_status_summary(payload: &Value) -> Option<String> {
         state
     };
     let mut lines = vec![format!("Agent task {headline}"), format!("Run: {run_id}")];
+    if let Some(cook_id) = string_value(payload, &["cook_id"]) {
+        lines.push(format!("Cook ID: {cook_id}"));
+    }
     if let Some(phase) = string_value(payload, &["phase"]) {
         lines.push(format!("Phase: {phase}"));
     }
