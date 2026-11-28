@@ -2,6 +2,11 @@
 
 All notable changes to the **nodejs** extension will be documented in this file.
 
+## [3.9.15] - 2026-11-28
+
+### Fixed
+- use the review quality-gate commands
+
 ## [3.9.14] - 2026-11-23
 
 ### Fixed
