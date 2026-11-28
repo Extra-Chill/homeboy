@@ -1548,8 +1548,19 @@ impl CliRuntime {
             return std::process::ExitCode::from(2);
         }
 
-        let _cook_startup_admission =
-            match CookStartupAdmission::establish(&mut cli, &mut normalized) {
+        // Startup creates the handoff parent before routing or supervision.
+        // Bind the explicit route now so a daemon settling that parent can
+        // still notify even if no attempt was ever materialized.
+        let mut cook_startup_admission =
+            match crate::core::notification_route::with_current_resolution(
+                Some(notification_resolution.evidence.clone()),
+                || {
+                    crate::core::notification_route::with_current(
+                        notification_route.clone(),
+                        || CookStartupAdmission::establish(&mut cli, &mut normalized),
+                    )
+                },
+            ) {
                 Ok(admission) => admission,
                 Err(error) => {
                     output_runtime::emit_json_result_for_identity(
@@ -1725,6 +1736,9 @@ impl CliRuntime {
                 return std::process::ExitCode::from(exit_code_to_u8(exit_code));
             }
             Err(err) => {
+                if let Some(admission) = &mut cook_startup_admission {
+                    admission.fail(&err.message);
+                }
                 output_runtime::emit_json_result_for_identity(
                     Err(err),
                     output_file.as_deref(),

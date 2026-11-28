@@ -605,17 +605,28 @@ pub(crate) fn settle_undriven_cook(
     lifecycle: &AgentTaskLifecycleStore,
     cook_id: &str,
 ) -> Result<Option<(AgentTaskCookReport, i32)>> {
-    let record = cook_observation_in_store(lifecycle, cook_id)?;
+    // Settlement is about the latest attempt, not the attempt a reader
+    // selects for candidate recovery. An older candidate can otherwise hide
+    // a newer admission or pre-execution failure.
+    let run_id = agent_task_lifecycle::resolve_run_id_in_store(lifecycle, cook_id)?;
+    let mut record = lifecycle.read_record_bounded(&run_id)?;
+    if run_id == cook_id && !record.state().is_terminal() {
+        // Before the index is published, the handoff can already name its
+        // exact materializing attempt. Do not overlook that child's verdict.
+        record = cook_observation_in_store(lifecycle, cook_id)?;
+    }
     use agent_task_lifecycle::cook_run_state::cook_settlement_in_store;
     let recipes = CookRecipeStore::new(lifecycle.roots().clone());
     let state = agent_task_lifecycle::CookRunState::of(&record);
-    if !state.terminal || recipes.cook_driver_held(cook_id)? {
+    if !state.terminal || state.live_gate.is_some() || recipes.cook_driver_held(cook_id)? {
         return Ok(None);
     }
     if !cook_settlement_in_store(&recipes, cook_id, &record.run_id)?.is_settled(&record, false) {
         return Ok(None);
     }
-    let status = super::cook_projections::terminal_fallback_status(state.execution_state);
+    let status = state.status.cook_status().unwrap_or_else(|| {
+        super::cook_projections::terminal_fallback_status(state.execution_state)
+    });
     let failed = state.execution_state != homeboy_lifecycle_contract::RunExecutionState::Succeeded;
     if super::CookOutcome::from_run_metadata(&record.metadata).is_none() {
         agent_task_lifecycle::record_cook_outcome_in_store(
@@ -629,6 +640,7 @@ pub(crate) fn settle_undriven_cook(
     report.stop_reason = record.metadata["pre_execution_failure"]["message"]
         .as_str()
         .or_else(|| record.metadata["execution_step_failure"]["message"].as_str())
+        .or_else(|| record.metadata["cook_controller_failure"]["message"].as_str())
         .or_else(|| record.metadata["unmaterialized_cook_admission"]["reason"].as_str())
         .or_else(|| record.metadata["detached_cook_handoff"]["reason"].as_str())
         .map(str::to_string);
@@ -655,16 +667,20 @@ pub(super) fn finish_cook_terminal_with_report(
     (report, component, exit_code): (&AgentTaskCookReport, Option<&str>, i32),
     source_ids: &[String],
 ) -> Result<()> {
-    if let Some(run_id) = &report.latest_run_id {
-        agent_task_lifecycle::record_cook_outcome_in_store(lifecycle, run_id, exit_code)?;
-    }
-    agent_task_lifecycle::settle_cook_terminal_observations_in_store(
-        lifecycle,
-        cook_id,
-        &report_run_ids(report, source_ids),
-    )?;
+    let persistence = (|| {
+        if let Some(run_id) = &report.latest_run_id {
+            agent_task_lifecycle::record_cook_outcome_in_store(lifecycle, run_id, exit_code)?;
+        }
+        agent_task_lifecycle::settle_cook_terminal_observations_in_store(
+            lifecycle,
+            cook_id,
+            &report_run_ids(report, source_ids),
+        )
+    })();
+    // A terminal report is already available; a failed observation write
+    // must not discard the only notification of that outcome.
     crate::agent_task_notify::cook_terminal_in_store(lifecycle, report, component, exit_code);
-    Ok(())
+    persistence
 }
 
 /// The component a cook is working on, for notification attribution.

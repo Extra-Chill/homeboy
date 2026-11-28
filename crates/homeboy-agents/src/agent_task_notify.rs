@@ -684,10 +684,21 @@ fn cook_terminal_in_store_with(
         .clone()
         .filter(|run_id| !run_id.trim().is_empty())
         .unwrap_or_else(|| report.cook_id.clone());
+    let route = notification_route::current()
+        .or_else(|| {
+            crate::agent_task_lifecycle::durable_notification_route_in_store(
+                lifecycle_store,
+                &route_run_id,
+            )
+        })
+        .or_else(|| {
+            let parent = lifecycle_store.read_record(&report.cook_id).ok()?;
+            NotificationRoute::from_metadata(&parent.metadata)
+        });
     let payload = terminal_payload(report, component, exit_code);
-    // Work its tracker already shows done needs no one's attention (#15984).
-    // Consuming the claim keeps a later observer from announcing it either.
-    if payload.kind == NotifyEventKind::NeedsAttention {
+    // Suppress ambient alerts for resolved work (#15984), but honor an
+    // explicit subscription to this Cook's outcome regardless of its tracker.
+    if payload.kind == NotifyEventKind::NeedsAttention && route.is_none() {
         if let Some(tracker) = resolved_tracker(&report.cook_id) {
             let _ = crate::agent_task_lifecycle::record_cook_terminal_notification_outcome_in_store(
                 &lifecycle_store,
@@ -710,12 +721,6 @@ fn cook_terminal_in_store_with(
     let event = NotifyEvent::lifecycle(payload.kind, &report.cook_id, status)
         .with_title(payload.title.clone().unwrap_or_default())
         .with_payload(payload);
-    let route = notification_route::current().or_else(|| {
-        crate::agent_task_lifecycle::durable_notification_route_in_store(
-            &lifecycle_store,
-            &route_run_id,
-        )
-    });
     let dispatch = notify_outbox::dispatch_with_outbox(
         &event.with_route(route.as_ref()),
         Some(NotifyOnceMarker::new(
@@ -812,8 +817,8 @@ fn continuation_failed_payload(cook_id: &str, run_id: &str, diagnostic: &str) ->
 /// Before #15831 this stop was silent: the provider produced a candidate, the
 /// continuation that would gate, finalize, and open the PR failed inside a
 /// daemon work job, and the Cook sat at `candidate_recoverable` until someone
-/// happened to run `agent-task recover`. Delivered at most once per attempt through
-/// its own marker, so it never consumes the Cook's terminal announcement.
+/// happened to run `agent-task recover`. Routed announcements share the Cook's
+/// terminal marker; ambient alerts retain their per-attempt marker.
 pub fn cook_continuation_failed(cook_id: &str, run_id: &str, diagnostic: &str) {
     let Ok(store) = crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment() else {
         return;
@@ -834,8 +839,25 @@ fn cook_continuation_failed_with(
     else {
         return;
     };
-    // The Cook-level terminal outcome is the authoritative needs-attention
-    // alert. Only add a continuation alert when that outcome is still silent.
+    let route = effective_route(run_id).or_else(|| {
+        let parent = lifecycle_store.read_record(cook_id).ok()?;
+        NotificationRoute::from_metadata(&parent.metadata)
+    });
+    // An explicitly routed continuation failure is the Cook's outcome, not
+    // a separate alert that can race or duplicate the driver's final report.
+    if let Some(route) = route.as_ref() {
+        let mut report = terminal_attempt_report(
+            cook_id,
+            run_id,
+            homeboy_core::cook_status::CookStatus::CandidateRecoverable,
+        );
+        report.stop_reason = Some(diagnostic.to_string());
+        notification_route::with_current(Some(route.clone()), || {
+            cook_terminal_in_store_with(&lifecycle_store, &report, None, 1, resolved_tracker);
+        });
+        return;
+    }
+    // Unrouted continuation alerts keep their existing per-attempt policy.
     if cook_terminal_announced(cook_id) {
         return;
     }
@@ -853,8 +875,7 @@ fn cook_continuation_failed_with(
     let event = NotifyEvent::lifecycle(payload.kind, cook_id, "continuation_failed")
         .with_title(format!("cook needs attention — {cook_id}"))
         .with_payload(payload);
-    let route = effective_route(run_id);
-    let dispatch = notify_outbox::dispatch_with_outbox(&event.with_route(route.as_ref()), None);
+    let dispatch = notify_outbox::dispatch_with_outbox(&event, None);
     match dispatch.disposition {
         NotifyOutboxDisposition::Delivered | NotifyOutboxDisposition::Queued { .. } => {
             let _ = lifecycle_store.confirm_cook_continuation_failed_notification(cook_id, run_id);

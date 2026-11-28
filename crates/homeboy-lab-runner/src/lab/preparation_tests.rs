@@ -187,7 +187,7 @@ fn in_process_connect_authority_keeps_its_owned_tunnel_alive_through_admission_a
     let listener = TcpListener::bind("127.0.0.1:0").expect("daemon listener");
     let address = listener.local_addr().expect("daemon address");
     let daemon = std::thread::spawn(move || {
-        for (path, body) in [
+        let snapshots = [
             (
                 "/health",
                 r#"{"freshness":{"fresh":true,"stale_reason_code":null,"restartable":false,"lease_id":"lease-fresh","pid":1467759,"recovery_evidence":null,"ownership_evidence":null,"daemon_version":null,"daemon_build_identity":null,"runtime_paths":null,"active_jobs":0,"termination_evidence":null,"repair_plan":[]},"pid":1467759,"build_identity":{"display":"homeboy 0.0.0+test"}}"#,
@@ -196,6 +196,30 @@ fn in_process_connect_authority_keeps_its_owned_tunnel_alive_through_admission_a
                 "/jobs?jobs=omit",
                 r#"{"success":true,"data":{"body":{"active_runner_jobs":[],"stale_runner_jobs":[]}}}"#,
             ),
+        ];
+        let job = serde_json::json!({
+            "runner_id": "lab", "job_id": "job-1", "operation": "runner.exec",
+            "source": "direct-daemon", "kind": "test", "status": "running",
+            "command": "homeboy test", "started_at_ms": 0, "updated_at_ms": 0,
+            "elapsed_ms": 0, "heartbeat_age_ms": 0, "claim": {}
+        });
+        // Restart-safe work occupies capacity but does not block a restart.
+        let mut jobs: serde_json::Value = serde_json::from_str(snapshots[1].1).unwrap();
+        jobs["data"]["body"]["active_runner_jobs"] = serde_json::json!([job]);
+        let jobs = jobs.to_string();
+        let mut describe = serde_json::from_str::<serde_json::Value>(snapshots[0].1).unwrap();
+        describe["freshness"]["active_jobs"] = serde_json::json!(1);
+        describe["schema"] =
+            serde_json::json!(homeboy_runner_contract::RUNNER_SERVICE_OBSERVATION_SCHEMA);
+        describe["lease_id"] = serde_json::json!("lease-fresh");
+        describe["active_runner_job_count"] = serde_json::json!(1);
+        describe["active_runner_jobs"] = serde_json::json!([job]);
+        describe["stale_runner_jobs"] = serde_json::json!([]);
+        let describe = serde_json::json!({"success": true, "data": {"body": describe}}).to_string();
+        for (path, body) in [
+            snapshots[0],
+            ("/jobs", jobs.as_str()),
+            ("/runner/describe", describe.as_str()),
         ] {
             let (mut stream, _) = listener.accept().expect("daemon request");
             let mut request = [0; 4096];
@@ -328,14 +352,19 @@ fn in_process_connect_authority_keeps_its_owned_tunnel_alive_through_admission_a
     report.tunnel_pid = Some(tunnel_pid);
     report.remote_daemon_pid = session.remote_daemon_pid;
     connected.session = Some(session.clone());
-    let (_, admitted) = preflight_lab_runner_availability_from_status_with_transport(
+    let (availability, admitted) = preflight_lab_runner_availability_from_status_with_transport(
         &selection,
         |_| Ok(connected.clone()),
         Some(1),
         Some(&report),
         false,
     )
-    .expect("live owned tunnel admits after connect returns");
+    .expect("live owned tunnel reconciles capacity after connect returns");
+    assert_eq!(admitted.active_job_count, 1);
+    assert!(
+        !availability.accepts_jobs,
+        "the restart-safe job still occupies the slot"
+    );
     assert!(homeboy_core::process::pid_is_running(tunnel_pid));
     assert_eq!(
         admitted.session.expect("session").tunnel_pid,

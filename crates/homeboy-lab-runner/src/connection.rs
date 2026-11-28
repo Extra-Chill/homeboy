@@ -2196,6 +2196,25 @@ pub(crate) fn probe_verified_direct_daemon_jobs(
     runner_jobs(runner_id, session)
 }
 
+/// Reconcile capacity from a single lease-bound observation. `/health`
+/// counts restart blockers, not all jobs that occupy runner capacity.
+pub(crate) fn probe_verified_direct_runner_capacity(
+    runner_id: &str,
+    session: &RunnerSession,
+) -> Result<(Vec<ActiveRunnerJobSummary>, Vec<ActiveRunnerJobSummary>)> {
+    let observed = describe_direct_runner_until(
+        runner_id,
+        session,
+        Instant::now() + crate::readonly_probe::readonly_probe_timeout(),
+    )?;
+    if !observed.freshness.fresh || observed.freshness.pid != session.remote_daemon_pid {
+        return Err(Error::internal_unexpected(
+            "runner capacity observation did not match the connected daemon",
+        ));
+    }
+    Ok((observed.active_jobs, observed.stale_jobs))
+}
+
 /// Re-probe the typed health endpoint before a one-operation admission relies
 /// on a connect result that status has not yet projected as live.
 pub(crate) fn probe_verified_direct_daemon_health(
