@@ -522,6 +522,57 @@ exit 1
 }
 
 #[test]
+fn invalid_git_base_measurement_fails_even_with_clean_candidate() {
+    homeboy_core::test_support::with_isolated_home(|home| {
+        let source = tempfile::tempdir().expect("source dir");
+        let run_git = |args: &[&str]| git(source.path(), args);
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "homeboy@example.com"]);
+        run_git(&["config", "user.name", "Homeboy Test"]);
+        let file = source.path().join("legacy.php");
+        std::fs::write(&file, "<?php // base\n").expect("base source");
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "base"]);
+        run_git(&["branch", "baseline"]);
+        std::fs::write(&file, "<?php // candidate\n").expect("candidate source");
+        run_git(&["commit", "-qam", "candidate"]);
+
+        let component = routed_lint_component(
+            home.path(),
+            source.path(),
+            r#"#!/bin/sh
+printf '[]' > "$HOMEBOY_LINT_FINDINGS_FILE"
+if grep -q candidate "$HOMEBOY_LINT_GLOB"; then
+  exit 0
+fi
+echo 'Invalid ESLint measurement: File ignored because outside of base path.' >&2
+exit 2
+"#,
+        );
+        let mut args = lint_args();
+        args.changed_since = Some("baseline".to_string());
+        args.precomputed_changed_files = Some(vec!["legacy.php".to_string()]);
+        let result = run_main_lint_workflow(
+            &component,
+            source.path(),
+            args,
+            &RunDir::create().expect("run dir"),
+        )
+        .expect("workflow result");
+
+        assert_eq!((result.status.as_str(), result.exit_code), ("error", 2));
+        assert!(result.infrastructure_failure);
+        assert!(result.baseline_comparison.is_none());
+        assert!(
+            !result
+                .baseline_provenance
+                .expect("baseline provenance")
+                .compared
+        );
+    });
+}
+
+#[test]
 fn scoped_zero_findings_do_not_compare_unrelated_legacy_baseline() {
     homeboy_core::test_support::with_isolated_home(|home| {
         let source = tempfile::tempdir().expect("source dir");
@@ -658,11 +709,12 @@ fn changed_since_gate_treats_full_scope_stored_baseline_findings_as_known() {
             r#"#!/bin/sh
 if grep -q candidate "$HOMEBOY_LINT_GLOB"; then
   printf '[{"tool":"phpcs","message":"standing warning","fingerprint":"standing","file":"legacy.php"},{"tool":"phpcs","message":"introduced","fingerprint":"introduced","file":"legacy.php"}]' > "$HOMEBOY_LINT_FINDINGS_FILE"
-else
-  printf '[]' > "$HOMEBOY_LINT_FINDINGS_FILE"
+  printf '[{"tool":"phpcs","status":"passed","finding_count":2}]' > "$HOMEBOY_LINT_PRODUCERS_FILE"
+  exit 1
 fi
-printf '[{"tool":"phpcs","status":"passed","finding_count":1}]' > "$HOMEBOY_LINT_PRODUCERS_FILE"
-exit 1
+printf '[]' > "$HOMEBOY_LINT_FINDINGS_FILE"
+printf '[{"tool":"phpcs","status":"passed","finding_count":0}]' > "$HOMEBOY_LINT_PRODUCERS_FILE"
+exit 0
 "#,
         );
         let mut args = lint_args();

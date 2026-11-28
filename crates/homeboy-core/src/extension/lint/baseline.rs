@@ -104,10 +104,7 @@ struct LintFingerprint<'a>(&'a HomeboyFinding);
 
 impl Fingerprintable for LintFingerprint<'_> {
     fn fingerprint(&self) -> String {
-        self.0
-            .fingerprint
-            .clone()
-            .unwrap_or_else(|| self.0.message.clone())
+        finding_fingerprint(self.0).to_owned()
     }
 
     fn description(&self) -> String {
@@ -120,6 +117,10 @@ impl Fingerprintable for LintFingerprint<'_> {
             self.0.category.as_deref().unwrap_or(self.0.tool.as_str())
         )
     }
+}
+
+pub(super) fn finding_fingerprint(finding: &HomeboyFinding) -> &str {
+    finding.fingerprint.as_deref().unwrap_or(&finding.message)
 }
 
 pub type LintBaseline = generic::Baseline<LintBaselineMetadata>;
