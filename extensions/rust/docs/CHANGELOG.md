@@ -2,6 +2,11 @@
 
 All notable changes to the **rust** extension will be documented in this file.
 
+## [1.37.16] - 2026-11-28
+
+### Fixed
+- use the review quality-gate commands
+
 ## [1.37.15] - 2026-11-28
 
 ### Fixed
