@@ -134,6 +134,9 @@ pub(super) fn durable_transient_pre_execution_failure(
         })
         && super::cook_recipe::has_unambiguous_zero_execution(record)
         && !record.metadata["lab_pre_execution_circuit"].is_object()
+        // An operator-authorized placement transition already decided how
+        // this attempt continues; it is not an automatic replacement.
+        && !record.metadata["execution_placement_transition"].is_object()
         && homeboy_runner_contract::find_resource_guard_stop(&record.metadata).is_none()
 }
 
