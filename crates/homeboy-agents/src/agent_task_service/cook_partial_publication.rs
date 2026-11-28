@@ -62,6 +62,19 @@ pub(crate) fn publish_operator_verified_cook_with<B: AgentTaskPrFinalizationBack
             "an already partially published candidate cannot be attested as complete",
         ));
     }
+    // Validate the rendered evidence before persisting the immutable receipt;
+    // an unrenderable receipt would block every later publication.
+    for item in super::operator_acceptance_evidence(evidence) {
+        if item.summary.contains(|c: char| c.is_control())
+            || item.summary.contains("<!--")
+            || item.summary.contains("</")
+        {
+            return Err(invalid(&format!(
+                "evidence line cannot contain control characters or closing markup: {}",
+                item.summary
+            )));
+        }
+    }
     if preflight {
         return Ok((
             json!({"status": "validated", "operator_verified": true, "evidence": evidence}),

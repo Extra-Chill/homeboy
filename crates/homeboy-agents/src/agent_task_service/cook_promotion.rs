@@ -4678,10 +4678,9 @@ fn review_form_for_finalization_in_store(
                 }) {
                     form.completion = Some(crate::agent_task_review_dossier::AiReviewCompletion::Complete);
                     form.incomplete_reason.clear();
-                    form.evidence.push(AgentTaskReviewEvidence {
-                        summary: format!("Operator-verified acceptance: {}", attestation["evidence"].as_str().unwrap_or_default()),
-                        url: None,
-                    });
+                    form.evidence.extend(operator_acceptance_evidence(
+                        attestation["evidence"].as_str().unwrap_or_default(),
+                    ));
                 }
             }
             if record.metadata.get("partial_delivery").is_none() {
@@ -6735,4 +6734,18 @@ mod replacement_green_gate_status_tests {
             .unwrap();
         assert!(tail.len() <= 4096 + "…[truncated]".len());
     }
+}
+
+/// Operator evidence is free text (often a multi-line list). Each non-empty
+/// line becomes one reviewer evidence entry, because a PR-body evidence
+/// summary is a single line.
+pub(super) fn operator_acceptance_evidence(text: &str) -> Vec<AgentTaskReviewEvidence> {
+    text.lines()
+        .map(|line| line.trim().trim_start_matches(['-', '*']).trim())
+        .filter(|line| !line.is_empty())
+        .map(|line| AgentTaskReviewEvidence {
+            summary: format!("Operator-verified acceptance: {line}"),
+            url: None,
+        })
+        .collect()
 }
