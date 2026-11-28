@@ -97,7 +97,7 @@ pub fn merge_config_with_map_replacement<T: Serialize + DeserializeOwned>(
     if let Some(base_obj) = base.as_object_mut() {
         for &field in replaceable_maps {
             if patch_obj.get(field).is_some_and(Value::is_object) {
-                if should_replace(field, replace_fields) {
+                if replace_fields.iter().any(|replace| replace == field) {
                     base_obj.insert(field.to_string(), Value::Object(Map::new()));
                 } else {
                     base_obj
