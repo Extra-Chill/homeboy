@@ -66,3 +66,50 @@ impl OfflineGithub {
         Self { _path, _bin: bin }
     }
 }
+
+#[cfg(unix)]
+#[cfg(test)]
+mod tests {
+    use super::OfflineGithub;
+    use homeboy_core::test_support::env_lock;
+    use std::process::{Command, Output, Stdio};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    fn curl_with_open_stdin(github: &OfflineGithub) -> Output {
+        let mut child = Command::new(github._bin.path().join("curl"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn fake curl");
+        let deadline = Instant::now() + Duration::from_secs(1);
+
+        // try_wait leaves the stdin pipe open, unlike wait or wait_with_output.
+        while child.try_wait().expect("poll fake curl").is_none() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                child.wait().expect("reap fake curl");
+                panic!("fake curl did not exit with stdin held open");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        child.wait_with_output().expect("collect fake curl output")
+    }
+
+    #[test]
+    fn not_found_curl_exits_with_stdin_open() {
+        let _env = env_lock();
+        let output = curl_with_open_stdin(&OfflineGithub::not_found());
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"\n404");
+    }
+
+    #[test]
+    fn unreachable_curl_exits_with_stdin_open() {
+        let _env = env_lock();
+        let output = curl_with_open_stdin(&OfflineGithub::unreachable());
+        assert_eq!(output.status.code(), Some(7));
+    }
+}
