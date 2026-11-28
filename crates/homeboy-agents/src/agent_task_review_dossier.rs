@@ -1605,8 +1605,21 @@ fn render_verification(dossier: &AgentTaskReviewDossier) -> Option<String> {
 fn render_cook_run(dossier: &AgentTaskReviewDossier) -> Option<String> {
     let mut lines = Vec::new();
     if let Some(run) = &dossier.cook_run {
-        lines.push(format!("- Cook ID: `{}`", code(&run.cook_id)));
-        lines.push(format!("- Attempt run ID: `{}`", code(&run.attempt_run_id)));
+        // These identifiers are the purpose of this section (mapping a PR back
+        // to its Cook), so they bypass the internal-run-id redaction. They are
+        // published only when they are plain identifiers.
+        for (label, id) in [
+            ("Cook ID", &run.cook_id),
+            ("Attempt run ID", &run.attempt_run_id),
+        ] {
+            if !id.is_empty()
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            {
+                lines.push(format!("- {label}: `{id}`"));
+            }
+        }
     }
     // Match the visible gate numbers, not internal positional IDs (#16316).
     lines.extend(
@@ -2648,8 +2661,8 @@ mod tests {
         let worktree = tempfile::tempdir().unwrap();
         let mut value = dossier();
         value.cook_run = Some(AgentTaskReviewCookRun {
-            cook_id: "cook-detached-example".into(),
-            attempt_run_id: "cook-detached-example-attempt-2".into(),
+            cook_id: "cook-detached-a39a38c2-0c3e-4b70".into(),
+            attempt_run_id: "cook-detached-a39a38c2-0c3e-4b70-attempt-2-6fc434e1".into(),
         });
         let profile = default_profile();
         for template in [
@@ -2666,11 +2679,13 @@ mod tests {
                 1
             );
             assert!(
-                body.contains("- Cook ID: `cook-detached-example`"),
+                body.contains("- Cook ID: `cook-detached-a39a38c2-0c3e-4b70`"),
                 "{body}"
             );
             assert!(
-                body.contains("- Attempt run ID: `cook-detached-example-attempt-2`"),
+                body.contains(
+                    "- Attempt run ID: `cook-detached-a39a38c2-0c3e-4b70-attempt-2-6fc434e1`"
+                ),
                 "{body}"
             );
         }
