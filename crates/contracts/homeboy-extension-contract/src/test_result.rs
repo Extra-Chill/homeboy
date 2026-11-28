@@ -31,10 +31,8 @@ pub struct TestScopeOutput {
     pub selected_files: Vec<String>,
     /// Changed files that are production or test source (per the component's
     /// drift source/test patterns) yet selected zero tests. A non-empty list
-    /// with `selected_count == 0` is a false-green: source changed but the
-    /// changed-scope gate would otherwise pass without running any test.
-    /// Documentation/config-only changes leave this empty so a genuine no-test
-    /// scope can still pass. (#8340)
+    /// triggers a full-suite fallback. Documentation/config-only changes that
+    /// do not affect the test harness leave this empty.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub source_changes_without_tests: Vec<String>,
     /// Scope mode the run was originally planned with before Homeboy widened
@@ -58,6 +56,8 @@ pub const TEST_SCOPE_MODE_CHANGED: &str = "changed";
 /// Widening reason: a test-harness config file changed and the changed scope
 /// selected zero tests, so only the full suite can evidence the change.
 pub const TEST_SCOPE_WIDENING_HARNESS_CHANGED: &str = "harness_changed";
+/// Widening reason: changed source did not map to any tests.
+pub const TEST_SCOPE_WIDENING_UNMAPPED_SOURCE: &str = "unmapped_source";
 
 impl TestScopeOutput {
     /// Re-plan this changed scope as a full-suite scope, recording why.

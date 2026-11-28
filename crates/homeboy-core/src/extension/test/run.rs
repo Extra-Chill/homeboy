@@ -431,10 +431,8 @@ fn execution_fingerprint(
 /// consumer has to special-case.
 ///
 /// This must never be reached for a zero selection where
-/// `source_changes_without_tests` is non-empty (the `is_broken_instrument`
-/// case, #8340/#10685) -- that remains a hard failure, unchanged, because a
-/// zero next to impacted-but-uncovered source is not a decided, safe
-/// outcome.
+/// `source_changes_without_tests` is non-empty: that scope widens to a
+/// full-suite run instead of reporting empty evidence.
 ///
 /// The fingerprints below are not toolchain/workspace measurements -- no
 /// tests ran, so there is nothing to fingerprint that way. They are a
@@ -1394,9 +1392,8 @@ pub fn run_main_test_workflow(
 /// Returns `(changed_scope, receipt)`: `changed_scope` is the scope the run
 /// executes as a changed-scope run (`None` once widened, so the run takes the
 /// same path as `--scope full`), and `receipt` is the scope recorded on the
-/// result. Widening happens only when the changed scope selected zero tests
-/// and at least one changed test-harness config file is among the impacted
-/// files; inventory mode never widens (it enumerates the full inventory).
+/// result. Widen when source or harness files changed but no tests were
+/// selected. Inventory mode already enumerates the full inventory.
 fn plan_changed_scope_widening(
     planned: Option<TestScopeOutput>,
     inventory_mode: bool,
@@ -1404,7 +1401,10 @@ fn plan_changed_scope_widening(
     let Some(scope) = planned else {
         return (None, None);
     };
-    if inventory_mode || !scope.selected_files.is_empty() {
+    if inventory_mode
+        || !scope.selected_files.is_empty()
+        || scope.source_changes_without_tests.is_empty()
+    {
         return (Some(scope.clone()), Some(scope));
     }
     let harness_files: Vec<String> = scope
@@ -1413,13 +1413,17 @@ fn plan_changed_scope_widening(
         .filter(|file| crate::extension::test::drift::is_test_harness_config_path(file))
         .cloned()
         .collect();
-    if harness_files.is_empty() {
-        return (Some(scope.clone()), Some(scope));
-    }
-    let widened = scope.widened_to_full(
-        homeboy_extension_contract::test_result::TEST_SCOPE_WIDENING_HARNESS_CHANGED,
-        harness_files,
-    );
+    use homeboy_extension_contract::test_result::{
+        TEST_SCOPE_WIDENING_HARNESS_CHANGED, TEST_SCOPE_WIDENING_UNMAPPED_SOURCE,
+    };
+    let widened = if harness_files.is_empty() {
+        scope.widened_to_full(
+            TEST_SCOPE_WIDENING_UNMAPPED_SOURCE,
+            scope.source_changes_without_tests.clone(),
+        )
+    } else {
+        scope.widened_to_full(TEST_SCOPE_WIDENING_HARNESS_CHANGED, harness_files)
+    };
     (None, Some(widened))
 }
 
@@ -1443,16 +1447,8 @@ fn run_main_test_workflow_inner(
     };
     let inventory_mode = test_inventory_mode(&args.ci_env);
 
-    // A changed scope that selected zero tests while a test-harness config file
-    // changed (e.g. `.github/workflows/ci.yml`, `phpunit.xml.dist`) cannot be
-    // evidenced by a zero-test run: the changed file decides how tests run, so
-    // only executing the suite proves it still works. Rather than refusing the
-    // run, re-plan it as a full-suite run and execute it through the exact
-    // path a `--scope full` run uses (no changed-scope env, no selection). The
-    // receipt records `mode: "full"`, `widened_from: "changed"`,
-    // `widening_reason: "harness_changed"` and the harness files. Zero
-    // selection after a plain source change keeps its refusal below.
-    // (Extra-Chill/homeboy#16237)
+    // Missing test mappings are not evidence. Run the full suite through the
+    // same path as `--scope full` instead of failing before the runner starts.
     let (changed_scope, test_scope_receipt) =
         plan_changed_scope_widening(planned_changed_scope, inventory_mode);
     if let Some(widened) = test_scope_receipt
@@ -1461,9 +1457,9 @@ fn run_main_test_workflow_inner(
     {
         homeboy_core::log_status!(
             "test",
-            "changed scope selected zero tests but {} test-harness config file(s) changed since {}; running the full suite: {}",
-            widened.widening_files.len(),
+            "changed scope selected zero tests since {} ({}); running the full suite: {}",
             widened.changed_since.as_deref().unwrap_or("unknown"),
+            widened.widening_reason.as_deref().unwrap_or("unknown"),
             widened.widening_files.join(", ")
         );
     }
@@ -1495,109 +1491,8 @@ fn run_main_test_workflow_inner(
         if scope.selected_files.is_empty() && !inventory_mode {
             let changed_ref = scope.changed_since.as_deref().unwrap_or("unknown");
 
-            // Fail closed when production/test source changed but the scope
-            // selected zero tests: passing green there is not release evidence,
-            // it just means the change-to-test mapping missed the impacted
-            // files. Documentation/config-only changes leave
-            // `source_changes_without_tests` empty and still pass. (#8340)
-            //
-            // Restated through the shared predicate (#10685) without changing
-            // behaviour: zero tests selected is the observation, and the
-            // impacted source files are the independently-known population that
-            // says whether that zero is honest. A non-empty population makes
-            // this `Contradicted` -- a provably broken instrument, and the one
-            // outcome that is a hard error rather than an `unknown`. #8340
-            // reached that conclusion on its own, three months before #10685
-            // named it; the two agree exactly, which is the main reason this
-            // predicate is worth sharing.
-            //
-            // This hard fail is deliberately preserved (#15022): the fix there
-            // is only for the *honest* zero below -- a scope that resolved to
-            // zero with an empty `source_changes_without_tests` population,
-            // e.g. a docs/workflow/config-only change. A zero selection next
-            // to a non-empty population is still a broken instrument, not a
-            // decided, safe outcome, and stays a hard failure with the same
-            // evidence and findings as before.
-            let scope_measurement = Measurement::units(scope.selected_files.len() as u64)
-                .against_population(scope.source_changes_without_tests.len() as u64);
-            if scope_measurement.assess().is_broken_instrument() {
-                let impacted = &scope.source_changes_without_tests;
-                let preview = impacted
-                    .iter()
-                    .take(10)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let more = impacted.len().saturating_sub(10);
-                let impacted_summary = if more > 0 {
-                    format!("{preview}, and {more} more")
-                } else {
-                    preview
-                };
-
-                // Harness-config changes never reach this refusal: a zero
-                // selection next to a changed harness file is widened to a
-                // full-suite run above (#16237). What remains is a source
-                // change the change-to-test mapping missed.
-                let message = format!(
-                    "Changed-scope test gate selected zero tests, but {} source file(s) changed since {changed_ref}: {impacted_summary}. Zero selection is not valid test evidence for a source change.",
-                    impacted.len(),
-                );
-                let findings = Some(vec![HomeboyFinding::builder("test", message.clone())
-                    .rule("changed_scope_zero_tests_for_source_change")
-                    .category("test-scope")
-                    .severity("error")
-                    .build()]);
-                let hints = Some(vec![
-                    format!(
-                        "Add or route a test for the changed source, or run the full suite: homeboy review test {}",
-                        args.component_id
-                    ),
-                    "If these changes are intentionally test-exempt, exclude them from the release/test scope so the gate can pass with a typed reason.".to_string(),
-                ]);
-
-                return Ok(TestRunWorkflowResult {
-                    status: "failed".to_string(),
-                    component: args.component_label,
-                    exit_code: 1,
-                    runner_exit_code: None,
-                    test_counts: None,
-                    test_inventory: None,
-                    test_inventory_rejection: None,
-                    test_runtime_evidence: Some(TestRuntimeEvidence::InvalidEvidence {
-                        reason: "test execution stopped before an exact runtime plan was available"
-                            .to_string(),
-                    }),
-                    test_durations: None,
-                    findings,
-                    failure_analysis_input: None,
-                    coverage: None,
-                    baseline_comparison: None,
-                    analysis: None,
-                    hints,
-                    test_scope: Some(scope.clone()),
-                    summary: if args.json_summary {
-                        Some(build_test_summary(None, None, 0))
-                    } else {
-                        None
-                    },
-                    raw_output: None,
-                    extension_phase_timings: Vec::new(),
-                    cargo_target: None,
-                });
-            }
-
-            // No source-relevant change: a genuine, honest no-test scope
-            // (documentation/config/workflow-only) is a decided, reproducible
-            // outcome -- not a case where "an exact runtime plan was [never]
-            // available". That phrase, and `TestRuntimeEvidence::InvalidEvidence`
-            // generally, names a run that stopped *before* it could decide
-            // anything: a missing adapter inventory, a killed child, a
-            // malformed shard manifest. A `--changed-since` scope that
-            // resolved cleanly to zero, with nothing impacted left uncovered,
-            // is the opposite of that, so it is reported as a valid, passing,
-            // empty result: an empty inventory and no failed test IDs, exactly
-            // the shape every other passing Test run produces (#15022).
+            // Unmapped source changes already widened to the full suite, so
+            // this empty scope is a valid, passing no-test decision (#15022).
             let hints = vec![
                 format!(
                     "No impacted tests found for --changed-since {changed_ref} (no production or test source changed)"
@@ -2156,8 +2051,9 @@ fn run_main_test_workflow_inner(
         .filter(|scope| scope.widened_from.is_some())
     {
         hints.push(format!(
-            "Changed scope selected zero tests but test-harness config changed since {} ({}); ran the full suite instead.",
+            "Changed scope selected zero tests since {} ({}); ran the full suite instead: {}.",
             widened.changed_since.as_deref().unwrap_or("unknown"),
+            widened.widening_reason.as_deref().unwrap_or("unknown"),
             widened.widening_files.join(", ")
         ));
     }
@@ -4799,15 +4695,6 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
             assert!(env.contains("HOMEBOY_CHANGED_SINCE=unset"), "{env}");
             assert!(env.contains("HOMEBOY_CHANGED_TEST_FILES=unset"), "{env}");
             assert!(result.runner_exit_code.is_some());
-            assert!(
-                result.findings.iter().flatten().all(|finding| !finding
-                    .rule
-                    .as_deref()
-                    .unwrap_or_default()
-                    .starts_with("changed_scope_zero_tests")),
-                "a widened run must not emit a zero-selection finding: {:?}",
-                result.findings
-            );
 
             let scope = result.test_scope.expect("widened scope receipt");
             assert_eq!(scope.mode, "full");
@@ -4822,15 +4709,11 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
         });
     }
 
-    /// Zero selection after a plain source change (no harness file) keeps its
-    /// refusal: the change-to-test mapping missed the impacted source, so the
-    /// run fails closed without invoking the runner or widening (#8340).
     #[cfg(unix)]
     #[test]
-    fn zero_selection_for_a_source_only_change_still_fails_closed() {
+    fn zero_selection_for_unmapped_source_widens_to_the_full_suite() {
         homeboy_core::test_support::with_isolated_home(|home| {
             let source = tempfile::tempdir().expect("source workspace");
-            let marker = source.path().join("runner-ran");
             let component =
                 zero_scope_fixture_component(home.path(), source.path(), "zero-scope-source");
             let mut args = fixture_workflow_args(&component);
@@ -4843,38 +4726,19 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
                 args,
                 &RunDir::create().expect("run directory"),
             )
-            .expect("source-only zero selection is a decided result, closed by policy");
+            .expect("unmapped source widens to a full-suite run");
 
-            assert_eq!(result.status, "failed");
-            assert_eq!(result.exit_code, 1);
-            assert_eq!(result.runner_exit_code, None);
-            assert!(
-                !marker.exists(),
-                "a fail-closed zero selection must not invoke the runner"
-            );
-            assert!(matches!(
-                result.test_runtime_evidence,
-                Some(TestRuntimeEvidence::InvalidEvidence { ref reason })
-                    if reason == "test execution stopped before an exact runtime plan was available"
-            ));
-            let findings = result.findings.expect("source finding");
-            assert_eq!(findings.len(), 1);
-            assert_eq!(
-                findings[0].rule.as_deref(),
-                Some("changed_scope_zero_tests_for_source_change")
-            );
-            assert!(findings[0]
-                .message
-                .contains("Zero selection is not valid test evidence for a source change"));
-            let scope = result.test_scope.expect("scope preserved");
-            assert_eq!(scope.mode, "changed");
-            assert!(scope.widened_from.is_none());
-            assert!(scope.widening_reason.is_none());
-            assert!(scope.widening_files.is_empty());
-            assert_eq!(
-                scope.source_changes_without_tests,
-                vec!["src/lib.rs".to_string()]
-            );
+            assert_eq!(result.runner_exit_code, Some(0));
+            let env = std::fs::read_to_string(source.path().join("runner-ran"))
+                .expect("a widened run invokes the runner");
+            assert!(env.contains("HOMEBOY_CHANGED_SINCE=unset"), "{env}");
+            assert!(env.contains("HOMEBOY_CHANGED_TEST_FILES=unset"), "{env}");
+            let scope = result.test_scope.expect("widened scope receipt");
+            assert_eq!(scope.mode, "full");
+            assert_eq!(scope.widened_from.as_deref(), Some("changed"));
+            assert_eq!(scope.widening_reason.as_deref(), Some("unmapped_source"));
+            assert_eq!(scope.widening_files, ["src/lib.rs"]);
+            assert_eq!(scope.source_changes_without_tests, scope.widening_files);
         });
     }
 
