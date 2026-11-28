@@ -1625,8 +1625,7 @@ mod tests {
             load_fallback: false,
             observed_load_per_cpu: Some(12500),
             logical_cpus: Some(4),
-            admission_reason: None,
-            reservation: None,
+            ..Default::default()
         });
         summary.daemon_lease_verdict.fresh = false;
         let output = RunnerOutput {
@@ -1643,6 +1642,44 @@ mod tests {
         assert!(text.contains("Daemon:"));
         assert!(text.contains("Blocking lease:"));
         assert!(!text.contains("command-result"));
+    }
+
+    #[test]
+    fn status_pressure_includes_the_limits_applied_to_the_same_observation() {
+        use homeboy::core::runner_pressure::PressureThresholds;
+
+        let mut report = stale_daemon_report();
+        let mut freshness: DaemonFreshnessReport = serde_json::from_value(serde_json::json!({
+            "fresh": true, "restartable": false, "active_jobs": 0,
+            "runtime_paths": {"pressure": {"cpu": 800, "io": 1475}, "loaded_at": "now", "paths": []}
+        }))
+        .unwrap();
+        freshness
+            .runtime_paths
+            .as_mut()
+            .unwrap()
+            .apply_pressure_thresholds(PressureThresholds {
+                io: 12,
+                ..Default::default()
+            });
+        report.daemon_freshness = Some(freshness);
+        let output = RunnerOutput {
+            extra: RunnerExtra {
+                admission_summary: Some(report.admission_summary()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(output).unwrap();
+        let pressure = &wire["admission_summary"]["pressure"];
+        assert_eq!(pressure["admission_reason"], "pressure");
+        assert_eq!(pressure["io"], 1475);
+        assert_eq!(pressure["units"]["io"], "hundredths_of_percent");
+        assert_eq!(pressure["pressure_thresholds"]["io"], 12);
+        assert_eq!(
+            pressure["pressure_thresholds"]["units"]["io"],
+            "whole_percent"
+        );
     }
 
     #[test]
