@@ -1012,29 +1012,14 @@ pub(super) fn run_materialized_provider_command_once(
     env.retain(|(key, _)| key != "PI_CODING_AGENT_DIR");
     env.push(("PI_CODING_AGENT_DIR".into(), dir));
 
-    // Hold admission for the provider lifetime (including target publication).
-    // The provider writes to a private target, not the shared warm cache.
-    let cargo_target = match provider_cargo_target(
-        run_id.unwrap_or(&execution.plan_id),
-        cwd.as_deref(),
-        &env,
-    ) {
+    let cargo_target = match provider_cargo_target(cwd.as_deref(), &env) {
         Ok(target) => target,
         Err(error) => {
-            let contention = matches!(error.details["reason"].as_str(), Some("contention" | "deadline_exhausted"));
             return failure_outcome(
                 request,
                 AgentTaskOutcomeStatus::Failed,
-                if contention {
-                    AgentTaskFailureClassification::Capacity
-                } else {
-                    AgentTaskFailureClassification::ExecutionFailed
-                },
-                if contention {
-                    super::CARGO_TARGET_CONTENTION
-                } else {
-                    super::CARGO_CACHE_UNAVAILABLE
-                },
+                AgentTaskFailureClassification::ExecutionFailed,
+                super::CARGO_CACHE_UNAVAILABLE,
                 error.message,
                 json!({ "provider": provider.id, "pre_provider": true, "lease": error.details }),
             );
@@ -1914,7 +1899,6 @@ mod component_environment_tests {
 }
 
 fn provider_cargo_target(
-    run_id: &str,
     cwd: Option<&Path>,
     environment: &[(String, String)],
 ) -> homeboy_core::Result<Option<homeboy_core::ManagedCargoTarget>> {
@@ -1928,13 +1912,54 @@ fn provider_cargo_target(
         return Ok(None);
     }
     let environment = environment.iter().cloned().collect();
-    homeboy_core::cleanup::admit_managed_cargo_provider(
+    homeboy_core::cleanup::acquire_managed_cargo_target_for_environment(
         "agent-task-cargo",
-        run_id,
         cwd,
+        None,
         &environment,
     )
     .map(Some)
+}
+
+#[cfg(test)]
+mod cargo_target_tests {
+    use super::provider_cargo_target;
+    use homeboy_core::test_support::{with_isolated_home, EnvVarGuard};
+    use std::sync::Barrier;
+
+    #[test]
+    fn overlapping_providers_acquire_distinct_private_cargo_targets() {
+        with_isolated_home(|home| {
+            let root = home.path().join("shared-targets");
+            let _root = EnvVarGuard::set("HOMEBOY_CARGO_TARGET_ROOT", &root);
+            let workspace = tempfile::tempdir().expect("workspace");
+            std::fs::write(
+                workspace.path().join("homeboy.json"),
+                r#"{"id":"cargo-fixture","managed_execution":{"shared_cargo_target":true}}"#,
+            )
+            .unwrap();
+
+            let start = Barrier::new(2);
+            let (first, second) = std::thread::scope(|scope| {
+                let acquire = || {
+                    start.wait();
+                    provider_cargo_target(Some(workspace.path()), &[])
+                        .expect("acquire provider target")
+                        .expect("managed target enabled")
+                };
+                let first = scope.spawn(acquire);
+                let second = scope.spawn(acquire);
+                (first.join().unwrap(), second.join().unwrap())
+            });
+
+            for target in [&first, &second] {
+                assert_eq!(target.resolution(), "isolated");
+                assert!(target.target_dir().starts_with(&root));
+                assert!(target.target_dir().is_dir());
+            }
+            assert_ne!(first.target_dir(), second.target_dir());
+        });
+    }
 }
 
 // Provider adapters that predate the top-level declaration field consume the

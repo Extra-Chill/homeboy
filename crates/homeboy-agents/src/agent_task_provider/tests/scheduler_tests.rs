@@ -917,11 +917,12 @@ fn provider_default_timeout_returns_structured_outcome_without_explicit_timeout(
 }
 
 #[test]
-fn shared_cargo_target_contention_refuses_provider_before_spawn() {
+fn cargo_cache_io_failure_is_reported_before_provider_spawn() {
     use homeboy_core::test_support::{with_isolated_home, EnvVarGuard};
 
     with_isolated_home(|home| {
         let root = home.path().join("shared-targets");
+        fs::write(&root, "not a directory").unwrap();
         let _root = EnvVarGuard::set("HOMEBOY_CARGO_TARGET_ROOT", &root);
         let workspace = tempfile::tempdir().expect("workspace");
         fs::write(
@@ -929,18 +930,11 @@ fn shared_cargo_target_contention_refuses_provider_before_spawn() {
             r#"{"id":"cargo-fixture","managed_execution":{"shared_cargo_target":true}}"#,
         )
         .unwrap();
-        let holder = homeboy_core::cleanup::admit_managed_cargo_provider(
-            "agent-task-cargo",
-            "competing-cook-run",
-            workspace.path(),
-            &Default::default(),
-        )
-        .expect("first Cook admitted");
         let marker = home.path().join("provider-started");
         let fake = FakePi::new(&format!("touch {}", shell_quote(marker.to_str().unwrap())));
-        let mut request = fake.request("cargo-contender");
+        let mut request = fake.request("cargo-cache-unavailable");
         request.workspace.root = Some(workspace.path().display().to_string());
-        let mut plan = AgentTaskPlan::new("cargo-contention", vec![request]);
+        let mut plan = AgentTaskPlan::new("cargo-cache-io-failure", vec![request]);
         plan.options.rotation = Some(AgentTaskProviderRotationPolicy {
             entries: vec![
                 AgentTaskProviderRotationEntry {
@@ -954,11 +948,11 @@ fn shared_cargo_target_contention_refuses_provider_before_spawn() {
             ],
             ..Default::default()
         });
-        let run_id = "contending-cook-run";
+        let run_id = "cook-with-broken-cache";
         let store = crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
             .expect("lifecycle store");
         crate::agent_task_lifecycle::submit_plan_in_store(&store, &plan, Some(run_id))
-            .expect("submit contender");
+            .expect("submit Cook");
         let aggregate = AgentTaskScheduler::new(Arc::new(
             ExtensionProviderAgentTaskExecutor::with_providers(vec![fake.provider()]),
         ))
@@ -966,7 +960,7 @@ fn shared_cargo_target_contention_refuses_provider_before_spawn() {
         .with_run_id(run_id)
         .run(plan);
 
-        let record = store.read_record(run_id).expect("durable contender");
+        let record = store.read_record(run_id).expect("durable Cook run");
         assert_eq!(record.provider_executions_consumed(), 0);
         assert_eq!(
             record.metadata["provider_executions"][0]["state"],
@@ -975,13 +969,13 @@ fn shared_cargo_target_contention_refuses_provider_before_spawn() {
         let outcome = &aggregate.outcomes[0];
         assert_eq!(
             outcome.failure_classification,
-            Some(AgentTaskFailureClassification::Capacity),
+            Some(AgentTaskFailureClassification::ExecutionFailed),
             "{outcome:?}"
         );
         let diagnostic = outcome
             .diagnostics
             .iter()
-            .find(|d| d.class == "agent_task.cargo_target_contention")
+            .find(|d| d.class == crate::agent_task_provider::CARGO_CACHE_UNAVAILABLE)
             .unwrap();
         let lease = &diagnostic.data["lease"];
         let path = lease["target_path"].as_str().unwrap();
@@ -993,7 +987,6 @@ fn shared_cargo_target_contention_refuses_provider_before_spawn() {
         assert!(diagnostic
             .message
             .contains(lease["os_error"].as_str().unwrap()));
-        assert!(diagnostic.message.contains("competing-cook-run"));
         assert_eq!(outcome.metadata["execution_budget"]["executions_used"], 0);
         assert!(!outcome
             .diagnostics
@@ -1001,14 +994,6 @@ fn shared_cargo_target_contention_refuses_provider_before_spawn() {
             .any(|d| d.class == "agent_task.provider_rotation_exhausted"));
         assert!(outcome.metadata["provider_rotation"].is_null());
         assert!(!marker.exists());
-        drop(holder);
-        assert!(homeboy_core::cleanup::admit_managed_cargo_provider(
-            "agent-task-cargo",
-            "next-cook-run",
-            workspace.path(),
-            &Default::default(),
-        )
-        .is_ok());
     });
 }
 

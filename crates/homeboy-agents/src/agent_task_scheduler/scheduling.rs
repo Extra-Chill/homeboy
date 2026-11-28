@@ -1754,12 +1754,12 @@ mod execution_budget_evidence_tests {
     }
 
     #[test]
-    fn shared_cargo_target_contention_after_rotation_is_not_exhaustion() {
+    fn cargo_cache_io_failure_after_rotation_is_not_exhaustion() {
         let mut outcome = failed_outcome();
-        outcome.failure_classification = Some(AgentTaskFailureClassification::Capacity);
+        outcome.failure_classification = Some(AgentTaskFailureClassification::ExecutionFailed);
         outcome.diagnostics.push(AgentTaskDiagnostic {
-            class: crate::agent_task_provider::CARGO_TARGET_CONTENTION.to_string(),
-            message: "shared Cargo target lease is held".to_string(),
+            class: crate::agent_task_provider::CARGO_CACHE_UNAVAILABLE.to_string(),
+            message: "could not open shared Cargo target lease: Not a directory".to_string(),
             data: serde_json::json!({ "pre_provider": true }),
         });
         let previous = AgentTaskProviderRotationAttempt {
