@@ -2,6 +2,17 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [3.57.0] - 2026-11-28
+
+### Added
+- publish named helper discovery contract
+
+### Fixed
+- use the review quality-gate commands
+- update Composer prepare smoke runtime context
+- select the canonical plugin entrypoint for packaging
+- provide standard streams to Playground host smokes
+
 ## [3.56.8] - 2026-11-27
 
 ### Fixed
