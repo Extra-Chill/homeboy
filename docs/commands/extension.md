@@ -110,8 +110,8 @@ homeboy extension install <source> [--id <extension_id>] [--ref <git-ref>] [--re
 
 Installs an extension into Homeboy's extensions directory.
 
-- If `<source>` is a git URL, Homeboy clones it and writes `source_url` into the installed extension's `<extension_id>.json` manifest.
-- For git URL installs, `--ref` checks out a branch, tag, or commit after cloning. The installed metadata still records the resolved `source_revision` SHA.
+- If `<source>` is a Git URL, Homeboy clones it and records the URL in the installed source metadata, even when extracting only one extension from a monorepo.
+- For Git URL installs, `--ref` checks out the requested branch, tag, or commit. Source metadata records both the requested ref and the resolved commit SHA.
 - If `<source>` is a local path, Homeboy symlinks the directory into the extensions directory.
 - By default, install refuses to overwrite an existing extension. Use `--replace` to explicitly replace an existing install or link.
 - Repeat `--id` to install several extensions from one source. A git source is fetched once and every extension installs from that one checkout; the result is `extension.install_batch`.
@@ -155,9 +155,10 @@ Rapid iteration flow for extension authors. Homeboy snapshots the local extensio
 homeboy extension update <extension_id>
 ```
 
-Updates a git-cloned extension.
+Updates an installed extension from its source.
 
-- If the extension is symlinked, Homeboy returns an error (linked extensions are updated at the source directory).
+- For a monorepo extension installed at a stable `<extension_id>-vX.Y.Z` tag, update follows the newest stable tag in that extension's release line. Other refs, including branches and commit pins, do not switch to the release line.
+- Linked Git checkouts update in place. For an old Homeboy-managed snapshot, update reinstalls from the recoverable Git source or reports how to reinstall if the origin is unknown.
 - Update runs without an extra confirmation flag.
 - By default, update runs against the local installed extension even when a preferred Lab runner is configured.
 - To update the extension installed on a runner, pass explicit Lab intent with the global runner flag, for example `homeboy --runner <runner-id> extension update <extension_id>`.

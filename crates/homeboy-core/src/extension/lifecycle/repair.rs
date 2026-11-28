@@ -119,6 +119,7 @@ fn replace_from_checkout(
 
     run_setup_or_restore(extension_id, &extension_dir, &backup_dir)?;
     remove_existing_install(&backup_dir)?;
+    super::source::clear_linked_source_metadata(&extension_dir);
     let manifest_path = paths::extension_manifest(extension_id)?;
 
     Ok(ReplaceResult {
