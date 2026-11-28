@@ -4,6 +4,32 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.502.0] - 2026-11-28
+
+### Added
+- let rig up run from an explicit local package
+
+### Changed
+- retire preview metadata and the Cloudflare deploy registration
+- remove the unused recover component flag
+- centralize run-owner liveness
+- ratchet top-level run metadata keys
+
+### Fixed
+- make failed SHA cache cleanup work without checkout
+- require the full test suite for new releases
+- honor .buildignore in ZIP completeness checks
+- warn when Homeboy binaries shadow each other on PATH
+- report shared Cargo target contention before provider launch
+- materialize rig dependencies before workloads
+- derive child worktree handles from the resolved component
+- tag merged release PRs during head finalization
+- make job listing easier to find
+- name the failed live-lease adoption check
+- honor --replace for secret_env
+- make human status readable and stream exec output
+- report current Cook admission blockers
+
 ## [0.501.4] - 2026-11-28
 
 ### Fixed
