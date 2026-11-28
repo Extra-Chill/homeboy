@@ -30,15 +30,19 @@ pub struct BatchLandArgs {
     /// Full operator commit SHA explicitly trusted in addition to base merges (repeatable).
     #[arg(long = "allow-operator-commit")]
     pub allowed_operator_commits: Vec<String>,
+    /// Failed-workflow reruns per child when failures are proven flakes.
     #[arg(long, default_value_t = 1)]
     pub max_reruns: usize,
+    /// Base-branch updates per child when the PR is behind its base.
     #[arg(long, default_value_t = 1)]
     pub max_updates: usize,
+    /// Repair requests per child routed back to its Cook before blocking.
     #[arg(long, default_value_t = 2)]
     pub max_repairs: usize,
     /// Overall observation bound. Unfinished children get explicit reasons.
     #[arg(long, default_value_t = 3600)]
     pub timeout_seconds: u64,
+    /// Seconds between observations of unfinished children.
     #[arg(long, default_value_t = 30)]
     pub poll_seconds: u64,
 }
@@ -107,11 +111,10 @@ pub(crate) fn land(args: BatchLandArgs) -> CmdResult<Value> {
             return Err(invalid_child("child has no unique Cook candidate"));
         }
         let record = homeboy::agents::agent_task_lifecycle::exact_record(&selection.run_id)?;
-        let events = record.metadata["landing_events"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|e| e.get("event"))
+        let events = record
+            .landing_events
+            .iter()
+            .map(|e| &e.event)
             .filter(|e| e["pr"] == url)
             .cloned()
             .collect();

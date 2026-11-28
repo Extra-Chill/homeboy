@@ -3362,13 +3362,10 @@ pub fn record_cook_landing_event_in_store(
 ) -> Result<AgentTaskRunRecord> {
     lifecycle_store
         .mutate_record(run_id, |record| {
-            let events = record
-                .ensure_metadata_object()
-                .entry("landing_events".to_string())
-                .or_insert_with(|| json!([]));
-            if let Some(events) = events.as_array_mut() {
-                events.push(json!({"at": now_timestamp(), "event": event}));
-            }
+            record.landing_events.push(AgentTaskLandingEvent {
+                at: now_timestamp(),
+                event,
+            });
             true
         })?
         .ok_or_else(|| Error::internal_unexpected("Cook landing event record was unchanged"))

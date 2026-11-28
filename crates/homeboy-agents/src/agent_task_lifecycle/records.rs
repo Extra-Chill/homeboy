@@ -191,6 +191,13 @@ pub enum CookTerminalOutcome {
     },
 }
 
+/// One batch-landing decision recorded on a published Cook run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentTaskLandingEvent {
+    pub at: String,
+    pub event: Value,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(remote = "Self")]
 pub struct AgentTaskRunRecord {
@@ -239,6 +246,10 @@ pub struct AgentTaskRunRecord {
     /// verified against this durable cook run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_adoption: Option<AgentTaskCandidateAdoptionAttempt>,
+    /// Batch-landing decisions for this run's publication, appended before
+    /// each side effect so a later landing run resumes from them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub landing_events: Vec<AgentTaskLandingEvent>,
     /// Owning run for `candidate_adoption` when status was resolved through a
     /// Cook alias. Exact run status leaves this unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -690,6 +701,7 @@ impl AgentTaskRunRecord {
             lab_handoff: None,
             execution_custody: None,
             candidate_adoption: None,
+            landing_events: Vec::new(),
             adoption_run_id: None,
             acceptance: None,
             workspace_identity: None,
