@@ -6015,6 +6015,67 @@ fn retryable_pre_provider_cook(cook_id: &str, max_attempts: u32) -> CookRequest 
     options
 }
 
+#[test]
+fn control_plane_recover_retries_pre_execution_failure() {
+    use homeboy_control_plane_contract::*;
+    use std::time::{Duration, Instant};
+
+    const CHILD: &str = "HOMEBOY_TEST_RECOVER_RETRY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        // A deadlocked action cannot be joined in-process. Bound the test in
+        // a child so a regression cannot hold up the rest of the suite.
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "agent_task_service::cook::tests::control_plane_recover_retries_pre_execution_failure",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .spawn()
+            .expect("start recovery test child");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            if let Some(status) = child.try_wait().expect("poll recovery test child") {
+                assert!(status.success(), "recovery test child failed: {status}");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let _ = child.kill();
+        child.wait().expect("reap recovery test child");
+        panic!("Recover → Retry did not return within 15 seconds");
+    }
+
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let cook_id = "cook-18809";
+        let options = retryable_pre_provider_cook(cook_id, 2);
+        let source = &options.identity.initial_run_id;
+        let plan = crate::agent_task_service::plan_cook_recovery(cook_id).unwrap();
+        assert_eq!(plan.status, "pre_execution_failure");
+        assert_eq!(plan.step, crate::agent_task_service::CookRecoveryStep::Retry);
+        let request = ControlPlaneActionRequest {
+            schema: CONTROL_PLANE_ACTION_REQUEST_SCHEMA.into(),
+            effect_id: action_effect_id("test", cook_id, "recover", "recover-18809"),
+            idempotency_key: "recover-18809".into(),
+            action: ControlPlaneAction::Recover,
+            actor: "test".into(),
+            confirmed: true,
+            expected_updated_at: None,
+            parameters: ControlPlaneActionPayload::recover(),
+        };
+        let ack = crate::orchestration::execute_action_from_current_environment(cook_id, &request)
+            .expect("recover is acknowledged");
+        assert_eq!(ack.outcome, ControlPlaneActionOutcome::Succeeded, "{ack:?}");
+        let report = &ack.result.data["report"];
+        let successor = report["run_id"].as_str().expect("retry successor ID");
+        assert_ne!(successor, source);
+        assert_eq!(report["result"]["record"]["run_id"], successor);
+        assert_eq!(report["status"], "queued");
+        let record = test_lifecycle_store().read_record(successor).unwrap();
+        assert_eq!(record.metadata["retry_of"], source.as_str());
+    });
+}
+
 fn retryable_lab_pre_provider_cook(cook_id: &str, message: &str) -> CookRequest {
     let mut options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
     options.identity.initial_run_id = format!("{cook_id}-attempt-1");
