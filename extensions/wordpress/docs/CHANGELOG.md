@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [3.57.2] - 2026-11-28
+
+### Fixed
+- make PHPStan API stubs smoke self-contained
+
 ## [3.57.1] - 2026-11-28
 
 ### Fixed
