@@ -642,7 +642,11 @@ pub(crate) fn settle_undriven_cook(
         .or_else(|| record.metadata["execution_step_failure"]["message"].as_str())
         .or_else(|| record.metadata["cook_controller_failure"]["message"].as_str())
         .or_else(|| record.metadata["unmaterialized_cook_admission"]["reason"].as_str())
-        .or_else(|| record.metadata["detached_cook_handoff"]["reason"].as_str())
+        .or_else(|| {
+            record
+                .detached_admission()
+                .and_then(crate::agent_task_lifecycle::DetachedAdmission::reason)
+        })
         .map(str::to_string);
     report.report_stores = Some((recipes, lifecycle.clone()));
     agent_task_lifecycle::settle_cook_terminal_observations_in_store(

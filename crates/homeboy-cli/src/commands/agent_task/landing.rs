@@ -1,0 +1,722 @@
+//! Workflow-callable batch landing. Unknown failures are never assumed flaky.
+use super::{args::CookFeedbackArgs, CmdResult};
+#[path = "landing_observations.rs"]
+mod observations;
+use clap::Args;
+use homeboy::core::{Error, Result};
+use observations::{main_check_passed, observation_failures};
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    process::Command,
+    time::{Duration, Instant},
+};
+
+#[derive(Args, Debug)]
+pub struct BatchLandArgs {
+    /// Published children as a PR URL, or COOK_ID=PR_URL to pin the Cook (repeatable).
+    /// A bare URL binds to the newest Cook that published to that PR.
+    #[arg(long = "child", required = true)]
+    pub children: Vec<String>,
+    /// Merge strategy: squash, merge, or rebase.
+    #[arg(long, default_value = "squash", value_parser = ["squash", "merge", "rebase"])]
+    pub method: String,
+    /// Permit bypassing repository protection with an administrator merge.
+    #[arg(long)]
+    pub admin: bool,
+    /// Check names that must exist and succeed (repeatable).
+    #[arg(long = "required-check")]
+    pub required_checks: Vec<String>,
+    /// Full operator commit SHA explicitly trusted in addition to base merges (repeatable).
+    #[arg(long = "allow-operator-commit")]
+    pub allowed_operator_commits: Vec<String>,
+    /// Failed-workflow reruns per child when failures are proven flakes.
+    #[arg(long, default_value_t = 1)]
+    pub max_reruns: usize,
+    /// Base-branch updates per child when the PR is behind its base.
+    #[arg(long, default_value_t = 1)]
+    pub max_updates: usize,
+    /// Repair requests per child routed back to its Cook before blocking.
+    #[arg(long, default_value_t = 2)]
+    pub max_repairs: usize,
+    /// Overall observation bound. Unfinished children get explicit reasons.
+    #[arg(long, default_value_t = 3600)]
+    pub timeout_seconds: u64,
+    /// Seconds between observations of unfinished children.
+    #[arg(long, default_value_t = 30)]
+    pub poll_seconds: u64,
+}
+
+fn invalid_child(message: &str) -> Error {
+    Error::validation_invalid_argument("--child", message, None, None)
+}
+
+fn gh(args: &[&str]) -> Result<String> {
+    let output = Command::new("gh")
+        .args(args)
+        .output()
+        .map_err(|e| Error::internal_io(e.to_string(), None))?;
+    if !output.status.success() {
+        return Err(Error::internal_unexpected(
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+fn gh_json(args: &[&str]) -> Result<Value> {
+    serde_json::from_str(&gh(args)?).map_err(|e| Error::internal_unexpected(e.to_string()))
+}
+
+struct Child {
+    cook: String,
+    url: String,
+    repo: String,
+    run: String,
+    events: Vec<Value>,
+    reason: Option<String>,
+    merged: bool,
+}
+impl Child {
+    fn count(&self, action: &str) -> usize {
+        self.events.iter().filter(|e| e["action"] == action).count()
+    }
+    fn record(&mut self, action: &str, detail: Value) -> Result<()> {
+        let event = json!({"action": action, "pr": self.url, "detail": detail});
+        let store =
+            homeboy::agents::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
+        homeboy::agents::agent_task_lifecycle::record_cook_landing_event_in_store(
+            &store,
+            &self.run,
+            event.clone(),
+        )?;
+        self.events.push(event);
+        Ok(())
+    }
+}
+
+pub(crate) fn land(args: BatchLandArgs) -> CmdResult<Value> {
+    let mut children = Vec::new();
+    // Validate all identities before performing any remote mutations.
+    for (cook, url, repo) in parse_children(&args.children)? {
+        let cook = match cook {
+            Some(cook) => cook.to_string(),
+            None => homeboy::agents::agent_task_service::resolve_published_cook_id(url)?
+                .ok_or_else(|| invalid_child("no recorded Cook publication for this PR"))?,
+        };
+        let selection = homeboy::agents::agent_task_service::select_cook_candidate(&cook)?;
+        if selection.incomplete
+            || selection.run_id.is_empty()
+            || selection.selected_candidate_sha.is_none()
+        {
+            return Err(invalid_child("child has no unique Cook candidate"));
+        }
+        let record = homeboy::agents::agent_task_lifecycle::exact_record(&selection.run_id)?;
+        let events = record
+            .landing_events
+            .iter()
+            .map(|e| &e.event)
+            .filter(|e| e["pr"] == url)
+            .cloned()
+            .collect();
+        children.push(Child {
+            cook,
+            url: url.into(),
+            repo,
+            run: selection.run_id,
+            events,
+            reason: None,
+            merged: false,
+        });
+    }
+    let deadline = Instant::now() + Duration::from_secs(args.timeout_seconds);
+    loop {
+        for child in children
+            .iter_mut()
+            .filter(|c| !c.merged && c.reason.is_none())
+        {
+            if Instant::now() >= deadline {
+                break;
+            }
+            if let Err(error) = advance(child, &args) {
+                child.record("blocked", json!({"reason": error.message}))?;
+                child.reason = Some(error.message);
+            }
+        }
+        if children.iter().all(|c| c.merged || c.reason.is_some()) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            for child in children
+                .iter_mut()
+                .filter(|c| !c.merged && c.reason.is_none())
+            {
+                child.record(
+                    "blocked",
+                    json!({"reason": "landing observation deadline exceeded"}),
+                )?;
+                child.reason = Some("landing observation deadline exceeded".into());
+            }
+            break;
+        }
+        std::thread::sleep(
+            Duration::from_secs(args.poll_seconds.max(1))
+                .min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
+    let mut ledger: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for child in &children {
+        for event in child.events.iter().filter(|e| e["action"] == "flake") {
+            if let Some(test) = event["detail"]["test"].as_str() {
+                ledger
+                    .entry(test.into())
+                    .or_default()
+                    .insert(child.url.clone());
+                *counts.entry(test.into()).or_default() += 1;
+            }
+        }
+    }
+    let flakes = ledger
+        .into_iter()
+        .map(|(test, prs)| json!({"count": counts[&test], "test": test, "prs": prs}))
+        .collect::<Vec<_>>();
+    let merged = children.iter().all(|c| c.merged);
+    Ok((batch_result(&children, flakes), if merged { 0 } else { 1 }))
+}
+
+fn parse_children(inputs: &[String]) -> Result<Vec<(Option<&str>, &str, String)>> {
+    let mut seen = BTreeSet::new();
+    let mut children = Vec::new();
+    for input in inputs {
+        let (cook, url) = match input.split_once('=') {
+            Some((cook, url)) => (Some(cook), url),
+            None => (None, input.as_str()),
+        };
+        let path = url
+            .strip_prefix("https://github.com/")
+            .unwrap_or_default()
+            .split('/')
+            .collect::<Vec<_>>();
+        if cook.is_some_and(|cook| cook.trim().is_empty())
+            || path.len() != 4
+            || path[0].is_empty()
+            || path[1].is_empty()
+            || path[2] != "pull"
+            || path[3].parse::<u64>().ok().filter(|n| *n > 0).is_none()
+        {
+            return Err(invalid_child("expected a unique GitHub PR URL"));
+        }
+        let number = path[3].parse::<u64>().expect("validated PR number");
+        if !seen.insert(format!(
+            "{}/{}/{number}",
+            path[0].to_ascii_lowercase(),
+            path[1].to_ascii_lowercase()
+        )) {
+            return Err(invalid_child("expected a unique GitHub PR URL"));
+        }
+        children.push((cook, url, format!("{}/{}", path[0], path[1])));
+    }
+    Ok(children)
+}
+
+fn batch_result(children: &[Child], flakes: Vec<Value>) -> Value {
+    let merged = children.iter().all(|c| c.merged);
+    // A nonzero exit names its cause through the generic `failure.summary`.
+    let failure = (!merged).then(|| {
+        let blocked = children
+            .iter()
+            .filter(|c| !c.merged)
+            .map(|c| format!("{}: {}", c.url, c.reason.as_deref().unwrap_or("not merged")))
+            .collect::<Vec<_>>();
+        json!({"summary": format!("{} of {} children not merged; {}", blocked.len(), children.len(), blocked.join("; "))})
+    });
+    json!({"schema": "homeboy/batch-landing/v1", "complete": merged, "all_merged": merged,
+        "children": children.iter().map(|c| json!({"cook_id": c.cook, "pr": c.url,
+            "merged": c.merged, "state": if c.merged { "merged" } else { "blocked" },
+            "operator_reason": c.reason, "events": c.events})).collect::<Vec<_>>(),
+        "flake_ledger": flakes, "failure": failure})
+}
+
+fn repair(child: &mut Child, args: &BatchLandArgs, sha: &str, message: &str) -> Result<()> {
+    // Do not repeatedly enqueue feedback for the same candidate while its Cook repairs it.
+    if child
+        .events
+        .iter()
+        .any(|e| e["action"] == "repair" && e["detail"]["sha"] == sha)
+    {
+        return child.record(
+            "waiting",
+            json!({"reason": "Cook repair already queued", "sha": sha}),
+        );
+    }
+    if child.count("repair") >= args.max_repairs {
+        return Err(Error::internal_unexpected("Cook repair budget exhausted"));
+    }
+    child.record("repair", json!({"sha": sha, "feedback": message}))?;
+    // Feedback is bound to the gated Cook candidate, even when publication
+    // recreated that commit or an approved operator updated the PR head.
+    let record = homeboy::agents::agent_task_lifecycle::exact_record(&child.run)?;
+    let candidate = homeboy::agents::agent_task_feedback::candidate_sha(&record)
+        .ok_or_else(|| Error::internal_unexpected("Cook repair has no gated candidate"))?;
+    let (feedback, _) = super::feedback::feedback(CookFeedbackArgs {
+        cook_id: child.cook.clone(),
+        candidate: Some(candidate),
+        text: Some(message.into()),
+        file: None,
+        stdin: false,
+        author: "homeboy-landing".into(),
+        source: "batch-landing".into(),
+        idempotency_key: Some(format!("landing-{}-{sha}", child.cook)),
+        status: false,
+    })?;
+    if feedback["remediation_queued"] != true {
+        return Err(Error::internal_unexpected(format!(
+            "Cook repair blocked: {}",
+            feedback["remediation_blocker"]
+        )));
+    }
+    let status =
+        Command::new(std::env::current_exe().map_err(|e| Error::internal_io(e.to_string(), None))?)
+            .args(["agent-task", "recover", &child.cook])
+            .status()
+            .map_err(|e| Error::internal_io(e.to_string(), None))?;
+    if !status.success() {
+        return Err(Error::internal_unexpected("Cook recovery admission failed"));
+    }
+    Ok(())
+}
+
+fn advance(child: &mut Child, args: &BatchLandArgs) -> Result<()> {
+    let pr = gh_json(&[
+        "pr",
+        "view",
+        &child.url,
+        "--json",
+        "state,isDraft,headRefName,headRefOid,baseRefOid,mergeStateStatus,statusCheckRollup",
+    ])?;
+    if pr["state"] == "MERGED" {
+        child.record("merged", json!({}))?;
+        child.merged = true;
+        return Ok(());
+    }
+    if pr["state"] != "OPEN" {
+        return Err(Error::internal_unexpected("PR is closed without merging"));
+    }
+    let sha = pr["headRefOid"]
+        .as_str()
+        .ok_or_else(|| Error::internal_unexpected("PR has no head SHA"))?;
+    let selected = homeboy::agents::agent_task_service::select_cook_candidate(&child.cook)?;
+    if selected.incomplete || selected.run_id.is_empty() {
+        return child.record(
+            "waiting",
+            json!({"reason": "Cook has no unique completed candidate"}),
+        );
+    }
+    if selected.run_id != child.run {
+        return Err(Error::internal_unexpected(
+            "Cook candidate run changed; restart landing to bind the new publication",
+        ));
+    }
+    let record = homeboy::agents::agent_task_lifecycle::exact_record(&selected.run_id)?;
+    let publication = publication_sha(&record.metadata).ok_or_else(|| {
+        Error::internal_unexpected(format!(
+            "head mismatch: PR head {sha}; Cook has no verified pushed publication SHA"
+        ))
+    })?;
+    validate_head(
+        &child.repo,
+        publication,
+        sha,
+        pr["baseRefOid"].as_str().unwrap_or_default(),
+        &args.allowed_operator_commits,
+    )?;
+    if pr["mergeStateStatus"] == "DIRTY" {
+        return repair(child, args, sha, "Landing found merge conflicts. Rebase onto the PR base, repair conflicts, rerun gates and update this same PR.");
+    }
+    let checks = pr["statusCheckRollup"]
+        .as_array()
+        .ok_or_else(|| Error::internal_unexpected("missing check rollup"))?;
+    if checks.is_empty() || checks.iter().any(pending) {
+        return child.record("waiting", json!({"reason": if checks.is_empty() { "required check rollup empty" } else { "checks pending" }, "checks": checks.iter().filter(|c| pending(c)).map(check_name).collect::<Vec<_>>(), "sha": sha}));
+    }
+    for required in &args.required_checks {
+        if !checks.iter().any(|c| check_name(c) == required) {
+            return child.record(
+                "waiting",
+                json!({"reason": "required check missing", "check": required, "sha": sha}),
+            );
+        }
+    }
+    if checks.iter().all(green) {
+        if pr["isDraft"] == true {
+            child.record("ready", json!({"sha": sha}))?;
+            gh(&["pr", "ready", &child.url])?;
+        }
+        child.record(
+            "merge",
+            json!({"sha": sha, "method": args.method, "admin": args.admin}),
+        )?;
+        let method = format!("--{}", args.method);
+        let mut flags = vec![
+            "pr",
+            "merge",
+            &child.url,
+            &method,
+            "--match-head-commit",
+            sha,
+        ];
+        if args.admin {
+            flags.push("--admin");
+        }
+        gh(&flags)?;
+        // `gh --delete-branch` also deletes the local branch and fails when a
+        // worktree holds it, after the merge already happened. Delete only the
+        // remote head; the next poll reads the merged state from GitHub.
+        if let Some(branch) = pr["headRefName"].as_str() {
+            let _ = gh(&[
+                "api",
+                "-X",
+                "DELETE",
+                &format!("repos/{}/git/refs/heads/{branch}", child.repo),
+            ]);
+        }
+        return Ok(());
+    }
+    // `pr view files` is capped; use the complete diff path list for ownership.
+    let changed_paths = gh(&["pr", "diff", &child.url, "--name-only"])?;
+    let changed = changed_paths.lines().collect::<BTreeSet<_>>();
+    let endpoint = format!("repos/{}/commits/{sha}/check-runs?per_page=100", child.repo);
+    let runs = gh_json(&["api", &endpoint])?;
+    let main = gh_json(&[
+        "api",
+        &format!("repos/{}/commits/main/check-runs?per_page=100", child.repo),
+    ])?;
+    let mut failures = Vec::new();
+    for check in checks.iter().filter(|c| !green(c)) {
+        let run = runs["check_runs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|r| r["name"] == check_name(check));
+        let Some(run) = run else {
+            return repair(
+                child,
+                args,
+                sha,
+                &format!(
+                    "Landing check failed: {}. Diagnose and repair this same PR.",
+                    check_name(check)
+                ),
+            );
+        };
+        if !main_check_passed(&main, check_name(check)) {
+            return repair(
+                child,
+                args,
+                sha,
+                "Failed check has no successful main baseline; repair this same PR.",
+            );
+        }
+        let run_id = run["details_url"]
+            .as_str()
+            .and_then(|u| u.split("/actions/runs/").nth(1))
+            .and_then(|s| s.split('/').next())
+            .filter(|s| s.parse::<u64>().is_ok());
+        let Some(run_id) = run_id else {
+            return repair(
+                child,
+                args,
+                sha,
+                "Failed check cannot be rerun automatically; diagnose and repair.",
+            );
+        };
+        let evidence = observation_failures(&child.repo, run_id, sha, check_name(check), &changed);
+        match evidence {
+            Ok(tests) if !tests.is_empty() => {
+                failures.extend(tests.into_iter().map(|test| (test, run_id.to_string())));
+            }
+            other => return repair(child, args, sha, &format!("Landing failed check {} lacks untouched-test evidence: {other:?}. Repair this same PR.", check_name(check))),
+        }
+    }
+    // A failed run is acted on once per observed check set, not once per poll.
+    let fingerprint = serde_json::to_string(checks).unwrap_or_default();
+    if child
+        .events
+        .iter()
+        .any(|e| e["detail"]["fingerprint"] == fingerprint)
+    {
+        return child.record(
+            "waiting",
+            json!({"reason": "check set already acted on; awaiting new results", "sha": sha}),
+        );
+    }
+    let failures = failures.into_iter().collect::<BTreeSet<_>>();
+    for (test, _) in &failures {
+        child.record(
+            "flake",
+            json!({"test": test, "sha": sha, "fingerprint": fingerprint}),
+        )?;
+    }
+    if pr["mergeStateStatus"] == "BEHIND" && child.count("update") < args.max_updates {
+        child.record("update", json!({"sha": sha, "fingerprint": fingerprint}))?;
+        gh(&["pr", "update-branch", &child.url])?;
+    } else if child.count("rerun") < args.max_reruns {
+        child.record("rerun", json!({"sha": sha, "fingerprint": fingerprint}))?;
+        for run in failures
+            .into_iter()
+            .map(|(_, run)| run)
+            .collect::<BTreeSet<_>>()
+        {
+            gh(&["run", "rerun", &run, "--failed", "--repo", &child.repo])?;
+        }
+    } else {
+        return repair(
+            child,
+            args,
+            sha,
+            "Landing flake retry budget exhausted. Diagnose recurring failures and update this PR.",
+        );
+    }
+    Ok(())
+}
+// Prefer the explicit post-push identity; older receipts already retain the remote read-back.
+fn publication_sha(metadata: &Value) -> Option<&str> {
+    let proof = &metadata["cook_delivery"]["artifacts"]["finalization"]["publication_proof"];
+    [
+        "/publication_sha",
+        "/git_tracking/verified_remote_sha",
+        "/binding/remote_sha",
+    ]
+    .into_iter()
+    .find_map(|path| {
+        proof
+            .pointer(path)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    })
+}
+
+fn parents(commit: &Value) -> Vec<&str> {
+    commit["parents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["sha"].as_str())
+        .collect()
+}
+
+fn same_commit_content(left: &Value, right: &Value) -> bool {
+    left["commit"]["tree"]["sha"].as_str().is_some()
+        && left["commit"]["tree"]["sha"] == right["commit"]["tree"]["sha"]
+        && parents(left) == parents(right)
+}
+
+fn validate_head(
+    repo: &str,
+    publication: &str,
+    head: &str,
+    base: &str,
+    allowed: &[String],
+) -> Result<()> {
+    validate_head_with(publication, head, base, allowed, |path| {
+        gh_json(&["api", &format!("repos/{repo}/{path}")])
+    })
+}
+
+fn validate_head_with(
+    publication: &str,
+    head: &str,
+    base: &str,
+    allowed: &[String],
+    mut fetch: impl FnMut(&str) -> Result<Value>,
+) -> Result<()> {
+    let mismatch = |reason: &str| {
+        Error::internal_unexpected(format!(
+            "head mismatch: PR head {head}, Cook publication {publication}: {reason}"
+        ))
+    };
+    if publication == head {
+        return Ok(());
+    }
+    let original = fetch(&format!("commits/{publication}"))?;
+    let mut cursor = head.to_string();
+    // Walk the first-parent publication lineage, never trusting author names or commit messages.
+    for _ in 0..1000 {
+        if cursor == publication {
+            return Ok(());
+        }
+        let commit = fetch(&format!("commits/{cursor}"))?;
+        if same_commit_content(&original, &commit) {
+            return Ok(());
+        }
+        let ps = parents(&commit);
+        if ps.is_empty() {
+            return Err(mismatch("head does not descend from publication"));
+        }
+        if !allowed.iter().any(|sha| sha == &cursor) {
+            if ps.len() < 2 {
+                return Err(mismatch(&format!("unapproved operator commit {cursor}")));
+            }
+            for side in &ps[1..] {
+                let comparison = fetch(&format!("compare/{side}...{base}"))?;
+                if comparison["status"] != "ahead" && comparison["status"] != "identical" {
+                    return Err(mismatch(&format!(
+                        "merge {cursor} includes non-base parent {side}"
+                    )));
+                }
+            }
+        }
+        cursor = ps[0].to_string();
+    }
+    Err(mismatch("publication ancestry exceeds 1000 commits"))
+}
+
+fn check_name(c: &Value) -> &str {
+    c["name"]
+        .as_str()
+        .or_else(|| c["context"].as_str())
+        .unwrap_or_default()
+}
+fn green(c: &Value) -> bool {
+    c["conclusion"] == "SUCCESS"
+        || c["conclusion"] == "NEUTRAL"
+        || c["conclusion"] == "SKIPPED"
+        || c["state"] == "SUCCESS"
+}
+fn pending(c: &Value) -> bool {
+    if c.get("status").is_some() {
+        c["status"] != "COMPLETED"
+    } else {
+        c["state"] == "PENDING" || c["state"] == "EXPECTED"
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn input_errors_are_validation_errors() {
+        for inputs in [
+            vec!["bad".into()],
+            vec!["=https://github.com/o/r/pull/1".into()],
+            vec![
+                "https://github.com/o/r/pull/1".into(),
+                "a=https://github.com/O/R/pull/1".into(),
+            ],
+            vec![
+                "a=https://github.com/o/r/pull/1".into(),
+                "b=https://github.com/O/R/pull/01".into(),
+            ],
+        ] {
+            assert_eq!(
+                parse_children(&inputs).unwrap_err().code,
+                homeboy::core::ErrorCode::ValidationInvalidArgument
+            );
+        }
+        let bare = vec!["https://github.com/o/r/pull/7".to_string()];
+        assert_eq!(
+            parse_children(&bare).unwrap(),
+            vec![(None, "https://github.com/o/r/pull/7", "o/r".to_string())]
+        );
+        assert_eq!(
+            invalid_child("child has no unique Cook candidate").code,
+            homeboy::core::ErrorCode::ValidationInvalidArgument
+        );
+    }
+    #[test]
+    fn batch_reports_blocked_and_deadline_reasons() {
+        let mut child = Child {
+            cook: "cook".into(),
+            url: "pr".into(),
+            repo: "repo".into(),
+            run: "run".into(),
+            events: vec![],
+            reason: Some("landing observation deadline exceeded".into()),
+            merged: false,
+        };
+        let result = batch_result(std::slice::from_ref(&child), vec![]);
+        assert_eq!(result["complete"], false);
+        assert_eq!(result["all_merged"], false);
+        assert_eq!(result["children"][0]["state"], "blocked");
+        assert_eq!(
+            result["children"][0]["operator_reason"],
+            "landing observation deadline exceeded"
+        );
+        child.reason = Some("Cook repair budget exhausted".into());
+        assert_eq!(
+            batch_result(std::slice::from_ref(&child), vec![])["children"][0]["operator_reason"],
+            "Cook repair budget exhausted"
+        );
+        child.merged = true;
+        child.reason = None;
+        assert_eq!(batch_result(&[child], vec![])["complete"], true);
+    }
+    fn commit(tree: &str, ps: &[&str]) -> Value {
+        json!({"commit": {"tree": {"sha": tree}}, "parents": ps.iter().map(|sha| json!({"sha": sha})).collect::<Vec<_>>()})
+    }
+
+    #[test]
+    fn published_identity_is_remote_not_candidate() {
+        let metadata = json!({"cook_delivery": {"artifacts": {"finalization": {"publication_proof": {
+            "binding": {"candidate_sha": "pre-push", "remote_sha": "pushed"}
+        }}}}});
+        assert_eq!(publication_sha(&metadata), Some("pushed"));
+        assert_eq!(publication_sha(&json!({})), None);
+    }
+
+    #[test]
+    fn equivalent_recreated_commit_requires_tree_and_all_parents() {
+        assert!(same_commit_content(
+            &commit("tree", &["parent"]),
+            &commit("tree", &["parent"])
+        ));
+        assert!(!same_commit_content(
+            &commit("tree", &["parent"]),
+            &commit("tree", &["other"])
+        ));
+        assert!(!same_commit_content(
+            &commit("tree", &["parent"]),
+            &commit("changed", &["parent"])
+        ));
+        assert!(!same_commit_content(&json!({}), &json!({})));
+    }
+
+    #[test]
+    fn lineage_accepts_only_base_merges_or_explicit_operator_commits() {
+        let original = commit("published", &["parent"]);
+        let merged = commit("merged", &["pub", "base-parent"]);
+        let operator = commit("formatted", &["pub"]);
+        for (head, allowed, base_status, expected) in [
+            ("pub", vec![], "ahead", true),
+            ("equivalent", vec![], "ahead", true),
+            ("merge", vec![], "ahead", true),
+            ("merge", vec![], "diverged", false),
+            ("operator", vec![], "ahead", false),
+            ("operator", vec!["operator".to_string()], "ahead", true),
+            ("unrelated", vec!["unrelated".to_string()], "ahead", false),
+        ] {
+            let result = validate_head_with("pub", head, "base", &allowed, |path| {
+                Ok(match path {
+                    "commits/pub" | "commits/equivalent" => original.clone(),
+                    "commits/merge" => merged.clone(),
+                    "commits/operator" => operator.clone(),
+                    "commits/unrelated" => commit("unrelated", &[]),
+                    "compare/base-parent...base" => json!({"status": base_status}),
+                    _ => panic!("unexpected request {path}"),
+                })
+            });
+            assert_eq!(result.is_ok(), expected, "{head}: {result:?}");
+            if let Err(error) = result {
+                assert!(error.message.contains("PR head"));
+                assert!(error.message.contains("Cook publication pub"));
+            }
+        }
+    }
+
+    #[test]
+    fn pending_and_failed_checks_never_merge() {
+        assert!(pending(&json!({"status": "IN_PROGRESS"})));
+        assert!(pending(&json!({"state": "PENDING"})));
+        assert!(!green(&json!({"conclusion": "FAILURE"})));
+        assert!(green(&json!({"conclusion": "SUCCESS"})));
+    }
+}

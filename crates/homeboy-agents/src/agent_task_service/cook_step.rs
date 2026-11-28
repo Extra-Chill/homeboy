@@ -29,7 +29,7 @@ use homeboy_core::env_materialization_plan::{EnvMaterializationPlan, EnvSecretRe
 use homeboy_core::{Error, ErrorCode, Result};
 use serde_json::{json, Value};
 
-use crate::agent_task_lifecycle::{self, CookAdmissionPhase};
+use crate::agent_task_lifecycle::{self, DetachedAdmission};
 
 /// Idempotency-key prefix of the step that runs an initial detached Cook.
 pub const COOK_LAUNCH_STEP_KEY_PREFIX: &str = "agent-task-cook-launch:";
@@ -243,8 +243,10 @@ fn workflow_cook_record(
     let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
         .map_err(|_| WorkflowRunOutcome::Pending)?;
     let parent = store.read_record(cook_id).ok();
-    let redirected =
-        parent.as_ref().and_then(CookAdmissionPhase::of) == Some(CookAdmissionPhase::Materialized);
+    let redirected = parent
+        .as_ref()
+        .and_then(agent_task_lifecycle::AgentTaskRunRecord::detached_admission)
+        == Some(&DetachedAdmission::Materialized);
     let latest = super::load_recipe(cook_id)
         .ok()
         .and_then(|recipe| recipe.attempts.last().map(|attempt| attempt.run_id.clone()));
@@ -394,8 +396,9 @@ fn observe_launch_exit(cook_id: &str, exit: &StepTerminalDelivery) -> Result<()>
                 cook_id,
                 Some("workflow Cook step cancelled"),
             )?;
-        } else if let Some(launcher_id) =
-            parent.metadata["detached_cook_handoff"]["launcher_id"].as_str()
+        } else if let Some(launcher_id) = parent
+            .detached_handoff()
+            .and_then(|handoff| handoff.launcher_id())
         {
             agent_task_lifecycle::cancel_claimed_detached_cook_in_store(
                 &store,
@@ -428,7 +431,7 @@ fn observe_launch_exit(cook_id: &str, exit: &StepTerminalDelivery) -> Result<()>
         cook_id,
         &launch_exit_reason(exit),
     )?;
-    if CookAdmissionPhase::of(&parent) != Some(CookAdmissionPhase::Materialized) {
+    if parent.detached_admission() != Some(&DetachedAdmission::Materialized) {
         return Ok(());
     }
     let index = match store.read_cook_index(cook_id) {
@@ -501,8 +504,7 @@ fn settle_missing_launch_index(
     let mut repaired_index = None;
     store.transition_when(cook_id, |record| {
         if record.state() == homeboy_lifecycle_contract::RunExecutionState::Cancelled
-            || record.metadata["detached_cook_handoff"]["cook_id"] != cook_id
-            || CookAdmissionPhase::of(record) != Some(CookAdmissionPhase::Materialized)
+            || record.detached_admission() != Some(&DetachedAdmission::Materialized)
         {
             return None;
         }
@@ -519,14 +521,15 @@ fn settle_missing_launch_index(
                 return None;
             }
         }
-        let mut handoff = record.metadata["detached_cook_handoff"].clone();
-        handoff["admission_state"] = json!("failed");
-        handoff["reason"] = json!(diagnostic.message);
-        Some(agent_task_lifecycle::AgentTaskTransition::Terminate {
-            outcome: homeboy_lifecycle_contract::RunExecutionState::Failed,
-            metadata: serde_json::Map::from_iter([
-                ("detached_cook_handoff".to_string(), handoff),
-                (
+        let mut handoff = record.detached_handoff()?.clone();
+        handoff.admission = DetachedAdmission::Failed {
+            reason: diagnostic.message.clone(),
+            boundary: agent_task_lifecycle::DetachedFailureBoundary::MissingCookIndex,
+        };
+        Some(
+            agent_task_lifecycle::AgentTaskTransition::EndDetachedHandoff {
+                handoff,
+                metadata: serde_json::Map::from_iter([(
                     "cook_controller_failure".to_string(),
                     homeboy_core::redaction::redact_json(&json!({
                         "code": diagnostic.code.as_str(),
@@ -537,9 +540,9 @@ fn settle_missing_launch_index(
                         "step_key": exit.key,
                         "phase": "step_terminal_missing_cook_index",
                     })),
-                ),
-            ]),
-        })
+                )]),
+            },
+        )
     })?;
     match read_error {
         Some(error) => Err(error),
@@ -593,7 +596,8 @@ mod tests {
                     record,
                     homeboy_lifecycle_contract::RunExecutionState::Cancelled,
                 );
-                record.metadata["detached_cook_handoff"]["admission_state"] = json!("materialized");
+                record.detached_handoff_for_test().admission =
+                    agent_task_lifecycle::DetachedAdmission::Materialized;
             })
             .unwrap();
             let before = store.read_record(cook_id).unwrap();
@@ -678,8 +682,8 @@ mod tests {
                 homeboy_lifecycle_contract::RunExecutionState::Failed
             );
             assert_eq!(
-                parent.metadata["detached_cook_handoff"]["reason"],
-                "detached Cook exited before materializing its first attempt: Invalid argument 'gate_input': input is a symbolic link"
+                parent.detached_admission().and_then(agent_task_lifecycle::DetachedAdmission::reason),
+                Some("detached Cook exited before materializing its first attempt: Invalid argument 'gate_input': input is a symbolic link")
             );
         });
     }

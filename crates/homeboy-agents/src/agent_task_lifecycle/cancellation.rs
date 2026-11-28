@@ -332,7 +332,11 @@ pub fn cancel_claimed_detached_cook_in_store(
     // kills an attached child and every later attach or materialization
     // refuses a terminal parent.
     let parent = lifecycle_store.read_record(&cook_id)?;
-    if parent.metadata["detached_cook_handoff"]["launcher_id"] != launcher_id {
+    if parent
+        .detached_handoff()
+        .and_then(DetachedHandoff::launcher_id)
+        != Some(launcher_id)
+    {
         return Ok(None);
     }
     cancel_run_in_store(lifecycle_store, &cook_id, reason).map(Some)
@@ -513,28 +517,21 @@ fn cancel_resolved_run_in_store(
         })?;
         record = lifecycle_store.read_record(&record.run_id)?;
     }
-    let detached_child = record.metadata["detached_cook_handoff"]
-        .as_object()
+    let detached_child = record
+        .detached_handoff()
         .filter(|_| has_pending_detached_cook_handoff(&record))
-        .and_then(|handoff| {
-            Some((
-                u32::try_from(handoff.get("child_pid")?.as_u64()?).ok()?,
-                handoff.get("child_start_identity").cloned(),
-            ))
-        });
-    if let Some((pid, start_identity)) = detached_child {
-        let start_identity = start_identity.and_then(|value| serde_json::from_value(value).ok());
-        let Some(start_identity) = start_identity else {
+        .and_then(|handoff| handoff.child.as_ref());
+    if let Some(child) = detached_child {
+        let pid = child.pid;
+        if child.start_identity.is_none() {
             return Err(Error::validation_invalid_argument(
-                "detached_cook_handoff.child_start_identity",
+                "detached_handoff.child.start_identity",
                 "detached Cook child has no verifiable start identity",
                 Some(record.run_id.clone()),
                 None,
             ));
-        };
-        match super::run_owner::process_observation(
-            &super::run_owner::RunOwner::identified_process(pid, start_identity),
-        ) {
+        }
+        match super::run_owner::process_observation(&child.observed_owner()) {
             homeboy_core::process::ProcessIdentityState::Live => {
                 let termination = homeboy_core::process::terminate_process_tree(
                     pid,
@@ -556,7 +553,7 @@ fn cancel_resolved_run_in_store(
             homeboy_core::process::ProcessIdentityState::IdentityMismatch
             | homeboy_core::process::ProcessIdentityState::Unverifiable => {
                 return Err(Error::validation_invalid_argument(
-                    "detached_cook_handoff.child_start_identity",
+                    "detached_handoff.child.start_identity",
                     "refusing to signal a detached Cook child without an exact process identity match",
                     Some(record.run_id.clone()),
                     None,
@@ -1455,17 +1452,15 @@ mod tests {
             .unwrap()
             .expect("live owner start identity");
         submit_plan(&AgentTaskPlan::new(id, Vec::new()), Some(id)).unwrap();
-        store
-            .mutate_record(id, |record| {
-                set_run_state(record, RunExecutionState::Queued);
-                record.metadata["execution_scheduling"] = json!({"current_intent_id": "intent"});
-                record.metadata["execution_step_owner"] = json!({
-                    "pid": pid, "process_start_identity": identity,
-                    "job_id": "step-job", "intent_id": "intent",
-                });
-                true
-            })
-            .unwrap();
+        let mut record = store.read_record(id).unwrap();
+        record.metadata["execution_scheduling"] = json!({"current_intent_id": "intent"});
+        record.execution_custody_mut().step = Some(ExecutionStepProcess {
+            pid,
+            process_start_identity: Some(identity),
+            job_id: Some("step-job".into()),
+            intent_id: "intent".into(),
+        });
+        store.write_record(&record).unwrap();
         store.read_record(id).unwrap()
     }
 
@@ -1501,27 +1496,25 @@ mod tests {
             ] {
                 let id = format!("unverified-step-owner-{invalid}");
                 queued_step_owner(&store, &id, child.0.id());
-                store
-                    .mutate_record(&id, |record| {
-                        let owner = &mut record.metadata["execution_step_owner"];
-                        match invalid {
-                            "intent" => owner["intent_id"] = json!("other-intent"),
-                            "identity" => {
-                                owner["process_start_identity"] =
-                                    json!({"platform": "linux", "starttime_ticks": 0})
-                            }
-                            "missing_identity" => {
-                                owner["process_start_identity"] = serde_json::Value::Null
-                            }
-                            "unverifiable" => owner["pid"] = json!(u32::MAX),
-                            // A runner without start evidence must not fall back to
-                            // the otherwise valid step owner or signal the runner.
-                            "runner" => record.metadata["runner_pid"] = json!(child.0.id()),
-                            _ => unreachable!(),
+                super::rewrite_record_for_test(&id, |record| {
+                    let owner = record.execution_custody_mut().step.as_mut().unwrap();
+                    match invalid {
+                        "intent" => owner.intent_id = "other-intent".into(),
+                        "identity" => {
+                            owner.process_start_identity =
+                                Some(homeboy_core::process::ProcessStartIdentity::Linux {
+                                    starttime_ticks: 0,
+                                });
                         }
-                        true
-                    })
-                    .unwrap();
+                        "missing_identity" => owner.process_start_identity = None,
+                        "unverifiable" => owner.pid = u32::MAX,
+                        // A runner without start evidence must not fall back to
+                        // the otherwise valid step owner or signal the runner.
+                        "runner" => record.metadata["runner_pid"] = json!(child.0.id()),
+                        _ => unreachable!(),
+                    }
+                })
+                .unwrap();
                 let cancelled = cancel_run_in_store(&store, &id, None).unwrap();
                 assert_eq!(cancelled.state(), RunExecutionState::Cancelled);
                 assert!(
@@ -1543,9 +1536,12 @@ mod tests {
                     store
                         .mutate_record(&id, |stored| {
                             stored.metadata["runner_pid"] = json!(std::process::id());
-                            stored.metadata["runner_process_start_identity"] = record.metadata
-                                ["execution_step_owner"]["process_start_identity"]
-                                .clone();
+                            stored.metadata["runner_process_start_identity"] = json!(
+                                record
+                                    .execution_step_process()
+                                    .unwrap()
+                                    .process_start_identity
+                            );
                             true
                         })
                         .unwrap();
@@ -1944,8 +1940,13 @@ mod tests {
             )
             .expect("persist child identity");
             store::mutate_record(cook_id, |record| {
-                record.metadata["detached_cook_handoff"]["child_start_identity"] =
-                    json!({ "platform": "linux", "starttime_ticks": 0 });
+                record
+                    .detached_handoff_for_test()
+                    .child
+                    .as_mut()
+                    .unwrap()
+                    .start_identity =
+                    Some(homeboy_core::process::ProcessStartIdentity::Linux { starttime_ticks: 0 });
                 true
             })
             .expect("replace identity with a mismatched fixture");

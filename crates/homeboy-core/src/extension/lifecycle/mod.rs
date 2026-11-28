@@ -2206,6 +2206,147 @@ exec '{}' "$@"
     }
 
     #[test]
+    fn extension_release_line_updates_a_replaced_monorepo_install() {
+        with_isolated_home(|home| {
+            let source = home.path().join("source-repo");
+            fs::create_dir_all(&source).unwrap();
+            let remote = prepare_git_extension_repo(&source, "wordpress").expect("git fixture");
+            let url = format!("file://{}", remote.path().join("extension.git").display());
+            let tag_a = "wordpress-v1.0.0";
+            assert!(run_git(&source, &["tag", tag_a]));
+            assert!(run_git(&source, &["push", "origin", tag_a]));
+            refresh(
+                &source.join("wordpress").to_string_lossy(),
+                Some("wordpress"),
+                None,
+            )
+            .expect("install a legacy managed snapshot");
+            let replaced = super::replace_with_revision(&url, Some("wordpress"), Some(tag_a))
+                .expect("replace at tag A");
+            assert!(!replaced.linked);
+            assert_eq!(load_extension("wordpress").unwrap().version, "1.0.0");
+            assert_eq!(
+                read_source_url(&replaced.new_path).as_deref(),
+                Some(url.as_str())
+            );
+            assert_eq!(
+                super::update::read_source_requested_ref(&replaced.new_path).as_deref(),
+                Some(tag_a)
+            );
+
+            write_extension_fixture_with_version(&source, "wordpress", "1.0.10");
+            assert!(commit_all(&source, "release B"));
+            let tag_b = "wordpress-v1.0.10";
+            assert!(run_git(
+                &source,
+                &[
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.com",
+                    "tag",
+                    "-a",
+                    tag_b,
+                    "-m",
+                    "release B"
+                ]
+            ));
+            assert!(run_git(&source, &["push", "origin", tag_b]));
+            let revision_b = git_output(&source, &["rev-parse", "HEAD"]).unwrap();
+
+            write_extension_fixture_with_version(&source, "wordpress", "99.0.0");
+            assert!(commit_all(&source, "unrelated release"));
+            for tag in [
+                "nodejs-v99.0.0",
+                "wordpress-99.0.0",
+                "wordpress-v99.0.0-rc.1",
+            ] {
+                assert!(run_git(&source, &["tag", tag]));
+                assert!(run_git(&source, &["push", "origin", tag]));
+            }
+            assert!(run_git(&source, &["push", "origin", "HEAD"]));
+
+            let updated = update("wordpress", false, None).expect("update to release B");
+            assert_eq!(load_extension("wordpress").unwrap().version, "1.0.10");
+            assert_eq!(
+                updated.source_update.new_source_revision.as_deref(),
+                Some(revision_b.as_str())
+            );
+            assert_eq!(
+                super::update::read_source_requested_ref(&updated.path).as_deref(),
+                Some(tag_a)
+            );
+            let sweep = update_all(false, |_, _, _| Ok(())).unwrap();
+            assert_eq!(
+                sweep.updated[0].source_update.update_note.as_deref(),
+                Some("Extension source is up to date.")
+            );
+        });
+    }
+
+    #[test]
+    fn extension_release_line_repairs_a_managed_snapshot_or_explains_reinstall() {
+        with_isolated_home(|home| {
+            let source = home.path().join("source-repo");
+            fs::create_dir_all(&source).unwrap();
+            let remote = prepare_git_extension_repo(&source, "wordpress").expect("git fixture");
+            let url = format!("file://{}", remote.path().join("extension.git").display());
+            assert!(run_git(&source, &["tag", "wordpress-v1.0.0"]));
+            let legacy = refresh(
+                &source.join("wordpress").to_string_lossy(),
+                Some("wordpress"),
+                None,
+            )
+            .expect("stage a managed snapshot");
+            assert!(legacy.path.is_symlink());
+            let snapshot = fs::read_link(&legacy.path).unwrap();
+            let error = update("wordpress", false, None).expect_err("snapshot cannot be updated");
+            assert!(error
+                .to_string()
+                .contains("managed local snapshot with no recoverable Git origin"));
+            assert!(error.hints.iter().any(|hint| hint
+                .message
+                .contains("homeboy extension install <git-url> --id wordpress --replace")));
+            assert!(legacy.path.is_symlink());
+
+            let manifest_path = snapshot.join("wordpress.json");
+            let mut manifest: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+            manifest["source_url"] = serde_json::json!(url);
+            fs::write(manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+            // Simulate a legacy snapshot without a requested ref. The default
+            // branch stays at A, so recovering the release line matters.
+            fs::remove_file(
+                legacy
+                    .path
+                    .parent()
+                    .unwrap()
+                    .join(".wordpress.source-requested-ref"),
+            )
+            .unwrap();
+            write_extension_fixture_with_version(&source, "wordpress", "1.1.0");
+            assert!(commit_all(&source, "next release"));
+            assert!(run_git(&source, &["tag", "wordpress-v1.1.0"]));
+            assert!(run_git(&source, &["push", "origin", "--tags"]));
+
+            let sweep = update_all(false, |_, _, _| Ok(())).unwrap();
+            assert!(
+                sweep.skipped_details.is_empty(),
+                "{:?}",
+                sweep.skipped_details
+            );
+            assert_eq!(sweep.repaired_source_metadata.len(), 1);
+            assert_eq!(load_extension("wordpress").unwrap().version, "1.1.0");
+            assert!(!legacy.path.is_symlink());
+            assert_eq!(read_source_url(&legacy.path).as_deref(), Some(url.as_str()));
+            assert!(
+                snapshot.is_dir(),
+                "migration must not delete the snapshot target"
+            );
+        });
+    }
+
+    #[test]
     fn extracted_monorepo_update_keeps_existing_install_when_validation_fails() {
         with_isolated_home(|home| {
             let home = home.path();

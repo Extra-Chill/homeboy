@@ -4,6 +4,7 @@ mod changes;
 mod shallow;
 pub use shallow::{deepen_shallow_source, is_shallow_repository, shallow_source_remote};
 mod commits;
+pub(crate) use commits::latest_remote_extension_release;
 mod merge_parents;
 mod private_index;
 pub use merge_parents::{merged_parents, pending_merge, record_pending_merge};

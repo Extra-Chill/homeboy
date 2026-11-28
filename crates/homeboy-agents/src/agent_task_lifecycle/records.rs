@@ -58,21 +58,64 @@ pub(crate) const METADATA_KEY_RETRYABLE: &str = "retryable";
 pub(crate) const METADATA_KEY_RECLAIMED_STALE_RUNNING: &str = "reclaimed_stale_running";
 pub(crate) const METADATA_KEY_CANCELLED_STALE_RUNNING: &str = "cancelled_stale_running";
 #[cfg(test)]
-pub(crate) fn execution_step_owner_fixture(cook_id: &str) -> serde_json::Map<String, Value> {
-    serde_json::Map::from_iter([
-        ("cook_id".into(), json!(cook_id)),
-        (
-            "execution_scheduling".into(),
-            json!({"epoch": 1, "current_intent_id": "fixture-step", "recovery_failures": 0}),
-        ),
-        (
-            "execution_step_owner".into(),
-            json!({
-                "intent_id": "fixture-step", "job_id": "fixture-job", "pid": std::process::id(),
-                "process_start_identity": homeboy_core::process::process_start_identity(std::process::id()).unwrap().unwrap(),
-            }),
-        ),
-    ])
+pub(crate) fn record_execution_step_fixture(record: &mut AgentTaskRunRecord, cook_id: &str) {
+    record.metadata["cook_id"] = json!(cook_id);
+    record.metadata["execution_scheduling"] =
+        json!({"epoch": 1, "current_intent_id": "fixture-step", "recovery_failures": 0});
+    record.execution_custody_mut().step = Some(ExecutionStepProcess {
+        intent_id: "fixture-step".into(),
+        job_id: Some("fixture-job".into()),
+        pid: std::process::id(),
+        process_start_identity: homeboy_core::process::process_start_identity(std::process::id())
+            .unwrap(),
+    });
+}
+
+/// The process claim and supervisor binding for the current execution step.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct ExecutionCustody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<ExecutionStepProcess>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor: Option<ExecutionSupervisor>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExecutionStepProcess {
+    pub intent_id: String,
+    pub job_id: Option<String>,
+    pub pid: u32,
+    pub process_start_identity: Option<homeboy_core::process::ProcessStartIdentity>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ExecutionSupervisor {
+    /// The attempt recorded its own daemon step job.
+    Supervising {
+        job_id: String,
+        job_type: String,
+        pinned_run_id: String,
+    },
+    /// The job was copied from the detached parent at registration. It is
+    /// not evidence that this daemon job directly owns the attempt.
+    Inherited { job_id: String },
+}
+
+impl ExecutionSupervisor {
+    pub(crate) fn supervising(job_id: String, run_id: &str) -> Self {
+        Self::Supervising {
+            job_id,
+            job_type: homeboy_core::daemon::step_job::STEP_JOB_TYPE.into(),
+            pinned_run_id: run_id.into(),
+        }
+    }
+
+    pub fn job_id(&self) -> &str {
+        match self {
+            Self::Supervising { job_id, .. } | Self::Inherited { job_id } => job_id,
+        }
+    }
 }
 
 /// Reconciled local ownership evidence for a running record.
@@ -148,6 +191,13 @@ pub enum CookTerminalOutcome {
     },
 }
 
+/// One batch-landing decision recorded on a published Cook run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentTaskLandingEvent {
+    pub at: String,
+    pub event: Value,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(remote = "Self")]
 pub struct AgentTaskRunRecord {
@@ -189,10 +239,19 @@ pub struct AgentTaskRunRecord {
     pub lifecycle: RunLifecycleRecord,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lab_handoff: Option<AgentTaskLabHandoff>,
+    /// Custody is local to this execution; older rows have no recorded custody.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    execution_custody: Option<ExecutionCustody>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    detached_handoff: Option<DetachedHandoff>,
     /// Controller-owned progress for an externally prepared candidate being
     /// verified against this durable cook run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_adoption: Option<AgentTaskCandidateAdoptionAttempt>,
+    /// Batch-landing decisions for this run's publication, appended before
+    /// each side effect so a later landing run resumes from them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub landing_events: Vec<AgentTaskLandingEvent>,
     /// Owning run for `candidate_adoption` when status was resolved through a
     /// Cook alias. Exact run status leaves this unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -642,7 +701,10 @@ impl AgentTaskRunRecord {
             latest_executor_evidence: None,
             lifecycle: RunLifecycleRecord::with_execution_state(RunExecutionState::Queued),
             lab_handoff: None,
+            execution_custody: None,
+            detached_handoff: None,
             candidate_adoption: None,
+            landing_events: Vec::new(),
             adoption_run_id: None,
             acceptance: None,
             workspace_identity: None,
@@ -897,6 +959,66 @@ impl AgentTaskRunRecord {
 
     /// Probe the current controller process, not its provider children.
     /// Provider completion does not release the controller's ownership.
+    pub fn execution_step_process(&self) -> Option<&ExecutionStepProcess> {
+        self.execution_custody.as_ref()?.step.as_ref()
+    }
+
+    pub(crate) fn current_execution_step_process(&self) -> Option<&ExecutionStepProcess> {
+        let intent = self.metadata["execution_scheduling"]["current_intent_id"].as_str()?;
+        self.execution_step_process()
+            .filter(|step| step.intent_id == intent)
+    }
+
+    pub fn execution_supervisor(&self) -> Option<&ExecutionSupervisor> {
+        self.execution_custody.as_ref()?.supervisor.as_ref()
+    }
+
+    pub fn detached_handoff(&self) -> Option<&DetachedHandoff> {
+        self.detached_handoff.as_ref()
+    }
+
+    pub fn detached_admission(&self) -> Option<&DetachedAdmission> {
+        self.detached_handoff().map(|handoff| &handoff.admission)
+    }
+
+    pub(crate) fn set_detached_handoff(&mut self, handoff: Option<DetachedHandoff>) {
+        self.detached_handoff = handoff;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn detached_handoff_for_test(&mut self) -> &mut DetachedHandoff {
+        self.detached_handoff
+            .get_or_insert_with(|| DetachedHandoff::new(DetachedAdmission::PreSupervisor))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_detached_handoff_for_test(&mut self, handoff: Option<DetachedHandoff>) {
+        self.set_detached_handoff(handoff);
+    }
+
+    pub(crate) fn execution_custody(&self) -> Option<&ExecutionCustody> {
+        self.execution_custody.as_ref()
+    }
+
+    pub(crate) fn preserve_execution_custody_from(&mut self, stored: Option<&Self>) {
+        self.execution_custody = stored.and_then(Self::execution_custody).cloned();
+    }
+
+    /// Prepare custody for a typed lifecycle transition.
+    pub(crate) fn execution_custody_mut(&mut self) -> &mut ExecutionCustody {
+        self.execution_custody
+            .get_or_insert_with(ExecutionCustody::default)
+    }
+
+    pub(crate) fn clear_execution_step_process(&mut self) {
+        if let Some(custody) = &mut self.execution_custody {
+            custody.step = None;
+            if custody.supervisor.is_none() {
+                self.execution_custody = None;
+            }
+        }
+    }
+
     pub(crate) fn local_owner_liveness(&self) -> LocalOwnerLiveness {
         super::run_owner::local_owner_liveness(self)
     }
@@ -1550,22 +1672,6 @@ mod tests {
                 .expect("timestamp")
                 .with_timezone(&chrono::Utc)
         ));
-    }
-
-    #[test]
-    fn exact_step_owner_survives_reconciliation_without_a_caller_lease() {
-        let mut record = record_with_metadata(Value::Object(execution_step_owner_fixture("cook")));
-        record.lifecycle.execution.state = RunExecutionState::Running;
-
-        assert!(!record.is_stale_running());
-        assert!(record.has_live_execution_step_owner());
-        record.metadata["execution_step_owner"]["intent_id"] = json!("superseded-step");
-        assert!(!record.has_live_execution_step_owner());
-        record.metadata["execution_step_owner"]["intent_id"] = json!("fixture-step");
-        record.lifecycle.execution.state = RunExecutionState::Succeeded;
-        assert!(record.has_live_execution_step_owner());
-        record.lifecycle.execution.state = RunExecutionState::Cancelled;
-        assert!(!record.has_live_execution_step_owner());
     }
 
     #[test]

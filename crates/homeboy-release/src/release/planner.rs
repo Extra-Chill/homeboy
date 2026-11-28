@@ -78,6 +78,11 @@ pub(crate) fn plan(component_id: &str, options: &ReleaseOptions) -> Result<Relea
                 ));
             }
         }
+        // Preview cannot rely on the apply path's remote-sync fast-forward.
+        // Refuse known-stale checkouts even if HEAD has unreleased commits.
+        if options.dry_run {
+            guard_stale_primary(component_id, &release_scope.git_root)?;
+        }
     }
     if let Some(ref info) = version_info {
         if let Some(message) = v
@@ -157,12 +162,9 @@ pub(crate) fn plan(component_id: &str, options: &ReleaseOptions) -> Result<Relea
                 .flatten()
         });
 
-        // A stale checkout whose HEAD still sits at the latest tag while its
-        // upstream is ahead would report `release-already-at-head` and silently
-        // skip genuinely-releasable work. Fail closed with an actionable refresh
-        // hint instead of skipping. (#7945 / #7435)
-        if let Some(ref tag) = release_already_at_head {
-            guard_stale_primary_at_head(component_id, &release_scope.git_root, tag)?;
+        // Preserve the original stale-at-tag check for apply. (#7945 / #7435)
+        if !options.dry_run && release_already_at_head.is_some() {
+            guard_stale_primary(component_id, &release_scope.git_root)?;
         }
 
         if let Some(mut skip_plan) = release_skip_plan(
@@ -368,16 +370,10 @@ pub(crate) fn plan(component_id: &str, options: &ReleaseOptions) -> Result<Relea
     ))
 }
 
-/// Fail closed when a checkout reports `release-already-at-head` only because it
-/// is stale — HEAD sits at the latest tag while its upstream is ahead.
-///
-/// Without this guard, `homeboy release` plans against a registered primary that
-/// is behind `origin/<branch>` and silently skips (or reports `bump: none`),
-/// hiding genuinely-releasable merged work. The check uses **local** tracking
-/// refs (no network fetch), so it never slows planning or breaks offline and
-/// materialized-checkout flows; it only fires when git already knows the
-/// checkout is behind. (#7945 / #7435)
-fn guard_stale_primary_at_head(component_id: &str, git_root: &str, tag: &str) -> Result<()> {
+/// Refuse to plan against a checkout known to be behind its upstream.
+/// Use local tracking refs so the guard works offline and only fires when Git
+/// already knows the checkout is behind (#10649, #7945, #7435).
+fn guard_stale_primary(component_id: &str, git_root: &str) -> Result<()> {
     let Ok(snapshot) = homeboy_core::git::get_repo_snapshot(git_root) else {
         return Ok(());
     };
@@ -387,19 +383,12 @@ fn guard_stale_primary_at_head(component_id: &str, git_root: &str, tag: &str) ->
         return Ok(());
     }
 
-    Err(Error::validation_invalid_argument(
+    Err(Error::invalid_argument(
         "release-stale-checkout",
         format!(
-            "Refusing to skip `{component_id}` as release-already-at-head: the checkout HEAD is at tag {tag} but its upstream ({branch}) is {behind} commit(s) ahead. Planning against this stale checkout would hide releasable merged work.",
+            "Refusing to plan a release for `{component_id}` from a stale checkout: branch `{branch}` is {behind} commit(s) behind its upstream. Refresh the checkout with `git pull --ff-only`, then rerun the release preview.",
             branch = snapshot.branch,
         ),
-        None,
-        Some(vec![
-            format!(
-                "Refresh the checkout to its upstream, then rerun: git -C {git_root} pull --ff-only && homeboy release {component_id}"
-            ),
-            "If you intend to release exactly this commit, check out the ref you want to release before planning.".to_string(),
-        ]),
     ))
 }
 
@@ -482,8 +471,10 @@ fn is_explicit_patch_bump(requested_bump: &str, current_version: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::guard_stale_primary_at_head;
-    use super::{apply_oversized_patch_release_policy, oversized_patch_release_bump, plan};
+    use super::{
+        apply_oversized_patch_release_policy, guard_stale_primary, oversized_patch_release_bump,
+        plan,
+    };
     use crate::release::types::{
         ReleaseChangelogPlan, ReleaseOptions, ReleasePipelineOptions, ReleaseSemverCommit,
         ReleaseSemverRecommendation,
@@ -718,10 +709,16 @@ mod tests {
         let local = root.join("local");
         std::fs::create_dir_all(&origin).expect("origin dir");
 
-        git(&origin, &["init", "-b", "master"]);
+        git(&origin, &["init", "-b", "main"]);
         git(&origin, &["config", "user.email", "t@example.com"]);
         git(&origin, &["config", "user.name", "T"]);
         std::fs::write(origin.join("f.txt"), "0\n").expect("seed file");
+        std::fs::write(
+            origin.join("homeboy.json"),
+            r#"{"id":"demo","type":"fixture","version_targets":[{"file":"VERSION","pattern":"([0-9]+\\.[0-9]+\\.[0-9]+)"}]}"#,
+        )
+        .expect("config");
+        std::fs::write(origin.join("VERSION"), "1.0.0\n").expect("version");
         git(&origin, &["add", "."]);
         git(&origin, &["commit", "-m", "release: v1.0.0"]);
         git(&origin, &["tag", "v1.0.0"]);
@@ -740,7 +737,7 @@ mod tests {
         }
 
         // Update tracking refs locally (no working-tree move): the local clone
-        // now knows origin/master is ahead while HEAD stays at v1.0.0.
+        // now knows origin/main is ahead while HEAD stays at v1.0.0.
         git(&local, &["fetch", "origin"]);
         local
     }
@@ -811,7 +808,7 @@ mod tests {
     fn stale_primary_guard_fails_closed_only_when_checkout_is_behind_upstream() {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let behind = stale_checkout_fixture(&dir.path().join("behind"), 2);
-        let error = guard_stale_primary_at_head("demo", behind.to_str().expect("path"), "v1.0.0")
+        let error = guard_stale_primary("demo", behind.to_str().expect("path"))
             .expect_err("behind checkout must fail closed");
         assert!(
             error.message.contains("stale") || error.message.contains("ahead"),
@@ -821,9 +818,33 @@ mod tests {
 
         let current = stale_checkout_fixture(&dir.path().join("current"), 0);
         assert!(
-            guard_stale_primary_at_head("demo", current.to_str().expect("path"), "v1.0.0").is_ok(),
+            guard_stale_primary("demo", current.to_str().expect("path")).is_ok(),
             "an up-to-date checkout at the tag must still skip cleanly"
         );
+    }
+
+    #[test]
+    fn dry_run_refuses_checkout_behind_upstream_with_unreleased_commits() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let local = stale_checkout_fixture(temp.path(), 2);
+        // Include one unreleased commit in HEAD, leaving one only in the tracking ref.
+        git(&local, &["merge", "--ff-only", "origin/main^"]);
+        std::fs::remove_dir_all(temp.path().join("origin")).expect("take origin offline");
+
+        let error = plan(
+            "demo",
+            &ReleaseOptions {
+                path_override: Some(local.to_string_lossy().to_string()),
+                bump_type: "minor".to_string(),
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .expect_err("preview must refuse to omit the upstream commit");
+
+        assert_eq!(error.details["field"], "release-stale-checkout");
+        assert!(error.message.contains("1 commit(s) behind"), "{error}");
+        assert!(error.message.contains("git pull --ff-only"), "{error}");
     }
 
     #[test]

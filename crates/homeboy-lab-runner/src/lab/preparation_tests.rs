@@ -218,7 +218,7 @@ fn in_process_connect_authority_keeps_its_owned_tunnel_alive_through_admission_a
         let describe = serde_json::json!({"success": true, "data": {"body": describe}}).to_string();
         for (path, body) in [
             snapshots[0],
-            ("/jobs", jobs.as_str()),
+            ("/jobs?jobs=omit", jobs.as_str()),
             ("/runner/describe", describe.as_str()),
         ] {
             let (mut stream, _) = listener.accept().expect("daemon request");

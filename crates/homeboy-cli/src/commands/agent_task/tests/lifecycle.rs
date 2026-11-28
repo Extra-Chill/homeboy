@@ -3128,11 +3128,9 @@ fn abandoned_recipe_only_cook_is_reconciled_rather_than_recovered() {
         agent_task_lifecycle::submit_plan(&test_plan(), Some(cook_id)).expect("Cook root");
         agent_task_lifecycle::rewrite_record_for_test(cook_id, |record| {
             record.set_state_for_test(RunExecutionState::Succeeded);
-            record.metadata["detached_cook_handoff"] = json!({
-                "cook_id": cook_id,
-                "admission_state": "materialized",
-                "attempt_run_id": attempt_id,
-            });
+            record.detached_handoff_for_test().admission =
+                agent_task_lifecycle::DetachedAdmission::Materialized;
+            record.detached_handoff_for_test().attempt_run_id = Some(attempt_id.to_string());
             record.submitted_at = "2020-01-01T00:00:00Z".into();
             record.updated_at = Some("2020-01-01T00:00:00Z".into());
         })
@@ -6561,7 +6559,9 @@ fn reconcile_apply_accounts_for_each_record_in_a_cook_scope() {
         )
         .expect("Cook index");
         agent_task_lifecycle::rewrite_record_for_test(cook_id, |record| {
-            record.metadata["detached_cook_handoff"]["attempt_run_id"] = json!(&attempt_id);
+            record.detached_handoff_for_test().admission =
+                agent_task_lifecycle::DetachedAdmission::Materialized;
+            record.detached_handoff_for_test().attempt_run_id = Some((&attempt_id).to_string());
         })
         .expect("bind accepted child");
 
@@ -6884,8 +6884,8 @@ fn competing_retry_run_consumers_dispatch_a_queued_cook_replacement_exactly_once
         assert_eq!(record.metadata["retry_of"], source_run_id);
         assert_eq!(record.metadata["cook_id"], cook_id);
         assert_eq!(
-            record.metadata["execution_step_owner"]["intent_id"],
-            replacement.record.metadata["execution_scheduling"]["current_intent_id"]
+            Some(record.execution_step_process().unwrap().intent_id.as_str()),
+            replacement.record.metadata["execution_scheduling"]["current_intent_id"].as_str()
         );
     });
 }

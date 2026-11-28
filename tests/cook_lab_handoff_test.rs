@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::time::{Duration, Instant};
 
-use homeboy::agents::agent_task_lifecycle::AgentTaskLifecycleStore;
+use homeboy::agents::agent_task_lifecycle::{self, AgentTaskLifecycleStore};
 use homeboy_core::api_jobs::JobStore;
 use homeboy_core::observation::{NewRunRecord, ObservationStore, RunListFilter};
 use homeboy_core::test_support::{bounded_output, HermeticTestContext, TestBinary};
@@ -368,7 +368,10 @@ fn assert_detached_cook_materializes_attempt(force_pressure: bool) {
         .read_record(&attempt_id)
         .expect("read accepted attempt record");
     assert_eq!(
-        attempt_record.metadata["local_cook_supervisor"]["job_id"],
+        attempt_record
+            .execution_supervisor()
+            .expect("supervisor binding")
+            .job_id(),
         supervisor_job_id.to_string(),
         "the executable run and controller job are linked before acceptance"
     );
@@ -376,12 +379,16 @@ fn assert_detached_cook_materializes_attempt(force_pressure: bool) {
         .read_record(cook_id)
         .expect("the requested Cook identity remains discoverable after handoff");
     assert_eq!(
-        handoff_parent.metadata["detached_cook_handoff"]["admission_state"],
-        "materialized"
+        handoff_parent.detached_admission(),
+        Some(&agent_task_lifecycle::DetachedAdmission::Materialized)
     );
     assert_eq!(
-        handoff_parent.metadata["detached_cook_handoff"]["attempt_run_id"],
-        attempt_id
+        handoff_parent
+            .detached_handoff()
+            .unwrap()
+            .attempt_run_id
+            .as_deref(),
+        Some(attempt_id.as_str())
     );
     let job_store = JobStore::open_without_reconciliation(
         context
@@ -541,9 +548,10 @@ fn cancelling_interrupted_pre_projection_launcher_leaves_no_admitted_orphan() {
     let claimed = lifecycle_store
         .read_record(cook_id)
         .expect("read paused launcher claim");
-    let launcher_owner_pid = claimed.metadata["detached_cook_handoff"]["launcher_pid"]
-        .as_u64()
-        .and_then(|pid| i32::try_from(pid).ok())
+    let launcher_owner_pid = claimed
+        .detached_handoff()
+        .unwrap()
+        .launcher_pid()
         .expect("persisted launcher owner PID");
 
     let mut cancel = context.command(TestBinary::HomeboyFixture);
@@ -554,7 +562,7 @@ fn cancelling_interrupted_pre_projection_launcher_leaves_no_admitted_orphan() {
         "cancel interrupted launcher: {}",
         String::from_utf8_lossy(&cancelled.stdout)
     );
-    let killed = unsafe { libc::kill(launcher_owner_pid, libc::SIGKILL) };
+    let killed = unsafe { libc::kill(i32::try_from(launcher_owner_pid).unwrap(), libc::SIGKILL) };
     assert_eq!(killed, 0, "interrupt routed launcher owner");
     launcher.wait().expect("reap interrupted launcher");
 
@@ -573,14 +581,20 @@ fn cancelling_interrupted_pre_projection_launcher_leaves_no_admitted_orphan() {
     let crashed_parent = lifecycle_store
         .read_record(cook_id)
         .expect("read crashed launcher ownership");
-    let launcher_pid = crashed_parent.metadata["detached_cook_handoff"]["launcher_pid"]
-        .as_u64()
-        .and_then(|pid| u32::try_from(pid).ok())
+    let launcher_pid = crashed_parent
+        .detached_handoff()
+        .unwrap()
+        .launcher_pid()
         .expect("crashed launcher pid");
-    let launcher_identity = serde_json::from_value(
-        crashed_parent.metadata["detached_cook_handoff"]["launcher_start_identity"].clone(),
-    )
-    .expect("crashed launcher identity");
+    let launcher_identity = crashed_parent
+        .detached_handoff()
+        .unwrap()
+        .launcher
+        .as_ref()
+        .unwrap()
+        .start_identity
+        .clone()
+        .expect("crashed launcher identity");
     let launcher_state = homeboy::core::process::process_identity_state_with_start_identity(
         launcher_pid,
         None,
@@ -666,9 +680,10 @@ fn launcher_crash_after_step_admission_leaves_the_cook_daemon_owned() {
     let claimed = lifecycle_store
         .read_record(cook_id)
         .expect("read paused launcher claim");
-    let launcher_owner_pid = claimed.metadata["detached_cook_handoff"]["launcher_pid"]
-        .as_u64()
-        .and_then(|pid| i32::try_from(pid).ok())
+    let launcher_owner_pid = claimed
+        .detached_handoff()
+        .unwrap()
+        .launcher_pid()
         .expect("persisted launcher owner PID");
     assert_eq!(
         launcher_owner_pid as u32,
@@ -676,7 +691,7 @@ fn launcher_crash_after_step_admission_leaves_the_cook_daemon_owned() {
         "the launcher itself holds durable pre-projection custody"
     );
 
-    let killed = unsafe { libc::kill(launcher_owner_pid, libc::SIGKILL) };
+    let killed = unsafe { libc::kill(i32::try_from(launcher_owner_pid).unwrap(), libc::SIGKILL) };
     assert_eq!(killed, 0, "crash routed launcher owner");
     launcher.wait().expect("reap crashed launcher");
 
@@ -688,12 +703,12 @@ fn launcher_crash_after_step_admission_leaves_the_cook_daemon_owned() {
         let parent = lifecycle_store
             .read_record(cook_id)
             .expect("read handoff parent after launcher crash");
-        let handoff = &parent.metadata["detached_cook_handoff"];
-        if handoff["admission_state"] == "materialized" {
-            break handoff["attempt_run_id"]
-                .as_str()
-                .expect("redirected handoff names its attempt")
-                .to_string();
+        let handoff = parent.detached_handoff().unwrap();
+        if handoff.admission == agent_task_lifecycle::DetachedAdmission::Materialized {
+            break handoff
+                .attempt_run_id
+                .clone()
+                .expect("redirected handoff names its attempt");
         }
         assert!(
             Instant::now() < deadline,
@@ -705,7 +720,11 @@ fn launcher_crash_after_step_admission_leaves_the_cook_daemon_owned() {
         .read_record(cook_id)
         .expect("read bound handoff parent");
     assert!(
-        parent.metadata["detached_cook_handoff"]["supervisor_job_id"].is_string(),
+        parent
+            .detached_handoff()
+            .unwrap()
+            .supervisor_job_id
+            .is_some(),
         "the step job owns the handoff: {parent:?}"
     );
     // Give execution its own budget after materialization has been observed.

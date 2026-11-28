@@ -394,9 +394,30 @@ pub fn get_latest_remote_release_with_prefix(
     tag_prefix: Option<&str>,
     timeout: Duration,
 ) -> Result<Option<RemoteReleaseCoordinate>> {
+    latest_remote_release(repository, tag_prefix, None, timeout)
+}
+
+/// Like the generic release lookup, but only considers `<id>-vX.Y.Z` tags.
+pub(crate) fn latest_remote_extension_release(
+    repository: &str,
+    id: &str,
+    timeout: Duration,
+) -> Result<Option<RemoteReleaseCoordinate>> {
+    latest_remote_release(repository, Some(id), Some(&format!("{id}-v")), timeout)
+}
+
+fn latest_remote_release(
+    repository: &str,
+    tag_prefix: Option<&str>,
+    required_prefix: Option<&str>,
+    timeout: Duration,
+) -> Result<Option<RemoteReleaseCoordinate>> {
+    let pattern = required_prefix.map(|prefix| format!("refs/tags/{prefix}*"));
+    let mut args = vec!["ls-remote", "--tags", "--", repository];
+    args.extend(pattern.as_deref());
     let output = super::run_git_with_env_timeout(
         Path::new("."),
-        &["ls-remote", "--tags", repository],
+        &args,
         "resolve remote release coordinates",
         &[],
         timeout,
@@ -423,6 +444,7 @@ pub fn get_latest_remote_release_with_prefix(
 
     Ok(commits
         .into_iter()
+        .filter(|(tag, _)| required_prefix.is_none_or(|prefix| tag.starts_with(prefix)))
         .filter_map(|(tag, commit)| {
             let version = exact_release_version_from_tag(&tag, tag_prefix)?;
             let commit = peeled.get(&tag).cloned().unwrap_or(commit);

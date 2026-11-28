@@ -190,7 +190,6 @@ decisional cook_workspace_identity
 decisional cook_workspace_identity_predecessor
 decisional current_phase
 decisional dependency_rebase
-decisional detached_cook_handoff
 decisional detached_cook_handoff_cancellation
 decisional execution_placement_decision
 decisional execution_placement_inherited
@@ -201,7 +200,6 @@ decisional execution_placement_transition
 decisional execution_provider
 decisional execution_retry_preparation
 decisional execution_scheduling
-decisional execution_step_owner
 decisional executor
 decisional executor_artifact_finalized
 decisional exit_code
@@ -239,7 +237,6 @@ decisional lifecycle_store_owner
 decisional live_cancellation
 decisional live_cancellation_unsupported
 decisional local_command
-decisional local_cook_supervisor
 decisional local_provider_ownership
 decisional logical_workspace_branch
 decisional lost_accepted_runner_job

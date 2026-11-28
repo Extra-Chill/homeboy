@@ -457,8 +457,11 @@ fn crash_case(fault: Fault) {
     if let Some(child) = held_child {
         // The exact child held across the fault is the one that published.
         assert_eq!(
-            parent.metadata["execution_step_owner"]["pid"],
-            child,
+            parent
+                .execution_step_process()
+                .expect("step process claim")
+                .pid,
+            u32::try_from(child).expect("positive child PID"),
             "{}",
             evidence(&context)
         );

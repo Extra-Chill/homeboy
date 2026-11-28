@@ -12,7 +12,7 @@ use super::terminal_transition::{TerminalRecordCommit, TRANSITION_RETRY_ATTEMPTS
 use super::{
     sanitize_run_id, AgentTaskAdvance, AgentTaskCookIndex, AgentTaskCookIndexAttempt,
     AgentTaskCookLatestSubstantiveCandidate, AgentTaskRunRecord, AgentTaskTransition,
-    AgentTaskTransitionConflict, AgentTaskTransitionError,
+    AgentTaskTransitionConflict, AgentTaskTransitionError, ExecutionStepProcess,
 };
 use crate::agent_task_scheduler::{AgentTaskAggregate, AgentTaskPlan};
 use homeboy_core::engine::local_files::write_json_file_owner_only as write_private_json;
@@ -297,10 +297,11 @@ impl AgentTaskLifecycleStore {
             super::start_run(&mut record);
             super::update_lifecycle_heartbeat(&mut record);
             record.record_runner_metadata(false);
-            if record.metadata["execution_scheduling"].is_object() {
-                let intent_id =
-                    record.metadata["execution_scheduling"]["current_intent_id"].clone();
-                record.metadata["execution_step_owner"] = execution_step_owner(intent_id)?;
+            if let Some(intent_id) =
+                record.metadata["execution_scheduling"]["current_intent_id"].as_str()
+            {
+                let step = execution_step_process(intent_id)?;
+                record.execution_custody_mut().step = Some(step);
             }
             self.advance_record_locked_without_terminal_projection(&record, AgentTaskAdvance::Start)
                 .map(Some)
@@ -318,8 +319,7 @@ impl AgentTaskLifecycleStore {
             }
             record.record_runner_metadata(false);
             super::set_run_state(&mut record, super::RunExecutionState::Running);
-            record.metadata["execution_step_owner"] =
-                execution_step_owner(json!(intent.intent_id))?;
+            record.execution_custody_mut().step = Some(execution_step_process(&intent.intent_id)?);
             self.advance_record_locked_without_terminal_projection(
                 &record,
                 AgentTaskAdvance::Start,
@@ -1235,8 +1235,8 @@ impl AgentTaskLifecycleStore {
     /// bounded retries. Incompatible changes or exhausted retries return an
     /// `agent_task_transition_conflict` without overwriting the other writer.
     ///
-    /// The annotation may not change the run state, the Lab handoff or
-    /// workspace ownership; those move only through
+    /// The annotation may not change the run state, the Lab handoff,
+    /// execution custody or workspace ownership; those move only through
     /// [`Self::advance_record`] or a terminal transition. The caller's
     /// revision is synced to the committed one, so it can keep using `record`.
     pub fn commit_record(&self, record: &mut AgentTaskRunRecord) -> Result<()> {
@@ -1268,6 +1268,14 @@ impl AgentTaskLifecycleStore {
         let committed = self.with_store_lock(|| {
             let stored = self.read_record(&record.run_id).ok();
             record.revision = stored.as_ref().map_or(0, |stored| stored.revision);
+            // Remote execution identity is not custody on this controller.
+            record.preserve_execution_custody_from(stored.as_ref());
+            record.set_detached_handoff(
+                stored
+                    .as_ref()
+                    .and_then(AgentTaskRunRecord::detached_handoff)
+                    .cloned(),
+            );
             let committed = write_record_fenced(
                 self,
                 record,
@@ -1285,14 +1293,6 @@ impl AgentTaskLifecycleStore {
         self.project_terminal_record_after_unlock(&committed.run_id)?;
         record.revision = committed.revision;
         Ok(())
-    }
-
-    /// [`Self::commit_record`] without generated progress events.
-    pub(crate) fn commit_record_without_events(
-        &self,
-        record: &mut AgentTaskRunRecord,
-    ) -> Result<()> {
-        self.commit_prepared(record, None, false)
     }
 
     fn commit_prepared(
@@ -1422,6 +1422,8 @@ impl AgentTaskLifecycleStore {
             }
 
             let mut rebound = record.clone();
+            rebound.preserve_execution_custody_from(Some(&existing));
+            rebound.set_detached_handoff(existing.detached_handoff().cloned());
             rebound.metadata["pre_execution_recovery"] = serde_json::json!({
                 "schema": "homeboy/pre-execution-recovery/v1",
                 "reason": "retryable_pre_execution_failure",
@@ -1484,8 +1486,28 @@ impl AgentTaskLifecycleStore {
         // the decision is made from the fresh record, which is what a typed
         // transition would validate against.
         let mut record = self.read_record(run_id)?;
+        let custody = record.execution_custody().cloned();
+        let handoff = record.detached_handoff().cloned();
         if !mutate(&mut record) {
             return Ok(None);
+        }
+        if record.execution_custody() != custody.as_ref() {
+            return Err(super::terminal_transition::illegal_transition(
+                &record,
+                record.state(),
+                "mutate_record",
+                "execution custody must change through a typed transition",
+            ));
+        }
+        if record.detached_handoff() != handoff.as_ref()
+            && !cfg!(any(test, feature = "test-support"))
+        {
+            return Err(super::terminal_transition::illegal_transition(
+                &record,
+                record.state(),
+                "mutate_record",
+                "detached handoff must change through a typed transition",
+            ));
         }
         write_record_fenced(
             self,
@@ -2007,21 +2029,22 @@ fn write_record_fenced(
     }
 }
 
+/// This process's claim on the exact step that authorized it.
+fn execution_step_process(intent_id: &str) -> Result<ExecutionStepProcess> {
+    let pid = std::process::id();
+    Ok(ExecutionStepProcess {
+        intent_id: intent_id.into(),
+        job_id: std::env::var(homeboy_core::daemon::step_job::STEP_JOB_ID_ENV).ok(),
+        pid,
+        process_start_identity: homeboy_core::process::process_start_identity(pid)
+            .map_err(Error::internal_unexpected)?,
+    })
+}
+
 /// The single lifecycle write path. Every write bumps the run-level revision
 /// in the same statement as the row replacement. A [`RecordWriteFence::Revision`]
 /// makes it a compare-and-swap, and a typed transition additionally appends a
 /// `run.transitioned` event in the same transaction (#15718).
-/// This process's claim on the exact step that authorized it.
-fn execution_step_owner(intent_id: Value) -> Result<Value> {
-    Ok(json!({
-        "intent_id": intent_id,
-        "job_id": std::env::var(homeboy_core::daemon::step_job::STEP_JOB_ID_ENV).ok(),
-        "pid": std::process::id(),
-        "process_start_identity": homeboy_core::process::process_start_identity(std::process::id())
-            .map_err(Error::internal_unexpected)?,
-    }))
-}
-
 pub(super) fn write_record_guarded(
     lifecycle_store: &AgentTaskLifecycleStore,
     record: &AgentTaskRunRecord,
@@ -2350,8 +2373,10 @@ pub(super) fn write_record_guarded(
 /// A Cook handed off to its attempts: its own record holds the handoff, and
 /// its progress is its latest attempt's.
 fn is_redirected_cook(record: &AgentTaskRunRecord) -> bool {
-    let handoff = &record.metadata["detached_cook_handoff"];
-    handoff["cook_id"] == record.run_id && super::handoff_materialized(handoff)
+    matches!(
+        record.detached_admission(),
+        Some(super::DetachedAdmission::Materialized)
+    )
 }
 
 /// The durable record a row's status follows, read before the pure
@@ -2489,8 +2514,7 @@ pub(crate) fn reproject_cook_root(
     let Some(root) = store.get_run(&cook_id)? else {
         return Ok(());
     };
-    let handoff = &root.metadata_json["agent_task_run"]["metadata"]["detached_cook_handoff"];
-    let redirected = handoff["cook_id"] == cook_id.as_str() && super::handoff_materialized(handoff);
+    let redirected = is_redirected_cook(&snapshot_from_run(&resolve_run_payloads(store, root)?)?);
     if !redirected
         && !lifecycle_store
             .cook_dir(&cook_id)

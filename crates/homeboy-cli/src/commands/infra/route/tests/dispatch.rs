@@ -3733,10 +3733,7 @@ fn execution_step_recovers_preparing_inputs_after_crash_before_and_after_publish
             .expect("accepted binding");
             let admission = &prepared.metadata["unmaterialized_cook_admission"];
             assert_eq!(admission["state"], "preparing_inputs");
-            assert_eq!(
-                prepared.metadata["detached_cook_handoff"]["cook_id"],
-                cook_id
-            );
+            assert_eq!(prepared.run_id, cook_id);
             let root = admission_inputs_storage_root(cook_id).expect("published root");
             if published {
                 staged.publish().expect("publish before simulated crash");

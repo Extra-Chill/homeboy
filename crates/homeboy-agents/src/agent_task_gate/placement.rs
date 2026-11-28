@@ -1876,13 +1876,13 @@ fn hydrate_lab_gate_workspace(
         on_progress: Arc::new(|_| {}),
         environment: hydration.environment(),
     };
-    let setup = hydrate_gate_dependency_roots_for_component(
+    let setup = hydrate_gate_dependencies(
         cwd,
         environment.hydrate_dependencies,
         "lab_gate_workspace",
         &policy,
-        request.environment.admitted_component_id.as_deref(),
-        Some(&[request.argv.join(" ")]),
+        environment,
+        &[request.argv.join(" ")],
     );
     hydration.finish(setup.as_ref().is_ok_and(|setup| {
         setup

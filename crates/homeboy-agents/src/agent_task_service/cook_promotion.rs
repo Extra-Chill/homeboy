@@ -35,8 +35,8 @@ use crate::agent_task_promotion::{
     AgentTaskPromotionReport, AgentTaskPromotionRequest, AgentTaskPromotionStatus,
 };
 use crate::agent_task_review_dossier::{
-    resolve_review_profile, AgentTaskReviewAiAssistance, AgentTaskReviewDossier,
-    AgentTaskReviewEvidence, AgentTaskReviewOverride,
+    resolve_review_profile, AgentTaskReviewAiAssistance, AgentTaskReviewCookRun,
+    AgentTaskReviewDossier, AgentTaskReviewEvidence, AgentTaskReviewOverride,
 };
 use crate::agent_task_scheduler::AgentTaskAggregate;
 use homeboy_core::{Error, Result};
@@ -58,7 +58,9 @@ pub fn source_worktree_path(cwd: Option<String>, workspace: Option<String>) -> O
     .map(PathBuf::from)
 }
 
-pub(crate) fn component_workspace_path(options: &CookRequest) -> Result<Option<PathBuf>> {
+/// Locate the admitted package for dependency-tool discovery and validate
+/// its containment when adopting a candidate. It is not a gate command cwd.
+pub(crate) fn component_dependency_workspace(options: &CookRequest) -> Result<Option<PathBuf>> {
     let Some(source) = options.workspace.source_worktree_path.as_ref() else {
         return Ok(None);
     };
@@ -106,35 +108,6 @@ pub(crate) fn component_workspace_path(options: &CookRequest) -> Result<Option<P
         ));
     }
     Ok(Some(component))
-}
-
-fn resolve_replacement_gate_workspace(
-    original: &AgentTaskPromotionReport,
-    target: &std::path::Path,
-) -> Result<Option<PathBuf>> {
-    let Some(cwd) = original
-        .deterministic_gates
-        .iter()
-        .find_map(|gate| gate.cwd.as_ref())
-    else {
-        return Ok(None);
-    };
-    let relative = PathBuf::from(&cwd.effective)
-        .strip_prefix(&cwd.requested)
-        .map_err(|_| {
-            Error::validation_invalid_argument(
-                "replacement_gate.cwd",
-                "persisted effective gate cwd is outside its requested worktree root",
-                Some(cwd.effective.clone()),
-                None,
-            )
-        })?
-        .to_path_buf();
-    Ok(Some(homeboy_core::resolve_contained_local_path(
-        target,
-        relative,
-        "replacement_gate.cwd",
-    )?))
 }
 
 pub(crate) fn promotion_source_in_store(
@@ -578,8 +551,7 @@ pub(crate) fn promote_attempt_in_store(
                     source,
                     source_run_id: Some(run_id.to_string()),
                     source_path: None,
-                    source_worktree_path: component_workspace_path(options)?
-                        .or_else(|| options.workspace.source_worktree_path.clone()),
+                    source_worktree_path: options.workspace.source_worktree_path.clone(),
                     base_ref: Some(options.finalization.base.clone()),
                     task_base_sha: cook_candidate_base_sha(options),
                     candidate_ref: None,
@@ -856,8 +828,7 @@ pub fn preflight_cook_promotion_for_observation(
         source,
         source_run_id: Some(run_id.to_string()),
         source_path: None,
-        source_worktree_path: component_workspace_path(options)?
-            .or_else(|| options.workspace.source_worktree_path.clone()),
+        source_worktree_path: options.workspace.source_worktree_path.clone(),
         base_ref: Some(options.finalization.base.clone()),
         task_base_sha: cook_candidate_base_sha(options),
         candidate_ref: None,
@@ -1028,8 +999,7 @@ pub(crate) fn promote_or_load_attempt_in_store(
                             source,
                             source_run_id: Some(run_id.to_string()),
                             source_path: None,
-                            source_worktree_path: component_workspace_path(options)?
-                                .or_else(|| options.workspace.source_worktree_path.clone()),
+                            source_worktree_path: options.workspace.source_worktree_path.clone(),
                             base_ref: Some(options.finalization.base.clone()),
                             task_base_sha: cook_candidate_base_sha(options),
                             candidate_ref: None,
@@ -1823,6 +1793,16 @@ fn verify_replacement_gates_owned(
     // Recovery admits new commands, not a new execution placement. Reuse the
     // same durable placement default as fresh and continued Cook promotion.
     if let Some(recipe) = super::cook_recipe::load_recipe_for_attempt(run_id)? {
+        let environment = &recipe.gate_policy["gate_environment"];
+        if gates.gate_environment.component_cwd.is_none() {
+            gates.gate_environment.component_cwd =
+                environment["component_cwd"].as_str().map(str::to_owned);
+        }
+        if gates.gate_environment.admitted_component_id.is_none() {
+            gates.gate_environment.admitted_component_id = environment["admitted_component_id"]
+                .as_str()
+                .map(str::to_owned);
+        }
         super::cook_recipe::default_gate_lab_runner_from_attempt_dispatch(
             &mut gates,
             &recipe.promotion_transport["attempt_dispatch"],
@@ -1943,7 +1923,6 @@ fn verify_replacement_gates_owned(
     // replay. A later retry may have an empty aggregate (or a different task).
     let source = persisted_promotion_source_in_store(lifecycle_store, &original, run_id)?;
     let observation_store = lifecycle_store.open_observation_initialized()?;
-    let replacement_gate_workspace = resolve_replacement_gate_workspace(&original, &target_path)?;
     let original_value = serde_json::to_value(&original)
         .map_err(|error| Error::internal_json(error.to_string(), None))?;
     // Replacement gates run under the same declared supervision as Cook
@@ -1982,7 +1961,6 @@ fn verify_replacement_gates_owned(
                             source_run_id: Some(run_id.to_string()),
                             source_path: None,
                             // Candidate identity remains rooted at the persisted promotion target.
-                            // The corrected gate workspace is passed separately below.
                             source_worktree_path: None,
                             base_ref: Some(verified_base.base.clone()),
                             task_base_sha: inputs
@@ -2005,7 +1983,6 @@ fn verify_replacement_gates_owned(
                         },
                         &target_path,
                         &original_value,
-                        replacement_gate_workspace.as_deref(),
                         &observation_store,
                         {
                             let lifecycle_store = lifecycle_store.clone();
@@ -2025,9 +2002,6 @@ fn verify_replacement_gates_owned(
             &mut replacement,
             &repro,
             &target_path,
-            replacement_gate_workspace
-                .as_deref()
-                .unwrap_or(&target_path),
             &verified_base.sha,
             gate_timeout,
             component_id.as_deref(),
@@ -3991,6 +3965,10 @@ fn cook_review_dossier_with_stores_and_review_form(
         // provenance that changes how a reviewer should read the result.
         evidence,
         verified_commands,
+        cook_run: Some(AgentTaskReviewCookRun {
+            cook_id: options.identity.cook_id.clone(),
+            attempt_run_id: successful_run_id.to_string(),
+        }),
         failed_gate_output: promotion
             .deterministic_gates
             .iter()
@@ -4678,10 +4656,9 @@ fn review_form_for_finalization_in_store(
                 }) {
                     form.completion = Some(crate::agent_task_review_dossier::AiReviewCompletion::Complete);
                     form.incomplete_reason.clear();
-                    form.evidence.push(AgentTaskReviewEvidence {
-                        summary: format!("Operator-verified acceptance: {}", attestation["evidence"].as_str().unwrap_or_default()),
-                        url: None,
-                    });
+                    form.evidence.extend(operator_acceptance_evidence(
+                        attestation["evidence"].as_str().unwrap_or_default(),
+                    ));
                 }
             }
             if record.metadata.get("partial_delivery").is_none() {
@@ -6735,4 +6712,18 @@ mod replacement_green_gate_status_tests {
             .unwrap();
         assert!(tail.len() <= 4096 + "…[truncated]".len());
     }
+}
+
+/// Operator evidence is free text (often a multi-line list). Each non-empty
+/// line becomes one reviewer evidence entry, because a PR-body evidence
+/// summary is a single line.
+pub(super) fn operator_acceptance_evidence(text: &str) -> Vec<AgentTaskReviewEvidence> {
+    text.lines()
+        .map(|line| line.trim().trim_start_matches(['-', '*']).trim())
+        .filter(|line| !line.is_empty())
+        .map(|line| AgentTaskReviewEvidence {
+            summary: format!("Operator-verified acceptance: {line}"),
+            url: None,
+        })
+        .collect()
 }

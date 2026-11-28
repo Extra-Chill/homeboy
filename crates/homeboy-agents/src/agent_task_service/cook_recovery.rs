@@ -3107,8 +3107,11 @@ mod tests {
             .unwrap();
             store
                 .mutate_record(cook_id, |record| {
-                    record.metadata["detached_cook_handoff"]["admission_state"] =
-                        serde_json::json!("failed");
+                    record.detached_handoff_for_test().admission =
+                        agent_task_lifecycle::DetachedAdmission::Failed {
+                            reason: String::new(),
+                            boundary: agent_task_lifecycle::DetachedFailureBoundary::Launch,
+                        };
                     record
                         .set_state_for_test(homeboy_lifecycle_contract::RunExecutionState::Failed);
                     true

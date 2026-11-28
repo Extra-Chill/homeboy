@@ -1204,6 +1204,9 @@ fn publication_proof(
         run_id: intent.run_id.clone(),
         status: status.to_string(),
         intent_schema: intent.schema.clone(),
+        publication_sha: git_tracking
+            .as_ref()
+            .map(|tracking| tracking.verified_remote_sha.clone()),
         target,
         adapter_action: (adapter_action != "none").then(|| adapter_action.to_string()),
         adapter_ref,

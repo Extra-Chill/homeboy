@@ -167,7 +167,7 @@ pub fn promote_with_checkpoint(
         &observation_store,
         &mut checkpoint,
     )?;
-    compare_operator_gate_failures(&options, &mut report, None, &observation_store)?;
+    compare_operator_gate_failures(&options, &mut report, &observation_store)?;
     Ok(report)
 }
 
@@ -223,7 +223,7 @@ pub fn resume_promoted_patch(
         previous,
         &observation_store,
     )?;
-    compare_operator_gate_failures(&options, &mut report, None, &observation_store)?;
+    compare_operator_gate_failures(&options, &mut report, &observation_store)?;
     Ok(report)
 }
 
@@ -241,7 +241,6 @@ pub(crate) fn resume_promoted_patch_in_observation_store(
             previous,
             observation_store,
             false,
-            None,
             None,
         )
     };
@@ -262,7 +261,6 @@ pub(crate) fn resume_promoted_patch_replacement_gates_in_observation_store(
     options: AgentTaskPromotionRequest,
     target_path: &Path,
     previous: &Value,
-    gate_workspace: Option<&Path>,
     observation_store: &homeboy_core::observation::ObservationStore,
     before_gates: impl FnOnce() -> Result<()> + 'static,
 ) -> Result<AgentTaskPromotionReport> {
@@ -277,7 +275,6 @@ pub(crate) fn resume_promoted_patch_replacement_gates_in_observation_store(
         previous,
         observation_store,
         true,
-        gate_workspace,
         Some(Box::new(before_gates)),
     )
 }
@@ -288,7 +285,6 @@ fn resume_promoted_patch_internal(
     previous: &Value,
     observation_store: &homeboy_core::observation::ObservationStore,
     replacement_gates: bool,
-    gate_workspace: Option<&Path>,
     before_gates: Option<Box<dyn FnOnce() -> Result<()>>>,
 ) -> Result<AgentTaskPromotionReport> {
     let ResumePromotedPatchAdmission {
@@ -323,16 +319,7 @@ fn resume_promoted_patch_internal(
         None => capture_gate_verified_base(target_path, options.base_ref.as_deref())?,
     };
     let commit = outcome.candidate.as_ref().expect("admitted candidate");
-    let run = || {
-        run_promotion_gates(
-            &options,
-            target_path,
-            None,
-            Some(commit),
-            gate_workspace,
-            observation_store,
-        )
-    };
+    let run = || run_promotion_gates(&options, target_path, None, Some(commit), observation_store);
     let gates = match before_gates {
         Some(start) => crate::agent_task_gate::execution_start::with_command_start(start, run),
         None => run(),
@@ -391,7 +378,6 @@ fn resume_promoted_patch_internal(
 fn compare_operator_gate_failures(
     options: &AgentTaskPromotionRequest,
     report: &mut AgentTaskPromotionReport,
-    gate_workspace: Option<&Path>,
     store: &homeboy_core::observation::ObservationStore,
 ) -> Result<()> {
     if !report.status.gate_failed() {
@@ -400,15 +386,13 @@ fn compare_operator_gate_failures(
     let (Some(base), Some(root)) = (&report.verified_base, &report.target.path) else {
         return Ok(());
     };
-    let root = PathBuf::from(root);
+    let root = homeboy_core::git::repo_root(Path::new(root)).unwrap_or_else(|| PathBuf::from(root));
     let base_sha = base.sha.clone();
-    let workspace = promotion_gate_workspace(options, &root, gate_workspace);
     crate::agent_task_service::compare_gate_failures_to_verified_base(
         store,
         report,
         &options.gates.repro,
         &root,
-        &workspace,
         &base_sha,
         options.gates.gate_timeout(),
         options
@@ -994,7 +978,6 @@ fn promote_candidate(
                     })?
                     .as_ref(),
                 outcome.candidate.as_ref(),
-                None,
                 observation_store,
             )?,
             verified_base,
@@ -1824,7 +1807,6 @@ fn promote_committed_changes(
                     })?
                     .as_ref(),
                 outcome.candidate.as_ref(),
-                None,
                 observation_store,
             )?,
             verified_base,
@@ -1966,9 +1948,12 @@ fn run_promotion_gates(
     worktree_path: &Path,
     expected_candidate: Option<&crate::agent_task_promotion::AgentTaskPromotionCandidate>,
     committed_candidate: Option<&crate::agent_task::AgentTaskCandidate>,
-    gate_workspace: Option<&Path>,
     observation_store: &homeboy_core::observation::ObservationStore,
 ) -> Result<PromotionGateRun> {
+    // Gate paths are relative to the destination repository, not the source
+    // checkout or the admitted package directory.
+    let root = homeboy_core::git::repo_root(worktree_path);
+    let worktree_path = root.as_deref().unwrap_or(worktree_path);
     // One gate round: toolchain admission and every gate command share it.
     let _identities = crate::agent_task_gate::placement::runner_identity_scope();
     let operation = || {
@@ -1986,7 +1971,6 @@ fn run_promotion_gates(
                     worktree_path,
                     expected_candidate,
                     committed_candidate,
-                    gate_workspace,
                     observation_store,
                 )
             })
@@ -2094,7 +2078,6 @@ fn run_promotion_gates_inner(
     worktree_path: &Path,
     expected_candidate: Option<&crate::agent_task_promotion::AgentTaskPromotionCandidate>,
     committed_candidate: Option<&crate::agent_task::AgentTaskCandidate>,
-    gate_workspace: Option<&Path>,
     observation_store: &homeboy_core::observation::ObservationStore,
 ) -> Result<PromotionGateRun> {
     // Generated gates are templates until the immutable candidate is harvested.
@@ -2239,7 +2222,6 @@ fn run_promotion_gates_inner(
     // setup is intentionally destination-only: gates must consume the exact
     // executable projection this report describes.
     let candidate_setup = Vec::new();
-    let gate_workspace = promotion_gate_workspace(options, worktree_path, gate_workspace);
     let lab_placement = options.gates.gate_environment.lab_runner.is_some();
     let mut setup_attempts = Vec::new();
     let mut run_setup = || {
@@ -2251,7 +2233,7 @@ fn run_promotion_gates_inner(
                     // hydrates that workspace before the gate command, and its receipts
                     // carry the setup evidence that this report projects (#16262).
                     Vec::new()
-                } else if gate_workspace.is_dir() {
+                } else if worktree_path.is_dir() {
                     // Local setup runs under the gates' environment (#16024).
                     let gate_hydration =
                         Some(crate::agent_task_gate::GateHydrationEnvironment::prepare(
@@ -2289,33 +2271,28 @@ fn run_promotion_gates_inner(
                         .hydrate_dependencies
                         .then(|| {
                             homeboy_core::deps::hydrate_git_submodules(
-                                &gate_workspace,
+                                worktree_path,
                                 None,
                                 "destination_gate_workspace",
                                 homeboy_core::deps::SUBMODULE_HYDRATION_TIMEOUT,
                             )
                         })
                         .flatten();
-                    let setup =
-                        crate::agent_task_gate::hydrate_gate_dependency_roots_for_component(
-                            &gate_workspace,
-                            options.gates.hydrate_dependencies,
+                    let setup = crate::agent_task_gate::hydrate_gate_dependencies(
+                        worktree_path,
+                        options.gates.hydrate_dependencies,
+                        "destination_gate_workspace",
+                        &hydration_policy,
+                        &options.gates.gate_environment,
+                        &setup_commands,
+                    )
+                    .map_err(|error| {
+                        gate_setup_failure(
+                            "destination_gate_setup",
                             "destination_gate_workspace",
-                            &hydration_policy,
-                            options
-                                .gates
-                                .gate_environment
-                                .admitted_component_id
-                                .as_deref(),
-                            Some(&setup_commands),
+                            error,
                         )
-                        .map_err(|error| {
-                            gate_setup_failure(
-                                "destination_gate_setup",
-                                "destination_gate_workspace",
-                                error,
-                            )
-                        });
+                    });
                     if let Some(gate_hydration) = gate_hydration {
                         gate_hydration.finish(setup.as_ref().is_ok_and(|setup| {
                             setup.iter().all(|outcome| {
@@ -2395,7 +2372,7 @@ fn run_promotion_gates_inner(
                 error,
             )
         } else {
-            run_declared_promotion_test(options, &gate_workspace, 1, plan)?
+            run_declared_promotion_test(options, worktree_path, 1, plan)?
         };
         if matches!(
             gate.status,
@@ -2416,13 +2393,6 @@ fn run_promotion_gates_inner(
     let legacy_gate_offset = deterministic_gates.len();
     for (index, (command, visibility, reveal_policy)) in declared_gates.enumerate() {
         let index = index + legacy_gate_offset + 1;
-        let execution_workspace = if options.gates.gate_environment.lab_runner.is_some()
-            || crate::agent_task_gate::placement::declared_runner(command)?.is_some()
-        {
-            worktree_path
-        } else {
-            &gate_workspace
-        };
         let gate = if let Some(report) = cached.remove(&index) {
             report
         } else if let Some(error) = setup_error.as_ref() {
@@ -2449,7 +2419,7 @@ fn run_promotion_gates_inner(
             );
             run_promotion_gate(
                 options,
-                execution_workspace,
+                worktree_path,
                 index,
                 command,
                 visibility,
@@ -2473,7 +2443,7 @@ fn run_promotion_gates_inner(
         }
         gate.cwd = Some(crate::agent_task_gate::AgentTaskGateCwdEvidence {
             requested: worktree_path.display().to_string(),
-            effective: execution_workspace.display().to_string(),
+            effective: worktree_path.display().to_string(),
         });
         deterministic_gates.push(gate);
     }
@@ -2615,7 +2585,6 @@ mod lab_gate_binding_tests {
                         "gate-test",
                     ),
                 ),
-                None,
                 store,
             )
             .expect("non-execution is retained, not a fabricated candidate mismatch");
@@ -2702,7 +2671,6 @@ mod lab_gate_binding_tests {
                         "gate-test",
                     ),
                 ),
-                None,
                 store,
             )
             .expect("an absent runner defers the gate; it is not a setup error");
@@ -2730,10 +2698,12 @@ mod lab_gate_binding_tests {
     /// the same manifest under local placement is hydrated in the destination
     /// gate workspace and recorded as its setup evidence.
     #[test]
-    fn local_placement_still_hydrates_the_destination_gate_workspace() {
+    fn local_placement_hydrates_the_package_but_runs_gates_from_root() {
         with_git_candidate(|repo, store| {
+            let package = repo.join("plugins/fixture");
+            std::fs::create_dir_all(&package).unwrap();
             std::fs::write(
-                repo.join("homeboy.json"),
+                package.join("homeboy.json"),
                 r#"{"id":"fixture-deps","deps":{"provider":"fixture","commands":{"install":{"argv":["sh","-c","printf hydrated >> hydration-count"]}}}}"#,
             )
             .unwrap();
@@ -2750,8 +2720,8 @@ mod lab_gate_binding_tests {
                 .unwrap();
             let options: AgentTaskPromotionRequest = serde_json::from_value(json!({
                 "source":"{}", "source_run_id":run.id, "to_worktree":"fixture", "gates":{
-                    "verify":["printf must-not-run"],
-                    "gate_environment":{"hydrate_rust_cache":false}
+                    "verify":["test -f plugins/fixture/hydration-count"],
+                    "gate_environment":{"hydrate_rust_cache":false,"component_cwd":"plugins/fixture"}
                 }
             }))
             .unwrap();
@@ -2767,7 +2737,6 @@ mod lab_gate_binding_tests {
                         "gate-test",
                     ),
                 ),
-                None,
                 store,
             )
             .expect("local gates run against the destination workspace");
@@ -2776,7 +2745,12 @@ mod lab_gate_binding_tests {
             for phase in ["gate", "gate.destination_setup", "gate.destination_execute"] {
                 assert!(spans.span(phase).is_some(), "missing {phase}");
             }
-            assert!(repo.join("hydration-count").is_file());
+            assert!(package.join("hydration-count").is_file());
+            assert!(!repo.join("hydration-count").exists());
+            assert_eq!(
+                report.deterministic_gates[0].status,
+                AgentTaskGateStatus::Succeeded
+            );
             assert!(report
                 .destination_gate_setup
                 .iter()
@@ -2900,15 +2874,9 @@ mod lab_gate_binding_tests {
             }))
             .unwrap();
 
-            let report = run_promotion_gates(
-                &options,
-                repo,
-                Some(&fingerprint),
-                Some(&candidate),
-                None,
-                store,
-            )
-            .expect("a hand commit of the candidate tree is the candidate");
+            let report =
+                run_promotion_gates(&options, repo, Some(&fingerprint), Some(&candidate), store)
+                    .expect("a hand commit of the candidate tree is the candidate");
 
             let checkout = report.candidate_checkout.as_ref().unwrap();
             assert_eq!(checkout.commit, candidate.candidate_sha);
@@ -3174,15 +3142,9 @@ mod lab_gate_binding_tests {
                     }
                 }))
                 .unwrap();
-                let report = run_promotion_gates(
-                    &options,
-                    repo,
-                    Some(&candidate),
-                    Some(&snapshot),
-                    None,
-                    store,
-                )
-                .unwrap();
+                let report =
+                    run_promotion_gates(&options, repo, Some(&candidate), Some(&snapshot), store)
+                        .unwrap();
                 assert_eq!(report.deterministic_gates.len(), 3, "round {round}");
                 assert!(report
                     .deterministic_gates
@@ -3252,29 +3214,6 @@ fn run_declared_promotion_test(
     );
     finish_promotion_gate_run_dir(&run_dir, result.is_ok());
     result
-}
-
-fn gate_workspace_path(options: &AgentTaskPromotionRequest, worktree_path: &Path) -> PathBuf {
-    options
-        .source_worktree_path
-        .as_ref()
-        .filter(|source| source.is_dir())
-        .cloned()
-        .unwrap_or_else(|| worktree_path.to_path_buf())
-}
-
-fn promotion_gate_workspace(
-    options: &AgentTaskPromotionRequest,
-    worktree_path: &Path,
-    gate_workspace: Option<&Path>,
-) -> PathBuf {
-    // The caller's admitted component workspace is authoritative for both
-    // dependency hydration and deterministic gates, regardless of execution
-    // placement. Falling back to the candidate root is only for callers that
-    // have no component-scoped workspace.
-    gate_workspace
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| gate_workspace_path(options, worktree_path))
 }
 
 fn bounded_setup_error_text(value: &str) -> String {

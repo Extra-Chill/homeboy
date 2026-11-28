@@ -83,8 +83,6 @@ pub(crate) fn run_repro_on_base(
                 None,
             )
         })?;
-    let gate_workspace = super::cook_promotion::component_workspace_path(options)?
-        .unwrap_or_else(|| repository_root.clone());
     // Same gate policy and placement the candidate gates use.
     let gates = super::cook_recipe::admitted_gate_policy(options)?;
     let mut environment = gates.gate_environment.clone();
@@ -98,7 +96,6 @@ pub(crate) fn run_repro_on_base(
         || {
             super::cook_baseline::with_detached_base_checkout(
                 &repository_root,
-                &gate_workspace,
                 base_sha,
                 |base_workspace| {
                     super::cook_baseline::hydrate_base_gate_workspace(

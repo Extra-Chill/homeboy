@@ -357,6 +357,7 @@ fn manual_finalization_options(
         how_to_test,
         evidence: Vec::new(),
         verified_commands: Vec::new(),
+        cook_run: None,
         failed_gate_output: Vec::new(),
         changed_public_contracts: evidence.changed_public_contracts.clone(),
         public_contract_evidence: evidence.public_contract_evidence.clone(),
