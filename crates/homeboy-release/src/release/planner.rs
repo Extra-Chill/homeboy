@@ -78,6 +78,11 @@ pub(crate) fn plan(component_id: &str, options: &ReleaseOptions) -> Result<Relea
                 ));
             }
         }
+        // Preview cannot rely on the apply path's remote-sync fast-forward.
+        // Refuse known-stale checkouts even if HEAD has unreleased commits.
+        if options.dry_run {
+            guard_stale_primary(component_id, &release_scope.git_root)?;
+        }
     }
     if let Some(ref info) = version_info {
         if let Some(message) = v
@@ -151,6 +156,11 @@ pub(crate) fn plan(component_id: &str, options: &ReleaseOptions) -> Result<Relea
                 .ok()
                 .flatten()
         });
+
+        // Preserve the original stale-at-tag check for apply. (#7945 / #7435)
+        if !options.dry_run && release_already_at_head.is_some() {
+            guard_stale_primary(component_id, &release_scope.git_root)?;
+        }
 
         if let Some(skip_plan) = release_skip_plan(
             component_id,
@@ -354,6 +364,28 @@ pub(crate) fn plan(component_id: &str, options: &ReleaseOptions) -> Result<Relea
     ))
 }
 
+/// Refuse to plan against a checkout known to be behind its upstream.
+/// Use local tracking refs so the guard works offline and only fires when Git
+/// already knows the checkout is behind (#10649, #7945, #7435).
+fn guard_stale_primary(component_id: &str, git_root: &str) -> Result<()> {
+    let Ok(snapshot) = homeboy_core::git::get_repo_snapshot(git_root) else {
+        return Ok(());
+    };
+
+    let behind = snapshot.behind.unwrap_or(0);
+    if behind == 0 {
+        return Ok(());
+    }
+
+    Err(Error::invalid_argument(
+        "release-stale-checkout",
+        format!(
+            "Refusing to plan a release for `{component_id}` from a stale checkout: branch `{branch}` is {behind} commit(s) behind its upstream. Refresh the checkout with `git pull --ff-only`, then rerun the release preview.",
+            branch = snapshot.branch,
+        ),
+    ))
+}
+
 fn apply_oversized_patch_release_policy(
     semver_recommendation: &mut Option<ReleaseSemverRecommendation>,
     changelog_plan: &ReleaseChangelogPlan,
@@ -433,7 +465,10 @@ fn is_explicit_patch_bump(requested_bump: &str, current_version: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_oversized_patch_release_policy, oversized_patch_release_bump, plan};
+    use super::{
+        apply_oversized_patch_release_policy, guard_stale_primary, oversized_patch_release_bump,
+        plan,
+    };
     use crate::release::types::{
         ReleaseChangelogPlan, ReleaseOptions, ReleasePipelineOptions, ReleaseSemverCommit,
         ReleaseSemverRecommendation,
@@ -656,7 +691,50 @@ mod tests {
         }
     }
 
+    use std::path::Path;
+
     use homeboy_core::test_support::run_git_command as git;
+
+    /// Build a local clone whose HEAD is at `v1.0.0` and an "origin" that is
+    /// `extra_upstream_commits` ahead, then update tracking refs without
+    /// checking out. Returns the local clone path.
+    fn stale_checkout_fixture(root: &Path, extra_upstream_commits: usize) -> std::path::PathBuf {
+        let origin = root.join("origin");
+        let local = root.join("local");
+        std::fs::create_dir_all(&origin).expect("origin dir");
+
+        git(&origin, &["init", "-b", "main"]);
+        git(&origin, &["config", "user.email", "t@example.com"]);
+        git(&origin, &["config", "user.name", "T"]);
+        std::fs::write(origin.join("f.txt"), "0\n").expect("seed file");
+        std::fs::write(
+            origin.join("homeboy.json"),
+            r#"{"id":"demo","type":"fixture","version_targets":[{"file":"VERSION","pattern":"([0-9]+\\.[0-9]+\\.[0-9]+)"}]}"#,
+        )
+        .expect("config");
+        std::fs::write(origin.join("VERSION"), "1.0.0\n").expect("version");
+        git(&origin, &["add", "."]);
+        git(&origin, &["commit", "-m", "release: v1.0.0"]);
+        git(&origin, &["tag", "v1.0.0"]);
+
+        git(
+            &origin,
+            &["clone", ".", local.to_str().expect("local path")],
+        );
+        git(&local, &["config", "user.email", "t@example.com"]);
+        git(&local, &["config", "user.name", "T"]);
+
+        for index in 0..extra_upstream_commits {
+            std::fs::write(origin.join("f.txt"), format!("{}\n", index + 1)).expect("write");
+            git(&origin, &["add", "."]);
+            git(&origin, &["commit", "-m", &format!("feat: change {index}")]);
+        }
+
+        // Update tracking refs locally (no working-tree move): the local clone
+        // now knows origin/main is ahead while HEAD stays at v1.0.0.
+        git(&local, &["fetch", "origin"]);
+        local
+    }
 
     #[test]
     fn stale_descendant_release_plans_a_neutral_superseded_skip() {
@@ -718,6 +796,49 @@ mod tests {
                 .trim(),
             "0.1.0"
         );
+    }
+
+    #[test]
+    fn stale_primary_guard_fails_closed_only_when_checkout_is_behind_upstream() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let behind = stale_checkout_fixture(&dir.path().join("behind"), 2);
+        let error = guard_stale_primary("demo", behind.to_str().expect("path"))
+            .expect_err("behind checkout must fail closed");
+        assert!(
+            error.message.contains("stale") || error.message.contains("ahead"),
+            "error should explain the stale checkout, got: {}",
+            error.message
+        );
+
+        let current = stale_checkout_fixture(&dir.path().join("current"), 0);
+        assert!(
+            guard_stale_primary("demo", current.to_str().expect("path")).is_ok(),
+            "an up-to-date checkout at the tag must still skip cleanly"
+        );
+    }
+
+    #[test]
+    fn dry_run_refuses_checkout_behind_upstream_with_unreleased_commits() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let local = stale_checkout_fixture(temp.path(), 2);
+        // Include one unreleased commit in HEAD, leaving one only in the tracking ref.
+        git(&local, &["merge", "--ff-only", "origin/main^"]);
+        std::fs::remove_dir_all(temp.path().join("origin")).expect("take origin offline");
+
+        let error = plan(
+            "demo",
+            &ReleaseOptions {
+                path_override: Some(local.to_string_lossy().to_string()),
+                bump_type: "minor".to_string(),
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .expect_err("preview must refuse to omit the upstream commit");
+
+        assert_eq!(error.details["field"], "release-stale-checkout");
+        assert!(error.message.contains("1 commit(s) behind"), "{error}");
+        assert!(error.message.contains("git pull --ff-only"), "{error}");
     }
 
     #[test]
