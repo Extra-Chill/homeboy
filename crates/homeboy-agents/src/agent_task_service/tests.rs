@@ -683,6 +683,55 @@ fn execution_step_recovery_backoff_budget_exhaustion_and_stale_delivery() {
 }
 
 #[test]
+fn execution_step_admission_failure_notifies_the_durable_route_once() {
+    with_isolated_home(|_| {
+        let route = homeboy_core::notification_route::NotificationRoute::new(
+            "admission-test",
+            "request-thread",
+        )
+        .unwrap();
+        let mut manifest: homeboy_extension_contract::ExtensionManifest = serde_json::from_value(
+            serde_json::json!({
+                "name": "Test transport", "version": "1.0.0",
+                "notification_transports": [{
+                    "schema": homeboy_extension_contract::notification_transport_config::NOTIFICATION_TRANSPORT_SCHEMA,
+                    "id": "admission-test", "command": ["false"]
+                }]
+            }),
+        ).unwrap();
+        manifest.id = "admission-test".into();
+        homeboy_core::extension::catalog::save_manifest(&manifest).unwrap();
+        let store = test_lifecycle_store();
+        let id = "admission-terminal-route";
+        homeboy_core::notification_route::with_current(Some(route), || prepare_empty_admission(id));
+        let mut delivery = terminal_delivery(&current_intent(&store, id));
+        delivery.outcome = homeboy_core::daemon::step_job::StepTerminalOutcome::Failed;
+        delivery.error =
+            Some(serde_json::json!({"message": "invalid admission input", "retryable": false}));
+        for _ in 0..2 {
+            consume_execution_terminal_in_store(&store, &delivery).unwrap();
+        }
+        let pending = homeboy_core::notify_outbox::pending_entries();
+        assert_eq!(pending.len(), 1);
+        let event = &pending[0].event;
+        assert_eq!(event.route.as_deref(), Some("request-thread"));
+        assert_eq!(
+            event.kind,
+            homeboy_core::notification_payload::NotifyEventKind::NeedsAttention
+        );
+        let payload = event.payload.as_ref().unwrap();
+        assert!(payload
+            .facts
+            .iter()
+            .any(|fact| fact.value == "invalid admission input"));
+        assert_eq!(
+            payload.actions[0].command,
+            format!("homeboy agent-task diagnose {id}")
+        );
+    });
+}
+
+#[test]
 fn execution_step_deterministic_failure_and_cancellation_terminalize_without_successor() {
     with_isolated_home(|_| {
         let store = test_lifecycle_store();

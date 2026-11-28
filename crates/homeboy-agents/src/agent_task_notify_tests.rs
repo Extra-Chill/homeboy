@@ -501,17 +501,39 @@ fn gate_admission_failure_reaches_session_once_with_receipt() {
             "extension",
             vec!["env", &sender_env, "node", script.to_str().unwrap()],
         );
-        seed_run_with_route("admission-run", "discord:v1:thread:123456789012345678");
-        let mut failed = report("pre_execution_failure", None);
-        failed.cook_id = "admission-cook".to_string();
-        failed.latest_run_id = Some("admission-run".to_string());
-        failed.stop_reason = Some("gate admission rejected: runner unavailable".to_string());
-        cook_terminal(&failed, None, 1);
-        cook_terminal(&failed, None, 1);
+        use crate::agent_task_lifecycle as lifecycle;
+        let store = test_lifecycle_store();
+        let plan = crate::agent_task_scheduler::AgentTaskPlan::new("notify-plan", Vec::new());
+        notification_route::with_current(
+            Some(route("discord:v1:thread:123456789012345678")),
+            || {
+                lifecycle::record_detached_cook_handoff_parent_in_store(&store, "admission-cook")
+                    .unwrap();
+            },
+        );
+        lifecycle::submit_plan_in_store(&store, &plan, Some("admission-run")).unwrap();
+        lifecycle::record_cook_attempt_in_store(&store, "admission-cook", 1, "admission-run")
+            .unwrap();
+        for _ in 0..2 {
+            lifecycle::record_pre_execution_failure_in_store(
+                &store,
+                "admission-run",
+                &plan,
+                "gate_admission",
+                &homeboy_core::Error::validation_invalid_argument(
+                    "runner",
+                    "gate admission rejected: runner unavailable",
+                    None,
+                    None,
+                ),
+            )
+            .unwrap();
+        }
         let observed = std::fs::read_to_string(calls)
             .unwrap_or_else(|error| panic!("{error}: {:?}", latest_delivery("admission-cook")));
         assert_eq!(observed.matches("--thread").count(), 1);
         assert!(observed.contains("gate admission rejected: runner unavailable"));
+        assert!(observed.contains("next: `homeboy agent-task diagnose admission-cook`"));
         assert!(
             observed.contains("needs attention"),
             "terminal failure status: {observed}"
@@ -1065,6 +1087,68 @@ fn failed_terminal_continuation_is_announced_once_without_consuming_cook_termina
             "the Cook terminal announcement stays eligible"
         );
     });
+}
+
+#[test]
+fn routed_stuck_finalization_shares_the_cooks_terminal_marker() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        install_transport("extension", vec!["false"]);
+        seed_run_with_route("cook-abc", "request-thread");
+        for _ in 0..2 {
+            cook_continuation_failed("cook-abc", "run-1", "publication timed out");
+        }
+        cook_terminal(&report("candidate_recoverable", None), None, 1);
+        let pending = notify_outbox::pending_entries();
+        assert_eq!(pending.len(), 1);
+        let event = &pending[0].event;
+        assert_eq!(event.route.as_deref(), Some("request-thread"));
+        assert_eq!(event.kind, NotifyEventKind::NeedsAttention);
+        let payload = event.payload.as_ref().unwrap();
+        assert!(payload
+            .facts
+            .iter()
+            .any(|fact| fact.value == "publication timed out"));
+        assert_eq!(
+            payload.actions[0].command,
+            "homeboy agent-task diagnose cook-abc"
+        );
+    });
+}
+
+#[test]
+fn routed_terminal_outcomes_enqueue_once_even_if_tracker_is_resolved() {
+    for (status, exit, kind) in [
+        ("green_no_finalize", 0, NotifyEventKind::Completed),
+        ("provider_failure", 1, NotifyEventKind::NeedsAttention),
+        ("gate_failed", 1, NotifyEventKind::NeedsAttention),
+        ("finalization_failed", 1, NotifyEventKind::NeedsAttention),
+    ] {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            install_transport("extension", vec!["false"]);
+            seed_run_with_route("cook-abc", "request-thread");
+            let mut report = report(status, None);
+            report.stop_reason = Some(format!("blocker in {status}"));
+            for _ in 0..2 {
+                cook_terminal_with(&report, None, exit, |_| Some("resolved tracker".into()));
+            }
+            let pending = notify_outbox::pending_entries();
+            assert_eq!(pending.len(), 1, "{status}");
+            let event = &pending[0].event;
+            assert_eq!(event.route.as_deref(), Some("request-thread"));
+            assert_eq!(event.kind, kind);
+            if exit != 0 {
+                let payload = event.payload.as_ref().unwrap();
+                assert!(payload
+                    .facts
+                    .iter()
+                    .any(|fact| fact.value == format!("blocker in {status}")));
+                assert_eq!(
+                    payload.actions[0].command,
+                    "homeboy agent-task diagnose cook-abc"
+                );
+            }
+        });
+    }
 }
 
 /// A Cook terminal outcome, whether delivered or suppressed for resolved work,

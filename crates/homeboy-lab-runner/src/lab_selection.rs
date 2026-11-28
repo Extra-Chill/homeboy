@@ -972,18 +972,16 @@ pub(super) fn authoritative_status_for_preflight_with_transport(
         &connect_authority.runner_id,
         session,
     )?;
-    let daemon_active_jobs = health.freshness.active_jobs;
-    if daemon_active_jobs != active_jobs.len() {
-        return Err(Error::validation_invalid_argument(
-            "runner",
-            format!(
-                "verified daemon reports {daemon_active_jobs} active job(s), but typed /jobs exposed {}",
-                active_jobs.len()
-            ),
-            Some(connect_authority.runner_id.clone()),
-            None,
-        ));
-    }
+    let (active_jobs, stale_jobs) = if health.freshness.active_jobs != active_jobs.len() {
+        // Health counts restart blockers, while /jobs counts work occupying
+        // capacity. Reconcile from the daemon's lease-bound capacity snapshot.
+        crate::connection::probe_verified_direct_runner_capacity(
+            &connect_authority.runner_id,
+            session,
+        )?
+    } else {
+        (active_jobs, stale_jobs)
+    };
     status.connected = true;
     status.state = super::RunnerSessionState::Connected;
     status.active_job_count = active_jobs.len();

@@ -1080,13 +1080,19 @@ pub(super) fn consume_execution_terminal_in_store(
     // no provider or Cook driver remains to publish its terminal verdict.
     // Settlement checks for live owners and claims notification durably, so
     // replayed terminal deliveries cannot announce the same Cook twice.
-    if let Err(error) = super::cook_driver::finish_cook_terminal(store, subject) {
-        homeboy_core::log_status!(
-            "agent-task",
-            "Cook {} settlement after execution step failed: {}",
-            subject,
-            error
-        );
+    let record = store.read_record(subject)?;
+    let cook_id = record.metadata["cook_id"]
+        .as_str()
+        .or_else(|| record.metadata["detached_cook_handoff"]["cook_id"].as_str());
+    if let Some(cook_id) = cook_id {
+        if let Err(error) = super::cook_driver::finish_cook_terminal(store, cook_id) {
+            homeboy_core::log_status!(
+                "agent-task",
+                "Cook {} settlement after execution step failed: {}",
+                cook_id,
+                error
+            );
+        }
     }
     Ok(json!({"acknowledged": true, "job_id": delivery.job_id, "disposition": disposition}))
 }
@@ -1225,7 +1231,15 @@ pub fn execute_execution_step_reported(
             if !claimed {
                 return Ok((Value::Null, 0));
             }
-            transport.admission(argv, intent.runner.clone())?
+            // The internal adapter runs the parsed Cook in-process, without
+            // the normal CLI notification binding. Use the admitted route so
+            // failures and attempts created during replay reach the requester.
+            let route = homeboy_core::notification_route::NotificationRoute::from_metadata(
+                &record.metadata,
+            );
+            homeboy_core::notification_route::with_current(route, || {
+                transport.admission(argv, intent.runner.clone())
+            })?
         }
         ExecutionStepMode::QueuedRun { retry_preparation } => {
             if let Some(preparation) = retry_preparation {
