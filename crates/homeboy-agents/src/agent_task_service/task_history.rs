@@ -203,8 +203,9 @@ fn cook_id(record: &AgentTaskRunRecord) -> &str {
         .unwrap_or(&record.run_id)
 }
 
+/// Only a detached Cook root carries the typed handoff; its attempts do not.
 fn is_detached_root(record: &AgentTaskRunRecord) -> bool {
-    record.metadata["detached_cook_handoff"]["cook_id"] == record.run_id.as_str()
+    record.detached_handoff().is_some()
 }
 
 fn history_task_url(record: &AgentTaskRunRecord, recipes: &CookRecipeStore) -> Option<String> {
