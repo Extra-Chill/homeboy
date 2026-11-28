@@ -1313,7 +1313,7 @@ fn runner_connect_replaces_an_owned_daemon_unresponsive_on_its_host() {
                 let request = String::from_utf8_lossy(&request[..length]);
                 let body = if request.starts_with("GET /health ") {
                     r#"{"freshness":{"fresh":true,"restartable":true,"lease_id":"lease-new","pid":4343,"active_jobs":0},"pid":4343}"#
-                } else if request.starts_with("GET /jobs ") {
+                } else if request.starts_with("GET /jobs?jobs=omit ") {
                     r#"{"active_runner_jobs":[],"stale_runner_jobs":[]}"#
                 } else if request.starts_with("GET /version ") {
                     r#"{"version":"0.284.0","build_identity":{"display":"homeboy 0.284.0+test"},"lease":{"lease_id":"lease-new"}}"#
@@ -1685,7 +1685,7 @@ fn with_idle_stale_replacement_shim(
                         "build_identity": { "display": identity },
                     })
                 } else {
-                    assert!(request.starts_with("GET /jobs "), "{request}");
+                    assert!(request.starts_with("GET /jobs?jobs=omit "), "{request}");
                     serde_json::json!({
                         "success": true,
                         "data": { "body": {

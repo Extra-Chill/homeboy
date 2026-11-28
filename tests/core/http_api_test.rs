@@ -1522,6 +1522,37 @@ fn control_plane_lookup_errors_are_typed_envelopes() {
 }
 
 #[test]
+fn jobs_inventory_view_omits_the_ledger_but_keeps_runner_inventory() {
+    let store = JobStore::default();
+    for _ in 0..3 {
+        let job = store.create("lint");
+        store.start(job.id).expect("job starts");
+    }
+    let request = |path: &str| HttpApiRequest {
+        method: HttpMethod::Get,
+        path: path.to_string(),
+        body: None,
+    };
+
+    let full = http_api::handle_with_jobs(request("/jobs"), &store).expect("full list");
+    assert_eq!(full.body["jobs"].as_array().unwrap().len(), 3);
+
+    // #19333: the ownership probe only needs the runner inventory.
+    let inventory =
+        http_api::handle_with_jobs(request("/jobs?jobs=omit"), &store).expect("inventory");
+    assert_eq!(inventory.endpoint, "jobs.list");
+    assert!(inventory.body.get("jobs").is_none(), "{}", inventory.body);
+    for key in [
+        "active_runner_jobs",
+        "stale_runner_jobs",
+        "active_runner_job_count",
+        "stale_runner_job_count",
+    ] {
+        assert_eq!(inventory.body[key], full.body[key], "{key}");
+    }
+}
+
+#[test]
 fn test_handle_with_jobs() {
     let store = JobStore::default();
     let job = store.create("lint");
