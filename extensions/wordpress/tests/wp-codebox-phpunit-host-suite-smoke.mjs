@@ -10,13 +10,15 @@
  * External dependencies
  */
 import { strict as assert } from 'node:assert';
-import { chmod, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, readFile, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
 const extension = path.resolve(import.meta.dirname, '..');
-const runner = path.join(extension, 'scripts/test/test-runner-wp-codebox.sh');
+const runner = path.join(extension, 'scripts/test/test-runner.sh');
+const writeResults = path.resolve(extension, '../../crates/homeboy-core/src/extension/runtime/write-test-results.sh');
+const { adapters } = JSON.parse(await readFile(path.join(extension, 'wordpress.json'), 'utf8')).test.result_parse;
 const root = await mkdtemp(path.join(os.tmpdir(), 'wp-codebox-phpunit-host-suite-'));
 const component = path.join(root, 'sample-plugin');
 const cli = path.join(root, 'wp-codebox');
@@ -35,7 +37,7 @@ await writeFile(path.join(component, 'tests/wp-bootstrap.php'), '<?php\nrequire 
 // read code rather than comments or this suite is misclassified.
 await writeFile(
   path.join(component, 'tests/plain-bootstrap.php'),
-  '<?php\n/**\n * Existing tests extend WP_UnitTestCase and need WP_TESTS_DIR.\n * These do not.\n */\nrequire __DIR__ . "/../vendor/autoload.php";\n',
+  '<?php\n/**\n * Existing tests extend WP_UnitTestCase and need WP_TESTS_DIR.\n * These do not.\n */\nfunction is_admin() { return false; }\nrequire __DIR__ . "/../vendor/autoload.php";\n',
 );
 await writeFile(
   path.join(component, 'phpunit-sandbox.xml.dist'),
@@ -95,24 +97,29 @@ process.stdout.write(JSON.stringify({
 `);
 await chmod(cli, 0o755);
 
-function execute(name, settings, { hostOutput = '', hostStatus = '0' } = {}) {
+function execute(name, settings, { hostOutput = '', hostStatus = '0', hostOnly = false, discoveryOnly = false } = {}) {
   const capturedConfigs = path.join(root, `${name}-configs.txt`);
   const capturedHostRuns = path.join(root, `${name}-host-runs.txt`);
-  const run = spawnSync('bash', [runner], {
+  const script = discoveryOnly ? path.join(extension, 'scripts/test/test-runner-wp-codebox.sh') : runner;
+  const run = spawnSync('bash', [script], {
     env: {
       // Replace-mode gate: no login-shell environment or host HOME.
       PATH: process.env.PATH,
       HOME: path.join(root, 'gate-home'),
       TMPDIR: root,
       HOMEBOY_TEST_RESULTS_FILE: path.join(root, `${name}-results.json`),
-      HOMEBOY_RUNTIME_WRITE_TEST_RESULTS: path.resolve(extension, '../../crates/homeboy-core/src/extension/runtime/write-test-results.sh'),
+      HOMEBOY_RUNTIME_WRITE_TEST_RESULTS: writeResults,
+      HOMEBOY_EXTENSION_PATH: extension,
+      HOMEBOY_RUNTIME_RUNNER_PRELUDE: path.join(path.dirname(writeResults), 'runner-prelude.sh'),
+      HOMEBOY_RUNTIME_SETTINGS_HELPER: path.join(path.dirname(writeResults), 'settings.sh'),
       CAPTURED_CONFIGS: capturedConfigs,
       CAPTURED_HOST_RUNS: capturedHostRuns,
       HOST_PHPUNIT_OUTPUT: hostOutput,
       HOST_PHPUNIT_STATUS: hostStatus,
       HOMEBOY_COMPONENT_PATH: component,
       COMPONENT_ID: 'sample-plugin',
-      HOMEBOY_WP_CODEBOX_BIN: cli,
+      HOMEBOY_WP_CODEBOX_BIN: hostOnly ? path.join(root, 'missing-wp-codebox') : cli,
+      HOMEBOY_WORDPRESS_PHPUNIT_DISCOVERY_ONLY: discoveryOnly ? '1' : '0',
       HOMEBOY_WP_CODEBOX_ARTIFACTS_DIR: path.join(root, `${name}-artifacts`),
       HOMEBOY_SETTINGS_JSON: JSON.stringify({ phpunit_no_tests: 'fail', wp_codebox_phpunit_bootstrap_mode: 'managed', ...settings }),
     },
@@ -133,7 +140,7 @@ function execute(name, settings, { hostOutput = '', hostStatus = '0' } = {}) {
   assert.match(run.stdout, /PHPUNIT_SUITE_RESULT:name=sandbox-suite status=passed/);
   assert.match(run.stdout, /PHPUNIT_SUITE_RESULT:name=unit status=passed/);
   assert.deepEqual(JSON.parse(await readFile(path.join(root, 'host-results.json'), 'utf8')),
-    { total: 9, passed: 9, failed: 0, skipped: 0 });
+    { assertions: 9, total: 9, passed: 9, failed: 0, skipped: 0 });
 
   // The host suite must not have been built as a sandbox recipe.
   const configs = (await readFile(capturedConfigs, 'utf8')).trim().split('\n');
@@ -158,7 +165,7 @@ function execute(name, settings, { hostOutput = '', hostStatus = '0' } = {}) {
   assert.match(run.stdout, /PHPUNIT_SUITE_RESULT:name=sandbox-suite status=passed/);
   assert.match(run.stdout, /PHPUNIT_SUITE_RESULT:name=unit status=failed/);
   assert.deepEqual(JSON.parse(await readFile(path.join(root, 'host-fail-results.json'), 'utf8')),
-    { total: 9, passed: 7, failed: 2, skipped: 0 });
+    { assertions: 9, total: 9, passed: 7, failed: 2, skipped: 0 });
 }
 
 // --- A host suite that executes nothing is a failure, not a pass -----------
@@ -216,15 +223,63 @@ function execute(name, settings, { hostOutput = '', hostStatus = '0' } = {}) {
   assert.match(run.stdout, /PHPUNIT_SUITE_RESULT:name=sandbox-suite status=passed/);
 }
 
-// --- Discovery needs a sandbox suite ---------------------------------------
+const hostOnlySettings = {
+  wp_codebox_phpunit_bootstrap_mode: 'auto',
+  wp_codebox_phpunit_suites: [{ name: 'unit', config: 'phpunit-unit.xml.dist', runtime: 'host' }],
+};
+await copyFile(path.join(component, 'phpunit-unit.xml.dist'), path.join(component, 'phpunit.xml'));
+await copyFile(path.join(component, 'phpunit-sandbox.xml.dist'), path.join(component, 'phpunit.xml.dist'));
+
+// Both routes work even when WP Codebox cannot be resolved. Verify the same
+// parser invocation review test uses, both with the sidecar and with stdout.
+for (const [name, suite, config, settings] of [
+  ['host-only', 'unit', 'phpunit-unit.xml.dist', hostOnlySettings],
+  ['auto', 'default', path.join(component, 'phpunit.xml'), { wp_codebox_phpunit_bootstrap_mode: undefined }],
+]) {
+  const { run, capturedConfigs, capturedHostRuns } = execute(name, settings, { hostOnly: true });
+  assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+  assert.match(run.stdout, new RegExp(`PHPUNIT_SUITE_RESULT:name=${suite} status=passed`));
+  await assert.rejects(readFile(capturedConfigs), { code: 'ENOENT' });
+  assert.equal((await readFile(capturedHostRuns, 'utf8')).trim(), `--configuration ${config}`);
+  const results = path.join(root, `${name}-results.json`);
+  const stdout = path.join(root, `${name}-stdout.txt`);
+  await writeFile(stdout, run.stdout);
+  const expected = { total: 7, passed: 7, failed: 0, skipped: 0 };
+  const expectedSidecar = { assertions: 9, ...expected };
+  assert.deepEqual(JSON.parse(await readFile(results, 'utf8')), expectedSidecar);
+  for (const input of [results, stdout]) {
+    if (input === stdout) await unlink(results);
+    const parsed = spawnSync('bash', [path.join(extension, 'scripts/test/parse-test-results.sh'), input, ...adapters], {
+      env: { ...process.env, HOMEBOY_TEST_RESULTS_FILE: results, HOMEBOY_RUNTIME_WRITE_TEST_RESULTS: writeResults },
+      encoding: 'utf8',
+    });
+    assert.equal(parsed.status, 0, parsed.stderr);
+    assert.deepEqual(JSON.parse(await readFile(results, 'utf8')), input === results ? expectedSidecar : expected);
+  }
+}
+
 {
-  const { run } = execute('host-only', {
-    wp_codebox_phpunit_suites: [
-      { name: 'unit', config: 'phpunit-unit.xml.dist', runtime: 'host' },
-    ],
-  });
-  assert.notEqual(run.status, 0, 'a host-only declaration must fail rather than skip discovery');
-  assert.match(`${run.stdout}${run.stderr}`, /at least one sandbox suite/);
+  const { run, capturedHostRuns } = execute('host-only-discovery', hostOnlySettings, { hostOnly: true, discoveryOnly: true });
+  assert.equal(run.status, 0, run.stderr);
+  assert.deepEqual(JSON.parse(run.stdout), { schema: 'wp-codebox/phpunit-discovery/v1', plugin_slug: 'sample-plugin', files: [] });
+  await assert.rejects(readFile(capturedHostRuns), { code: 'ENOENT' });
+}
+
+{
+  const { run } = execute('host-only-empty', hostOnlySettings, { hostOnly: true, hostOutput: 'No tests executed!\n' });
+  assert.equal(run.status, 1);
+  assert.match(run.stdout, /Host suite "unit" executed zero tests/);
+  assert.match(run.stdout, /PHPUNIT_SUITE_RESULT:name=unit status=failed/);
+  assert.deepEqual(JSON.parse(await readFile(path.join(root, 'host-only-empty-results.json'), 'utf8')),
+    { assertions: 0, total: 0, passed: 0, failed: 0, skipped: 0 });
+}
+
+await unlink(path.join(component, 'vendor/bin/phpunit'));
+{
+  const { run } = execute('host-only-missing-phpunit', hostOnlySettings, { hostOnly: true });
+  assert.equal(run.status, 1);
+  assert.match(run.stdout, /needs the component's own PHPUnit at vendor\/bin\/phpunit; install dependencies/);
+  assert.match(run.stdout, /PHPUNIT_SUITE_RESULT:name=unit status=failed/);
 }
 
 process.stdout.write('wp-codebox-phpunit-host-suite-smoke: ok\n');

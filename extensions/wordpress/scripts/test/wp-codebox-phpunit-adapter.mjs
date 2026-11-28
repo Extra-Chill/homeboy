@@ -81,26 +81,45 @@ const pluginSourceDirectory = subpath ? path.join(root, subpath) : root;
 // hand-roll in a shell step outside the managed runner.
 const PHPUNIT_SUITE_RUNTIMES = ['sandbox', 'host'];
 
-// Created before suite resolution so a synthesized default suite (see
-// `synthesizeManagedDefaultSuite` below) has somewhere to host its generated
-// config file for the rest of this run.
-const directory = await mkdtemp(path.join(tmpdir(), 'homeboy-wp-codebox-phpunit-'));
-
-// Discovery reports the component's test files by asking the sandbox, so it
-// must resolve against a sandbox suite. A component may declare a host suite
-// first, and a host suite's config describes an environment the sandbox does
-// not provide.
 const phpunitSuites = resolvePhpunitSuites(settings);
+const bootstrapMode = settings.wp_codebox_phpunit_bootstrap_mode || 'auto';
+await assertSuiteRuntimesMatchConfigs(phpunitSuites, pluginSourceDirectory, bootstrapMode);
+const [defaultSuite] = phpunitSuites;
+let defaultProfile;
+if (!defaultSuite.name && bootstrapMode === 'auto') {
+  defaultProfile = await resolvePhpunitProfile(settings, pluginSourceDirectory, slug, defaultSuite.config);
+  if (defaultProfile.environment === 'standalone-php') {
+    defaultSuite.name = 'default';
+    defaultSuite.runtime = 'host';
+    defaultSuite.config = defaultProfile.hostConfig;
+  }
+}
 const sandboxSuites = phpunitSuites.filter((suite) => suite.runtime === 'sandbox');
 const hostSuites = phpunitSuites.filter((suite) => suite.runtime === 'host');
-// Runtime mismatches are checked first. A component that mislabels its only
-// WordPress suite as `host` would otherwise be told it declared no sandbox
-// suite, which is a symptom rather than the mistake it made.
-await assertSuiteRuntimesMatchConfigs(phpunitSuites, pluginSourceDirectory, settings.wp_codebox_phpunit_bootstrap_mode || 'auto');
-if (sandboxSuites.length === 0) {
-  throw new Error('wp_codebox_phpunit_suites must declare at least one sandbox suite; discovery has no environment to resolve against otherwise.');
-}
 const activeSuite = sandboxSuites[0];
+if (activeSuite) {
+  prepareSandboxRunner();
+}
+const directory = await mkdtemp(path.join(tmpdir(), 'homeboy-wp-codebox-phpunit-'));
+const artifacts = process.env.HOMEBOY_WP_CODEBOX_ARTIFACTS_DIR || path.join(directory, 'artifacts');
+if (!activeSuite) {
+  try {
+    if (discoveryOnly) {
+      // This protocol lists sandbox files only. Never run the host suite to
+      // answer a discovery request.
+      process.stdout.write(`${JSON.stringify({ schema: 'wp-codebox/phpunit-discovery/v1', plugin_slug: slug, files: [] })}\n`);
+    } else {
+      process.exitCode = await runHostSuites(hostSuites);
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+  // Drain output before exiting: Homeboy captures both diagnostics and PHPUnit
+  // summaries through pipes.
+  await new Promise((resolve) => process.stdout.write('', resolve));
+  process.exit(process.exitCode || 0);
+}
+
 // A managed-bootstrap component that declares neither wp_codebox_phpunit_config
 // nor wp_codebox_phpunit_suites, and ships no phpunit.xml(.dist), used to reach
 // WP Codebox with an empty config and silently execute nothing. Resolving that
@@ -108,7 +127,7 @@ const activeSuite = sandboxSuites[0];
 // ships tests just runs, and one that does not fails immediately with a named
 // cause instead of a shape-of-success zero.
 const managedDefaultSuiteMount = await synthesizeManagedDefaultSuite(activeSuite, pluginSourceDirectory, settings, slug, directory);
-const phpunitProfile = await resolvePhpunitProfile(settings, pluginSourceDirectory, slug, activeSuite.config);
+const phpunitProfile = defaultProfile || await resolvePhpunitProfile(settings, pluginSourceDirectory, slug, activeSuite.config);
 const phpunitBootstrap = resolvePhpunitBootstrap(settings, phpunitProfile);
 const topology = await resolveWordPressTopology(settings, pluginSourceDirectory);
 const databaseService = resolveDatabaseService(settings, process.env);
@@ -118,7 +137,6 @@ if (!discoveryOnly) {
 }
 const optionsPath = path.join(directory, 'options.json');
 const recipePath = path.join(directory, 'recipe.json');
-const artifacts = process.env.HOMEBOY_WP_CODEBOX_ARTIFACTS_DIR || path.join(directory, 'artifacts');
 // A named suite carries its name in the artifact directory so each suite's
 // evidence is attributable. An unnamed single suite keeps the original path.
 const runArtifacts = path.join(artifacts, `wp-codebox-phpunit.${process.pid}${activeSuite.name ? `.${activeSuite.name}` : ''}`);
@@ -294,16 +312,10 @@ try {
     }
     // Host suites run last. They need no sandbox, so running them after the
     // sandboxed ones keeps the expensive provisioning in one contiguous block.
-    for (const suite of hostSuites) {
-      const suiteResult = await runHostSuite(suite);
-      if (suiteResult.diagnostic) {
-        process.stdout.write(`${suiteResult.diagnostic}\n`);
-      }
-      process.stdout.write(`PHPUNIT_SUITE_RESULT:name=${suite.name} status=${suiteResult.status}\n`);
-      if (suiteResult.status === 'failed' && !failed) {
-        failed = true;
-        process.exitCode = suiteResult.exitCode;
-      }
+    const hostExitCode = await runHostSuites(hostSuites);
+    if (hostExitCode !== 0 && !failed) {
+      failed = true;
+      process.exitCode = hostExitCode;
     }
     if (!failed) {
       process.stdout.write('WP Codebox test run complete.\n');
@@ -362,7 +374,20 @@ async function runAdditionalSuite(suite) {
     await rm(suiteDirectory, { recursive: true, force: true });
   }
 }
-// Execute one declared host suite against the component checkout.
+async function runHostSuites(suites) {
+  let exitCode = 0;
+  for (const suite of suites) {
+    const result = await runHostSuite(suite);
+    if (result.diagnostic) {
+      process.stdout.write(`${result.diagnostic}\n`);
+    }
+    process.stdout.write(`PHPUNIT_SUITE_RESULT:name=${suite.name} status=${result.status}\n`);
+    exitCode ||= result.exitCode;
+  }
+  return exitCode;
+}
+
+// Execute one host suite against the component checkout.
 //
 // A host suite's tests bootstrap without WordPress, so there is nothing for a
 // sandbox to provide and its discovery matches none of their files. Running
@@ -387,7 +412,7 @@ async function runHostSuite(suite) {
   const logPath = path.join(suiteArtifacts, 'phpunit.log');
   const execution = spawnSync(binary, ['--configuration', suite.config], {
     cwd: pluginSourceDirectory,
-    env: environmentWithoutDatabaseAdministration(),
+    env: environmentWithoutDatabaseAdministration(declaredDatabaseAdministrationEnvironmentNames(settings)),
     encoding: 'utf8',
     timeout: phpunitTimeoutSeconds * 1000,
     maxBuffer: 64 * 1024 * 1024,
@@ -594,6 +619,31 @@ function run(args) {
     process.exit(result.status ?? 1);
   }
 }
+function prepareSandboxRunner() {
+  const setup = process.env.HOMEBOY_WORDPRESS_PHPUNIT_SANDBOX_SETUP;
+  if (!setup) {
+    return; // Direct adapter invocations already supply their dependency paths.
+  }
+  const result = spawnSync('bash', [setup, '--prepare-sandbox'], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  if (result.error) {
+    throw result.error;
+  }
+  if (result.status !== 0) {
+    throw new Error('WP Codebox PHPUnit sandbox setup failed; see the diagnostics above.');
+  }
+  const separator = result.stdout.indexOf('\n');
+  const commandJson = separator < 0 ? '' : result.stdout.slice(0, separator);
+  wpCodeboxCommandCache = parseCommandArgv(commandJson);
+  if (!wpCodeboxCommandCache) {
+    throw new Error('WP Codebox PHPUnit sandbox setup did not return a CLI command.');
+  }
+  process.env.HOMEBOY_WP_CODEBOX_COMMAND_JSON = commandJson;
+  process.env.HOMEBOY_WORDPRESS_DEPENDENCY_PATHS = result.stdout.slice(separator + 1);
+}
+
 function wpCodeboxCommand() {
   if (wpCodeboxCommandCache === undefined) {
     wpCodeboxCommandCache = resolveWpCodeboxCommand();
@@ -1135,9 +1185,9 @@ function declaredDatabaseAdministrationEnvironmentNames(configuration) {
   const secretEnv = configuration?.wp_codebox_database_service?.secret_env;
   return isObject(secretEnv) ? Object.values(secretEnv).filter((name) => typeof name === 'string') : [];
 }
-function environmentWithoutDatabaseAdministration() {
+function environmentWithoutDatabaseAdministration(secretNames = databaseService?.secretEnv || []) {
   const environment = { ...process.env };
-  for (const name of databaseService?.secretEnv || []) {
+  for (const name of secretNames) {
     delete environment[name];
   }
   return environment;
@@ -2512,7 +2562,8 @@ async function resolvePhpunitProfile(configuration, pluginDirectory, pluginSlug,
       bootstrap = xml.match(/\bbootstrap\s*=\s*["']([^"']+)["']/i)?.[1] || '';
       if (bootstrap) {
         const bootstrapPath = path.resolve(path.dirname(hostConfig), bootstrap);
-        const source = await readFile(bootstrapPath, 'utf8').catch(() => '');
+        // An unreadable bootstrap is not evidence that the suite is standalone.
+        const source = await readFile(bootstrapPath, 'utf8');
         environment = bootstrapLoadsWordPress(source) ? 'wordpress-integration' : 'standalone-php';
       }
     } catch {}
