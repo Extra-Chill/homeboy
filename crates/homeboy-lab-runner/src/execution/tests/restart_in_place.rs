@@ -258,7 +258,7 @@ case "$url" in
   */version)
     printf '%s\n' '{"version":"__VERSION__","build_identity":{"display":"__IDENTITY__","git_commit":"test","git_dirty":false}}'
     ;;
-  */jobs)
+  */jobs|*/jobs\?jobs=omit)
     printf '%s\n' '{"success":true,"data":{"body":{"active_runner_jobs":[{"job_id":"__JOB__","re_adoptable":true}],"stale_runner_jobs":[]}}}'
     ;;
   *)

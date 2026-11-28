@@ -1542,13 +1542,28 @@ fn jobs_inventory_view_omits_the_ledger_but_keeps_runner_inventory() {
         http_api::handle_with_jobs(request("/jobs?jobs=omit"), &store).expect("inventory");
     assert_eq!(inventory.endpoint, "jobs.list");
     assert!(inventory.body.get("jobs").is_none(), "{}", inventory.body);
+    // Elapsed and heartbeat ages advance between the two reads; compare identity.
+    let without_ages = |value: &serde_json::Value| {
+        let mut value = value.clone();
+        for job in value.as_array_mut().into_iter().flatten() {
+            if let Some(job) = job.as_object_mut() {
+                job.remove("elapsed_ms");
+                job.remove("heartbeat_age_ms");
+            }
+        }
+        value
+    };
     for key in [
         "active_runner_jobs",
         "stale_runner_jobs",
         "active_runner_job_count",
         "stale_runner_job_count",
     ] {
-        assert_eq!(inventory.body[key], full.body[key], "{key}");
+        assert_eq!(
+            without_ages(&inventory.body[key]),
+            without_ages(&full.body[key]),
+            "{key}"
+        );
     }
 }
 
