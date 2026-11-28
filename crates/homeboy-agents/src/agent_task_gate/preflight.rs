@@ -111,7 +111,7 @@ pub(crate) fn preflight_verify_gate_options(cwd: &Path, gates: &VerifyGateOption
                 None,
                 gates.gate_timeout(),
             )
-            .map_err(|error| gate_target_preflight_error(&gate, &probe, error))?;
+            .map_err(|error| gate_target_preflight_error(cwd, &gate, &probe, error))?;
         }
     }
     Ok(())
@@ -121,6 +121,7 @@ pub(crate) fn preflight_verify_gate_options(cwd: &Path, gates: &VerifyGateOption
 /// broken declaration, not a toolchain outage: no candidate can repair it and
 /// retrying the same declaration cannot succeed.
 pub(super) fn gate_target_preflight_error(
+    cwd: &Path,
     gate: &str,
     probe: &AgentTaskGateToolchainRequirement,
     cause: Error,
@@ -130,17 +131,34 @@ pub(super) fn gate_target_preflight_error(
     if placement::is_lab_gate_transport_failure(&cause) {
         return cause;
     }
-    let missing = cause
-        .message
+    let code = cause
+        .details
+        .pointer("/diagnostic/code")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_else(|| cause.code.as_str());
+    let message = cause
+        .details
+        .pointer("/diagnostic/message")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(&cause.message);
+    let cwd = cause
+        .details
+        .pointer("/diagnostic/details/probe_cwd")
+        .and_then(serde_json::Value::as_str)
+        .map_or_else(|| cwd.display().to_string(), str::to_owned);
+    let missing = message
         .find(MISSING_GATE_EXTENSIONS)
-        .map(|start| format!("{}, then retry Cook.", &cause.message[start..]));
+        .map(|start| format!("{}, then retry Cook.", &message[start..]));
     let remediation = missing.as_deref().unwrap_or("Declare a gate that runs from the repository itself (for example its own test script), or give the component a portable homeboy.json that provides the test capability, then retry Cook.");
     let mut error = Error::validation_invalid_argument(
         "gate declaration",
         format!(
-            "declared gate `{gate}` cannot run in the gate environment: `{} {}` failed. {remediation}",
+            "declared gate `{gate}` cannot run in the gate environment: `{} {}` failed (probe cwd: `{}`): {}: {}. {remediation}",
             probe.command,
             probe.probe_arguments.join(" "),
+            cwd,
+            code,
+            message,
         ),
         Some(gate.to_string()),
         None,
@@ -149,9 +167,9 @@ pub(super) fn gate_target_preflight_error(
     error.details = json!({
         "failure_classification": "gate_declaration",
         "command": gate,
-        "probe": { "command": probe.command, "arguments": probe.probe_arguments },
+        "probe": { "command": probe.command, "arguments": probe.probe_arguments, "cwd": cwd },
         "remediation": remediation,
-        "cause": { "code": cause.code.as_str(), "message": cause.message, "details": cause.details },
+        "cause": { "code": code, "message": message, "details": cause.details },
     });
     error
 }
@@ -286,14 +304,16 @@ pub(super) fn preflight_gate_toolchains_local(
                         .join(", ")
                 ),
             };
-            return Err(toolchain_preflight_error(
+            let mut error = toolchain_preflight_error(
                 requirement,
                 timeout,
                 remaining,
                 Some(&output),
                 timed_out,
                 &reason,
-            ));
+            );
+            error.details["probe_cwd"] = json!(cwd);
+            return Err(error);
         }
     }
     Ok(())
@@ -303,6 +323,9 @@ pub(super) fn preflight_gate_toolchains_local(
 /// leaves stderr empty, so an empty stderr falls back to the envelope's
 /// `summary`, then to the stdout tail (Extra-Chill/homeboy#16268).
 pub(super) fn probe_failure_text(stderr: &str, stdout: &str) -> String {
+    if let Some(diagnostic) = super::failure_evidence::homeboy_gate_diagnostic(stdout, stderr) {
+        return diagnostic;
+    }
     if !stderr.trim().is_empty() {
         return text_tail(stderr, 5);
     }

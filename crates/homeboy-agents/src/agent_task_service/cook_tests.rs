@@ -4589,7 +4589,7 @@ fn adoption_compares_immutable_baseline_failures() {
 }
 
 #[test]
-fn adoption_replays_candidate_and_baseline_gates_from_the_persisted_component_workspace() {
+fn adoption_replays_candidate_and_baseline_gates_from_the_repository_root() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let mut fixture =
             CandidateAdoptionFixture::new("cook-13091-component-cwd", 1, 0, true, None);
@@ -4625,7 +4625,7 @@ fn adoption_replays_candidate_and_baseline_gates_from_the_persisted_component_wo
         });
         fixture.options.workspace.source_worktree_path =
             Some(fixture.source.join("component").join(".."));
-        fixture.options.gates.verify = vec!["cat marker >&2; exit 1".to_string()];
+        fixture.options.gates.verify = vec!["cat component/marker >&2; exit 1".to_string()];
         let mut recipe = super::super::load_recipe(&fixture.cook_id).expect("load fixture recipe");
         let attempt = recipe
             .attempts
@@ -4672,7 +4672,7 @@ fn adoption_replays_candidate_and_baseline_gates_from_the_persisted_component_wo
                 .expect("baseline comparison")
                 .result,
             crate::agent_task_gate::AgentTaskGateDifferentialResult::BaselineRed,
-            "candidate and baseline both execute in the component workspace"
+            "candidate and baseline both execute in the repository root"
         );
     });
 }
@@ -4729,7 +4729,7 @@ fn adoption_rejects_component_workspace_escapes_before_execution() {
 
 #[cfg(unix)]
 #[test]
-fn adoption_rejects_a_baseline_component_symlink_escape_before_external_gate_execution() {
+fn adoption_does_not_enter_a_baseline_component_symlink() {
     use std::os::unix::fs::symlink;
 
     homeboy_core::test_support::with_isolated_home(|_| {
@@ -4767,7 +4767,10 @@ fn adoption_rejects_a_baseline_component_symlink_escape_before_external_gate_exe
         fixture.options.identity.initial_plan.metadata["gate_workspace"] = serde_json::json!({
             "component_cwd": "component"
         });
-        fixture.options.gates.verify = vec!["touch \"$PWD/gate-ran\"; exit 1".to_string()];
+        fixture.options.gates.verify = vec![
+            "git rev-parse --show-prefix | grep -qx '' || exit 2; echo repo-root >&2; exit 1"
+                .to_string(),
+        ];
         let mut recipe = super::super::load_recipe(&fixture.cook_id).expect("load fixture recipe");
         let attempt = recipe
             .attempts
@@ -4790,13 +4793,23 @@ fn adoption_rejects_a_baseline_component_symlink_escape_before_external_gate_exe
         .expect("persist baseline symlink recipe");
 
         let mut backend = CaptureBackend::default();
-        let error = fixture
-            .adopt(|_| Ok(None), Arc::new(UnusedExecutor), &mut backend)
-            .expect_err("baseline symlink escape must reject adoption");
-        assert_eq!(error.details["field"], "gate_workspace");
-        assert!(
-            !external.join("gate-ran").exists(),
-            "external gate must not execute"
+        let result = fixture
+            .adopt_run_with_inherited_failure_acceptance(
+                &fixture.run_id,
+                |_| Ok(None),
+                Arc::new(UnusedExecutor),
+                &mut backend,
+            )
+            .expect("gate replay does not enter the package symlink");
+        let gate = &result.value.attempts[0]
+            .promotion
+            .as_ref()
+            .unwrap()
+            .deterministic_gates[0];
+        assert_eq!(gate.stderr.trim(), "repo-root");
+        assert_eq!(
+            gate.baseline_comparison.as_ref().unwrap().result,
+            crate::agent_task_gate::AgentTaskGateDifferentialResult::BaselineRed,
         );
     });
 }

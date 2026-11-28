@@ -646,8 +646,10 @@ pub(super) fn run_cook_spine(
     // Admission through the first dispatch observes each runner identity once.
     let mut admission_identities = crate::agent_task_gate::placement::runner_identity_scope();
     if options.gates.has_npm_run_declaration() {
-        let gate_workspace = super::cook_promotion::component_workspace_path(&options)?
-            .or_else(|| options.workspace.source_worktree_path.clone())
+        let gate_workspace = options
+            .workspace
+            .source_worktree_path
+            .as_deref()
             .ok_or_else(|| {
                 Error::validation_invalid_argument(
                     "workspace",
@@ -656,7 +658,7 @@ pub(super) fn run_cook_spine(
                     None,
                 )
             })?;
-        if let Err(error) = options.gates.preflight_declarations(&gate_workspace) {
+        if let Err(error) = options.gates.preflight_declarations(gate_workspace) {
             let error = with_pre_execution_phase(error, "gate_declaration_preflight");
             record_pre_execution_failure(
                 lifecycle_store,
@@ -692,8 +694,10 @@ pub(super) fn run_cook_spine(
     {
         Ok(())
     } else {
-        let gate_workspace = super::cook_promotion::component_workspace_path(&options)?
-            .or_else(|| options.workspace.source_worktree_path.clone())
+        let gate_workspace = options
+            .workspace
+            .source_worktree_path
+            .as_deref()
             .ok_or_else(|| {
                 Error::validation_invalid_argument(
                     "workspace",
@@ -702,7 +706,7 @@ pub(super) fn run_cook_spine(
                     None,
                 )
             })?;
-        crate::agent_task_gate::preflight_verify_gate_options(&gate_workspace, &options.gates)
+        options.gates.preflight(gate_workspace)
     };
     let preflight = defer_gate_preflight_transport_failure(preflight);
     if let Err(error) = preflight {

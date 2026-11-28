@@ -316,8 +316,8 @@ pub struct VerifyGateArgs {
     /// Deterministic verification command that must pass before the cook
     /// promotes its work (e.g. `--verify "cargo fmt --check"`). Required unless
     /// `--private-verify` is given — a cook that cannot verify its work cannot
-    /// promote it. Runs in the destination worktree. Repeat to require multiple
-    /// gates; every one must pass. Its output is included in the review evidence.
+    /// promote it. Runs from the repo root. Repeat to require multiple gates;
+    /// every one must pass. Its output is included in the review evidence.
     #[arg(long = "verify", value_name = "COMMAND")]
     pub verify: Vec<String>,
     /// Defer full verification to the PR's required CI checks. Cheap --verify
