@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [3.57.3] - 2026-11-28
+
+### Fixed
+- run standalone PHPUnit suites on the host
+
 ## [3.57.2] - 2026-11-28
 
 ### Fixed
