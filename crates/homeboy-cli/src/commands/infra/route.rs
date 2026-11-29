@@ -1181,12 +1181,14 @@ fn report_unmaterialized_cook_admission(
         output["waiting_for"] = blocker["waiting_for"].clone();
         output["blocker"] = blocker;
     }
-    let stdout = serde_json::to_string_pretty(&output).map_err(|error| {
-        Error::internal_json(
-            error.to_string(),
-            Some("serialize unmaterialized Cook admission".to_string()),
-        )
-    })?;
+    let stdout = homeboy::agents::agent_task_service::cook_identity_first_json(&output).map_err(
+        |error| {
+            Error::internal_json(
+                error.to_string(),
+                Some("serialize unmaterialized Cook admission".to_string()),
+            )
+        },
+    )?;
     if let Some(path) = output_file {
         write_output_file(path, &stdout)?;
     }
