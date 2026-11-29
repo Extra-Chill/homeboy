@@ -92,7 +92,7 @@ fn remapped_lab_cook_spawns_and_harvests_from_runner_snapshot_identity() {
     .unwrap()
     .trim()
     .to_string();
-    let fake = node_pi(&format!("let cp=require('child_process');if(cp.execFileSync('git',['rev-parse','origin/trunk']).toString().trim()!=={base:?})throw Error('wrong base');cp.execFileSync('git',['diff','origin/trunk','--stat']);fs.writeFileSync('provider-change.txt','changed\\n');cp.execFileSync('git',['add','provider-change.txt']);cp.execFileSync('git',['-c','user.name=Homeboy','-c','user.email=homeboy@example.test','commit','-m','provider change'],{{stdio:'ignore'}});fs.writeFileSync({:?},JSON.stringify({{cwd:process.cwd(),workspace:launch.execution_cwd}}));answer('provider spawned');",marker));
+    let fake = node_pi(&format!("let cp=require('child_process');if(cp.execFileSync('git',['rev-parse','origin/trunk']).toString().trim()!=={base:?})throw Error('wrong base');cp.execFileSync('git',['diff','origin/trunk','--stat']);fs.writeFileSync('provider-change.txt','changed\\n');cp.execFileSync('git',['add','provider-change.txt']);cp.execFileSync('git',['-c','user.name=Homeboy','-c','user.email=homeboy@example.test','commit','-m','provider change'],{{stdio:'ignore'}});const home=process.env.HOME; const files=cp.execFileSync('/bin/sh',['-c','ls -A ~/']).toString().trim().split('\\n').filter(Boolean);fs.writeFileSync({:?},JSON.stringify({{cwd:process.cwd(),workspace:launch.execution_cwd,home,tmp:process.env.TMPDIR,files}}));answer('provider spawned');",marker));
     let mut request = fake.request("cook-provider");
     let provider = fake.provider();
     request.workspace.root = Some(source.display().to_string());
@@ -127,7 +127,20 @@ fn remapped_lab_cook_spawns_and_harvests_from_runner_snapshot_identity() {
         "provider must run in the isolated attempt workspace"
     );
     assert_eq!(provider_observation["workspace"], provider_cwd);
-    assert!(std::path::Path::new(provider_cwd).is_absolute());
+    let home = Path::new(provider_observation["home"].as_str().unwrap());
+    let tmp = Path::new(provider_observation["tmp"].as_str().unwrap());
+    let attempt = Path::new(provider_cwd).parent().unwrap();
+    assert!(attempt
+        .to_string_lossy()
+        .contains("controller-scratch/attempts/"));
+    assert_eq!(home, attempt.join("provider-home"));
+    assert_eq!(tmp, attempt.join("provider-tmp"));
+    assert_ne!(std::env::var_os("HOME").as_deref(), Some(home.as_os_str()));
+    assert!(provider_observation["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|file| file == ".gitconfig"));
     let candidate = aggregate.outcomes[0]
         .candidate
         .as_ref()
@@ -800,6 +813,49 @@ fn provider_timeout_persists_bounded_redacted_last_activity() {
         diagnostic.data["provider_boundary_evidence"],
         json!("executor-result")
     );
+}
+
+#[test]
+fn scheduler_deadline_names_the_in_flight_pi_tool_call() {
+    let fake = node_pi(
+        r#"
+const session = args[args.indexOf('--session') + 1];
+function write(message) {
+    fs.appendFileSync(session, JSON.stringify({type:'message',timestamp:new Date().toISOString(),message})+'\n');
+}
+const call = (id, command) => ({type:'toolCall',id,name:'bash',arguments:{command}});
+write({role:'assistant',content:[call('done','echo completed'),call('running','cargo test ' + 'x'.repeat(300))]});
+write({role:'toolResult',toolCallId:'done'});
+setInterval(() => {}, 1000);
+"#,
+    );
+    let mut request = fake.request("task-deadline-tool-call");
+    let provider = fake.provider();
+    request.limits.timeout_ms = Some(3_000);
+    let aggregate = AgentTaskScheduler::new(Arc::new(
+        ExtensionProviderAgentTaskExecutor::with_providers(vec![provider]),
+    ))
+    .run(AgentTaskPlan::new("plan-deadline-tool-call", vec![request]));
+    let outcome = &aggregate.outcomes[0];
+    assert_eq!(
+        outcome.status,
+        AgentTaskOutcomeStatus::Timeout,
+        "{outcome:?}"
+    );
+    assert_eq!(
+        outcome.failure_classification,
+        Some(AgentTaskFailureClassification::ProviderTimeoutToolCallInFlight)
+    );
+    assert!(outcome.summary.as_deref().unwrap().contains("cargo test"));
+    let tool = outcome
+        .diagnostics
+        .iter()
+        .find(|item| item.class == crate::agent_task_provider::TOOL_CALL_IN_FLIGHT)
+        .unwrap();
+    let command = tool.data["command"].as_str().unwrap();
+    assert!(command.starts_with("cargo test "));
+    assert!(command.ends_with('…'));
+    assert!(tool.data["elapsed_ms"].as_u64().unwrap() > 0);
 }
 
 #[test]

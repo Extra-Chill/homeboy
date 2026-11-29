@@ -951,13 +951,17 @@ impl AgentTaskScheduleSupport {
         if !has_runtime_evidence {
             append_unique_artifacts(&mut outcome.artifacts, discovery.artifacts);
             append_unique_evidence_refs(&mut outcome.evidence_refs, discovery.evidence_refs);
-            outcome.diagnostics.push(AgentTaskDiagnostic {
-                class: timeout_kind.to_string(),
-                message:
-                    "no completed runtime artifacts were discovered before timeout finalization"
-                        .to_string(),
-                data: Value::Null,
-            });
+            if !outcome.diagnostics.iter().any(|diagnostic| {
+                diagnostic.class == crate::agent_task_provider::TOOL_CALL_IN_FLIGHT
+            }) {
+                outcome.diagnostics.push(AgentTaskDiagnostic {
+                    class: timeout_kind.to_string(),
+                    message:
+                        "no completed runtime artifacts were discovered before timeout finalization"
+                            .to_string(),
+                    data: Value::Null,
+                });
+            }
             return;
         }
 
@@ -1138,10 +1142,20 @@ impl AgentTaskScheduleSupport {
     /// decision moves the next attempt to another configured route. A timeout
     /// that produced a candidate keeps the plain `timeout` classification.
     pub(super) fn classify_provider_timeout_without_progress(outcome: &mut AgentTaskOutcome) {
-        if outcome.status == AgentTaskOutcomeStatus::Timeout
-            && outcome.failure_classification == Some(AgentTaskFailureClassification::Timeout)
-            && outcome.outcome_candidate().is_none()
+        if outcome.status != AgentTaskOutcomeStatus::Timeout
+            || outcome.outcome_candidate().is_some()
         {
+            return;
+        }
+        if let Some(tool) = outcome
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.class == crate::agent_task_provider::TOOL_CALL_IN_FLIGHT)
+        {
+            outcome.failure_classification =
+                Some(AgentTaskFailureClassification::ProviderTimeoutToolCallInFlight);
+            outcome.summary = Some(format!("provider deadline expired: {}", tool.message));
+        } else if outcome.failure_classification == Some(AgentTaskFailureClassification::Timeout) {
             outcome.failure_classification =
                 Some(AgentTaskFailureClassification::ProviderTimeoutNoProgress);
         }

@@ -15,7 +15,7 @@ use crate::agent_task_process_containment::{
 };
 use homeboy_core::error::posix_quote_arg;
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -1036,6 +1036,19 @@ pub(super) fn run_materialized_provider_command_once(
         ));
     }
 
+    if let Some(scratch) = &execution.cook_attempt_scratch {
+        if let Err(error) = super::cook_environment::isolate(scratch, &mut env) {
+            return failure_outcome(
+                request,
+                AgentTaskOutcomeStatus::ProviderError,
+                AgentTaskFailureClassification::ExecutionFailed,
+                "agent_task.provider_scratch_environment_failed",
+                error.to_string(),
+                json!({ "provider": provider.id, "pre_provider": true }),
+            );
+        }
+    }
+
     let launch_context = match AgentTaskProviderLaunchContext::materialize(
         &request.request,
         provider,
@@ -1769,6 +1782,47 @@ pub(super) fn run_materialized_provider_command_once(
         outcome.metadata = json!({});
     }
     outcome.metadata["served_models"] = json!(models);
+    if matches!(
+        outcome.status,
+        AgentTaskOutcomeStatus::Timeout | AgentTaskOutcomeStatus::Cancelled
+    ) {
+        if let Some((command, started_at)) =
+            super::pi_response::pending_tool(&request.artifacts_path, &request.task_id)
+        {
+            let mut redactions = provider_output_redactions(request, provider);
+            redactions.extend(
+                credential_env
+                    .into_iter()
+                    .flatten()
+                    .filter(|(_, value)| value.len() >= 4)
+                    .map(|(_, value)| value.clone()),
+            );
+            let command = homeboy_core::redaction::redact_string(&redact_sensitive_text(
+                &command,
+                &redactions,
+            ));
+            let command = homeboy_engine_primitives::text::truncate_chars(
+                &command.split_whitespace().collect::<Vec<_>>().join(" "),
+                200,
+                "…",
+            );
+            let elapsed_ms = chrono::Utc::now()
+                .signed_duration_since(started_at)
+                .num_milliseconds()
+                .max(0);
+            let message = format!("tool call in flight ({elapsed_ms} ms): {command}");
+            outcome.diagnostics.insert(0, AgentTaskDiagnostic {
+                class: super::TOOL_CALL_IN_FLIGHT.to_string(),
+                message: message.clone(),
+                data: json!({"command": command, "started_at": started_at, "elapsed_ms": elapsed_ms}),
+            });
+            if outcome.status == AgentTaskOutcomeStatus::Timeout {
+                outcome.failure_classification =
+                    Some(AgentTaskFailureClassification::ProviderTimeoutToolCallInFlight);
+                outcome.summary = Some(format!("provider deadline expired: {message}"));
+            }
+        }
+    }
     containment_report.annotate(&mut outcome);
     if let Err(error) = retain_declared_workspace_artifacts(&mut outcome, request) {
         push_unique_diagnostic(
@@ -2232,6 +2286,7 @@ fn test_execution_context(run_id: Option<&str>) -> AgentTaskExecutionContext {
         cancellation: crate::agent_task_scheduler::AgentTaskCancellationToken::default(),
         lifecycle_store: None,
         provider_capacity_key: None,
+        cook_attempt_scratch: None,
     }
 }
 
@@ -2293,23 +2348,29 @@ where
     let (done_tx, done) = std::sync::mpsc::sync_channel(1);
     let handle = std::thread::spawn(move || {
         let mut runtime_capture = runtime_capture;
-        let mut runtime_captured = 0;
         let mut chunk = [0; 4096];
         while let Ok(read) = reader.read(&mut chunk) {
             if read == 0 {
                 break;
             }
             let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            capture
-                .lock()
-                .expect("provider output capture")
-                .record(&chunk[..read], elapsed_ms);
-            if let Some(file) = runtime_capture.as_mut() {
-                let remaining =
-                    EXECUTOR_OUTPUT_CAPTURE_LIMIT_BYTES.saturating_sub(runtime_captured);
-                let written = remaining.min(read);
-                if written > 0 && file.write_all(&chunk[..written]).is_ok() {
-                    runtime_captured += written;
+            {
+                let mut capture = capture.lock().expect("provider output capture");
+                capture.record(&chunk[..read], elapsed_ms);
+                if let Some(file) = runtime_capture.as_mut() {
+                    // Append while growing; overwrite with the bounded rolling
+                    // tail once older bytes must be dropped. Keep the same live
+                    // artifact even when the provider never returns an outcome.
+                    let result =
+                        if capture.total_bytes <= EXECUTOR_OUTPUT_CAPTURE_LIMIT_BYTES as u64 {
+                            file.write_all(&chunk[..read])
+                        } else {
+                            file.seek(SeekFrom::Start(0))
+                                .and_then(|_| file.write_all(&capture.tail))
+                        };
+                    if result.is_err() {
+                        runtime_capture = None;
+                    }
                 }
             }
             last_progress_ms.store(elapsed_ms, Ordering::SeqCst);
@@ -2320,6 +2381,25 @@ where
         handle: Some(handle),
         done,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn executor_output_capture_keeps_the_tail() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let input = format!("discard-this-prefix{}keep-this-tail", "x".repeat(20_000));
+    spawn_provider_output_reader(
+        std::io::Cursor::new(input.into_bytes()),
+        Arc::new(Mutex::new(ProviderOutputCapture::default())),
+        Arc::new(AtomicU64::new(0)),
+        Instant::now(),
+        Some(file.reopen().unwrap()),
+    )
+    .finish(Duration::from_secs(5));
+    let output = std::fs::read_to_string(file.path()).unwrap();
+    assert_eq!(output.len(), EXECUTOR_OUTPUT_CAPTURE_LIMIT_BYTES);
+    assert!(!output.contains("discard-this-prefix"));
+    assert!(output.ends_with("keep-this-tail"));
 }
 
 /// Size every file the provider owns under its artifacts directory.

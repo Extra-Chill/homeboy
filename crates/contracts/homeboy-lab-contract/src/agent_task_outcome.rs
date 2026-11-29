@@ -45,6 +45,8 @@ pub enum AgentTaskFailureClassification {
     /// candidate or workspace change. Rotation-eligible: when another route is
     /// configured, the next attempt uses it instead of the same model.
     ProviderTimeoutNoProgress,
+    /// The attempt deadline expired with an outstanding provider tool call.
+    ProviderTimeoutToolCallInFlight,
     /// Provider rejected the request with a non-retryable HTTP 4xx status
     /// (anything but 408/429). Retrying the same route cannot succeed; the
     /// typed `provider_http_<status>` diagnostic keeps the status and a

@@ -793,6 +793,7 @@ mod cancellation {
         pub cancellation: AgentTaskCancellationToken,
         pub(crate) lifecycle_store: Option<crate::agent_task_lifecycle::AgentTaskLifecycleStore>,
         pub(crate) provider_capacity_key: Option<String>,
+        pub(crate) cook_attempt_scratch: Option<std::path::PathBuf>,
     }
 
     impl AgentTaskExecutionContext {
