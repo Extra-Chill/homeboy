@@ -15,7 +15,7 @@
 
 use super::{lab_cli_arguments_are_visible_for_path, LAB_VISIBLE_COMMAND_PATHS};
 use crate::cli_surface::{current_command_surface, Cli, CommandSurfaceEntry};
-use clap::{CommandFactory, FromArgMatches};
+use clap::{CommandFactory, FromArgMatches, Parser};
 
 fn cook_command(command: clap::Command) -> clap::Command {
     command
@@ -275,4 +275,70 @@ fn every_lab_visible_path_has_an_invocation_with_a_lab_contract() {
             argv.join(" ")
         );
     }
+}
+
+/// `extension update` / `converge` / a Git-sourced `extension refresh` act on
+/// the runner's installed extension, so a Lab handoff must not snapshot or
+/// upload the invocation cwd (#19405). A refresh from an existing local path
+/// still ships that path.
+#[test]
+fn installed_extension_lab_handoffs_are_workspace_less() {
+    use crate::command_contract::{LabSourcePathMode, LabWorkspaceModePolicy};
+
+    let contract_for = |args: &[&str]| {
+        Cli::try_parse_from(args)
+            .expect("CLI args should parse")
+            .command
+            .lab_contract()
+            .unwrap_or_else(|| panic!("{args:?} must carry a Lab contract"))
+    };
+
+    for (args, label) in [
+        (
+            ["homeboy", "extension", "update", "wordpress"].as_slice(),
+            crate::command_contract::spec::EXTENSION_UPDATE_LAB_LABEL,
+        ),
+        (
+            ["homeboy", "extension", "update", "--all"].as_slice(),
+            crate::command_contract::spec::EXTENSION_UPDATE_LAB_LABEL,
+        ),
+        (
+            ["homeboy", "extension", "converge"].as_slice(),
+            crate::command_contract::spec::EXTENSION_UPDATE_LAB_LABEL,
+        ),
+        (
+            [
+                "homeboy",
+                "extension",
+                "refresh",
+                "https://github.com/Extra-Chill/homeboy-extensions.git",
+            ]
+            .as_slice(),
+            crate::command_contract::spec::EXTENSION_REFRESH_LAB_LABEL,
+        ),
+    ] {
+        let contract = contract_for(args);
+        assert_eq!(contract.hot_label, label, "{args:?}");
+        assert_eq!(
+            contract.source_path_mode,
+            LabSourcePathMode::RunnerResident,
+            "{args:?} must not materialize the invocation cwd"
+        );
+        assert_eq!(
+            contract.workspace_mode_policy,
+            LabWorkspaceModePolicy::RunnerResident,
+            "{args:?} must not snapshot the invocation cwd"
+        );
+        assert!(!contract.routing_policy.default_lab_offload, "{args:?}");
+    }
+
+    let local_source = tempfile::tempdir().expect("local extension source");
+    let local_source = local_source.path().to_str().expect("utf-8 path");
+    let contract = contract_for(&["homeboy", "extension", "refresh", local_source]);
+    assert_eq!(contract.source_path_mode, LabSourcePathMode::CwdOrPathFlag);
+    assert_ne!(
+        contract.workspace_mode_policy,
+        LabWorkspaceModePolicy::RunnerResident,
+        "a local-path refresh still ships its source workspace"
+    );
 }

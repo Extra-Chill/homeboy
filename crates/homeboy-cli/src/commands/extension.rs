@@ -360,6 +360,18 @@ impl ExtensionArgs {
         )
     }
 
+    /// Update/converge, and a refresh from a remote (Git) source, act on the
+    /// runner's installed extension state only. Lab-routing them must not
+    /// snapshot or upload the invocation cwd (#19405). A refresh from an
+    /// existing local path, and dev-run, still need that path shipped.
+    pub(crate) fn acts_on_installed_extension(&self) -> bool {
+        match &self.command {
+            ExtensionCommand::Update { .. } | ExtensionCommand::Converge => true,
+            ExtensionCommand::Refresh { .. } => !self.refreshes_local_source(),
+            _ => false,
+        }
+    }
+
     /// A valid local refresh replaces controller extension state from an
     /// already-present resource. It is not a portable workload unless the
     /// operator explicitly selects Lab.
