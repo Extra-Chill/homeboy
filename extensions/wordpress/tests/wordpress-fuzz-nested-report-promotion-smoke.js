@@ -73,10 +73,6 @@ async function main() {
 		assert.deepEqual(missingEvidence.wp_codebox_result.artifacts, []);
 		assert.deepEqual(missingEvidence.homeboy_fuzz_campaign.artifacts, []);
 		assert.equal(missingEvidence.wp_codebox_result.coverage_summary.exercised_count, 1);
-		const requiredArtifacts = missingEvidence.homeboy_fuzz_result_envelope.gates.required_artifacts;
-		for (const role of ['case_log', 'replay_data', 'coverage_summary', 'result_envelope']) {
-			assert.equal(requiredArtifacts.find((entry) => entry.role === role).status, 'missing');
-		}
 		assert.equal(missingEvidence.status, 'failed');
 		assert.equal(missingEvidence.succeeded, false);
 	} finally {

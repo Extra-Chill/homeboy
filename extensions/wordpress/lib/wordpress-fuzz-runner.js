@@ -880,21 +880,21 @@ function reportedCodeboxArtifactRefs(codeboxResult = {}) {
 }
 
 // The campaign is the only result contract the runner hands off, so it lists
-// every artifact a consumer can resolve: the WP Codebox-reported artifacts plus
-// the Homeboy-required artifacts the runner writes from inline payloads (case
-// log, replay data, coverage, report). Consumers never need a second envelope.
+// every artifact a consumer can resolve: the artifacts nested in the WP Codebox
+// fuzz result plus every top-level artifact, including the ones the runner
+// writes to disk from inline payloads. Entries are deduped by id; when the same
+// id appears more than once, the entry carrying a file path wins so consumers
+// can always locate written artifacts.
 function homeboyFuzzCampaignArtifacts(codeboxResult = {}) {
 	const nestedArtifacts = normalizeArray(codeboxResult?.wordpress_fuzz_result?.artifacts || codeboxResult?.wordpressFuzzResult?.artifacts);
-	const reportedArtifacts = nestedArtifacts.length > 0 ? nestedArtifacts : normalizeArray(codeboxResult?.artifacts);
-	const writtenArtifacts = normalizeArray(codeboxResult?.artifacts).filter((artifact) => objectOrUndefined(artifact) && artifact.path && artifact.payload !== undefined);
+	const topLevelArtifacts = normalizeArray(codeboxResult?.artifacts);
 	const byId = new Map();
-	for (const artifact of [...reportedArtifacts, ...writtenArtifacts].map(homeboyFuzzCampaignArtifact)) {
+	for (const artifact of [...nestedArtifacts, ...topLevelArtifacts].map(homeboyFuzzCampaignArtifact)) {
 		if (!artifact) {
 			continue;
 		}
 		const existing = byId.get(artifact.id);
-		// Keep the first entry, unless only the later one carries a resolvable path.
-		if (!existing || (!existing.artifact && artifact.artifact)) {
+		if (!existing || (!existing.artifact?.path && artifact.artifact?.path)) {
 			byId.set(artifact.id, artifact);
 		}
 	}
@@ -1107,7 +1107,6 @@ function stripUndefined(value) {
 }
 
 module.exports = {
-	HOMEBOY_FUZZ_CAMPAIGN_SCHEMA,
 	WORDPRESS_FUZZ_RUNNER_RESULT_SCHEMA,
 	buildWordPressFuzzRunnerResult,
 	runWordPressFuzzRunnerResult,
