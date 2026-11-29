@@ -135,3 +135,29 @@ fn execution_request_deserializes_without_sampling_contract() {
     assert_eq!(request.sampling.strategy, "all");
     assert!(request.sampling.replay.deterministic);
 }
+
+/// Extensions consume fuzz schema IDs and the contract version from
+/// `extensions/scripts/lib/homeboy-fuzz-contract.json` instead of
+/// re-declaring literals. That file is the serialized `fuzz_core_contract()`;
+/// this test keeps it in lockstep with core. Regenerate it with
+/// `UPDATE_FUZZ_CONTRACT_EXPORT=1 cargo test -p homeboy-fuzz
+/// extension_fuzz_contract_export_matches_core`.
+#[test]
+fn extension_fuzz_contract_export_matches_core() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../extensions/scripts/lib/homeboy-fuzz-contract.json");
+    let expected = serde_json::to_value(fuzz_core_contract()).expect("serialize fuzz contract");
+
+    if std::env::var_os("UPDATE_FUZZ_CONTRACT_EXPORT").is_some() {
+        let rendered = serde_json::to_string_pretty(&expected).expect("render fuzz contract");
+        std::fs::write(&path, format!("{rendered}\n")).expect("write fuzz contract export");
+    }
+
+    let raw = std::fs::read_to_string(&path).expect("read extension fuzz contract export");
+    let exported: serde_json::Value =
+        serde_json::from_str(&raw).expect("parse extension fuzz contract export");
+    assert_eq!(
+        exported, expected,
+        "extensions/scripts/lib/homeboy-fuzz-contract.json drifted from fuzz_core_contract()"
+    );
+}

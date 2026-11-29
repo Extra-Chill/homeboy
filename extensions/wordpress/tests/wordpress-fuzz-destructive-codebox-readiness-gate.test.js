@@ -304,7 +304,6 @@ assert.deepEqual(normalizeWpCodeboxDestructiveReadiness(completeReadiness, {
 	assert.equal(result.wp_codebox_result.metadata.preflight.destructive_readiness.ok, false);
 	assert.equal(result.homeboy_fuzz_campaign.safety_class, 'destructive');
 	assert.equal(result.homeboy_fuzz_campaign.metadata.diagnostics.some((diagnostic) => diagnostic.code === 'wp_codebox_fuzz_missing_destructive_readiness'), true);
-	assert.equal(result.homeboy_fuzz_result_envelope.gates.failures.some((diagnostic) => diagnostic.code === 'wp_codebox_fuzz_missing_destructive_readiness'), true);
 
 	let precomputedDispatchCalls = 0;
 	const blockedPrecomputed = await runWordPressFuzzRunnerResult({

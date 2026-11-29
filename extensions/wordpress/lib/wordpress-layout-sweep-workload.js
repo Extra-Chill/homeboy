@@ -12,6 +12,11 @@ const path = require('node:path');
  */
 const { runWpCodeboxRecipe } = require('./wp-codebox-recipe-helper');
 const { resolveWpCodeboxArtifactPath } = require('./wp-codebox-artifacts');
+const {
+	HOMEBOY_FUZZ_CAMPAIGN_SCHEMA,
+	HOMEBOY_FUZZ_CONTRACT_VERSION,
+	HOMEBOY_FUZZ_FINDING_SCHEMA,
+} = require('../../scripts/lib/homeboy-fuzz-contract.cjs');
 
 // The `wordpress.layout-sweep` command contract this module builds requests
 // against and maps results from. It is documented in Automattic/wp-codebox#2530
@@ -23,9 +28,8 @@ const LAYOUT_SWEEP_COMMAND = 'wordpress.layout-sweep';
 const LAYOUT_SWEEP_SUMMARY_SCHEMA = 'wp-codebox/layout-sweep/v1';
 const LAYOUT_SWEEP_ARTIFACT_PREFIX = 'files/browser/layout-sweep';
 const LAYOUT_SWEEP_WORKLOAD_SCHEMA = 'homeboy/wordpress-layout-sweep-workload/v1';
-const LAYOUT_SWEEP_FINDING_SCHEMA = 'homeboy/fuzz-finding/v1';
+const LAYOUT_SWEEP_FINDING_SCHEMA = HOMEBOY_FUZZ_FINDING_SCHEMA;
 const LAYOUT_SWEEP_OBSERVATION_SCHEMA = 'homeboy/fuzz-observation/v1';
-const HOMEBOY_FUZZ_CAMPAIGN_SCHEMA = 'homeboy/fuzz-campaign/v1';
 
 const DEFAULT_MIN_WIDTH = 320;
 const DEFAULT_MAX_WIDTH = 1920;
@@ -451,7 +455,7 @@ function buildLayoutSweepFuzzCampaign(options = {}) {
 	const result = mapLayoutSweepSummaryToWorkloadResult(options.summary, { workloadId: id });
 	return {
 		schema: HOMEBOY_FUZZ_CAMPAIGN_SCHEMA,
-		version: 1,
+		version: HOMEBOY_FUZZ_CONTRACT_VERSION,
 		id,
 		title: `WordPress layout-sweep campaign ${id}`,
 		safety_class: options.safetyClass || 'read_only',

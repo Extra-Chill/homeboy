@@ -18,6 +18,10 @@ const {
 	buildWordPressFuzzRunnerResult,
 	readWordPressFuzzRunnerEnv,
 } = require('../lib/wordpress-fuzz-runner');
+const {
+	HOMEBOY_FUZZ_CONTRACT_VERSION,
+	HOMEBOY_FUZZ_SCHEMAS,
+} = require('../../scripts/lib/homeboy-fuzz-contract.cjs');
 
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wordpress-fuzz-codebox-contract-'));
 const workloadPath = path.join(tempDir, 'workload.json');
@@ -236,7 +240,10 @@ assert.equal(result.fuzz_runtime_task_result, undefined);
 assert.equal(result.wp_codebox_result.result_schema, 'wp-codebox/fuzz-suite-result/v1');
 assert.equal(result.wp_codebox_result.request_id, 'contract-run');
 assert.equal(result.wp_codebox_result.wordpress_fuzz_result.schema, 'wordpress-fuzz-result/v1');
-assert.equal(result.homeboy_fuzz_campaign.schema, HOMEBOY_FUZZ_CAMPAIGN_SCHEMA);
+assert.equal(HOMEBOY_FUZZ_CAMPAIGN_SCHEMA, HOMEBOY_FUZZ_SCHEMAS.campaign, 'runner campaign schema comes from the shared core contract export');
+assert.equal(result.homeboy_fuzz_campaign.schema, HOMEBOY_FUZZ_SCHEMAS.campaign);
+assert.equal(result.homeboy_fuzz_result_envelope, undefined, 'the campaign is the only fuzz result contract the runner emits');
+assert.equal(result.homeboy_fuzz_campaign.metadata.fuzz_result_envelope, undefined);
 assert.equal(result.homeboy_fuzz_campaign.id, 'contract-run');
 assert.equal(result.homeboy_fuzz_campaign.metadata.status, 'succeeded');
 assert.equal(result.homeboy_fuzz_campaign.metadata.wp_codebox_result_schema, 'wp-codebox/fuzz-suite-result/v1');
@@ -298,7 +305,9 @@ assert.equal(inferred.source, checkoutRoot);
 assert.equal(inferred.sourceSubpath, 'plugins/woocommerce');
 
 const campaign = JSON.parse(fs.readFileSync(resultsPath, 'utf8'));
-assert.equal(campaign.schema, HOMEBOY_FUZZ_CAMPAIGN_SCHEMA);
+assert.equal(campaign.schema, HOMEBOY_FUZZ_SCHEMAS.campaign);
+assert.equal(campaign.version, HOMEBOY_FUZZ_CONTRACT_VERSION);
+assert.equal(campaign.metadata.fuzz_result_envelope, undefined);
 assert.equal(campaign.metadata.wordpress_fuzz_result.id, 'contract-result');
 const requiredArtifacts = campaign.metadata.fuzz_result_envelope.gates.required_artifacts;
 assert.equal(requiredArtifacts.find((entry) => entry.role === 'case_log').status, 'present');
