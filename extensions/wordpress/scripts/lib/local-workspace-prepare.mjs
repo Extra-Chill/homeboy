@@ -9,6 +9,9 @@
  * a no-op when nothing is declared and cheap when the tarball is already
  * installed.
  */
+/**
+ * External dependencies
+ */
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';

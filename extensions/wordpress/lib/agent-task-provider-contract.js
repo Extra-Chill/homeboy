@@ -1,5 +1,8 @@
 'use strict';
 
+/**
+ * Internal dependencies
+ */
 const coreContract = require('./agent-task-provider-contract.generated.json');
 
 const AGENT_TASK_REQUEST_SCHEMA = coreContract.schemas.request;

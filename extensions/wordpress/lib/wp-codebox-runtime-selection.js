@@ -1,5 +1,8 @@
 'use strict';
 
+/**
+ * External dependencies
+ */
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -45,15 +48,18 @@ function selectWpCodeboxRuntime(options = {}) {
   };
   // A configured runtime is an exact pin. An incomplete managed source cache
   // is also a Homeboy-owned prerequisite, not permission to use PATH instead.
-  const selected = configured
-    ? candidates.configured
-    : candidates.packaged.available
-      ? candidates.packaged
-      : updating
-        ? { ...candidates.managed, source: 'managed-updating', available: false }
-      : directoryExists(managedSource, options)
-      ? candidates.managed
-      : [candidates.managed, candidates.path].find((entry) => entry.available) || emptyCandidate('');
+  let selected;
+  if (configured) {
+    selected = candidates.configured;
+  } else if (candidates.packaged.available) {
+    selected = candidates.packaged;
+  } else if (updating) {
+    selected = { ...candidates.managed, source: 'managed-updating', available: false };
+  } else if (directoryExists(managedSource, options)) {
+    selected = candidates.managed;
+  } else {
+    selected = [candidates.managed, candidates.path].find((entry) => entry.available) || emptyCandidate('');
+  }
   return { candidates, selected, updating };
 }
 
@@ -156,9 +162,9 @@ function configuredRuntime(options = {}) {
 }
 
 function configuredRuntimeSource(options = {}, env = process.env, settings = settingsFromEnv(env)) {
-  if (firstValue(options.bin, options.runtimeBin, options.runtime_bin, options.wpCodeboxBin, options.wp_codebox_bin)) return 'explicit';
-  if (firstValue(env.HOMEBOY_WP_CODEBOX_BIN, env.WP_CODEBOX_BIN, env.HOMEBOY_SETTINGS_WP_CODEBOX_BIN)) return 'env';
-  if (firstValue(settings.runtime_bin, settings.wp_codebox_bin, settings.wpCodeboxBin)) return 'settings';
+  if (firstValue(options.bin, options.runtimeBin, options.runtime_bin, options.wpCodeboxBin, options.wp_codebox_bin)) { return 'explicit'; }
+  if (firstValue(env.HOMEBOY_WP_CODEBOX_BIN, env.WP_CODEBOX_BIN, env.HOMEBOY_SETTINGS_WP_CODEBOX_BIN)) { return 'env'; }
+  if (firstValue(settings.runtime_bin, settings.wp_codebox_bin, settings.wpCodeboxBin)) { return 'settings'; }
   return 'manifest-default';
 }
 
@@ -167,7 +173,7 @@ function sameFile(left, right, options = {}) {
     const fileSystem = options.fs || fs;
     const leftStat = fileSystem.statSync(left);
     const rightStat = fileSystem.statSync(right);
-    if (leftStat.dev === rightStat.dev && leftStat.ino === rightStat.ino) return true;
+    if (leftStat.dev === rightStat.dev && leftStat.ino === rightStat.ino) { return true; }
     return fileSystem.realpathSync(left) === fileSystem.realpathSync(right);
   } catch {
     return false;
@@ -176,7 +182,7 @@ function sameFile(left, right, options = {}) {
 
 function packagedWpCodeboxBin(env, options = {}) {
   const component = firstValue(env.HOMEBOY_WP_CODEBOX_RUNTIME_COMPONENT, env.WP_CODEBOX_RUNTIME_COMPONENT);
-  if (!component) return '';
+  if (!component) { return ''; }
   const resolved = path.resolve(expandHome(component, env));
   const candidates = [
     path.resolve(resolved, '..', 'cli', 'dist', 'index.js'),
@@ -196,8 +202,12 @@ function probeWpCodeboxRuntimeDescriptorResult(bin, options = {}, prefixArgs = [
   const result = (options.spawnSync || spawnSync)(invocation.command, [...invocation.args, ...prefixArgs, 'runtime', 'descriptor', '--json'], {
 		encoding: 'utf8', env: options.env || process.env, timeout: options.descriptorTimeoutMs || options.timeoutMs || DEFAULT_DESCRIPTOR_PROBE_TIMEOUT_MS,
   });
-	if (result.error?.code === 'ETIMEDOUT') return { descriptor: null, reason: 'wp_codebox_runtime_descriptor_probe_timed_out' };
-	if (result.error || result.status !== 0) return { descriptor: null, reason: 'wp_codebox_runtime_descriptor_probe_failed' };
+	if (result.error?.code === 'ETIMEDOUT') {
+		return { descriptor: null, reason: 'wp_codebox_runtime_descriptor_probe_timed_out' };
+	}
+	if (result.error || result.status !== 0) {
+		return { descriptor: null, reason: 'wp_codebox_runtime_descriptor_probe_failed' };
+	}
   try {
 		return { descriptor: JSON.parse(result.stdout), reason: '' };
   } catch {
@@ -219,9 +229,9 @@ function managedIdentityMatches(bin, options = {}) {
   } catch {
     return false;
   }
-  if (identity?.schema !== MANAGED_IDENTITY_SCHEMA || !/^[0-9a-f]{40}$/i.test(identity?.source_sha || '') || !/^[0-9a-f]{64}$/i.test(identity?.cli_sha256 || '') || !Array.isArray(identity.required_capabilities) || !identity.required_capabilities.includes(BROWSER_PREVIEW_SCHEMA)) return false;
+  if (identity?.schema !== MANAGED_IDENTITY_SCHEMA || !/^[0-9a-f]{40}$/i.test(identity?.source_sha || '') || !/^[0-9a-f]{64}$/i.test(identity?.cli_sha256 || '') || !Array.isArray(identity.required_capabilities) || !identity.required_capabilities.includes(BROWSER_PREVIEW_SCHEMA)) { return false; }
   const result = (options.spawnSync || spawnSync)('git', ['-C', source, 'rev-parse', 'HEAD'], { encoding: 'utf8', timeout: options.timeoutMs || 5_000 });
-  if (result.status !== 0 || result.stdout.trim() !== identity.source_sha) return false;
+  if (result.status !== 0 || result.stdout.trim() !== identity.source_sha) { return false; }
   try {
     const executable = (options.fs || fs).readFileSync(bin);
     return crypto.createHash('sha256').update(executable).digest('hex') === identity.cli_sha256;
@@ -244,7 +254,7 @@ function emptyCandidate(source) {
 }
 
 function resolveCandidate(value, options) {
-  if (!value) return '';
+  if (!value) { return ''; }
   const candidatePath = expandHome(String(value), options.env || process.env);
   if (!path.isAbsolute(candidatePath) && !candidatePath.includes(path.sep)) {
     return resolvePathCommand(candidatePath, options.env || process.env, options);
@@ -254,14 +264,14 @@ function resolveCandidate(value, options) {
 }
 
 function displayCandidate(value, options) {
-  if (!value) return '';
+  if (!value) { return ''; }
   return path.resolve(expandHome(String(value), options.env || process.env));
 }
 
 function resolvePathCommand(command, env, options) {
   for (const directory of String(env.PATH || '').split(path.delimiter)) {
     const resolved = path.resolve(directory || '.', command);
-    if (executableFile(resolved, options)) return resolved;
+    if (executableFile(resolved, options)) { return resolved; }
   }
   return '';
 }
@@ -269,8 +279,8 @@ function resolvePathCommand(command, env, options) {
 function executableFile(filePath, options = {}) {
   try {
     const fileSystem = options.fs || fs;
-    if (!fileSystem.statSync(filePath).isFile()) return false;
-    if (/\.(?:js|cjs|mjs)$/.test(filePath)) return true;
+    if (!fileSystem.statSync(filePath).isFile()) { return false; }
+    if (/\.(?:js|cjs|mjs)$/.test(filePath)) { return true; }
     fileSystem.accessSync(filePath, fs.constants.X_OK);
     return true;
   } catch {
@@ -299,27 +309,30 @@ function parseVersion(output) {
 function compareVersions(left, right) {
   const leftVersion = semver(left);
   const rightVersion = semver(right);
-  if (!leftVersion || !rightVersion) return 0;
+  if (!leftVersion || !rightVersion) { return 0; }
   const leftParts = leftVersion.core;
   const rightParts = rightVersion.core;
   for (let index = 0; index < 3; index += 1) {
-    if (leftParts[index] !== rightParts[index]) return leftParts[index] - rightParts[index];
+    if (leftParts[index] !== rightParts[index]) { return leftParts[index] - rightParts[index]; }
   }
   if (!leftVersion.prerelease.length || !rightVersion.prerelease.length) {
-    return leftVersion.prerelease.length ? -1 : rightVersion.prerelease.length ? 1 : 0;
+    if (leftVersion.prerelease.length) {
+      return -1;
+    }
+    return rightVersion.prerelease.length ? 1 : 0;
   }
   const length = Math.max(leftVersion.prerelease.length, rightVersion.prerelease.length);
   for (let index = 0; index < length; index += 1) {
     const leftPart = leftVersion.prerelease[index];
     const rightPart = rightVersion.prerelease[index];
-    if (leftPart === undefined) return -1;
-    if (rightPart === undefined) return 1;
-    if (leftPart === rightPart) continue;
+    if (leftPart === undefined) { return -1; }
+    if (rightPart === undefined) { return 1; }
+    if (leftPart === rightPart) { continue; }
     const leftNumeric = /^\d+$/.test(leftPart);
     const rightNumeric = /^\d+$/.test(rightPart);
-    if (leftNumeric && rightNumeric) return Number(leftPart) - Number(rightPart);
-    if (leftNumeric) return -1;
-    if (rightNumeric) return 1;
+    if (leftNumeric && rightNumeric) { return Number(leftPart) - Number(rightPart); }
+    if (leftNumeric) { return -1; }
+    if (rightNumeric) { return 1; }
     return leftPart < rightPart ? -1 : 1;
   }
   return 0;
@@ -327,10 +340,10 @@ function compareVersions(left, right) {
 
 function semver(value) {
   const match = String(value).match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/);
-  if (!match) return null;
+  if (!match) { return null; }
   const core = match.slice(1, 4);
   const prerelease = match[4] ? match[4].split('.') : [];
-  if (!core.every((part) => /^(0|[1-9]\d*)$/.test(part)) || prerelease.some((part) => /^\d+$/.test(part) && !/^(0|[1-9]\d*)$/.test(part))) return null;
+  if (!core.every((part) => /^(0|[1-9]\d*)$/.test(part)) || prerelease.some((part) => /^\d+$/.test(part) && !/^(0|[1-9]\d*)$/.test(part))) { return null; }
   return { core: core.map(Number), prerelease };
 }
 

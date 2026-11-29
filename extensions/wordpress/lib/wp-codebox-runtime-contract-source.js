@@ -1,5 +1,8 @@
 'use strict';
 
+/**
+ * External dependencies
+ */
 const path = require('node:path');
 const { existsSync } = require('node:fs');
 const { fileURLToPath, pathToFileURL } = require('node:url');

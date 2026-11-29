@@ -7,7 +7,6 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { spawn } = require('node:child_process');
 
 /**
  * Internal dependencies
@@ -19,17 +18,7 @@ const {
 	writeHomeboyFuzzArtifactFiles,
 	writeHomeboyFuzzResultsFile,
 } = require('../../lib/wordpress-fuzz-runner');
-const {
-	publicFuzzCliRunnerModeForRequest,
-	wpCodeboxFuzzSuiteAbility,
-	wpCodeboxFuzzSuiteCommand,
-	wpCodeboxRuntimeContractManifest,
-	wpCodeboxWordPressWorkloadRunAbility,
-	wpCodeboxWordPressWorkloadRunCommand,
-} = require('../../lib/wp-codebox-fuzz-run');
-const { publicJsonArgs } = require('../../lib/codebox-client');
 
-const WP_CODEBOX_FUZZ_EXECUTION_SCHEMA = 'homeboy/wp-codebox-fuzz-execution/v1';
 if (require.main === module) {
 	main().catch((error) => {
 		process.stderr.write(`${error.message}\n`);
@@ -95,66 +84,6 @@ async function buildRunnerResult(env) {
 	}
 
 	return dispatchWordPressFuzzRunnerResult({ env });
-}
-
-async function discoverRuntimeContractManifest(command, env = process.env) {
-	const result = await spawnJson(command[0], [...command.slice(1), 'runtime', 'descriptor', '--json'], {
-		cwd: process.cwd(),
-		env,
-	});
-	const manifest = result?.contractManifest || result?.contract_manifest;
-	if (!manifest || typeof manifest !== 'object') {
-		throw new Error('Selected WP Codebox runtime descriptor did not provide a contract manifest.');
-	}
-	return manifest;
-}
-
-function wpCodeboxPublicRuntimeInvocation(request, options = {}) {
-	const runtimeTask = request.schema === WP_CODEBOX_FUZZ_EXECUTION_SCHEMA
-		? { ability: request.ability, input: request.input }
-		: request.executor?.config?.runtime_task || {};
-	const ability = runtimeTask.ability || wpCodeboxFuzzSuiteAbility(options);
-	const command = wpCodeboxCommandFromPublicAbility(ability, options);
-	if (!command) {
-		return null;
-	}
-	return {
-		ability,
-		command,
-		runnerMode: publicFuzzCliRunnerModeForRequest(request),
-		input: {
-			...(runtimeTask.input || {}),
-			metadata: {
-				...(runtimeTask.input?.metadata || {}),
-				runtime_requirements: request.runtime_requirements,
-				homeboy_wp_codebox_fuzz_execution: request,
-			},
-		},
-	};
-}
-
-function wpCodeboxCommandFromPublicAbility(ability, options = {}) {
-	const contracts = wpCodeboxRuntimeContractManifest(options)?.abilities?.wordpressRuntime || {};
-	if (ability === contracts.runFuzzSuite || ability === wpCodeboxFuzzSuiteAbility(options)) {
-		return wpCodeboxFuzzSuiteCommand(options) || '';
-	}
-	if (ability === contracts.runWorkload || ability === wpCodeboxWordPressWorkloadRunAbility(options)) {
-		return wpCodeboxWordPressWorkloadRunCommand(options) || '';
-	}
-	return '';
-}
-
-async function runWpCodeboxPublicRuntimeCommand(command, invocation, tempDir, options = {}) {
-	const inputFile = path.join(tempDir, `${invocation.command}-request.json`);
-	fs.writeFileSync(inputFile, `${JSON.stringify(invocation.input, null, 2)}\n`);
-	return spawnJson(command[0], [...command.slice(1), ...wpCodeboxPublicRuntimeArgs(invocation, inputFile, options)], {
-		cwd: process.cwd(),
-		env: options.env || process.env,
-	});
-}
-
-function wpCodeboxPublicRuntimeArgs(invocation, inputFile, options = {}) {
-	return publicJsonArgs(invocation.command, inputFile, { ...options, runnerMode: invocation.runnerMode });
 }
 
 function resolveWpCodeboxRuntimePath(options = {}) {
@@ -316,119 +245,6 @@ function parseJsonObject(value) {
 	} catch {
 		return null;
 	}
-}
-
-function wpCodeboxInvocationArgs(invocation, inputFile) {
-	return invocation.args.flatMap((arg) => {
-		if (arg === '--input-file={{input_file}}') {
-			return ['--input-file', inputFile];
-		}
-		return [String(arg).replace('{{input_file}}', inputFile)];
-	});
-}
-
-function spawnJson(command, args, options) {
-	return new Promise((resolve, reject) => {
-		const child = spawn(command, args, {
-			cwd: options.cwd,
-			env: options.env,
-			stdio: ['ignore', 'pipe', 'pipe'],
-		});
-		let stdout = '';
-		let stderr = '';
-		child.stdout.setEncoding('utf8');
-		child.stderr.setEncoding('utf8');
-		child.stdout.on('data', (chunk) => { stdout += chunk; });
-		child.stderr.on('data', (chunk) => { stderr += chunk; });
-		child.on('error', reject);
-		child.on('close', (code) => {
-			const parsed = parseJsonOutput(stdout);
-			if (code !== 0) {
-				const details = [stderr.trim(), stdout.trim()].filter(Boolean).join('\n');
-				const message = parsed?.error?.message || details || `${command} exited with ${code}`;
-				const error = new Error(message);
-				error.exitCode = code;
-				error.stderr = stderr;
-				error.stdout = stdout;
-				reject(error);
-				return;
-			}
-			resolve(parsed || { stdout, stderr, status: code });
-		});
-	});
-}
-
-function parseJsonOutput(stdout) {
-	const text = String(stdout || '').trim();
-	if (!text) {
-		return null;
-	}
-	try {
-		return JSON.parse(text);
-	} catch {
-		const start = text.indexOf('{');
-		const end = text.lastIndexOf('}');
-		if (start >= 0 && end > start) {
-			return JSON.parse(text.slice(start, end + 1));
-		}
-		return null;
-	}
-}
-
-function normalizeWpCodeboxAgentTaskOutput(output, request) {
-	const candidates = [
-		output?.json,
-		output?.result,
-		output?.output,
-		output?.agent_task_run_result,
-		output?.agent_runtime?.result,
-		output?.recipe_run?.result,
-		output,
-	];
-
-	for (const candidate of candidates) {
-		const fuzzResult = findFuzzSuiteResult(candidate);
-		if (fuzzResult) {
-			return fuzzResult;
-		}
-	}
-
-	return {
-		schema: 'wp-codebox/fuzz-suite-result/v1',
-		request_id: request.task_id,
-		status: output?.success === false ? 'failed' : 'skipped',
-		diagnostics: [{
-			severity: 'error',
-			code: 'wp_codebox_fuzz_suite_result_missing',
-			message: 'WP Codebox completed without returning a wp-codebox/fuzz-suite-result/v1 envelope.',
-		}],
-		metadata: { output },
-	};
-}
-
-function findFuzzSuiteResult(value) {
-	if (!value || typeof value !== 'object') {
-		return null;
-	}
-	if (value.schema === 'wp-codebox/fuzz-suite-result/v1') {
-		return value;
-	}
-	for (const key of ['result', 'output', 'json', 'raw', 'agent_task_run_result', 'agentTaskRunResult', 'agent_task_result', 'agentTaskResult', 'agent_result', 'agentResult', 'agent_runtime', 'agentRuntime']) {
-		const nested = findFuzzSuiteResult(value[key]);
-		if (nested) {
-			return nested;
-		}
-	}
-	for (const item of Array.isArray(value.executions) ? value.executions : []) {
-		for (const stream of ['stdout', 'stderr']) {
-			const parsed = parseJsonOutput(item?.[stream]);
-			const nested = findFuzzSuiteResult(parsed);
-			if (nested) {
-				return nested;
-			}
-		}
-	}
-	return null;
 }
 
 module.exports = {

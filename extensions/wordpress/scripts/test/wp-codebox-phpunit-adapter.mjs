@@ -82,11 +82,11 @@ const pluginSourceDirectory = subpath ? path.join(root, subpath) : root;
 const PHPUNIT_SUITE_RUNTIMES = ['sandbox', 'host'];
 
 const phpunitSuites = resolvePhpunitSuites(settings);
-const bootstrapMode = settings.wp_codebox_phpunit_bootstrap_mode || 'auto';
-await assertSuiteRuntimesMatchConfigs(phpunitSuites, pluginSourceDirectory, bootstrapMode);
+const configuredBootstrapMode = settings.wp_codebox_phpunit_bootstrap_mode || 'auto';
+await assertSuiteRuntimesMatchConfigs(phpunitSuites, pluginSourceDirectory, configuredBootstrapMode);
 const [defaultSuite] = phpunitSuites;
 let defaultProfile;
-if (!defaultSuite.name && bootstrapMode === 'auto') {
+if (!defaultSuite.name && configuredBootstrapMode === 'auto') {
   defaultProfile = await resolvePhpunitProfile(settings, pluginSourceDirectory, slug, defaultSuite.config);
   if (defaultProfile.environment === 'standalone-php') {
     // A config discovered on disk is optional when PHPUnit is missing. A
@@ -103,8 +103,8 @@ const activeSuite = sandboxSuites[0];
 if (activeSuite) {
   prepareSandboxRunner();
 }
-const directory = await mkdtemp(path.join(tmpdir(), 'homeboy-wp-codebox-phpunit-'));
-const artifacts = process.env.HOMEBOY_WP_CODEBOX_ARTIFACTS_DIR || path.join(directory, 'artifacts');
+const invocationDirectory = await mkdtemp(path.join(tmpdir(), 'homeboy-wp-codebox-phpunit-'));
+const artifacts = process.env.HOMEBOY_WP_CODEBOX_ARTIFACTS_DIR || path.join(invocationDirectory, 'artifacts');
 if (!activeSuite) {
   try {
     if (discoveryOnly) {
@@ -115,7 +115,7 @@ if (!activeSuite) {
       process.exitCode = await runHostSuites(hostSuites);
     }
   } finally {
-    await rm(directory, { recursive: true, force: true });
+    await rm(invocationDirectory, { recursive: true, force: true });
   }
   // Drain output before exiting: Homeboy captures both diagnostics and PHPUnit
   // summaries through pipes.
@@ -129,7 +129,7 @@ if (!activeSuite) {
 // here -- before anything sandbox-related is prepared -- means a component that
 // ships tests just runs, and one that does not fails immediately with a named
 // cause instead of a shape-of-success zero.
-const managedDefaultSuiteMount = await synthesizeManagedDefaultSuite(activeSuite, pluginSourceDirectory, settings, slug, directory);
+const managedDefaultSuiteMount = await synthesizeManagedDefaultSuite(activeSuite, pluginSourceDirectory, settings, slug, invocationDirectory);
 const phpunitProfile = defaultProfile || await resolvePhpunitProfile(settings, pluginSourceDirectory, slug, activeSuite.config);
 const phpunitBootstrap = resolvePhpunitBootstrap(settings, phpunitProfile);
 const topology = await resolveWordPressTopology(settings, pluginSourceDirectory);
@@ -138,8 +138,8 @@ if (!discoveryOnly) {
   requireDatabaseServiceCapability(databaseService);
   runPrepareSteps(settings.wp_codebox_prepare_steps, pluginSourceDirectory);
 }
-const optionsPath = path.join(directory, 'options.json');
-const recipePath = path.join(directory, 'recipe.json');
+const optionsPath = path.join(invocationDirectory, 'options.json');
+const recipePath = path.join(invocationDirectory, 'recipe.json');
 // A named suite carries its name in the artifact directory so each suite's
 // evidence is attributable. An unnamed single suite keeps the original path.
 const runArtifacts = path.join(artifacts, `wp-codebox-phpunit.${process.pid}${activeSuite.name ? `.${activeSuite.name}` : ''}`);
@@ -325,7 +325,7 @@ try {
     }
   }
 } finally {
-  await rm(directory, { recursive: true, force: true });
+  await rm(invocationDirectory, { recursive: true, force: true });
 }
 
 // Execute one additional declared suite in its own sandbox.
@@ -401,7 +401,7 @@ async function resolveHostPhpunit(env, suiteArtifacts) {
       manifest = JSON.parse(await readFile(path.join(directory, 'composer.json'), 'utf8'));
     } catch {
       // Keep supporting an already installed root vendor/bin without a manifest.
-      if (directory !== pluginSourceDirectory) continue;
+      if (directory !== pluginSourceDirectory) { continue; }
     }
     const config = manifest?.config;
     const vendorSetting = env.COMPOSER_VENDOR_DIR || (typeof config?.['vendor-dir'] === 'string' && config['vendor-dir']) || 'vendor';
@@ -420,18 +420,18 @@ async function resolveHostPhpunit(env, suiteArtifacts) {
     }
   }
   for (const { binary } of projects) {
-    if (await isExecutable(binary)) return { binary };
+    if (await isExecutable(binary)) { return { binary }; }
   }
 
   const installFailures = [];
   for (const { directory, manifest, vendorDirectory, binary } of projects) {
-    if (!manifest) continue;
+    if (!manifest) { continue; }
     try { await access(path.join(directory, 'composer.lock')); } catch { continue; }
     try {
       await access(vendorDirectory);
       continue;
     } catch (error) {
-      if (error.code !== 'ENOENT') continue;
+      if (error.code !== 'ENOENT') { continue; }
     }
     const install = spawnSync('composer', ['install', '--no-interaction', '--prefer-dist'], {
       cwd: directory,
@@ -1190,6 +1190,8 @@ function nativeMariaDbDiagnostics(descriptor) {
     } catch {}
     let fuse = 'absent';
     try {
+      // accessSync takes a bitmask of access flags.
+      // eslint-disable-next-line no-bitwise
       accessSync('/dev/fuse', constants.R_OK | constants.W_OK);
       fuse = 'present rw';
     } catch {
@@ -2601,9 +2603,12 @@ async function inferSuiteEnvironment(config, pluginDirectory) {
 
 async function resolvePhpunitProfile(configuration, pluginDirectory, pluginSlug, configOverride) {
   const sandboxRoot = sandboxPluginDirectory(pluginSlug);
-  const configured = typeof configOverride === 'string' && configOverride !== ''
-    ? configOverride
-    : (typeof configuration.wp_codebox_phpunit_config === 'string' ? configuration.wp_codebox_phpunit_config : '');
+  let configured = '';
+  if (typeof configOverride === 'string' && configOverride !== '') {
+    configured = configOverride;
+  } else if (typeof configuration.wp_codebox_phpunit_config === 'string') {
+    configured = configuration.wp_codebox_phpunit_config;
+  }
   let config = configured;
   let hostConfig = '';
   if (configured) {

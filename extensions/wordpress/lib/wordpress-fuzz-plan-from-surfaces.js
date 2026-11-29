@@ -418,7 +418,7 @@ function restArgVariant(name, values, args, metadata = {}) {
 		name,
 		values,
 		arg_names: args.map((arg) => arg.name).filter(Boolean),
-		types: Object.fromEntries(args.map((arg) => [arg.name, restArgTypes(arg)]).filter(([name]) => Boolean(name))),
+		types: Object.fromEntries(args.map((arg) => [arg.name, restArgTypes(arg)]).filter(([argName]) => Boolean(argName))),
 		...metadata,
 	};
 }
@@ -487,13 +487,13 @@ function boundaryValueForRestArg(arg) {
 }
 
 function payloadFamilySupportsRestArg(family, arg) {
-	const types = restArgTypes(arg);
 	if (family === 'empty' || family === 'null' || family === 'repeated') {
 		return true;
 	}
 	if (family === 'enum') {
 		return Array.isArray(arg.enum) && arg.enum.length > 0;
 	}
+	const types = restArgTypes(arg);
 	if (family === 'numeric') {
 		return types.some((type) => ['integer', 'number'].includes(type));
 	}
@@ -507,9 +507,8 @@ function payloadFamilySupportsRestArg(family, arg) {
 }
 
 function payloadFamilyValueForRestArg(family, arg) {
-	const types = restArgTypes(arg);
 	if (family === 'empty') {
-		return types.includes('array') ? [] : (types.includes('object') ? {} : '');
+		return emptyValueForRestArgTypes(restArgTypes(arg));
 	}
 	if (family === 'null') {
 		return null;
@@ -520,9 +519,9 @@ function payloadFamilyValueForRestArg(family, arg) {
 	if (family === 'numeric') {
 		const explicitMax = Number(arg.maximum ?? arg.max ?? arg.max_value ?? arg.maxValue);
 		if (Number.isFinite(explicitMax)) {
-			return types.includes('integer') ? Math.floor(explicitMax) : explicitMax;
+			return restArgTypes(arg).includes('integer') ? Math.floor(explicitMax) : explicitMax;
 		}
-		return types.includes('integer') ? 1 : 1.5;
+		return restArgTypes(arg).includes('integer') ? 1 : 1.5;
 	}
 	if (family === 'boolean') {
 		return false;
@@ -573,12 +572,22 @@ function invalidValueForRestArg(arg) {
 	return { invalid: true };
 }
 
+function emptyValueForRestArgTypes(types) {
+	if (types.includes('array')) {
+		return [];
+	}
+	if (types.includes('object')) {
+		return {};
+	}
+	return '';
+}
+
 function restMutationOptInForSurfaceAction(surface, method, options = {}) {
-	const manifest = normalizeRestMutationOptInManifest(options.rest_mutation_opt_ins || options.restMutationOptIns || options.rest_mutation_opt_in || options.restMutationOptIn);
 	const surfaceOptIn = normalizeRestMutationOptInEntry(surface.rest_mutation_opt_in || surface.restMutationOptIn || surface.mutation_opt_in || surface.mutationOptIn, { surface, method });
 	if (surfaceOptIn) {
 		return surfaceOptIn;
 	}
+	const manifest = normalizeRestMutationOptInManifest(options.rest_mutation_opt_ins || options.restMutationOptIns || options.rest_mutation_opt_in || options.restMutationOptIn);
 	const normalizedMethod = String(method || '').toUpperCase();
 	for (const entry of manifest.entries) {
 		if (entry.allowed === false) {
@@ -595,7 +604,7 @@ function restMutationOptInForSurfaceAction(surface, method, options = {}) {
 }
 
 function normalizeRestMutationOptInManifest(value) {
-	const source = Array.isArray(value) ? value : (isObject(value) ? value : {});
+	const source = Array.isArray(value) || isObject(value) ? value : {};
 	const entries = (Array.isArray(source) ? source : source.entries || source.opt_ins || source.optIns || source.routes || [])
 		.map((entry) => normalizeRestMutationOptInEntry(entry))
 		.filter(Boolean);
@@ -717,7 +726,7 @@ function randomWalkCaseFromSurface(surface, context, options = {}) {
 		actionFamilies,
 		context,
 		startUrl,
-		resetPolicy: resetPolicy,
+		resetPolicy,
 	});
 	return gateWordPressFuzzCaseForRuntimeCapabilities({
 		id: `${surface.id}-${context}-random-walk`,
@@ -1513,6 +1522,8 @@ function deterministicShuffle(items, seed) {
 	return [...items].sort((left, right) => deterministicNumber(`${seed}:${left.id}`) - deterministicNumber(`${seed}:${right.id}`));
 }
 
+// FNV-1a hash: bitwise operations are intentional.
+/* eslint-disable no-bitwise */
 function deterministicNumber(value) {
 	let hash = 2166136261;
 	for (const char of String(value)) {
@@ -1521,6 +1532,7 @@ function deterministicNumber(value) {
 	}
 	return hash >>> 0;
 }
+/* eslint-enable no-bitwise */
 
 function dbTableWritable(surface) {
 	return surface.writable !== false && surface.read_only !== true && surface.readOnly !== true;

@@ -242,8 +242,8 @@ function buildLayoutSweepRecipeStep(declaration) {
  * mounts a component build and demo content), its setup steps run before the
  * `wordpress.layout-sweep` step so `declaration.preview.url` resolves inside
  * the booted candidate.
- * @param {Object} declaration       Layout-sweep workload declaration (raw or normalized).
- * @param {Object} options           Recipe options.
+ * @param {Object} declaration               Layout-sweep workload declaration (raw or normalized).
+ * @param {Object} options                   Recipe options.
  * @param {string} options.artifactDirectory Directory WP Codebox should write artifacts to.
  * @return {Object} `wp-codebox/workspace-recipe/v1` recipe.
  */
@@ -297,8 +297,8 @@ function layoutSweepFindingFingerprint(identity) {
  * to status `suppressed`. `error` findings are mapped like any other finding
  * kind; only the `drag` perf block is diverted to report-only observations
  * (see `mapLayoutSweepPerfToObservations`).
- * @param {Object} summary          `wp-codebox/layout-sweep/v1` summary.
- * @param {Object} [options]        Mapping options.
+ * @param {Object} summary              `wp-codebox/layout-sweep/v1` summary.
+ * @param {Object} [options]            Mapping options.
  * @param {string} [options.workloadId] Workload id recorded on finding metadata.
  * @return {Object[]} `homeboy/fuzz-finding/v1` entries.
  */
@@ -437,10 +437,10 @@ function mapLayoutSweepSummaryToWorkloadResult(summary, options = {}) {
  * Wrap a mapped layout-sweep result in a minimal `homeboy/fuzz-campaign/v1`
  * envelope so `homeboy fuzz compare` can operate on two campaigns from the
  * same workload.
- * @param {Object} options             Campaign options.
- * @param {string} [options.id]        Campaign id. Defaults to the declaration id.
- * @param {Object} options.declaration Layout-sweep workload declaration (raw or normalized).
- * @param {Object} options.summary     `wp-codebox/layout-sweep/v1` summary.
+ * @param {Object} options               Campaign options.
+ * @param {string} [options.id]          Campaign id. Defaults to the declaration id.
+ * @param {Object} options.declaration   Layout-sweep workload declaration (raw or normalized).
+ * @param {Object} options.summary       `wp-codebox/layout-sweep/v1` summary.
  * @param {string} [options.safetyClass] Homeboy fuzz safety class. Defaults to `read_only`.
  * @return {Object} `homeboy/fuzz-campaign/v1` campaign.
  */
