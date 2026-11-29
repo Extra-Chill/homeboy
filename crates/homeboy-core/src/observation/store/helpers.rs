@@ -71,6 +71,22 @@ pub(crate) fn with_run_context_metadata(
     }
     if let Some(lab_offload) = &context.provenance.lab_offload {
         additions.push(("lab_offload".to_string(), lab_offload.clone()));
+    } else if crate::parsed_command_preflight::captured_result().is_some_and(|result| {
+        result.placement.override_authorization.authorized
+            && matches!(
+                result.input.lab_route,
+                crate::parsed_command_preflight::LabRouteIntent::Supported { automatic: true }
+            )
+    }) {
+        additions.push((
+            "lab_offload".to_string(),
+            serde_json::json!({
+                "schema": crate::execution_contract::EXECUTION_CONTRACT.lab_offload.metadata_schema,
+                "source": "explicit",
+                "status": "skipped",
+                "fallback_reason": "placement_local_override",
+            }),
+        ));
     }
     if let Some(preview) = &context.provenance.preview {
         additions.push(("preview".to_string(), preview.clone()));

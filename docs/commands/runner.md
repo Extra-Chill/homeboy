@@ -111,13 +111,23 @@ Commands that are both resource-policy hot and portable for Lab offload (full `l
 - `--runner <id>` always wins.
 - `--require-environment platform=windows,arch=x86_64,execution_kind=vm` filters placement by the runner's observed environment. Fields may be omitted; supplied fields match exactly (including `os_version`). Execution kinds never substitute for one another: a VM cannot satisfy `physical_device`. An unsatisfied requirement returns `runner.environment_mismatch` with the requested environment and each candidate's offer; missing observations cannot match. The selected remote invocation consumes this flag at the controller, so older runners do not need to parse it.
 - Runner inspection exposes `homeboy/runner-environment/v1`; `runner list` and `runner doctor` show platform, architecture, and execution kind. Platform and architecture come from the daemon build target, not controller configuration. Runner settings may declare `execution_kind` (`host`, `vm`, `emulator`, `simulator`, or `physical_device`); the default is `host`. Run execution provenance records both requested and resolved environment when a requirement is supplied. Older daemons without environment observations remain usable for unconstrained placement.
-- `--placement local` keeps a portable hot command local even when a default Lab runner is available, unless a command-specific host policy denies local execution. For benchmarks, `homeboy config set /bench/local_execution '"denied"'` makes local `homeboy bench` execution fail closed until the global config is changed back.
+- `--placement local` keeps a portable hot command local even when a default Lab runner is available. It explicitly overrides `/lab/local_execution` and is recorded as `placement_local_override` on observed runs.
 - `lab.preferred_runner` is used when it names an SSH runner, even if that runner is not connected yet.
 - Without `lab.preferred_runner`, Homeboy auto-selects only when exactly one SSH runner is configured or exactly one SSH runner is already connected.
 - With a preferred or uniquely configured Lab runner, `homeboy bench <component>` routes to Lab directly; `--runner <id>` is only needed to override an ambiguous or non-default runner selection.
 - Local runners are never auto-selected.
-- If the auto-selected runner is disconnected, Homeboy attempts a short bounded `runner connect` before execution. Connection failure prints the reason and falls back to local execution.
+- If the auto-selected runner is disconnected, Homeboy attempts a short bounded `runner connect` before execution. If the attempt fails, local fallback is permitted only if the placement and local execution policies allow it.
 - Explicit `--runner <id>` also attempts to connect a disconnected runner, but connection failure remains a command error instead of falling back silently.
+
+On controllers that should not run heavy workloads, configure the denied command classes in global config:
+
+```sh
+homeboy config set /lab/local_execution '{"denied":["lint","test","bench","fuzz","trace"]}'
+```
+
+A denied portable command requires an eligible Lab runner regardless of controller load. Its build, dependency setup, and gate steps run with it on Lab. If no runner is available, the command fails before local execution and points to `homeboy runner doctor <runner> --repair` and `homeboy runner connect <runner>`. `--placement lab-or-local` does not bypass the denial; use `--placement local` only when local execution is intentional.
+
+The scalar values `"denied"` and `"allowed"` apply to all five classes. Local execution is allowed by default. If `/lab/local_execution` is unset, the legacy `/bench/local_execution` still controls benchmarks. An explicit Lab policy takes precedence even when its denied list does not include `bench`.
 
 Observation metadata records the routing decision under `metadata.lab_offload` when an observed run is created. The stable contract is `schema: "homeboy/lab-offload/v1"`: `source` is `automatic` or `explicit`; `status` is `offloaded`, `skipped`, or `fallback`; successful offloads include `runner_id` plus `remote_workspace`; local fallback records the runner and `fallback_reason`; skipped local execution records why no automatic offload was used, such as `placement_local_override` or `no_default_runner`. The same object also carries `plan_id` and plan-derived phase fields including `sync_mode`, `capability_preflight`, `extension_parity`, and `patch_captured`.
 
