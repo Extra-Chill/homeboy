@@ -1628,9 +1628,10 @@ impl SshClient {
         self.execute_with_stdin(&remote_command, SshStdin::File(local_path))
     }
 
-    pub fn upload_file_private(&self, local_path: &str, remote_path: &str) -> CommandOutput {
+    /// Upload once so the caller can clean up and choose a fresh path before retrying.
+    pub fn upload_file_private_once(&self, local_path: &str, remote_path: &str) -> CommandOutput {
         let remote_command = format!("umask 077; cat > {}", shell::quote_path(remote_path));
-        self.execute_with_stdin(&remote_command, SshStdin::File(local_path))
+        self.execute_once(&remote_command, SshStdin::File(local_path))
     }
 
     pub fn download_file(&self, remote_path: &str, local_path: &str) -> CommandOutput {
