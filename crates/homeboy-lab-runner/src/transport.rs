@@ -135,6 +135,10 @@ impl RunnerFileTransfer {
         })
     }
 
+    pub(crate) fn client(&self) -> &SshClient {
+        &self.client
+    }
+
     pub(crate) fn ensure_directory(&self, remote_dir: &str) -> Result<()> {
         let mkdir = self
             .client
@@ -398,11 +402,6 @@ impl RunnerFileTransfer {
         } else {
             None
         }
-    }
-
-    /// The runner's filesystem is this machine's filesystem.
-    pub(crate) fn shares_local_filesystem(&self) -> bool {
-        self.client.is_local
     }
 
     fn operation_error(&self, operation: &str, remote_path: &str, output: &CommandOutput) -> Error {

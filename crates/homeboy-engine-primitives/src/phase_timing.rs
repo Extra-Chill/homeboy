@@ -102,6 +102,9 @@ pub struct PhaseSpan {
     /// Structured reason why this phase was blocked, if it was a wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocking_reason: Option<String>,
+    /// Run whose work this span waits for, distinct from the span's owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_run_id: Option<String>,
 }
 
 impl PhaseSpan {
@@ -115,6 +118,7 @@ impl PhaseSpan {
             homeboy_version: String::new(),
             usage: None,
             blocking_reason: None,
+            child_run_id: None,
         }
     }
 
@@ -215,6 +219,7 @@ impl PhaseTimer {
             started: Instant::now(),
             usage: Some(super::resource_usage::usage_scope()),
             blocking_reason: None,
+            child_run_id: None,
         }
     }
 
@@ -253,20 +258,10 @@ impl PhaseTimer {
     }
 
     fn record(&mut self, id: impl Into<String>, status: PhaseStatus, duration: Option<Duration>) {
-        self.record_with_usage(id, status, duration, None, None);
+        self.record_span(PhaseSpan::new(id, status, duration), duration);
     }
 
-    fn record_with_usage(
-        &mut self,
-        id: impl Into<String>,
-        status: PhaseStatus,
-        duration: Option<Duration>,
-        usage: Option<ResourceUsage>,
-        blocking_reason: Option<String>,
-    ) {
-        let mut span = PhaseSpan::new(id, status, duration);
-        span.usage = usage;
-        span.blocking_reason = blocking_reason;
+    fn record_span(&mut self, mut span: PhaseSpan, duration: Option<Duration>) {
         span.started_at = (Utc::now()
             - chrono::Duration::from_std(duration.unwrap_or_default()).unwrap_or_default())
         .to_rfc3339_opts(SecondsFormat::Millis, true);
@@ -321,6 +316,7 @@ impl PhaseTimer {
             started: Instant::now(),
             usage: Some(super::resource_usage::usage_scope()),
             blocking_reason: None,
+            child_run_id: None,
         }
     }
 
@@ -363,6 +359,7 @@ pub struct PhaseGuard<'a> {
     id: String,
     started: Instant,
     blocking_reason: Option<String>,
+    child_run_id: Option<String>,
     /// `None` once disarmed.
     usage: Option<super::resource_usage::UsageScope>,
 }
@@ -373,7 +370,12 @@ impl PhaseGuard<'_> {
         self
     }
 
-    fn complete(&mut self, failed: bool) {
+    pub fn with_child_run(mut self, child_run_id: Option<String>) -> Self {
+        self.child_run_id = child_run_id;
+        self
+    }
+
+    pub fn complete(&mut self, failed: bool) {
         let Some(usage) = self.usage.take() else {
             return;
         };
@@ -381,17 +383,20 @@ impl PhaseGuard<'_> {
             GuardTimer::Borrowed(timer) => &mut **timer,
             GuardTimer::Owned(timer) => timer,
         };
-        timer.record_with_usage(
+        let duration = self.started.elapsed();
+        let mut span = PhaseSpan::new(
             std::mem::take(&mut self.id),
             if failed {
                 PhaseStatus::Failed
             } else {
                 PhaseStatus::Ok
             },
-            Some(self.started.elapsed()),
-            usage.finish(),
-            self.blocking_reason.take(),
+            Some(duration),
         );
+        span.usage = usage.finish();
+        span.blocking_reason = self.blocking_reason.take();
+        span.child_run_id = self.child_run_id.take();
+        timer.record_span(span, Some(duration));
     }
 
     /// Drop the guard without recording a span (e.g. the phase was skipped

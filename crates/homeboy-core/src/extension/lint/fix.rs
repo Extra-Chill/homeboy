@@ -84,12 +84,12 @@ pub fn run_lint_fix(request: LintFixRequest) -> homeboy_core::Result<LintFixRun>
     )?;
     ensure_clean_enough_for_write(&request)?;
 
-    let changed_since_files = match request.changed_since.as_deref() {
-        Some(git_ref) => Some(git::get_files_changed_since(
+    let changed_since_files = match (&request.selected_files, request.changed_since.as_deref()) {
+        (None, Some(git_ref)) => Some(git::get_files_changed_since(
             &request.root.to_string_lossy(),
             git_ref,
         )?),
-        None => None,
+        _ => None,
     };
 
     let run_dir = RunDir::create()?;
@@ -313,10 +313,11 @@ fn fix_lint_findings(
 /// uncommitted manual edits makes them hard to tell apart and roll back.
 fn ensure_clean_enough_for_write(request: &LintFixRequest) -> homeboy_core::Result<()> {
     if request.force
-        || request
-            .selected_files
-            .as_ref()
-            .is_some_and(|files| !files.is_empty())
+        || (request.changed_since.is_none()
+            && request
+                .selected_files
+                .as_ref()
+                .is_some_and(|files| !files.is_empty()))
     {
         return Ok(());
     }
