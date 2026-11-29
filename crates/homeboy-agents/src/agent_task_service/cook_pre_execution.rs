@@ -555,6 +555,13 @@ pub(crate) fn recover_recipe_attempt_with_stores(
 
 /// Whether a terminal Cook failure may reserve a successor without replaying
 /// provider work from the failed record.
+pub(super) fn can_replace_pre_execution_attempt(
+    record: &agent_task_lifecycle::AgentTaskRunRecord,
+) -> bool {
+    record.metadata["pre_execution_failure"].is_object()
+        && record.provider_executions_consumed() == 0
+}
+
 pub fn retryable_pre_execution_failure(record: &agent_task_lifecycle::AgentTaskRunRecord) -> bool {
     !record.has_cook_agent_progress()
         && (record.metadata["pre_execution_failure"]["retryable"] == Value::Bool(true)
