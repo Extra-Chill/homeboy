@@ -1,6 +1,7 @@
 //! Conservative regression policy for read-only version cohorts.
+use super::phase_spans::{phase_hotspots_raw, recent_runs, run_version};
 use super::{PhaseHotspotQuery, PhaseHotspots};
-use crate::observation::{ObservationStore, RunListFilter};
+use crate::observation::ObservationStore;
 use homeboy_engine_primitives::metric_comparison::{
     Boundary, CohortStatus, Direction, MetricPolicy, Verdict,
 };
@@ -146,44 +147,30 @@ pub fn compare_phase_hotspots(
     query: &PhaseHotspotQuery,
     thresholds: &RegressionThresholds,
 ) -> crate::Result<PhaseHotspots> {
+    let runs = recent_runs(store, query)?;
     let mut query = query.clone();
     if query.candidate_version.as_deref() == Some("current") {
         query.candidate_version = Some(homeboy_product_identity::product_version().into());
     }
     if query.baseline_version.as_deref() == Some("previous") {
         query.baseline_version = None;
-        let runs = store.list_runs_best_effort(RunListFilter {
-            kind: query.kind.clone(),
-            component_id: query.component.clone(),
-            limit: Some(query.last.clamp(1, 1000) as i64),
-            ..Default::default()
-        })?;
         let candidate = query
             .candidate_version
             .as_deref()
             .and_then(|v| semver::Version::parse(v).ok());
         let mut versions = Vec::new();
-        for run in runs {
-            let mut recorded = vec![run.homeboy_version.unwrap_or_default()];
-            match store.phase_spans(&run.id) {
-                Ok(report) => recorded.extend(report.spans.into_iter().map(|s| s.homeboy_version)),
-                Err(error) => {
-                    crate::log_status!("runs", "skipping malformed phase row {}: {}", run.id, error)
-                }
-            }
-            for version in recorded {
-                // A baseline precedes the candidate when both are semantic versions.
-                let newer = semver::Version::parse(&version)
-                    .ok()
-                    .zip(candidate.clone())
-                    .is_some_and(|(version, candidate)| version >= candidate);
-                if !version.is_empty()
-                    && !newer
-                    && Some(&version) != query.candidate_version.as_ref()
-                    && !versions.contains(&version)
-                {
-                    versions.push(version);
-                }
+        for version in runs.iter().map(run_version) {
+            // A baseline precedes the candidate when both are semantic versions.
+            let newer = semver::Version::parse(version)
+                .ok()
+                .zip(candidate.as_ref())
+                .is_some_and(|(version, candidate)| &version >= candidate);
+            if version != "unknown"
+                && !newer
+                && Some(version) != query.candidate_version.as_deref()
+                && !versions.contains(&version)
+            {
+                versions.push(version);
             }
         }
         versions.sort_by(
@@ -195,8 +182,8 @@ pub fn compare_phase_hotspots(
             },
         );
         for version in versions {
-            query.baseline_version = Some(version);
-            let report = super::phase_spans::phase_hotspots_raw(store, &query)?;
+            query.baseline_version = Some(version.to_owned());
+            let report = phase_hotspots_raw(store, &query, &runs)?;
             if report.phases.iter().any(|p| {
                 p.baseline
                     .as_ref()
@@ -210,7 +197,7 @@ pub fn compare_phase_hotspots(
             query.baseline_version = None;
         }
     }
-    let mut report = super::phase_spans::phase_hotspots_raw(store, &query)?;
+    let mut report = phase_hotspots_raw(store, &query, &runs)?;
     if query.candidate_version.is_some() {
         report.comparison = Some(evaluate(&report, &query, thresholds));
     }

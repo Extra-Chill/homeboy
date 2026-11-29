@@ -238,8 +238,23 @@ With `--from-run <baseline-run-id> --to-run <candidate-run-id>`, `runs compare` 
 ### Version regression checks
 
 ```bash
-homeboy runs hotspots --kind agent-task --baseline-version previous --candidate-version current
+homeboy runs hotspots --kind agent-task --baseline-version previous --candidate-version current --coverage
 ```
+
+`--homeboy-version VERSION` selects one version; `--baseline-version` and
+`--candidate-version` select two for comparison. All sections use the same
+selected runs. Versions come from the stored run, not from individual span
+recorders. `section_cohorts` reports each included section's `run_count` and
+`versions` (run counts keyed by version). Metric sample counts can be lower:
+for example, only published Cooks have submission-to-PR timing, and reliability
+counts one selected attempt per mission.
+
+With `--coverage`, the same cohort also supplies timeline coverage and largest
+gaps. A version-scoped run can use timeline evidence from linked runs of its
+own version, not from other versions. In a comparison, coverage totals and
+per-gate resources include `baseline`, `candidate`, and `delta` where there is
+matching evidence. Deltas are candidate minus baseline; coverage percentage
+deltas are percentage points.
 
 Phase cohorts include `comparison.verdict` (`regressed`, `clean`, or
 `insufficient_samples`) and `regressions[]` with metric names, both values and

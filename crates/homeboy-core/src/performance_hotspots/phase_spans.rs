@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-use crate::observation::{runs_service, ObservationStore, RunListFilter};
+use crate::observation::{runs_service, ObservationStore, RunListFilter, RunRecord};
 use crate::Result;
 use homeboy_engine_primitives::phase_timing::PhaseStatus;
 
@@ -48,6 +48,8 @@ pub struct PhaseHotspot {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PhaseHotspots {
     pub run_ids: Vec<String>,
+    #[serde(skip)]
+    pub run_ids_by_version: BTreeMap<String, Vec<String>>,
     pub runs_with_spans: usize,
     /// Runs lacking spans are not zero-duration samples.
     pub runs_without_spans: usize,
@@ -105,7 +107,7 @@ fn percentiles(mut values: Vec<f64>) -> Option<PhasePercentiles> {
 
 /// Scan at most 1000 recent matching rows. This deliberately does not use
 /// `require_run` (which can hydrate remote evidence). Kind/component filtering
-/// is pushed into the store; version selection uses each span's recorder.
+/// is pushed into the store; all metrics use the selected run's version.
 pub fn phase_hotspots(
     store: &ObservationStore,
     query: &PhaseHotspotQuery,
@@ -113,22 +115,55 @@ pub fn phase_hotspots(
     super::compare_phase_hotspots(store, query, &super::RegressionThresholds::default())
 }
 
-pub(super) fn phase_hotspots_raw(
+pub(super) fn recent_runs(
     store: &ObservationStore,
     query: &PhaseHotspotQuery,
-) -> Result<PhaseHotspots> {
+) -> Result<Vec<RunRecord>> {
     let runs = store.list_runs_best_effort(RunListFilter {
         kind: query.kind.clone(),
         component_id: query.component.clone(),
         limit: Some(query.last.clamp(1, 1000) as i64),
         ..Default::default()
     })?;
-    let runs = runs_service::dedupe_runner_execution_mirrors(runs).canonical;
+    Ok(runs_service::dedupe_runner_execution_mirrors(runs).canonical)
+}
+
+pub fn run_version(run: &RunRecord) -> &str {
+    run.homeboy_version
+        .as_deref()
+        .filter(|v| !v.is_empty())
+        .unwrap_or("unknown")
+}
+
+pub(super) fn phase_hotspots_raw(
+    store: &ObservationStore,
+    query: &PhaseHotspotQuery,
+    runs: &[RunRecord],
+) -> Result<PhaseHotspots> {
+    let runs = runs
+        .iter()
+        .filter(|run| {
+            let version = run_version(run);
+            query
+                .homeboy_version
+                .as_deref()
+                .is_none_or(|v| v == version)
+                && (query.candidate_version.is_none()
+                    || query.baseline_version.as_deref() == Some(version)
+                    || query.candidate_version.as_deref() == Some(version))
+        })
+        .collect::<Vec<_>>();
     let reliability = super::reliability::reliability(store, &runs, query);
     let mut groups: BTreeMap<String, Samples> = BTreeMap::new();
     let mut runs_with_spans = 0;
     let run_ids = runs.iter().map(|run| run.id.clone()).collect::<Vec<_>>();
+    let mut run_ids_by_version = BTreeMap::<_, Vec<_>>::new();
     for run in runs {
+        let version = run_version(run);
+        run_ids_by_version
+            .entry(version.to_owned())
+            .or_default()
+            .push(run.id.clone());
         let report = match store.phase_spans(&run.id) {
             Ok(report) => report,
             Err(error) => {
@@ -139,18 +174,6 @@ pub(super) fn phase_hotspots_raw(
         let mut has_spans = false;
         let mut intervals = Vec::new();
         for span in report.spans {
-            let version = if span.homeboy_version.is_empty() {
-                run.homeboy_version.as_deref().unwrap_or_default()
-            } else {
-                &span.homeboy_version
-            };
-            if query
-                .homeboy_version
-                .as_deref()
-                .is_some_and(|filter| filter != version)
-            {
-                continue;
-            }
             let Ok(started) = chrono::DateTime::parse_from_rfc3339(&span.started_at) else {
                 crate::log_status!(
                     "runs",
@@ -238,6 +261,7 @@ pub(super) fn phase_hotspots_raw(
     Ok(PhaseHotspots {
         runs_without_spans: run_ids.len() - runs_with_spans,
         run_ids,
+        run_ids_by_version,
         runs_with_spans,
         phases,
         reliability,
@@ -299,6 +323,7 @@ mod tests {
                 .start_run(
                     NewRunRecord::builder("agent-task")
                         .component_id("engine")
+                        .homeboy_version(version)
                         .build(),
                 )
                 .unwrap();
