@@ -6432,8 +6432,35 @@ fn lab_pre_execution_retry_preserves_admitted_placement_and_accepts_projected_st
         let options = retryable_pre_provider_cook("cook-lab-retry-placement", 1);
         let recipes = CookRecipeStore::from_current_data_root().unwrap();
         let mut recipe = recipes.load_recipe(&options.identity.cook_id).unwrap();
+        use homeboy_lab_contract::*;
+        let decision = ExecutionPlacementDecision::new(
+            "lab-route-contract",
+            "v1",
+            ExecutionPlacementIdentity {
+                repository: "repo".into(),
+                workspace: "/ws/repo".into(),
+                task: "cook-repo".into(),
+                candidate: None,
+                base: None,
+            },
+            Placement::Auto,
+            ExecutionPlacementRequirement::Either,
+            EffectiveExecutionPlacement::Lab,
+            Some(ExecutionPlacementRunnerSelection {
+                runner_id: "homeboy-lab".into(),
+                source: RunnerSelectionSource::Policy,
+            }),
+            ExecutionPlacementFallback {
+                local_allowed: true,
+                reason: None,
+            },
+            ExecutionPlacementOverrideAuthorization {
+                authorized: false,
+                authority: None,
+            },
+        );
         recipe.promotion_transport["attempt_dispatch"] = serde_json::json!({
-            "kind": "lab", "runner_id": "homeboy-lab"
+            "kind": "lab", "runner_id": "homeboy-lab", "execution_placement_decision": decision,
         });
         recipes.persist_recipe(&recipe).unwrap();
         agent_task_lifecycle::rewrite_record_for_test(&options.identity.initial_run_id, |record| {
@@ -6443,15 +6470,15 @@ fn lab_pre_execution_retry_preserves_admitted_placement_and_accepts_projected_st
             failure["message"] = serde_json::json!(
                 "verified daemon reports 0 active job(s), but typed /jobs exposed 17"
             );
-            record.metadata["execution_placement_decision"] = serde_json::json!({
-                "decision_id": "original-lab-placement",
-                "policy_id": "lab-route-contract", "policy_revision": "v1",
-                "identity": {"repository": "repo", "workspace": "/ws/repo", "task": "cook-repo"},
-                "requested": "Auto", "required": "lab", "selected": "lab",
-                "runner": {"runner_id": "homeboy-lab", "source": "explicit"},
-                "fallback": {"local_allowed": false},
-                "override_authorization": {"authorized": false}
-            });
+            // Simulate a retained attempt written before placement was
+            // inherited with the first lifecycle commit.
+            record.metadata["execution_placement_decision"] =
+                serde_json::json!(ExecutionPlacementDecision::controller_local(
+                    CONTROLLER_LOCAL_SUBMISSION_POLICY_ID,
+                    "v1",
+                    decision.identity.clone(),
+                    Placement::Auto,
+                ));
         })
         .unwrap();
 
@@ -6460,6 +6487,11 @@ fn lab_pre_execution_retry_preserves_admitted_placement_and_accepts_projected_st
             super::super::CookRecoveryStep::Retry
         );
         crate::agent_task_service::retry_admission(&options.identity.initial_run_id).unwrap();
+        let source = agent_task_lifecycle::exact_record(&options.identity.initial_run_id).unwrap();
+        assert_eq!(
+            super::super::cook_recovery_placement_decision(&source),
+            Some(decision.clone())
+        );
         let (recovery, exit) = crate::recovery_action::execute(
             &options.identity.cook_id,
             serde_json::from_value(serde_json::json!({})).unwrap(),
@@ -6472,6 +6504,10 @@ fn lab_pre_execution_retry_preserves_admitted_placement_and_accepts_projected_st
         // placement must not depend on the retry caller's process-local route.
         let store = test_lifecycle_store();
         let reserved = store.read_record(successor).unwrap();
+        assert_eq!(
+            reserved.metadata["execution_placement_decision"],
+            serde_json::json!(decision)
+        );
         assert_eq!(
             reserved.metadata["retry_of"],
             options.identity.initial_run_id

@@ -203,6 +203,8 @@ pub struct CommandNextAction {
     /// human-facing rendering for existing consumers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub action: Option<ExecutableAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement_delta: Option<serde_json::Value>,
 }
 
 impl CommandNextAction {
@@ -212,6 +214,7 @@ impl CommandNextAction {
             command: command.into(),
             kind: None,
             action: None,
+            placement_delta: None,
         }
     }
 
@@ -226,6 +229,7 @@ impl CommandNextAction {
             command: action.render_command(),
             kind: Some(CommandNextActionKind::Repair),
             action: Some(action),
+            placement_delta: None,
         }
     }
 }

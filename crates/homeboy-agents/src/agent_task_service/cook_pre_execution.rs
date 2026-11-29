@@ -12,7 +12,7 @@
 //! helpers around the `run_cook` loop; grouping them out of the loop keeps the
 //! spine focused. This is one of the clusters the recent cook-retry fixes grew.
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::agent_task::AgentTaskExecutor;
 use crate::agent_task_lifecycle::{self, AgentTaskLifecycleStore};
@@ -321,19 +321,20 @@ fn materialize_cook_attempt_with_stores_and_runtime(
         // queued record commit. Publishing it immediately afterward leaves a
         // window where the daemon watchdog sees an ownerless queued Cook and
         // cancels it before controller setup can advance to runner dispatch.
-        let submission_metadata = if plan.metadata.get("cook_progress").is_none() {
-            let mut metadata = serde_json::Map::new();
-            metadata.insert(
+        let mut submission_metadata = serde_json::Map::new();
+        if plan.metadata["execution_placement_decision"].is_null() {
+            let recipe = recipe_store.load_recipe(cook_id)?;
+            extend_inherited_placement(&recipe, &mut submission_metadata);
+        }
+        if plan.metadata.get("cook_progress").is_none() {
+            submission_metadata.insert(
                 "cook_progress".to_string(),
                 serde_json::json!({
                     "phase": "durable_identity",
                     "updated_at": chrono::Utc::now().to_rfc3339(),
                 }),
             );
-            Some(metadata)
-        } else {
-            None
-        };
+        }
         let observation = lifecycle_store.open_observation_initialized()?;
         let submission = observation
             .phase_timer(run_id)
@@ -343,7 +344,7 @@ fn materialize_cook_attempt_with_stores_and_runtime(
                     plan,
                     Some(run_id),
                     execution_runner_id,
-                    submission_metadata,
+                    Some(submission_metadata),
                     admission_status,
                     admit_runtime,
                 )
@@ -444,6 +445,29 @@ pub(crate) fn inherit_recipe_attempt_placement(
         run_id,
         &decision,
     )
+}
+
+pub(super) fn extend_inherited_placement(
+    recipe: &super::AgentTaskCookRecipe,
+    metadata: &mut serde_json::Map<String, Value>,
+) {
+    if let Some(decision) = recipe_attempt_dispatch_placement(recipe) {
+        metadata.insert(
+            "execution_placement_inherited".into(),
+            inherited_placement_evidence(&decision),
+        );
+        metadata.insert("execution_placement_decision".into(), json!(decision));
+    }
+}
+
+pub(crate) fn inherited_placement_evidence(
+    decision: &homeboy_lab_contract::ExecutionPlacementDecision,
+) -> Value {
+    json!({
+        "at": chrono::Utc::now().to_rfc3339(),
+        "source": "cook_recipe_attempt_dispatch",
+        "decision_id": decision.decision_id,
+    })
 }
 
 pub(crate) fn recipe_attempt_dispatch_placement(
@@ -1831,6 +1855,78 @@ mod tests {
                 authority: None,
             },
         )
+    }
+
+    #[test]
+    fn auto_lab_transport_replacement_preserves_placement_before_runner_submission() {
+        use homeboy_lab_contract::{
+            ExecutionPlacementDecision, ExecutionPlacementRequirement, Placement,
+        };
+        let context = homeboy_core::test_support::HermeticTestContext::new();
+        let recipes = CookRecipeStore::new(context.path_roots());
+        let lifecycle = AgentTaskLifecycleStore::new(context.path_roots());
+        let cook_id = "auto-lab-cook";
+        let run_id = "auto-lab-cook-attempt-1-transport-retry";
+        let plan = plan(cook_id, "auto-lab-transport-retry");
+        let prior = lab_required_mission_decision();
+        let decision = ExecutionPlacementDecision::new(
+            prior.policy_id,
+            prior.policy_revision,
+            prior.identity,
+            Placement::Auto,
+            ExecutionPlacementRequirement::Either,
+            prior.selected,
+            prior.runner,
+            homeboy_lab_contract::ExecutionPlacementFallback {
+                local_allowed: true,
+                reason: Some("controller resource pressure".into()),
+            },
+            prior.override_authorization,
+        );
+        let mut recipe = recipe(cook_id, run_id, plan.clone());
+        recipe.promotion_transport["attempt_dispatch"] = json!({
+            "kind": "lab", "runner_id": "homeboy-lab", "execution_placement_decision": decision,
+        });
+        recipes.persist_recipe(&recipe).unwrap();
+        let expected = json!(decision);
+        let seen = |run_id: &str| {
+            let record = lifecycle.read_record(run_id).unwrap();
+            assert_eq!(record.metadata["execution_placement_decision"], expected);
+            assert_eq!(record.provider_executions_consumed(), 0);
+            assert!(record.runner_job_id().is_none());
+        };
+        let result = materialize_cook_attempt_with_stores_and_runtime(
+            &recipes,
+            &lifecycle,
+            cook_id,
+            run_id,
+            &plan,
+            None,
+            None,
+            |run_id| {
+                seen(run_id);
+                Err(Error::new(
+                    homeboy_core::ErrorCode::RunnerLabTransportFailure,
+                    "runner submission failed before PID publication",
+                    Value::Null,
+                ))
+            },
+            |_| Ok(()),
+        );
+        assert!(result.is_err());
+        let local = ExecutionPlacementDecision::controller_local(
+            "cook-placement",
+            "v1",
+            decision.identity.clone(),
+            Placement::Auto,
+        );
+        assert!(
+            !agent_task_lifecycle::normalize_missing_execution_placement_decision_in_store(
+                &lifecycle, run_id, &local,
+            )
+            .unwrap()
+        );
+        seen(run_id);
     }
 
     /// #19181: an attempt or retry of a Cook whose mission requires the Lab
