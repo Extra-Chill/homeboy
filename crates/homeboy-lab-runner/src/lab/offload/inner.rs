@@ -339,7 +339,6 @@ pub(crate) struct LabDispatchExecutionContext<'a> {
     pub(crate) workspace_mapping_metadata: serde_json::Value,
     pub(crate) materialized_workspace: Option<MaterializedWorkspace>,
     pub(crate) remote_output_file: Option<String>,
-    pub(crate) host_telemetry: Option<LabHostTelemetryCapture>,
     pub(crate) admission: Option<DaemonAdmissionReservation>,
     pub(crate) plan: HomeboyPlan,
     pub(crate) messages: Vec<String>,
@@ -575,6 +574,9 @@ pub(crate) fn exec_lab_context(
         )?;
     }
 
+    context.lab_metadata["controller_setup_ms"] =
+        serde_json::json!(context.observation.setup_elapsed_ms());
+    env.extend(crate::lab_env::build_lab_offload_env(&context.lab_metadata));
     let remote_exec_started = std::time::Instant::now();
     let exec_result = exec_with_status_snapshot(
         runner_id,
@@ -887,13 +889,6 @@ pub(crate) fn exec_lab_context(
         "stage.lab.artifact_import",
         artifact_import_started.elapsed(),
     );
-    if let Some(host_telemetry) = context.host_telemetry {
-        let host_telemetry = host_telemetry.finish();
-        eprintln!(
-            "Lab offload host telemetry: {}",
-            host_telemetry.to_metadata()
-        );
-    }
     ensure_lab_offload_streams_not_truncated(
         &exec_output,
         lab_offload_structured_result_available(&exec_output, output_file_content.as_deref()),
@@ -1512,11 +1507,6 @@ pub(crate) fn run_lab_offload_inner(
         .map(std::path::Path::to_path_buf)
         .or(rig_materialization::lab_offload_rig_component_checkout_root(request.normalized_args)?)
         .unwrap_or(lab_offload_source_path(request.normalized_args)?);
-    // Begin best-effort host-level telemetry capture around the offloaded run
-    // boundary (#3258). The opening snapshot of the controller host + watched
-    // source/artifact dir is taken now; the closing snapshot and before/after
-    // delta are produced after the run completes. Capture never fails the run.
-    let host_telemetry = LabHostTelemetryCapture::start(&source_path);
     if let Some(terminal) = terminal_lab_run_evidence(request.normalized_args, &source_path) {
         plan = with_step(
             plan,
@@ -2244,7 +2234,6 @@ pub(crate) fn run_lab_offload_inner(
         "status": synced.workspace_cleanliness,
         "allow_dirty_lab_workspace": request.allow_dirty_lab_workspace,
     });
-    lab_metadata["lab_host_telemetry"] = host_telemetry.before_metadata();
     let secret_env_delta = secret_env_handoff
         .env_delta
         .iter()
@@ -2391,7 +2380,6 @@ pub(crate) fn run_lab_offload_inner(
         workspace_mapping_metadata,
         materialized_workspace: Some(materialized_workspace),
         remote_output_file,
-        host_telemetry: Some(host_telemetry),
         admission: Some(admission),
         plan,
         messages,
@@ -2877,7 +2865,6 @@ mod tests {
             workspace_mapping_metadata: serde_json::json!({}),
             materialized_workspace: None,
             remote_output_file: None,
-            host_telemetry: None,
             admission: None,
             plan: base_lab_plan(None),
             messages: Vec::new(),

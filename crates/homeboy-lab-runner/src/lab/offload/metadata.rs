@@ -407,7 +407,7 @@ pub(crate) fn lab_runner_homeboy_metadata(
         "active_daemon_version": status.session.as_ref().map(|session| session.homeboy_version.clone()),
         "active_daemon_build_identity": status.session.as_ref().and_then(|session| session.homeboy_build_identity.clone()),
         "job_command_binary_version": stale_daemon.map(|warning| warning.job_command_binary_version.clone()),
-        "job_command_binary_build_identity": stale_daemon.and_then(|warning| warning.job_command_binary_build_identity.clone()),
+        "job_command_binary_build_identity": status.configured_job_binary_build_identity.as_deref().or_else(|| stale_daemon.and_then(|warning| warning.job_command_binary_build_identity.as_deref())),
         "stale_daemon_severity": stale_daemon.map(|warning| warning.severity),
         "stale_daemon_refresh_command": primary_remediation_command,
         "stale_daemon": stale_daemon.map(RunnerStaleDaemonWarning::sanitized_for_output),
