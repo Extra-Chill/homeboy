@@ -1590,12 +1590,15 @@ impl RigRunObserver {
             return;
         };
         for (registration_index, artifact) in artifacts.into_iter().enumerate() {
-            let metadata = serde_json::json!({
+            let mut metadata = serde_json::json!({
                 "source": "rig_command_registration",
                 "source_path": artifact.path,
                 "source_type": artifact.artifact_type,
                 "registration_index": registration_index,
             });
+            if let Some(schema) = artifact.schema {
+                metadata["schema"] = serde_json::Value::String(schema);
+            }
             if artifact.artifact_type == "directory" {
                 let _ = self.store.record_directory_artifact_with_metadata(
                     &self.run_id,

@@ -316,7 +316,16 @@ Installs, updates, or removes the rig's desktop app launcher.
 
 ### `artifact`
 
-Registers local command-step evidence with the enclosing rig run.
+Registers local command-step evidence with the enclosing rig run:
+
+```sh
+homeboy rig artifact register --kind <kind> --path <file-or-directory> [--schema <format-id>]
+```
+
+Run this from an observed rig command step. Homeboy collects registrations when
+it completes the run, including failed runs, so leave the registered paths in
+place. The optional `--schema` identifies the artifact's format and appears in
+the rig artifact index and `runs artifacts` metadata.
 
 ### `sources`
 

@@ -322,6 +322,9 @@ enum RigArtifactCommand {
         /// Existing local file or directory to retain.
         #[arg(long)]
         path: std::path::PathBuf,
+        /// Versioned format identifier for the retained artifact.
+        #[arg(long)]
+        schema: Option<String>,
     },
 }
 
@@ -502,10 +505,14 @@ pub fn run(args: RigArgs) -> CmdResult<RigCommandOutput> {
 
 fn artifact(command: RigArtifactCommand) -> CmdResult<RigCommandOutput> {
     match command {
-        RigArtifactCommand::Register { kind, path } => Ok((
+        RigArtifactCommand::Register { kind, path, schema } => Ok((
             RigCommandOutput::ArtifactRegister(RigArtifactRegisterOutput {
                 command: "rig.artifact.register",
-                registration: rig::register_current_run_artifact(&kind, path)?,
+                registration: rig::register_current_run_artifact_with_schema(
+                    &kind,
+                    path,
+                    schema.as_deref(),
+                )?,
             }),
             0,
         )),
