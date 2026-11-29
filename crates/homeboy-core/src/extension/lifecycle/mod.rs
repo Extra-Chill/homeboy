@@ -2124,16 +2124,15 @@ exec '{}' "$@"
                 serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
             manifest["source_url"] = serde_json::json!(url);
             fs::write(manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
-            // Simulate a legacy snapshot without a requested ref. The default
-            // branch stays at A, so recovering the release line matters.
-            fs::remove_file(
-                legacy
-                    .path
-                    .parent()
-                    .unwrap()
-                    .join(".wordpress.source-requested-ref"),
-            )
-            .unwrap();
+            // Refreshing without a revision leaves no requested ref, like a
+            // legacy snapshot. The default branch stays at A, so recovering
+            // the release line matters.
+            assert!(!legacy
+                .path
+                .parent()
+                .unwrap()
+                .join(".wordpress.source-requested-ref")
+                .exists());
             write_extension_fixture_with_version(&source, "wordpress", "1.1.0");
             assert!(commit_all(&source, "next release"));
             assert!(run_git(&source, &["tag", "wordpress-v1.1.0"]));
