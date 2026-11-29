@@ -22,7 +22,7 @@ use super::{
 };
 use homeboy_extension_contract::ExtensionManifest;
 
-const ROOT_MANIFEST: &str = "homeboy-extension-root.json";
+pub(super) const ROOT_MANIFEST: &str = "homeboy-extension-root.json";
 const INSTALLED_ROOT_MANIFEST: &str = ".homeboy-extension-root.json";
 
 fn shared_assets_for_manifest(manifest_path: &Path) -> Vec<String> {
@@ -78,33 +78,6 @@ pub(crate) fn shared_assets_for_extension_source(source: &Path) -> Vec<(String, 
                 .map(|asset_source| (path, asset_source))
         })
         .collect()
-}
-
-pub(super) fn install_configured_extension(
-    source: &str,
-    extension_id: &str,
-    revision: Option<&str>,
-) -> Result<InstallResult> {
-    if super::is_git_url(source) {
-        return super::install_with_revision(source, Some(extension_id), revision);
-    }
-
-    let source_path = Path::new(source);
-    let candidate = source_path
-        .join(extension_id)
-        .join(format!("{}.json", extension_id));
-
-    if candidate.exists() {
-        let extension_path = source_path.join(extension_id);
-        return install_from_path(
-            &extension_path.to_string_lossy(),
-            Some(extension_id),
-            Some(source_path),
-            revision,
-        );
-    }
-
-    super::install_with_revision(source, Some(extension_id), revision)
 }
 
 /// Install a extension by cloning from a git repository URL.
@@ -205,15 +178,9 @@ pub(crate) fn resolve_cloned_extension(
         return Ok(extension_id.to_string());
     }
 
-    // Check the direct-child layout before considering declared roots.
-    let mut roots = vec![temp_dir.to_path_buf()];
-    roots.extend(nested_extension_roots(temp_dir));
-    for source_root in roots {
+    if let Some(source_root) = extension_parent_root(temp_dir, extension_id) {
         let subdir = source_root.join(extension_id);
-        let manifest_in_subdir = subdir.join(format!("{}.json", extension_id));
-        if !manifest_in_subdir.is_file() {
-            continue;
-        }
+        let manifest_in_subdir = manifest_path_for_extension(&subdir, extension_id);
         // Validate the manifest is parseable before moving.
         let content = local_files::local().read(&manifest_in_subdir)?;
         let _manifest: ExtensionManifest = from_str(&content)?;
@@ -560,24 +527,70 @@ fn symlink_shared_asset(source: &Path, target: &Path, shared_dir: &str) -> Resul
 /// Linked installs symlink declared shared trees to their live source so edits
 /// in the source worktree take effect immediately, enabling rapid local
 /// iteration without a reinstall or release.
-pub(crate) fn install_linked_shared_assets(
-    source: &Path,
-    extension_dir: &Path,
-    source_root: Option<&Path>,
-) -> Result<()> {
-    if let Some(source_root) = source_root {
-        return install_shared_assets_from_root(
-            source_root,
-            extension_dir,
-            SharedAssetMode::Symlink,
-            None,
-        );
-    }
-
+pub(crate) fn install_linked_shared_assets(source: &Path, extension_dir: &Path) -> Result<()> {
     if let Some(parent) = source.parent() {
         install_shared_assets_from_root(parent, extension_dir, SharedAssetMode::Symlink, None)?;
     }
     Ok(())
+}
+
+fn extension_parent_root(source: &Path, id: &str) -> Option<PathBuf> {
+    let matches = |root: &Path| manifest_path_for_extension(&root.join(id), id).is_file();
+    if matches(source) {
+        return Some(source.to_path_buf());
+    }
+    nested_extension_roots(source)
+        .into_iter()
+        .find(|root| matches(root))
+}
+
+pub(super) fn local_source_directory(source: &str) -> Result<PathBuf> {
+    let path = homeboy_core::expand_tilde_path(source);
+    path.canonicalize()
+        .ok()
+        .filter(|path| path.is_dir())
+        .ok_or_else(|| {
+            Error::validation_invalid_argument(
+                "source",
+                format!("Local source directory is unavailable: {}", path.display()),
+                Some(source.to_owned()),
+                None,
+            )
+        })
+}
+
+pub(super) fn local_extension_id(
+    source: &str,
+    directory: &Path,
+    id_override: Option<&str>,
+) -> Result<String> {
+    match id_override {
+        Some(id) => slugify_id(id),
+        None => directory
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(slugify_id)
+            .unwrap_or_else(|| derive_id_from_url(source)),
+    }
+}
+
+/// Resolve the manifest directory for local install, replacement, and refresh.
+pub(super) fn resolve_local_extension(source: &Path, id: &str) -> Result<PathBuf> {
+    if manifest_path_for_extension(source, id).is_file() {
+        return Ok(source.to_path_buf());
+    }
+    if let Some(root) = extension_parent_root(source, id) {
+        return Ok(root.join(id));
+    }
+    Err(Error::validation_invalid_argument(
+        "source",
+        format!(
+            "No {id}.json found at {} or under an extension root",
+            source.display()
+        ),
+        Some(source.to_string_lossy().into_owned()),
+        None,
+    ))
 }
 
 /// Scan a cloned repo for subdirectories that contain a matching manifest file.
@@ -687,77 +700,17 @@ pub(super) fn resolved_local_source_revision(
 pub(super) fn install_from_path(
     source_path: &str,
     id_override: Option<&str>,
-    source_root: Option<&Path>,
     revision: Option<&str>,
 ) -> Result<InstallResult> {
-    let source = Path::new(source_path);
-
-    // Resolve to absolute path
-    let source = if source.is_absolute() {
-        source.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|e| Error::internal_io(e.to_string(), Some("get current dir".to_string())))?
-            .join(source)
-    };
-
-    if !source.exists() {
-        return Err(Error::validation_invalid_argument(
-            "source",
-            format!("Path does not exist: {}", source.display()),
-            Some(source_path.to_string()),
-            None,
-        ));
-    }
-
-    // Derive extension ID from directory name or override
-    let dir_name = source.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
-        Error::validation_invalid_argument(
-            "source",
-            "Could not determine directory name",
-            Some(source_path.to_string()),
-            None,
-        )
-    })?;
-
-    let extension_id = match id_override {
-        Some(id) => slugify_id(id)?,
-        None => slugify_id(dir_name)?,
-    };
+    let source = local_source_directory(source_path)?;
+    let extension_id = local_extension_id(source_path, &source, id_override)?;
 
     // Check cross-entity name collision before checking extension-specific existence
     config::check_id_collision(&extension_id, "extension")?;
 
-    let manifest_path = manifest_path_for_extension(&source, &extension_id);
-    if !manifest_path.exists() {
-        if id_override.is_some() {
-            let mut roots = vec![source.clone()];
-            roots.extend(nested_extension_roots(&source));
-            for root in roots {
-                let monorepo_extension = root.join(&extension_id);
-                let monorepo_manifest =
-                    manifest_path_for_extension(&monorepo_extension, &extension_id);
-                if monorepo_manifest.is_file() {
-                    return install_from_path(
-                        &monorepo_extension.to_string_lossy(),
-                        Some(&extension_id),
-                        Some(&root),
-                        revision,
-                    );
-                }
-            }
-        }
-
-        return Err(Error::validation_invalid_argument(
-            "source",
-            format!("No {}.json found at {}", extension_id, source.display()),
-            Some(source_path.to_string()),
-            None,
-        ));
-    }
-
-    // Validate manifest is parseable
-    let manifest_content = local_files::local().read(&manifest_path)?;
+    let source = resolve_local_extension(&source, &extension_id)?;
+    let manifest_content =
+        local_files::local().read(&manifest_path_for_extension(&source, &extension_id))?;
     let _manifest: ExtensionManifest = from_str(&manifest_content)?;
 
     let extension_dir = paths::extension(&extension_id)?;
@@ -776,7 +729,7 @@ pub(super) fn install_from_path(
 
     local_files::ensure_app_dirs()?;
 
-    install_linked_shared_assets(&source, &extension_dir, source_root)?;
+    install_linked_shared_assets(&source, &extension_dir)?;
 
     // Create symlink
     #[cfg(unix)]

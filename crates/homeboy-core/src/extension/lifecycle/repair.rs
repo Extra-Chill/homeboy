@@ -311,14 +311,13 @@ fn replace_from_path(
     require_existing_link: bool,
     requested_revision: Option<&str>,
 ) -> Result<ReplaceResult> {
-    let mut source = resolve_local_source(source_path)?;
-    let extension_id = local_extension_id(&source, source_path, id_override)?;
+    let source = super::install_sources::local_source_directory(source_path)?;
+    let extension_id =
+        super::install_sources::local_extension_id(source_path, &source, id_override)?;
     config::check_id_collision(&extension_id, "extension")?;
-    let source_root = resolve_local_monorepo_extension(&source, &extension_id).inspect(|root| {
-        let extension_source = root.join(&extension_id);
-        source = extension_source;
-    });
-    validate_local_extension_source(&source, source_path, &extension_id)?;
+    let source = super::install_sources::resolve_local_extension(&source, &extension_id)?;
+    let manifest_path = super::manifest_path_for_extension(&source, &extension_id);
+    let _manifest: ExtensionManifest = from_str(&local_files::local().read(&manifest_path)?)?;
 
     let extension_dir = paths::extension(&extension_id)?;
     if !path_exists_or_symlink(&extension_dir) {
@@ -337,7 +336,7 @@ fn replace_from_path(
     }
 
     local_files::ensure_app_dirs()?;
-    install_linked_shared_assets(&source, &extension_dir, source_root.as_deref())?;
+    install_linked_shared_assets(&source, &extension_dir)?;
 
     let old_path = installed_source_path(&extension_dir);
     let source_revision =
@@ -382,83 +381,6 @@ fn replace_from_path(
         linked: true,
         source_revision,
     })
-}
-
-fn resolve_local_monorepo_extension(source: &Path, extension_id: &str) -> Option<PathBuf> {
-    let direct_manifest = source.join(format!("{}.json", extension_id));
-    if direct_manifest.exists() {
-        return None;
-    }
-
-    let nested_source = source.join(extension_id);
-    let nested_manifest = nested_source.join(format!("{}.json", extension_id));
-    if nested_manifest.exists() {
-        return Some(source.to_path_buf());
-    }
-
-    None
-}
-
-fn resolve_local_source(source_path: &str) -> Result<PathBuf> {
-    let source = Path::new(source_path);
-    let source = if source.is_absolute() {
-        source.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|e| Error::internal_io(e.to_string(), Some("get current dir".to_string())))?
-            .join(source)
-    };
-
-    if !source.exists() {
-        return Err(Error::validation_invalid_argument(
-            "source",
-            format!("Path does not exist: {}", source.display()),
-            Some(source_path.to_string()),
-            None,
-        ));
-    }
-
-    Ok(source)
-}
-
-fn local_extension_id(
-    source: &Path,
-    source_path: &str,
-    id_override: Option<&str>,
-) -> Result<String> {
-    let dir_name = source.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
-        Error::validation_invalid_argument(
-            "source",
-            "Could not determine directory name",
-            Some(source_path.to_string()),
-            None,
-        )
-    })?;
-
-    match id_override {
-        Some(id) => slugify_id(id),
-        None => slugify_id(dir_name),
-    }
-}
-
-fn validate_local_extension_source(
-    source: &Path,
-    source_path: &str,
-    extension_id: &str,
-) -> Result<()> {
-    let manifest_path = source.join(format!("{}.json", extension_id));
-    if !manifest_path.exists() {
-        return Err(Error::validation_invalid_argument(
-            "source",
-            format!("No {}.json found at {}", extension_id, source.display()),
-            Some(source_path.to_string()),
-            None,
-        ));
-    }
-
-    let manifest_content = local_files::local().read(&manifest_path)?;
-    let _manifest: ExtensionManifest = from_str(&manifest_content)?;
-    Ok(())
 }
 
 fn create_symlink(source: &Path, target: &Path) -> Result<()> {

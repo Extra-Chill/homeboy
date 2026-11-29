@@ -13,6 +13,9 @@ use homeboy_core::error::ExecutableAction;
 use homeboy_core::extension::catalog::{
     broken_extension_link_repair_actions, is_extension_linked, load_extension,
 };
+use homeboy_core::extension::lifecycle::{
+    managed_snapshot_path, read_source_url, recorded_local_source,
+};
 use homeboy_core::extension::readiness::{
     extension_ready_status_with, ExtensionReadinessMode, ExtensionReadinessState,
 };
@@ -122,12 +125,11 @@ enum ExtensionCommand {
         #[arg(long)]
         replace: bool,
     },
-    /// Refresh an extension: uninstall any existing install, then reinstall
+    /// Refresh an extension from its recorded source or an explicit source
     ///
-    /// Idempotent core-owned replacement for CI's hardcoded uninstall/install
-    /// sequence. Safe to re-run; a missing prior install is not an error.
+    /// A local source is snapshotted so the installation survives workspace cleanup.
     Refresh {
-        /// Git URL or local path to extension directory
+        /// Installed extension ID, Git URL, or local source path
         source: String,
         /// Override extension id
         #[arg(long)]
@@ -910,7 +912,10 @@ fn extension_inventory_entry(
         readiness_cache_age_seconds: readiness.cache_age_seconds,
         readiness_timeout_ms: readiness.timeout_ms,
         readiness_follow_up_command: readiness.follow_up_command,
-        linked: is_extension_linked(&manifest.id),
+        linked: manifest
+            .extension_path
+            .as_deref()
+            .is_some_and(is_live_extension_link),
         path: manifest.extension_path.clone().unwrap_or_default(),
         manifest_path: None,
         error: None,
@@ -1153,34 +1158,47 @@ fn parse_runner_diff_installed(stdout: &str) -> homeboy::core::Result<Vec<Instal
 }
 
 fn installed_extension_diff(summary: ExtensionInventoryEntry) -> InstalledExtensionDiff {
-    let checkout_head_revision = git::head_sha(Path::new(&summary.path));
+    let path = Path::new(&summary.path);
+    let snapshot = managed_snapshot_path(path).is_some();
     let manifest_path = manifest_path_for_summary(&summary);
-    let source_url = read_source_url_metadata(&summary.path);
-    let source_path = source_url.as_deref().and_then(local_source_path);
+    let (source_url, source_path) = if summary.path.is_empty() {
+        (None, None)
+    } else {
+        (read_source_url(path), recorded_local_source(path))
+    };
+    let linked = summary.linked && !snapshot;
+    let checkout_head_revision = if linked || (!snapshot && source_path.is_none()) {
+        git::head_sha(path)
+    } else {
+        source_path.as_deref().and_then(git::head_sha)
+    };
     let has_setup = summary.has_setup.unwrap_or(false);
     let status = installed_extension_diff_status(
         summary.ready,
         summary.source_revision.as_deref(),
         checkout_head_revision.as_deref(),
+        snapshot,
     );
-    let next_command = installed_extension_diff_next_command(&summary, &status);
+    let next_command = installed_extension_diff_next_command(
+        &summary,
+        &status,
+        linked || snapshot || source_path.is_some(),
+    );
 
     InstalledExtensionDiff {
         extension_id: summary.id,
         version: summary.version,
         path: summary.path,
         manifest_path,
-        linked: summary.linked,
-        copied: !summary.linked,
+        linked,
+        copied: !linked,
         ready: summary.ready,
         ready_reason: summary.ready_reason,
         ready_detail: summary.ready_detail,
         source_url_available: source_url.is_some(),
-        source_path_available: source_path
-            .as_ref()
-            .is_some_and(|path| Path::new(path).exists()),
+        source_path_available: source_path.as_deref().is_some_and(Path::is_dir),
         source_url,
-        source_path,
+        source_path: source_path.map(|path| path.to_string_lossy().into_owned()),
         has_setup,
         setup_status: if summary.ready == Some(true) {
             "ready".to_string()
@@ -1206,31 +1224,6 @@ fn manifest_path_for_summary(summary: &ExtensionInventoryEntry) -> String {
         .to_string()
 }
 
-fn read_source_url_metadata(path: &str) -> Option<String> {
-    if path.is_empty() {
-        return None;
-    }
-    homeboy_core::extension::lifecycle::read_source_url(Path::new(path))
-}
-
-fn local_source_path(source: &str) -> Option<String> {
-    if looks_like_remote_source(source) {
-        return None;
-    }
-    Some(
-        homeboy::core::expand_tilde_path(source)
-            .to_string_lossy()
-            .into_owned(),
-    )
-}
-
-fn looks_like_remote_source(source: &str) -> bool {
-    let lower = source.to_ascii_lowercase();
-    lower.contains("://")
-        || lower.starts_with("git@")
-        || source.contains('@') && source.contains(':')
-}
-
 fn runner_diff_diagnostic_tail(stderr: &str, stdout: &str) -> String {
     let output = if stderr.trim().is_empty() {
         stdout
@@ -1254,7 +1247,15 @@ fn installed_extension_diff_status(
     ready: Option<bool>,
     installed_revision: Option<&str>,
     checkout_revision: Option<&str>,
+    snapshot: bool,
 ) -> String {
+    if snapshot {
+        match (installed_revision, checkout_revision) {
+            (Some(installed), Some(source)) if installed != source => return "stale".to_string(),
+            (_, None) => return "snapshot".to_string(),
+            _ => {}
+        }
+    }
     if ready == Some(false) {
         return "unready".to_string();
     }
@@ -1272,18 +1273,22 @@ fn installed_extension_diff_status(
 fn installed_extension_diff_next_command(
     summary: &ExtensionInventoryEntry,
     status: &str,
+    refresh_from_source: bool,
 ) -> String {
     match status {
+        "snapshot" | "stale" if refresh_from_source => {
+            format!("homeboy extension refresh {}", shell_arg(&summary.id))
+        }
         "current" => format!("homeboy extension show {}", shell_arg(&summary.id)),
-        "stale" if summary.linked => format!(
-            "homeboy extension relink {} {}",
-            shell_arg(&summary.id),
-            shell_arg(&summary.path)
-        ),
         "stale" => format!("homeboy extension update {}", shell_arg(&summary.id)),
         "unready" => format!("homeboy extension setup {}", shell_arg(&summary.id)),
         _ => format!("homeboy extension show {}", shell_arg(&summary.id)),
     }
+}
+
+fn is_live_extension_link(path: &str) -> bool {
+    let path = Path::new(path);
+    path.is_symlink() && managed_snapshot_path(path).is_none()
 }
 
 fn show_extension(
@@ -1292,7 +1297,10 @@ fn show_extension(
 ) -> CmdResult<ExtensionOutput> {
     let extension = load_extension(extension_id)?;
     let ready_status = extension_ready_status_with(&extension, readiness);
-    let linked = is_extension_linked(&extension.id);
+    let linked = extension
+        .extension_path
+        .as_deref()
+        .is_some_and(is_live_extension_link);
 
     let has_setup = extension
         .runtime()
@@ -1526,7 +1534,7 @@ fn refresh_extension(
     revision: Option<&str>,
 ) -> CmdResult<ExtensionOutput> {
     let result = homeboy_core::extension::lifecycle::refresh(source, id, revision)?;
-    let linked = is_extension_linked(&result.extension_id);
+    let linked = is_live_extension_link(&result.path.to_string_lossy());
 
     Ok((
         ExtensionOutput::Refresh {
@@ -2707,23 +2715,23 @@ mod tests {
     #[test]
     fn installed_extension_diff_status_reports_stale_current_and_unknown() {
         assert_eq!(
-            installed_extension_diff_status(Some(true), Some("abc1234"), Some("abc1234")),
+            installed_extension_diff_status(Some(true), Some("abc1234"), Some("abc1234"), false),
             "current"
         );
         assert_eq!(
-            installed_extension_diff_status(Some(true), Some("abc1234"), Some("def5678")),
+            installed_extension_diff_status(Some(true), Some("abc1234"), Some("def5678"), false),
             "stale"
         );
         assert_eq!(
-            installed_extension_diff_status(Some(true), Some("abc1234"), None),
+            installed_extension_diff_status(Some(true), Some("abc1234"), None, false),
             "current"
         );
         assert_eq!(
-            installed_extension_diff_status(Some(false), Some("abc1234"), Some("abc1234")),
+            installed_extension_diff_status(Some(false), Some("abc1234"), Some("abc1234"), false),
             "unready"
         );
         assert_eq!(
-            installed_extension_diff_status(None, Some("abc1234"), Some("abc1234")),
+            installed_extension_diff_status(None, Some("abc1234"), Some("abc1234"), false),
             "unknown"
         );
     }
@@ -2771,6 +2779,113 @@ mod tests {
     }
 
     #[test]
+    fn installed_extension_diff_reports_local_snapshot_drift_until_refresh_by_id() {
+        with_isolated_home(|home| {
+            let repo = home.path().join("extensions checkout");
+            let root = repo.join("agent-runtimes");
+            let source = root.join("demo");
+            fs::create_dir_all(&source).expect("extension directory");
+            fs::write(root.join("homeboy-extension-root.json"), "{}").expect("declared root");
+            let write_version = |version: &str| {
+                fs::write(
+                    source.join("demo.json"),
+                    format!(r#"{{"name":"Demo","version":"{version}"}}"#),
+                )
+                .expect("extension manifest");
+                assert!(git(&repo, &["add", "."]));
+                assert!(git(
+                    &repo,
+                    &[
+                        "-c",
+                        "user.email=test@example.com",
+                        "-c",
+                        "user.name=Test",
+                        "commit",
+                        "--quiet",
+                        "-m",
+                        version
+                    ]
+                ));
+            };
+            assert!(git(&repo, &["init", "--quiet"]));
+            write_version("1.0.0");
+            let source_arg = repo.to_string_lossy();
+            let (first, _) = run(ExtensionArgs {
+                command: ExtensionCommand::Refresh {
+                    source: source_arg.into_owned(),
+                    id: Some("demo".to_owned()),
+                    revision: None,
+                },
+            })
+            .expect("refresh from nested declared root");
+            let ExtensionOutput::Refresh {
+                linked,
+                source: recorded,
+                ..
+            } = first
+            else {
+                panic!("expected refresh output")
+            };
+            assert!(!linked);
+            assert_eq!(
+                Path::new(&recorded).canonicalize().unwrap(),
+                repo.canonicalize().unwrap()
+            );
+
+            let diff = || {
+                let (output, _) = run(ExtensionArgs {
+                    command: ExtensionCommand::DiffInstalled {
+                        extension_id: Some("demo".to_owned()),
+                        runner: None,
+                    },
+                })
+                .expect("diff installed");
+                let ExtensionOutput::DiffInstalled { mut extensions, .. } = output else {
+                    panic!("expected diff output")
+                };
+                extensions.pop().expect("installed extension")
+            };
+            let initial = diff();
+            assert_eq!(initial.status, "current");
+            assert!(initial.copied && !initial.linked);
+            write_version("2.0.0");
+            let stale = diff();
+            assert_eq!(stale.status, "stale");
+            assert_eq!(stale.version, "1.0.0");
+            assert_eq!(
+                stale.installed_source_revision,
+                initial.installed_source_revision
+            );
+            assert_ne!(
+                stale.checkout_head_revision,
+                stale.installed_source_revision
+            );
+            assert_eq!(stale.next_command, "homeboy extension refresh demo");
+
+            run(ExtensionArgs {
+                command: ExtensionCommand::Refresh {
+                    source: "demo".to_owned(),
+                    id: None,
+                    revision: None,
+                },
+            })
+            .expect("refresh by installed id");
+            let refreshed = diff();
+            assert_eq!(refreshed.status, "current");
+            assert_eq!(refreshed.version, "2.0.0");
+            assert_eq!(
+                refreshed.installed_source_revision,
+                stale.checkout_head_revision
+            );
+
+            fs::remove_dir_all(repo).expect("remove original checkout");
+            let unavailable = diff();
+            assert_eq!(unavailable.status, "snapshot");
+            assert!(!unavailable.source_path_available);
+        });
+    }
+
+    #[test]
     fn installed_extension_diff_next_command_guides_stale_local_iteration() {
         let mut summary = ExtensionInventoryEntry {
             id: "rust".to_string(),
@@ -2805,18 +2920,18 @@ mod tests {
         };
 
         assert_eq!(
-            installed_extension_diff_next_command(&summary, "stale"),
-            "homeboy extension relink rust /tmp/homeboy-extensions/rust"
+            installed_extension_diff_next_command(&summary, "stale", true),
+            "homeboy extension refresh rust"
         );
 
         summary.linked = false;
         assert_eq!(
-            installed_extension_diff_next_command(&summary, "stale"),
+            installed_extension_diff_next_command(&summary, "stale", false),
             "homeboy extension update rust"
         );
 
         assert_eq!(
-            installed_extension_diff_next_command(&summary, "unready"),
+            installed_extension_diff_next_command(&summary, "unready", false),
             "homeboy extension setup rust"
         );
     }
