@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.508.1] - 2026-11-29
+
+### Fixed
+- preserve Lab preflight readiness and failure evidence
+- hydrate changed-since comparison checkouts
+
 ## [0.508.0] - 2026-11-29
 
 ### Added
