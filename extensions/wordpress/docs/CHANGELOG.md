@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [3.57.6] - 2026-11-29
+
+### Fixed
+- isolate test harnesses from release PHPStan analysis
+
 ## [3.57.5] - 2026-11-29
 
 ### Fixed
