@@ -171,14 +171,75 @@ impl RunnerPressure {
     /// compatibility; CPU `some` PSI is telemetry. Without PSI, `cpu` carries
     /// load per logical CPU and is judged against `load_per_cpu`.
     pub fn above(&self, thresholds: &PressureThresholds) -> bool {
-        let load_fallback = self.cpu.filter(|_| self.load_fallback);
+        self.exceeded(thresholds).next().is_some()
+    }
+
+    fn exceeded(
+        &self,
+        thresholds: &PressureThresholds,
+    ) -> impl Iterator<Item = (&'static str, u32, u32)> + use<> {
         [
-            (load_fallback, thresholds.load_per_cpu),
-            (self.io, thresholds.io),
-            (self.memory, thresholds.memory),
+            ("io", self.io, thresholds.io),
+            ("memory", self.memory, thresholds.memory),
+            (
+                "load",
+                self.cpu.filter(|_| self.load_fallback),
+                thresholds.load_per_cpu,
+            ),
         ]
-        .iter()
-        .any(|(value, limit)| value.is_some_and(|value| value > limit.saturating_mul(100)))
+        .into_iter()
+        .filter_map(|(dimension, value, limit)| {
+            value
+                .filter(|value| *value > limit.saturating_mul(100))
+                .map(|value| (dimension, value, limit))
+        })
+    }
+
+    /// Explain an observed pressure refusal using the same comparisons as
+    /// admission. Do not infer a limit when the paired configuration is missing.
+    pub fn refusal_summary(&self, thresholds: &PressureThresholds) -> Option<String> {
+        let mut exceeded = self
+            .exceeded(thresholds)
+            .map(|(dimension, value, limit)| {
+                if dimension == "load" {
+                    format!(
+                        "load {:.4}/CPU > {:.2}/CPU",
+                        f64::from(value) / 10_000.0,
+                        f64::from(limit) / 100.0
+                    )
+                } else {
+                    format!(
+                        "{dimension} pressure {:.2}% > {limit}%",
+                        f64::from(value) / 100.0
+                    )
+                }
+            })
+            .peekable();
+        exceeded.peek()?;
+        let mut summary = exceeded.collect::<Vec<_>>().join(", ");
+        let mut context = Vec::new();
+        if let Some(cpu) = self.cpu.filter(|_| !self.load_fallback) {
+            context.push(format!("cpu {:.2}%", f64::from(cpu) / 100.0));
+        }
+        if let Some(load) = self.observed_load_per_cpu.filter(|_| !self.load_fallback) {
+            context.push(format!("load {:.2}/CPU", f64::from(load) / 10_000.0));
+        }
+        if !context.is_empty() {
+            summary.push_str(&format!(" ({})", context.join(", ")));
+        }
+        Some(summary)
+    }
+
+    /// Read the durable wait evidence, including older snapshots that paired
+    /// the threshold configuration alongside (rather than inside) the sample.
+    pub fn refusal_from_wait_context(context: &serde_json::Value) -> Option<String> {
+        let pressure: Self = serde_json::from_value(context["pressure"].clone()).ok()?;
+        let thresholds = pressure
+            .pressure_thresholds
+            .as_ref()
+            .cloned()
+            .or_else(|| serde_json::from_value(context["pressure_thresholds"].clone()).ok())?;
+        pressure.refusal_summary(&thresholds)
     }
 }
 

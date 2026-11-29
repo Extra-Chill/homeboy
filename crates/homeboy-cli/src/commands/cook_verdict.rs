@@ -173,6 +173,13 @@ fn verdict_reason(run: &ControlPlaneRun, gates: &[CookVerdictGate]) -> Option<St
         return None;
     }
     if let Some(blocker) = run.blocker.as_ref() {
+        if let Some(headline) = blocker
+            .details
+            .as_ref()
+            .and_then(|details| details["headline"].as_str())
+        {
+            return Some(headline.to_string());
+        }
         if let Some(reason) = delivery_blocker_reason(blocker) {
             return Some(reason);
         }

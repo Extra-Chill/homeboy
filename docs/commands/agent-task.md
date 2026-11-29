@@ -9,17 +9,21 @@ see [`docs/architecture/provider-fanout-boundary.md`](../architecture/provider-f
 ## Runner-eligibility waits
 
 Queued Cook execution steps report the controller daemon's live runner wait in
-`status`, `diagnose`, and `recover`: runner, refusal reason, waiting-since time,
-and next action. `recover` probes eligibility again; it does not bypass the step's
+`status`, `diagnose`, and `recover`: runner, refusal reason, elapsed wait, and
+next action. `runs show` and `runs watch` include the reason and elapsed wait for
+Cook batch children. When pressure is the blocker, the wait identifies the
+readings above their applied limits. `recover` probes eligibility again; it does not bypass the step's
 spawn gate. Build/freshness refusals recommend
 `homeboy runner refresh-homeboy <runner> --reconnect` and include recorded builds
 when available. Stale jobs recommend runner reconciliation.
 
-`daemon_incompatible`, `daemon_not_fresh`, and `stale_jobs` waits fail with a typed
-`runner_eligibility_timeout` after ten minutes. Configure the controller daemon's
-`HOMEBOY_RUNNER_WAIT_BUDGET_SECONDS` to override that budget. Recorded wait time
-survives daemon adoption. Capacity and pressure refusals continue waiting rather
-than failing on that budget.
+`daemon_incompatible`, `daemon_not_fresh`, `stale_jobs`, and `pressure` waits fail
+with a typed `runner_eligibility_timeout` after ten minutes. Configure the
+controller daemon's `HOMEBOY_RUNNER_WAIT_BUDGET_SECONDS` to override that budget.
+Recorded wait time survives daemon adoption. A pressure timeout does not switch
+placement: inspect `homeboy runner status <runner> --full` and recover once
+pressure clears, or resubmit with local execution explicitly authorized. Slot
+capacity refusals are not subject to this budget.
 
 ## Declared gate host inputs
 

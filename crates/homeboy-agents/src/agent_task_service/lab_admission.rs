@@ -32,10 +32,9 @@ pub fn execution_step_wait(record: &agent_task_lifecycle::AgentTaskRunRecord) ->
         .as_str()
         .map(|time| format!("next attempt {time}"))
         .unwrap_or_else(|| "waiting for runner eligibility; no fixed retry time".to_string());
-    let message = format!(
-        "runner {runner}: {reason}; waiting since {}{queue}{builds}; {retry}; next action: {action}",
-        wait["waiting_since"].as_str().unwrap_or("unknown")
-    );
+    let headline = runner_wait_headline(runner, reason, &context, &wait["waiting_since"]);
+    let message = format!("{headline}{queue}{builds}; {retry}; next action: {action}");
+    wait["headline"] = json!(headline);
     for field in ["pressure", "pressure_thresholds", "pressure_holders"] {
         wait[field] = context[field].clone();
     }
@@ -43,6 +42,31 @@ pub fn execution_step_wait(record: &agent_task_lifecycle::AgentTaskRunRecord) ->
     wait["next_action"] = json!(action);
     wait["message"] = json!(message);
     Some(wait)
+}
+
+fn runner_wait_headline(runner: &str, reason: &str, context: &Value, since: &Value) -> String {
+    let explanation = if reason == "pressure" {
+        homeboy_core::runner_pressure::RunnerPressure::refusal_from_wait_context(context)
+            .unwrap_or_else(|| "host resource pressure".into())
+    } else {
+        match reason {
+            "capacity_reached" => "no free admission slot".into(),
+            _ => reason.to_string(),
+        }
+    };
+    let elapsed = since
+        .as_str()
+        .and_then(|since| chrono::DateTime::parse_from_rfc3339(since).ok())
+        .map(|since| (chrono::Utc::now() - since.to_utc()).num_seconds().max(0));
+    match elapsed {
+        Some(seconds) if seconds >= 60 => format!(
+            "waiting for {runner}: {explanation}, {}m{:02}s",
+            seconds / 60,
+            seconds % 60
+        ),
+        Some(seconds) => format!("waiting for {runner}: {explanation}, {seconds}s"),
+        None => format!("waiting for {runner}: {explanation}"),
+    }
 }
 
 /// The queue clause of a runner wait message: position (Lab-wide when the Lab

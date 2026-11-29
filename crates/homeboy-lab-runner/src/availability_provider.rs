@@ -103,8 +103,8 @@ fn runner_accepts_jobs_with(
     }
 }
 
-/// A refused readiness reports its first reason, except that a disconnected
-/// runner reports `not_connected` so the wait names the reconnect it needs.
+/// A refused readiness reports its first reason, except for a disconnected
+/// runner or a pressure refusal that would otherwise be masked by slot capacity.
 fn eligibility_from_readiness(readiness: RunnerReadiness) -> std::result::Result<(), String> {
     if readiness.accepting_jobs {
         return Ok(());
@@ -115,6 +115,14 @@ fn eligibility_from_readiness(readiness: RunnerReadiness) -> std::result::Result
         .any(|reason| reason == "not_connected")
     {
         return Err("not_connected".to_string());
+    }
+    if readiness
+        .reasons
+        .first()
+        .is_some_and(|reason| reason == "capacity_reached")
+        && readiness.reasons.iter().any(|reason| reason == "pressure")
+    {
+        return Err("pressure".to_string());
     }
     Err(readiness
         .reasons
@@ -213,6 +221,12 @@ mod tests {
             eligibility_from_readiness(refused).unwrap_err(),
             "controller build mismatch"
         );
+    }
+
+    #[test]
+    fn pressure_wait_is_not_masked_by_slot_capacity() {
+        let refused = readiness(true, false, &["capacity_reached", "pressure"]);
+        assert_eq!(eligibility_from_readiness(refused), Err("pressure".into()));
     }
 
     fn readiness(connected: bool, accepting: bool, reasons: &[&str]) -> RunnerReadiness {
