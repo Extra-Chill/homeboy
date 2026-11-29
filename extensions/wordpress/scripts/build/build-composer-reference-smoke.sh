@@ -21,6 +21,7 @@ TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/homeboy-composer-reference.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 dir="${TMP_DIR}/reference-smoke"
 mkdir -p "${dir}/src"
+printf '<?php\n' > "${dir}/src/Plugin.php"
 cat > "${dir}/reference-smoke.php" <<'PHP'
 <?php
 /**
