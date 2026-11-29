@@ -51,7 +51,6 @@ impl GateVerdict {
         process: &Command,
         policy: &AgentTaskGateEnvironmentPolicy,
         environment: &AgentTaskGateEnvironment,
-        runtime_tmpdir: Option<&Path>,
         plan: Option<&homeboy_engine_primitives::test_execution::TestExecutionPlan>,
     ) -> Option<Self> {
         // Linked ambient directories have no recorded content identity. Never
@@ -87,11 +86,6 @@ impl GateVerdict {
                     variable.name.clone(),
                     format!("<isolated:{}>", variable.name),
                 );
-            }
-        }
-        if runtime_tmpdir.is_some() {
-            for name in TMPDIR_ENV_VARS {
-                env.insert((*name).to_string(), "<gate-temp>".to_string());
             }
         }
         // Input policy, not setup output, defines the environment identity.

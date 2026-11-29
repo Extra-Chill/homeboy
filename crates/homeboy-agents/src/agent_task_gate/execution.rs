@@ -328,15 +328,8 @@ pub(crate) fn cached_gate(
     .ok()?;
     let (name, value) = plan.unwrap_or(&timeout).suite_timeout_env();
     process.env(name, value);
-    verdict::GateVerdict::prepare(
-        cwd,
-        &process,
-        &policy,
-        &selected.report,
-        Some(scratch.path()),
-        plan,
-    )?
-    .passed(index, visibility, reveal)
+    verdict::GateVerdict::prepare(cwd, &process, &policy, &selected.report, plan)?
+        .passed(index, visibility, reveal)
 }
 
 pub fn component_lint_base(command: &str) -> Option<&str> {
@@ -590,7 +583,6 @@ pub(super) fn run_gate_argv_local(
         &process,
         &gate_environment,
         &selected_environment.report,
-        execution.runtime_tmpdir,
         declared_plan,
     );
     if let Some(report) = verdict

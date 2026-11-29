@@ -76,6 +76,12 @@ strings for repeated inputs), derived from the live command tree.
 `--gate-input-source` records provenance for already-snapshotted verification
 programs. Neither supplies a shared gate/provider file.
 
+With `--isolate-gate-home` or `--isolate-gate-xdg`, Homeboy puts the isolated
+roots under the gate's temporary directory and sets `TMPDIR`, `TMP`, and `TEMP`
+to that directory. It uses the invocation's managed scratch when the gate
+path leaves room for Unix sockets, and otherwise creates a short, private
+scratch directory that it removes when the gate environment is released.
+
 ## Tracker notes
 
 A Cook that settles without publishing a pull request comments its final review
