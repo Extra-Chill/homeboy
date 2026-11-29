@@ -410,6 +410,13 @@ discovery, WordPress fuzz plans, runtime capabilities, the Codebox-owned
 orchestrator API. The extension does not assemble `homeboy fuzz ...` shell
 commands for workflow callers.
 
+For WP Codebox-backed fuzz runs, `extensions.wordpress.wp_codebox_source_root`
+overrides the layout inferred from the component's runtime path and checkout
+root. Set it to a generated plugin mirror to mount that build instead of the
+source checkout. If the plugin is nested inside the mirror, set
+`wp_codebox_source_subpath` relative to the configured root. Without an explicit
+root, the runner continues to infer the source layout from component metadata.
+
 ### Surface discovery and fuzz schemas
 
 The WordPress extension exposes product-agnostic data shapes for discovering

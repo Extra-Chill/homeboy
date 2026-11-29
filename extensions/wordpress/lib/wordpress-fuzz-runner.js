@@ -673,6 +673,14 @@ function normalizePathSeparators(value) {
 
 function wpCodeboxSourceLayout({ source, sourceSubpath, wordpressExtension, checkoutRoot, env = {} } = {}) {
 	const normalizedSubpath = nonEmptyString(sourceSubpath);
+	const configured = resolvedMetadataString(wordpressExtension?.wp_codebox_source_root, env);
+	if (configured && !configured.startsWith('~/')) {
+		return {
+			sourceRoot: configured,
+			sourceSubpath: normalizedSubpath,
+		};
+	}
+
 	if (normalizedSubpath && source.endsWith(`/${normalizedSubpath}`)) {
 		return {
 			sourceRoot: source.slice(0, -normalizedSubpath.length - 1),
@@ -686,14 +694,6 @@ function wpCodeboxSourceLayout({ source, sourceSubpath, wordpressExtension, chec
 			sourceRoot: normalizedCheckoutRoot,
 			sourceSubpath: source.slice(normalizedCheckoutRoot.length + 1),
 			sourceIsPluginRoot: true,
-		};
-	}
-
-	const configured = resolvedMetadataString(wordpressExtension?.wp_codebox_source_root, env);
-	if (configured && !configured.startsWith('~/')) {
-		return {
-			sourceRoot: configured,
-			sourceSubpath: normalizedSubpath,
 		};
 	}
 

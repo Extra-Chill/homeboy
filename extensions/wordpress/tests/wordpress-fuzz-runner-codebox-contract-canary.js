@@ -15,6 +15,7 @@ const { spawnSync } = require('node:child_process');
 const {
 	HOMEBOY_FUZZ_CAMPAIGN_SCHEMA,
 	WORDPRESS_FUZZ_RUNNER_RESULT_SCHEMA,
+	buildWordPressFuzzRunnerResult,
 	readWordPressFuzzRunnerEnv,
 } = require('../lib/wordpress-fuzz-runner');
 
@@ -258,6 +259,33 @@ assert.equal(observedPlugin.sourceSubpath, 'plugins/woocommerce');
 assert.equal(observedPlugin.mountSlug, 'woocommerce');
 assert.equal(observedPlugin.pluginFile, 'woocommerce/woocommerce.php');
 assert.notEqual(observedPlugin.pluginFile, 'woocommerce.php');
+
+const mirrorRoot = path.join(checkoutRoot, 'generated', 'mirror');
+const mirrorWorkload = structuredClone(workload);
+const mirrorComponent = mirrorWorkload.metadata.homeboy_runtime_context.components.woocommerce;
+mirrorComponent.path = pluginRoot;
+mirrorComponent.checkout_root = checkoutRoot;
+mirrorComponent.extensions.wordpress.wp_codebox_source_root = mirrorRoot;
+const resolvedPlugin = () => buildWordPressFuzzRunnerResult({
+	workload: mirrorWorkload,
+	env: { workloadPath },
+}).wp_codebox_runtime_requirements.extra_plugins[0];
+
+// Even when the configured subpath matches the runtime plugin path's suffix,
+// it is relative to the configured mirror, not the inferred checkout root.
+const withSubpath = resolvedPlugin();
+assert.equal(withSubpath.source, mirrorRoot);
+assert.equal(withSubpath.sourceSubpath, 'plugins/woocommerce');
+
+delete mirrorComponent.extensions.wordpress.wp_codebox_source_subpath;
+const rootOnly = resolvedPlugin();
+assert.equal(rootOnly.source, mirrorRoot);
+assert.equal(rootOnly.sourceSubpath, undefined);
+
+delete mirrorComponent.extensions.wordpress.wp_codebox_source_root;
+const inferred = resolvedPlugin();
+assert.equal(inferred.source, checkoutRoot);
+assert.equal(inferred.sourceSubpath, 'plugins/woocommerce');
 
 const campaign = JSON.parse(fs.readFileSync(resultsPath, 'utf8'));
 assert.equal(campaign.schema, HOMEBOY_FUZZ_CAMPAIGN_SCHEMA);
