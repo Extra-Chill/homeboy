@@ -2,13 +2,14 @@ use homeboy_core::error::posix_quote_arg;
 use homeboy_engine_primitives::content_hash;
 use std::fs;
 use std::io::{Read, Write};
+use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::json;
 use sha2::Digest;
 
 use homeboy_core::error::{Error, ErrorCode, Result};
-use homeboy_core::server::{self, SshClient};
+use homeboy_core::server::{self, CommandObservation, CommandOutput, SshClient};
 use homeboy_lab_contract::lab::transport_failure::provider_evidence_io_error;
 
 use super::session::{RunnerSession, RunnerStatusReport};
@@ -16,6 +17,7 @@ use super::{Runner, RunnerKind};
 
 use homeboy_engine_primitives::content_hash::MAX_CALLER_DATA_BYTES;
 const FILE_TRANSFER_TRANSPORT: &str = "direct_ssh";
+const PRIVATE_UPLOAD_BACKOFF: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(5)];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RunnerSessionHandle {
@@ -138,7 +140,7 @@ impl RunnerFileTransfer {
             .client
             .execute(&format!("mkdir -p {}", posix_quote_arg(remote_dir)));
         if !mkdir.success {
-            return Err(self.operation_error("mkdir", remote_dir, mkdir.stderr));
+            return Err(self.operation_error("mkdir", remote_dir, &mkdir));
         }
         Ok(())
     }
@@ -150,7 +152,7 @@ impl RunnerFileTransfer {
         );
         let result = self.client.execute(&command);
         if !result.success {
-            return Err(self.operation_error("private mkdir", remote_dir, result.stderr));
+            return Err(self.operation_error("private mkdir", remote_dir, &result));
         }
         Ok(())
     }
@@ -161,7 +163,7 @@ impl RunnerFileTransfer {
         let (expected_sha256, expected_size) = local_file_digest(local_path)?;
         let upload = self.client.upload_file(local_path, remote_path);
         if !upload.success {
-            return Err(self.operation_error("upload", remote_path, upload.stderr));
+            return Err(self.operation_error("upload", remote_path, &upload));
         }
         let verify = self.client.execute(&remote_digest_check(
             remote_path,
@@ -172,7 +174,7 @@ impl RunnerFileTransfer {
             let _ = self
                 .client
                 .execute(&format!("rm -f {}", posix_quote_arg(remote_path)));
-            return Err(self.operation_error("upload verify", remote_path, verify.stderr));
+            return Err(self.operation_error("upload verify", remote_path, &verify));
         }
         Ok(())
     }
@@ -256,7 +258,7 @@ impl RunnerFileTransfer {
             posix_quote_arg(&format!("{remote}.complete"))
         ));
         if !result.success {
-            return Err(self.operation_error("seal gate input", remote, result.stderr));
+            return Err(self.operation_error("seal gate input", remote, &result));
         }
         Ok(())
     }
@@ -276,36 +278,71 @@ impl RunnerFileTransfer {
                 snapshot.display()
             ))
         })?;
-        let temp_path = format!("{remote_path}.{}.tmp", uuid::Uuid::new_v4());
-        let upload = self.client.upload_file_private(snapshot, &temp_path);
-        let result = if !upload.success {
-            Err(self.operation_error(upload_operation, remote_path, upload.stderr))
-        } else {
-            let publish = self.client.execute(&format!(
-                "{} && chmod 600 {} && mv -f {} {}",
-                remote_digest_check(&temp_path, expected_sha256, expected_size),
-                posix_quote_arg(&temp_path),
-                posix_quote_arg(&temp_path),
-                posix_quote_arg(remote_path),
-            ));
-            if publish.success {
-                Ok(())
-            } else {
-                Err(self.operation_error(publish_operation, remote_path, publish.stderr))
-            }
-        };
-        if result.is_err() {
-            let _ = self
-                .client
-                .execute(&format!("rm -f {}", posix_quote_arg(&temp_path)));
+        let (temp_path, attempts) =
+            self.stage_private_snapshot(remote_path, upload_operation, |temp_path| {
+                self.client.upload_file_private_once(snapshot, temp_path)
+            })?;
+        let publish = self.client.execute(&format!(
+            "{} && chmod 600 {} && mv -f {} {}",
+            remote_digest_check(&temp_path, expected_sha256, expected_size),
+            posix_quote_arg(&temp_path),
+            posix_quote_arg(&temp_path),
+            posix_quote_arg(remote_path),
+        ));
+        if !publish.success {
+            self.remove_private_temp(&temp_path);
+            let mut error = self.operation_error(publish_operation, remote_path, &publish);
+            error.details["attempts"] = json!(attempts);
+            return Err(error);
         }
-        result
+        Ok(())
+    }
+
+    fn stage_private_snapshot(
+        &self,
+        remote_path: &str,
+        operation: &str,
+        mut upload: impl FnMut(&str) -> CommandOutput,
+    ) -> Result<(String, usize)> {
+        for (index, delay) in PRIVATE_UPLOAD_BACKOFF
+            .into_iter()
+            .map(Some)
+            .chain([None])
+            .enumerate()
+        {
+            let temp_path = format!("{remote_path}.{}.tmp", uuid::Uuid::new_v4());
+            let output = upload(&temp_path);
+            let attempts = index + 1;
+            if output.success
+                && !output.timed_out
+                && output.observation == CommandObservation::Complete
+            {
+                return Ok((temp_path, attempts));
+            }
+            // Cleanup is best-effort if the runner is unreachable. Never reuse
+            // the path: an interrupted upload may still be writing to it.
+            self.remove_private_temp(&temp_path);
+            if let Some(delay) = delay.filter(|_| retryable_private_upload(&output)) {
+                std::thread::sleep(delay);
+            } else {
+                let mut error = self.operation_error(operation, remote_path, &output);
+                error.details["attempts"] = json!(attempts);
+                return Err(error);
+            }
+        }
+        unreachable!("the last upload attempt always returns")
+    }
+
+    fn remove_private_temp(&self, temp_path: &str) {
+        let _ = self
+            .client
+            .execute(&format!("rm -f -- {}", posix_quote_arg(temp_path)));
     }
 
     pub(crate) fn download_file(&self, remote_path: &str, local_path: &str) -> Result<()> {
         let download = self.client.download_file(remote_path, local_path);
         if !download.success {
-            return Err(self.operation_error("download", remote_path, download.stderr));
+            return Err(self.operation_error("download", remote_path, &download));
         }
         Ok(())
     }
@@ -318,10 +355,13 @@ impl RunnerFileTransfer {
         local_destination: &str,
     ) -> Result<()> {
         let Some(server_id) = self.server_id.as_deref() else {
-            return Err(self.operation_error(
+            return Err(file_transfer_operation_error(
+                &self.runner_id,
                 "recursive download",
                 remote_source,
-                "recursive download requires a direct SSH runner".to_string(),
+                "recursive download requires a direct SSH runner",
+                self.transport,
+                None,
             ));
         };
         let (output, exit_code) = server::transfer::transfer(&server::transfer::TransferConfig {
@@ -334,10 +374,15 @@ impl RunnerFileTransfer {
             exclude: Vec::new(),
         })?;
         if exit_code != 0 || !output.success {
-            return Err(self.operation_error(
+            return Err(file_transfer_operation_error(
+                &self.runner_id,
                 "recursive download",
                 remote_source,
-                output.error.unwrap_or_else(|| "scp failed".to_string()),
+                output.error.as_deref().unwrap_or_default(),
+                self.transport,
+                output
+                    .command_status
+                    .map(|status| (status.exit_code, status.timed_out, status.observation)),
             ));
         }
         Ok(())
@@ -360,15 +405,23 @@ impl RunnerFileTransfer {
         self.client.is_local
     }
 
-    fn operation_error(&self, operation: &str, remote_path: &str, stderr: String) -> Error {
+    fn operation_error(&self, operation: &str, remote_path: &str, output: &CommandOutput) -> Error {
         file_transfer_operation_error(
             &self.runner_id,
             operation,
             remote_path,
-            stderr,
+            &output.stderr,
             self.transport,
+            Some((output.exit_code, output.timed_out, output.observation)),
         )
     }
+}
+
+fn retryable_private_upload(output: &CommandOutput) -> bool {
+    output.timed_out
+        || output.observation != CommandObservation::Complete
+        || output.stderr.trim().is_empty()
+        || server::is_transient_ssh_error(output)
 }
 
 /// Remote shell check that `path` holds exactly `size` bytes hashing to
@@ -648,13 +701,33 @@ fn file_transfer_operation_error(
     runner_id: &str,
     operation: &str,
     remote_path: &str,
-    stderr: String,
+    stderr: &str,
     transport: &str,
+    status: Option<(i32, bool, CommandObservation)>,
 ) -> Error {
     let stderr = homeboy_core::redaction::redact_string(stderr.trim());
     let remote_path = homeboy_core::redaction::redact_string(remote_path);
+    let command = match (operation, transport) {
+        ("recursive download", _) => "scp",
+        (_, FILE_TRANSFER_TRANSPORT) => "ssh",
+        _ => "local command",
+    };
+    let reason = if stderr.is_empty() {
+        " with no stderr".to_string()
+    } else {
+        format!(": {stderr}")
+    };
+    let command_summary = match status {
+        Some((exit_code, timed_out, observation)) => {
+            let observation = observation.code();
+            format!("{command} exited {exit_code} (timed_out: {timed_out}, observation: {observation}){reason}")
+        }
+        None => format!(
+            "no command result (exit_code: unavailable, timed_out: unavailable, observation: unavailable){reason}"
+        ),
+    };
     let summary = format!(
-        "{stderr} (Lab runner file transfer `{operation}` failed on runner `{runner_id}` for `{remote_path}`)"
+        "{command_summary} (Lab runner file transfer `{operation}` failed on runner `{runner_id}` for `{remote_path}`)"
     );
     Error::new(
         ErrorCode::RunnerLabTransportFailure,
@@ -664,6 +737,9 @@ fn file_transfer_operation_error(
             "operation": operation,
             "remote_path": remote_path,
             "stderr": stderr,
+            "exit_code": status.map(|(exit_code, _, _)| exit_code),
+            "timed_out": status.map(|(_, timed_out, _)| timed_out),
+            "observation": status.map(|(_, _, observation)| observation.code()),
             "transport": transport,
         }),
     )
@@ -968,6 +1044,72 @@ mod tests {
         });
     }
 
+    fn private_upload_fixture() -> (tempfile::TempDir, RunnerFileTransfer) {
+        let mut host = runner(RunnerKind::Local);
+        host.id = crate::host_runner::ID.to_string();
+        (
+            tempfile::tempdir().unwrap(),
+            RunnerFileTransfer::for_runner(&host).expect("co-located transfer"),
+        )
+    }
+
+    #[test]
+    fn private_upload_retries_silent_failure_with_a_clean_temporary_path() {
+        let (root, transfer) = private_upload_fixture();
+        let remote = root.path().join("published.json");
+        let snapshot = root.path().join("snapshot.json");
+        fs::write(&snapshot, b"verified bytes").unwrap();
+        let mut failed_path = None::<String>;
+
+        let (staged, attempts) = transfer
+            .stage_private_snapshot(remote.to_str().unwrap(), "private upload", |path| {
+                if let Some(failed) = &failed_path {
+                    assert_ne!(path, failed);
+                    assert!(!std::path::Path::new(failed).exists());
+                    transfer
+                        .client
+                        .upload_file_private_once(snapshot.to_str().unwrap(), path)
+                } else {
+                    fs::write(path, b"partial bytes").unwrap();
+                    failed_path = Some(path.to_string());
+                    homeboy_core::server::execute_local_command("exit 1")
+                }
+            })
+            .expect("second upload succeeds");
+        assert_eq!(attempts, 2);
+        assert_eq!(fs::read(staged).unwrap(), b"verified bytes");
+    }
+
+    #[test]
+    fn private_upload_exhaustion_reports_silent_failure_and_cleans_up() {
+        let (root, transfer) = private_upload_fixture();
+        let remote = root.path().join("published.json");
+        let error = transfer
+            .stage_private_snapshot(remote.to_str().unwrap(), "private upload", |path| {
+                fs::write(path, b"partial bytes").unwrap();
+                CommandOutput {
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    success: false,
+                    exit_code: 1,
+                    timed_out: false,
+                    observation: CommandObservation::StdinDeliveryFailed,
+                    child_resource: None,
+                }
+            })
+            .expect_err("retry budget is exhausted");
+        assert!(error.message.contains("exited 1"));
+        assert!(error.message.contains("with no stderr"));
+        assert!(error.message.contains("timed_out: false"));
+        assert!(error.message.contains("observation: stdin_delivery_failed"));
+        assert_eq!(error.details["exit_code"], 1);
+        assert_eq!(error.details["timed_out"], false);
+        assert_eq!(error.details["observation"], "stdin_delivery_failed");
+        assert_eq!(error.details["stderr"], "");
+        assert_eq!(error.details["attempts"], 3);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
     #[test]
     fn direct_transfer_keeps_complete_redacted_source_facts() {
         let stderr = format!(
@@ -983,8 +1125,9 @@ mod tests {
             "test-runner",
             "private evidence upload",
             &remote_path,
-            stderr,
+            &stderr,
             "direct_ssh",
+            Some((1, false, CommandObservation::Complete)),
         );
         let redacted_stderr = homeboy_core::redaction::redact_string(
             &error.details["stderr"]
