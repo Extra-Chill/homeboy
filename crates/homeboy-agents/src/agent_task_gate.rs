@@ -1523,10 +1523,10 @@ impl AgentTaskGateReport {
             id.clone(),
             "agent_task.gate",
             match status {
-                AgentTaskGateStatus::Succeeded => PlanStepStatus::Success,
-                AgentTaskGateStatus::Failed | AgentTaskGateStatus::AcceptedInheritedFailure => {
-                    PlanStepStatus::Failed
+                AgentTaskGateStatus::Succeeded | AgentTaskGateStatus::AcceptedInheritedFailure => {
+                    PlanStepStatus::Success
                 }
+                AgentTaskGateStatus::Failed => PlanStepStatus::Failed,
                 AgentTaskGateStatus::Skipped
                 | AgentTaskGateStatus::Deferred
                 | AgentTaskGateStatus::Unavailable => PlanStepStatus::Skipped,
@@ -1711,12 +1711,12 @@ impl AgentTaskGateReport {
             HomeboyGateStatus::AcceptedInheritedFailure,
         )
         .summary(
-            "candidate failure matches the immutable baseline; required gate remains failed because the shared environment is red",
+            "candidate failure matches the immutable baseline; accepted as non-regressing (baseline red)",
         )
         .visibility(self.visibility)
         .reveal_policy(self.reveal_policy)
         .retryable(false);
-        self.step = PlanStep::builder(self.id.clone(), "agent_task.gate", PlanStepStatus::Failed)
+        self.step = PlanStep::builder(self.id.clone(), "agent_task.gate", PlanStepStatus::Success)
             .inputs(PlanValues::new().json("command", &self.command))
             .output_value("exit_code", serde_json::json!(self.exit_code))
             .output_value("accepted_inherited_failure", serde_json::json!(true))

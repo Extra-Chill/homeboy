@@ -129,7 +129,7 @@ fn accepted_inherited_failure_rebuilds_the_embedded_plan_step() {
 
     assert_eq!(report.status, AgentTaskGateStatus::AcceptedInheritedFailure);
     let step = serde_json::to_value(&report.step).expect("serialize step");
-    assert_eq!(step["status"], "failed");
+    assert_eq!(step["status"], "success");
     assert_eq!(step["outputs"]["accepted_inherited_failure"], true);
     assert_eq!(step["outputs"]["baseline_red"], true);
     assert_eq!(

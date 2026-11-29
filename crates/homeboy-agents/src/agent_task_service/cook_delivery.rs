@@ -1266,9 +1266,8 @@ pub(super) fn ensure_published(
     Ok(ctx.report(final_status, Some(finalization), stop_reason, exit_code))
 }
 
-/// Publish a candidate a loop policy accepted off the green path (an existing
-/// candidate behind a verified no-change review, or an accepted inherited
-/// baseline-red gate). A published outcome reports `published_status` when set.
+/// Publish an existing candidate accepted by a verified no-change review.
+/// A published outcome reports `published_status` when set.
 pub(super) fn publish_accepted(
     ctx: &mut CookDeliveryContext<'_, '_>,
     promotion: &AgentTaskPromotionReport,

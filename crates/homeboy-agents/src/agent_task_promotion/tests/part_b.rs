@@ -1244,7 +1244,7 @@ fn ordered_gate_failure_skips_downstream_command_with_durable_blocker_evidence()
             dry_run: false,
             gates: VerifyGateOptions {
                 verify: vec![
-                    "exit 1".to_string(),
+                    "test \"$(cat src/lib.rs)\" = old".to_string(),
                     format!("touch '{}'", downstream_marker.display()),
                 ],
                 ..Default::default()

@@ -883,7 +883,7 @@ fn baseline_record_key(
 /// repro still red on the candidate is the candidate's failure, and the Cook
 /// retries with it as feedback. A bench gate already compared the base with
 /// the candidate, so its verdict is never an inherited failure either.
-fn awaits_base_comparison(gate: &AgentTaskGateReport, repro: &[String]) -> bool {
+pub(crate) fn awaits_base_comparison(gate: &AgentTaskGateReport, repro: &[String]) -> bool {
     gate.status == AgentTaskGateStatus::Failed
         && gate.baseline_comparison.is_none()
         && gate.bench_compare.is_none()
@@ -900,13 +900,45 @@ pub(crate) fn compare_gate_failures_to_verified_base(
     base_sha: &str,
     timeout: std::time::Duration,
     component_id: Option<&str>,
-    mut checkpoint: impl FnMut(usize, usize) -> Result<()>,
+    checkpoint: impl FnMut(usize, usize) -> Result<()>,
 ) -> Result<()> {
     if !promotion.status.gate_failed() {
         return Ok(());
     }
-    let unresolved = promotion
+    if !promotion
         .deterministic_gates
+        .iter()
+        .any(|gate| awaits_base_comparison(gate, repro))
+    {
+        return Ok(());
+    }
+    compare_gate_failures(
+        store,
+        &mut promotion.deterministic_gates,
+        1,
+        repro,
+        repository_root,
+        base_sha,
+        timeout,
+        component_id,
+        checkpoint,
+    )?;
+    promotion.normalize_gate_outcome();
+    Ok(())
+}
+
+pub(crate) fn compare_gate_failures(
+    store: &ObservationStore,
+    gates: &mut [AgentTaskGateReport],
+    first_gate_index: usize,
+    repro: &[String],
+    repository_root: &std::path::Path,
+    base_sha: &str,
+    timeout: std::time::Duration,
+    component_id: Option<&str>,
+    mut checkpoint: impl FnMut(usize, usize) -> Result<()>,
+) -> Result<()> {
+    let unresolved = gates
         .iter()
         .filter(|gate| awaits_base_comparison(gate, repro))
         .count();
@@ -914,7 +946,7 @@ pub(crate) fn compare_gate_failures_to_verified_base(
         return Ok(());
     }
     let mut compared = 0;
-    for gate in &mut promotion.deterministic_gates {
+    for gate in &mut *gates {
         if !awaits_base_comparison(gate, repro)
             || gate
                 .environment
@@ -951,13 +983,11 @@ pub(crate) fn compare_gate_failures_to_verified_base(
         }
     }
     if compared == unresolved {
-        promotion.normalize_gate_outcome();
         return Ok(());
     }
     with_detached_base_checkout(repository_root, base_sha, |baseline_gate_workspace| {
         let unresolved_gates = || {
-            promotion
-                .deterministic_gates
+            gates
                 .iter()
                 .filter(|gate| awaits_base_comparison(gate, repro))
         };
@@ -977,7 +1007,7 @@ pub(crate) fn compare_gate_failures_to_verified_base(
         ) {
             // A base without its dependencies cannot say whether the
             // failure predates the candidate.
-            for gate in &mut promotion.deterministic_gates {
+            for gate in &mut *gates {
                 if awaits_base_comparison(gate, repro) {
                     gate.baseline_comparison = Some(AgentTaskGateBaselineComparison {
                         base_ref: base_sha.to_string(),
@@ -990,10 +1020,10 @@ pub(crate) fn compare_gate_failures_to_verified_base(
                     });
                 }
             }
-            promotion.normalize_gate_outcome();
             return Ok(());
         }
-        for (index, gate) in promotion.deterministic_gates.iter_mut().enumerate() {
+        for (offset, gate) in gates.iter_mut().enumerate() {
+            let index = first_gate_index + offset;
             if !awaits_base_comparison(gate, repro) {
                 continue;
             }
@@ -1026,7 +1056,7 @@ pub(crate) fn compare_gate_failures_to_verified_base(
                     AgentTaskGateInvocation::LegacyShell { command, .. } => {
                         run_gate_command_with_timeout(
                             baseline_gate_workspace,
-                            index + 1,
+                            index,
                             command,
                             gate.visibility,
                             gate.reveal_policy,
@@ -1039,7 +1069,7 @@ pub(crate) fn compare_gate_failures_to_verified_base(
                     AgentTaskGateInvocation::DeclaredTest { plan } => {
                         run_declared_test_with_timeout(
                             baseline_gate_workspace,
-                            index + 1,
+                            index,
                             plan,
                             gate.visibility,
                             gate.reveal_policy,
@@ -1119,14 +1149,14 @@ pub(crate) fn compare_gate_failures_to_verified_base(
                             let candidate_retry = replay_comparison_gate(
                                 gate,
                                 repository_root,
-                                index + 1,
+                                index,
                                 timeout,
                                 component_id,
                             )?;
                             let baseline_retry = replay_comparison_gate(
                                 gate,
                                 baseline_gate_workspace,
-                                index + 1,
+                                index,
                                 timeout,
                                 component_id,
                             )?;
@@ -1195,7 +1225,6 @@ pub(crate) fn compare_gate_failures_to_verified_base(
             baseline_run_dir.finish(result.is_ok());
             result?;
         }
-        promotion.normalize_gate_outcome();
         Ok(())
     })
 }
@@ -1273,7 +1302,13 @@ pub(crate) fn with_detached_base_checkout<T>(
     // A gate baseline is a full checkout plus hydrated dependencies. It
     // belongs on the artifact volume beside the candidate baseline, not in the
     // process temp dir, which is often a small tmpfs (#11128, #17737).
-    let baseline_parent = homeboy_core::artifacts::root()?.join("cook-baseline");
+    // Under test isolation the ambient artifact root is off limits; use the
+    // isolation's runtime root, as engine temp does.
+    let baseline_parent = match homeboy_core::paths::hermetic_runtime_root() {
+        Some(root) => root,
+        None => homeboy_core::artifacts::root()?,
+    }
+    .join("cook-baseline");
     std::fs::create_dir_all(&baseline_parent).map_err(|error| {
         Error::internal_io(
             error.to_string(),
