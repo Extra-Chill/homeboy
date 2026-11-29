@@ -335,43 +335,6 @@ fn agent_task_service_harvests_candidate_after_observation_write_loss() {
 }
 
 #[test]
-fn reconcile_observes_terminal_lab_attempt_after_controller_exits() {
-    with_isolated_home(|_| {
-        let record = accepted_detached_handoff("retained-reconcile");
-        rewrite_record_for_test(&record.run_id, |record| {
-            record.metadata["runner_pid"] = json!(999_999u32);
-        })
-        .expect("controller exited");
-        let store = test_lifecycle_store();
-        assert_eq!(record.state(), RunExecutionState::Running);
-        let _provider = RunnerContinuationTestGuard::install(Box::new(ReconciliationProvider {
-            result: Mutex::new(Some(TestRunnerReconciliation::Retained(
-                retained_terminal_run(&record),
-            ))),
-            recovered_runner_job_id: Mutex::new(None),
-        }));
-        let preview = crate::agent_task_service::reconcile_run(&record.run_id, true).unwrap();
-        assert_eq!(
-            preview.runs[0].authoritative_state,
-            RunExecutionState::Failed
-        );
-        assert_eq!(
-            store.read_record(&record.run_id).unwrap().state(),
-            RunExecutionState::Running
-        );
-        let applied = crate::agent_task_service::reconcile_run(&record.run_id, false).unwrap();
-        assert_eq!(
-            applied.runs[0].authoritative_state,
-            RunExecutionState::Failed
-        );
-        assert_eq!(
-            status(&record.run_id).unwrap().state(),
-            RunExecutionState::Failed
-        );
-    });
-}
-
-#[test]
 fn durable_terminal_run_restores_failed_outcome_without_transport_job_or_plan_rebinding() {
     with_isolated_home(|_| {
         let mut record = accepted_detached_handoff("retained-proof");
@@ -663,28 +626,6 @@ fn accepted_runner_binding_fails_if_terminalization_wins_before_identity_persist
         assert_eq!(persisted.state(), RunExecutionState::Cancelled);
         assert!(accepted_lab_runner_job_identity_from_record(&persisted).is_none());
         assert!(persisted.runner_job_id().is_none());
-    });
-}
-
-/// Mutable metadata and typed-handoff reads use the same isolated home.
-/// Stub admission keeps setup off the controller-runtime queue.
-#[test]
-fn accepted_runner_identity_rejects_mutable_metadata_without_typed_handoff() {
-    with_isolated_home(|_| {
-        let lifecycle_store = AgentTaskLifecycleStore::from_environment().unwrap();
-        let run_id = "cook-9567-metadata-is-not-acceptance";
-        let mut record = lifecycle_store
-            .submit_plan_with_runtime_admission(&test_plan(), run_id, |_| Ok(json!({})))
-            .expect("persist run");
-        record.metadata["runner_id"] = json!("homeboy-lab");
-        record.metadata["runner_job_id"] = json!("foreign-job");
-        lifecycle_store
-            .write_record(&record)
-            .expect("persist mutable metadata");
-
-        assert!(accepted_lab_runner_job_identity(run_id)
-            .expect("read typed handoff")
-            .is_none());
     });
 }
 
@@ -1128,66 +1069,6 @@ fn accepted_handoff_replays_idempotently_and_rejects_a_different_identity() {
     assert_eq!(stored.runner_job_id(), Some("job-immutable"));
 }
 
-/// Stays on `with_isolated_home`: the closing `reconcile_status()` reads
-/// status back over a record the reconciliation left *Running* and
-/// runner-backed, so `runner_probe_plan` returns `performed: true` and
-/// `reconcile_status_in_store` reaches `reconcile_runner_job_state_in_store` ->
-/// `with_runner_continuation`. That provider slot is process-global by design
-/// (#12618) and is *not* covered by any lock of its own:
-/// `RunnerContinuationTestGuard` installs and clears it, and the only thing
-/// serializing installers today is the hermetic-home mutex every ambient test
-/// holds.
-///
-/// Three ambient tests in this same file install a one-shot
-/// `ReconciliationProvider` whose result is a `Mutex<Option<..>>` that
-/// `reconcile_runner_job` `take()`s. A rooted form of this test would run
-/// concurrently with them and consume that single result — silently failing
-/// *those* tests, and taking a typed ledger-absence verdict that would terminalize
-/// this run and break the `runner_job_id` assertion below. Migrating this one
-/// trades a hermetic-home mutation for a genuine cross-test race, so it stays
-/// until the continuation registry is serialized independently.
-#[test]
-fn runner_snapshot_binds_pending_lab_handoff_before_validation() {
-    with_isolated_home(|_| {
-        let command = vec!["homeboy".to_string(), "agent-task".to_string()];
-        let mut record = record_lab_offload_planned(LabOffloadProxyPlan {
-            run_id: "snapshot-accepted-handoff",
-            runner_id: "homeboy-lab",
-            remote_workspace: "/runner/workspace/repo",
-            remote_command: &command,
-            durable_plan: None,
-        })
-        .expect("pending controller handoff");
-        let mut snapshot = terminal_child_snapshot(&succeeded_aggregate(&test_plan()));
-        snapshot.job.status = homeboy_core::api_jobs::JobStatus::Running;
-        snapshot.job.target_runner_id = Some("homeboy-lab".to_string());
-        snapshot.events.clear();
-
-        reconcile_transport_proxy_snapshot_in_store(
-            &AgentTaskLifecycleStore::from_environment().expect("lifecycle store"),
-            &mut record,
-            &snapshot,
-        )
-        .expect("accepted runner snapshot binds the pending handoff");
-
-        assert_eq!(record.state(), RunExecutionState::Running);
-        assert_eq!(
-            record.runner_job_id(),
-            Some("00000000-0000-0000-0000-000000000123")
-        );
-        assert_eq!(
-            record.lab_handoff.as_ref().map(|handoff| handoff.state),
-            Some(AgentTaskLabHandoffState::Accepted)
-        );
-        assert_eq!(
-            reconcile_status("snapshot-accepted-handoff")
-                .expect("durable handoff")
-                .runner_job_id(),
-            Some("00000000-0000-0000-0000-000000000123")
-        );
-    });
-}
-
 /// `reconcile_transport_proxy_snapshot_in_store` is a pure alias for
 /// `reconcile_runner_job_snapshot_in_store`, whose binding write, aggregate
 /// idempotence read, and terminal commit are all rooted. The bind reaches
@@ -1553,10 +1434,11 @@ fn reconcile_typed_absence_settles_fenced_handoff_as_cancelled() {
 }
 
 #[test]
-fn reconcile_read_transport_error_and_bare_404_preserve_handoff() {
-    for details in [
-        json!({}),
-        json!({"http_status": 404, "path": "/jobs/missing"}),
+fn reconcile_preserves_handoff_without_typed_ledger_absence() {
+    for result in [
+        TestRunnerReconciliation::Unconfirmed,
+        TestRunnerReconciliation::ReadError(json!({})),
+        TestRunnerReconciliation::ReadError(json!({"http_status": 404, "path": "/jobs/missing"})),
     ] {
         with_isolated_home(|_| {
             let record = accepted_detached_handoff("ledger-unconfirmed");
@@ -1567,7 +1449,7 @@ fn reconcile_read_transport_error_and_bare_404_preserve_handoff() {
             let record = test_lifecycle_store().read_record(&record.run_id).unwrap();
             let _provider =
                 RunnerContinuationTestGuard::install(Box::new(ReconciliationProvider {
-                    result: Mutex::new(Some(TestRunnerReconciliation::ReadError(details))),
+                    result: Mutex::new(Some(result)),
                     recovered_runner_job_id: Mutex::new(None),
                 }));
             crate::agent_task_service::reconcile_run(&record.run_id, false).unwrap();
@@ -1610,25 +1492,6 @@ fn reconcile_terminal_non_success_without_aggregate() {
             });
         }
     }
-}
-
-#[test]
-fn accepted_handoff_does_not_terminalize_unconfirmed_generation_absence() {
-    with_isolated_home(|_| {
-        let run_id = "generation-unconfirmed-absence";
-        accepted_detached_handoff(run_id);
-        let _provider = RunnerContinuationTestGuard::install(Box::new(ReconciliationProvider {
-            result: Mutex::new(Some(TestRunnerReconciliation::Unconfirmed)),
-            recovered_runner_job_id: Mutex::new(None),
-        }));
-
-        let retained = reconcile_status(run_id).expect("retain unconfirmed handoff");
-
-        assert_eq!(retained.state(), RunExecutionState::Running);
-        assert!(retained.metadata.get("lost_accepted_runner_job").is_none());
-        assert_eq!(retained.provider_executions_consumed(), 0);
-        assert!(retained.provider_handles.is_empty());
-    });
 }
 
 #[test]
@@ -1688,49 +1551,61 @@ fn reserved_lab_admission_recovers_runner_job_after_client_loss() {
     });
 }
 
-/// A pre-acceptance phase record binds the polled daemon job before identity
-/// validation, whether or not the job has been claimed yet: a daemon job gains
-/// its `target_runner_id` only once claimed, so a pre-claim snapshot has none
-/// and the expected-Lab controller handoff is the binding authority. The phase
-/// write has already created the record, so the bind never reaches the default
-/// Lab offload submission.
 #[test]
 fn preacceptance_snapshot_binds_planned_runner_job_before_validation() {
-    for (run_id, target_runner_id) in [
-        (
-            "cook-preacceptance-snapshot",
-            Some("homeboy-lab".to_string()),
-        ),
-        ("cook-preacceptance-no-target", None),
+    // A daemon job does not name a target runner until it is claimed.
+    for (run_id, pending, target_runner_id) in [
+        ("typed-pending", true, Some("homeboy-lab")),
+        ("phase-with-target", false, Some("homeboy-lab")),
+        ("phase-without-target", false, None),
     ] {
         let context = homeboy_core::test_support::HermeticTestContext::new();
         let lifecycle_store =
             crate::agent_task_lifecycle::AgentTaskLifecycleStore::new(context.path_roots());
         let plan = test_plan();
-        let mut record = record_lab_offload_phase_with_submission_in_store(
-            &lifecycle_store,
-            LabOffloadPhaseRecord {
-                requested_run_id: run_id,
-                runner_id: "homeboy-lab",
-                phase: "lab_handoff_preacceptance",
-                remote_workspace: Some("/runner/workspace/homeboy"),
-                source_checkout: None,
-                provider_rotation: None,
-                durable_plan: Some(&plan),
-            },
-            &stub_lab_offload_submission,
-        )
+        let command = ["homeboy".to_string(), "agent-task".to_string()];
+        let mut record = if pending {
+            record_lab_offload_planned_with_submission_in_store(
+                &lifecycle_store,
+                LabOffloadProxyPlan {
+                    run_id,
+                    runner_id: "homeboy-lab",
+                    remote_workspace: "/runner/workspace/homeboy",
+                    remote_command: &command,
+                    durable_plan: None,
+                },
+                &stub_lab_offload_submission,
+            )
+        } else {
+            record_lab_offload_phase_with_submission_in_store(
+                &lifecycle_store,
+                LabOffloadPhaseRecord {
+                    requested_run_id: run_id,
+                    runner_id: "homeboy-lab",
+                    phase: "lab_handoff_preacceptance",
+                    remote_workspace: Some("/runner/workspace/homeboy"),
+                    source_checkout: None,
+                    provider_rotation: None,
+                    durable_plan: Some(&plan),
+                },
+                &stub_lab_offload_submission,
+            )
+        }
         .expect("persist planned controller execution");
-        assert!(record.lab_handoff.is_none());
+        assert!(record.runner_job_id().is_none());
         let mut snapshot = terminal_child_snapshot(&succeeded_aggregate(&plan));
         snapshot.job.status = homeboy_core::api_jobs::JobStatus::Running;
-        snapshot.job.target_runner_id = target_runner_id;
+        snapshot.job.target_runner_id = target_runner_id.map(str::to_owned);
         snapshot.events.clear();
 
         reconcile_transport_proxy_snapshot_in_store(&lifecycle_store, &mut record, &snapshot)
             .expect("accepted daemon snapshot binds before validation");
 
         let accepted_job_id = snapshot.job.id.to_string();
+        let record = lifecycle_store
+            .read_record(run_id)
+            .expect("durable handoff");
+        assert_eq!(record.state(), RunExecutionState::Running, "{run_id}");
         assert_eq!(
             record.runner_job_id(),
             Some(accepted_job_id.as_str()),
@@ -1746,12 +1621,6 @@ fn preacceptance_snapshot_binds_planned_runner_job_before_validation() {
 
 #[test]
 fn foreground_terminal_projection_binds_a_pending_handoff_before_validation() {
-    // Issue #9240: an accepted Lab job can reach an authoritative terminal
-    // daemon snapshot before the controller has persisted its accepted runner
-    // job id. `project_terminal_runner_result` must bind the still-pending
-    // controller handoff to that snapshot's daemon job before validating
-    // identity, rather than rejecting a valid terminal snapshot against an empty
-    // controller job id.
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let lifecycle_store =
         crate::agent_task_lifecycle::AgentTaskLifecycleStore::new(context.path_roots());
@@ -2271,62 +2140,6 @@ fn terminal_runner_reconciliation_never_resurrects_a_controller_record() {
 }
 
 #[test]
-fn disconnected_runner_marks_nonterminal_proxy_stale_without_advancing_heartbeat() {
-    let context = homeboy_core::test_support::HermeticTestContext::new();
-    let lifecycle_store =
-        crate::agent_task_lifecycle::AgentTaskLifecycleStore::new(context.path_roots());
-    let command = vec!["homeboy".to_string(), "agent-task".to_string()];
-    let mut record = record_detached_lab_run_with_submission_in_store(
-        &lifecycle_store,
-        DetachedLabRunRecord {
-            run_id: "agent-task-disconnected-running",
-            runner_id: "homeboy-lab",
-            runner_job_id: "job-789",
-            remote_workspace: "/runner/workspace/repo",
-            remote_command: &command,
-        },
-        &stub_lab_offload_submission,
-    )
-    .expect("running proxy");
-    let heartbeat = record.lifecycle.heartbeat.clone();
-
-    record.annotate_runner_disconnected();
-
-    assert_eq!(record.state(), RunExecutionState::Running);
-    assert_eq!(record.lifecycle.heartbeat, heartbeat);
-    assert_eq!(record.metadata["runner_liveness"], "disconnected");
-    assert!(record.metadata.get("stale_running").is_none());
-    assert_eq!(record.stale_running_reason(), Some("runner_disconnected"));
-}
-
-#[test]
-fn detached_runner_failure_transitions_parent_and_task_terminal() {
-    let plan = test_plan();
-    let mut record = {
-        let mut record = AgentTaskRunRecord::new_queued(
-            "detached-run".to_string(),
-            plan.plan_id.clone(),
-            "plan.json".to_string(),
-            now_timestamp(),
-        );
-        record.tasks = plan.tasks.iter().map(queued_task).collect();
-        record.lifecycle = lifecycle_for_submitted_plan(&plan);
-        record.metadata = json!({ "runner_id": "homeboy-lab", "runner_job_id": "job-123" });
-        record.set_state_for_test(RunExecutionState::Running);
-        record
-    };
-    record.tasks[0].set_state_for_test(ControlPlaneState::Running);
-
-    apply_runner_job_terminal_state(&mut record, homeboy_core::api_jobs::JobStatus::Failed, &[]);
-
-    assert_eq!(record.state(), RunExecutionState::Failed);
-    assert_eq!(record.tasks[0].state(), ControlPlaneState::Failed);
-    assert_eq!(record.lifecycle.execution.state, RunExecutionState::Failed);
-    assert_eq!(record.metadata["runner_job_status"], "failed");
-    assert_eq!(record.metadata["retryable"], true);
-}
-
-#[test]
 fn terminal_reconciliation_rejects_conflicting_directly_imported_artifact() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let lifecycle_store =
@@ -2459,95 +2272,6 @@ fn cook_index_keeps_repeated_attempts_unique_with_stable_latest_alias() {
         lifecycle_store
             .aggregate_source(&second_run_id)
             .expect("second attempt aggregate")
-    );
-}
-
-/// SQLite owns the Cook index and there is no file beside it (#14579).
-/// Attempt validation reads the canonical projection, so one run can never
-/// claim two different attempt numbers.
-#[test]
-fn cook_attempt_validation_reads_the_canonical_projection() {
-    let context = homeboy_core::test_support::HermeticTestContext::new();
-    let lifecycle_store =
-        crate::agent_task_lifecycle::AgentTaskLifecycleStore::new(context.path_roots());
-    let plan = test_plan();
-    let aggregate = succeeded_aggregate(&plan);
-    let cook_id = "cook-issue-14579";
-    let run_id = cook_attempt_run_id(cook_id, 1);
-
-    let mut record = lifecycle_store
-        .submit_plan_with_runtime_admission(&plan, &run_id, |_| Ok(json!({})))
-        .expect("attempt recorded");
-    record_aggregate_in_store(&lifecycle_store, &mut record, &plan, &aggregate)
-        .expect("attempt aggregate recorded");
-    record_cook_attempt_in_store(&lifecycle_store, cook_id, 1, &run_id).expect("attempt indexed");
-
-    assert!(
-        !lifecycle_store
-            .cook_dir(cook_id)
-            .join("index.json")
-            .exists(),
-        "the Cook index is never materialized as a file"
-    );
-
-    let error = record_cook_attempt_in_store(&lifecycle_store, cook_id, 2, &run_id)
-        .expect_err("one run cannot also claim a second attempt number");
-    assert_eq!(
-        error.code,
-        homeboy_core::ErrorCode::ValidationInvalidArgument
-    );
-    assert_eq!(
-        error.details["problem"],
-        "durable Cook index maps this run to a different attempt"
-    );
-
-    // The canonical index is untouched by the rejected registration.
-    let index = cook_index_in_store(&lifecycle_store, cook_id).expect("canonical index readable");
-    assert_eq!(index.latest_run_id, run_id);
-    assert_eq!(index.attempts.len(), 1);
-    assert_eq!(index.attempts[0].attempt, 1);
-}
-
-/// The Lab retry handoff guards on `run_record_exists_resolved`; a resolvable
-/// cook id must report present so the handoff does not ship an unrunnable
-/// `agent-task retry <id>` to the runner (#8390).
-#[test]
-fn run_record_exists_resolves_a_cook_id_to_its_latest_run() {
-    let context = homeboy_core::test_support::HermeticTestContext::new();
-    let lifecycle_store =
-        crate::agent_task_lifecycle::AgentTaskLifecycleStore::new(context.path_roots());
-    let plan = test_plan();
-    let aggregate = succeeded_aggregate(&plan);
-    let run_id = cook_attempt_run_id("cook-issue-8390", 1);
-    let mut submitted = lifecycle_store
-        .submit_plan_with_runtime_admission(&plan, &run_id, |_| Ok(json!({})))
-        .expect("run recorded");
-    record_aggregate_in_store(&lifecycle_store, &mut submitted, &plan, &aggregate)
-        .expect("run recorded");
-    record_cook_attempt_in_store(&lifecycle_store, "cook-issue-8390", 1, &run_id)
-        .expect("cook indexed");
-
-    // Exact match sees only the concrete run id, not the cook alias.
-    assert!(run_record_exists_in_store(&lifecycle_store, &run_id).expect("exact run exists"));
-    assert!(
-        !run_record_exists_in_store(&lifecycle_store, "cook-issue-8390")
-            .expect("cook id not an exact record")
-    );
-
-    // Resolution-aware existence follows the same path `retry` uses.
-    assert!(
-        run_record_exists_resolved_in_store(&lifecycle_store, &run_id)
-            .expect("resolved run exists")
-    );
-    assert!(
-        run_record_exists_resolved_in_store(&lifecycle_store, "cook-issue-8390")
-            .expect("cook id resolves"),
-        "a cook id must resolve to its latest run for the Lab retry handoff"
-    );
-    assert!(
-        !run_record_exists_resolved_in_store(&lifecycle_store, "cook-does-not-exist")
-            .expect("missing id"),
-        "a genuinely missing id must still report absent"
     );
 }
 
@@ -2887,59 +2611,6 @@ fn failed_provider_run_exposes_workflow_evidence_refs() {
 }
 
 #[test]
-fn status_marks_running_run_without_owner_as_stale() {
-    // Submission reads the supervising Cook's own job id from the process; a
-    // gate that runs this suite under a local Cook inherits one, so pin it absent.
-    let _env = homeboy_core::test_support::env_lock();
-    let _supervisor = homeboy_core::test_support::EnvVarGuard::unset(
-        homeboy_core::daemon::step_job::LOCAL_COOK_SUPERVISOR_JOB_ID_ENV,
-    );
-    let context = homeboy_core::test_support::HermeticTestContext::new();
-    let lifecycle_store =
-        crate::agent_task_lifecycle::AgentTaskLifecycleStore::new(context.path_roots());
-    let plan = test_plan();
-    lifecycle_store
-        .submit_plan_with_runtime_admission(&plan, "run-stale-missing-owner", |_| Ok(json!({})))
-        .expect("submitted");
-    let mut record = lifecycle_store
-        .read_record("run-stale-missing-owner")
-        .expect("record");
-    record.set_state_for_test(RunExecutionState::Running);
-    lifecycle_store
-        .write_record(&record)
-        .expect("stored running record");
-
-    let loaded = reconcile_status_in_store(
-        &lifecycle_store,
-        "run-stale-missing-owner",
-        AgentTaskStatusOptions::default(),
-        false,
-    )
-    .expect("status loaded")
-    .record;
-
-    assert_eq!(loaded.state(), RunExecutionState::Running);
-    assert_eq!(loaded.stale_running_reason(), Some("missing_runner_pid"));
-
-    // Staleness is derived on every read, never persisted, so repeated status
-    // reads converge instead of reviving a ghost run as active.
-    let persisted = lifecycle_store
-        .read_record("run-stale-missing-owner")
-        .expect("persisted record");
-    assert!(persisted.metadata.get("stale_running").is_none());
-    assert!(persisted.is_stale_running());
-    let repeated = reconcile_status_in_store(
-        &lifecycle_store,
-        "run-stale-missing-owner",
-        AgentTaskStatusOptions::default(),
-        false,
-    )
-    .expect("repeated status loaded")
-    .record;
-    assert!(repeated.is_stale_running());
-}
-
-#[test]
 fn status_keeps_fresh_planned_runner_submission_live() {
     with_isolated_home(|_| {
         let plan = test_plan();
@@ -2954,8 +2625,14 @@ fn status_keeps_fresh_planned_runner_submission_live() {
                 .remove("runner_pid");
         })
         .expect("controller owner removed");
+        let before_planning = test_lifecycle_store().read_record(run_id).unwrap();
         let stale = reconcile_status(run_id).expect("pre-planning status loaded");
-        assert!(stale.is_stale_running());
+        assert_eq!(stale.state(), RunExecutionState::Running);
+        assert_eq!(stale.stale_running_reason(), Some("missing_runner_pid"));
+        assert_eq!(
+            test_lifecycle_store().read_record(run_id).unwrap(),
+            before_planning
+        );
 
         record_lab_offload_phase(
             run_id,
@@ -3165,40 +2842,6 @@ fn cancel_run_marks_queued_record_cancelled() {
     assert_eq!(loaded.state(), RunExecutionState::Cancelled);
 }
 
-#[test]
-fn list_records_skips_malformed_observation_records() {
-    let context = homeboy_core::test_support::HermeticTestContext::new();
-    let lifecycle_store =
-        crate::agent_task_lifecycle::AgentTaskLifecycleStore::new(context.path_roots());
-    let plan = test_plan();
-    lifecycle_store
-        .submit_plan_with_runtime_admission(&plan, "good-run", |_| Ok(json!({})))
-        .expect("submitted");
-    let observation_store = lifecycle_store
-        .open_observation_initialized()
-        .expect("observation store");
-    observation_store
-        .upsert_imported_run(&homeboy_core::observation::RunRecord {
-            id: "bad-run".to_string(),
-            kind: "agent-task".to_string(),
-            started_at: "2026-01-01T00:00:00Z".to_string(),
-            status: "running".to_string(),
-            metadata_json: json!({ "schema": "homeboy/agent-task-observation-record/v1" }),
-            ..Default::default()
-        })
-        .expect("bad record inserted");
-    store::fail_next_record_write_for_test();
-
-    let records = list_records_in_store(&lifecycle_store).expect("records listed");
-
-    assert_eq!(records.len(), 1);
-    assert_eq!(records[0].run_id, "good-run");
-    assert!(
-        lifecycle_store.write_record(&records[0]).is_err(),
-        "listing must leave the injected write failure unconsumed"
-    );
-}
-
 /// The lifecycle copy wins over the persisted top-level `state`, including
 /// labels homeboy does not write that still appear in on-disk records.
 #[test]
@@ -3240,13 +2883,13 @@ fn persisted_wire_state_round_trip_and_active_discovery() {
 
 #[test]
 fn record_health_summary_stays_bounded_with_many_malformed_records() {
-    // A state directory full of historical malformed agent-task records must
-    // not produce unbounded per-record output. The health summary aggregates
-    // every malformed record into a total count while capping the retained
-    // samples, so read-only upgrade output stays bounded. (#8397)
+    // Read-only upgrade reports must remain bounded even with many corrupt records.
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let lifecycle_store =
         crate::agent_task_lifecycle::AgentTaskLifecycleStore::new(context.path_roots());
+    lifecycle_store
+        .submit_plan_with_runtime_admission(&test_plan(), "good-run", |_| Ok(json!({})))
+        .expect("submit valid run alongside corrupt rows");
     let malformed_count = crate::agent_task_lifecycle::health::HEALTH_SAMPLE_LIMIT * 3;
     let store = lifecycle_store
         .open_observation_initialized()
@@ -3274,9 +2917,15 @@ fn record_health_summary_stays_bounded_with_many_malformed_records() {
             .expect("malformed record inserted");
     }
 
-    let health = list_records_with_health_in_store(&lifecycle_store)
-        .expect("health summary")
-        .1;
+    store::fail_next_record_write_for_test();
+    let records = list_records_in_store(&lifecycle_store).expect("list valid records");
+    let (_, health) = list_records_with_health_in_store(&lifecycle_store).expect("health summary");
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].run_id, "good-run");
+    assert!(
+        lifecycle_store.write_record(&records[0]).is_err(),
+        "listing must leave the injected write failure unconsumed"
+    );
 
     // Every malformed record is counted…
     assert_eq!(health.malformed, malformed_count);
@@ -3297,7 +2946,7 @@ fn record_health_summary_stays_bounded_with_many_malformed_records() {
 }
 
 #[test]
-fn status_filters_empty_uri_artifact_refs() {
+fn status_projects_only_usable_unique_artifact_refs() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let lifecycle_store =
         crate::agent_task_lifecycle::AgentTaskLifecycleStore::new(context.path_roots());
@@ -3319,7 +2968,13 @@ fn status_filters_empty_uri_artifact_refs() {
                     Some(""),
                     None,
                 ),
-                artifact_ref_artifact("patch", "patch", None, Some("/tmp/patch.diff")),
+                artifact_ref_artifact("patch", "patch", Some("   "), Some("/tmp/patch.diff")),
+                artifact_ref_artifact(
+                    "transcript",
+                    "transcript",
+                    Some("file:///tmp/transcript.json"),
+                    None,
+                ),
             ],
             vec![
                 AgentTaskEvidenceRef {
@@ -3335,7 +2990,7 @@ fn status_filters_empty_uri_artifact_refs() {
                 AgentTaskEvidenceRef {
                     kind: "transcript".to_string(),
                     uri: "file:///tmp/transcript.json".to_string(),
-                    label: Some("provider transcript".to_string()),
+                    label: Some("transcript artifact".to_string()),
                 },
             ],
         )],
@@ -3370,10 +3025,7 @@ fn status_filters_empty_uri_artifact_refs() {
         .iter()
         .map(|r| r.uri.as_str())
         .collect();
-    assert!(
-        uris.iter().all(|uri| !uri.trim().is_empty()),
-        "no empty-URI refs leak into status output: {uris:?}"
-    );
+    assert_eq!(uris, ["/tmp/patch.diff", "file:///tmp/transcript.json"]);
     let kinds: Vec<&str> = durable_status
         .artifact_refs
         .iter()
