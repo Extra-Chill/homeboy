@@ -9,13 +9,17 @@ const path = require('node:path');
 
 const {
 	FIXTURE_ARTIFACT_SCHEMA,
+	FIXTURE_WORKLOAD_MATRIX_COMPARISON_SCHEMA,
 	buildFixtureArtifact,
 	buildWpCodeboxFixtureWorkloadMatrixRecipe,
 	collectFixtureWorkloadMatrixRunResults,
+	compareFixtureWorkloadMatrixResults,
 	createFixtureWorkloadMatrix,
 	discoverFixtureWorkloads,
+	loadFixtureWorkloadMatrixResult,
 	normalizeFixtureWorkloadMatrixResult,
 	writeFixtureWorkloadMatrixArtifacts,
+	writeFixtureWorkloadMatrixComparisonArtifacts,
 	writeFixtureWorkloadMatrixResultArtifacts,
 } = require('../lib/fixture-workload-matrix');
 
@@ -198,6 +202,55 @@ async function main() {
 		assert.equal(partial.summary.succeeded, 1);
 		assert.equal(partial.summary.failed, 1);
 		assert.ok(partial.diagnostics.some((diagnostic) => diagnostic.fixture_id === 'beta-case'));
+
+		const baselineResult = normalizeFixtureWorkloadMatrixResult({
+			matrix,
+			results: [
+				{ fixture_id: 'alpha-case', status: 'failed', diagnostics: [
+					{ kind: 'layout_gap', selector: '.a', reason: 'Gap one.' },
+					{ kind: 'layout_gap', selector: '.b', reason: 'Gap two.' },
+				] },
+				{ fixture_id: 'beta-case', status: 'failed', diagnostics: [{ kind: 'style_drift', selector: '.c', reason: 'Drift.' }] },
+			],
+		});
+		const currentResult = normalizeFixtureWorkloadMatrixResult({
+			matrix,
+			results: [
+				{ fixture_id: 'alpha-case', status: 'passed', diagnostics: [] },
+				{ fixture_id: 'beta-case', status: 'failed', diagnostics: [
+					{ kind: 'style_drift', selector: '.c', reason: 'Drift.' },
+					{ kind: 'asset_missing', selector: '.d', reason: 'Missing asset.' },
+				] },
+			],
+		});
+		const comparison = compareFixtureWorkloadMatrixResults({ baseline: baselineResult, current: currentResult });
+		assert.equal(comparison.schema, FIXTURE_WORKLOAD_MATRIX_COMPARISON_SCHEMA);
+		assert.deepEqual(comparison.totals.diagnostic_count, { baseline: 3, current: 2, delta: -1 });
+		assert.deepEqual(comparison.totals.succeeded, { baseline: 0, current: 1, delta: 1 });
+		assert.deepEqual(comparison.kinds.find((entry) => entry.kind === 'layout_gap'), { kind: 'layout_gap', baseline: 2, current: 0, delta: -2 });
+		assert.deepEqual(comparison.kinds.find((entry) => entry.kind === 'asset_missing'), { kind: 'asset_missing', baseline: 0, current: 1, delta: 1 });
+		assert.deepEqual(comparison.groups.find((entry) => entry.group_key === 'style_drift'), { group_key: 'style_drift', baseline: 1, current: 1, delta: 0 });
+		const alphaDelta = comparison.fixtures.find((entry) => entry.fixture_id === 'alpha-case');
+		assert.equal(alphaDelta.status_change, 'fixed');
+		assert.deepEqual(alphaDelta.findings, { baseline: 2, current: 0, delta: -2 });
+		assert.equal(comparison.findings.resolved_count, 2);
+		assert.equal(comparison.findings.new_count, 1);
+		assert.equal(comparison.findings.persistent_count, 1);
+		assert.equal(comparison.findings.new[0].kind, 'asset_missing');
+		assert.equal(comparison.findings.persistent[0].fixture_id, 'beta-case');
+		assert.match(comparison.human_summary, /Findings: 3 → 2 \(-1\)/);
+		assert.match(comparison.human_summary, /resolved: 2, new: 1, persistent: 1/);
+		assert.match(comparison.human_summary, /`layout_gap`: 2 → 0 \(-2\)/);
+
+		const baselineDirectory = path.join(root, 'baseline-artifacts');
+		writeFixtureWorkloadMatrixResultArtifacts({ outputDirectory: baselineDirectory, matrix, result: baselineResult });
+		const loaded = loadFixtureWorkloadMatrixResult(baselineDirectory);
+		assert.equal(loaded.result.summary.diagnostic_count, 3);
+		assert.throws(() => loadFixtureWorkloadMatrixResult(path.join(baselineDirectory, 'summary.json')), /not a homeboy\/fixture-workload-matrix-result\/v1/);
+		const comparisonWritten = writeFixtureWorkloadMatrixComparisonArtifacts({ outputDirectory: baselineDirectory, matrix, baseline: loaded.result, current: currentResult });
+		assert.equal(comparisonWritten.artifact_refs.length, 2);
+		assert.equal(readJson(path.join(baselineDirectory, 'comparison.json')).findings.new_count, 1);
+		assert.match(fs.readFileSync(path.join(baselineDirectory, 'comparison.md'), 'utf8'), /Fixture matrix comparison/);
 
 		const sourceText = fs.readFileSync(path.join(__dirname, '..', 'lib', 'fixture-workload-matrix.js'), 'utf8');
 		assert.doesNotMatch(sourceText, /Static Site|static-site|static_site|\bssi\b|\bSSI\b|parser repair|importer|invalid_block|dropped_images|runtime_target_gap/);

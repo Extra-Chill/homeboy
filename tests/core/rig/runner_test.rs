@@ -53,6 +53,7 @@ fn minimal_spec(id: &str) -> RigSpec {
         trace_experiments: HashMap::new(),
         trace_guardrails: Vec::new(),
         bench_profiles: HashMap::new(),
+        bench_setting_presets: Default::default(),
         fuzz_profiles: HashMap::new(),
         app_launcher: None,
     }
