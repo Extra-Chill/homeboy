@@ -362,9 +362,6 @@ fn complete_without_controller_replacement(
                     RunnerConvergenceDisposition::Skipped => {
                         "Already at latest version; runner convergence skipped".to_string()
                     }
-                    RunnerConvergenceDisposition::NoRunnersConfigured => {
-                        "Already at latest version; no configured runners".to_string()
-                    }
                     RunnerConvergenceDisposition::Converged => {
                         "Already at latest version; configured runners converged".to_string()
                     }
@@ -1806,7 +1803,6 @@ fn runner_component_status(
         RunnerConvergenceDisposition::Converged => "converged",
         RunnerConvergenceDisposition::Partial => "partial",
         RunnerConvergenceDisposition::Skipped => "skipped",
-        RunnerConvergenceDisposition::NoRunnersConfigured => "not_configured",
     };
     component_status(
         status,
@@ -1832,8 +1828,7 @@ fn runner_convergence_failed(
 
 /// Classify runner convergence from explicit runner selection and evidence.
 ///
-/// Distinguishes an explicit skip, zero configured runners, verified
-/// convergence, and partial convergence, so the rendered message and structured
+/// Distinguishes an explicit skip, verified convergence, and partial convergence, so the rendered message and structured
 /// output never claim convergence that was not actually verified (#9842).
 fn runner_convergence_disposition(
     convergence_skipped: bool,
@@ -1846,9 +1841,6 @@ fn runner_convergence_disposition(
     }
     if runner_convergence_failed(updated, skipped, controller_version) {
         return RunnerConvergenceDisposition::Partial;
-    }
-    if updated.is_empty() && skipped.is_empty() {
-        return RunnerConvergenceDisposition::NoRunnersConfigured;
     }
     RunnerConvergenceDisposition::Converged
 }
@@ -1885,11 +1877,9 @@ fn upgrade_message(
         )
     } else if success {
         // Report the runner disposition honestly: an explicit skip is never
-        // rendered as convergence, and a fleet with no configured runners is
-        // distinguished from a verified convergence (#9842).
+        // rendered as convergence (#9842).
         let runner_clause = match disposition {
             RunnerConvergenceDisposition::Skipped => "runner convergence skipped",
-            RunnerConvergenceDisposition::NoRunnersConfigured => "no configured runners",
             _ => "configured runners converged",
         };
         format!("Controller upgraded to {controller}{identity}; {runner_clause}")
@@ -4912,7 +4902,7 @@ mod convergence_tests {
     }
 
     #[test]
-    fn runner_disposition_message_distinguishes_skipped_absent_and_converged() {
+    fn runner_disposition_message_distinguishes_skipped_and_converged() {
         let converged = runner("0.301.2", "0.310.0", true);
         // #9842: an upgrade without runner selection must never claim convergence.
         for (skip, runners, expected, phrase, forbidden) in [
@@ -4922,13 +4912,6 @@ mod convergence_tests {
                 RunnerConvergenceDisposition::Skipped,
                 "runner convergence skipped",
                 Some("converged"),
-            ),
-            (
-                false,
-                Vec::new(),
-                RunnerConvergenceDisposition::NoRunnersConfigured,
-                "no configured runners",
-                None,
             ),
             (
                 false,

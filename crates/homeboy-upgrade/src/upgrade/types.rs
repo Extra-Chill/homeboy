@@ -61,8 +61,6 @@ pub enum RunnerConvergenceDisposition {
     /// Runner convergence was not requested or could not run. No selected
     /// runner was reported converged.
     Skipped,
-    /// No runners are configured, so there was nothing to converge.
-    NoRunnersConfigured,
     /// Every selected configured runner converged to the controller build.
     Converged,
     /// Busy runners keep their current runtime and refresh opportunistically.

@@ -64,7 +64,6 @@ binaries unchanged.
 - `--check`: Check for updates without installing. Returns version information without making changes.
 - `--force`: Force upgrade even if already at the latest version; does not cancel active work.
 - `--skip-extensions`: Skip automatic extension updates.
-- `--skip-runners`: Explicitly request the default controller-only scope; cannot be combined with `--upgrade-runner`.
 - `--upgrade-runner`: Select configured runners to converge with the controller upgrade. Repeat to target multiple runners.
 - `--runner-only`: With `--upgrade-runner`, preserve the controller and refresh only the selected runners. The response explicitly reports this partial scope and the exact controller-plus-runner convergence command.
 - `--method`: Override install method detection (`homebrew|source|binary`).

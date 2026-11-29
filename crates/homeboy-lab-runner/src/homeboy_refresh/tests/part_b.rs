@@ -906,6 +906,12 @@ fn refresh_reobserves_a_replaced_binary_inside_staging() {
         // The fake binary provides identity but cannot serve a daemon. The
         // transport can report its own failure code rather than generic 1.
         assert_ne!(code, 0, "{output:?}");
+        let reconnect = output
+            .phase_summary
+            .iter()
+            .find(|phase| phase.name == "reconnect_transport")
+            .unwrap_or_else(|| panic!("reconnect_transport phase missing: {output:?}"));
+        assert_eq!(reconnect.status, "failed", "{output:?}");
         assert!(output.failure.is_some());
         assert!(!output.daemon_refreshed);
         assert_eq!(observe(), "homeboy 1.2.3+new");

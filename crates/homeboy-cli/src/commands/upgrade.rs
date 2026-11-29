@@ -19,21 +19,13 @@ pub struct UpgradeArgs {
     #[arg(long)]
     pub skip_extensions: bool,
 
-    /// Upgrade only the controller (the default unless --upgrade-runner is supplied)
-    #[arg(long)]
-    pub skip_runners: bool,
-
     /// Skip restarting declared binary-resident services after the binary swap.
     /// They will be reported as pending with their recovery commands instead.
     #[arg(long)]
     pub no_restart_services: bool,
 
     /// Select the configured runner to converge with the controller. Repeat to target multiple runners.
-    #[arg(
-        long = "upgrade-runner",
-        value_name = "RUNNER_ID",
-        conflicts_with = "skip_runners"
-    )]
+    #[arg(long = "upgrade-runner", value_name = "RUNNER_ID")]
     pub runners: Vec<String>,
 
     /// Refresh selected runners without promoting the controller.
