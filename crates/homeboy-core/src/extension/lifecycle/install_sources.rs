@@ -24,6 +24,8 @@ use homeboy_extension_contract::ExtensionManifest;
 
 pub(super) const ROOT_MANIFEST: &str = "homeboy-extension-root.json";
 const INSTALLED_ROOT_MANIFEST: &str = ".homeboy-extension-root.json";
+/// Records the original local source of a managed refresh snapshot.
+pub(super) const SNAPSHOT_ORIGIN_MARKER: &str = ".homeboy-snapshot-origin";
 
 fn shared_assets_for_manifest(manifest_path: &Path) -> Vec<String> {
     std::fs::read_to_string(manifest_path)
@@ -769,6 +771,39 @@ pub(super) fn run_install_setup(
     revision: Option<&str>,
     replace: bool,
 ) -> Result<()> {
+    run_setup_with_retry(
+        extension_id,
+        &setup_retry(extension_id, source, revision, replace),
+    )
+    .map(|_| ())
+}
+
+/// The command that repeats this install. A managed snapshot is replayed by
+/// refreshing from its recorded origin, because refresh rejects snapshot paths.
+fn setup_retry(
+    extension_id: &str,
+    source: &str,
+    revision: Option<&str>,
+    replace: bool,
+) -> Vec<String> {
+    let origin = super::source::managed_snapshot_source(Path::new(source))
+        .and_then(|snapshot| {
+            std::fs::read_to_string(snapshot.parent()?.join(SNAPSHOT_ORIGIN_MARKER)).ok()
+        })
+        .filter(|origin| !origin.is_empty());
+    if let Some(origin) = origin {
+        return [
+            "homeboy",
+            "extension",
+            "refresh",
+            "--id",
+            extension_id,
+            "--",
+            &origin,
+        ]
+        .map(str::to_owned)
+        .to_vec();
+    }
     let mut retry = [
         "homeboy",
         "extension",
@@ -786,7 +821,7 @@ pub(super) fn run_install_setup(
     if let Some(revision) = revision {
         retry.splice(3..3, ["--ref".to_string(), revision.to_string()]);
     }
-    run_setup_with_retry(extension_id, &retry).map(|_| ())
+    retry
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@ use homeboy_engine_primitives::shell::shell_arg;
 
 use super::install_sources::{
     local_extension_id, local_source_directory, resolve_local_extension,
-    resolved_local_source_revision, shared_assets_for_root, ROOT_MANIFEST,
+    resolved_local_source_revision, shared_assets_for_root, ROOT_MANIFEST, SNAPSHOT_ORIGIN_MARKER,
 };
 use super::{
     derive_id_from_url, install_with_revision, is_git_url, is_local_source, read_source_url,
@@ -175,6 +175,13 @@ fn refresh_snapshot(
     let staged = temp.path().join("snapshot");
     let staged_extension = staged.join(id);
     fs::create_dir_all(&staged_extension).map_err(io_error)?;
+    // Setup failures replay the refresh from this origin; the snapshot path
+    // itself is not a valid refresh source.
+    fs::write(
+        staged.join(SNAPSHOT_ORIGIN_MARKER),
+        origin.to_string_lossy().as_bytes(),
+    )
+    .map_err(io_error)?;
     for entry in fs::read_dir(&source).map_err(io_error)? {
         let entry = entry.map_err(io_error)?;
         // A snapshot has no independent Git checkout. In particular a copied
