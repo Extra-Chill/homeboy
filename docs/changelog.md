@@ -4,6 +4,13 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.508.2] - 2026-11-29
+
+### Fixed
+- preserve Cargo freshness for unchanged gate sources
+- preserve the scoped changed-file manifest through lint
+- bound runner exec artifact transfers
+
 ## [0.508.1] - 2026-11-29
 
 ### Fixed
