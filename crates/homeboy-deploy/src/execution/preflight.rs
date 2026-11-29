@@ -156,7 +156,11 @@ pub(super) fn resolve_preflight_artifact_path(
     // installed binary over a stale build artifact. This handles the case where
     // `homeboy upgrade` installed a new binary but the build artifact is from a
     // previous version — without this, `deploy --shared` would push the old binary.
-    let artifact_path = if is_self_deploy(component) {
+    let artifact_path = if downloaded_artifact.is_none()
+        && config.expected_version.is_none()
+        && config.requested_ref_for(&component.id).is_none()
+        && is_self_deploy(component)
+    {
         match prefer_installed_binary(&artifact_path) {
             Some(installed) => installed,
             None => artifact_path,

@@ -17,7 +17,9 @@ use super::super::types::{
 };
 use super::super::version_overrides::is_self_deploy;
 use super::preflight::{resolve_preflight_artifact_path, validate_preflight_file_artifact};
-use super::release_plan::{release_artifact_plan, ReleaseArtifactPlan};
+use super::release_plan::{
+    rejects_unbound_artifact, release_artifact_plan, ReleaseArtifactPlan, UNBOUND_ARTIFACT,
+};
 use super::strategies::{
     execute_artifact_deploy, execute_file_deploy, execute_git_deploy, FileDeployInput,
     GitDeployInput,
@@ -53,6 +55,11 @@ pub(crate) fn prepare_component_deploy(
     remote_version: Option<String>,
     release_artifact: Option<ReleaseArtifactLease>,
 ) -> std::result::Result<PreparedComponentDeploy, ComponentDeployResult> {
+    let local_version = release_artifact
+        .as_ref()
+        .filter(|_| config.prepared_artifact.is_none())
+        .and(config.expected_version.clone())
+        .or(local_version);
     let version_check = ComponentDeployResult::new(component, base_path)
         .with_versions(local_version.clone(), remote_version.clone())
         .validate_version_downgrade(config);
@@ -88,36 +95,50 @@ pub(crate) fn prepare_component_deploy(
         }
     }
 
-    // Try downloading release artifact from GitHub instead of building locally.
-    // This is the preferred path when the component has remote_url set.
-    // An explicit prepared artifact is the selected payload, even if a release
-    // asset was resolved earlier for this component.
-    let canonical_release_artifact = selected_release_artifact(config, release_artifact.clone());
+    // Use the explicit prepared payload or the run's verified release lease.
+    // Only the local-build route may consult the configured artifact path.
+    let canonical_release_artifact = selected_release_artifact(config, release_artifact);
     let release_artifact: Option<PathBuf> = if let Some(prepared_artifact) =
         config.prepared_artifact.as_ref()
     {
         Some(PathBuf::from(prepared_artifact.effective_path()))
+    } else if let Some(artifact) = canonical_release_artifact.as_ref() {
+        Some(artifact.path.clone())
     } else {
         match release_artifact_plan(component, config, is_git_deploy, is_file_deploy) {
-                ReleaseArtifactPlan::Reuse { tag, .. } => match release_artifact {
-                    Some(artifact) => Some(artifact.path.clone()),
-                    None => return Err(failed_component_deploy_result(
-                        component, base_path, local_version, remote_version, None,
-                        format!("artifact source release_asset failed for '{}' tag {tag}: verified run-scoped artifact is unavailable. Refusing to fall back to local_build", component.id),
-                    ).with_artifact_source(DeployArtifactSource::ReleaseAsset)),
-                },
-                ReleaseArtifactPlan::LocalBuild { reason } => {
-                    if config.dry_run {
-                        homeboy_core::log_status!(
-                            "deploy",
-                            "Local rebuild planned for '{}': {}",
-                            component.id,
-                            reason
-                        );
-                    }
-                    None
-                }
+            ReleaseArtifactPlan::Reuse { tag, .. } => {
+                let reason = format!("release_asset rejected: verified run-scoped artifact is unavailable for tag {tag}");
+                return Err(failed_component_deploy_result(
+                    component,
+                    base_path,
+                    local_version,
+                    remote_version,
+                    None,
+                    format!("{reason}. Refusing to fall back to local_build"),
+                )
+                .with_artifact_source(DeployArtifactSource::ReleaseAsset)
+                .with_warnings(vec![reason, UNBOUND_ARTIFACT.to_string()]));
             }
+            ReleaseArtifactPlan::LocalBuild { reason }
+                if !is_git_deploy
+                    && !is_file_deploy
+                    && rejects_unbound_artifact(config, component) =>
+            {
+                return Err(failed_component_deploy_result(
+                    component,
+                    base_path,
+                    local_version,
+                    remote_version,
+                    None,
+                    UNBOUND_ARTIFACT.to_string(),
+                )
+                .with_warnings(vec![
+                    format!("release_asset not selected: {reason}"),
+                    UNBOUND_ARTIFACT.to_string(),
+                ]));
+            }
+            ReleaseArtifactPlan::LocalBuild { .. } => None,
+        }
     };
     let artifact_source = if is_git_deploy || is_file_deploy {
         None
@@ -254,7 +275,28 @@ pub(crate) fn prepare_component_deploy(
             release_artifact.as_ref(),
         ) {
             Ok(path) => Some(path),
-            Err(result) => return Err(result),
+            Err(mut result) => {
+                if let Some(source) = artifact_source {
+                    result = result.with_artifact_source(source);
+                }
+                if config.expected_version.is_some() || config.has_requested_refs() {
+                    let local_payload_rejected =
+                        canonical_release_artifact.is_none() && config.prepared_artifact.is_none();
+                    result.warnings.push(format!(
+                        "{source} rejected during artifact preflight: {reason}",
+                        source = if canonical_release_artifact.is_some() {
+                            "release_asset"
+                        } else {
+                            "local payload"
+                        },
+                        reason = result.error.as_deref().unwrap_or("validation failed"),
+                    ));
+                    if local_payload_rejected {
+                        result.warnings.push(UNBOUND_ARTIFACT.to_string());
+                    }
+                }
+                return Err(result);
+            }
         }
     };
 
@@ -348,6 +390,37 @@ pub(crate) fn prepare_component_deploy(
         cleanup_local_artifact,
         phase_timings,
     })
+}
+
+pub(crate) fn artifact_selection_evidence(
+    config: &DeployConfig,
+    release: Option<&ReleaseArtifactLease>,
+) -> Vec<String> {
+    if config.expected_version.is_none() && !config.has_requested_refs() {
+        return Vec::new();
+    }
+    if let Some(release) = release {
+        // The verified release asset displaced the local build output.
+        return vec![
+            format!(
+                "release_asset selected: {} (tag {}, name {}, {} bytes, sha256 {})",
+                release.url, release.tag, release.name, release.size, release.sha256
+            ),
+            UNBOUND_ARTIFACT.to_string(),
+        ];
+    }
+    // A provenanced prepared payload is the local build itself: no local
+    // candidate was rejected, so there is nothing unbound to report.
+    config
+        .prepared_artifact
+        .as_ref()
+        .map(|artifact| {
+            vec![format!(
+                "provenanced payload selected: version {}, ref {}, commit {}, sha256 {}",
+                artifact.version, artifact.tag, artifact.source_commit, artifact.sha256
+            )]
+        })
+        .unwrap_or_default()
 }
 
 pub(crate) fn execute_preflighted_component_deploy(

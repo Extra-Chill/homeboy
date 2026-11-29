@@ -35,6 +35,7 @@ pub(super) struct PrepareDeploymentsInput<'a> {
     pub(super) local_versions: &'a HashMap<String, String>,
     pub(super) remote_versions: &'a HashMap<String, String>,
     pub(super) release_artifacts: &'a HashMap<String, ReleaseArtifactLease>,
+    pub(super) materialized_tags: &'a HashMap<String, String>,
 }
 
 pub(super) fn prepare_component_deployments_with_payloads(
@@ -49,6 +50,7 @@ pub(super) fn prepare_component_deployments_with_payloads(
         local_versions,
         remote_versions,
         release_artifacts,
+        materialized_tags,
     } = input;
     let mut prepared_deployments = Vec::new();
     let mut failures = Vec::new();
@@ -58,12 +60,16 @@ pub(super) fn prepare_component_deployments_with_payloads(
         .as_ref()
         .map(|artifact| HashMap::from([(artifact.component_id.clone(), artifact.clone())]))
         .unwrap_or_default();
+    let materialized = |component: &Component| {
+        config.requested_ref_for(&component.id).is_some()
+            || materialized_tags.contains_key(&component.id)
+    };
     let effective_components: Vec<_> = components
         .iter()
         .map(|component| {
             let mut effective =
                 homeboy_core::project::apply_component_overrides(component, project);
-            if config.requested_ref_for(&component.id).is_some() {
+            if materialized(component) {
                 effective.local_path = component.local_path.clone();
             }
             effective
@@ -84,8 +90,7 @@ pub(super) fn prepare_component_deployments_with_payloads(
             preparation_config.requested_refs.clear();
             let mut request =
                 ComponentPayloadPreparationRequest::new(component, &preparation_config);
-            request.config.exact_ref_materialized =
-                config.requested_ref_for(&component.id).is_some();
+            request.config.exact_ref_materialized = materialized(component);
             request
         })
         .collect();
@@ -108,12 +113,7 @@ pub(super) fn prepare_component_deployments_with_payloads(
             })
             .collect());
     }
-    for component in components {
-        let source_path = component.local_path.clone();
-        let mut component = homeboy_core::project::apply_component_overrides(component, project);
-        if config.requested_ref_for(&component.id).is_some() {
-            component.local_path = source_path;
-        }
+    for component in effective_components {
         let effective_config = config.clone();
         let is_artifact_deploy =
             !component.deploy_config().is_git_deploy() && !component.is_file_component();
@@ -128,8 +128,7 @@ pub(super) fn prepare_component_deployments_with_payloads(
             preparation_config.requested_refs.clear();
             let mut request =
                 ComponentPayloadPreparationRequest::new(&component, &preparation_config);
-            request.config.exact_ref_materialized =
-                config.requested_ref_for(&component.id).is_some();
+            request.config.exact_ref_materialized = materialized(&component);
             match artifacts
                 .payloads
                 .prepare(request, &mut artifacts.release_artifacts)
@@ -250,6 +249,7 @@ pub(super) fn prepare_component_deployments(
             local_versions,
             remote_versions,
             release_artifacts,
+            materialized_tags: &HashMap::new(),
         },
         &mut artifacts,
     )?;
@@ -311,6 +311,7 @@ mod tests {
                 local_versions: &versions,
                 remote_versions: &versions,
                 release_artifacts: &canonical_artifacts,
+                materialized_tags: &HashMap::new(),
             },
             &mut artifacts,
         )
@@ -334,6 +335,7 @@ mod tests {
                 local_versions: &versions,
                 remote_versions: &versions,
                 release_artifacts: &canonical_artifacts,
+                materialized_tags: &HashMap::new(),
             },
             &mut artifacts,
         )

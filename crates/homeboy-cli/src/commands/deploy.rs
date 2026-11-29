@@ -81,7 +81,7 @@ pub struct DeployArgs {
     /// Keep build dependencies (skip post-deploy cleanup)
     #[arg(long)]
     pub keep_deps: bool,
-    /// Assert expected version before deploying (abort if local version doesn't match)
+    /// Select a published release version, or assert the version in explicit local-source modes
     #[arg(long)]
     pub version: Option<String>,
     /// Skip auto-pulling latest changes before deploy

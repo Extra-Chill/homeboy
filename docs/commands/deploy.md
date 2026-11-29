@@ -32,7 +32,7 @@ Options:
 - `--force`: deploy even with uncommitted changes
 - `--json`: JSON input spec for bulk operations (`{"component_ids": ["component-id", ...]}`)
 - `--keep-deps`: keep build dependencies and skip post-deploy cleanup.
-- `--version <version>`: assert the expected local component version before deploying; aborts on mismatch.
+- `--version <version>`: select the published release for that version and verify the package version where configured. A selected release asset must verify; Homeboy does not fall back to files in `build/`. If the component has no release-asset route, Homeboy builds from the exact version tag in an isolated checkout. Use `--tagged` to explicitly build that tag instead of using the published asset, or `--ref` to select another exact source while keeping the version assertion.
 - `--no-pull`: skip the automatic pull before deploy.
 - `--head`: deploy the current branch `HEAD` instead of the latest tag.
 - `--ref <git-ref-or-sha>`: resolve a commit from each component's declared Git repository and deploy that exact immutable tree. The configured checkout's current branch and `HEAD` do not affect resolution.
@@ -134,6 +134,7 @@ Notes:
 - `content_key`, when present, identifies the build cache entry. For preview packages that are not cacheable, it is the SHA-256 of the exported bytes instead.
 - Deploy output does not include `build_command`. It records build/deploy exit codes, the artifact path used, and timing for local build work.
 - `deployed_ref` is omitted when no tag or branch ref was deployed.
+- For version-pinned artifact deploys, `warnings` record the selected candidate and why existing local output was not used. Release-resolution errors report candidate rejections in `details.artifact_candidates`.
 - `requested_ref`, `resolved_sha`, `source`, and `resolution_mode` are persisted for `--ref` deploy evidence and omitted for other source modes. `build_provenance.built_from_ref` and `build_provenance.built_from_commit` carry the same identity.
 
 Note: `build_exit_code`/`deploy_exit_code` are numbers when present (not strings).

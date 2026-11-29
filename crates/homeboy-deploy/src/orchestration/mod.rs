@@ -9,8 +9,8 @@ use homeboy_engine_primitives::phase_timing::{PhaseTimer, PhaseTimingReport};
 use homeboy_version::version;
 
 use super::execution::{
-    execute_preflighted_component_deploy, release_artifact_plan, resolve_planned_release_artifact,
-    ReleaseArtifactPlan,
+    artifact_selection_evidence, execute_preflighted_component_deploy, release_artifact_plan,
+    resolve_planned_release_artifact, ReleaseArtifactPlan,
 };
 use super::lifecycle::DeployObservation;
 use super::orchestration_ref_checkout::{
@@ -416,8 +416,6 @@ pub(super) fn prepare_components(
             .collect()
     };
 
-    version::validate_component_versions(&components)?;
-
     // Gather versions. A component resolved without a local checkout falls
     // back to the version implied by its GitHub repository's latest release
     // tag (#14782) — the only "local" version authority it has.
@@ -425,7 +423,8 @@ pub(super) fn prepare_components(
         .iter()
         .filter_map(|c| local_deploy_version(c).map(|v| (c.id.clone(), v)))
         .collect();
-    let local_build_components = local_build_components(&components, config);
+    let local_build_components = local_build_components(&components, &resolved_release_artifacts);
+    version::validate_component_versions(&local_build_components)?;
     let remote_versions = if config.outdated
         || config.behind_upstream
         || config.dry_run
@@ -487,12 +486,6 @@ pub(super) fn prepare_components(
 
     // Only local builds require mutable checkout safety checks. Release assets are
     // resolved and verified above and must not read or alter a source checkout.
-    let local_build_components: Vec<Component> = components
-        .iter()
-        .filter(|component| !resolved_release_artifacts.contains_key(&component.id))
-        .cloned()
-        .collect();
-
     // Sync: pull latest changes before deploying (unless --no-pull or --skip-build)
     if !config.has_requested_refs() && !config.no_pull && !config.skip_build {
         sync_components(&local_build_components)?;
@@ -532,13 +525,21 @@ pub(super) fn prepare_components(
     if !config.has_requested_refs() && !config.head && !config.skip_build {
         let resolved =
             resolve_deploy_tags(&local_build_components, config.expected_version.as_deref())?;
-        let (in_place, shared_root) = partition_shared_root_conflicts(resolved);
+        let (mut in_place, mut materialized_tags) = partition_shared_root_conflicts(resolved);
+        if config.expected_version.is_some() {
+            // A pinned package build must not see ignored build output from the
+            // configured checkout, even when its HEAD is already at the tag.
+            let (source_only, packages): (Vec<_>, Vec<_>) = in_place
+                .into_iter()
+                .partition(|entry| entry.component.deploy_config().is_git_deploy());
+            in_place = source_only;
+            materialized_tags.extend(packages);
+        }
 
-        for entry in &shared_root {
+        for entry in &materialized_tags {
             homeboy_core::log_status!(
                 "deploy",
-                "'{}' shares a git root with a component deploying a different commit — \
-                 materializing tag {} in an isolated worktree",
+                "'{}' materializing tag {} in an isolated worktree",
                 entry.component.id,
                 entry.tag
             );
@@ -547,16 +548,21 @@ pub(super) fn prepare_components(
         // Preserve the tag provenance label (including any stale-tag annotation)
         // so an isolated materialization reports exactly what an in-place tag
         // checkout would have reported.
-        for entry in &shared_root {
+        for entry in &materialized_tags {
             materialized_tag_refs.insert(entry.component.id.clone(), entry.provenance_ref());
         }
 
         // In-place tag checkouts below move HEAD, so these always materialize.
-        let requests: Vec<ExactRefRequest<'_>> = shared_root
+        let qualified_tags: Vec<_> = materialized_tags
             .iter()
-            .map(|entry| ExactRefRequest {
+            .map(|entry| format!("refs/tags/{}", entry.tag))
+            .collect();
+        let requests: Vec<ExactRefRequest<'_>> = materialized_tags
+            .iter()
+            .zip(&qualified_tags)
+            .map(|(entry, tag)| ExactRefRequest {
                 component: &entry.component,
-                requested_ref: &entry.tag,
+                requested_ref: tag,
                 accepted_sha: entry.tag_commit_sha.as_deref(),
             })
             .collect();
@@ -604,7 +610,7 @@ pub(super) fn prepare_components(
     }
     let components = components;
 
-    version::validate_component_versions(&components)?;
+    version::validate_component_versions(&local_build_components)?;
 
     // Verify expected version if --version was specified
     if let Some(ref expected) = config.expected_version {
@@ -638,6 +644,7 @@ pub(super) fn prepare_components(
             local_versions: &local_versions,
             remote_versions: &remote_versions,
             release_artifacts: &resolved_release_artifacts,
+            materialized_tags: &materialized_tag_refs,
         },
         artifacts,
     ) {
@@ -1045,6 +1052,10 @@ pub(super) fn apply_prepared_components(
             &project,
             observation.as_deref_mut(),
         );
+        result.warnings.extend(artifact_selection_evidence(
+            &prepared.config,
+            prepared.canonical_release_artifact.as_ref(),
+        ));
         let mut timings = phase_timings.remove(&component.id).unwrap_or_default();
         timings
             .spans
@@ -1315,28 +1326,35 @@ fn resolve_release_artifacts_for_deploy(
         {
             continue;
         }
-        if let ReleaseArtifactPlan::Reuse { tag, .. } =
-            release_artifact_plan(component, config, false, false)
-        {
-            let artifact =
-                match resolve_planned_release_artifact(component, &tag, release_artifacts) {
-                    Ok(artifact) => artifact,
-                    Err(error) if config.check => {
-                        homeboy_core::log_status!(
-                            "deploy",
-                            "Canonical release package unavailable for '{}' ({error})",
-                            component.id
-                        );
-                        unavailable_canonical_packages.insert(
-                            component.id.clone(),
-                            super::content_manifest::diagnostic_text(&error),
-                        );
-                        continue;
-                    }
-                    // Already coded, detailed, and hinted by
-                    // `release_asset_download_error`; return it intact.
-                    Err(error) => return Err(error),
-                };
+        if let ReleaseArtifactPlan::Reuse { tag, .. } = release_artifact_plan(
+            component,
+            config,
+            component.deploy_config().is_git_deploy(),
+            component.is_file_component(),
+        ) {
+            let artifact = match resolve_planned_release_artifact(
+                component,
+                config,
+                &tag,
+                release_artifacts,
+            ) {
+                Ok(artifact) => artifact,
+                Err(error) if config.check => {
+                    homeboy_core::log_status!(
+                        "deploy",
+                        "Canonical release package unavailable for '{}' ({error})",
+                        component.id
+                    );
+                    unavailable_canonical_packages.insert(
+                        component.id.clone(),
+                        super::content_manifest::diagnostic_text(&error),
+                    );
+                    continue;
+                }
+                // Already coded, detailed, and hinted by
+                // `release_asset_download_error`; return it intact.
+                Err(error) => return Err(error),
+            };
             homeboy_core::log_status!(
                 "deploy",
                 "Verified release asset: tag={} name={} size={} sha256={} source={}",
@@ -2180,6 +2198,9 @@ mod tests {
                 resolve_release_artifacts_for_deploy(&[component], &deploy_config, &mut store)
                     .expect_err("a real deploy must still fail on an unresolvable release asset");
             assert_eq!(err.details["field"].as_str(), Some("github"));
+            assert!(err.details["artifact_candidates"][1]
+                .as_str()
+                .is_some_and(|reason| reason.contains("no fallback")));
         });
     }
 
@@ -4181,13 +4202,14 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn explicit_version_release_asset_keeps_release_identity_and_ignores_stale_local_zip() {
         with_isolated_home(|_| {
             let temp = TempDir::new().expect("temp dir");
             let component_path = temp.path().join("plugin");
             std::fs::create_dir_all(component_path.join("build")).expect("build dir");
-            std::fs::write(component_path.join("plugin.php"), "Version: 1.7.0\n")
+            std::fs::write(component_path.join("plugin.php"), "Version: 1.6.0\n")
                 .expect("source version");
 
             let stale_artifact = component_path.join("build/plugin.zip");
@@ -4200,25 +4222,43 @@ mod tests {
                 "Version: 1.7.0\n",
             );
             let release_bytes = std::fs::read(&release_artifact_path).expect("release bytes");
-            let release = ReleaseArtifactLease::test_new(
-                homeboy_core::git::release_download::ReleaseArtifact {
-                    path: release_artifact_path.clone(),
-                    tag: "v1.7.0".to_string(),
-                    commit: Some("release-commit".to_string()),
-                    url: "https://example.test/plugin/releases/download/v1.7.0/plugin.zip"
-                        .to_string(),
-                    name: "plugin.zip".to_string(),
-                    size: release_bytes.len() as u64,
-                    sha256: crate::sha256_file(&release_artifact_path).expect("sha"),
-                },
-            )
-            .expect("lease");
+            let digest = crate::sha256_file(&release_artifact_path).expect("sha");
+            let metadata = serde_json::json!({
+                "tag_name": "v1.7.0",
+                "assets": [{
+                    "url": "https://api.github.com/repos/example/plugin/releases/assets/1",
+                    "name": "plugin.zip",
+                    "size": release_bytes.len(),
+                    "digest": format!("sha256:{digest}"),
+                }],
+            });
+            let _github = crate::test_support::OfflineGithub::with_binaries(
+                "#!/bin/sh\necho fixture-token\n",
+                &format!(
+                    "#!/bin/sh\ncat >/dev/null\nwhile [ \"$#\" -gt 0 ]; do\n  \
+                     case \"$1\" in\n    \
+                     -o) cp '{}' \"$2\"; exit $? ;;\n    \
+                     */releases/tags/v1.7.0) printf '%s' '{}'; exit 0 ;;\n  \
+                     esac\n  shift\ndone\nexit 22\n",
+                    release_artifact_path.display(),
+                    metadata,
+                ),
+            );
 
+            run_git(&component_path, &["init", "-q"]);
+            run_git(
+                &component_path,
+                &[
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://github.com/example/plugin",
+                ],
+            );
             let component = Component {
                 id: "plugin".to_string(),
                 local_path: component_path.to_string_lossy().to_string(),
                 remote_path: "plugins/plugin".to_string(),
-                remote_url: Some("https://github.com/example/plugin".to_string()),
                 build_artifact: Some("build/plugin.zip".to_string()),
                 extract_command: Some("unzip -o {{artifact}}".to_string()),
                 version_targets: Some(vec![homeboy_core::component::VersionTarget {
@@ -4231,10 +4271,46 @@ mod tests {
             let mut config = base_deploy_config();
             config.component_ids = vec!["plugin".to_string()];
             config.expected_version = Some("1.7.0".to_string());
+            let mut store = ReleaseArtifactStore::default();
+            let resolve = |config: &DeployConfig, store: &mut ReleaseArtifactStore| {
+                resolve_release_artifacts_for_deploy(
+                    std::slice::from_ref(&component),
+                    config,
+                    store,
+                )
+                .expect("resolve published release")
+                .0
+            };
+            let default_release = resolve(&config, &mut store);
+            config.skip_build = true;
+            let releases = resolve(&config, &mut store);
+            let release = &releases["plugin"];
+            assert_eq!(release.sha256, digest);
+            assert_eq!(release.path, default_release["plugin"].path);
+
+            // A version match alone does not make an ambient ZIP reusable.
+            let unbound_component = Component {
+                remote_url: Some("https://gitlab.com/example/plugin".to_string()),
+                ..component.clone()
+            };
+            write_versioned_zip(&stale_artifact, "plugin/plugin.php", "Version: 1.7.0\n");
+            let failures = prepare_component_deployments(
+                &[unbound_component],
+                &config,
+                &Project::default(),
+                "/srv/site",
+                &HashMap::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+            )
+            .err()
+            .expect("reject an unbound ZIP even with the right embedded version");
+            assert!(failures[0].warnings[1].contains("no durable provenance"));
+            write_versioned_zip(&stale_artifact, "plugin/plugin.php", "Version: 1.6.0\n");
 
             let dry_run = run_dry_run_mode(
                 std::slice::from_ref(&component),
-                &HashMap::from([("plugin".to_string(), "1.7.0".to_string())]),
+                &HashMap::from([("plugin".to_string(), "1.6.0".to_string())]),
                 &HashMap::new(),
                 &Project::default(),
                 "/srv/site",
@@ -4248,15 +4324,18 @@ mod tests {
                 dry_run.results[0].artifact_source,
                 Some(DeployArtifactSource::ReleaseAsset)
             );
+            // Plan-only mode never downloads or verifies the asset, so it must
+            // keep reporting the local version instead of the requested one.
+            assert_eq!(dry_run.results[0].local_version.as_deref(), Some("1.6.0"));
 
             let prepared = prepare_component_deployments(
                 std::slice::from_ref(&component),
                 &config,
                 &Project::default(),
                 "/srv/site",
-                &HashMap::from([("plugin".to_string(), "1.7.0".to_string())]),
+                &HashMap::from([("plugin".to_string(), "1.6.0".to_string())]),
                 &HashMap::new(),
-                &HashMap::from([("plugin".to_string(), release)]),
+                &releases,
             )
             .expect("prepare explicit-version release deploy");
 
@@ -4270,8 +4349,13 @@ mod tests {
             );
             assert_eq!(
                 prepared[0].artifact_path.as_deref(),
-                Some(release_artifact_path.as_path())
+                Some(release.path.as_path())
             );
+            assert_eq!(prepared[0].local_version.as_deref(), Some("1.7.0"));
+            assert!(dry_run.results[0]
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("no durable provenance")));
             let deployed_bytes =
                 std::fs::read(prepared[0].artifact_path.as_ref().expect("artifact path"))
                     .expect("prepared bytes");

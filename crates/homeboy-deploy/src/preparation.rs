@@ -12,7 +12,8 @@ use homeboy_core::paths::canonical_or_normalized_local_path;
 use homeboy_engine_primitives::phase_timing::PhaseSpan;
 
 use super::execution::{
-    release_artifact_plan, resolve_planned_release_artifact, ReleaseArtifactPlan,
+    rejects_unbound_artifact, release_artifact_plan, resolve_planned_release_artifact,
+    ReleaseArtifactPlan, UNBOUND_ARTIFACT,
 };
 use super::orchestration_ref_checkout::ExactRefCheckout;
 use super::{sha256_file, DeployConfig, PreparedDeployArtifact};
@@ -426,30 +427,38 @@ fn prepare_payload(
     // A successful extension build is not proof that it overwrote an artifact
     // already present in the selected source tree. Remove every local candidate
     // first: the build must produce exact-ref bytes, or preparation fails closed.
-    if planned_build.is_none() && (exact_ref.is_some() || request.config.exact_ref_materialized) {
+    if !request.config.skip_build
+        && planned_build.is_none()
+        && (exact_ref.is_some() || request.config.exact_ref_materialized)
+    {
         remove_exact_ref_artifacts(&component)?;
     }
 
-    let release_artifact = if request.config.exact_ref_materialized {
-        // `requested_ref` is intentionally cleared after materialization so the
-        // prepared payload does not create another worktree. Keep its source
-        // policy explicit: an exact ref cannot fall back to a release asset.
+    let config = DeployConfig::from_preparation(request);
+    let release_artifact = if request.config.exact_ref_materialized || planned_build.is_some() {
+        // Orchestration selected local source before dispatching builds. Do
+        // not re-plan release reuse against a different, materialized tree.
         None
     } else {
-        match release_artifact_plan(
-            &component,
-            &DeployConfig::from_preparation(request),
-            false,
-            false,
-        ) {
+        match release_artifact_plan(&component, &config, false, false) {
+            // `resolve_planned_release_artifact` already returns a coded,
+            // detailed, hinted error; re-wrapping it would flatten it.
             ReleaseArtifactPlan::Reuse { tag, .. } => Some(resolve_planned_release_artifact(
                 &component,
+                &config,
                 &tag,
                 release_artifacts,
             )?),
             ReleaseArtifactPlan::LocalBuild { .. } => None,
         }
     };
+    if release_artifact.is_none() && rejects_unbound_artifact(&config, &component) {
+        return Err(Error::invalid_argument_for(
+            "artifact",
+            UNBOUND_ARTIFACT,
+            component.id.as_str(),
+        ));
+    }
     let mut generated_source_artifact = None;
     let mut build_timing = None;
     let mut build_key = None;
@@ -501,7 +510,12 @@ fn prepare_payload(
             ));
         }
     }
-    let version = homeboy_version::version::get_component_version(&component).unwrap_or_default();
+    let version = if let Some(release_artifact) = release_artifact.as_ref() {
+        homeboy_version::component_release_tag_version(&component, &release_artifact.tag)?
+            .unwrap_or_default()
+    } else {
+        homeboy_version::version::get_component_version(&component).unwrap_or_default()
+    };
     if request
         .config
         .expected_version
@@ -515,17 +529,21 @@ fn prepare_payload(
             None,
         ));
     }
-    let source_commit = exact_ref
-        .as_ref()
-        .map(|identity| identity.resolved_sha.clone())
-        .or_else(|| {
-            homeboy_core::engine::command::run_in_optional(
-                &component.local_path,
-                "git",
-                &["rev-parse", "HEAD"],
-            )
-        })
-        .unwrap_or_default();
+    let source_commit = if let Some(artifact) = release_artifact.as_ref() {
+        artifact.commit.clone().unwrap_or_default()
+    } else {
+        exact_ref
+            .as_ref()
+            .map(|identity| identity.resolved_sha.clone())
+            .or_else(|| {
+                homeboy_core::engine::command::run_in_optional(
+                    &component.local_path,
+                    "git",
+                    &["rev-parse", "HEAD"],
+                )
+            })
+            .unwrap_or_default()
+    };
     let (durable_path, payload_artifact) = if release_artifact.is_some() {
         (path.clone(), PreparedArtifactCleanup(None))
     } else {

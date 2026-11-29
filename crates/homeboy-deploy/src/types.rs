@@ -237,6 +237,14 @@ impl PreparedDeployArtifact {
             ));
         }
         if let Some(expected_version) = expected_version {
+            if self.tag.trim().is_empty() || self.source_commit.trim().is_empty() {
+                return Err(homeboy_core::error::Error::validation_invalid_argument(
+                    "prepared_artifact",
+                    "Version-pinned prepared artifacts require a recorded ref and source commit",
+                    None,
+                    None,
+                ));
+            }
             if expected_version != self.version {
                 return Err(homeboy_core::error::Error::validation_invalid_argument(
                     "prepared_artifact.version",
@@ -1333,6 +1341,11 @@ mod tests {
 
         assert!(artifact.validate("fixture", Some("1.2.3")).is_ok());
         assert!(artifact.validate("fixture", Some("1.2.4")).is_err());
+        let unbound = PreparedDeployArtifact {
+            source_commit: String::new(),
+            ..artifact.clone()
+        };
+        assert!(unbound.validate("fixture", Some("1.2.3")).is_err());
         assert!(artifact
             .validate_exact_source("fixture", Some("1.2.3"), "0123456789abcdef")
             .is_ok());

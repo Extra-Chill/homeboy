@@ -171,7 +171,11 @@ pub(super) fn resolve_deploy_tags(
         let tag_commit_sha = homeboy_core::engine::command::run_in_optional(
             path,
             "git",
-            &["rev-parse", "--verify", &format!("{tag}^{{commit}}")],
+            &[
+                "rev-parse",
+                "--verify",
+                &format!("refs/tags/{tag}^{{commit}}"),
+            ],
         )
         .map(|sha| sha.trim().to_string());
         let head_commit =
