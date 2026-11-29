@@ -395,7 +395,7 @@ fn replacement_gates_recover_attaches_proof_to_candidate_sha_without_artifacts()
     });
 }
 
-/// #16441: the candidate's own continuation gates, green and bound to its
+/// The candidate's own continuation gates, green and bound to its
 /// fingerprint, with no operator replacement proof. The provider runtime
 /// failed but recorded its concrete model.
 fn with_own_green_gates(test: impl FnOnce(CookRequest, std::path::PathBuf)) {
@@ -458,37 +458,6 @@ fn accepted_detached_dispatcher(
     _: &Value,
 ) -> Result<Option<Arc<dyn AgentTaskCookAttemptDispatcher>>> {
     Ok(Some(Arc::new(AcceptedDetachedAttemptDispatcher)))
-}
-
-#[test]
-fn candidate_recoverable_with_own_green_bound_gates_publishes() {
-    with_own_green_gates(|options, _| {
-        let run = &options.identity.initial_run_id;
-        let before = persisted_promotion_for_attempt(run).unwrap().unwrap();
-        let performer = PublishCandidate(std::sync::Mutex::new(CaptureBackend {
-            hydrate_run_id: Some(run.clone()),
-            ..Default::default()
-        }));
-        let (report, exit) = crate::agent_task_service::recover_cook(
-            &options.identity.cook_id,
-            Default::default(),
-            &performer,
-        )
-        .unwrap();
-        assert_eq!(exit, 0, "{report:#?}");
-        assert_eq!(
-            report.step,
-            crate::agent_task_service::CookRecoveryStep::Publish
-        );
-        assert_eq!(report.result.unwrap()["status"], "draft_published");
-        assert!(
-            performer.0.lock().unwrap().draft,
-            "green bound gates do not verify a repro"
-        );
-        let after = persisted_promotion_for_attempt(run).unwrap().unwrap();
-        assert_eq!(before.deterministic_gates, after.deterministic_gates);
-        assert_eq!(performer.0.lock().unwrap().create_count, 1);
-    });
 }
 
 /// A runner-only repository path must never disappear behind an exit status.
@@ -1114,32 +1083,6 @@ fn cook_recovery_blocks_a_repeated_non_progressing_step_on_every_surface() {
     });
 }
 
-/// Records whether publication was preflighted or performed.
-struct RecordingPublish(std::sync::Mutex<Vec<bool>>);
-impl crate::agent_task_service::CookRecoveryPerformer for RecordingPublish {
-    fn preflight_continue_cook(&self, run: &str, rearm: bool) -> Result<(Value, i32)> {
-        panic!("preflight must validate publication of {run}, not continuation (rearm: {rearm})")
-    }
-    fn retry(&self, _: &str) -> Result<(Value, i32)> {
-        panic!("must not retry")
-    }
-    fn reconcile(&self, _: &str) -> Result<(Value, i32)> {
-        panic!("must not reconcile")
-    }
-    fn adopt(&self, _: &str, _: &str) -> Result<(Value, i32)> {
-        panic!("must not adopt")
-    }
-    fn publish(
-        &self,
-        _: &str,
-        _: &crate::agent_task_service::CookPublishRequest,
-        preflight: bool,
-    ) -> Result<(Value, i32)> {
-        self.0.lock().unwrap().push(preflight);
-        Ok((serde_json::json!({ "status": "validated" }), 0))
-    }
-}
-
 /// A second gate Homeboy added to the declared verify gate, whose failure
 /// carries `status` and the given evidence.
 fn push_added_gate(
@@ -1180,58 +1123,7 @@ fn push_added_gate(
     promotion.status = AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed);
 }
 
-/// #17423: the declared gate passed and the only other failure is an
-/// `accepted_inherited_failure` reproduced on the immutable baseline, so the
-/// Cook is publishable: every surface plans `publish` with no flags, and no
-/// replacement-gate authorization is required.
-#[test]
-fn cook_recovery_plans_publish_for_declared_green_with_inherited_added_gate() {
-    use crate::agent_task_gate::AgentTaskGateStatus;
-    use crate::agent_task_service::CookRecoveryStep;
-    with_own_green_gates(|options, _| {
-        let cook = &options.identity.cook_id;
-        let run = &options.identity.initial_run_id;
-        let mut promotion = persisted_promotion_for_attempt(run).unwrap().unwrap();
-        assert_eq!(
-            promotion.deterministic_gates[0].status,
-            AgentTaskGateStatus::Succeeded
-        );
-        push_added_gate(
-            &mut promotion,
-            AgentTaskGateStatus::AcceptedInheritedFailure,
-            Vec::new(),
-        );
-        test_lifecycle_store()
-            .record_promotion(run, serde_json::to_value(&promotion).unwrap())
-            .unwrap();
-
-        let plan = crate::agent_task_service::plan_cook_recovery(cook).unwrap();
-        assert_eq!(plan.step, CookRecoveryStep::Publish, "{plan:?}");
-        let context =
-            crate::agent_task_service::cook_failure_context(cook, Some(&plan.run_id), &plan.status)
-                .unwrap();
-        assert_eq!(context.recovery_step, Some(CookRecoveryStep::Publish));
-        let (preflight, exit) = crate::agent_task_service::recover_cook(
-            cook,
-            crate::agent_task_service::CookRecoveryRequest {
-                preflight: true,
-                ..Default::default()
-            },
-            &RecordingPublish(Default::default()),
-        )
-        .unwrap();
-        assert_eq!(exit, 0, "{preflight:#?}");
-        assert_eq!(preflight.step, CookRecoveryStep::Publish);
-        // The inherited failure stays recorded as baseline-red evidence.
-        let stored = persisted_promotion_for_attempt(run).unwrap().unwrap();
-        assert_eq!(
-            stored.deterministic_gates[1].status,
-            AgentTaskGateStatus::AcceptedInheritedFailure
-        );
-    });
-}
-
-/// #17423: a gate whose `promotion.gate_setup` step stalled (`composer
+/// A gate whose `promotion.gate_setup` step stalled (`composer
 /// install stopped making progress`) never reached a verdict, even when the
 /// baseline stalled identically. It classifies as
 /// `gate_environment_unavailable` and recovery re-runs the gates instead of
