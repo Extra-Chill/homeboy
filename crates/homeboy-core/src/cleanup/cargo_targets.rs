@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -15,7 +14,6 @@ use crate::{Error, Result};
 
 pub const HOMEBOY_CARGO_TARGET_ROOT_ENV: &str = "HOMEBOY_CARGO_TARGET_ROOT";
 const LOCK_FILE: &str = ".homeboy-lock";
-const PROVIDER_ADMISSION_DIR: &str = ".provider-admission";
 const LEASE_FILE: &str = ".homeboy-lease";
 const OWNER_FILE: &str = ".homeboy-owner";
 const LAST_USED_FILE: &str = ".homeboy-last-used-ms";
@@ -117,8 +115,6 @@ pub struct ManagedCargoTarget {
     seed_ms: u128,
     seed_bytes: u64,
     _lease: Option<SharedCargoTargetLease>,
-    // Released after publication and the private lease have finished.
-    provider_admission: Option<File>,
 }
 
 /// The complete, non-secret compatibility surface used to select a shared
@@ -277,7 +273,6 @@ pub fn acquire_isolated_cargo_target(
         seed_ms: 0,
         seed_bytes: 0,
         _lease: Some(lease),
-        provider_admission: None,
     })
 }
 
@@ -309,98 +304,11 @@ pub fn acquire_managed_cargo_target_for_environment(
     explicit_target: Option<&str>,
     environment: &BTreeMap<String, String>,
 ) -> Result<ManagedCargoTarget> {
-    let compatibility = cargo_target_compatibility_from_environment(source_path, environment);
-    acquire_managed_cargo_target_for_compatibility(
-        owner,
-        source_path,
-        explicit_target,
-        &compatibility,
-    )
-}
-
-/// Admit a provider before it starts, keyed by the same compatibility contract
-/// as its warm Cargo cache. The guard is separate from the cache publication
-/// lock: providers still build in private targets, and gates and cleanup may
-/// access the cache without waiting for a provider to exit.
-pub fn admit_managed_cargo_provider(
-    owner: &str,
-    run_id: &str,
-    source_path: &Path,
-    environment: &BTreeMap<String, String>,
-) -> Result<ManagedCargoTarget> {
-    let compatibility = cargo_target_compatibility_from_environment(source_path, environment);
-    let root = shared_cargo_target_root()?;
-    let admission = try_cargo_provider_admission(&root, owner, &compatibility, run_id)?;
-    let mut target =
-        acquire_managed_cargo_target_for_compatibility(owner, source_path, None, &compatibility)?;
-    target.provider_admission = Some(admission);
-    Ok(target)
-}
-
-fn try_cargo_provider_admission(
-    root: &Path,
-    owner: &str,
-    compatibility: &CargoTargetCompatibility,
-    run_id: &str,
-) -> Result<File> {
-    let identity = format!("{owner}:{}", compatibility.identity());
-    let target = shared_store_dir(root, &identity);
-    // Keep stable lock inodes outside the stores that cache cleanup can remove.
-    let directory = root.join(PROVIDER_ADMISSION_DIR);
-    let lock_path = directory.join(content_hash::sha256_hex(identity.as_bytes()));
-    let error =
-        |operation, source| cargo_lease_io_error(&target, &lock_path, &identity, operation, source);
-    fs::create_dir_all(directory).map_err(|source| error("create admission directory", source))?;
-    // Serialize only the admission decision and holder record. A contender
-    // cannot read a half-written ID or one left by an earlier holder.
-    let open = |path: &Path| {
-        OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(path)
-    };
-    let decision = open(&lock_path.with_extension("decision"))
-        .map_err(|source| error("open admission decision lock", source))?;
-    FileExt::lock_exclusive(&decision)
-        .map_err(|source| error("acquire admission decision lock", source))?;
-    let mut lock = open(&lock_path).map_err(|source| error("open admission lock", source))?;
-    let contention = match FileExt::try_lock_exclusive(&lock) {
-        Ok(true) => None,
-        Ok(false) => Some(fs4::lock_contended_error()),
-        Err(source) if source.kind() == std::io::ErrorKind::WouldBlock => Some(source),
-        Err(source) => return Err(error("acquire admission lock", source)),
-    };
-    if let Some(source) = contention {
-        let holder = fs::read_to_string(&lock_path)
-            .ok()
-            .filter(|holder| !holder.trim().is_empty());
-        let mut error = error("acquire admission lock", source).with_retryable(true);
-        error.message = format!(
-            "{}; competing run: {}",
-            error.message,
-            holder.as_deref().unwrap_or("not yet recorded")
-        );
-        error.details["reason"] = json!("contention");
-        error.details["holder_run_id"] = json!(holder);
-        return Err(error);
-    }
-    lock.set_len(0)
-        .and_then(|()| lock.write_all(run_id.as_bytes()))
-        .map_err(|source| error("record admission holder", source))?;
-    Ok(lock)
-}
-
-fn cargo_target_compatibility_from_environment(
-    source_path: &Path,
-    environment: &BTreeMap<String, String>,
-) -> CargoTargetCompatibility {
     let declared = environment
         .iter()
         .map(|(name, value)| (name.as_str(), value.as_str()))
         .collect::<Vec<_>>();
-    cargo_target_compatibility(source_path, &declared)
+    acquire_managed_cargo_target_with_compatibility(owner, source_path, explicit_target, &declared)
 }
 
 /// Acquire a candidate-private target. The caller must provide the content
@@ -490,7 +398,6 @@ fn acquire_candidate_cargo_target_in(
             path_size(lease.target_dir()).unwrap_or(0)
         },
         _lease: Some(lease),
-        provider_admission: None,
     })
 }
 
@@ -580,7 +487,11 @@ fn acquire_managed_cargo_target_for_compatibility(
     }
 
     let root = shared_cargo_target_root()?;
-    admit_shared_cargo_target(&root)?;
+    admit_shared_cargo_target(&root).map_err(|error| {
+        let identity = format!("{owner}:{}", compatibility.identity());
+        let target = shared_store_dir(&root, &identity);
+        with_cargo_lease_io_context(error, &target, &target.join(LOCK_FILE), &identity)
+    })?;
     let target = acquire_managed_cargo_target_for_compatibility_in(
         &root,
         owner,
@@ -640,6 +551,14 @@ fn acquire_managed_cargo_target_for_compatibility_in_until(
             || false,
         )?);
         seed_worktree_cargo_target_until(&base_dir, lease.target_dir(), Some(seed_deadline))
+            .map_err(|error| {
+                with_cargo_lease_io_context(
+                    error,
+                    &base_dir,
+                    &base_dir.join(LOCK_FILE),
+                    &base_owner,
+                )
+            })
     })?;
 
     Ok(ManagedCargoTarget {
@@ -650,7 +569,6 @@ fn acquire_managed_cargo_target_for_compatibility_in_until(
         seed_bytes: path_size(lease.target_dir()).unwrap_or(0),
         promote_to: Some(base_dir),
         _lease: Some(lease),
-        provider_admission: None,
     })
 }
 
@@ -1049,7 +967,6 @@ fn acquire_explicit_cargo_target_in(
         seed_ms: 0,
         seed_bytes: 0,
         _lease: Some(lease),
-        provider_admission: None,
     })
 }
 
@@ -1236,17 +1153,8 @@ fn acquire_shared_cargo_target_in_until(
             CARGO_TARGET_LEASE_POLL.min(deadline.saturating_duration_since(Instant::now())),
         );
     }
-    write_lifecycle(&target_dir, Some(owner), now).map_err(|mut error| {
-        error.message = format!(
-            "record shared Cargo target lease `{owner}` at {}: {}",
-            target_dir.display(),
-            error.details["error"].as_str().unwrap_or(&error.message)
-        );
-        error.details["target_path"] = json!(target_dir);
-        error.details["lock_path"] = json!(lock_path);
-        error.details["lease_identity"] = json!(owner);
-        error
-    })?;
+    write_lifecycle(&target_dir, Some(owner), now)
+        .map_err(|error| with_cargo_lease_io_context(error, &target_dir, &lock_path, owner))?;
     Ok(SharedCargoTargetLease { target_dir, lock })
 }
 
@@ -1770,9 +1678,6 @@ fn evict_stale_shared_cargo_targets(
     let mut active_owners = Vec::new();
     let mut idle = Vec::new();
     for entry in entries.filter_map(|entry| entry.ok()) {
-        if entry.file_name() == PROVIDER_ADMISSION_DIR {
-            continue;
-        }
         let path = entry.path();
         let Ok(metadata) = fs::symlink_metadata(&path) else {
             continue;
@@ -1838,9 +1743,6 @@ fn inventory(
         fs::read_dir(root).map_err(|error| io_error(error, "read shared Cargo target root"))?
     {
         let entry = entry.map_err(|error| io_error(error, "read shared Cargo target entry"))?;
-        if entry.file_name() == PROVIDER_ADMISSION_DIR {
-            continue;
-        }
         let path = entry.path();
         let metadata = fs::symlink_metadata(&path)
             .map_err(|error| io_error(error, "stat shared Cargo target entry"))?;
@@ -2092,21 +1994,38 @@ fn cargo_lease_io_error(
     operation: &str,
     source: std::io::Error,
 ) -> Error {
-    let os_error = source.to_string();
     let contention = source.kind() == std::io::ErrorKind::WouldBlock;
     let mut error = io_error(source, operation).with_retryable(contention);
     if contention {
         error.details["reason"] = json!("contention");
     }
+    with_cargo_lease_io_context(error, target, lock_path, identity)
+}
+
+fn with_cargo_lease_io_context(
+    mut error: Error,
+    target: &Path,
+    lock_path: &Path,
+    identity: &str,
+) -> Error {
+    if !error.details["lease_identity"].is_null() {
+        return error;
+    }
+    let Some(os_error) = error.details["error"].as_str() else {
+        return error;
+    };
+    let operation = error.details["context"]
+        .as_str()
+        .unwrap_or("access Cargo cache");
     error.message = format!(
         "shared Cargo target lease `{identity}` at {}: {operation} ({}): {os_error}",
         target.display(),
         lock_path.display()
     );
+    error.details["os_error"] = json!(os_error);
     error.details["target_path"] = json!(target);
     error.details["lock_path"] = json!(lock_path);
     error.details["lease_identity"] = json!(identity);
-    error.details["os_error"] = json!(os_error);
     error
 }
 
