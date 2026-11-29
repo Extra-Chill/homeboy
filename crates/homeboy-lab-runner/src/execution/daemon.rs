@@ -686,17 +686,40 @@ fn require_lab_telemetry(endpoint: &str, runner_id: &str) -> Result<()> {
     {
         return Ok(());
     }
+    let daemon_build = version.as_ref().ok().and_then(|body| {
+        body.pointer("/build_identity/display")
+            .or_else(|| body.get("build_identity"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    });
+    let daemon_pid = version
+        .as_ref()
+        .ok()
+        .and_then(|body| body.pointer("/lease/pid"))
+        .and_then(Value::as_u64);
     let reason = match version {
         Ok(body) if body[LAB_HOST_TELEMETRY_VERSION_KEY] == 0 => {
             "Lab host telemetry requires a Linux runner with readable /proc".to_string()
         }
-        Ok(_) => "the active daemon does not advertise Lab host telemetry v1".to_string(),
-        Err(error) => format!("could not verify Lab host telemetry on the active daemon: {error}"),
+        Ok(_) => format!(
+            "the active daemon at {endpoint} ({}) does not advertise Lab host telemetry v1",
+            daemon_build.as_deref().unwrap_or("unknown build")
+        ),
+        Err(error) => format!(
+            "could not verify Lab host telemetry on the active daemon at {endpoint}: {error}"
+        ),
     };
     Err(Error::new(
         ErrorCode::RunnerCapabilityMissing,
         format!("Lab offload refused runner `{runner_id}`: {reason}."),
-        json!({"runner_id": runner_id, "capability": homeboy_lab_contract::LAB_HOST_TELEMETRY_CAPABILITY, "reason": reason}),
+        json!({
+            "runner_id": runner_id,
+            "capability": homeboy_lab_contract::LAB_HOST_TELEMETRY_CAPABILITY,
+            "reason": reason,
+            "endpoint": endpoint,
+            "daemon_build_identity": daemon_build,
+            "daemon_pid": daemon_pid,
+        }),
     ).with_hint("Use a Linux runner with readable /proc and reconnect it with a Homeboy build that supports Lab host telemetry v1."))
 }
 
@@ -752,7 +775,59 @@ mod lab_telemetry_tests {
         server.join().unwrap();
         assert_eq!(error.code, ErrorCode::RunnerCapabilityMissing);
         assert_eq!(error.details["capability"], "lab-host-telemetry");
+        assert_eq!(error.details["endpoint"], endpoint);
         assert!(error.message.contains("does not advertise"));
+        assert!(error.message.contains(&endpoint), "{}", error.message);
+    }
+
+    fn serve_version_once(body: &'static str) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0; 1024];
+            let received = socket.read(&mut request).unwrap();
+            assert!(request[..received].starts_with(b"GET /version "));
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        (endpoint, server)
+    }
+
+    /// The real daemon wraps `/version` in `{"success","data"}` (#19474).
+    #[test]
+    fn lab_telemetry_accepts_an_enveloped_advertising_daemon() {
+        let (endpoint, server) = serve_version_once(
+            r#"{"success":true,"data":{"version":"0.506.2","lab_host_telemetry_version":1}}"#,
+        );
+        let result = require_lab_telemetry(&endpoint, "lab");
+        server.join().unwrap();
+        result.expect("enveloped telemetry v1 is accepted");
+    }
+
+    #[test]
+    fn lab_telemetry_refusal_names_the_enveloped_daemon_build() {
+        let (endpoint, server) = serve_version_once(
+            r#"{"success":true,"data":{"version":"0.502.1","build_identity":{"display":"homeboy 0.502.1+eb503f4"},"lease":{"pid":4242}}}"#,
+        );
+        let error = require_lab_telemetry(&endpoint, "lab").unwrap_err();
+        server.join().unwrap();
+        assert_eq!(error.code, ErrorCode::RunnerCapabilityMissing);
+        assert!(
+            error.message.contains("homeboy 0.502.1+eb503f4"),
+            "{}",
+            error.message
+        );
+        assert_eq!(
+            error.details["daemon_build_identity"],
+            "homeboy 0.502.1+eb503f4"
+        );
+        assert_eq!(error.details["daemon_pid"], 4242);
     }
 }
 
