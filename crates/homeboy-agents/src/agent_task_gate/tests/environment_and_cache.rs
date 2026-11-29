@@ -141,6 +141,9 @@ fn accepted_inherited_failure_rebuilds_the_embedded_plan_step() {
 #[test]
 fn gate_command_uses_the_declared_runtime_scratch_root() {
     let worktree = tempfile::tempdir().expect("worktree");
+    #[cfg(unix)]
+    let scratch = tempfile::tempdir_in("/tmp").expect("short scratch");
+    #[cfg(not(unix))]
     let scratch = tempfile::tempdir().expect("scratch");
 
     let report = run_gate_command_with_policy_and_runtime_tmpdir(

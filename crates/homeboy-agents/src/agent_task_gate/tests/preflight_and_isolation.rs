@@ -465,8 +465,8 @@ fn toolchain_preflight_runs_in_the_invocation_tmpdir() {
     // ENV_MUTEX, so clobbering PATH here would break them under the test
     // harness's parallelism.
     let workspace = tempfile::tempdir().expect("workspace");
-    let runtime_tmpdir = tempfile::tempdir().expect("runtime tmpdir");
-    let bin = tempfile::tempdir().expect("bin");
+    let runtime_tmpdir = tempfile::tempdir_in("/tmp").expect("short runtime tmpdir");
+    let bin = homeboy_core::test_support::exec_capable_tempdir();
     let gate_tmpdir = runtime_tmpdir.path().join("tmp");
 
     // Fails unless every temp-dir variable points at the invocation temp
@@ -901,50 +901,89 @@ fn npm_missing_script_is_a_non_retryable_gate_declaration_failure() {
         .contains("scripts"));
 }
 
-/// A symlinked invocation temp alias must yield sandbox paths that are
-/// simultaneously **short** and **non-symlink**.
-///
-/// Resolving the alias away (canonicalizing) would satisfy the non-symlink
-/// half while discarding the `sockaddr_un` budget the invocation layer
-/// validated on the alias, so this asserts the exported paths stay *under
-/// the alias* rather than under its canonical target.
 #[cfg(unix)]
 #[test]
-fn gate_environment_exports_a_real_directory_beneath_the_invocation_tmp_alias() {
-    let runtime_tmpdir = tempfile::tempdir().expect("runtime tmpdir");
-    let alias_root = tempfile::tempdir().expect("alias root");
-    let alias = alias_root.path().join("runtime-tmp-alias");
-    std::os::unix::fs::symlink(runtime_tmpdir.path(), &alias).expect("runtime temp alias");
+fn isolated_gate_temp_supports_unix_sockets_with_or_without_invocation_scratch() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let runtime = tempfile::tempdir_in("/tmp").expect("short runtime");
+    let deep_runtime = runtime.path().join("deep".repeat(35));
+    fs::create_dir(&deep_runtime).expect("deep runtime directory");
+    use homeboy_core::engine::invocation::{
+        enforce_path_budget, SOCKET_HEADROOM_BYTES, SUN_PATH_CAPACITY,
+    };
+    let canonical_runtime = runtime.path().canonicalize().expect("canonical runtime");
+    let boundary = canonical_runtime.join("x".repeat(
+        SUN_PATH_CAPACITY - SOCKET_HEADROOM_BYTES - 2 - canonical_runtime.as_os_str().len(),
+    ));
+    fs::create_dir(&boundary).expect("boundary runtime");
+    enforce_path_budget(&boundary).expect("invocation fits before appending tmp");
+    let short_alias = runtime.path().join("short");
+    let deep_alias = runtime.path().join("deep");
+    std::os::unix::fs::symlink(runtime.path(), &short_alias).expect("short alias");
+    std::os::unix::fs::symlink(&deep_runtime, &deep_alias).expect("deep alias");
 
-    let selected =
-        selected_gate_environment(&AgentTaskGateEnvironmentPolicy::default(), Some(&alias))
-            .expect("gate environment");
-    let expected_root = alias.join("tmp");
-
-    for name in TMPDIR_ENV_VARS {
+    // Exercise the environment observed by a real gate, including tools that
+    // resolve TMPDIR before binding an IPC socket (as opposed to using it verbatim).
+    let command = r#"python3 -c '
+import os, socket, stat
+root = os.environ["TMPDIR"]
+assert root == os.environ["TMP"] == os.environ["TEMP"]
+assert os.path.isdir(root) and not os.path.islink(root)
+for key in ["HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR"]:
+    path = os.environ[key]
+    assert os.path.commonpath([root, path]) == root
+    assert os.path.isdir(path) and not os.path.islink(path)
+if root != os.environ["EXPECTED_MANAGED_TMP"]:
+    assert stat.S_IMODE(os.stat(root).st_mode) == 0o700
+for parent in [root, os.path.realpath(root)]:
+    path = os.path.join(parent, "tsx-1000", "123456789.sock")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(path)
+    os.unlink(path)
+print(root, end="")
+'"#;
+    let expected_managed = short_alias.join("tmp");
+    let mut policy = AgentTaskGateEnvironmentPolicy::default();
+    policy.variables.insert(
+        "EXPECTED_MANAGED_TMP".into(),
+        expected_managed.display().to_string(),
+    );
+    let mut fallback_paths = std::collections::BTreeSet::new();
+    for (runtime_tmpdir, managed) in [
+        (Some(short_alias.as_path()), true),
+        (Some(deep_runtime.as_path()), false),
+        (Some(deep_alias.as_path()), false),
+        (Some(boundary.as_path()), false),
+        (None, false),
+    ] {
+        let report = run_gate_command_with_policy_and_runtime_tmpdir_and_environment(
+            workspace.path(),
+            1,
+            command,
+            AgentTaskGateVisibility::Visible,
+            AgentTaskGateRevealPolicy::FullEvidence,
+            runtime_tmpdir,
+            &policy,
+            &[],
+        )
+        .expect("gate report");
         assert_eq!(
-            selected.values.get(*name).map(PathBuf::from),
-            Some(expected_root.clone()),
-            "{name} must stay beneath the short invocation temp alias"
+            report.status,
+            AgentTaskGateStatus::Succeeded,
+            "{}",
+            report.stderr
         );
+        let gate_tmp = PathBuf::from(report.stdout);
+        if managed {
+            assert_eq!(gate_tmp, expected_managed);
+            assert!(gate_tmp.is_dir(), "invocation owner keeps its scratch");
+        } else {
+            assert!(!gate_tmp.exists(), "gate fallback must be cleaned up");
+            assert!(fallback_paths.insert(gate_tmp), "scratch must be unique");
+        }
     }
-
-    // The exported root is reached *through* the alias, but is itself a
-    // real directory — the property security-sensitive child tools check.
-    assert!(!fs::symlink_metadata(&expected_root)
-        .expect("gate temp root metadata")
-        .file_type()
-        .is_symlink());
-    assert!(expected_root.is_dir());
-
-    for variable in &selected.report.sanitized {
-        let path = PathBuf::from(&variable.value);
-        assert!(path.starts_with(&expected_root));
-        assert!(!fs::symlink_metadata(path)
-            .expect("isolated path metadata")
-            .file_type()
-            .is_symlink());
-    }
+    assert!(!deep_runtime.join("tmp").exists());
 }
 
 /// Extra-Chill/homeboy#15393: a freshly created cache root must pass the
