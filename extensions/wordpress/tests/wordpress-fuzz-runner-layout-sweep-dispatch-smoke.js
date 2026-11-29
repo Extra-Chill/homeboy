@@ -179,6 +179,7 @@ async function assertNonLayoutSweepWorkloadKeepsExistingPath(root) {
 			request_id: 'standard-run',
 			status: 'succeeded',
 			cases: [{ id: 'case-a', status: 'passed' }],
+			artifacts: [{ name: 'case-log', kind: 'case-log', content: { id: 'case-a', status: 'passed' } }],
 		}),
 	});
 
