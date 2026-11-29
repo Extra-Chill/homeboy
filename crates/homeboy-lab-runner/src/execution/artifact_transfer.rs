@@ -164,7 +164,8 @@ fn download_in_scope(
     let transfer = client
         .stream_read_with_timeout(
             &format!(
-                "unset TAR_OPTIONS; exec tar -cf - -C {} -- {}",
+                // bsdtar (macOS runners) otherwise adds AppleDouble `._*` entries.
+                "unset TAR_OPTIONS; export COPYFILE_DISABLE=1; exec tar -cf - -C {} -- {}",
                 posix_quote_arg(parent),
                 posix_quote_arg(&format!("./{name}"))
             ),
