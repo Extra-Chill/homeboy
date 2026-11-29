@@ -2474,7 +2474,7 @@ fn unmaterialized_selection_refusal(
 pub(crate) fn execute_admitted_cook_arguments(
     argv: Vec<String>,
     runner: Option<String>,
-) -> homeboy::core::Result<i32> {
+) -> homeboy::core::Result<(serde_json::Value, i32)> {
     let mut cli = Cli::try_parse_from(&argv).map_err(|error| {
         Error::validation_invalid_argument("execution_intent.argv", error.to_string(), None, None)
     })?;
@@ -2511,9 +2511,10 @@ pub(crate) fn execute_admitted_cook_arguments(
         cli.runner = Some(selection);
     }
     let preflight = crate::cli_runtime::execution_step_cook_preflight(&cli, &argv)?;
-    if let Some(exit) = run_split_placement_cook(
+    // The Cook report is returned with its exit code so the execution step can
+    // publish the report's declared failure as its own cause (#19411).
+    if let Some(reported) = run_split_placement_cook_with_runtime(
         &cli,
-        &argv,
         None,
         preflight
             .placement
@@ -2522,13 +2523,15 @@ pub(crate) fn execute_admitted_cook_arguments(
             .map(|runner| runner.runner_id.as_str()),
         &preflight.placement,
         None,
+        None,
+        None,
     )? {
-        return Ok(exit);
+        return Ok(reported);
     }
     let Commands::AgentTask(args) = cli.command else {
         unreachable!()
     };
-    Ok(crate::commands::agent_task::run(args)?.1)
+    crate::commands::agent_task::run(args)
 }
 
 pub(crate) struct CliExecutionStepTransport;
@@ -2544,6 +2547,13 @@ impl crate::agents::agent_task_service::ExecutionStepTransport for CliExecutionS
         crate::commands::agent_task::recover::execute_admitted_step(run_id, step, overrides, regate)
     }
     fn admission(&self, argv: Vec<String>, runner: Option<String>) -> homeboy::core::Result<i32> {
+        execute_admitted_cook_arguments(argv, runner).map(|(_, code)| code)
+    }
+    fn admission_reported(
+        &self,
+        argv: Vec<String>,
+        runner: Option<String>,
+    ) -> homeboy::core::Result<(serde_json::Value, i32)> {
         execute_admitted_cook_arguments(argv, runner)
     }
 
@@ -2988,6 +2998,7 @@ fn run_split_placement_cook(
         None,
         None,
     )
+    .map(|reported| reported.map(|(_, exit_code)| exit_code))
 }
 
 fn run_split_placement_cook_with_runtime(
@@ -3000,7 +3011,7 @@ fn run_split_placement_cook_with_runtime(
         Arc<dyn crate::agents::agent_task_service::AgentTaskCookAttemptDispatcher>,
     >,
     executor_override: Option<homeboy::agents::agent_task_scheduler::SharedAgentTaskExecutor>,
-) -> homeboy::core::Result<Option<i32>> {
+) -> homeboy::core::Result<Option<(serde_json::Value, i32)>> {
     let Commands::AgentTask(crate::commands::agent_task::AgentTaskArgs {
         command: crate::commands::agent_task::AgentTaskCommand::Cook(cook),
     }) = &cli.command
@@ -3119,7 +3130,7 @@ fn run_split_placement_cook_with_runtime(
         write_output_file(path, &stdout)?;
     }
     print!("{stdout}");
-    Ok(Some(exit_code))
+    Ok(Some((value, exit_code)))
 }
 
 /// The controller supplies this transport to the cook service. Every attempt

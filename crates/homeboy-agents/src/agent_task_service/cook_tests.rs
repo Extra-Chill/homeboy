@@ -12796,6 +12796,117 @@ fn durable_controller_failure_reports_this_invocation_run_not_the_stale_cook_ind
     });
 }
 
+/// #19411: a daemon kill interrupts the first execution step after the recipe
+/// is durable but before the attempt materializes. The replay then fails to
+/// materialize the lifecycle record. The Cook report must name the concrete
+/// cause in `primary_failure` and `failure_context`, and the zero-execution
+/// Cook must stay recoverable through `recover`, not "start a fresh Cook".
+#[test]
+fn replay_failing_before_materialization_surfaces_its_cause_and_stays_recoverable() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let cook_id = "cook-19411-replay-before-materialization";
+        let options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
+        // The killed first step persisted the recipe; no lifecycle record.
+        persist_initial_recipe(&options).expect("persist durable recipe");
+        let lifecycle = test_lifecycle_store();
+        assert!(!lifecycle
+            .record_exists(&options.identity.initial_run_id)
+            .unwrap());
+
+        // The replay's materialization fails with a concrete cause.
+        let mut report = durable_cook_error_report(
+            &options,
+            Error::internal_io(
+                "No space left on device (os error 28)",
+                Some("write lifecycle record".to_string()),
+            ),
+        )
+        .expect("materialization failure converts into the Cook result contract");
+        // The driver re-projects the report from durable records afterwards;
+        // the cause must survive that re-projection.
+        let recipes = CookRecipeStore::for_lifecycle_store(&lifecycle);
+        super::super::cook_promotion::bind_report_to_stores(
+            &mut report.value,
+            &recipes,
+            &lifecycle,
+            true,
+        );
+
+        assert_eq!(report.exit_code, 1);
+        let primary = report
+            .value
+            .primary_failure
+            .as_ref()
+            .expect("materialization cause is the Cook's primary failure");
+        assert_eq!(primary.phase, "controller");
+        assert!(
+            primary.stderr_excerpt.contains("No space left on device"),
+            "{}",
+            primary.stderr_excerpt
+        );
+
+        let context = report
+            .value
+            .failure_context
+            .as_ref()
+            .expect("durable failure context");
+        assert_eq!(
+            context.lifecycle_state,
+            "recipe_persisted_without_lifecycle_record"
+        );
+        assert_eq!(context.phase, "controller");
+        assert_ne!(
+            context.reason_code, "recipe_persisted_without_lifecycle_record",
+            "the reason names the materialization error, not the symptom"
+        );
+        let diagnostic = context.diagnostic.as_ref().expect("bounded cause");
+        assert!(
+            diagnostic.to_string().contains("No space left on device"),
+            "{diagnostic}"
+        );
+        assert_eq!(context.provider_executions_consumed, 0);
+        assert!(context.recovery_legal, "{context:#?}");
+        assert_eq!(
+            context.recovery_step,
+            Some(crate::agent_task_service::CookRecoveryStep::Continue)
+        );
+        assert!(
+            !context.recovery_reason.contains("Start a fresh Cook"),
+            "{}",
+            context.recovery_reason
+        );
+        let recover = context
+            .legal_actions
+            .iter()
+            .find(|action| action.action == "resume")
+            .expect("recover is legal for the zero-execution Cook");
+        assert!(
+            recover.command.contains("recover")
+                && recover.command.contains(&options.identity.initial_run_id),
+            "{}",
+            recover.command
+        );
+
+        // `recover` plans the same step: continue the exact attempt, which
+        // materializes it from the recipe.
+        let plan = crate::agent_task_service::plan_cook_recovery(cook_id).expect("plan recovery");
+        assert_eq!(plan.status, "recipe_only_recovery_required");
+        assert_eq!(plan.run_id, options.identity.initial_run_id);
+        assert_eq!(
+            plan.step,
+            crate::agent_task_service::CookRecoveryStep::Continue
+        );
+
+        // The exact attempt materializes from the recipe alone.
+        recover_recipe_attempt_with_stores(&recipes, &lifecycle, &options.identity.initial_run_id)
+            .expect("re-materialize from recipe")
+            .expect("attempt materialized");
+        assert!(lifecycle
+            .record_exists(&options.identity.initial_run_id)
+            .unwrap());
+    });
+}
+
 #[test]
 fn exact_checkpoint_destination_mismatch_projects_a_fork_replacement_response() {
     homeboy_core::test_support::with_isolated_home(|_| {
