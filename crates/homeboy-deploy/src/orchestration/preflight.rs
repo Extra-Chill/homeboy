@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use homeboy_core::component::Component;
 use homeboy_core::error::{Error, Result};
@@ -234,6 +234,21 @@ pub(super) fn guard_checkout_required_selectors(
                 .to_string(),
         ]),
     ))
+}
+
+/// Return the components whose payload depends on local source or a local
+/// artifact. Components with a resolved, verified release asset are immutable
+/// remote inputs and intentionally bypass local-checkout safety guards; every
+/// other component keeps them.
+pub(super) fn local_build_components<V>(
+    components: &[Component],
+    resolved_release_artifacts: &HashMap<String, V>,
+) -> Vec<Component> {
+    components
+        .iter()
+        .filter(|component| !resolved_release_artifacts.contains_key(&component.id))
+        .cloned()
+        .collect()
 }
 
 /// Refuse known-stale local source checkouts unless the operator explicitly
@@ -794,9 +809,9 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        guard_checkout_required_selectors, guard_deployment_provenance,
+        check_uncommitted_changes, guard_checkout_required_selectors, guard_deployment_provenance,
         guard_head_matches_invocation_checkout, guard_local_build_downgrades,
-        guard_local_build_source_freshness, warn_non_default_branch,
+        guard_local_build_source_freshness, local_build_components, warn_non_default_branch,
     };
     use crate::DeployConfig;
     use homeboy_core::component::Component;
@@ -1017,6 +1032,35 @@ mod tests {
             )
             .unwrap_or_else(|error| panic!("{local:?} must proceed: {error}"));
         }
+    }
+
+    #[test]
+    fn source_guards_skip_only_components_with_a_resolved_release_asset() {
+        let named = |id: &str| Component {
+            id: id.to_string(),
+            local_path: "/not/a/checkout".to_string(),
+            build_artifact: Some(format!("{id}.zip")),
+            ..Component::default()
+        };
+        let components = [named("released"), named("local")];
+        let resolved = HashMap::from([("released".to_string(), ())]);
+
+        let guarded = local_build_components(&components, &resolved);
+        let guarded_ids: Vec<&str> = guarded.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(guarded_ids, ["local"]);
+
+        // The checkout guard still applies to the locally built component and
+        // never reports the release-backed one.
+        let error = check_uncommitted_changes(&guarded)
+            .expect_err("a local build without a checkout must still be guarded");
+        assert!(error.message.contains("local (/not/a/checkout)"));
+        assert!(!error.message.contains("released"));
+
+        // With every component release-backed, no source guard has anything to check.
+        let all_resolved = HashMap::from([("released".to_string(), ()), ("local".to_string(), ())]);
+        let guarded = local_build_components(&components, &all_resolved);
+        assert!(guarded.is_empty());
+        check_uncommitted_changes(&guarded).expect("release-backed components bypass guards");
     }
 
     fn checkout_less_component() -> Component {

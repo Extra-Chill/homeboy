@@ -43,8 +43,8 @@ mod smoke_check;
 use modes::{extension_skipped_results, run_check_mode, run_dry_run_mode, CheckModeInput};
 use preflight::{
     check_uncommitted_changes, check_unreleased_commits, guard_checkout_required_selectors,
-    guard_head_matches_invocation_checkout, guard_local_build_source_freshness, sync_components,
-    verify_expected_version, warn_non_default_branch,
+    guard_head_matches_invocation_checkout, guard_local_build_source_freshness,
+    local_build_components, sync_components, verify_expected_version, warn_non_default_branch,
 };
 #[cfg(test)]
 use prepared_payloads::prepare_component_deployments;
@@ -423,11 +423,7 @@ pub(super) fn prepare_components(
         .iter()
         .filter_map(|c| local_deploy_version(c).map(|v| (c.id.clone(), v)))
         .collect();
-    let local_build_components: Vec<Component> = components
-        .iter()
-        .filter(|component| !resolved_release_artifacts.contains_key(&component.id))
-        .cloned()
-        .collect();
+    let local_build_components = local_build_components(&components, &resolved_release_artifacts);
     version::validate_component_versions(&local_build_components)?;
     let remote_versions = if config.outdated
         || config.behind_upstream
@@ -4328,6 +4324,9 @@ mod tests {
                 dry_run.results[0].artifact_source,
                 Some(DeployArtifactSource::ReleaseAsset)
             );
+            // Plan-only mode never downloads or verifies the asset, so it must
+            // keep reporting the local version instead of the requested one.
+            assert_eq!(dry_run.results[0].local_version.as_deref(), Some("1.6.0"));
 
             let prepared = prepare_component_deployments(
                 std::slice::from_ref(&component),

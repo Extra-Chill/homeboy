@@ -280,6 +280,8 @@ pub(crate) fn prepare_component_deploy(
                     result = result.with_artifact_source(source);
                 }
                 if config.expected_version.is_some() || config.has_requested_refs() {
+                    let local_payload_rejected =
+                        canonical_release_artifact.is_none() && config.prepared_artifact.is_none();
                     result.warnings.push(format!(
                         "{source} rejected during artifact preflight: {reason}",
                         source = if canonical_release_artifact.is_some() {
@@ -289,7 +291,9 @@ pub(crate) fn prepare_component_deploy(
                         },
                         reason = result.error.as_deref().unwrap_or("validation failed"),
                     ));
-                    result.warnings.push(UNBOUND_ARTIFACT.to_string());
+                    if local_payload_rejected {
+                        result.warnings.push(UNBOUND_ARTIFACT.to_string());
+                    }
                 }
                 return Err(result);
             }
@@ -395,20 +399,28 @@ pub(crate) fn artifact_selection_evidence(
     if config.expected_version.is_none() && !config.has_requested_refs() {
         return Vec::new();
     }
-    let selected = if let Some(release) = release {
-        format!(
-            "release_asset selected: {} (tag {}, name {}, {} bytes, sha256 {})",
-            release.url, release.tag, release.name, release.size, release.sha256
-        )
-    } else if let Some(artifact) = config.prepared_artifact.as_ref() {
-        format!(
-            "provenanced payload selected: version {}, ref {}, commit {}, sha256 {}",
-            artifact.version, artifact.tag, artifact.source_commit, artifact.sha256
-        )
-    } else {
-        return Vec::new();
-    };
-    vec![selected, UNBOUND_ARTIFACT.to_string()]
+    if let Some(release) = release {
+        // The verified release asset displaced the local build output.
+        return vec![
+            format!(
+                "release_asset selected: {} (tag {}, name {}, {} bytes, sha256 {})",
+                release.url, release.tag, release.name, release.size, release.sha256
+            ),
+            UNBOUND_ARTIFACT.to_string(),
+        ];
+    }
+    // A provenanced prepared payload is the local build itself: no local
+    // candidate was rejected, so there is nothing unbound to report.
+    config
+        .prepared_artifact
+        .as_ref()
+        .map(|artifact| {
+            vec![format!(
+                "provenanced payload selected: version {}, ref {}, commit {}, sha256 {}",
+                artifact.version, artifact.tag, artifact.source_commit, artifact.sha256
+            )]
+        })
+        .unwrap_or_default()
 }
 
 pub(crate) fn execute_preflighted_component_deploy(

@@ -413,9 +413,6 @@ fn with_dry_run_artifact_plan(
             "artifact source: verified prepared artifact from commit {}; build phase: skipped; deploy phase: would upload prepared artifact",
             artifact.source_commit
         ));
-        if config.expected_version.is_some() {
-            result.warnings.push(UNBOUND_ARTIFACT.to_string());
-        }
         return result
             .with_artifact_path(Some(artifact.effective_path().to_string()))
             .with_artifact_source(DeployArtifactSource::Prepared);
@@ -426,9 +423,11 @@ fn with_dry_run_artifact_plan(
             result.warnings.push(format!(
                 "artifact source: release asset for tag {tag}; build phase: skipped if asset is available; deploy phase: would upload downloaded asset"
             ));
+            // The asset is not downloaded or verified in plan-only mode, so
+            // keep reporting the local version; only a verified asset may
+            // replace it.
             if config.expected_version.is_some() {
                 result.warnings.push(UNBOUND_ARTIFACT.to_string());
-                result.local_version = config.expected_version.clone();
             }
             result
                 .with_artifact_path(Some(url))
@@ -443,9 +442,8 @@ fn with_dry_run_artifact_plan(
                 result.error = Some(UNBOUND_ARTIFACT.to_string());
                 return result.with_status("failed");
             }
-            if config.expected_version.is_some() {
-                result.warnings.push(UNBOUND_ARTIFACT.to_string());
-            }
+            // No local candidate is rejected here: the local build is the
+            // selected payload, so there is nothing unbound to report.
             result.warnings.push(format!(
                 "artifact source: local rebuild; reason: {reason}; build phase: would run before deploy; deploy phase: would upload local build_artifact"
             ));
@@ -822,6 +820,72 @@ mod tests {
             .warnings
             .iter()
             .any(|warning| warning.contains("verified prepared artifact")));
+    }
+
+    #[test]
+    fn dry_run_reports_unbound_artifact_only_when_a_local_candidate_is_rejected() {
+        let component = Component {
+            id: "fixture".to_string(),
+            local_path: "/not/a/checkout".to_string(),
+            build_artifact: Some("build/fixture.zip".to_string()),
+            ..Component::default()
+        };
+        let plan = |config: &DeployConfig| {
+            with_dry_run_artifact_plan(
+                ComponentDeployResult::new(&component, "/srv/site"),
+                &component,
+                config,
+            )
+        };
+        let unbound = |result: &ComponentDeployResult| {
+            result
+                .warnings
+                .iter()
+                .any(|warning| warning == UNBOUND_ARTIFACT)
+        };
+        let pinned = DeployConfig {
+            dry_run: true,
+            expected_version: Some("1.2.3".to_string()),
+            ..Default::default()
+        };
+
+        // A pinned local rebuild uses the local build: nothing is rejected.
+        let rebuild = plan(&pinned);
+        assert_eq!(
+            rebuild.artifact_source,
+            Some(DeployArtifactSource::LocalBuild)
+        );
+        assert!(!unbound(&rebuild));
+        assert_ne!(rebuild.status, "failed");
+
+        // A provenanced prepared payload is the selected local build.
+        let artifact_path = tempfile::NamedTempFile::new().expect("artifact");
+        let prepared = plan(&DeployConfig {
+            prepared_artifact: Some(PreparedDeployArtifact {
+                component_id: "fixture".to_string(),
+                path: artifact_path.path().display().to_string(),
+                durable_path: artifact_path.path().display().to_string(),
+                size_bytes: 0,
+                sha256: String::new(),
+                version: "1.2.3".to_string(),
+                tag: "v1.2.3".to_string(),
+                source_commit: "abc123".to_string(),
+            }),
+            ..pinned.clone()
+        });
+        assert_eq!(
+            prepared.artifact_source,
+            Some(DeployArtifactSource::Prepared)
+        );
+        assert!(!unbound(&prepared));
+
+        // --skip-build would deploy existing unbound bytes: that candidate is rejected.
+        let rejected = plan(&DeployConfig {
+            skip_build: true,
+            ..pinned.clone()
+        });
+        assert_eq!(rejected.status, "failed");
+        assert!(unbound(&rejected));
     }
 
     #[test]
