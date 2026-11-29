@@ -1415,8 +1415,6 @@ fn terminalize_running_provider_executions(
 #[cfg(test)]
 mod tests {
 
-    /// Tests are the entry point for their own unit of work, so the store
-    /// resolves once here (#7505).
     fn test_lifecycle_store() -> crate::agent_task_lifecycle::AgentTaskLifecycleStore {
         crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
             .expect("lifecycle store")
@@ -1782,83 +1780,45 @@ mod tests {
     }
 
     #[test]
-    fn cook_alias_cancel_treats_a_just_finished_attempt_as_already_satisfied() {
+    fn cook_alias_cancel_only_swallows_the_already_terminal_error_after_a_race() {
         homeboy_core::test_support::with_isolated_home(|_| {
-            let cook_id = "cook-alias-just-finished";
-            let attempt_id = "cook-alias-just-finished-attempt-1";
-            submit_plan(
-                &AgentTaskPlan::new("just-finished-attempt", Vec::new()),
-                Some(attempt_id),
-            )
-            .expect("persist attempt");
-            record_cook_attempt_in_store(&test_lifecycle_store(), cook_id, 1, attempt_id)
-                .expect("index attempt");
-            let attempt_id_for_hook = attempt_id.to_string();
-            install_before_resolved_cancellation_for_test(move || {
-                store::mutate_record(&attempt_id_for_hook, |record| {
-                    set_run_state(record, RunExecutionState::Succeeded);
-                    true
-                })
-                .expect("attempt finishes after alias resolve");
-            });
+            let store = test_lifecycle_store();
+            for persistence_error in [false, true] {
+                let cook_id = format!("cook-alias-terminal-race-{persistence_error}");
+                let attempt_id = format!("{cook_id}-attempt-1");
+                submit_plan(
+                    &AgentTaskPlan::new("terminal-race-attempt", Vec::new()),
+                    Some(&attempt_id),
+                )
+                .expect("persist attempt");
+                record_cook_attempt_in_store(&store, &cook_id, 1, &attempt_id)
+                    .expect("index attempt");
+                let attempt_id_for_hook = attempt_id.clone();
+                install_before_resolved_cancellation_for_test(move || {
+                    store::mutate_record(&attempt_id_for_hook, |record| {
+                        set_run_state(record, RunExecutionState::Succeeded);
+                        true
+                    })
+                    .expect("attempt finishes after alias resolve");
+                });
+                if persistence_error {
+                    install_resolved_cancel_error_for_test(Error::internal_unexpected(
+                        "injected persistence failure",
+                    ));
+                }
 
-            let cancelled = cancel_run(cook_id, None)
-                .expect("Cook alias cancel admits a just-finished attempt");
-            assert_eq!(cancelled.run_id, attempt_id);
-            assert_eq!(cancelled.state(), RunExecutionState::Succeeded);
-        });
-    }
-
-    #[test]
-    fn cook_alias_cancel_preserves_unrelated_errors_when_the_attempt_is_terminal() {
-        homeboy_core::test_support::with_isolated_home(|_| {
-            let cook_id = "cook-alias-preserve-error";
-            let attempt_id = "cook-alias-preserve-error-attempt-1";
-            submit_plan(
-                &AgentTaskPlan::new("preserve-error-attempt", Vec::new()),
-                Some(attempt_id),
-            )
-            .expect("persist attempt");
-            record_cook_attempt_in_store(&test_lifecycle_store(), cook_id, 1, attempt_id)
-                .expect("index attempt");
-            let attempt_id_for_hook = attempt_id.to_string();
-            install_before_resolved_cancellation_for_test(move || {
-                store::mutate_record(&attempt_id_for_hook, |record| {
-                    set_run_state(record, RunExecutionState::Succeeded);
-                    true
-                })
-                .expect("attempt finishes after alias resolve");
-            });
-            install_resolved_cancel_error_for_test(Error::internal_unexpected(
-                "injected persistence failure",
-            ));
-
-            let error = cancel_run(cook_id, None).expect_err("unrelated error is preserved");
-            assert_eq!(error.code, ErrorCode::InternalUnexpected);
-            assert!(error.message.contains("injected persistence failure"));
-            assert!(!is_already_terminal_cancel_error(&error));
-        });
-    }
-
-    #[test]
-    fn exact_run_cancel_of_a_terminal_attempt_stays_an_error() {
-        homeboy_core::test_support::with_isolated_home(|_| {
-            let attempt_id = "exact-terminal-attempt";
-            submit_plan(
-                &AgentTaskPlan::new("exact-terminal", Vec::new()),
-                Some(attempt_id),
-            )
-            .expect("persist attempt");
-            store::mutate_record(attempt_id, |record| {
-                set_run_state(record, RunExecutionState::Succeeded);
-                true
-            })
-            .expect("terminalize");
-
-            let error =
-                cancel_run(attempt_id, None).expect_err("exact terminal cancel stays strict");
-            assert!(is_already_terminal_cancel_error(&error));
-            assert_eq!(error.details["field"], ALREADY_TERMINAL_FIELD);
+                let result = cancel_run(&cook_id, None);
+                if persistence_error {
+                    let error = result.expect_err("unrelated error is preserved");
+                    assert_eq!(error.code, ErrorCode::InternalUnexpected);
+                    assert!(error.message.contains("injected persistence failure"));
+                    assert!(!is_already_terminal_cancel_error(&error));
+                } else {
+                    let record = result.expect("alias accepts a just-finished attempt");
+                    assert_eq!(record.run_id, attempt_id);
+                    assert_eq!(record.state(), RunExecutionState::Succeeded);
+                }
+            }
         });
     }
 
@@ -1905,16 +1865,14 @@ mod tests {
                     terminal_state,
                     "parent cancellation must preserve the terminal child"
                 );
-                assert!(
-                    cancel_exact_run_in_store(
-                        &AgentTaskLifecycleStore::from_environment().expect("lifecycle store"),
-                        &attempt_id,
-                        None,
-                        None,
-                    )
-                    .is_err(),
-                    "direct cancellation retains strict terminal-run semantics"
-                );
+                for error in [
+                    cancel_run(&attempt_id, None).expect_err("direct run ID stays strict"),
+                    cancel_exact_run_in_store(&test_lifecycle_store(), &attempt_id, None, None)
+                        .expect_err("exact cancellation stays strict"),
+                ] {
+                    assert!(is_already_terminal_cancel_error(&error));
+                    assert_eq!(error.details["field"], ALREADY_TERMINAL_FIELD);
+                }
             }
         });
     }

@@ -1,4 +1,4 @@
-//! Durable progress writer and canonical reader migration (#13697).
+//! Durable progress writes, replay, and canonical reads.
 
 use super::*;
 use crate::orchestration::{
@@ -288,11 +288,8 @@ fn reserve_provider_execution_appends_running_progress_once() {
         .is_some_and(|message| message.contains("provider execution running"))));
 }
 
-/// A provider that outlives the observation reconciler's ownerless threshold
-/// must still record its terminal state. The reconciler used to stamp the live
-/// row `stale`, after which the terminal-row guard silently refused the
-/// lifecycle's `running` writes, leaving the provider ledger `running` and
-/// publication refused for a missing succeeded provider runtime.
+/// The generic observation reconciler must not prevent a long-running provider
+/// from persisting its eventual terminal state.
 #[test]
 fn provider_terminal_survives_observation_reconcile_of_a_long_run() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -337,10 +334,7 @@ fn provider_terminal_survives_observation_reconcile_of_a_long_run() {
     );
 }
 
-/// #15978 recurrence: a store shared with an older binary whose generic
-/// reconciler predates the agent-task skip still stamps a live agent-task row
-/// `stale` at 30 minutes. The owner's later `running` writes must supersede
-/// that foreign verdict rather than being dropped by the terminal-row guard.
+/// A verified live provider owner can supersede an externally stamped stale row.
 #[test]
 fn provider_terminal_survives_a_foreign_stale_stamp_on_a_live_run() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -353,8 +347,7 @@ fn provider_terminal_survives_a_foreign_stale_stamp_on_a_live_run() {
     reserve_provider_execution_in_store(&lifecycle_store, run_id, &plan.tasks[0], 1)
         .expect("reserved");
 
-    // Exactly what a pre-#15979 reconciler writes: status `stale` plus its
-    // marker, leaving the typed record untouched.
+    // Stamp the observation row without changing the typed lifecycle record.
     let observation = lifecycle_store
         .open_observation_initialized()
         .expect("observation");
@@ -479,41 +472,6 @@ fn logs_read_does_not_append_historical_metadata_progress() {
 }
 
 #[test]
-fn live_promotion_progress_is_available_to_status_and_logs_before_completion() {
-    let context = homeboy_core::test_support::HermeticTestContext::new();
-    let lifecycle_store = AgentTaskLifecycleStore::new(context.path_roots());
-    let run_id = "durable-live-promotion";
-    lifecycle_store
-        .submit_plan_with_runtime_admission(&test_plan(), run_id, |_| Ok(json!({})))
-        .expect("submitted");
-
-    record_promotion_progress_in_store(
-        &lifecycle_store,
-        run_id,
-        "gate",
-        Some("gate-2"),
-        Some("gate elapsed=12s last-progress=5s"),
-        None,
-    )
-    .expect("persisted live promotion progress");
-
-    let record = status_in_store(&lifecycle_store, run_id).expect("status record");
-    assert_eq!(record.metadata["promotion_progress"]["phase"], "gate");
-    assert_eq!(record.metadata["promotion_progress"]["gate"], "gate-2");
-    assert_eq!(record.metadata["promotion_progress"]["active"], true);
-
-    let logs = logs_in_store(&lifecycle_store, run_id).expect("live promotion logs");
-    assert!(logs.events.iter().any(|event| {
-        event.kind == "gate.heartbeat"
-            && event.data["gate"] == "gate-2"
-            && event.data["heartbeat_at"].is_string()
-    }));
-    let event_count = durable_events(&lifecycle_store, run_id).len();
-    let _ = logs_in_store(&lifecycle_store, run_id).expect("read-only log replay");
-    assert_eq!(durable_events(&lifecycle_store, run_id).len(), event_count);
-}
-
-#[test]
 fn promotion_heartbeat_truncates_large_gate_output_before_event_append() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let lifecycle_store = AgentTaskLifecycleStore::new(context.path_roots());
@@ -546,7 +504,7 @@ fn promotion_heartbeat_truncates_large_gate_output_before_event_append() {
 }
 
 #[test]
-fn live_runner_snapshot_appends_runner_progress_once() {
+fn live_runner_snapshot_projects_logs_and_appends_progress_once() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let lifecycle_store = AgentTaskLifecycleStore::new(context.path_roots());
     let command = vec!["homeboy".to_string(), "agent-task".to_string()];
@@ -582,11 +540,20 @@ fn live_runner_snapshot_appends_runner_progress_once() {
     reconcile_runner_job_snapshot_in_store(&lifecycle_store, &mut record, &snapshot)
         .expect("replayed live reconciliation");
 
-    let events = durable_events(&lifecycle_store, &record.run_id);
-    let progress = events
+    let log = logs_in_store(&lifecycle_store, &record.run_id).expect("live runner logs");
+    let mut progress_events = log
+        .events
         .iter()
-        .find(|event| event.kind == "runner.progress")
-        .expect("runner progress");
+        .filter(|event| event.kind == "runner.progress");
+    let progress = progress_events.next().expect("runner progress");
+    assert!(
+        progress_events.next().is_none(),
+        "snapshot replay adds no progress"
+    );
+    assert_eq!(progress.data["provider"], "openai/gpt-5.6-terra");
+    assert_eq!(progress.data["phase"], "implementing");
+    assert_eq!(progress.data["activity"], "editing lifecycle projection");
+    assert_eq!(progress.data["heartbeat_at_ms"], 42);
     assert!(progress.data["message"]
         .as_str()
         .is_some_and(|message| message.contains("provider started")));
@@ -878,28 +845,6 @@ fn changed_runner_event_content_is_recorded_and_replays_idempotently() {
 }
 
 #[test]
-fn submit_appends_queued_progress_once() {
-    let context = homeboy_core::test_support::HermeticTestContext::new();
-    let lifecycle_store = AgentTaskLifecycleStore::new(context.path_roots());
-    let run_id = "durable-submit-queued";
-    lifecycle_store
-        .submit_plan_with_runtime_admission(&test_plan(), run_id, |_| Ok(json!({})))
-        .expect("submitted");
-    lifecycle_store
-        .write_record(&lifecycle_store.read_record(run_id).expect("record"))
-        .expect("replayed submit write");
-    let events = durable_events(&lifecycle_store, run_id);
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].data["state"], "queued");
-    assert_eq!(events[0].data["message"], "task submitted");
-    assert_eq!(events[0].data["task_id"], "task-a");
-    assert_eq!(
-        events[0].task.as_ref().map(|task| task.as_str()),
-        Some("task-a")
-    );
-}
-
-#[test]
 fn provider_success_and_enrichment_keep_stable_receipts() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let lifecycle_store = AgentTaskLifecycleStore::new(context.path_roots());
@@ -920,6 +865,10 @@ fn provider_success_and_enrichment_keep_stable_receipts() {
         record.metadata["provider_executions"][0]["finished_at"] = json!("2026-07-24T00:01:00Z");
     })
     .expect("succeeded");
+    rewrite_record_in_store(&lifecycle_store, run_id, |record| {
+        record.metadata["provider_executions"][0]["model"] = json!("openai/gpt-5.6-terra");
+    })
+    .expect("corrected terminal model");
     let states: Vec<_> = durable_events(&lifecycle_store, run_id)
         .into_iter()
         .filter_map(|event| event.data["state"].as_str().map(str::to_string))
@@ -933,7 +882,7 @@ fn provider_success_and_enrichment_keep_stable_receipts() {
 }
 
 #[test]
-fn aggregate_repeated_same_state_messages_keep_distinct_receipts() {
+fn aggregate_progress_distinguishes_messages_and_reuses_receipts_on_replay() {
     with_isolated_home(|_| {
         let lifecycle_store = AgentTaskLifecycleStore::from_environment().unwrap();
         let plan = test_plan();
@@ -960,7 +909,27 @@ fn aggregate_repeated_same_state_messages_keep_distinct_receipts() {
         ];
         record_completed_run(&plan, &aggregate, Some("durable-aggregate-repeat"))
             .expect("completed");
-        let events = durable_events(&lifecycle_store, "durable-aggregate-repeat");
+        let events: Vec<_> = durable_events(&lifecycle_store, "durable-aggregate-repeat")
+            .into_iter()
+            .filter(|event| event.kind == "task.state_changed")
+            .collect();
+        aggregate.events.reverse();
+        let mut record = lifecycle_store
+            .read_record("durable-aggregate-repeat")
+            .expect("record");
+        lifecycle_store
+            .import_record_with_aggregate(&mut record, &aggregate)
+            .expect("reordered replay");
+        let log = logs_in_store(&lifecycle_store, &record.run_id).expect("canonical logs");
+        assert!(log
+            .events
+            .iter()
+            .filter(|event| event.kind == "task.state_changed")
+            .eq(events.iter()));
+        assert_eq!(
+            log.schema,
+            homeboy_control_plane_contract::CONTROL_PLANE_EVENT_PAGE_SCHEMA
+        );
         assert_eq!(
             events
                 .iter()
@@ -980,6 +949,15 @@ fn aggregate_repeated_same_state_messages_keep_distinct_receipts() {
         assert_eq!(running[1].data["message"], "second");
         assert_eq!(running[0].data["task_id"], "task-a");
         assert_ne!(running[0].sequence, running[1].sequence);
+        assert_eq!(
+            running[0].schema,
+            homeboy_control_plane_contract::CONTROL_PLANE_EVENT_SCHEMA
+        );
+        assert_eq!(running[0].run.as_str(), record.run_id);
+        assert_eq!(
+            running[0].task.as_ref().map(|id| id.as_str()),
+            Some("task-a")
+        );
     });
 }
 
@@ -1035,88 +1013,30 @@ fn imported_aggregate_does_not_invent_submit_for_foreign_tasks() {
 }
 
 #[test]
-fn queued_identity_survives_submitted_at_revision() {
+fn queued_progress_is_emitted_once_across_record_rewrites() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let lifecycle_store = AgentTaskLifecycleStore::new(context.path_roots());
     let run_id = "durable-age-queued";
     lifecycle_store
         .submit_plan_with_runtime_admission(&test_plan(), run_id, |_| Ok(json!({})))
         .expect("submitted");
+    let original = durable_events(&lifecycle_store, run_id);
+    lifecycle_store
+        .write_record(&lifecycle_store.read_record(run_id).expect("record"))
+        .expect("replay submission write");
     rewrite_record_in_store(&lifecycle_store, run_id, |record| {
         record.submitted_at = "2020-01-01T00:00:00Z".to_string();
     })
     .expect("aged submitted_at");
     let events = durable_events(&lifecycle_store, run_id);
+    assert_eq!(events, original);
     assert_eq!(events.len(), 1);
+    assert_eq!(events[0].data["state"], "queued");
+    assert_eq!(
+        events[0].task.as_ref().map(|task| task.as_str()),
+        Some("task-a")
+    );
     assert_eq!(events[0].data["message"], "task submitted");
-}
-
-#[test]
-fn provider_state_survives_model_correction() {
-    let context = homeboy_core::test_support::HermeticTestContext::new();
-    let lifecycle_store = AgentTaskLifecycleStore::new(context.path_roots());
-    let run_id = "durable-provider-model";
-    let plan = test_plan();
-    lifecycle_store
-        .submit_plan_with_runtime_admission(&plan, run_id, |_| Ok(json!({})))
-        .expect("submitted");
-    rewrite_record_in_store(&lifecycle_store, run_id, |record| {
-        record.metadata["provider_executions"] = json!([{
-            "task_id": "task-a",
-            "attempt": 1,
-            "state": "succeeded",
-            "model": null
-        }]);
-    })
-    .expect("terminal without model");
-    rewrite_record_in_store(&lifecycle_store, run_id, |record| {
-        record.metadata["provider_executions"][0]["model"] = json!("openai/gpt-5.6-terra");
-    })
-    .expect("model correction");
-    let succeeded: Vec<_> = durable_events(&lifecycle_store, run_id)
-        .into_iter()
-        .filter(|event| event.data["state"] == "succeeded")
-        .collect();
-    assert_eq!(succeeded.len(), 1);
-    assert_eq!(succeeded[0].data["message"], "provider execution succeeded");
-}
-
-#[test]
-fn aggregate_replacement_replays_reordered_same_content() {
-    with_isolated_home(|_| {
-        let lifecycle_store = AgentTaskLifecycleStore::from_environment().unwrap();
-        let plan = test_plan();
-        let mut first = succeeded_aggregate(&plan);
-        first.events = vec![
-            AgentTaskProgressEvent {
-                task_id: "task-a".to_string(),
-                state: ControlPlaneState::Running,
-                attempt: 1,
-                message: Some("alpha".to_string()),
-            },
-            AgentTaskProgressEvent {
-                task_id: "task-a".to_string(),
-                state: ControlPlaneState::Running,
-                attempt: 1,
-                message: Some("beta".to_string()),
-            },
-        ];
-        record_completed_run(&plan, &first, Some("durable-reorder")).expect("first aggregate");
-        let mut reordered = first.clone();
-        reordered.events.reverse();
-        let record = lifecycle_store
-            .read_record("durable-reorder")
-            .expect("record");
-        lifecycle_store
-            .import_record_with_aggregate(&mut record.clone(), &reordered)
-            .expect("reordered aggregate replay");
-        let running: Vec<_> = durable_events(&lifecycle_store, "durable-reorder")
-            .into_iter()
-            .filter(|event| event.data["state"] == "running")
-            .map(|event| event.data["message"].as_str().unwrap_or("").to_string())
-            .collect();
-        assert_eq!(running, ["alpha", "beta"]);
-    });
 }
 
 #[test]
