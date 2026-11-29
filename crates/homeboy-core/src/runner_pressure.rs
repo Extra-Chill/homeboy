@@ -1,5 +1,12 @@
-//! Host pressure has one sampling owner. PSI percentages use the avg60 window
-//! for timely admission recovery; without CPU PSI, load per logical CPU is percent.
+//! Host pressure has one sampling owner and one admission predicate. PSI
+//! percentages use the avg60 window for timely admission recovery.
+//!
+//! Every Lab lane (gate jobs, Cook steps, runner readiness) refuses on the same
+//! signals: memory `full` PSI and IO `full` PSI. CPU capacity is the configured
+//! slot budget (#18767). System CPU `some` PSI does not scale with core count
+//! and load mostly counts the Lab's own admitted jobs, so both are reported as
+//! telemetry only (#18058, #19176, #19204). A host without PSI falls back to
+//! load per logical CPU, its only available signal.
 use serde::{ser::SerializeStruct, Deserialize, Serialize, Serializer};
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -58,7 +65,10 @@ impl Default for PressureThresholds {
     fn default() -> Self {
         Self {
             cpu: 10,
-            io: 10,
+            // Workspace sync and dependency hydration reach 10% IO `full` for a
+            // minute on an otherwise idle Lab; now that gates obey IO too, 10%
+            // would hold every lane on routine bursts (#19204).
+            io: 20,
             memory: 5,
             load_per_cpu: default_load_threshold(),
         }
@@ -157,16 +167,13 @@ impl RunnerPressure {
             self.above(thresholds).then(|| "pressure".to_string())
         };
     }
+    /// The one Lab admission predicate. `thresholds.cpu` is retained for config
+    /// compatibility; CPU `some` PSI is telemetry. Without PSI, `cpu` carries
+    /// load per logical CPU and is judged against `load_per_cpu`.
     pub fn above(&self, thresholds: &PressureThresholds) -> bool {
+        let load_fallback = self.cpu.filter(|_| self.load_fallback);
         [
-            (
-                self.cpu,
-                if self.load_fallback {
-                    thresholds.load_per_cpu
-                } else {
-                    thresholds.cpu
-                },
-            ),
+            (load_fallback, thresholds.load_per_cpu),
             (self.io, thresholds.io),
             (self.memory, thresholds.memory),
         ]
@@ -295,13 +302,13 @@ mod tests {
     #[test]
     fn status_reapplies_exec_thresholds_and_reservation_fence() {
         let mut pressure = RunnerPressure {
-            cpu: Some(2500),
+            io: Some(2500),
             ..Default::default()
         };
         pressure.apply_thresholds(&PressureThresholds::default());
         assert_eq!(pressure.admission_reason.as_deref(), Some("pressure"));
         let thresholds = PressureThresholds {
-            cpu: 30,
+            io: 30,
             ..Default::default()
         };
         pressure.apply_thresholds(&thresholds);
@@ -329,8 +336,8 @@ mod tests {
     #[test]
     fn admission_refuses_only_pressure_above_the_applied_thresholds() {
         let defaults = PressureThresholds::default();
-        let relaxed_cpu = PressureThresholds {
-            cpu: 20,
+        let relaxed_io = PressureThresholds {
+            io: 30,
             ..Default::default()
         };
         let pressure = |cpu, io, memory, load_fallback| RunnerPressure {
@@ -340,16 +347,26 @@ mod tests {
             load_fallback,
             ..Default::default()
         };
+        let loaded = |load| RunnerPressure {
+            observed_load_per_cpu: Some(load),
+            ..Default::default()
+        };
         for (mut sample, thresholds, refused) in [
             (pressure(Some(65), None, None, false), &defaults, false),
-            (pressure(Some(1250), None, None, false), &defaults, true),
-            (pressure(Some(1250), None, None, false), &relaxed_cpu, false),
-            (pressure(None, Some(1001), None, false), &defaults, true),
+            // CPU `some` PSI is telemetry: it does not scale with core count.
+            (pressure(Some(6298), None, None, false), &defaults, false),
+            (pressure(None, Some(1001), None, false), &defaults, false),
+            (pressure(None, Some(2001), None, false), &defaults, true),
+            (pressure(None, Some(2001), None, false), &relaxed_io, false),
+            (pressure(None, None, Some(501), false), &defaults, true),
             (
-                pressure(Some(900), Some(900), Some(400), false),
+                pressure(Some(900), Some(1900), Some(400), false),
                 &defaults,
                 false,
             ),
+            // Load mostly counts the Lab's own admitted jobs; slots bound it.
+            (loaded(25_000), &defaults, false),
+            // Without PSI, load per CPU is the only signal.
             (pressure(Some(10_000), None, None, true), &defaults, false),
             (pressure(Some(10_001), None, None, true), &defaults, true),
         ] {
@@ -366,7 +383,8 @@ mod tests {
     #[test]
     fn pressure_sample_source_overrides_host_for_admission_and_telemetry() {
         let _lock = crate::test_support::env_lock();
-        let _source = crate::test_support::EnvVarGuard::set(SAMPLE_ENV, r#"{"cpu":2185}"#);
+        let _source =
+            crate::test_support::EnvVarGuard::set(SAMPLE_ENV, r#"{"cpu":2185,"io":2185}"#);
         let pressure = sample(&PressureThresholds::default());
         assert_eq!(pressure.cpu, Some(2185));
         assert_eq!(pressure.admission_reason.as_deref(), Some("pressure"));
@@ -383,7 +401,7 @@ mod tests {
     fn runtime_snapshot_displays_the_limits_used_for_admission() {
         // Older daemon evidence without limits still deserializes.
         let mut snapshot: crate::daemon::DaemonRuntimeSnapshot = serde_json::from_value(
-            serde_json::json!({"pressure": {"cpu": 1250}, "loaded_at": "now", "paths": []}),
+            serde_json::json!({"pressure": {"io": 2500}, "loaded_at": "now", "paths": []}),
         )
         .unwrap();
         assert_eq!(snapshot.pressure_thresholds, PressureThresholds::default());
@@ -395,12 +413,12 @@ mod tests {
             .admission_reason
             .is_some());
         snapshot.apply_pressure_thresholds(PressureThresholds {
-            cpu: 20,
+            io: 30,
             ..Default::default()
         });
         let output = serde_json::to_value(&snapshot).unwrap();
-        assert_eq!(output["pressure_thresholds"]["cpu"], 20);
-        assert_eq!(output["pressure"]["cpu"], 1250);
+        assert_eq!(output["pressure_thresholds"]["io"], 30);
+        assert_eq!(output["pressure"]["io"], 2500);
         assert!(output["pressure"]["admission_reason"].is_null());
     }
 }

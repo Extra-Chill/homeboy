@@ -1111,7 +1111,8 @@ fn pressure_evidence_lines(lines: &mut Vec<String>, blocker: &Value, details: &V
         let mut exceeded = Vec::new();
         for (index, resource) in PSI_RESOURCES.into_iter().enumerate() {
             if let (Some(reading), Some(limit)) = (readings[index], limits[index]) {
-                if !(index == 0 && load_fallback) && reading > limit.saturating_mul(100) {
+                // CPU `some` PSI is telemetry; only IO and memory refuse (#19204).
+                if index != 0 && reading > limit.saturating_mul(100) {
                     exceeded.push(format!(
                         "{resource} {:.2}% > {limit}%",
                         f64::from(reading) / 100.0

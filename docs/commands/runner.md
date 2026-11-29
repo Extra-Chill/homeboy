@@ -816,8 +816,12 @@ Admission and status carry CPU/IO/memory pressure in hundredths of a percent.
 Linux PSI uses CPU `some` and IO/memory `full`, all on the `avg60`
 window so admission responds to clearing pressure rather than a five-minute tail. Without CPU PSI, loadavg per logical CPU is used; unavailable IO/memory
 readings remain null. `runner.settings.pressure_thresholds` configures integer
-percentage limits (`cpu: 10`, `io: 10`, `memory: 5`, `load_per_cpu: 100` by
-default). `runner status --full` includes the active `pressure_thresholds`
+percentage limits (`cpu: 10`, `io: 20`, `memory: 5`, `load_per_cpu: 100` by
+default). Admission refuses only on IO `full` and memory `full` pressure (or,
+without CPU PSI, on load per CPU against `load_per_cpu`). CPU `some` PSI and
+observed load are telemetry: CPU capacity is the slot budget. Gate jobs and
+Cook steps use this same predicate, so neither lane can hold the host above the
+limit the other is waiting on. `runner status --full` includes the active `pressure_thresholds`
 (whole percent) next to `pressure` (hundredths) in the daemon runtime snapshot.
 Limits block only new admissions; existing work and the concurrency
 ceiling are unchanged. Placement avoids pressured runners and reports `pressure`
