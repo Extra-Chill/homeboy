@@ -83,6 +83,14 @@ pub(crate) fn plan(component_id: &str, options: &ReleaseOptions) -> Result<Relea
         if options.dry_run {
             guard_stale_primary(component_id, &release_scope.git_root)?;
         }
+        if let Some(info) = version_info.as_ref() {
+            super::planning_changelog::guard_prepared_untagged_release(
+                &component,
+                component_id,
+                &release_scope,
+                &info.version,
+            )?;
+        }
     }
     if let Some(ref info) = version_info {
         if let Some(message) = v
@@ -740,6 +748,104 @@ mod tests {
         // now knows origin/main is ahead while HEAD stays at v1.0.0.
         git(&local, &["fetch", "origin"]);
         local
+    }
+
+    #[test]
+    fn prepared_untagged_release_reports_recovery_without_bumping() {
+        use crate::release::{run_command_with_workspace, ReleaseCommandInput};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let local = stale_checkout_fixture(temp.path(), 0);
+        let origin = temp.path().join("origin");
+        std::fs::write(
+            origin.join("homeboy.json"),
+            r#"{"id":"demo","type":"fixture","changelog_target":"CHANGELOG.md","version_targets":[{"file":"VERSION","pattern":"([0-9]+\\.[0-9]+\\.[0-9]+)"}]}"#,
+        )
+        .expect("config");
+        std::fs::write(origin.join("CHANGELOG.md"), "# Changelog\n\n## [1.0.0]\n").unwrap();
+        git(&origin, &["add", "."]);
+        git(&origin, &["commit", "-qm", "fix: repair widget"]);
+        std::fs::write(origin.join("VERSION"), "1.0.1\n").unwrap();
+        std::fs::write(
+            origin.join("CHANGELOG.md"),
+            "# Changelog\n\n## [1.0.1] - 2026-09-21\n\n### Fixed\n\n- Repair widget\n\n## [1.0.0]\n",
+        )
+        .unwrap();
+        git(&origin, &["commit", "-qam", "release: v1.0.1"]);
+        git(&local, &["pull", "--ff-only"]);
+        let path = local.to_str().expect("local path");
+        let head = homeboy_core::git::get_head_commit(path).unwrap();
+        let (preview, exit_code) = run_command_with_workspace(
+            ReleaseCommandInput {
+                component_id: "demo".to_string(),
+                path_override: Some(path.to_string()),
+                dry_run: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("preview reports a blocked release");
+        assert_eq!(exit_code, 1);
+        assert_eq!(preview.result.status, "blocked");
+        assert_eq!(preview.result.new_version.as_deref(), Some("1.0.1"));
+        let message = preview.result.release_summary.join("\n");
+        assert!(message.contains("Version 1.0.1 was prepared"), "{message}");
+        assert!(message.contains("release was not published"), "{message}");
+        assert!(message.contains("--recover --apply"), "{message}");
+        assert!(message.contains("--head --apply"), "{message}");
+
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let error = run_command_with_workspace(
+                ReleaseCommandInput {
+                    component_id: "demo".to_string(),
+                    path_override: Some(path.to_string()),
+                    skip_checks: true,
+                    skip_deps_hydration: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect_err("apply must stop before preparing another version");
+            assert!(error.to_string().contains("Version 1.0.1 was prepared"));
+        });
+        assert_eq!(homeboy_core::git::get_head_commit(path).unwrap(), head);
+        assert!(!homeboy_core::git::tag_exists_locally(path, "v1.0.1").unwrap());
+
+        let (recovered, exit_code) = run_command_with_workspace(
+            ReleaseCommandInput {
+                component_id: "demo".to_string(),
+                path_override: Some(path.to_string()),
+                recover: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("recovery creates and pushes the missing tag in the selected checkout");
+        assert_eq!(
+            exit_code,
+            crate::release::workflow_recover::RECOVERY_INCOMPLETE_EXIT_CODE
+        );
+        assert_eq!(recovered.result.status, "git_recovered");
+        assert!(recovered
+            .result
+            .continuation_command
+            .as_deref()
+            .is_some_and(|command| command.contains("--head") && command.ends_with("--apply")));
+        assert_eq!(homeboy_core::git::get_head_commit(path).unwrap(), head);
+        assert_eq!(
+            homeboy_core::git::remote_tag_commit(path, "v1.0.1").unwrap(),
+            Some(head),
+        );
+        let tagged = plan(
+            "demo",
+            &ReleaseOptions {
+                path_override: Some(path.to_string()),
+                bump_type: "patch".to_string(),
+                ..Default::default()
+            },
+        )
+        .expect("tagged release retains the normal skip plan");
+        assert!(!tagged.enabled());
     }
 
     #[test]
