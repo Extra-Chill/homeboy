@@ -305,6 +305,7 @@ pub fn with_config_lock_for_at<T>(
 /// Polling `LOCK_EX | LOCK_NB` against a deadline turns that into a single
 /// attributable error naming the lock file and the wait.
 ///
+/// `lock_kind` names the resource protected by the lock (for example `"config"`).
 /// `context` is the short operation label used in error details (for example
 /// `"lock config"`). The bound is shared with the config lock and configurable
 /// through [`CONFIG_LOCK_TIMEOUT_ENV`]; `0` restores unbounded blocking.
@@ -314,10 +315,16 @@ pub fn with_config_lock_for_at<T>(
 /// on one thread still self-deadlocks — bounded now, but still wrong. Callers
 /// that can nest need re-entry tracking as well; see [`with_config_lock`].
 #[cfg(unix)]
-pub fn lock_exclusive_bounded(file: &File, lock_path: &Path, context: &str) -> Result<()> {
+pub fn lock_exclusive_bounded(
+    file: &File,
+    lock_path: &Path,
+    lock_kind: &str,
+    context: &str,
+) -> Result<()> {
     lock_bounded(
         file,
         lock_path,
+        lock_kind,
         context,
         libc::LOCK_EX,
         config_lock_timeout(),
@@ -329,6 +336,7 @@ fn lock_shared_bounded(file: &File, lock_path: &Path, context: &str) -> Result<(
     lock_bounded(
         file,
         lock_path,
+        "config",
         context,
         libc::LOCK_SH,
         Some(config_read_lock_timeout()),
@@ -339,6 +347,7 @@ fn lock_shared_bounded(file: &File, lock_path: &Path, context: &str) -> Result<(
 fn lock_bounded(
     file: &File,
     lock_path: &Path,
+    lock_kind: &str,
     context: &str,
     lock_mode: libc::c_int,
     timeout: Option<std::time::Duration>,
@@ -369,18 +378,19 @@ fn lock_bounded(
         if let Some(timeout) = timeout {
             let waited = started.elapsed();
             if waited >= timeout {
-                let holder = read_lock_owner(file);
-                return Err(
-                    config_lock_timeout_error(lock_path, context, timeout, waited, holder)
-                        .with_hint(format!(
-                            "Set {} to change the contention bound; config reads always retain a finite bound.",
-                            CONFIG_LOCK_TIMEOUT_ENV
-                        ))
-                        .with_hint(
-                            "Retry after the named writer finishes. If it exited, its kernel \
-                             lock is released automatically; do not delete config.lock manually.",
-                        ),
-                );
+                return Err(lock_timeout_error(
+                    lock_path, lock_kind, context, timeout, waited, read_lock_owner(file),
+                )
+                .with_hint(format!(
+                    "Set {CONFIG_LOCK_TIMEOUT_ENV} to change the contention bound."
+                ))
+                .with_hint(format!(
+                    "Retry after the holder finishes. Kernel locks are released when the last owning file descriptor closes; do not delete {} manually.",
+                    lock_path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| lock_path.display().to_string())
+                )));
             }
         }
 
@@ -390,7 +400,12 @@ fn lock_bounded(
 }
 
 #[cfg(not(unix))]
-pub fn lock_exclusive_bounded(_file: &File, _lock_path: &Path, _context: &str) -> Result<()> {
+pub fn lock_exclusive_bounded(
+    _file: &File,
+    _lock_path: &Path,
+    _lock_kind: &str,
+    _context: &str,
+) -> Result<()> {
     Ok(())
 }
 
@@ -408,12 +423,15 @@ struct ConfigReadLockGuard {
 }
 
 #[derive(Deserialize, Serialize)]
-struct ConfigLockOwner {
+struct LockOwner {
     pid: u32,
     operation: String,
+    /// RFC 3339 acquisition timestamp.
+    acquired_at: Option<String>,
 }
 
-fn read_lock_owner(file: &File) -> Option<ConfigLockOwner> {
+#[cfg(unix)]
+fn read_lock_owner(file: &File) -> Option<LockOwner> {
     let mut file = file.try_clone().ok()?;
     file.seek(SeekFrom::Start(0)).ok()?;
     let mut owner = String::new();
@@ -422,71 +440,82 @@ fn read_lock_owner(file: &File) -> Option<ConfigLockOwner> {
 }
 
 #[cfg(unix)]
-fn config_lock_timeout_error(
+fn lock_timeout_error(
     lock_path: &Path,
+    lock_kind: &str,
     operation: &str,
     timeout: std::time::Duration,
     waited: std::time::Duration,
-    holder: Option<ConfigLockOwner>,
+    holder: Option<LockOwner>,
 ) -> Error {
-    let holder_pid = holder.as_ref().map(|owner| owner.pid);
-    let holder_operation = holder.as_ref().map(|owner| owner.operation.as_str());
-    let mut error = Error::internal_io(
-        format!(
-            "timed out after {}ms waiting for config lock at {} for '{}'",
-            waited.as_millis(),
-            lock_path.display(),
-            operation,
-        ),
-        Some(operation.to_string()),
-    );
-    error.details = serde_json::json!({
-        "kind": "config_lock_timeout",
-        "path": lock_path,
-        "operation": operation,
-        "timeout_ms": timeout.as_millis(),
-        "waited_ms": waited.as_millis(),
-        "holder_pid": holder_pid,
-        "holder_operation": holder_operation,
-    });
-    error.message = match (holder_pid, holder_operation) {
-        (Some(pid), Some(operation)) => format!(
-            "config lock held by pid {pid} ({operation}); waited {:.1}s",
-            waited.as_secs_f64(),
-        ),
-        _ => format!(
-            "config lock at {} timed out after {:.1}s (holder unknown)",
-            lock_path.display(),
-            waited.as_secs_f64(),
-        ),
+    let held_for_ms = holder
+        .as_ref()
+        .and_then(|owner| owner.acquired_at.as_deref())
+        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+        .map(|at| at.with_timezone(&chrono::Utc))
+        .map(|at| (chrono::Utc::now() - at).num_milliseconds().max(0));
+    let holder_alive = holder
+        .as_ref()
+        .map(|owner| crate::process::pid_is_running(owner.pid));
+    let description = match &holder {
+        Some(owner) => {
+            let mut description = format!("held by pid {} ({})", owner.pid, owner.operation);
+            if let Some(ms) = held_for_ms {
+                description.push_str(&format!(" for {:.1}s", ms as f64 / 1000.0));
+            }
+            if holder_alive == Some(false) {
+                description.push_str("; recorded pid is no longer alive");
+            }
+            description
+        }
+        None => "holder unknown".into(),
     };
-    error.retryable = Some(true);
-    error
+    Error::new(
+        crate::ErrorCode::InternalIoError,
+        format!(
+            "{lock_kind} lock at {} timed out after {:.1}s ({description})",
+            lock_path.display(),
+            waited.as_secs_f64()
+        ),
+        serde_json::json!({
+            "kind": format!("{}_lock_timeout", lock_kind.replace(' ', "_")),
+            "path": lock_path,
+            "operation": operation,
+            "timeout_ms": timeout.as_millis(),
+            "waited_ms": waited.as_millis(),
+            "holder_pid": holder.as_ref().map(|owner| owner.pid),
+            "holder_operation": holder.as_ref().map(|owner| &owner.operation),
+            "holder_acquired_at": holder.and_then(|owner| owner.acquired_at),
+            "holder_held_for_ms": held_for_ms,
+            "holder_alive": holder_alive,
+        }),
+    )
+    .with_retryable(true)
+}
+
+/// Record the owner after acquiring an exclusive lock on this file.
+pub fn write_lock_owner(file: &mut File, operation: &str) -> Result<()> {
+    let owner = LockOwner {
+        pid: std::process::id(),
+        operation: operation.to_string(),
+        acquired_at: Some(chrono::Utc::now().to_rfc3339()),
+    };
+    let owner = serde_json::to_vec(&owner).map_err(|error| {
+        Error::internal_json(error.to_string(), Some("serialize lock owner".to_string()))
+    })?;
+    file.set_len(0)
+        .and_then(|_| file.seek(SeekFrom::Start(0)).map(|_| ()))
+        .and_then(|_| file.write_all(&owner))
+        .and_then(|_| file.sync_data())
+        .map_err(|error| {
+            Error::internal_io(error.to_string(), Some("write lock owner".to_string()))
+        })
 }
 
 impl ConfigLockGuard {
     fn lock(mut file: File, lock_path: &Path, operation: &str) -> Result<Self> {
-        lock_exclusive_bounded(&file, lock_path, operation)?;
-        let owner = ConfigLockOwner {
-            pid: std::process::id(),
-            operation: operation.to_string(),
-        };
-        let owner = serde_json::to_vec(&owner).map_err(|error| {
-            Error::internal_json(
-                error.to_string(),
-                Some("serialize config lock owner".to_string()),
-            )
-        })?;
-        file.set_len(0)
-            .and_then(|_| file.seek(SeekFrom::Start(0)).map(|_| ()))
-            .and_then(|_| file.write_all(&owner))
-            .and_then(|_| file.sync_data())
-            .map_err(|error| {
-                Error::internal_io(
-                    error.to_string(),
-                    Some("write config lock owner".to_string()),
-                )
-            })?;
+        lock_exclusive_bounded(&file, lock_path, "config", operation)?;
+        write_lock_owner(&mut file, operation)?;
         Ok(Self { file })
     }
 
@@ -505,29 +534,17 @@ impl ConfigLockGuard {
                 )
             })?;
         #[cfg(unix)]
-        lock_bounded(&file, lock_path, operation, libc::LOCK_EX, Some(remaining))?;
+        lock_bounded(
+            &file,
+            lock_path,
+            "config",
+            operation,
+            libc::LOCK_EX,
+            Some(remaining),
+        )?;
         #[cfg(not(unix))]
         let _ = remaining;
-        let owner = ConfigLockOwner {
-            pid: std::process::id(),
-            operation: operation.to_string(),
-        };
-        let owner = serde_json::to_vec(&owner).map_err(|error| {
-            Error::internal_json(
-                error.to_string(),
-                Some("serialize config lock owner".to_string()),
-            )
-        })?;
-        file.set_len(0)
-            .and_then(|_| file.seek(SeekFrom::Start(0)).map(|_| ()))
-            .and_then(|_| file.write_all(&owner))
-            .and_then(|_| file.sync_data())
-            .map_err(|error| {
-                Error::internal_io(
-                    error.to_string(),
-                    Some("write config lock owner".to_string()),
-                )
-            })?;
+        write_lock_owner(&mut file, operation)?;
         Ok(Self { file })
     }
 }

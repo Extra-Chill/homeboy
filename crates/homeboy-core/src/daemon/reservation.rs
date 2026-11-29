@@ -103,7 +103,12 @@ fn lock() -> Result<std::fs::File> {
         .truncate(false)
         .open(&lock_path)
         .map_err(|e| Error::internal_unexpected(e.to_string()))?;
-    crate::config::lock_exclusive_bounded(&file, &lock_path, "lock runner reservation")?;
+    crate::config::lock_exclusive_bounded(
+        &file,
+        &lock_path,
+        "runner reservation",
+        "lock runner reservation",
+    )?;
     Ok(file)
 }
 /// Observe the reservation, persisting only lifecycle transitions so status
