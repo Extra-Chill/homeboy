@@ -1306,8 +1306,8 @@ fn materialized_attempt_prefers_its_own_notification_route_then_inherits() {
     with_isolated_home(|_| {
         let store = test_lifecycle_store();
         let route = |thread| homeboy_core::notification_route::NotificationRoute {
-            transport: "discord.run-completion".to_string(),
-            route: format!("discord:v1:thread:{thread}"),
+            transport: "sample.run-completion".to_string(),
+            route: format!("sample:v1:thread:{thread}"),
         };
         for (parent, child_route, expected) in [
             ("inherited-route", None, "16179"),
