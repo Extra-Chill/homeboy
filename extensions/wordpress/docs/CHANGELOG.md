@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [3.57.5] - 2026-11-29
+
+### Fixed
+- validate shipped scripts and restore release coverage
+
 ## [3.57.4] - 2026-11-29
 
 ### Fixed
