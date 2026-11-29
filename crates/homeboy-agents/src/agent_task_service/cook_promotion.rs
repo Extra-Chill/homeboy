@@ -23,7 +23,7 @@ use homeboy_engine_primitives::content_hash;
 use homeboy_engine_primitives::shell::quote_args;
 
 use crate::agent_task_finalization::{
-    finalize_pr_with_backend, preflight_pr_with_backend, AgentTaskPrEvidence,
+    finalize_pr_with_checkpoint, preflight_pr_with_backend, AgentTaskPrEvidence,
     AgentTaskPrFinalizationBackend, AgentTaskPrFinalizationOptions, AgentTaskPrRuntimeGuardrails,
     AgentTaskPrSourceRelationship, AgentTaskPrVerification, RealAgentTaskPrFinalizationBackend,
 };
@@ -2783,6 +2783,7 @@ pub(crate) fn finalize_or_load_cook_pr_with_backend_with_stores<
         finalization,
         backend,
         false,
+        None,
     )
 }
 
@@ -2797,6 +2798,7 @@ fn publish_cook_finalization<B: AgentTaskPrFinalizationBackend + ?Sized>(
     finalization: AgentTaskPrFinalizationOptions,
     backend: &mut B,
     preflight: bool,
+    receipt: Option<&RecoveryPublicationReceipt>,
 ) -> Result<Value> {
     if preflight {
         return preflight_pr_with_backend(finalization, backend, lifecycle_store)
@@ -2806,7 +2808,17 @@ fn publish_cook_finalization<B: AgentTaskPrFinalizationBackend + ?Sized>(
         run_id,
         serde_json::to_value(promotion).unwrap_or(Value::Null),
     )?;
-    let report = finalize_pr_with_backend(finalization, backend, lifecycle_store)?;
+    let report = finalize_pr_with_checkpoint(finalization, backend, lifecycle_store, || {
+        if let Some(receipt) = receipt {
+            lifecycle_store.compare_and_set_exclusive_metadata_value(
+                run_id,
+                receipt.key,
+                receipt.value.clone(),
+                Some(receipt.excludes),
+            )?;
+        }
+        Ok(())
+    })?;
     let value = serde_json::to_value(&report).unwrap_or(Value::Null);
     lifecycle_store.record_cook_finalization(run_id, value.clone())?;
     Ok(value)
@@ -2838,6 +2850,48 @@ pub(crate) fn cook_finalization_options_with_stores(
     promotion: &AgentTaskPromotionReport,
     overrides: Vec<AgentTaskReviewOverride>,
     review_form: Option<&AgentTaskSuppliedReviewForm>,
+) -> Result<AgentTaskPrFinalizationOptions> {
+    cook_finalization_options_with_receipt(
+        store,
+        lifecycle_store,
+        options,
+        successful_run_id,
+        promotion,
+        overrides,
+        review_form,
+        None,
+    )
+}
+
+struct RecoveryPublicationReceipt {
+    run_id: String,
+    key: &'static str,
+    excludes: &'static str,
+    value: Value,
+}
+
+impl RecoveryPublicationReceipt {
+    fn get<'a>(receipt: Option<&'a Self>, metadata: &'a Value, key: &str) -> Option<&'a Value> {
+        receipt
+            .filter(|receipt| receipt.key == key)
+            .map(|receipt| &receipt.value)
+            .or_else(|| metadata.get(key))
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit store, candidate and review inputs"
+)]
+fn cook_finalization_options_with_receipt(
+    store: &super::cook_recipe::CookRecipeStore,
+    lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    options: &CookRequest,
+    successful_run_id: &str,
+    promotion: &AgentTaskPromotionReport,
+    overrides: Vec<AgentTaskReviewOverride>,
+    review_form: Option<&AgentTaskSuppliedReviewForm>,
+    receipt: Option<&RecoveryPublicationReceipt>,
 ) -> Result<AgentTaskPrFinalizationOptions> {
     let path = promotion
         .provenance
@@ -2881,6 +2935,7 @@ pub(crate) fn cook_finalization_options_with_stores(
         promotion,
         successful_run_id,
         review_form,
+        receipt,
     )?;
     review_dossier.overrides = overrides;
     review_dossier.source_relationships =
@@ -2964,6 +3019,7 @@ pub(crate) fn cook_finalization_options_with_stores(
             successful_run_id,
             review_form,
             title_policy,
+            receipt,
         )?)
     };
     let pr_title = form_title
@@ -3088,10 +3144,13 @@ fn terminal_form_title(
     run_id: &str,
     supplied: Option<&AgentTaskSuppliedReviewForm>,
     title_policy: crate::agent_task_review_dossier::PrTitlePolicy,
+    receipt: Option<&RecoveryPublicationReceipt>,
 ) -> Result<String> {
     let form = match supplied {
         Some(supplied) => supplied.form.clone(),
-        None => review_form_for_finalization_in_store(lifecycle_store, run_id, title_policy)?,
+        None => {
+            review_form_for_finalization_in_store(lifecycle_store, run_id, title_policy, receipt)?
+        }
     };
     form.validate(title_policy)?;
     Ok(form.pr_title)
@@ -3197,6 +3256,24 @@ pub(crate) fn recover_cook_pr_with_backend_and_review_form<B: AgentTaskPrFinaliz
     preflight: bool,
     backend: &mut B,
 ) -> Result<Value> {
+    recover_cook_pr_with_receipt(
+        run_or_cook_id,
+        review_form,
+        overrides,
+        preflight,
+        backend,
+        None,
+    )
+}
+
+fn recover_cook_pr_with_receipt<B: AgentTaskPrFinalizationBackend>(
+    run_or_cook_id: &str,
+    review_form: Option<AgentTaskSuppliedReviewForm>,
+    overrides: Vec<AgentTaskReviewOverride>,
+    preflight: bool,
+    backend: &mut B,
+    receipt: Option<&RecoveryPublicationReceipt>,
+) -> Result<Value> {
     let (recipe, recovered_retry) = if super::cook_recipe::recipe_exists(run_or_cook_id)? {
         (super::cook_recipe::load_recipe(run_or_cook_id)?, false)
     } else if let Some(recipe) = super::cook_recipe::load_recipe_for_attempt(run_or_cook_id)? {
@@ -3248,6 +3325,14 @@ pub(crate) fn recover_cook_pr_with_backend_and_review_form<B: AgentTaskPrFinaliz
     // candidate, not a replacement candidate. Recover the source promotion so
     // an exact `--recover <remediation>` cannot hide that applied promotion.
     let run_id = substantive_source_for_empty_remediation(&recipe, &run_id).unwrap_or(run_id);
+    if receipt.is_some_and(|receipt| receipt.run_id != run_id) {
+        return Err(Error::validation_invalid_argument(
+            "run_id",
+            "publication receipt must bind to the exact candidate attempt",
+            Some(run_id),
+            None,
+        ));
+    }
     let timing_store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
         .and_then(|store| store.open_observation_initialized())
         .map_err(|error| {
@@ -3309,7 +3394,7 @@ pub(crate) fn recover_cook_pr_with_backend_and_review_form<B: AgentTaskPrFinaliz
     let supplied_review_form = resolve_supplied_recovery_review_form(&run_id, review_form)?;
     let lifecycle_store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
     let recipe_store = super::cook_recipe::CookRecipeStore::from_current_data_root()?;
-    let finalization = cook_finalization_options_with_stores(
+    let finalization = cook_finalization_options_with_receipt(
         &recipe_store,
         &lifecycle_store,
         &options,
@@ -3317,6 +3402,7 @@ pub(crate) fn recover_cook_pr_with_backend_and_review_form<B: AgentTaskPrFinaliz
         &promotion,
         overrides,
         supplied_review_form.as_ref(),
+        receipt,
     )?;
     if let (false, Some(submission)) = (preflight, &supplied_review_form) {
         // Record the exact validated submission before publication. A retry
@@ -3331,6 +3417,7 @@ pub(crate) fn recover_cook_pr_with_backend_and_review_form<B: AgentTaskPrFinaliz
         finalization,
         backend,
         preflight,
+        receipt,
     )
 }
 
@@ -3733,6 +3820,7 @@ fn cook_review_dossier_with_stores_and_review_form(
     promotion: &AgentTaskPromotionReport,
     successful_run_id: &str,
     review_form: Option<&AgentTaskSuppliedReviewForm>,
+    receipt: Option<&RecoveryPublicationReceipt>,
 ) -> Result<AgentTaskReviewDossier> {
     // A form-only run owns reviewer metadata but carries forward the durable
     // gate proof while its authenticated source owns candidate scope.
@@ -3783,9 +3871,12 @@ fn cook_review_dossier_with_stores_and_review_form(
                 .flatten()
                 .unwrap_or(serde_json::from_value(json!({"summary": ""}))?)
         }
-        None => {
-            review_form_for_finalization_in_store(lifecycle_store, successful_run_id, title_policy)?
-        }
+        None => review_form_for_finalization_in_store(
+            lifecycle_store,
+            successful_run_id,
+            title_policy,
+            receipt,
+        )?,
     };
     let verified_commands = if gap.is_some() {
         crate::agent_task_review_dossier::verified_commands_from_promotion(verification_promotion)
@@ -3804,12 +3895,11 @@ fn cook_review_dossier_with_stores_and_review_form(
         successful_run_id,
         &terminal_form,
     )?;
-    let operator_verified = lifecycle_store
-        .read_record(successful_run_id)?
-        .metadata
-        .get("operator_acceptance")
-        .and_then(|attestation| attestation.get("promotion"))
-        == serde_json::to_value(promotion).ok().as_ref();
+    let record = lifecycle_store.read_record(successful_run_id)?;
+    let operator_verified =
+        RecoveryPublicationReceipt::get(receipt, &record.metadata, "operator_acceptance")
+            .and_then(|attestation| attestation.get("promotion"))
+            == serde_json::to_value(promotion).ok().as_ref();
     let repro = if operator_verified && promotion.applied_with_passing_verdict() {
         crate::agent_task_review_dossier::AgentTaskReviewRepro::OperatorVerified
     } else {
@@ -3839,12 +3929,8 @@ fn cook_review_dossier_with_stores_and_review_form(
             url: None,
         });
     }
-    let partial = lifecycle_store
-        .read_record(successful_run_id)?
-        .metadata
-        .get("partial_delivery")
-        .cloned();
-    if let Some(partial) = &partial {
+    let partial = RecoveryPublicationReceipt::get(receipt, &record.metadata, "partial_delivery");
+    if let Some(partial) = partial {
         evidence.push(AgentTaskReviewEvidence {
             summary: format!(
                 "Partial delivery. Remaining scope: {}",
@@ -4535,7 +4621,7 @@ pub fn candidate_publication_title(
     let title_policy = agent_task_lifecycle::load_plan_in_store(store, run_id)
         .map(|plan| crate::agent_task_review_dossier::PrTitlePolicy::from_plan(&plan))
         .unwrap_or(crate::agent_task_review_dossier::PrTitlePolicy::ConventionalCommit);
-    if let Ok(form) = review_form_for_finalization_in_store(store, run_id, title_policy) {
+    if let Ok(form) = review_form_for_finalization_in_store(store, run_id, title_policy, None) {
         return Ok(form.pr_title);
     }
     let recipe = super::load_recipe_for_attempt(run_id)?;
@@ -4631,6 +4717,7 @@ fn review_form_for_finalization_in_store(
     lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
     run_id: &str,
     title_policy: crate::agent_task_review_dossier::PrTitlePolicy,
+    receipt: Option<&RecoveryPublicationReceipt>,
 ) -> Result<crate::agent_task_review_dossier::AiFilledReviewForm> {
     let outcome = selected_outcome_for_attempt_in_store(lifecycle_store, run_id)?;
     crate::agent_task_review_dossier::AiFilledReviewForm::from_outcome_outputs(&outcome.outputs)
@@ -4648,7 +4735,7 @@ fn review_form_for_finalization_in_store(
             })?;
             form.validate(title_policy)?;
             let record = lifecycle_store.read_record(run_id)?;
-            if let Some(attestation) = record.metadata.get("operator_acceptance") {
+            if let Some(attestation) = RecoveryPublicationReceipt::get(receipt, &record.metadata, "operator_acceptance") {
                 let promotion = persisted_promotion_for_attempt_in_store(lifecycle_store, run_id)?;
                 if promotion.as_ref().is_some_and(|promotion| {
                     promotion.applied_with_passing_verdict()
@@ -4661,7 +4748,7 @@ fn review_form_for_finalization_in_store(
                     ));
                 }
             }
-            if record.metadata.get("partial_delivery").is_none() {
+            if RecoveryPublicationReceipt::get(receipt, &record.metadata, "partial_delivery").is_none() {
                 form.ensure_publishable()?;
             }
             Ok(form)

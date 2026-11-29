@@ -121,6 +121,58 @@ fn history_and_status_find_a_detached_publication_beyond_the_first_storage_page(
 }
 
 #[test]
+fn cook_refuses_an_owned_pr_before_creating_a_new_run() {
+    with_isolated_home(|_| {
+        persist_cook_run(
+            "owning-attempt",
+            "owning-cook",
+            ISSUE_URL,
+            "2026-11-18T00:00:00Z",
+            RunExecutionState::Succeeded,
+            json!({}),
+            Some("aaa111"),
+        );
+        let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment().unwrap();
+        store
+            .record_cook_attempt("owning-cook", 1, "owning-attempt")
+            .unwrap();
+        agent_task_lifecycle::record_cook_finalization_in_store(
+            &store,
+            "owning-attempt",
+            json!({"status": "review_ready", "pr_url": PR_URL}),
+        )
+        .unwrap();
+        let before = store.read_records().unwrap().len();
+        let task = format!("{PR_URL}#discussion");
+        for preview in [false, true] {
+            let mut argv = vec![
+                "homeboy",
+                "agent-task",
+                "cook",
+                "--task-url",
+                &task,
+                "--prompt",
+                "Address the review",
+            ];
+            if preview {
+                argv.push("--preview");
+            }
+            let Commands::AgentTask(args) = Cli::try_parse_from(argv).unwrap().command else {
+                panic!("expected agent-task");
+            };
+            let error = crate::commands::agent_task::run(args).unwrap_err();
+            assert!(
+                error
+                    .message
+                    .contains("homeboy agent-task cook-feedback owning-cook --file feedback.md"),
+                "{error:?}"
+            );
+        }
+        assert_eq!(store.read_records().unwrap().len(), before);
+    });
+}
+
+#[test]
 fn history_returns_issue_cook_and_pr_task_rework_newest_first_with_outcomes() {
     with_isolated_home(|_| {
         // Cook 1 worked the issue and published the PR.

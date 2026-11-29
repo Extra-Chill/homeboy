@@ -1138,14 +1138,29 @@ impl AgentTaskLifecycleStore {
         key: &str,
         value: Value,
     ) -> Result<()> {
+        self.compare_and_set_exclusive_metadata_value(run_id, key, value, None)
+    }
+
+    pub(crate) fn compare_and_set_exclusive_metadata_value(
+        &self,
+        run_id: &str,
+        key: &str,
+        value: Value,
+        excludes: Option<&str>,
+    ) -> Result<()> {
         let run_id = sanitize_run_id(run_id);
-        let mut conflict = false;
+        let mut conflict = None;
         self.mutate_record(&run_id, |record| {
             let metadata = record.ensure_metadata_object();
+            if let Some(other) = excludes.filter(|other| metadata.contains_key(*other)) {
+                conflict = Some(format!("durable metadata already contains {other}"));
+                return false;
+            }
             match metadata.get(key) {
                 Some(existing) if existing == &value => false,
                 Some(_) => {
-                    conflict = true;
+                    conflict =
+                        Some("durable metadata already contains a different value".to_string());
                     false
                 }
                 None => {
@@ -1155,10 +1170,10 @@ impl AgentTaskLifecycleStore {
                 }
             }
         })?;
-        if conflict {
+        if let Some(message) = conflict {
             return Err(Error::validation_invalid_argument(
                 key,
-                "durable metadata already contains a different value",
+                message,
                 Some(run_id),
                 None,
             ));
