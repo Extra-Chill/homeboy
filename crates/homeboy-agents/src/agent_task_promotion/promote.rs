@@ -2380,7 +2380,11 @@ fn run_promotion_gates_inner(
         gate.reclassify_setup_stall();
         if let Some((base_sha, snapshot)) = comparison_base_sha.zip(comparison_snapshot.as_deref())
         {
-            if crate::agent_task_service::awaits_base_comparison(gate, &options.gates.repro) {
+            // A cancelled gate says nothing about the candidate; never replay it
+            // on base, and let it block the round as before.
+            if gate.termination != crate::agent_task_gate::AgentTaskGateTermination::Cancelled
+                && crate::agent_task_service::awaits_base_comparison(gate, &options.gates.repro)
+            {
                 // As with post-round replay, probe the candidate without gate-written
                 // changes. Do not carry writes from the failed gate or its probes
                 // into the successor gates if the failure turns out to be inherited.
