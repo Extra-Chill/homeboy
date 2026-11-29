@@ -32,8 +32,9 @@ pub enum AgentTaskDiscoveryFilter {
 const AGENT_TASK_PAGE_CURSOR_SCHEMA: &str = "homeboy/agent-task-discovery-cursor/v1";
 /// Filter identities are stored in durable plans rather than indexed observation
 /// columns. Inspect enough physical history to make sparse scopes useful, while
-/// keeping every request's storage work explicitly bounded.
-const FILTERED_DISCOVERY_PHYSICAL_LIMIT: usize = 100;
+/// keeping every request's storage work explicitly bounded. Public so paging
+/// tests size their fixtures from it instead of a literal that can drift.
+pub const FILTERED_DISCOVERY_PHYSICAL_LIMIT: usize = 100;
 /// Both the matching output and the physical sparse-search window are bounded
 /// at this ceiling. The response retains a larger requested limit separately.
 pub const MAX_AGENT_TASK_DISCOVERY_PAGE_LIMIT: usize = 100;

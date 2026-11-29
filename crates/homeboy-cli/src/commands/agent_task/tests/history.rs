@@ -5,7 +5,9 @@ use super::support::*;
 use crate::cli_surface::{Cli, Commands};
 use clap::Parser;
 use homeboy::agents::agent_task::AgentTaskCandidate;
-use homeboy::agents::agent_task_service::COOK_DELIVERY_SCHEMA;
+use homeboy::agents::agent_task_service::{
+    COOK_DELIVERY_SCHEMA, FILTERED_DISCOVERY_PHYSICAL_LIMIT,
+};
 
 const ISSUE_URL: &str = "https://github.com/Extra-Chill/blocks-engine/issues/6000";
 const PR_URL: &str = "https://github.com/Extra-Chill/blocks-engine/pull/6023";
@@ -86,9 +88,11 @@ fn history_and_status_find_a_detached_publication_beyond_the_first_storage_page(
             json!({"status": "review_ready", "pr_url": pr}),
         )
         .unwrap();
-        // Put an entire page of unrelated runs ahead of the attempt. The root
+        // Put more than one full physical storage page of unrelated, newer
+        // runs ahead of the Cook, sized from the walker's own page constant so
+        // the fixture cannot silently stop crossing a page boundary. The root
         // has no task in its placeholder plan and must inherit the task URL.
-        for index in 0..101 {
+        for index in 0..=FILTERED_DISCOVERY_PHYSICAL_LIMIT {
             persist_cook_run(
                 &format!("unrelated-{index:03}"),
                 &format!("unrelated-{index:03}"),
