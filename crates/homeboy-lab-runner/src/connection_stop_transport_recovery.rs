@@ -759,6 +759,7 @@ mod tests {
                 version: None,
                 build_identity: None,
                 inspected_freshness: None,
+                adopted_replaced_lease: None,
             }),
             stale_reason: (!reachable).then(|| "daemon is stale".to_string()),
             stale_reason_code,

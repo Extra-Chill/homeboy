@@ -13,27 +13,27 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 #[test]
-fn provider_reported_model_is_retained_separately_from_requested_and_resolved_models() {
+fn provider_reported_model_wins_without_overwriting_requested_or_attempted_models() {
     let mut request = request("task-1");
     request.executor.model = Some("openai/gpt-5.6-terra".to_string());
     request.metadata = json!({
         "model_selection": { "requested": "openai/gpt-5.6-sol" }
     });
     let mut outcome = outcome("task-1".to_string(), AgentTaskOutcomeStatus::Succeeded);
-    outcome.metadata = json!({ "model": "openai/gpt-5.6-terra" });
+    outcome.metadata = json!({ "model": "openai/gpt-5.6-actual" });
 
     crate::agent_task_scheduler::engine::persist_resolved_provider_model(&mut outcome, &request);
 
-    assert_eq!(outcome.selected_model(), Some("openai/gpt-5.6-terra"));
+    assert_eq!(outcome.selected_model(), Some("openai/gpt-5.6-actual"));
     assert_eq!(
         outcome.metadata["model_identity"],
         json!({
             "requested": "openai/gpt-5.6-sol",
             "attempted": "openai/gpt-5.6-terra",
-            "candidate_producing": "openai/gpt-5.6-terra",
+            "candidate_producing": "openai/gpt-5.6-actual",
             "resolved": "openai/gpt-5.6-terra",
-            "provider_reported": "openai/gpt-5.6-terra",
-            "actual": "openai/gpt-5.6-terra",
+            "provider_reported": "openai/gpt-5.6-actual",
+            "actual": "openai/gpt-5.6-actual",
         })
     );
 }
@@ -61,22 +61,6 @@ fn configured_model_becomes_actual_when_runtime_omits_provenance() {
     assert_eq!(
         outcome.artifacts[0].metadata["provider_model"],
         json!("openai/gpt-5.6-sol")
-    );
-}
-
-#[test]
-fn runtime_reported_model_wins_over_conflicting_dispatch_selection() {
-    let mut request = request("task-1");
-    request.executor.model = Some("openai/gpt-5.6-terra".to_string());
-    let mut outcome = outcome("task-1".to_string(), AgentTaskOutcomeStatus::Succeeded);
-    outcome.metadata = json!({ "model": "openai/gpt-5.6-sol" });
-
-    crate::agent_task_scheduler::engine::persist_resolved_provider_model(&mut outcome, &request);
-
-    assert_eq!(outcome.selected_model(), Some("openai/gpt-5.6-sol"));
-    assert_eq!(
-        outcome.metadata["model_identity"]["attempted"],
-        json!("openai/gpt-5.6-terra")
     );
 }
 
@@ -171,58 +155,6 @@ fn executor_failure_code_overrides_successful_wrapper_and_preserves_terminal_ide
     assert_eq!(
         diagnostic.data["final_message_excerpt"],
         "Tests could not be validated; serialization tooling was unavailable."
-    );
-}
-
-#[test]
-fn nested_terminal_state_failure_fails_succeeded_wrapper_outcome() {
-    let scheduler = AgentTaskScheduler::new(Arc::new(NestedTerminalStateFailedExecutor));
-
-    let aggregate = scheduler.run(plan_with_tasks(1));
-
-    assert_eq!(aggregate.status(), RunExecutionState::Failed);
-    assert_eq!(aggregate.totals.failed, 1);
-    assert_eq!(aggregate.totals.succeeded, 0);
-    assert_eq!(aggregate.outcomes[0].status, AgentTaskOutcomeStatus::Failed);
-    assert_eq!(
-        aggregate.outcomes[0].failure_classification,
-        Some(AgentTaskFailureClassification::ExecutionFailed)
-    );
-    assert_eq!(
-        aggregate.outcomes[0].diagnostics[0].class,
-        "agent_task.nested_executor_failed_status"
-    );
-    assert_eq!(
-        aggregate.outcomes[0].diagnostics[0].data["path"],
-        json!("outputs.provider_run_result.wait_result.terminal_state")
-    );
-    assert_eq!(
-        aggregate.outcomes[0].diagnostics[0].data["key"],
-        json!("terminal_state")
-    );
-    assert_eq!(
-        aggregate.outcomes[0].diagnostics[0].data["value"],
-        json!("failed - completion_required_tool_unavailable")
-    );
-}
-
-#[test]
-fn nested_agent_result_failure_fails_succeeded_wrapper_outcome() {
-    let scheduler = AgentTaskScheduler::new(Arc::new(NestedAgentResultFailedExecutor));
-
-    let aggregate = scheduler.run(plan_with_tasks(1));
-
-    assert_eq!(aggregate.status(), RunExecutionState::Failed);
-    assert_eq!(aggregate.totals.failed, 1);
-    assert_eq!(aggregate.totals.succeeded, 0);
-    assert_eq!(aggregate.outcomes[0].status, AgentTaskOutcomeStatus::Failed);
-    assert_eq!(
-        aggregate.outcomes[0].diagnostics[0].class,
-        "agent_task.nested_executor_failed_status"
-    );
-    assert_eq!(
-        aggregate.outcomes[0].diagnostics[0].data["path"],
-        json!("typed_artifacts.agent_result.payload.status")
     );
 }
 

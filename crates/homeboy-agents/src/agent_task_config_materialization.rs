@@ -633,38 +633,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_readiness_probe_fails_closed() {
-        let data = tempfile::tempdir().expect("data root");
-        let repo = tempfile::tempdir().expect("repo");
-        init_repo(repo.path());
-        fs::create_dir_all(repo.path().join("runtime")).expect("runtime dir");
-        fs::write(repo.path().join("runtime/bootstrap.txt"), "runtime").expect("runtime file");
-        homeboy_test_support::git::commit_all(repo.path(), "fixture");
-        let head = git::run_git(repo.path(), &["rev-parse", "HEAD"], "head")
-            .expect("head")
-            .trim()
-            .to_string();
-
-        let err = materialize_provider_config_refs_in(
-            serde_json::json!({
-                "runtime_overlays": [{
-                    "repo": repo.path().display().to_string(),
-                    "ref": head,
-                    "path_in_repo": "runtime",
-                    "readiness": ["vendor/autoload.php"]
-                }]
-            }),
-            data.path(),
-        )
-        .expect_err("missing readiness should fail");
-
-        assert_eq!(err.code.as_str(), "validation.invalid_argument");
-        assert!(err.message.contains("missing 1 declared readiness path"));
-        assert!(err.message.contains(repo.path().to_string_lossy().as_ref()));
-    }
-
-    #[test]
-    fn present_conflict_probe_fails_closed() {
+    fn runtime_overlay_probes_fail_closed() {
         let data = tempfile::tempdir().expect("data root");
         let repo = tempfile::tempdir().expect("repo");
         init_repo(repo.path());
@@ -683,21 +652,34 @@ mod tests {
             .trim()
             .to_string();
 
-        let err = materialize_provider_config_refs_in(
-            serde_json::json!({
-                "runtime_overlays": [{
-                    "repo": repo.path().display().to_string(),
-                    "ref": head,
-                    "path_in_repo": "runtime",
-                    "conflicts": ["vendor/stale-runtime-copy"]
-                }]
-            }),
-            data.path(),
-        )
-        .expect_err("present conflict should fail");
+        for (field, path, expected) in [
+            (
+                "readiness",
+                "vendor/autoload.php",
+                "missing 1 declared readiness path",
+            ),
+            (
+                "conflicts",
+                "vendor/stale-runtime-copy",
+                "contains 1 declared conflict path",
+            ),
+        ] {
+            let mut overlay = serde_json::json!({
+                "repo": repo.path().display().to_string(),
+                "ref": head,
+                "path_in_repo": "runtime",
+            });
+            overlay[field] = serde_json::json!([path]);
+            let err = materialize_provider_config_refs_in(
+                serde_json::json!({ "runtime_overlays": [overlay] }),
+                data.path(),
+            )
+            .expect_err("a failed probe must block materialization");
 
-        assert_eq!(err.code.as_str(), "validation.invalid_argument");
-        assert!(err.message.contains("contains 1 declared conflict path"));
+            assert_eq!(err.code.as_str(), "validation.invalid_argument", "{field}");
+            assert!(err.message.contains(expected), "{field}: {err}");
+            assert!(err.message.contains(repo.path().to_string_lossy().as_ref()));
+        }
     }
 
     fn init_repo(path: &Path) {

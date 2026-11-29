@@ -1103,6 +1103,7 @@ mod tests {
             version: None,
             build_identity: None,
             inspected_freshness: None,
+            adopted_replaced_lease: None,
         }
     }
 
@@ -1285,6 +1286,7 @@ mod tests {
             version: None,
             build_identity: None,
             inspected_freshness: None,
+            adopted_replaced_lease: None,
         };
         let started = std::time::Instant::now();
         let result =
@@ -1312,6 +1314,7 @@ mod tests {
             version: None,
             build_identity: None,
             inspected_freshness: None,
+            adopted_replaced_lease: None,
         };
 
         let started = std::time::Instant::now();
@@ -1361,6 +1364,7 @@ mod tests {
             version: None,
             build_identity: None,
             inspected_freshness: None,
+            adopted_replaced_lease: None,
         };
         let started = std::time::Instant::now();
         let result =
@@ -1410,6 +1414,7 @@ mod tests {
             version: None,
             build_identity: None,
             inspected_freshness: None,
+            adopted_replaced_lease: None,
         };
         let url = format!("http://{address}");
         assert!(probe_daemon_health_until_durable(&url, &daemon, None, None).is_ok());
@@ -1459,6 +1464,7 @@ mod tests {
             version: None,
             build_identity: None,
             inspected_freshness: None,
+            adopted_replaced_lease: None,
         };
 
         let started = std::time::Instant::now();
@@ -1560,6 +1566,7 @@ mod tests {
             version: None,
             build_identity: None,
             inspected_freshness: None,
+            adopted_replaced_lease: None,
         };
 
         let failure = probe_daemon_health_until_durable(

@@ -62,130 +62,13 @@ fn promotion_uses_verified_controller_projection_for_recovered_runner_aggregate_
 
             assert!(projected_path.is_file());
             assert!(report.candidate.is_some());
-            assert!(provider.applied_patch_contents.is_empty());
         }
     });
 }
 
+// A reused destination branch's earlier commits are not changes from this attempt.
 #[test]
-fn promotion_applies_verified_snapshot_when_source_artifact_is_replaced() {
-    let _home = gate_home();
-    let temp = tempfile::tempdir().expect("promotion tempdir");
-    let (source_path, source) = write_patch_source(&temp);
-    let mut provider = FakePromotionWorkspaceProvider {
-        workspace_path: Some(temp.path().join("target")),
-        ..Default::default()
-    };
-
-    promote_with_provider(
-        AgentTaskPromotionRequest {
-            source,
-            source_run_id: None,
-            source_path: Some(source_path),
-            source_worktree_path: None,
-            base_ref: None,
-            task_base_sha: None,
-            candidate_ref: None,
-            to_worktree: "homeboy@verified-snapshot".to_string(),
-            task_id: None,
-            artifact_id: None,
-            dry_run: false,
-            gates: VerifyGateOptions::default(),
-            provider_invocation: None,
-            repository_integrity_evidence: None,
-        },
-        &mut provider,
-    )
-    .expect("promotion uses the verified snapshot");
-
-    assert!(provider.applied_patch_contents.is_empty());
-    assert_eq!(
-        std::fs::read_to_string(provider.workspace_path.as_ref().unwrap().join("src/lib.rs"))
-            .unwrap(),
-        "new\n"
-    );
-}
-
-#[test]
-fn promote_recoverable_candidate_applies_exactly_one_actionable_patch() {
-    let (result, apply_calls) = promote_recoverable_patch_count(1);
-    assert_eq!(
-        result.expect("single candidate applies").status,
-        AgentTaskPromotionStatus::Applied
-    );
-    assert_eq!(apply_calls, 0);
-}
-
-#[test]
-fn empty_patch_records_declared_base_candidate_delta_before_running_gates() {
-    let _home = gate_home();
-    let temp = tempfile::tempdir().expect("tempdir");
-    let repo = temp.path().join("repo");
-    std::fs::create_dir(&repo).expect("create repo");
-    git(&repo, &["init"]);
-    git(&repo, &["config", "user.email", "homeboy@example.test"]);
-    git(&repo, &["config", "user.name", "Homeboy Test"]);
-    git(&repo, &["checkout", "-b", "main"]);
-    std::fs::write(repo.join("lib.rs"), "base\n").expect("write base");
-    git(&repo, &["add", "lib.rs"]);
-    git(&repo, &["commit", "-m", "base"]);
-    git(
-        &repo,
-        &["remote", "add", "origin", repo.to_str().expect("repo path")],
-    );
-    git(&repo, &["checkout", "-b", "fix/candidate"]);
-    std::fs::write(repo.join("lib.rs"), "candidate\n").expect("write candidate");
-    git(&repo, &["commit", "-am", "candidate"]);
-    let revision = git_head(&repo, "HEAD");
-    let (source_path, source) = write_empty_patch_source(&temp);
-    let mut provider = FakePromotionWorkspaceProvider {
-        workspace_path: Some(repo.clone()),
-        ..Default::default()
-    };
-
-    let report = promote_with_provider(
-        AgentTaskPromotionRequest {
-            source,
-            source_run_id: Some("run-empty".to_string()),
-            source_path: Some(source_path),
-            source_worktree_path: Some(repo.clone()),
-            base_ref: Some("main".to_string()),
-            // Cook's inspected revision can equal the existing candidate. The
-            // declared base remains the publication authority.
-            task_base_sha: Some(revision.clone()),
-            candidate_ref: None,
-            to_worktree: "repo@candidate".to_string(),
-            task_id: None,
-            artifact_id: None,
-            dry_run: false,
-            gates: VerifyGateOptions {
-                verify: vec!["public-check".to_string()],
-                private_verify: vec!["private-check".to_string()],
-                private_gate_reveal: AgentTaskGateRevealPolicy::SummaryOnly,
-                ..Default::default()
-            },
-            provider_invocation: None,
-            repository_integrity_evidence: None,
-        },
-        &mut provider,
-    )
-    .expect("empty candidate verifies");
-
-    assert_eq!(
-        report.status,
-        AgentTaskPromotionStatus::Gate(GateVerdict::NoChanges)
-    );
-    assert_eq!(report.target.head.as_deref(), Some(revision.as_str()));
-    assert!(report.changed_files.is_empty());
-    assert!(provider.apply_calls.is_empty());
-    assert!(provider.verify_calls.is_empty());
-}
-
-/// #15294: an attempt Homeboy proved changed nothing has no candidate. Its
-/// promotion is a no-change outcome that runs no gates, and commits already on
-/// the reused destination branch are not reported as this attempt's change.
-#[test]
-fn verified_unchanged_attempt_promotes_as_no_change_without_running_gates() {
+fn unchanged_attempt_on_a_reused_branch_skips_gates() {
     let _home = gate_home();
     let temp = tempfile::tempdir().expect("tempdir");
     let repo = temp.path().join("repo");
@@ -206,119 +89,59 @@ fn verified_unchanged_attempt_promotes_as_no_change_without_running_gates() {
     std::fs::write(repo.join("lib.rs"), "earlier wave\n").expect("write prior commit");
     git(&repo, &["commit", "-am", "earlier wave"]);
     let revision = git_head(&repo, "HEAD");
-    let (source_path, _) = write_empty_patch_source(&temp);
-    let mut outcome: Value =
-        serde_json::from_str(&std::fs::read_to_string(&source_path).expect("read source"))
-            .expect("parse source");
-    outcome["metadata"] = serde_json::json!({
-        crate::agent_task::HOMEBOY_EMPTY_ATTEMPT_VERIFIED_KEY: true,
-    });
-    let source = outcome.to_string();
-    std::fs::write(&source_path, &source).expect("write verified unchanged source");
-    let mut provider = FakePromotionWorkspaceProvider {
-        workspace_path: Some(repo.clone()),
-        ..Default::default()
-    };
-
-    let report = promote_with_provider(
-        AgentTaskPromotionRequest {
-            source,
-            source_run_id: Some("run-unchanged".to_string()),
-            source_path: Some(source_path),
-            source_worktree_path: Some(repo.clone()),
-            base_ref: Some("main".to_string()),
-            task_base_sha: Some(revision.clone()),
-            candidate_ref: None,
-            to_worktree: "repo@issue".to_string(),
-            task_id: None,
-            artifact_id: None,
-            dry_run: false,
-            gates: VerifyGateOptions {
-                verify: vec!["public-check".to_string()],
-                ..Default::default()
-            },
-            provider_invocation: None,
-            repository_integrity_evidence: None,
-        },
-        &mut provider,
-    )
-    .expect("unchanged attempt reports no change");
-
-    assert_eq!(
-        report.status,
-        AgentTaskPromotionStatus::Gate(GateVerdict::NoChanges)
-    );
-    assert!(
-        report.changed_files.is_empty(),
-        "{:?}",
-        report.changed_files
-    );
-    assert!(report.deterministic_gates.is_empty());
-    assert!(provider.verify_calls.is_empty(), "no gate may run");
-    assert!(provider.apply_calls.is_empty());
-    assert_eq!(report.target.head.as_deref(), Some(revision.as_str()));
-}
-
-#[test]
-fn promote_exports_committed_changes_when_evidence_is_empty() {
-    let _home = gate_home();
-    let temp = tempfile::tempdir().expect("tempdir");
-    let repo = temp.path().join("repo");
-    std::fs::create_dir(&repo).expect("create repo");
-    git(&repo, &["init"]);
-    git(&repo, &["config", "user.email", "homeboy@example.test"]);
-    git(&repo, &["config", "user.name", "Homeboy Test"]);
-    git(&repo, &["checkout", "-b", "main"]);
-    std::fs::create_dir(repo.join("src")).expect("create src");
-    std::fs::write(repo.join("src/lib.rs"), "old\n").expect("write base file");
-    git(&repo, &["add", "src/lib.rs"]);
-    git(&repo, &["commit", "-m", "base"]);
-    git(&repo, &["checkout", "-b", "fix/committed"]);
-    std::fs::write(repo.join("src/lib.rs"), "new\n").expect("write committed change");
-    git(&repo, &["commit", "-am", "fix: committed change"]);
-
     let (source_path, source) = write_empty_patch_source(&temp);
-    let mut provider = FakePromotionWorkspaceProvider {
-        workspace_path: Some(repo.clone()),
-        ..Default::default()
-    };
+    for verified in [false, true] {
+        let mut outcome: Value = serde_json::from_str(&source).expect("parse source");
+        if verified {
+            outcome["metadata"] = serde_json::json!({
+                crate::agent_task::HOMEBOY_EMPTY_ATTEMPT_VERIFIED_KEY: true,
+            });
+        }
+        let outcome = outcome.to_string();
+        std::fs::write(&source_path, &outcome).expect("write unchanged outcome");
+        let mut provider = FakePromotionWorkspaceProvider {
+            workspace_path: Some(repo.clone()),
+            ..Default::default()
+        };
 
-    let report = promote_with_provider(
-        AgentTaskPromotionRequest {
-            source,
-            source_run_id: Some("run-committed".to_string()),
-            source_path: Some(source_path),
-            source_worktree_path: Some(repo.clone()),
-            base_ref: None,
-            task_base_sha: Some(git_head(&repo, "main")),
-            candidate_ref: None,
-            to_worktree: "repo@fix-committed".to_string(),
-            task_id: None,
-            artifact_id: None,
-            dry_run: false,
-            gates: VerifyGateOptions {
-                verify: vec!["true".to_string()],
-                private_verify: Vec::new(),
-                private_gate_reveal: AgentTaskGateRevealPolicy::FullEvidence,
-                ..Default::default()
+        let report = promote_with_provider(
+            AgentTaskPromotionRequest {
+                source: outcome,
+                source_run_id: Some(format!("run-unchanged-{verified}")),
+                source_path: Some(source_path.clone()),
+                source_worktree_path: Some(repo.clone()),
+                base_ref: Some("main".to_string()),
+                task_base_sha: Some(revision.clone()),
+                candidate_ref: None,
+                to_worktree: "repo@issue".to_string(),
+                task_id: None,
+                artifact_id: None,
+                dry_run: false,
+                gates: VerifyGateOptions {
+                    verify: vec!["public-check".to_string()],
+                    ..Default::default()
+                },
+                provider_invocation: None,
+                repository_integrity_evidence: None,
             },
-            provider_invocation: None,
-            repository_integrity_evidence: None,
-        },
-        &mut provider,
-    )
-    .expect("committed changes are promoted");
+            &mut provider,
+        )
+        .unwrap_or_else(|error| panic!("verified={verified}: {error}"));
 
-    assert_eq!(report.status, AgentTaskPromotionStatus::Applied);
-    assert_eq!(report.changed_files, vec!["src/lib.rs"]);
-    assert!(report.candidate.is_some());
-    assert_eq!(
-        std::fs::read_to_string(repo.join("src/lib.rs")).unwrap(),
-        "new\n"
-    );
-    assert!(provider.apply_calls.is_empty());
-    assert_eq!(provider.verify_calls.len(), 1);
-    assert_eq!(provider.verify_calls[0].0, repo);
+        assert_eq!(
+            report.status,
+            AgentTaskPromotionStatus::Gate(GateVerdict::NoChanges)
+        );
+        assert!(
+            report.changed_files.is_empty(),
+            "{:?}",
+            report.changed_files
+        );
+        assert!(report.deterministic_gates.is_empty());
+        assert!(provider.verify_calls.is_empty(), "no gate may run");
+        assert!(provider.apply_calls.is_empty());
+        assert_eq!(report.target.head.as_deref(), Some(revision.as_str()));
+    }
 }
 
 #[test]

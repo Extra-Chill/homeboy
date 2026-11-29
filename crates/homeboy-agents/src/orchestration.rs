@@ -6930,15 +6930,13 @@ mod tests {
         record
     }
 
-    /// #16058: a gate a live driver is still running is verifying, not
-    /// recoverable.
     #[test]
-    fn live_gate_driver_projects_a_verifying_cook_with_no_recovery() {
+    fn gate_verification_projects_running_only_while_the_driver_is_held() {
         let temp = tempfile::tempdir().unwrap();
         let store =
             crate::agent_task_service::CookRecipeStore::from_data_root(temp.path().to_path_buf());
         let record = live_gate_driver_candidate();
-        let _driver = store
+        let driver = store
             .try_acquire_cook_driver(AGENT_TASK_COOK)
             .unwrap()
             .expect("driver lock");
@@ -6961,11 +6959,19 @@ mod tests {
             Some(super::LIVE_GATE_VERIFYING_PHASE)
         );
         assert!(projected.recovery.is_none());
-        // The durable latch is untouched.
+        // Releasing the driver exposes the same durable recovery latch again.
+        drop(driver);
+        let mut resource = super::project_summary_fields(&record, None, None).unwrap();
+        super::project_live_gate_verification_in(&mut resource, &record, &store);
+        assert_eq!(resource.state, ControlPlaneState::CandidateRecoverable);
+        assert_ne!(
+            resource.phase.as_deref(),
+            Some(super::LIVE_GATE_VERIFYING_PHASE)
+        );
         assert_eq!(record.state(), RunExecutionState::CandidateRecoverable);
     }
 
-    /// #19108: a Cook attempt whose gates a live owner is still running
+    /// A Cook attempt whose gates a live owner is still running
     /// projects as verifying with its gate progress, not as a finished
     /// recoverable candidate, whoever holds the Cook driver.
     #[test]
@@ -7003,25 +7009,6 @@ mod tests {
         record.metadata["promotion_progress"]["owner_pid"] = json!(99_999_999u32);
         let projected = project_record(&record, None, None).expect("project run");
         assert_eq!(projected.state, ControlPlaneState::CandidateRecoverable);
-    }
-
-    #[test]
-    fn live_gate_driver_absent_keeps_the_candidate_recoverable() {
-        let temp = tempfile::tempdir().unwrap();
-        let store =
-            crate::agent_task_service::CookRecipeStore::from_data_root(temp.path().to_path_buf());
-        let record = live_gate_driver_candidate();
-        assert_eq!(
-            project_record(&record, None, None).unwrap().state,
-            ControlPlaneState::CandidateRecoverable
-        );
-        let mut resource = super::project_summary_fields(&record, None, None).unwrap();
-        super::project_live_gate_verification_in(&mut resource, &record, &store);
-        assert_eq!(resource.state, ControlPlaneState::CandidateRecoverable);
-        assert_ne!(
-            resource.phase.as_deref(),
-            Some(super::LIVE_GATE_VERIFYING_PHASE)
-        );
     }
 
     /// Status projection names the model the provider actually dispatched

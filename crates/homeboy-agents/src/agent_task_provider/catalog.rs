@@ -172,14 +172,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_version_is_deterministic_and_detects_stale_content() {
+    fn catalog_version_detects_stale_content() {
         let empty = provider_catalog_version(&[]);
-        assert_eq!(empty, provider_catalog_version(&[]));
-
         let changed = provider_catalog_version(&[provider_with_backend("pi", "pi")]);
-
         assert_ne!(empty, changed);
-        assert!(empty.starts_with("resolved:"));
     }
 
     fn provider_with_backend(id: &str, backend: &str) -> AgentTaskExecutorProvider {

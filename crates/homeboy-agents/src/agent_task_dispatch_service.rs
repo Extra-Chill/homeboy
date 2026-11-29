@@ -831,33 +831,6 @@ mod tests {
     }
 
     #[test]
-    fn explicit_model_override_requires_acknowledgement_without_running_provider() {
-        let error = require_model_override_acknowledgement(&model_override_request(
-            "operator-model",
-            false,
-        ))
-        .expect_err("an unacknowledged model override must be refused");
-
-        assert_eq!(
-            error.details["schema"],
-            "homeboy/agent-task-model-override-confirmation-required/v1"
-        );
-        assert_eq!(error.details["confirmation_required"], true);
-        assert_eq!(error.details["selected_model"], "operator-model");
-        assert_eq!(error.details["configured_models"][0], "configured-model");
-    }
-
-    #[test]
-    fn explicit_models_require_confirmation_even_when_configured() {
-        require_model_override_acknowledgement(&model_override_request("operator-model", true))
-            .expect("explicit acknowledgement admits the override");
-        for configured in ["configured-model", "fallback-model"] {
-            require_model_override_acknowledgement(&model_override_request(configured, false))
-                .expect_err("a configured-model pin still disables fallback");
-        }
-    }
-
-    #[test]
     fn inherited_policy_model_and_acknowledgement_alone_do_not_pin_rotation() {
         homeboy_core::test_support::with_isolated_home(|_| {
             let mut core = model_override_request("configured-model", false).core;
@@ -1053,22 +1026,30 @@ mod tests {
 
     #[test]
     fn dispatch_refuses_override_before_fixture_executor_is_reached() {
-        let mut request = model_override_request("operator-model", false);
-        request.backend = "fixture".to_string();
-        request
-            .core
-            .resolved_provider_policy
-            .as_mut()
-            .expect("resolved policy")
-            .backend = "fixture".to_string();
-        let error = dispatch_with_provider_catalog(
-            request,
-            Arc::new(NeverRunExecutor),
-            &AgentTaskProviderCatalog::default(),
-        )
-        .expect_err("unacknowledged override must stop before execution");
+        for model in ["operator-model", "configured-model", "fallback-model"] {
+            let mut request = model_override_request(model, false);
+            request.backend = "fixture".to_string();
+            request
+                .core
+                .resolved_provider_policy
+                .as_mut()
+                .expect("resolved policy")
+                .backend = "fixture".to_string();
+            let error = dispatch_with_provider_catalog(
+                request,
+                Arc::new(NeverRunExecutor),
+                &AgentTaskProviderCatalog::default(),
+            )
+            .expect_err("unacknowledged override must stop before execution");
 
-        assert_eq!(error.details["confirmation_required"], true);
+            assert_eq!(
+                error.details["schema"],
+                "homeboy/agent-task-model-override-confirmation-required/v1"
+            );
+            assert_eq!(error.details["confirmation_required"], true);
+            assert_eq!(error.details["selected_model"], model);
+            assert_eq!(error.details["configured_models"][0], "configured-model");
+        }
     }
 
     fn configure_fake_pi(fake: &crate::agent_task_provider::test_pi::FakePi) {

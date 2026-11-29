@@ -692,6 +692,7 @@ pub(super) fn remote_daemon_status_for_test_with_reason(
             version: Some("0.284.0".into()),
             build_identity: Some("homeboy 0.284.0+test".into()),
             inspected_freshness: None,
+            adopted_replaced_lease: None,
         }),
         stale_reason: (!fresh).then(|| "daemon is stale".to_string()),
         stale_reason_code,
