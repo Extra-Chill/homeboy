@@ -32,6 +32,50 @@ fn bundled_package_builders_declare_workspace_dependency_edges() {
 }
 
 #[test]
+fn ready_builds_refill_a_lane_while_a_slow_build_is_running() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let _lanes = homeboy_core::test_support::EnvVarGuard::set("HOMEBOY_BUILD_CONCURRENCY", "2");
+        let root = tempfile::tempdir().unwrap();
+        let extension = paths::extension("queue-fixture").unwrap();
+        fs::create_dir_all(&extension).unwrap();
+        fs::write(
+            extension.join("queue-fixture.json"),
+            r#"{
+            "name":"Queue fixture", "version":"1.0.0",
+            "build":{"cache":{"recipe":"fixture","dependencies_setting":"workspace"}}
+        }"#,
+        )
+        .unwrap();
+
+        // The first two paths occupy both lanes. The slow node stays in flight
+        // until both an independent node and the fast node's dependent finish.
+        // Ordering, not a wall-clock threshold, distinguishes this from batching.
+        let mut components = Vec::new();
+        for (id, dependencies, script) in [
+            ("a-slow", serde_json::json!([]),
+             "touch ../slow-started; for i in $(seq 1 200); do if test -f ../dependent-done; then exit 0; fi; sleep 0.05; done; exit 42"),
+            ("b-fast", serde_json::json!([]),
+             "until test -f ../slow-started; do sleep 0.05; done; touch ../fast-done"),
+            ("c-independent", serde_json::json!([]), "touch ../independent-done"),
+            ("d-dependent", serde_json::json!([{"path":"../b-fast"}]),
+             "test -f ../fast-done && test -f ../independent-done && touch ../dependent-done"),
+        ] {
+            let dir = root.path().join(id);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("homeboy.json"), serde_json::json!({
+                "id": id,
+                "extensions": {"queue-fixture": {"workspace": dependencies}},
+                "scripts": {"build": [script]},
+            }).to_string()).unwrap();
+            components.push(component::try_discover_from_portable(&dir).unwrap().unwrap());
+        }
+        let outputs = build_components(&components)
+            .expect("ready nodes must finish before slow node releases its lane");
+        assert_eq!(outputs.len(), components.len());
+    });
+}
+
+#[test]
 fn disposable_overlapping_dependencies_build_once_and_reuse_content_cache() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let root = tempfile::tempdir().unwrap();

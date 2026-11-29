@@ -98,7 +98,7 @@ If no component IDs are provided and none of `--all`, `--outdated`, `--behind-up
       "resolution_mode": "local|remote_sha|remote_named_ref",
       "phase_timings": {
         "spans": [
-          { "id": "build", "status": "ok", "duration_ms": 1234.5, "started_at": "<rfc3339>", "homeboy_version": "<v>" }
+          { "id": "build.built", "status": "ok", "duration_ms": 1234.5, "started_at": "<rfc3339>", "homeboy_version": "<v>" }
         ]
       }
     }
@@ -131,7 +131,7 @@ Notes:
 - `status: "applied_unverified"` means the artifact mutation completed, but Homeboy could not complete a post-deploy verification read from the applied tree after bounded retries. Treat it as terminal-no-retry for mutation, inspect the preserved artifact and exit-code evidence, and reverify with `homeboy deploy <project> --check`.
 - `component_status` is only present when using `--check` or `--check --dry-run`.
 - `artifact_path` is the component build artifact path as configured; it may be relative but must include a filename.
-- Deploy output does not include `build_command`. Builds are resolved from the linked extension, and deploy records only build/deploy exit codes plus the artifact path used.
+- Deploy output does not include `build_command`. It records build/deploy exit codes, the artifact path used, and timing for local build work.
 - `deployed_ref` is omitted when no tag or branch ref was deployed.
 - `requested_ref`, `resolved_sha`, `source`, and `resolution_mode` are persisted for `--ref` deploy evidence and omitted for other source modes. `build_provenance.built_from_ref` and `build_provenance.built_from_commit` carry the same identity.
 
@@ -139,13 +139,14 @@ Note: `build_exit_code`/`deploy_exit_code` are numbers when present (not strings
 
 ### Phase timings
 
-Real deploys record `results[].phase_timings.spans` (also under
+Deploys record `results[].phase_timings.spans` (also under
 `projects[].results[]` for multi-project deploys): one span per step the
 component ran, in execution order, with `duration_ms`. Steps that did not run
 are omitted. Span ids:
 
 - `source.materialize`, `source.verify`, `source.dependencies`, `source.package_inputs` — exact-ref (`--ref`) or isolated tag checkout, verification, dependency hydration, declared package inputs
-- `build`, `package` — local build/payload preparation and archive manifest/hash
+- `build.built`, `build.cache` — elapsed time for a fresh local build or a content-keyed package cache hit, respectively. These spans also appear in `--outdated --dry-run` results when exact-ref package preparation runs. Plan-only dry runs do not build and omit these spans.
+- `package` — archive manifest/hash
 - `preflight.manifest` — remote content-manifest re-probe before the first write
 - `transfer`, `install` — upload; then the single remote install script (extract/install command, permission fix, extension verify command, cleanup)
 - `verify.version` — post-deploy remote version read

@@ -7,6 +7,9 @@ use serde::Serialize;
 use homeboy_core::component::Component;
 use homeboy_core::engine::canonical_json::canonical_json;
 use homeboy_core::error::{Error, Result};
+use homeboy_core::extension::build::{self, BuildOutput};
+use homeboy_core::paths::canonical_or_normalized_local_path;
+use homeboy_engine_primitives::phase_timing::PhaseSpan;
 
 use super::execution::{
     release_artifact_plan, resolve_planned_release_artifact, ReleaseArtifactPlan,
@@ -236,6 +239,7 @@ impl From<&DeployConfig> for PreparationConfig {
 /// any target mutation such as transfer, install, hooks, or smoke checks.
 pub(crate) struct PreparedComponentPayload {
     pub(crate) artifact: PreparedDeployArtifact,
+    pub(crate) build_timing: Option<PhaseSpan>,
     /// Whether preparing this payload ran a fresh build in this lifecycle.
     pub(crate) build_ran: bool,
     _release_artifact: Option<ReleaseArtifactLease>,
@@ -349,9 +353,10 @@ impl PreparedPayloadCollection {
             }
             cleanups.push(GeneratedSourceArtifactCleanup::new(component)?);
         }
-        let result = homeboy_core::extension::build::build_components(&components);
+        let outputs = build::build_components(&components).map_err(build_failure)?;
         for request in requests {
-            let payload = prepare_payload(request, release_artifacts, None, Some(&result))?;
+            let path = canonical_or_normalized_local_path(&request.component.local_path);
+            let payload = prepare_payload(request, release_artifacts, Some(&outputs[&path]))?;
             self.entries
                 .insert(request.identity(), PreparedPayloadEntry { payload });
         }
@@ -370,7 +375,7 @@ impl PreparedPayloadCollection {
     ) -> Result<&PreparedComponentPayload> {
         let identity = request.identity();
         if !self.entries.contains_key(&identity) {
-            let payload = prepare_payload(&request, release_artifacts, None, None)?;
+            let payload = prepare_payload(&request, release_artifacts, None)?;
             self.entries
                 .insert(identity.clone(), PreparedPayloadEntry { payload });
         }
@@ -381,8 +386,7 @@ impl PreparedPayloadCollection {
 fn prepare_payload(
     request: &ComponentPayloadPreparationRequest,
     release_artifacts: &mut ReleaseArtifactStore,
-    retained_release_artifact: Option<ReleaseArtifactLease>,
-    planned_build: Option<&(Option<i32>, Option<String>)>,
+    planned_build: Option<&BuildOutput>,
 ) -> Result<PreparedComponentPayload> {
     if let Some(artifact) = request.config.prepared_artifact.clone() {
         artifact.validate(
@@ -391,6 +395,7 @@ fn prepare_payload(
         )?;
         return Ok(PreparedComponentPayload {
             artifact,
+            build_timing: None,
             build_ran: false,
             _release_artifact: None,
             _exact_ref_checkout: None,
@@ -434,40 +439,29 @@ fn prepare_payload(
             false,
             false,
         ) {
-            ReleaseArtifactPlan::Reuse { tag, .. } => Some(match retained_release_artifact {
-                Some(artifact) => artifact,
-                // `resolve_planned_release_artifact` already returns a coded,
-                // detailed, hinted error; re-wrapping it would flatten it.
-                None => resolve_planned_release_artifact(&component, &tag, release_artifacts)?,
-            }),
+            ReleaseArtifactPlan::Reuse { tag, .. } => Some(resolve_planned_release_artifact(
+                &component,
+                &tag,
+                release_artifacts,
+            )?),
             ReleaseArtifactPlan::LocalBuild { .. } => None,
         }
     };
     let mut generated_source_artifact = None;
+    let mut build_timing = None;
+    let mut build_ran = false;
     if release_artifact.is_none() && !request.config.skip_build {
-        let cleanup = GeneratedSourceArtifactCleanup::new(&component)?;
-        let (build_exit_code, build_error) = planned_build
-            .cloned()
-            .unwrap_or_else(|| homeboy_core::extension::build::build_component(&component));
-        if let Some(message) = build_error {
-            let mut error = Error::validation_invalid_argument(
-                "build",
-                format!(
-                    "Build failed (exit code {}): {message}",
-                    build_exit_code.map_or_else(|| "unknown".to_string(), |code| code.to_string())
-                ),
-                None,
-                None,
-            );
-            // Carry the build exit code structurally. Consumers (deploy failure
-            // reporting) read `details.exit_code` instead of parsing the human
-            // message, so rewording the message above cannot lose the code.
-            if let (Some(code), Some(details)) = (build_exit_code, error.details.as_object_mut()) {
-                details.insert("exit_code".to_string(), serde_json::Value::from(code));
-            }
-            return Err(error);
-        }
-        generated_source_artifact = Some(cleanup);
+        let standalone;
+        let output = if let Some(output) = planned_build {
+            output
+        } else {
+            generated_source_artifact = Some(GeneratedSourceArtifactCleanup::new(&component)?);
+            (standalone, _) =
+                build::build_component_for_deploy(&component).map_err(build_failure)?;
+            &standalone
+        };
+        build_timing = output.phase_timing.clone();
+        build_ran = output.status == "built";
     }
     // Resolve the local build artifact only when there is no reusable release
     // asset. `unwrap_or` evaluates its argument eagerly, so using it here would
@@ -559,11 +553,25 @@ fn prepare_payload(
     }
     Ok(PreparedComponentPayload {
         artifact,
-        build_ran: release_artifact.is_none() && !request.config.skip_build,
+        build_timing,
+        build_ran,
         _release_artifact: release_artifact,
         _exact_ref_checkout: checkout,
         _payload_artifact: payload_artifact,
     })
+}
+
+fn build_failure((code, message): (i32, String)) -> Error {
+    let mut error = Error::validation_invalid_argument(
+        "build",
+        format!("Build failed (exit code {code}): {message}"),
+        None,
+        None,
+    );
+    if let Some(details) = error.details.as_object_mut() {
+        details.insert("exit_code".to_string(), serde_json::Value::from(code));
+    }
+    error
 }
 
 fn copy_prepared_artifact(source: &Path) -> Result<(PathBuf, PreparedArtifactCleanup)> {
