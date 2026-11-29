@@ -83,6 +83,19 @@ run_lazy_case() {
 payload_pass='{"success":true,"data":{"test_counts":{"failed":0,"errors":0}}}'
 payload_one='{"success":false,"data":{"test_counts":{"failed":1,"errors":0}}}'
 
+timeout_recovery_case() {
+  rm -rf "${tmp}/artifacts"
+  write_phase candidate candidate component cli '{"review test":"timeout"}' '{"success":false,"exit_code":124,"data":{"timeout":{"phase":"command_execution","budget_seconds":1500}}}'
+  write_phase baseline base component cli '{"review test":"pass"}' "${payload_pass}"
+  run_case 1 'candidate timeout remains blocking'
+  source "${ROOT}/scripts/core/check-reconciliation-recovery.sh"
+}
+
+if [ "${1:-}" = '--timeout-recovery-only' ]; then
+  timeout_recovery_case
+  exit 0
+fi
+
 rm -rf "${tmp}/artifacts"; write_phase candidate candidate component cli '{"review test":"pass"}' "${payload_pass}"; write_phase baseline base component cli '{"review test":"pass"}' "${payload_pass}"
 run_case 0 'merged PR still reconciles matching immutable passing phases'
 
@@ -169,8 +182,7 @@ grep -F '"baseline_red"' "${tmp}/output" >/dev/null || { printf 'FAIL: a retried
 rm -rf "${tmp}/artifacts"; write_phase candidate candidate component cli '{"review test":"fail"}' "${payload_one}"; write_phase baseline base component cli '{"review test":"pass"}' "${payload_pass}"
 run_case_with_retry 1 'a candidate-only failure that fails every retry attempt remains blocking' stuck
 
-rm -rf "${tmp}/artifacts"; write_phase candidate candidate component cli '{"review test":"timeout"}' "${payload_pass}"; write_phase baseline base component cli '{"review test":"pass"}' "${payload_pass}"
-run_case 1 'candidate timeout remains blocking'
+timeout_recovery_case
 
 rm -rf "${tmp}/artifacts"; mkdir -p "${tmp}/artifacts"; write_phase baseline base component cli '{"review test":"pass"}' "${payload_pass}"
 run_case 1 'missing candidate artifact fails closed'

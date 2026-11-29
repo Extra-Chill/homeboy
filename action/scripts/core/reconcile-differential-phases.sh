@@ -13,7 +13,8 @@ source "${action_root}/scripts/core/lib.sh"
 
 fail_closed() {
   echo "::error::$1"
-  echo "results={\"${command}\":\"fail\"}" >> "${GITHUB_OUTPUT}"
+  printf 'results=%s\n' "$(jq -cn --arg command "${command}" '{($command):"fail"}')" >> "${GITHUB_OUTPUT}"
+  echo 'evidence-error=true' >> "${GITHUB_OUTPUT}"
   exit 1
 }
 
@@ -107,8 +108,8 @@ validate_manifest() {
     "must be a positive number no greater than this run's attempt (${RUN_ATTEMPT})" \
     '(.run_attempt | type == "number" and . > 0 and . <= (env.RUN_ATTEMPT | tonumber))'
   _check_predicate "${phase}" "${artifact_name}" "${manifest}" component \
-    'must be a non-empty string' \
-    '(.component | type == "string" and length > 0)'
+    'must be a non-empty, single-line string' \
+    '(.component | type == "string" and length > 0 and (test("[\\r\\n]") | not))'
   _check_predicate "${phase}" "${artifact_name}" "${manifest}" cli_revision \
     'must be a non-empty string' \
     '(.cli_revision | type == "string" and length > 0)'
@@ -160,6 +161,12 @@ fi
 candidate_results="$(jq -c '.results' "${candidate_manifest}")"
 candidate_output="${candidate_dir}/homeboy-ci-results"
 [ -d "${candidate_output}" ] || fail_closed "Candidate result payload is missing."
+case "${candidate_artifact_name}${candidate_output}" in
+  *$'\n'*|*$'\r'*) fail_closed "Candidate evidence path is not single-line." ;;
+esac
+printf 'artifact-name=%s\ncomponent=%s\noutput-dir=%s\ncandidate-status=%s\n' \
+  "${candidate_artifact_name}" "$(jq -r '.component' "${candidate_manifest}")" "${candidate_output}" \
+  "$(jq -r --arg command "${command}" '.[$command]' <<< "${candidate_results}")" >> "${GITHUB_OUTPUT}"
 
 require_baseline=false
 case "${REQUIRE_BASELINE:-false}" in
@@ -248,9 +255,6 @@ fi
   printf '%s\n' "${results}"
   echo '__HOMEBOY_RESULTS__'
 } >> "${GITHUB_OUTPUT}"
-
-component="$(jq -r '.component' "${candidate_manifest}")"
-printf 'component=%s\noutput-dir=%s\n' "${component}" "${candidate_output}" >> "${GITHUB_OUTPUT}"
 
 RESULTS="${results}" COMMANDS="${command}" OPERATIONS_RESULTS='' PR_ACTIVE='' \
   bash "${action_root}/scripts/core/enforce-final-status.sh"

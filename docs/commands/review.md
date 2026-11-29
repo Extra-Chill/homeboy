@@ -182,6 +182,14 @@ positional or auto-discovered target rather than selecting an entity.
 Owns CI reproduction profile and action-support utilities:
 `list`, `plan`, `run`, `autofix`, `scope`, `differential-gate`, and `triage`.
 
+For a failed Homeboy Action reconciliation, copy `homeboy review ci triage
+<PR URL>` from the failed job or PR comment. Triage reports the retained
+terminal status, phase, timeout budget when known, and what to retry. If the
+job retained an artifact, use the accompanying `homeboy runs import
+--from-gh-actions` command to import its JSON into your local observation
+store. These commands need GitHub read access but do not need a registered
+local component.
+
 ## Arguments
 
 - `[component]`: Component ID. Optional — auto-discovered from the current
