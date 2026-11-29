@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [3.58.2] - 2026-11-29
+
+### Changed
+- drop duplicate fuzz result envelope and source fuzz schema IDs from core contract export
+
 ## [3.58.1] - 2026-11-29
 
 ### Fixed
