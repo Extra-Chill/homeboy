@@ -839,7 +839,7 @@ pub(super) fn consume_execution_terminal_in_store(
             }
         }
         if delivery.cancelled
-            && stored.state().is_terminal()
+            && stored.detached_admission() == Some(&DetachedAdmission::Materialized)
             && execution_record.run_id != stored.run_id
         {
             disposition = "cancelled";

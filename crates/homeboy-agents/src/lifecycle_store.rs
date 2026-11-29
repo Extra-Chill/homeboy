@@ -1479,14 +1479,6 @@ impl AgentTaskLifecycleStore {
         Ok(record)
     }
 
-    /// Rewrite a record unchanged so its observation row re-projects from it.
-    pub(crate) fn reproject_record(&self, run_id: &str) -> Result<()> {
-        self.with_store_lock(|| {
-            self.mutate_record_locked_without_terminal_projection(run_id, |_| true)
-        })
-        .map(|_| ())
-    }
-
     pub(crate) fn mutate_record_locked_without_terminal_projection(
         &self,
         run_id: &str,
@@ -2091,9 +2083,7 @@ pub(super) fn write_record_guarded(
     }
     let store = lifecycle_store.open_observation_initialized()?;
     let existing = store.get_run(&record.run_id)?;
-    let stored_row = existing
-        .as_ref()
-        .map(|run| (run.status.clone(), run.finished_at.clone()));
+    let stored_status = existing.as_ref().map(|run| run.status.clone());
     let homeboy_version = existing
         .as_ref()
         .map(|run| run.homeboy_version.clone())
@@ -2243,13 +2233,9 @@ pub(super) fn write_record_guarded(
     if !preserve_terminal {
         metadata_json["agent_task_aggregate"] = Value::Null;
     }
-    let authority = row_authority(lifecycle_store, &store, &record)?;
-    // A redirected Cook root's row is its latest attempt's, so a recovery
-    // attempt reopens it even though the root's own record ended (#16179).
-    let row_guard = preserve_terminal && !matches!(authority, RowAuthority::Redirected(_));
-    let (status, finished_at) =
-        observation_status(&record, authority, stored_row.as_ref(), preserve_terminal);
-    if let Some((stored_status, _)) = &stored_row {
+    let status = run_status(record.state()).to_string();
+    let finished_at = terminal_finished_at(&record);
+    if let Some(stored_status) = &stored_status {
         // A changed terminal outcome re-arms the completion notification so
         // the real outcome is announced (#15393).
         if stored_status != &status && stored_status != RunStatus::Running.as_str() {
@@ -2316,7 +2302,10 @@ pub(super) fn write_record_guarded(
     intents.extend(execution_intent);
     let applied = store.upsert_imported_run_with_events_intents_and_revision(
         &projected,
-        row_guard,
+        preserve_terminal
+            && !(guard.is_some()
+                && record.state() == RunExecutionState::Queued
+                && stored_state.is_some_and(RunExecutionState::is_terminal)),
         mission.as_ref().map(|mission| mission.as_str()),
         Some(&resource_projection),
         &events,
@@ -2374,171 +2363,7 @@ pub(super) fn write_record_guarded(
             }
         }
     }
-    if let Some(cook_id) = record
-        .metadata
-        .get("cook_id")
-        .and_then(Value::as_str)
-        .filter(|cook_id| !cook_id.is_empty() && *cook_id != record.run_id)
-    {
-        reproject_cook_root(lifecycle_store, &store, cook_id)?;
-    }
     snapshot_from_run(&resolve_run_payloads(&store, committed)?).map(GuardedRecordWrite::Committed)
-}
-
-/// A Cook handed off to its attempts: its own record holds the handoff, and
-/// its progress is its latest attempt's.
-fn is_redirected_cook(record: &AgentTaskRunRecord) -> bool {
-    matches!(
-        record.detached_admission(),
-        Some(super::DetachedAdmission::Materialized)
-    )
-}
-
-/// The durable record a row's status follows, read before the pure
-/// [`observation_status`] projection runs.
-enum RowAuthority {
-    /// The record's own lifecycle state.
-    Own,
-    /// A Cook-owned row (#16520): `None` until the Cook's terminal outcome is
-    /// recorded, then the record whose outcome the row reports.
-    Cook(Option<AgentTaskRunRecord>),
-    /// A redirected Cook root reports its latest attempt, once one exists
-    /// (#16179).
-    Redirected(Option<AgentTaskRunRecord>),
-}
-
-fn stored_record(store: &ObservationStore, run_id: &str) -> Result<Option<AgentTaskRunRecord>> {
-    store
-        .get_run(run_id)?
-        .map(|run| snapshot_from_run(&resolve_run_payloads(store, run)?))
-        .transpose()
-}
-
-fn row_authority(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    store: &ObservationStore,
-    record: &AgentTaskRunRecord,
-) -> Result<RowAuthority> {
-    let cook_id = record.metadata["cook_id"]
-        .as_str()
-        .unwrap_or(&record.run_id);
-    let latest_attempt = || -> Result<Option<AgentTaskRunRecord>> {
-        let latest = projected_cook_index_in_store(lifecycle_store, cook_id)?
-            .map(|index| index.latest_run_id)
-            .filter(|latest| latest != &record.run_id);
-        Ok(match latest {
-            Some(latest) => stored_record(store, &latest)?,
-            None => None,
-        })
-    };
-    if cook_owns_observation(lifecycle_store, record) {
-        // The Cook's outcome is recorded on its latest attempt when its
-        // terminal report lands; until then every Cook row is held.
-        let latest = latest_attempt()?.unwrap_or_else(|| record.clone());
-        if crate::agent_task_service::CookOutcome::from_run_metadata(&latest.metadata).is_none() {
-            return Ok(RowAuthority::Cook(None));
-        }
-        return Ok(RowAuthority::Cook(Some(if record.run_id == cook_id {
-            latest
-        } else {
-            record.clone()
-        })));
-    }
-    if is_redirected_cook(record) || cook_id == record.run_id {
-        if let Some(attempt) = latest_attempt()? {
-            return Ok(RowAuthority::Redirected(Some(attempt)));
-        }
-        if is_redirected_cook(record) {
-            return Ok(RowAuthority::Redirected(None));
-        }
-    }
-    Ok(RowAuthority::Own)
-}
-
-/// The row status of a Cook run once the Cook has ended: its own observed
-/// outcome, else its own Cook terminal report.
-fn cook_row_status(record: &AgentTaskRunRecord) -> Option<&'static str> {
-    // A queued attempt has not ended; a Cook outcome it still carries is a
-    // previous run's, kept across a pre-execution rearm.
-    if record.state() == RunExecutionState::Queued {
-        return None;
-    }
-    let state = super::CookRunState::of(record).execution_state;
-    has_outcome(state).then(|| run_status(state)).or_else(|| {
-        crate::agent_task_service::CookOutcome::from_run_metadata(&record.metadata).map(|outcome| {
-            if outcome.exit_code == 0 {
-                RunStatus::Pass.as_str()
-            } else {
-                RunStatus::Fail.as_str()
-            }
-        })
-    })
-}
-
-/// The one projection of an agent-task record onto its observation row's
-/// `status` and `finished_at`.
-fn observation_status(
-    record: &AgentTaskRunRecord,
-    authority: RowAuthority,
-    stored: Option<&(String, Option<String>)>,
-    preserve_terminal: bool,
-) -> (String, Option<String>) {
-    let running = || (RunStatus::Running.as_str().to_string(), None);
-    match authority {
-        RowAuthority::Own => (
-            run_status(record.state()).to_string(),
-            terminal_finished_at(record),
-        ),
-        RowAuthority::Redirected(attempt) => attempt
-            .map(|attempt| {
-                (
-                    run_status(attempt.state()).to_string(),
-                    terminal_finished_at(&attempt),
-                )
-            })
-            .unwrap_or_else(running),
-        RowAuthority::Cook(subject) => match subject
-            .as_ref()
-            .and_then(|subject| cook_row_status(subject).map(|status| (subject, status)))
-        {
-            Some((subject, status)) => (
-                status.to_string(),
-                subject
-                    .updated_at
-                    .clone()
-                    .or_else(|| Some(subject.submitted_at.clone())),
-            ),
-            // A held row a terminal record already settled keeps that status
-            // rather than having its write refused by the terminal-row guard.
-            None if preserve_terminal && record.state().is_terminal() => {
-                stored.cloned().unwrap_or_else(running)
-            }
-            None => running(),
-        },
-    }
-}
-
-/// A redirected or Cook-owned root's row follows its latest attempt, so
-/// rewriting an attempt re-projects the root through the normal record write.
-pub(crate) fn reproject_cook_root(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    store: &ObservationStore,
-    cook_id: &str,
-) -> Result<()> {
-    let cook_id = sanitize_run_id(cook_id);
-    let Some(root) = store.get_run(&cook_id)? else {
-        return Ok(());
-    };
-    let redirected = is_redirected_cook(&snapshot_from_run(&resolve_run_payloads(store, root)?)?);
-    if !redirected
-        && !lifecycle_store
-            .cook_dir(&cook_id)
-            .join("recipe.json")
-            .exists()
-    {
-        return Ok(());
-    }
-    lifecycle_store.reproject_record(&cook_id)
 }
 
 fn work_intents_for_record(
@@ -3165,18 +2990,6 @@ fn aggregate_from_run(run: &RunRecord) -> Result<Option<AgentTaskAggregate>> {
                 Some(format!("parse agent-task aggregate {}", run.id)),
             )
         })
-}
-
-fn cook_owns_observation(store: &AgentTaskLifecycleStore, record: &AgentTaskRunRecord) -> bool {
-    let cook_id = record.metadata["cook_id"]
-        .as_str()
-        .unwrap_or(&record.run_id);
-    // A preparation refusal has no Cook driver left to settle the observation.
-    // Its durable pre-execution failure owns the terminal result instead.
-    store.cook_dir(cook_id).join("recipe.json").exists()
-        && !(record.state().is_terminal()
-            && record.metadata["pre_execution_failure"]["phase"] == "retry_preparation"
-            && !record.has_recorded_provider_progress())
 }
 
 /// Whether a run state is a terminal outcome a row can report, rather than

@@ -697,23 +697,23 @@ fn matches_discovery_options(
     options: &AgentTaskDiscoveryOptions,
     submitted_after: Option<&chrono::DateTime<chrono::Utc>>,
 ) -> bool {
-    if options.state.as_deref().is_some_and(|state| {
-        !format!(
-            "{:?}",
-            agent_task_lifecycle::CookRunState::of(&discovery_outcome(record)).execution_state
-        )
-        .eq_ignore_ascii_case(state)
-    }) || submitted_after.is_some_and(|after| {
-        chrono::DateTime::parse_from_rfc3339(&record.submitted_at)
-            .map(|submitted| submitted.with_timezone(&chrono::Utc) <= *after)
-            .unwrap_or(true)
-    }) || options.placement.as_deref().is_some_and(|placement| {
-        let source = run_source(record);
-        !(matches!(
-            (placement, source.as_str()),
-            ("local", "local") | ("remote", "remote")
-        ) || placement == "runner" && source.starts_with("runner:"))
-    }) {
+    if options
+        .state
+        .as_deref()
+        .is_some_and(|state| !format!("{:?}", record.state()).eq_ignore_ascii_case(state))
+        || submitted_after.is_some_and(|after| {
+            chrono::DateTime::parse_from_rfc3339(&record.submitted_at)
+                .map(|submitted| submitted.with_timezone(&chrono::Utc) <= *after)
+                .unwrap_or(true)
+        })
+        || options.placement.as_deref().is_some_and(|placement| {
+            let source = run_source(record);
+            !(matches!(
+                (placement, source.as_str()),
+                ("local", "local") | ("remote", "remote")
+            ) || placement == "runner" && source.starts_with("runner:"))
+        })
+    {
         return false;
     }
 
@@ -1158,7 +1158,7 @@ fn age_minutes(timestamp: Option<&str>, now: chrono::DateTime<chrono::Utc>) -> O
     Some(minutes.max(0))
 }
 
-fn discovery_outcome(record: &AgentTaskRunRecord) -> AgentTaskRunRecord {
+fn discovery_task_source(record: &AgentTaskRunRecord) -> AgentTaskRunRecord {
     // Discovery already holds the physical row. Only an indexed Cook alias
     // pointing elsewhere requires another record read; ordinary histories must
     // not reopen and decode every snapshot a second time.
@@ -1220,20 +1220,18 @@ fn discovery_run(
     };
     let command_prefix = format!("{homeboy_prefix} agent-task");
 
-    // A mission's dispatcher completing is not the Cook completing. Use the
-    // same latest-attempt resolution and outcome projection as status, while
-    // preserving the physical row identity for keyset pagination.
-    let outcome = discovery_outcome(&record);
+    // The root owns its state; task counts still come from the current attempt.
+    let task_source = discovery_task_source(&record);
     AgentTaskDiscoveryRun {
         run_id: run_id.clone(),
         branch: metadata_string(&record.metadata, "branch")
             .or_else(|| metadata_string(&record.metadata, "worktree_branch")),
-        state: agent_task_lifecycle::CookRunState::of(&outcome).execution_state,
+        state: record.state(),
         repo: identity.repo,
         component,
         workspace: identity.workspace,
         task_url: identity.task_url,
-        counts: discovery_counts(&outcome.tasks),
+        counts: discovery_counts(&task_source.tasks),
         submitted_at: record.submitted_at,
         updated_at: record.updated_at,
         runner_id,

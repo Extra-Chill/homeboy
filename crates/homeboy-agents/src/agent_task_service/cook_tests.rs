@@ -1039,7 +1039,7 @@ fn verified_unchanged_attempt_ends_as_no_changes_with_the_provider_message() {
         let observed = cook_observation_in_store(&test_lifecycle_store(), cook_id)
             .expect("observe terminal Cook");
         assert_eq!(
-            agent_task_lifecycle::CookRunState::of(&observed).execution_state,
+            observed.state(),
             homeboy_lifecycle_contract::RunExecutionState::PartialFailure
         );
     });
@@ -1509,9 +1509,9 @@ fn delivery_of(run_id: &str) -> crate::agent_task_service::CookDelivery {
     .expect("cook delivery record")
 }
 
-/// Observation rows wait for verification and terminal disposition.
+/// The root waits for terminal disposition; the attempt reports its own state.
 #[test]
-fn agent_task_cook_rows_wait_for_verification_and_terminal_disposition() {
+fn cook_root_waits_for_terminal_disposition_without_masking_attempt_state() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let cook_id = "cook-observation-verification";
         let run_id = "cook-observation-verification-attempt-1";
@@ -1542,11 +1542,12 @@ fn agent_task_cook_rows_wait_for_verification_and_terminal_disposition() {
                         "verification_pending"
                     );
                     let observation = store.open_observation_initialized().unwrap();
-                    for id in [cook_id, run_id] {
-                        let row = observation.get_run(id).unwrap().unwrap();
-                        assert_eq!(row.status, "running");
-                        assert!(row.finished_at.is_none());
-                    }
+                    let root = observation.get_run(cook_id).unwrap().unwrap();
+                    assert_eq!(root.status, "running");
+                    assert!(root.finished_at.is_none());
+                    let attempt = observation.get_run(run_id).unwrap().unwrap();
+                    assert_eq!(attempt.status, "fail");
+                    assert!(attempt.finished_at.is_some());
                     assert!(observation.phase_spans(cook_id).unwrap().spans.is_empty());
                     agent_task_lifecycle::record_promotion(
                         id,
@@ -9568,8 +9569,7 @@ fn cook_observation_agrees_across_real_stores_without_mutation() {
                 assert_eq!(observed.run_id, *run_id);
                 assert_eq!(canonical.run.as_str(), run_id);
                 assert_eq!(
-                    agent_task_lifecycle::CookRunState::of(&observed).execution_state
-                        == homeboy_lifecycle_contract::RunExecutionState::Succeeded,
+                    observed.state() == homeboy_lifecycle_contract::RunExecutionState::Succeeded,
                     success,
                     "{name}"
                 );

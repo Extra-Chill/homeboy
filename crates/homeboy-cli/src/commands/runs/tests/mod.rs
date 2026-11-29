@@ -2173,7 +2173,7 @@ fn runs_show_cook_id_follows_latest_attempt_not_admission_pass() {
 }
 
 #[test]
-fn cook_row_mirrors_latest_attempt_through_recovery() {
+fn cook_row_follows_stored_root_through_recovery() {
     with_isolated_home(|_| {
         use homeboy::agents::agent_task_lifecycle;
         use homeboy::agents::agent_task_schedule::AgentTaskPlan;
@@ -2208,12 +2208,12 @@ fn cook_row_mirrors_latest_attempt_through_recovery() {
 
         // The attempt ends: the stored Cook row ends with it, so a status
         // filter and every other row reader agree with `agent-task status`.
-        lifecycle
-            .mutate_record(first, |record| {
-                record.set_state_for_test(homeboy_lifecycle_contract::RunExecutionState::Failed);
-                true
-            })
-            .expect("fail attempt 1");
+        use homeboy_core::cook_status::CookStatus;
+        let settle = |id, status, code| {
+            agent_task_lifecycle::record_cook_terminal_result_in_store(&lifecycle, id, status, code)
+                .expect("settle Cook exit")
+        };
+        settle(first, CookStatus::Failed, 1);
         let ended = row(cook_id);
         assert_eq!(ended.status, "fail");
         assert_eq!(ended.finished_at, row(first).finished_at);
@@ -2232,20 +2232,10 @@ fn cook_row_mirrors_latest_attempt_through_recovery() {
         assert!(running_ids().contains(&cook_id.to_string()));
 
         // A late write to the superseded attempt does not speak for the Cook.
-        lifecycle
-            .mutate_record(first, |record| {
-                record.metadata["late_annotation"] = Value::Bool(true);
-                true
-            })
-            .expect("annotate attempt 1");
+        settle(first, CookStatus::Failed, 1);
         assert_eq!(row(cook_id).status, "running");
 
-        lifecycle
-            .mutate_record(second, |record| {
-                record.set_state_for_test(homeboy_lifecycle_contract::RunExecutionState::Succeeded);
-                true
-            })
-            .expect("pass attempt 2");
+        settle(second, CookStatus::GreenNoFinalize, 0);
         assert_eq!(row(cook_id).status, row(second).status);
         assert!(row(cook_id).finished_at.is_some());
     });

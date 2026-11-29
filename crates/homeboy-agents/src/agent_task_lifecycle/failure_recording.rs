@@ -660,6 +660,11 @@ fn record_pre_execution_failure_locked(
     };
     apply_aggregate_to_record(&mut record, plan, &aggregate);
     let mut failed_record = record;
+    // Admission failed even if no tasks materialized to contribute a failed
+    // outcome to the aggregate.
+    if failed_record.state() == RunExecutionState::Succeeded {
+        set_run_state(&mut failed_record, RunExecutionState::Failed);
+    }
     let runner_id = failed_record.runner_id().map(str::to_string);
     let circuit = lab_pre_execution_circuit(&failed_record, plan, phase, error);
     let metadata = failed_record.ensure_metadata_object();

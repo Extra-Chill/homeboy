@@ -560,7 +560,6 @@ pub(super) fn run_cook_with_runtime(
                     cook_component(&notification_options).as_deref(),
                     result.exit_code,
                 ),
-                &[notification_options.identity.initial_run_id.clone()],
             ) {
                 homeboy_core::log_status!(
                     "agent-task",
@@ -624,17 +623,11 @@ pub(crate) fn settle_undriven_cook(
     if !cook_settlement_in_store(&recipes, cook_id, &record.run_id)?.is_settled(&record, false) {
         return Ok(None);
     }
-    let status = state.status.cook_status().unwrap_or_else(|| {
-        super::cook_projections::terminal_fallback_status(state.execution_state)
-    });
-    let failed = state.execution_state != homeboy_lifecycle_contract::RunExecutionState::Succeeded;
-    if super::CookOutcome::from_run_metadata(&record.metadata).is_none() {
-        agent_task_lifecycle::record_cook_outcome_in_store(
-            lifecycle,
-            &record.run_id,
-            i32::from(failed),
-        )?;
-    }
+    let status = state
+        .status
+        .cook_status()
+        .unwrap_or_else(|| super::cook_projections::terminal_fallback_status(record.state()));
+    let failed = record.state() != homeboy_lifecycle_contract::RunExecutionState::Succeeded;
     let mut report =
         crate::agent_task_notify::terminal_attempt_report(cook_id, &record.run_id, status);
     report.stop_reason = record.metadata["pre_execution_failure"]["message"]
@@ -649,42 +642,25 @@ pub(crate) fn settle_undriven_cook(
         })
         .map(str::to_string);
     report.report_stores = Some((recipes, lifecycle.clone()));
-    agent_task_lifecycle::settle_cook_terminal_observations_in_store(
-        lifecycle,
-        cook_id,
-        &report_run_ids(&report, &[]),
-    )?;
+    agent_task_lifecycle::settle_cook_root_in_store(lifecycle, cook_id, &record.run_id)?;
     Ok(Some((report, i32::from(failed))))
-}
-
-fn report_run_ids(report: &AgentTaskCookReport, source_ids: &[String]) -> Vec<String> {
-    let mut ids = source_ids.to_vec();
-    ids.extend(report.history_run_ids.iter().cloned());
-    ids.extend(report.invocation_run_ids.iter().cloned());
-    ids.extend(report.latest_run_id.iter().cloned());
-    ids
 }
 
 pub(super) fn finish_cook_terminal_with_report(
     lifecycle: &AgentTaskLifecycleStore,
     cook_id: &str,
     (report, component, exit_code): (&AgentTaskCookReport, Option<&str>, i32),
-    source_ids: &[String],
 ) -> Result<()> {
-    let persistence = (|| {
-        if let Some(run_id) = &report.latest_run_id {
-            agent_task_lifecycle::record_cook_outcome_in_store(lifecycle, run_id, exit_code)?;
-        }
-        agent_task_lifecycle::settle_cook_terminal_observations_in_store(
-            lifecycle,
-            cook_id,
-            &report_run_ids(report, source_ids),
-        )
-    })();
+    let persistence = agent_task_lifecycle::record_cook_terminal_result_in_store(
+        lifecycle,
+        report.latest_run_id.as_deref().unwrap_or(cook_id),
+        report.status,
+        exit_code,
+    );
     // A terminal report is already available; a failed observation write
     // must not discard the only notification of that outcome.
     crate::agent_task_notify::cook_terminal_in_store(lifecycle, report, component, exit_code);
-    persistence
+    persistence.map(|_| ())
 }
 
 /// The component a cook is working on, for notification attribution.
