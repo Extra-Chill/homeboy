@@ -1810,6 +1810,32 @@ pub fn run_child_test(
     output
 }
 
+/// Run a test body in its own libtest process when it changes process-wide
+/// signal state that unrelated tests can also read or reset.
+#[cfg(all(test, unix))]
+pub(crate) fn with_isolated_signal_test(module: &str, name: &str, body: impl FnOnce()) {
+    const FIXTURE: &str = "HOMEBOY_ISOLATED_SIGNAL_TEST";
+    let test = harness_test_name(module, name);
+    if std::env::var(FIXTURE).as_deref() == Ok(test.as_str()) {
+        body();
+        return;
+    }
+
+    let _environment = env_lock();
+    let output = run_child_test(
+        Command::new(std::env::current_exe().expect("test executable"))
+            .args(["--exact", &test])
+            .env(FIXTURE, &test),
+        &test,
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "signal fixture {test} failed: {stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// Serializes tests that mutate or capture process-global environment state.
 pub fn env_lock() -> MutexGuard<'static, ()> {
     home_lock().lock().unwrap_or_else(|e| e.into_inner())

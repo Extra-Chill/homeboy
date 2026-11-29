@@ -64,6 +64,8 @@ pub fn preserve_worktree_patch(
     operation_id: &str,
 ) -> Result<PatchPreservationEvidence> {
     validate_operation_id(operation_id)?;
+    let root = worktree_root(worktree)?;
+    let worktree = root.as_path();
     let git_dir = worktree_git_dir(worktree)?;
     let operation_dir = git_dir.join(STORE_DIRECTORY).join(operation_id);
     if operation_dir.exists() {
@@ -126,6 +128,8 @@ pub fn restore_worktree_patch(
     operation_id: &str,
 ) -> Result<PatchPreservationEvidence> {
     validate_operation_id(operation_id)?;
+    let root = worktree_root(worktree)?;
+    let worktree = root.as_path();
     let git_dir = worktree_git_dir(worktree)?;
     let evidence_path = git_dir
         .join(STORE_DIRECTORY)
@@ -192,6 +196,17 @@ fn validate_operation_id(operation_id: &str) -> Result<()> {
             None,
         ))
     }
+}
+
+// Capture, cleanup, and restore all use repository-relative paths, even when
+// the caller points at a directory inside the worktree.
+fn worktree_root(worktree: &Path) -> Result<PathBuf> {
+    git_text(
+        worktree,
+        &["rev-parse", "--show-toplevel"],
+        "resolve worktree root",
+    )
+    .map(PathBuf::from)
 }
 
 fn worktree_git_dir(worktree: &Path) -> Result<PathBuf> {
@@ -432,6 +447,39 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Barrier};
     use std::thread;
+
+    #[test]
+    fn nested_path_preserves_and_restores_root_relative_worktree_patch() {
+        let repository = tempfile::tempdir().expect("repository");
+        let root = repository.path();
+        run(Some(root), &["init", "-q"]);
+        run(Some(root), &["config", "user.name", "Test"]);
+        run(Some(root), &["config", "user.email", "test@example.test"]);
+        let nested = root.join("sub");
+        fs::create_dir(&nested).unwrap();
+        fs::write(nested.join("tracked.txt"), b"base\n").unwrap();
+        fs::write(root.join("outside.txt"), b"base\n").unwrap();
+        run(Some(root), &["add", "."]);
+        run(Some(root), &["commit", "-qm", "base"]);
+
+        fs::write(nested.join("tracked.txt"), b"modified\n").unwrap();
+        fs::write(root.join("outside.txt"), b"staged\n").unwrap();
+        run(Some(root), &["add", "outside.txt"]);
+        fs::write(nested.join("new.bin"), [0, 1, 255]).unwrap();
+
+        let evidence = preserve_worktree_patch(&nested, "nested").unwrap();
+        assert_eq!(evidence.untracked_paths, ["sub/new.bin"]);
+        assert_eq!(git(root, &["status", "--porcelain=v1"]).unwrap(), "");
+
+        let evidence = restore_worktree_patch(&nested, "nested").unwrap();
+        assert_eq!(evidence.state, PatchPreservationState::Restored);
+        assert_eq!(fs::read(nested.join("new.bin")).unwrap(), [0, 1, 255]);
+        assert_eq!(fs::read(nested.join("tracked.txt")).unwrap(), b"modified\n");
+        assert_eq!(
+            git(root, &["diff", "--cached", "--name-only"]).unwrap(),
+            "outside.txt\n"
+        );
+    }
 
     #[test]
     fn sibling_worktrees_preserve_and_restore_only_their_operation_patch() {

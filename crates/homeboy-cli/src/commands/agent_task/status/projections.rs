@@ -997,7 +997,7 @@ pub(crate) fn compact_cook_report_with_summary(
         "cook_id": value.get("cook_id"),
         "latest_run_id": value.get("latest_run_id"),
         "status": value.get("status"),
-        "stop_reason": bounded_value(value.get("stop_reason").unwrap_or(&Value::Null)),
+        "stop_reason": value.get("stop_reason").and_then(Value::as_str).map(bounded_diagnostic_message),
         "terminal_phase": value.get("terminal_phase"),
         "terminal_failure_classification": value.get("terminal_failure_classification"),
         "primary_failure": value.get("primary_failure"),

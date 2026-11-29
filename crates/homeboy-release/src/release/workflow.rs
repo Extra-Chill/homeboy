@@ -141,7 +141,7 @@ pub fn run_command_with_workspace(
         }
         return Err(error);
     }
-    match run_command_with_workspace_inner(&roots, input, recovery_owner_run_ref) {
+    match run_command_with_workspace_inner(&roots, input, recovery_owner_run_ref, None) {
         Ok((mut output, exit_code)) => {
             if let Some(owner_run_ref) = readiness_owner_run_ref.as_deref() {
                 complete_readiness_operation(
@@ -201,10 +201,25 @@ fn complete_readiness_operation(
     Ok(())
 }
 
+pub(super) fn run_cascade_release(
+    input: ReleaseCommandInput,
+    source: String,
+    version: String,
+) -> Result<(ReleaseCommandResult, i32)> {
+    if let Some(result) = super::ci_owned_release_result(&input)? {
+        return Ok((result, 0));
+    }
+    let roots = homeboy_core::paths::PathRoots::from_environment()?;
+    let (output, exit) =
+        run_command_with_workspace_inner(&roots, input, None, Some((source, version)))?;
+    Ok((output.result, exit))
+}
+
 fn run_command_with_workspace_inner(
     roots: &homeboy_core::paths::PathRoots,
     mut input: ReleaseCommandInput,
     recovery_owner_run_ref: Option<&str>,
+    cascade_source: Option<(String, String)>,
 ) -> Result<(ReleaseWorkspaceCommandResult, i32)> {
     let execution = release_execution_plan(&input);
 
@@ -263,10 +278,30 @@ fn run_command_with_workspace_inner(
         input.pipeline.protected_branch,
         input.pipeline.head,
     )?;
+    let (bump_type, releasable_count) = command_bump(&input, &component, &release_scope)?;
+    let mut options = command_options(&input, bump_type);
+    options.cascade_source = cascade_source;
+
+    run_planned_command(
+        roots,
+        input,
+        component,
+        release_scope,
+        execution,
+        options,
+        releasable_count,
+    )
+}
+
+pub(super) fn command_bump(
+    input: &ReleaseCommandInput,
+    component: &homeboy_core::component::Component,
+    release_scope: &ReleaseScope,
+) -> Result<(String, usize)> {
     let resolved_bump = if input.pipeline.head {
         None
     } else {
-        resolve_bump(&component, &release_scope)?
+        resolve_bump(component, release_scope)?
     };
     let (auto_bump_type, releasable_count) = resolved_bump
         .clone()
@@ -323,7 +358,7 @@ fn run_command_with_workspace_inner(
         let mut bump_type = auto_bump_type;
 
         // Pre-1.0 semver: breaking changes bump minor, not major.
-        bump_type = downgrade_major_pre_1_0(&component, bump_type);
+        bump_type = downgrade_major_pre_1_0(component, bump_type);
 
         if bump_type != "none" {
             homeboy_core::log_status!(
@@ -338,9 +373,12 @@ fn run_command_with_workspace_inner(
         bump_type
     };
 
-    let require_explicit_major = input.bump_override.is_none() && bump_type == "major";
+    Ok((bump_type, releasable_count))
+}
 
-    let options = ReleaseOptions {
+pub(super) fn command_options(input: &ReleaseCommandInput, bump_type: String) -> ReleaseOptions {
+    let require_explicit_major = input.bump_override.is_none() && bump_type == "major";
+    ReleaseOptions {
         bump_type: bump_type.clone(),
         dry_run: input.dry_run,
         path_override: input.path_override.clone(),
@@ -359,9 +397,20 @@ fn run_command_with_workspace_inner(
         },
         preflight_placement: Default::default(),
         readiness: input.readiness.clone(),
-        control_plane: None,
-    };
+        ..Default::default()
+    }
+}
 
+fn run_planned_command(
+    roots: &homeboy_core::paths::PathRoots,
+    input: ReleaseCommandInput,
+    component: homeboy_core::component::Component,
+    release_scope: ReleaseScope,
+    execution: ReleaseExecutionPlan,
+    options: ReleaseOptions,
+    releasable_count: usize,
+) -> Result<(ReleaseWorkspaceCommandResult, i32)> {
+    let bump_type = options.bump_type.clone();
     if options.dry_run {
         let mut options = options;
         super::execution_plan::infer_protected_head(&component, &input.component_id, &mut options)?;
@@ -1020,7 +1069,7 @@ pub(super) fn short_sha(commit: &str) -> &str {
     &commit[..8.min(commit.len())]
 }
 
-fn extract_new_version_from_plan(plan: &ReleasePlan) -> Option<String> {
+pub(super) fn extract_new_version_from_plan(plan: &ReleasePlan) -> Option<String> {
     plan.plan
         .steps
         .iter()
@@ -1030,7 +1079,7 @@ fn extract_new_version_from_plan(plan: &ReleasePlan) -> Option<String> {
         .map(String::from)
 }
 
-fn skipped_reason_from_plan(plan: &ReleasePlan) -> Option<String> {
+pub(super) fn skipped_reason_from_plan(plan: &ReleasePlan) -> Option<String> {
     if plan.enabled() {
         return None;
     }
