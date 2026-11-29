@@ -93,10 +93,10 @@ pub fn compatibility_placement_decision(
 ///
 /// This is the single definition of "may an automatic offload happen here",
 /// and it exists because the answer has to be identical in two places: the
-/// controller, which decides whether a policy-selected runner enters the
-/// canonical [`homeboy_lab_contract::ExecutionPlacementDecision`], and
-/// the offload executor, which decides whether to dispatch. When those two
-/// disagreed, a controller-owned read-only command (`agent-task providers`,
+/// placement preflight, which decides whether a policy-selected runner enters
+/// the canonical [`homeboy_lab_contract::ExecutionPlacementDecision`], and
+/// dispatch, which consumes that decision. When those two disagreed, a
+/// controller-owned read-only command (`agent-task providers`,
 /// `status`, `logs`, `diagnose`) acquired a default runner it was never
 /// entitled to and ran against a machine that does not own its durable record
 /// (#11597, #11599).
@@ -104,7 +104,7 @@ pub fn compatibility_placement_decision(
 /// An operator-pinned `--runner` is a *different* authority and never passes
 /// through here: pinning names the runner directly.
 pub fn authorizes_policy_lab_runner(
-    contract: &crate::lab_offload::LabOffloadCommand,
+    contract: &LabCommandContract,
     placement: homeboy_lab_contract::Placement,
     pressure_severity: Option<&str>,
 ) -> bool {
@@ -1451,11 +1451,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                authorizes_policy_lab_runner(
-                    &lab_offload_command_from_contract(contract, Vec::new()),
-                    placement,
-                    severity,
-                ),
+                authorizes_policy_lab_runner(&contract, placement, severity),
                 expected,
                 "{name}"
             );

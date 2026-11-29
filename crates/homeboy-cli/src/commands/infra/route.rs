@@ -194,7 +194,7 @@ pub(crate) fn route_after_parse_with_provenance(
         }
     }
 
-    let lab_command = lab_offload_command(&cli.command)?;
+    let supports_lab = cli.command.portability_contract().lab_command().is_some();
     let normalized_args = inline_portable_settings_profiles(cli, normalized_args)?;
 
     // Admission owns runner inventory. Routing consumes its immutable result;
@@ -202,8 +202,7 @@ pub(crate) fn route_after_parse_with_provenance(
     // a local fallback.
     let preflight = authoritative_preflight()?;
     let lab_readiness = preflight.lab_readiness.as_ref();
-    let inferred_runner_id = lab_command
-        .is_some()
+    let inferred_runner_id = supports_lab
         .then(|| {
             preflight
                 .placement
@@ -315,11 +314,12 @@ pub(crate) fn route_after_parse_with_provenance(
     // durable record (#11597, #11599) and how an explicitly local run acquired
     // a Lab handoff it could not later recover (#11600).
     let route_runner_id = preflight.generic_route_runner_id.as_deref();
-    if lab_command.is_none()
+    if !supports_lab
         || (route_runner_id.is_none() && cli.placement != homeboy::cli_surface::Placement::Lab)
     {
         return Ok(None);
     }
+    let lab_command = lab_offload_command(&cli.command)?;
     let run_handoff = if lab_command.is_some() && route_runner_id.is_some() {
         materialize_agent_task_run_handoff(cli, &normalized_args)?
     } else {
@@ -381,8 +381,9 @@ fn dispatch_materialized_lab_command(
         inject_agent_task_cook_attempt_plan(&normalized_args, cook_plan.as_ref())?;
     let read_only_polling = cli
         .command
-        .lab_route_contract()?
-        .is_some_and(|contract| contract.command.routing_policy.read_only_polling);
+        .portability_contract()
+        .lab_command()
+        .is_some_and(|contract| contract.routing_policy.read_only_polling);
     let detach_after_handoff = cli.detach_after_handoff && !read_only_polling;
     let needs_generic_detached_handoff = lab_command.is_some()
         && route_runner_id.is_some()
