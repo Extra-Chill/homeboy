@@ -1046,6 +1046,61 @@ fn verified_unchanged_attempt_ends_as_no_changes_with_the_provider_message() {
 }
 
 #[test]
+fn cook_promotion_failure_reports_cause_and_retains_successful_candidate() {
+    homeboy_core::test_support::with_isolated_home(|home| {
+        let cook_id = "cook-promotion-failure-diagnostic";
+        let options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
+        let run_id = options.identity.initial_run_id.clone();
+        persist_initial_recipe(&options).unwrap();
+        super::super::materialize_initial_cook_attempt(&options).unwrap();
+        seed_candidate_commit_aggregate(
+            &run_id,
+            &options.identity.initial_plan,
+            &home.path().join("candidate-repo"),
+        );
+        let store = test_lifecycle_store();
+        let candidate = store.read_aggregate(&run_id).unwrap().outcomes[0]
+            .candidate
+            .clone();
+        assert!(candidate.is_some());
+        let field = "promotion.workspace_path";
+        let result = run_cook(CookContext {
+            side_effects: Some(CookSideEffects::for_test(
+                |_, _, _| {
+                    Err(Error::invalid_argument(
+                        field,
+                        "destination is not a Git worktree: token=fixture-secret",
+                    ))
+                },
+                |_, _, _, _| panic!("rejected promotion must not finalize"),
+            )),
+            ..CookContext::new(options, Arc::new(UnusedExecutor))
+        })
+        .unwrap();
+
+        assert_eq!(result.exit_code, 1);
+        let reason = result.value.stop_reason.as_deref().unwrap();
+        assert!(reason.contains(field), "{reason}");
+        assert!(
+            reason.contains("destination is not a Git worktree"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains(&format!("agent-task recover {run_id} --preflight")),
+            "{reason}"
+        );
+        assert!(!reason.contains("fixture-secret"), "{reason}");
+        let context = result.value.failure_context.unwrap();
+        assert_eq!(context.phase, "promotion");
+        assert_eq!(context.diagnostic.unwrap()["deepest_cause"]["field"], field);
+        assert_eq!(
+            store.read_aggregate(&run_id).unwrap().outcomes[0].candidate,
+            candidate
+        );
+    });
+}
+
+#[test]
 fn finalizing_cook_applies_intentional_no_change_policy() {
     for (case, input, expected) in [
         (

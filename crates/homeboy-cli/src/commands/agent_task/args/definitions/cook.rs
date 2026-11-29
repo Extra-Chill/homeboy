@@ -1552,6 +1552,35 @@ mod tests {
     }
 
     #[test]
+    fn cook_and_materialized_apply_help_distinguish_promotion_from_executor_selection() {
+        use clap::CommandFactory;
+
+        let help = rendered_cook_help();
+        assert!(help.contains("Legacy promotion-provider argv"), "{help}");
+        assert!(help.contains("no longer invokes this command"), "{help}");
+        assert!(help.contains("--backend or --selector"), "{help}");
+        assert!(help.contains("promotion-provider --help"), "{help}");
+        assert!(!help.contains("--provider-command"), "{help}");
+
+        let command = crate::cli_surface::Cli::command();
+        let apply_help = command
+            .find_subcommand("agent-task")
+            .unwrap()
+            .find_subcommand("promotion-provider")
+            .unwrap()
+            .clone()
+            .render_long_help()
+            .to_string();
+        for term in [
+            "homeboy/agent-task-promotion-apply-request/v1",
+            "homeboy/agent-task-promotion-apply-response/v1",
+            "workspace_path",
+        ] {
+            assert!(apply_help.contains(term), "{apply_help}");
+        }
+    }
+
+    #[test]
     fn compact_cook_help_explains_backend_resolution() {
         use clap::CommandFactory;
 
@@ -1761,12 +1790,11 @@ pub struct AgentTaskCookArgs {
     /// authority.
     #[arg(long, value_name = "HANDLE")]
     pub to_worktree: Option<String>,
-    /// Exact argv element for the promotion apply-provider. Repeat once per
-    /// element; values are never shell-split.
+    /// Legacy promotion-provider argv. Omit it for native promotion.
     #[arg(
         long = "provider-argv",
         value_name = "ARG",
-        long_help = "Promotion-only apply-provider invocation argument. Repeat once per exact argv element: the first is the executable and later values are its arguments; values are never shell-split. This cannot select an executor. The provider reads stdin request schema `homeboy/agent-task-promotion-apply-request/v1` and writes response schema `homeboy/agent-task-promotion-apply-response/v1` with required `workspace_path`."
+        long_help = "Legacy promotion-provider argv (repeatable, executable first). Cook now applies candidates natively and no longer invokes this command. Omit this flag for native promotion; use --backend or --selector to choose the coding executor. For the separate materialized apply protocol, see `homeboy agent-task promotion-provider --help`."
     )]
     pub provider_argv: Vec<String>,
     /// Stop after the work is verified but before opening the pull request,
@@ -1938,8 +1966,11 @@ pub(crate) fn parse_provider_evidence_input(
 }
 
 #[derive(Args, Clone, Debug)]
+#[command(
+    long_about = "Apply a patch in a materialized Git workspace. Reads homeboy/agent-task-promotion-apply-request/v1 JSON from stdin and returns homeboy/agent-task-promotion-apply-response/v1 with workspace_path in the command result on stdout."
+)]
 pub struct PromotionProviderArgs {
-    /// Workspace path supplied to the promotion apply-provider.
+    /// Materialized Git workspace in which to apply the patch.
     #[arg(long, value_name = "PATH")]
     pub workspace: String,
 }

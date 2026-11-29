@@ -246,6 +246,7 @@ pub(super) fn promote_with_operation_claim_in_store(
 pub(crate) fn bounded_error_diagnostic(error: &Error) -> Value {
     let mut details = homeboy_core::redaction::redact_json(&error.details);
     bound_diagnostic_value(&mut details, 0);
+    let message = truncate_diagnostic_text(&redact_diagnostic_text(&error.attributed_message()));
     // Select the cause before bounding nested details, which may replace the
     // path with a depth-limit marker in transport-wrapped failures.
     let deepest_cause = deepest_typed_error(&homeboy_core::redaction::redact_json(&error.details))
@@ -254,17 +255,13 @@ pub(crate) fn bounded_error_diagnostic(error: &Error) -> Value {
                 "code": error.code.as_str(),
                 "field": details.get("field"),
                 "entry_path": details.get("entry_path"),
-                "message": truncate_diagnostic_text(&homeboy_core::redaction::redact_string(
-                    &error.attributed_message(),
-                )),
+                "message": message,
             })
         });
     serde_json::json!({
         "status": "failed",
         "code": format!("{:?}", error.code),
-        "message": truncate_diagnostic_text(&homeboy_core::redaction::redact_string(
-            &error.attributed_message(),
-        )),
+        "message": message,
         "details": details,
         "deepest_cause": deepest_cause,
     })
@@ -288,7 +285,7 @@ pub(super) fn typed_error_at(value: &Value) -> Option<Value> {
     let mut diagnostic = serde_json::json!({
         "code": code,
         "field": error.get("details").and_then(|details| details.get("field")),
-        "message": truncate_diagnostic_text(message),
+        "message": truncate_diagnostic_text(&redact_diagnostic_text(message)),
     });
     if let Some(path) = error
         .get("details")

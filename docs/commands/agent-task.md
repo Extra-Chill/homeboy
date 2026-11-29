@@ -726,6 +726,13 @@ homeboy agent-task cook --cwd /path/to/existing-worktree \
 Cook snapshots the prompt once for the durable plan; provider rotations retry
 that same task against the same destination checkout.
 
+Cook applies candidates natively. Omit legacy `--provider-argv` inputs; use
+`--backend` or `--selector` to choose the coding executor. If promotion stops
+after the executor produces a candidate, the default Cook result names the
+failure and retains the attempt. Use `failure_context` for the admitted recovery
+action, or run `homeboy agent-task recover <attempt> --preflight` to check what
+can be resumed after correcting the failure.
+
 **Completion evidence.** An accepted durable handoff (including a Lab job) means
 an owner will carry the Cook forward, not that the change has been delivered.
 Neither a zero submission exit code nor provider success proves delivery. For a
