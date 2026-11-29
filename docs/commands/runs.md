@@ -380,7 +380,7 @@ homeboy runs import --from-gh-actions \
 
 ### Durable Cook discovery
 
-`homeboy runs list --kind agent-task` returns the lifecycle discovery payload unchanged (not observation run records). `--active` adds liveness triage buckets, record health, and per-record reconciliation guidance.
+`homeboy runs list --kind agent-task` returns the lifecycle discovery payload unchanged (not observation run records). `--active` adds liveness triage buckets, record health, and per-record reconciliation guidance. Record health counts readable and invalid lifecycle snapshots and samples why invalid rows were excluded. It does not repair those rows; inspect them with `homeboy runs show <run-id>`.
 
 Both modes default to 20 newest rows; `--limit 1` selects the newest match. Bounded pages inspect at most 100 physical rows and return at most 100 matches. `requested_limit` preserves a supplied limit above 100; `limit` reports the effective ceiling. Continue incomplete searches using `--cursor <next_cursor>` and the same filters. `--full` opts out of bounded pagination and conflicts with `--limit` and `--cursor`.
 

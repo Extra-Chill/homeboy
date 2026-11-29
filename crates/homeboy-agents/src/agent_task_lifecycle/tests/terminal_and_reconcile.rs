@@ -4485,7 +4485,7 @@ fn provider_terminalization_rejects_invalid_requests_without_writing() {
 }
 
 #[test]
-fn record_health_reports_plan_backed_missing_metadata_without_repair() {
+fn record_health_reports_current_records_without_repairing_invalid_snapshots() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let lifecycle_store =
         crate::agent_task_lifecycle::AgentTaskLifecycleStore::new(context.path_roots());
@@ -4501,27 +4501,50 @@ fn record_health_reports_plan_backed_missing_metadata_without_repair() {
         .get_run("repairable-metadata")
         .expect("read")
         .expect("observation");
-    observation.metadata_json = json!({ "legacy_source": "fixture" });
-    store
-        .upsert_imported_run(&observation)
-        .expect("malformed fixture stored");
+    let current = observation.metadata_json.clone();
+    let mut old_run_schema = current.clone();
+    old_run_schema["agent_task_run"]["schema"] = json!("old-run-schema");
+    let mut old_lifecycle_schema = current.clone();
+    old_lifecycle_schema["agent_task_run"]["lifecycle"]["schema"] = json!("old-lifecycle-schema");
 
-    let before = list_records_with_health_in_store(&lifecycle_store)
-        .expect("health")
-        .1;
-    assert_eq!(before.malformed, 1);
-    assert_eq!(
-        before.samples[0].reason,
-        AgentTaskRecordHealthReason::MissingMetadata
-    );
-    // Missing metadata is reported, never reconstructed from the plan (#15742).
-    assert_eq!(
-        list_records_with_health_in_store(&lifecycle_store)
-            .map(|(_, health)| health)
-            .expect("unmodified health")
-            .malformed,
-        1
-    );
+    use AgentTaskRecordHealthReason::{MalformedMetadata, MissingMetadata};
+    for (name, metadata, reason) in [
+        ("current", current, None),
+        ("missing", json!({}), Some(MissingMetadata)),
+        (
+            "malformed",
+            json!({ "agent_task_run": [] }),
+            Some(MalformedMetadata),
+        ),
+        ("old run schema", old_run_schema, Some(MalformedMetadata)),
+        (
+            "old lifecycle schema",
+            old_lifecycle_schema,
+            Some(MalformedMetadata),
+        ),
+    ] {
+        observation.metadata_json = metadata;
+        store
+            .upsert_imported_run(&observation)
+            .expect("store fixture");
+        let (records, health) =
+            list_records_with_health_in_store(&lifecycle_store).expect("health");
+        assert_eq!(records.len(), usize::from(reason.is_none()), "{name}");
+        assert_eq!(health.healthy, records.len(), "{name}");
+        assert_eq!(health.malformed, usize::from(reason.is_some()), "{name}");
+        assert_eq!(
+            health
+                .samples
+                .into_iter()
+                .map(|sample| sample.reason)
+                .collect::<Vec<_>>(),
+            reason.into_iter().collect::<Vec<_>>(),
+            "{name}"
+        );
+        // A plan is present for every case but never used to reconstruct the row (#15742).
+        let stored = store.get_run(&observation.id).expect("read").expect("row");
+        assert_eq!(stored.metadata_json, observation.metadata_json, "{name}");
+    }
 }
 
 #[test]

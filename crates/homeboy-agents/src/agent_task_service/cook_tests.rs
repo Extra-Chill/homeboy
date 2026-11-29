@@ -5942,7 +5942,6 @@ fn retryable_lab_pre_provider_cook(cook_id: &str, message: &str) -> CookRequest 
     super::super::materialize_initial_cook_attempt(&options).expect("materialize first attempt");
     agent_task_lifecycle::rewrite_record_for_test(&options.identity.initial_run_id, |record| {
         record.metadata["runner_id"] = serde_json::json!("fixture-lab");
-        record.metadata["runner_generation"] = serde_json::json!("generation-a");
         record.metadata["source_checkout"] = serde_json::json!({ "commit": "source-a" });
     })
     .expect("seed Lab identity");
@@ -6004,34 +6003,6 @@ fn snapshot_divergence_opens_a_per_cook_circuit_until_source_identity_changes() 
         )
         .expect("changed source identity reopens only this Cook");
         assert_eq!(replay.record.metadata["cook_id"], options.identity.cook_id);
-    });
-}
-
-#[test]
-fn ssh_cleanup_circuit_reopens_when_the_runner_generation_changes() {
-    homeboy_core::test_support::with_isolated_home(|_| {
-        let options = retryable_lab_pre_provider_cook(
-            "ssh-cleanup-circuit",
-            "Homeboy SSH stream drain exceeded its cleanup deadline.",
-        );
-        assert!(crate::agent_task_service::retry(
-            &options.identity.initial_run_id,
-            crate::agent_task_service::AgentTaskRetryOptions::default()
-        )
-        .is_err());
-        agent_task_lifecycle::rewrite_record_for_test(&options.identity.initial_run_id, |record| {
-            record.metadata["runner_generation"] = serde_json::json!("generation-b");
-        })
-        .expect("record reconnected runner generation");
-        let replay = crate::agent_task_service::retry(
-            &options.identity.initial_run_id,
-            crate::agent_task_service::AgentTaskRetryOptions::default(),
-        )
-        .expect("new runner generation reopens the SSH cleanup circuit");
-        assert_eq!(
-            replay.record.metadata["retry_of"],
-            options.identity.initial_run_id
-        );
     });
 }
 

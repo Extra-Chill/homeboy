@@ -58,14 +58,8 @@ pub(super) fn run_cook_spine(
         .read_record(&options.identity.initial_run_id)
         .ok()
         .is_some_and(|record| {
-            // A dependency rebase re-arms verification on the recovery
-            // checkpoint itself; that phase is recovery authority, not a
-            // delivery fact.
-            super::CookDeliveryArtifacts::from_run_metadata(&record.metadata)
-                .source_checkpoint
-                .is_some_and(|checkpoint| checkpoint["phase"] == "verification_pending")
-                || super::CookDelivery::from_run_metadata(&record.metadata)
-                    .is_some_and(|delivery| delivery.awaits_verification())
+            super::CookDelivery::from_run_metadata(&record.metadata)
+                .is_some_and(|delivery| delivery.awaits_verification())
         });
     let persisted_finalization = lifecycle_store
         .read_record(&options.identity.initial_run_id)
