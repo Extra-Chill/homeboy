@@ -2,6 +2,13 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [3.57.4] - 2026-11-29
+
+### Fixed
+- canonicalize ESLint paths and reject invalid baseline measurements
+- treat in-worktree monorepo siblings as current validation dependencies
+- resolve component-owned PHPUnit for host suites; skip inferred suites without one
+
 ## [3.57.3] - 2026-11-28
 
 ### Fixed
