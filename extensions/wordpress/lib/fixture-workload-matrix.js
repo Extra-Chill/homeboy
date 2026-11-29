@@ -11,6 +11,8 @@ const path = require('node:path');
 const FIXTURE_WORKLOAD_MATRIX_SCHEMA = 'homeboy/fixture-workload-matrix/v1';
 const FIXTURE_WORKLOAD_MATRIX_RESULT_SCHEMA = 'homeboy/fixture-workload-matrix-result/v1';
 const FIXTURE_ARTIFACT_SCHEMA = 'homeboy/fixture-artifact/v1';
+const FIXTURE_WORKLOAD_MATRIX_COMPARISON_SCHEMA = 'homeboy/fixture-workload-matrix-comparison/v1';
+const DEFAULT_RESULT_ARTIFACT = 'fixture-workload-matrix-result.json';
 
 function discoverFixtureWorkloads(root, options = {}) {
 	const fixtureRoot = requiredDirectory(root || options.fixtureRoot || options.fixture_root, 'fixtureRoot');
@@ -44,9 +46,11 @@ function createFixtureWorkloadMatrix(input = {}) {
 		batches,
 		artifacts: {
 			matrix: input.matrix_artifact || input.matrixArtifact || 'matrix.json',
-			result: input.result_artifact || input.resultArtifact || 'fixture-workload-matrix-result.json',
+			result: input.result_artifact || input.resultArtifact || DEFAULT_RESULT_ARTIFACT,
 			summary: input.summary_artifact || input.summaryArtifact || 'summary.json',
 			diagnostics: input.diagnostics_artifact || input.diagnosticsArtifact || 'diagnostic-packets.json',
+			comparison: input.comparison_artifact || input.comparisonArtifact || 'comparison.json',
+			comparison_summary: input.comparison_summary_artifact || input.comparisonSummaryArtifact || 'comparison.md',
 		},
 		metadata: input.metadata || {},
 	};
@@ -266,6 +270,232 @@ function writeFixtureWorkloadMatrixArtifacts(input = {}) {
 			artifactRef('result', path.join(outputDirectory, matrix.artifacts.result), 'diagnostic'),
 			artifactRef('summary', path.join(outputDirectory, matrix.artifacts.summary), 'summary'),
 			artifactRef('diagnostic-packets', path.join(outputDirectory, matrix.artifacts.diagnostics), 'diagnostic'),
+		],
+	};
+}
+
+/**
+ * Load a previous matrix result from a result file, an output directory, or a cli-run.json record.
+ *
+ * @param {string} target Result JSON file, matrix output directory, or cli-run.json path.
+ * @return {{result: Object, source: string}} Loaded result and the file it came from.
+ */
+function loadFixtureWorkloadMatrixResult(target) {
+	const resolved = path.resolve(requiredString(target, 'compare target'));
+	if (!fs.existsSync(resolved)) {
+		throw new Error(`Matrix baseline does not exist: ${resolved}`);
+	}
+	const filePath = fs.statSync(resolved).isDirectory() ? path.join(resolved, DEFAULT_RESULT_ARTIFACT) : resolved;
+	if (!fs.existsSync(filePath)) {
+		throw new Error(`Matrix baseline directory has no ${DEFAULT_RESULT_ARTIFACT}: ${resolved}`);
+	}
+	const payload = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+	if (payload?.schema === FIXTURE_WORKLOAD_MATRIX_RESULT_SCHEMA) {
+		return { result: payload, source: filePath };
+	}
+	if (payload?.schema === 'homeboy/fixture-workload-matrix-cli-run/v1' && payload.result_file) {
+		return loadFixtureWorkloadMatrixResult(path.resolve(path.dirname(filePath), payload.result_file));
+	}
+	throw new Error(`Matrix baseline is not a ${FIXTURE_WORKLOAD_MATRIX_RESULT_SCHEMA} artifact: ${filePath}`);
+}
+
+/**
+ * Compare a matrix result against a baseline result: totals, group/kind/fixture deltas, and finding identities.
+ *
+ * @param {Object} input Comparison input with `baseline` and `current` matrix results.
+ * @return {Object} Typed comparison artifact.
+ */
+function compareFixtureWorkloadMatrixResults(input = {}) {
+	const baseline = requiredResult(input.baseline, 'baseline');
+	const current = requiredResult(input.current, 'current');
+	const limit = boundedSummaryLimit(input);
+	const baselineDiagnostics = normalizeArray(baseline.diagnostics);
+	const currentDiagnostics = normalizeArray(current.diagnostics);
+
+	const totals = Object.fromEntries(['fixture_count', 'succeeded', 'failed', 'not_run', 'diagnostic_count'].map((key) => [
+		key,
+		deltaEntry(Number(baseline.summary?.[key] || 0), Number(current.summary?.[key] || 0)),
+	]));
+	const groups = keyedDeltas(countBy(baselineDiagnostics, (diagnostic) => diagnostic.group_key || 'diagnostic'), countBy(currentDiagnostics, (diagnostic) => diagnostic.group_key || 'diagnostic'), 'group_key');
+	const kinds = keyedDeltas(countBy(baselineDiagnostics, (diagnostic) => diagnostic.kind || 'diagnostic'), countBy(currentDiagnostics, (diagnostic) => diagnostic.kind || 'diagnostic'), 'kind');
+	const fixtures = fixtureDeltas(baseline, current, baselineDiagnostics, currentDiagnostics);
+	const findings = findingIdentityDiff(baselineDiagnostics, currentDiagnostics);
+
+	const comparison = {
+		schema: FIXTURE_WORKLOAD_MATRIX_COMPARISON_SCHEMA,
+		baseline: { matrix_id: baseline.matrix_id || '', source: input.baselineSource || input.baseline_source || '' },
+		current: { matrix_id: current.matrix_id || '', source: input.currentSource || input.current_source || '' },
+		totals,
+		groups,
+		kinds,
+		fixtures,
+		findings: {
+			resolved_count: findings.resolved.length,
+			new_count: findings.new.length,
+			persistent_count: findings.persistent.length,
+			resolved: findings.resolved,
+			new: findings.new,
+			persistent: findings.persistent,
+		},
+	};
+	comparison.human_summary = renderFixtureWorkloadMatrixComparisonSummary(comparison, { limit });
+	return comparison;
+}
+
+function requiredResult(value, name) {
+	if (!value || typeof value !== 'object' || value.schema !== FIXTURE_WORKLOAD_MATRIX_RESULT_SCHEMA) {
+		throw new TypeError(`${name} must be a ${FIXTURE_WORKLOAD_MATRIX_RESULT_SCHEMA} object.`);
+	}
+	return value;
+}
+
+function deltaEntry(baseline, current) {
+	return { baseline, current, delta: current - baseline };
+}
+
+function countBy(items, keyFn) {
+	const counts = new Map();
+	for (const item of items) {
+		const key = String(keyFn(item));
+		counts.set(key, (counts.get(key) || 0) + 1);
+	}
+	return counts;
+}
+
+function keyedDeltas(baselineCounts, currentCounts, keyName) {
+	const keys = Array.from(new Set([...baselineCounts.keys(), ...currentCounts.keys()])).sort();
+	return keys
+		.map((key) => ({ [keyName]: key, ...deltaEntry(baselineCounts.get(key) || 0, currentCounts.get(key) || 0) }))
+		.sort((left, right) => Math.abs(right.delta) - Math.abs(left.delta) || left[keyName].localeCompare(right[keyName]));
+}
+
+function fixtureDeltas(baseline, current, baselineDiagnostics, currentDiagnostics) {
+	const baselineStatus = new Map(normalizeArray(baseline.fixtures).map((fixture) => [fixture.fixture_id, fixture.status]));
+	const currentStatus = new Map(normalizeArray(current.fixtures).map((fixture) => [fixture.fixture_id, fixture.status]));
+	const baselineCounts = countBy(baselineDiagnostics, (diagnostic) => diagnostic.fixture_id || '');
+	const currentCounts = countBy(currentDiagnostics, (diagnostic) => diagnostic.fixture_id || '');
+	const ids = Array.from(new Set([...baselineStatus.keys(), ...currentStatus.keys(), ...baselineCounts.keys(), ...currentCounts.keys()].filter(Boolean))).sort();
+	return ids
+		.map((fixture_id) => {
+			const before = baselineStatus.get(fixture_id) || 'absent';
+			const after = currentStatus.get(fixture_id) || 'absent';
+			return {
+				fixture_id,
+				baseline_status: before,
+				current_status: after,
+				status_change: fixtureStatusChange(before, after),
+				findings: deltaEntry(baselineCounts.get(fixture_id) || 0, currentCounts.get(fixture_id) || 0),
+			};
+		})
+		.sort((left, right) => Math.abs(right.findings.delta) - Math.abs(left.findings.delta) || left.fixture_id.localeCompare(right.fixture_id));
+}
+
+function fixtureStatusChange(before, after) {
+	if (before === after) {
+		return 'unchanged';
+	}
+	if (before === 'absent') {
+		return 'added';
+	}
+	if (after === 'absent') {
+		return 'removed';
+	}
+	if (after === 'passed') {
+		return 'fixed';
+	}
+	if (before === 'passed') {
+		return 'regressed';
+	}
+	return 'changed';
+}
+
+/**
+ * Stable finding identity that ignores positional packet ids so the same issue matches across runs.
+ *
+ * @param {Object} diagnostic Normalized diagnostic packet.
+ * @return {string} Identity key.
+ */
+function findingIdentity(diagnostic) {
+	const locator = firstString([diagnostic.selector, diagnostic.source_path, diagnostic.path]);
+	return [diagnostic.fixture_id || '', diagnostic.kind || 'diagnostic', locator, diagnostic.reason || '']
+		.map((value) => String(value || '').trim().toLowerCase())
+		.join('|');
+}
+
+function findingIdentityDiff(baselineDiagnostics, currentDiagnostics) {
+	const baselineByIdentity = new Map(baselineDiagnostics.map((diagnostic) => [findingIdentity(diagnostic), diagnostic]));
+	const currentByIdentity = new Map(currentDiagnostics.map((diagnostic) => [findingIdentity(diagnostic), diagnostic]));
+	const project = (identity, diagnostic) => ({
+		identity,
+		fixture_id: diagnostic.fixture_id || '',
+		kind: diagnostic.kind || 'diagnostic',
+		group_key: diagnostic.group_key || 'diagnostic',
+		severity: diagnostic.severity || '',
+		selector: diagnostic.selector || '',
+		source_path: diagnostic.source_path || '',
+		reason: diagnostic.reason || '',
+	});
+	const sorted = (entries) => entries.sort((left, right) => left.identity.localeCompare(right.identity));
+	return {
+		resolved: sorted(Array.from(baselineByIdentity).filter(([identity]) => !currentByIdentity.has(identity)).map(([identity, diagnostic]) => project(identity, diagnostic))),
+		new: sorted(Array.from(currentByIdentity).filter(([identity]) => !baselineByIdentity.has(identity)).map(([identity, diagnostic]) => project(identity, diagnostic))),
+		persistent: sorted(Array.from(currentByIdentity).filter(([identity]) => baselineByIdentity.has(identity)).map(([identity, diagnostic]) => project(identity, diagnostic))),
+	};
+}
+
+/**
+ * Concise Markdown summary of a comparison, suitable for a PR or issue comment.
+ *
+ * @param {Object} comparison Comparison artifact.
+ * @param {Object} options    Rendering options (`limit`).
+ * @return {string} Markdown summary.
+ */
+function renderFixtureWorkloadMatrixComparisonSummary(comparison, options = {}) {
+	const limit = Math.min(integerOption(options.limit, 10), 50);
+	const signed = (value) => (value > 0 ? `+${value}` : String(value));
+	const totals = comparison.totals;
+	const lines = [
+		`### Fixture matrix comparison: ${comparison.current.matrix_id || 'current'} vs ${comparison.baseline.matrix_id || 'baseline'}`,
+		'',
+		`- Findings: ${totals.diagnostic_count.baseline} → ${totals.diagnostic_count.current} (${signed(totals.diagnostic_count.delta)})`,
+		`- Fixtures passed: ${totals.succeeded.baseline} → ${totals.succeeded.current} (${signed(totals.succeeded.delta)}), failed: ${totals.failed.baseline} → ${totals.failed.current} (${signed(totals.failed.delta)}), not run: ${totals.not_run.baseline} → ${totals.not_run.current} (${signed(totals.not_run.delta)})`,
+		`- Findings resolved: ${comparison.findings.resolved_count}, new: ${comparison.findings.new_count}, persistent: ${comparison.findings.persistent_count}`,
+	];
+	const changedKinds = comparison.kinds.filter((entry) => entry.delta !== 0).slice(0, limit);
+	if (changedKinds.length > 0) {
+		lines.push('', '**Kind deltas**', ...changedKinds.map((entry) => `- \`${entry.kind}\`: ${entry.baseline} → ${entry.current} (${signed(entry.delta)})`));
+	}
+	const changedGroups = comparison.groups.filter((entry) => entry.delta !== 0).slice(0, limit);
+	if (changedGroups.length > 0) {
+		lines.push('', '**Group deltas**', ...changedGroups.map((entry) => `- \`${entry.group_key}\`: ${entry.baseline} → ${entry.current} (${signed(entry.delta)})`));
+	}
+	const changedFixtures = comparison.fixtures.filter((entry) => entry.findings.delta !== 0 || entry.status_change !== 'unchanged').slice(0, limit);
+	if (changedFixtures.length > 0) {
+		lines.push('', '**Fixture deltas**', ...changedFixtures.map((entry) => `- \`${entry.fixture_id}\`: ${entry.findings.baseline} → ${entry.findings.current} findings (${signed(entry.findings.delta)}), ${entry.baseline_status} → ${entry.current_status}`));
+	}
+	const newFindings = comparison.findings.new.slice(0, limit);
+	if (newFindings.length > 0) {
+		lines.push('', '**New findings**', ...newFindings.map((finding) => `- \`${finding.fixture_id}\` ${finding.kind}: ${finding.reason}`));
+	}
+	return `${lines.join('\n')}\n`;
+}
+
+function writeFixtureWorkloadMatrixComparisonArtifacts(input = {}) {
+	const outputDirectory = requiredString(input.outputDirectory || input.output_directory, 'outputDirectory');
+	const comparison = input.comparison || compareFixtureWorkloadMatrixResults(input);
+	const artifacts = input.matrix?.artifacts || {};
+	const comparisonFile = path.join(outputDirectory, artifacts.comparison || 'comparison.json');
+	const summaryFile = path.join(outputDirectory, artifacts.comparison_summary || 'comparison.md');
+
+	fs.mkdirSync(outputDirectory, { recursive: true });
+	writeJsonFile(comparisonFile, comparison);
+	fs.writeFileSync(summaryFile, comparison.human_summary);
+
+	return {
+		comparison,
+		artifact_refs: [
+			artifactRef('comparison', comparisonFile, 'comparison'),
+			artifactRef('comparison-summary', summaryFile, 'summary'),
 		],
 	};
 }
@@ -813,15 +1043,20 @@ function compactSlug(value) {
 
 module.exports = {
 	FIXTURE_ARTIFACT_SCHEMA,
+	FIXTURE_WORKLOAD_MATRIX_COMPARISON_SCHEMA,
 	FIXTURE_WORKLOAD_MATRIX_RESULT_SCHEMA,
 	FIXTURE_WORKLOAD_MATRIX_SCHEMA,
 	buildFixtureArtifact,
 	buildWpCodeboxFixtureWorkloadMatrixRecipe,
 	collectFixtureWorkloadMatrixRunResults,
+	compareFixtureWorkloadMatrixResults,
 	createFixtureBatches,
 	createFixtureWorkloadMatrix,
 	discoverFixtureWorkloads,
+	loadFixtureWorkloadMatrixResult,
 	normalizeFixtureWorkloadMatrixResult,
+	renderFixtureWorkloadMatrixComparisonSummary,
+	writeFixtureWorkloadMatrixComparisonArtifacts,
 	writeFixtureWorkloadMatrixArtifacts,
 	writeFixtureWorkloadMatrixResultArtifacts,
 };

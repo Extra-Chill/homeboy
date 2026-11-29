@@ -358,7 +358,8 @@ fn get_working_tree_files_for_changed_since(path: &str) -> Result<Vec<String>> {
     for args in [
         vec!["diff", "--name-only", "--diff-filter=ACMR"],
         vec!["diff", "--cached", "--name-only", "--diff-filter=ACMR"],
-        vec!["ls-files", "--others", "--exclude-standard"],
+        // Match the repository-relative paths emitted by git diff.
+        vec!["ls-files", "--others", "--exclude-standard", "--full-name"],
     ] {
         let output = execute_git(path, &args)
             .map_err(|error| Error::git_command_failed(error.to_string()))?;
@@ -721,6 +722,26 @@ mod tests {
         let files = get_files_changed_since(path, "main").expect("changed files");
 
         assert_eq!(files, vec!["tests/NewTest.php", "tests/kept.php"]);
+    }
+
+    #[test]
+    fn get_files_changed_since_includes_nested_untracked_and_modified_files() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().to_str().unwrap();
+        init_repo_with_initial_commit(path);
+        let component = dir.path().join("sub");
+        fs::create_dir(&component).unwrap();
+        fs::write(component.join("tracked.php"), "<?php\n").unwrap();
+        git(path, &["add", "sub/tracked.php"]);
+        git(path, &["commit", "-qm", "base component"]);
+
+        fs::write(component.join("tracked.php"), "<?php\n// modified\n").unwrap();
+        fs::write(component.join("new.php"), "<?php\n").unwrap();
+
+        let files =
+            get_files_changed_since(component.to_str().unwrap(), "HEAD").expect("changed files");
+
+        assert_eq!(files, vec!["sub/new.php", "sub/tracked.php"]);
     }
 
     #[test]

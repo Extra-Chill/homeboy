@@ -51,6 +51,7 @@ fn rig_with_launcher(install_dir: &str) -> RigSpec {
         trace_experiments: Default::default(),
         trace_guardrails: Default::default(),
         bench_profiles: Default::default(),
+        bench_setting_presets: Default::default(),
         fuzz_profiles: Default::default(),
         app_launcher: Some(AppLauncherSpec {
             platform: AppLauncherPlatform::Macos,

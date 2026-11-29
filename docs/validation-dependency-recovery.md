@@ -12,6 +12,14 @@ must be arrays of nonempty strings; malformed overrides fail rather than
 silently disabling dependency validation. Without an override, manifest
 selection is unchanged.
 
+Local extension runs take `validation_dependencies` from the `homeboy.json`
+of the checkout being validated, so a worktree or PR branch can prove a new
+declaration before it merges ([#17066](https://github.com/Extra-Chill/homeboy/issues/17066)).
+An extension-scoped declaration (`extensions.<id>` or
+`extensions.<id>.settings`) wins over the top-level key. Either one replaces
+the registered component's extension setting. `--setting` / `--setting-json`
+overrides still win over both.
+
 CLI settings-file, string-setting, and JSON-setting precedence is resolved
 before Lab materialization. The profile snapshot is shared with portable
 argument construction. The selected sources flow through workspace sync and

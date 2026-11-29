@@ -34,6 +34,7 @@ mod default_baseline;
 mod fanout;
 mod matrix;
 mod observation;
+mod presets;
 mod settings_matrix;
 
 /// Config root for rig-registry reads on the bench command surface.
@@ -82,6 +83,10 @@ pub struct BenchArgs {
     #[command(flatten)]
     presentation: PresentationArgs,
 
+    /// Print effective rig benchmark invocation settings without running the benchmark.
+    #[arg(long, requires = "rig", conflicts_with = "matrix")]
+    dry_run: bool,
+
     #[command(flatten)]
     run: BenchRunArgs,
 }
@@ -109,7 +114,7 @@ impl BenchArgs {
     /// large `BenchCommandOutput`/comparison envelopes the compact summary
     /// targets). Subcommands like `list` keep their existing output.
     pub(crate) fn is_run_invocation(&self) -> bool {
-        matches!(self.command, None | Some(BenchCommand::Matrix(_)))
+        !self.dry_run && matches!(self.command, None | Some(BenchCommand::Matrix(_)))
     }
 
     pub(crate) fn output_descriptor(
@@ -136,7 +141,7 @@ impl BenchArgs {
     }
 
     pub(crate) fn is_lab_offload_command(&self) -> bool {
-        matches!(self.command, None | Some(BenchCommand::Matrix(_)))
+        self.is_run_invocation()
     }
 
     pub(crate) fn lab_offload_writes_local_state(&self) -> bool {
@@ -361,6 +366,10 @@ pub struct BenchRunArgs {
     #[arg(long, value_name = "PROFILE")]
     profile: Option<String>,
 
+    /// Apply a named setting bundle from the rig. Explicit settings win.
+    #[arg(long, value_name = "NAME", requires = "rig", conflicts_with = "matrix")]
+    preset: Option<String>,
+
     /// Run using env and passthrough args from a single extension-declared CI bench profile.
     #[arg(long, value_name = "ID", conflicts_with = "profile")]
     ci_profile: Option<String>,
@@ -456,6 +465,7 @@ impl RigRunBenchOptions {
             command: None,
             json: false,
             presentation: PresentationArgs::default(),
+            dry_run: false,
             run: BenchRunArgs {
                 comp: PositionalComponentArgs {
                     component: self.component,
@@ -485,6 +495,7 @@ impl RigRunBenchOptions {
                 rig_concurrency: 1,
                 scenario_ids: Vec::new(),
                 profile: Some(self.profile),
+                preset: None,
                 ci_profile: None,
                 ci_job: None,
                 ignore_default_baseline: false,
@@ -642,18 +653,24 @@ fn unknown_setting_keys_warning(
     setting_args: &SettingArgs,
     rig_accepted_setting_keys: &[String],
 ) -> Option<String> {
+    let is_rig_setting = |key: &str| {
+        let root = key.split_once('.').map_or(key, |(root, _)| root);
+        rig_accepted_setting_keys
+            .iter()
+            .any(|accepted| accepted == key || accepted == root)
+    };
     let unknown = ctx.unknown_setting_overrides(
-        setting_args.setting.iter().map(|(k, _)| k.as_str()),
-        setting_args.setting_json.iter().map(|(k, _)| k.as_str()),
+        setting_args
+            .setting
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .filter(|key| !is_rig_setting(key)),
+        setting_args
+            .setting_json
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .filter(|key| !is_rig_setting(key)),
     );
-    let rig_accepted: std::collections::HashSet<&str> = rig_accepted_setting_keys
-        .iter()
-        .map(String::as_str)
-        .collect();
-    let unknown: Vec<String> = unknown
-        .into_iter()
-        .filter(|key| !rig_accepted.contains(key.as_str()))
-        .collect();
     if unknown.is_empty() {
         return None;
     }
@@ -702,6 +719,7 @@ pub enum BenchOutput {
     ComparisonSummary(BenchComparisonSummaryOutput),
     MatrixFanout(Box<fanout::BenchMatrixFanoutOutput>),
     SettingsMatrix(settings_matrix::BenchSettingsMatrixOutput),
+    Plan(presets::BenchPlan),
     List(BenchListWorkflowResult),
     Compare(Box<homeboy_core::bench_compare::BenchCompareOutput>),
 }
@@ -712,6 +730,14 @@ pub fn run(mut args: BenchArgs) -> CmdResult<BenchOutput> {
     args.apply_presentation_detail();
 
     if let Some(command) = &args.command {
+        if args.dry_run || args.run.preset.is_some() {
+            return Err(homeboy::core::Error::validation_invalid_argument(
+                "bench",
+                "Pass --dry-run or --preset to `homeboy bench --rig <id>` without a subcommand (for a settings matrix, pass --preset after `bench matrix`)",
+                None,
+                None,
+            ));
+        }
         return match command {
             BenchCommand::Matrix(matrix_args) => {
                 let output = settings_matrix::run_settings_matrix(matrix_args)?;
@@ -749,7 +775,7 @@ pub fn run(mut args: BenchArgs) -> CmdResult<BenchOutput> {
     // multi-rig branch below. Single source of truth for the
     // comparison codepath, no parallel envelope or runner.
     let mut default_baseline_expansion = None;
-    if let Some(expansion) = maybe_expand_default_baseline(&args.run)? {
+    if let Some(expansion) = maybe_expand_default_baseline(&args.run, args.dry_run)? {
         args.run.rig = expansion.rig_ids.clone();
         let execution_order = ordered_rig_ids(&args.run);
         let metadata = expansion.metadata(execution_order);
@@ -759,6 +785,10 @@ pub fn run(mut args: BenchArgs) -> CmdResult<BenchOutput> {
 
     let run_args = &args.run;
     let passthrough_args = filter_homeboy_flags(&run_args.args);
+
+    if args.dry_run {
+        return Ok((BenchOutput::Plan(presets::plan(run_args)?), 0));
+    }
 
     // --rig with one value: single rig-pinned run. A rig that declares
     // bench.components fans out across those components while preserving
