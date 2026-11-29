@@ -15,7 +15,7 @@ use homeboy_core::api_jobs::{Job, JobArtifactMetadata, JobEvent, JobStatus};
 use homeboy_core::engine::command::CommandCaptureMetadata;
 use homeboy_core::env_materialization_plan::EnvMaterializationPlan;
 use homeboy_core::error::{Error, ErrorCode, Result};
-use homeboy_core::lab_contract::LabRunnerWorkload;
+use homeboy_core::lab_contract::{LabRunnerWorkload, LabRunnerWorkloadAgentTaskDispatchKind};
 use homeboy_core::observation::{NewRunRecord, ObservationStore, RunStatus};
 use homeboy_core::runner_execution_envelope::{
     BinaryProvenance, ExtensionProvenance, OrchestrationTargetProvenance, PathMaterializationEntry,
@@ -1601,22 +1601,30 @@ fn diagnostic_ssh_allowed(status: &RunnerStatusReport) -> bool {
 pub(super) fn fire_runner_direct_notification(
     run_id: Option<&str>,
     job: &Job,
-    notification_route: Option<&homeboy_core::notification_route::NotificationRoute>,
+    workload: Option<&LabRunnerWorkload>,
 ) {
     let Some(run_id) = run_id else {
         return;
     };
-    let Some(route) = notification_route else {
+    let Some(route) = workload.and_then(terminal_workload_notification_route) else {
         return;
     };
     let store = match homeboy_core::observation::ObservationStore::open_initialized() {
         Ok(store) => store,
         Err(_) => return,
     };
-    if !store.claim_notification(run_id).unwrap_or(false) {
+    let run = store.get_run(run_id).ok().flatten();
+    // A provider job may succeed before its Cook has verified or published
+    // anything. Defer to the Cook lifecycle, even for a run-plan workload.
+    if run.as_ref().is_some_and(|run| {
+        run.metadata_json
+            .pointer("/agent_task_run/metadata/cook_id")
+            .and_then(serde_json::Value::as_str)
+            .is_some()
+    }) || !store.claim_notification(run_id).unwrap_or(false)
+    {
         return;
     }
-    let run = store.get_run(run_id).ok().flatten();
     let event = runner_direct_notification_event(run_id, job.status.as_str(), route, run.as_ref());
     // The store is already open for the delivery guard; reuse it so the
     // runner's direct delivery carries the same structured detail the
@@ -1629,6 +1637,21 @@ pub(super) fn fire_runner_direct_notification(
             "runner-direct",
         )),
     );
+}
+
+pub(super) fn terminal_workload_notification_route(
+    workload: &LabRunnerWorkload,
+) -> Option<&homeboy_core::notification_route::NotificationRoute> {
+    // A detached launcher exiting successfully only acknowledges handoff.
+    // Only the Cook lifecycle may announce the Cook's terminal outcome.
+    if workload
+        .agent_task
+        .as_ref()
+        .is_some_and(|task| task.dispatch_kind == LabRunnerWorkloadAgentTaskDispatchKind::Cook)
+    {
+        return None;
+    }
+    workload.notification_route.as_ref()
 }
 
 pub(super) fn runner_direct_notification_event(

@@ -2118,7 +2118,16 @@ fn run_promotion_gates_inner(
         None,
         Some("preparing candidate and dependencies".to_string()),
     );
-    if worktree_path.is_dir() {
+    if let Some(candidate) = committed_candidate {
+        // Applying the candidate can leave HEAD at the base with the candidate
+        // in the index. Verify the recorded Git objects, not that checkout ref.
+        homeboy_core::repository_integrity::verify_candidate_symlink_portability(
+            worktree_path,
+            &candidate.base_sha,
+            &candidate.candidate_sha,
+            options.repository_integrity_evidence.as_ref(),
+        )?;
+    } else if worktree_path.is_dir() {
         homeboy_core::repository_integrity::verify_tracked_symlink_portability(
             worktree_path,
             "HEAD",
@@ -2559,6 +2568,45 @@ mod lab_gate_binding_tests {
             );
             let store = homeboy_core::observation::ObservationStore::open_initialized().unwrap();
             test(&repo, &store);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn promotion_checks_symlink_changes_in_the_candidate_not_head() {
+        use std::os::unix::fs::symlink;
+
+        with_git_candidate(|repo, store| {
+            symlink("../../../.github/build.sh", repo.join("build.sh")).unwrap();
+            symlink("/legacy", repo.join("legacy-link")).unwrap();
+            git_output(repo, &["add", "."]).unwrap();
+            git_output(repo, &["commit", "-qm", "base with nonportable links"]).unwrap();
+            let base = git_output(repo, &["rev-parse", "HEAD"]).unwrap();
+            let options: AgentTaskPromotionRequest = serde_json::from_value(json!({
+                "source": "{}", "to_worktree": "fixture"
+            }))
+            .unwrap();
+            let verify = || {
+                let candidate = crate::agent_task_promotion::tests::candidate_snapshot::snapshot(
+                    repo,
+                    &base,
+                    "symlink-test",
+                );
+                run_promotion_gates(&options, repo, None, Some(&candidate), store)
+            };
+
+            std::fs::write(repo.join("candidate.txt"), "unrelated edit\n").unwrap();
+            verify().expect("unchanged links do not block unrelated edits");
+            std::fs::remove_file(repo.join("build.sh")).unwrap();
+            verify().expect("candidate can delete the escaping link while HEAD still tracks it");
+
+            symlink("/new", repo.join("build.sh")).unwrap();
+            let error = verify().err().expect("retargeted link is rejected");
+            assert!(error.message.contains("absolute symlink at `build.sh`"));
+            std::fs::remove_file(repo.join("build.sh")).unwrap();
+            std::fs::rename(repo.join("legacy-link"), repo.join("renamed-link")).unwrap();
+            let error = verify().err().expect("moved link is checked as a new path");
+            assert!(error.message.contains("absolute symlink at `renamed-link`"));
         });
     }
 
