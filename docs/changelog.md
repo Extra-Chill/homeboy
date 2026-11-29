@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.508.3] - 2026-11-29
+
+### Fixed
+- Hotspots: stop counting child run time as parent wait_for_child self time
+
 ## [0.508.2] - 2026-11-29
 
 ### Fixed
