@@ -36,7 +36,6 @@ fn caller_exit_does_not_strand_upgrade_behind_live_cook_pin() {
             "--version",
             &format!("v{}", env!("CARGO_PKG_VERSION")),
             "--skip-extensions",
-            "--skip-runners",
         ]);
         assert!(
             output.status.success(),
@@ -85,7 +84,6 @@ fn caller_exit_does_not_strand_upgrade_behind_live_cook_pin() {
             "--version",
             &format!("v{}", env!("CARGO_PKG_VERSION")),
             "--skip-extensions",
-            "--skip-runners",
         ]);
         assert!(
             retry.status.success(),

@@ -110,7 +110,6 @@ pub fn run_upgrade_with_operation(
     force: bool,
     method_override: Option<InstallMethod>,
     skip_extensions: bool,
-    skip_runners: bool,
     skip_services: bool,
     runner_only: bool,
     runner_targets: &[String],
@@ -118,6 +117,14 @@ pub fn run_upgrade_with_operation(
     pinned_version: Option<&str>,
 ) -> Result<UpgradeResult> {
     if runner_only {
+        if runner_targets.is_empty() {
+            return Err(Error::validation_invalid_argument(
+                "runner_only",
+                "--runner-only requires at least one --upgrade-runner target",
+                None,
+                None,
+            ));
+        }
         if pinned_version.is_some() {
             return Err(pinned_version_scope_error(
                 "--runner-only refreshes runners without promoting the controller, so there is no controller release to pin",
@@ -138,7 +145,6 @@ pub fn run_upgrade_with_operation(
         force,
         method_override,
         skip_extensions,
-        skip_runners,
         skip_services,
         runner_targets,
         source_path,
@@ -190,15 +196,13 @@ fn installed_controller_meets_selected_release(
 }
 
 /// Complete an upgrade whose controller needs no replacement: extensions and
-/// runners still refresh, and the result reports the controller as already
-/// current. Shared by update discovery and the post-lease recheck that finds an
-/// earlier owner already installed the selected release (#18474).
-#[allow(clippy::too_many_arguments)]
+/// explicitly selected runners can still refresh, and the controller reports
+/// as already current. Shared by update discovery and the post-lease recheck
+/// that finds an earlier owner already installed the selected release (#18474).
 fn complete_without_controller_replacement(
     operation: &mut UpgradeOperation,
     install_method: InstallMethod,
     skip_extensions: bool,
-    skip_runners: bool,
     runner_targets: &[String],
     previous_version: String,
     previous_build_identity: Option<String>,
@@ -236,6 +240,7 @@ fn complete_without_controller_replacement(
             operation.mark_extensions_durable(&status.status, &status.summary)?;
             (updated, skipped)
         };
+    let skip_runners = runner_targets.is_empty();
     let mut completion;
     drop(selection_guard);
     let (mut runners_updated, mut runners_skipped) = if skip_runners {
@@ -357,9 +362,6 @@ fn complete_without_controller_replacement(
                     RunnerConvergenceDisposition::Skipped => {
                         "Already at latest version; runner convergence skipped".to_string()
                     }
-                    RunnerConvergenceDisposition::NoRunnersConfigured => {
-                        "Already at latest version; no configured runners".to_string()
-                    }
                     RunnerConvergenceDisposition::Converged => {
                         "Already at latest version; configured runners converged".to_string()
                     }
@@ -403,13 +405,13 @@ fn run_controller_upgrade_with_operation(
     force: bool,
     method_override: Option<InstallMethod>,
     skip_extensions: bool,
-    skip_runners: bool,
     skip_services: bool,
     runner_targets: &[String],
     source_path: Option<&Path>,
     pinned_version: Option<&str>,
     operation: &mut UpgradeOperation,
 ) -> Result<UpgradeResult> {
+    let skip_runners = runner_targets.is_empty();
     let (install_method, inferred_from_pin) =
         resolve_install_method(method_override, pinned_version, detect_install_method);
 
@@ -537,7 +539,6 @@ fn run_controller_upgrade_with_operation(
                 operation,
                 install_method,
                 skip_extensions,
-                skip_runners,
                 runner_targets,
                 previous_version,
                 previous_build_identity,
@@ -569,7 +570,6 @@ fn run_controller_upgrade_with_operation(
             operation,
             install_method,
             skip_extensions,
-            skip_runners,
             runner_targets,
             installed.version,
             Some(installed.display),
@@ -1803,7 +1803,6 @@ fn runner_component_status(
         RunnerConvergenceDisposition::Converged => "converged",
         RunnerConvergenceDisposition::Partial => "partial",
         RunnerConvergenceDisposition::Skipped => "skipped",
-        RunnerConvergenceDisposition::NoRunnersConfigured => "not_configured",
     };
     component_status(
         status,
@@ -1827,25 +1826,21 @@ fn runner_convergence_failed(
     })
 }
 
-/// Classify runner convergence from intent (`--skip-runners`) and evidence.
+/// Classify runner convergence from explicit runner selection and evidence.
 ///
-/// Distinguishes an explicit skip, zero configured runners, verified
-/// convergence, and partial convergence, so the rendered message and structured
+/// Distinguishes an explicit skip, verified convergence, and partial convergence, so the rendered message and structured
 /// output never claim convergence that was not actually verified (#9842).
 fn runner_convergence_disposition(
-    runners_skipped_by_flag: bool,
+    convergence_skipped: bool,
     updated: &[RunnerUpgradeEntry],
     skipped: &[RunnerUpgradeEntry],
     controller_version: Option<&str>,
 ) -> RunnerConvergenceDisposition {
-    if runners_skipped_by_flag {
+    if convergence_skipped {
         return RunnerConvergenceDisposition::Skipped;
     }
     if runner_convergence_failed(updated, skipped, controller_version) {
         return RunnerConvergenceDisposition::Partial;
-    }
-    if updated.is_empty() && skipped.is_empty() {
-        return RunnerConvergenceDisposition::NoRunnersConfigured;
     }
     RunnerConvergenceDisposition::Converged
 }
@@ -1882,11 +1877,9 @@ fn upgrade_message(
         )
     } else if success {
         // Report the runner disposition honestly: an explicit skip is never
-        // rendered as convergence, and a fleet with no configured runners is
-        // distinguished from a verified convergence (#9842).
+        // rendered as convergence (#9842).
         let runner_clause = match disposition {
             RunnerConvergenceDisposition::Skipped => "runner convergence skipped",
-            RunnerConvergenceDisposition::NoRunnersConfigured => "no configured runners",
             _ => "configured runners converged",
         };
         format!("Controller upgraded to {controller}{identity}; {runner_clause}")
@@ -2243,12 +2236,10 @@ fn installed_daemon_matches(installed_identity: &str) -> bool {
     })
 }
 
-/// On a runner host (no configured runners of its own), report its runner
-/// service unit as pending when it does not run the installed build. That unit
-/// is converged by its controller's `homeboy upgrade`, so a runner-host upgrade
-/// names that command and does not report success (#18550).
+/// Report a stale runner service hosted on this machine without restarting it.
+/// Only an explicitly targeted upgrade on its controller converges it (#18550).
 fn report_host_runner_service(result: &mut UpgradeResult) {
-    if result.runner_convergence != Some(RunnerConvergenceDisposition::NoRunnersConfigured) {
+    if result.runner_convergence != Some(RunnerConvergenceDisposition::Skipped) {
         return;
     }
     let Some(version) = result.new_version.as_deref() else {
@@ -2266,7 +2257,7 @@ fn report_host_runner_service(result: &mut UpgradeResult) {
         .map(|entry| entry.service_id.as_str())
         .collect();
     result.message = format!(
-        "{}. HOST RUNNER SERVICE PENDING: {} not on {version}; run `homeboy upgrade` on its controller",
+        "{}. HOST RUNNER SERVICE PENDING: {} not on {version}; run `homeboy upgrade --upgrade-runner <runner-id>` on its controller",
         result.message.trim_end_matches('.'),
         units.join(", "),
     );
@@ -3149,7 +3140,6 @@ mod runner_source_upgrade_tests {
                     Some(InstallMethod::Binary),
                     true,
                     true,
-                    true,
                     false,
                     &[],
                     None,
@@ -3158,6 +3148,11 @@ mod runner_source_upgrade_tests {
                 TEST_INSTALL_METHOD.set(None);
                 let result = result.expect("same-version controller upgrade succeeds");
                 assert_eq!(result.previous_version, current_version());
+                assert_eq!(
+                    result.runner_convergence,
+                    Some(RunnerConvergenceDisposition::Skipped)
+                );
+                assert!(result.runners_updated.is_empty() && result.runners_skipped.is_empty());
             });
             assert_eq!(count, 1, "selection and verdict must share one catalog");
         });
@@ -3220,7 +3215,6 @@ mod runner_source_upgrade_tests {
                         Some(InstallMethod::Binary),
                         true,
                         true,
-                        true,
                         false,
                         &[],
                         None,
@@ -3253,7 +3247,6 @@ mod runner_source_upgrade_tests {
             let error = run_upgrade_with_operation(
                 false,
                 Some(InstallMethod::Unknown),
-                true,
                 true,
                 true,
                 false,
@@ -3593,7 +3586,7 @@ mod runner_source_upgrade_tests {
     }
 
     #[test]
-    fn controller_upgrade_preflights_configured_runners_exactly_once() {
+    fn controller_upgrade_preflights_only_explicitly_selected_runners() {
         use super::super::{register_runner_upgrade_provider, RunnerUpgradeProvider};
         use std::sync::{atomic::AtomicUsize, atomic::Ordering, Arc};
 
@@ -3632,21 +3625,26 @@ mod runner_source_upgrade_tests {
                 homeboy_core::test_support::EnvVarGuard::set("HOMEBOY_UPGRADE_IN_PROGRESS", "1");
             let calls = Arc::new(AtomicUsize::new(0));
             register_runner_upgrade_provider(Box::new(CountingRunners(Some(calls.clone()))));
-            let error = run_upgrade_with_operation(
-                true,
-                Some(InstallMethod::Source),
-                true,
-                false,
-                true,
-                false,
-                &["lab-a".to_string()],
-                Some(source.path()),
-                None,
-            )
-            .expect_err("nested source execution stops before mutation");
+            let upgrade = |targets: &[String]| {
+                run_upgrade_with_operation(
+                    true,
+                    Some(InstallMethod::Source),
+                    true,
+                    true,
+                    false,
+                    targets,
+                    Some(source.path()),
+                    None,
+                )
+            };
+            let controller_only = upgrade(&[]);
+            let targeted = upgrade(&["lab-a".to_string()]);
             // Restore the registry before asserting, including on assertion failure.
             register_runner_upgrade_provider(Box::new(CountingRunners(None)));
-            assert!(error.message.contains("nested source upgrade detected"));
+            for result in [controller_only, targeted] {
+                let error = result.expect_err("nested source execution stops before mutation");
+                assert!(error.message.contains("nested source upgrade detected"));
+            }
             assert_eq!(calls.load(Ordering::SeqCst), 1);
         });
     }
@@ -4904,9 +4902,9 @@ mod convergence_tests {
     }
 
     #[test]
-    fn runner_disposition_message_distinguishes_skipped_absent_and_converged() {
+    fn runner_disposition_message_distinguishes_skipped_and_converged() {
         let converged = runner("0.301.2", "0.310.0", true);
-        // #9842: --skip-runners must never claim convergence.
+        // #9842: an upgrade without runner selection must never claim convergence.
         for (skip, runners, expected, phrase, forbidden) in [
             (
                 true,
@@ -4914,13 +4912,6 @@ mod convergence_tests {
                 RunnerConvergenceDisposition::Skipped,
                 "runner convergence skipped",
                 Some("converged"),
-            ),
-            (
-                false,
-                Vec::new(),
-                RunnerConvergenceDisposition::NoRunnersConfigured,
-                "no configured runners",
-                None,
             ),
             (
                 false,

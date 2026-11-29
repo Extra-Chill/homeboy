@@ -95,6 +95,7 @@ fs.writeFileSync(path.join(pluginRoot, 'woocommerce.php'), '<?php\n/**\n * Plugi
 fs.writeFileSync(fakeCodeboxCoreModule, `module.exports = require(${JSON.stringify(fixtureCodeboxCoreModule)});\n`);
 fs.writeFileSync(fakeCodeboxBin, `#!/usr/bin/env node
 const fs = require('node:fs');
+const path = require('node:path');
 const { runtimeContractManifest } = require(${JSON.stringify(fakeCodeboxCoreModule)});
 
 const commandOffset = process.argv[2] === 'codebox' ? 1 : 0;
@@ -158,6 +159,11 @@ if (JSON.stringify(request.execution_request) !== JSON.stringify(${JSON.stringif
   process.exit(1);
 }
 
+const artifactsDir = process.argv[process.argv.indexOf('--artifacts') + 1];
+const caseLogPath = 'suite-evidence/cases.jsonl';
+fs.mkdirSync(path.join(artifactsDir, path.dirname(caseLogPath)), { recursive: true });
+fs.writeFileSync(path.join(artifactsDir, caseLogPath), JSON.stringify({ id: 'list-posts', status: 'passed' }) + '\\n');
+
 process.stdout.write(JSON.stringify({
   schema: 'wp-codebox/fuzz-suite-result/v1',
   request_id: request.id,
@@ -166,7 +172,8 @@ process.stdout.write(JSON.stringify({
   coverage_summary: { surface_count: 1, exercised_count: 1, skipped_count: 0, failed_count: 0 },
   artifactRefs: [
     { path: 'artifacts/fuzz-report.json', kind: 'report', contentType: 'application/json' },
-    { path: 'artifacts/coverage.json', kind: 'coverage', contentType: 'application/json' }
+    { path: 'artifacts/coverage.json', kind: 'coverage', contentType: 'application/json' },
+    { path: caseLogPath, kind: 'case-log', contentType: 'application/jsonl' }
   ],
   wordpress_fuzz_result: {
     schema: 'wordpress-fuzz-result/v1',
@@ -235,8 +242,11 @@ assert.equal(result.homeboy_fuzz_campaign.metadata.status, 'succeeded');
 assert.equal(result.homeboy_fuzz_campaign.metadata.wp_codebox_result_schema, 'wp-codebox/fuzz-suite-result/v1');
 assert.deepEqual(
 	result.homeboy_fuzz_campaign.metadata.artifact_refs.map((artifact) => artifact.semantic_key),
-	['fuzz.report', 'fuzz.coverage', 'fuzz.result.envelope']
+	['fuzz.report', 'fuzz.coverage', 'fuzz.case.log']
 );
+const caseLog = result.homeboy_fuzz_campaign.metadata.artifact_refs.find((entry) => entry.role === 'case_log');
+assert.equal(caseLog.path, 'suite-evidence/cases.jsonl');
+assert.deepEqual(JSON.parse(fs.readFileSync(path.join(artifactRoot, caseLog.path), 'utf8')), { id: 'list-posts', status: 'passed' });
 
 const observedRequest = JSON.parse(fs.readFileSync(observedRequestPath, 'utf8'));
 const observedArgv = JSON.parse(fs.readFileSync(observedArgvPath, 'utf8'));
@@ -290,6 +300,9 @@ assert.equal(inferred.sourceSubpath, 'plugins/woocommerce');
 const campaign = JSON.parse(fs.readFileSync(resultsPath, 'utf8'));
 assert.equal(campaign.schema, HOMEBOY_FUZZ_CAMPAIGN_SCHEMA);
 assert.equal(campaign.metadata.wordpress_fuzz_result.id, 'contract-result');
+const requiredArtifacts = campaign.metadata.fuzz_result_envelope.gates.required_artifacts;
+assert.equal(requiredArtifacts.find((entry) => entry.role === 'case_log').status, 'present');
+assert.equal(requiredArtifacts.find((entry) => entry.role === 'result_envelope').status, 'missing');
 
 assert.equal(readWordPressFuzzRunnerEnv({}).executionRequest, undefined);
 assert.throws(

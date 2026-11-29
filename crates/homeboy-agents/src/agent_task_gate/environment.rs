@@ -21,7 +21,7 @@ pub(super) struct SelectedGateEnvironment {
     // on an early return before the gate starts.
     pub(super) _pooled_rust_overlay: Option<PooledRustOverlay>,
     pub(super) _cargo_target: Option<homeboy_core::cleanup::ManagedCargoTarget>,
-    pub(super) cargo_source_lease: Option<(File, PathBuf, String)>,
+    pub(super) cargo_source_lease: Option<(File, PathBuf)>,
     pub(super) _scratch: Option<tempfile::TempDir>,
     pub(super) _rust_overlay: Option<tempfile::TempDir>,
 }
@@ -540,7 +540,7 @@ impl SelectedGateEnvironment {
             &self.values,
             self.cargo_source_lease
                 .as_ref()
-                .map(|(_, workspace, tree)| (workspace.as_path(), tree.as_str())),
+                .map(|(_, workspace)| workspace.as_path()),
         )
         .map_err(placement::with_local_reserve_recovery)?;
         let seed_ms = seed_started.elapsed().as_millis();
@@ -581,16 +581,10 @@ impl SelectedGateEnvironment {
             .bytes_after
             .zip(evidence.bytes_before)
             .map(|(after, before)| after.saturating_sub(before));
-        if passed
-            && target.resolution() == "pooled"
-            && self
-                .cargo_source_lease
-                .as_ref()
-                .is_some_and(|(_, workspace, tree)| {
-                    cargo_source_identity(workspace).as_ref() == Some(tree)
-                })
-        {
-            target.confirm_gate_tree()?;
+        if passed {
+            if let Some((_, workspace)) = &self.cargo_source_lease {
+                target.confirm_gate_sources(workspace)?;
+            }
         }
         Ok(())
     }
@@ -627,7 +621,7 @@ fn format_only_cargo_gate(argv: &[String]) -> bool {
     }
 }
 
-fn lease_cargo_source(cwd: &Path) -> Option<(File, PathBuf, String)> {
+fn lease_cargo_source(cwd: &Path) -> Option<(File, PathBuf)> {
     use fs4::fs_std::FileExt;
     let workspace = homeboy_core::git::repo_root(cwd)?.canonicalize().ok()?;
     let git_dir = homeboy_core::git::run_git_bytes_with_env(
@@ -650,16 +644,5 @@ fn lease_cargo_source(cwd: &Path) -> Option<(File, PathBuf, String)> {
     if !lock.try_lock_exclusive().ok()? {
         return None;
     }
-    let tree = cargo_source_identity(&workspace)?;
-    Some((lock, workspace, tree))
-}
-
-fn cargo_source_identity(workspace: &Path) -> Option<String> {
-    use crate::agent_task_promotion::{candidate_fingerprint, AgentTaskPromotionCandidate};
-    match candidate_fingerprint(workspace.to_str()?).ok()? {
-        AgentTaskPromotionCandidate::Git { fingerprint } => {
-            Some(format!("{}:{}", fingerprint.head, fingerprint.tree))
-        }
-        AgentTaskPromotionCandidate::NonGit { .. } => None,
-    }
+    Some((lock, workspace))
 }

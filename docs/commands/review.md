@@ -38,10 +38,9 @@ single consolidated report. It answers the question:
 
 > *"What would a reviewer see if I ran homeboy on just my PR diff?"*
 
-The umbrella owns no scoping logic of its own — every scope flag is forwarded to
-the underlying commands, which already share a common `--changed-since` plumbing
-(`core/git/changes.rs::get_files_changed_since`). Stages run **sequentially** in
-the order **lint → test**, matching the canonical verification order.
+The umbrella resolves the changed-file list once and passes it to both stages.
+Stages run **sequentially** in the order **lint → test**, matching the canonical
+verification order.
 Output is deterministic and matches each command's per-stage output.
 
 `homeboy review --changed-since=<base>` is the **canonical release-gate proof
@@ -139,6 +138,11 @@ The standalone quality commands now live under `review`:
 Runs the lint workflow. Common flags: `--summary`, `--file`, `--glob`,
 `--changed-only`, `--changed-since`, `--ci-job`, `--category`, `--fix`,
 `--force`, `--json-summary`, and baseline flags.
+
+With `--changed-since`, review lint uses the committed Git diff for its file
+scope and checks the configured changelog against that same list. The GitHub
+Action supplies the PR head for the diff, even when lint runs on a synthetic
+merge checkout. To check uncommitted edits, use `--changed-only` instead.
 
 Use `homeboy review lint <component> --baseline` to record the current lint
 findings. A complete `homeboy review lint <component> --ratchet` run can then

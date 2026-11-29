@@ -55,6 +55,7 @@ pub use homeboy_runner_contract::{
 pub(crate) use homeboy_runner_contract::is_internal_control_env;
 
 mod artifact_promotion;
+mod artifact_transfer;
 mod daemon;
 mod daemon_api;
 mod extension_parity;

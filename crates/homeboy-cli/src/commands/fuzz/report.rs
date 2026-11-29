@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+
+use super::artifact_refs::{campaign_artifact_count, metadata_artifact_count};
 use std::path::Path;
 
 use homeboy::core::performance_hotspots::{
@@ -201,8 +203,7 @@ pub(super) fn evaluate_fuzz_gates_for_profile(
     campaign: &FuzzCampaign,
     profile: FuzzGateProfile,
 ) -> Vec<FuzzGateEvaluation> {
-    let evaluation_profile = FuzzGateEvaluationProfile::default();
-    let metrics = FuzzGateMetrics::from_campaign(campaign, &evaluation_profile);
+    let metrics = FuzzGateMetrics::from_campaign(campaign);
     let (_, gates) = fuzz_gate_profile_contract(profile);
 
     gates
@@ -339,9 +340,10 @@ fn collect_value_metrics(
 pub(super) fn evaluate_fuzz_result_envelope_gates(
     envelope: &FuzzResultEnvelope,
 ) -> Vec<FuzzGateEvaluation> {
-    let metrics = envelope.campaign.as_ref().map(|campaign| {
-        FuzzGateMetrics::from_campaign(campaign, &FuzzGateEvaluationProfile::default())
-    });
+    let metrics = envelope
+        .campaign
+        .as_ref()
+        .map(|campaign| FuzzGateMetrics::from_campaign(campaign));
     let mut gates = envelope
         .gates
         .iter()
@@ -397,9 +399,7 @@ pub(super) fn required_artifact_count(envelope: &FuzzResultEnvelope, kind: &str)
         "case_log" => envelope
             .campaign
             .as_ref()
-            .map(|campaign| {
-                case_evidence_artifact_count(campaign, &FuzzGateEvaluationProfile::default())
-            })
+            .map(|campaign| campaign_artifact_count(campaign, CASE_EVIDENCE_KINDS))
             .unwrap_or(0),
         "coverage_summary" => {
             usize::from(
@@ -442,65 +442,20 @@ fn artifact_ref_count(envelope: &FuzzResultEnvelope, kind: &str) -> usize {
     let campaign_artifacts = envelope
         .campaign
         .as_ref()
-        .map(|campaign| {
-            campaign
-                .artifacts
-                .iter()
-                .filter(|artifact| artifact.kind == kind)
-                .count()
-                + metadata_artifact_kind_count(campaign.metadata.as_json(), kind)
-        })
+        .map(|campaign| campaign_artifact_count(campaign, &[kind]))
         .unwrap_or(0);
 
-    envelope_artifacts + campaign_artifacts + metadata_artifact_kind_count(&envelope.metadata, kind)
+    envelope_artifacts + campaign_artifacts + metadata_artifact_count(&envelope.metadata, &[kind])
 }
 
-fn metadata_artifact_kind_count(metadata: &serde_json::Value, kind: &str) -> usize {
-    ["artifact_refs", "artifactRefs"]
-        .into_iter()
-        .map(|key| {
-            metadata
-                .get(key)
-                .and_then(|value| value.as_array())
-                .map(|artifacts| {
-                    artifacts
-                        .iter()
-                        .filter(|artifact| metadata_artifact_has_kind(artifact, kind))
-                        .count()
-                })
-                .unwrap_or(0)
-        })
-        .sum()
-}
-
-fn metadata_artifact_has_kind(artifact: &serde_json::Value, kind: &str) -> bool {
-    artifact
-        .get("kind")
-        .or_else(|| artifact.get("role"))
-        .and_then(|value| value.as_str())
-        == Some(kind)
-}
-
-struct FuzzGateEvaluationProfile {
-    case_evidence_kinds: &'static [&'static str],
-    metadata_artifact_ref_keys: &'static [&'static str],
-}
-
-impl Default for FuzzGateEvaluationProfile {
-    fn default() -> Self {
-        Self {
-            case_evidence_kinds: &[
-                "case_log",
-                "fuzz_report",
-                "fuzz_case",
-                "case_artifact",
-                "failing_case",
-                "repro_case",
-            ],
-            metadata_artifact_ref_keys: &["artifact_refs", "artifactRefs"],
-        }
-    }
-}
+const CASE_EVIDENCE_KINDS: &[&str] = &[
+    "case_log",
+    "fuzz_report",
+    "fuzz_case",
+    "case_artifact",
+    "failing_case",
+    "repro_case",
+];
 
 struct FuzzGateMetrics {
     open_findings: usize,
@@ -510,10 +465,10 @@ struct FuzzGateMetrics {
 }
 
 impl FuzzGateMetrics {
-    fn from_campaign(campaign: &FuzzCampaign, profile: &FuzzGateEvaluationProfile) -> Self {
+    fn from_campaign(campaign: &FuzzCampaign) -> Self {
         Self {
             open_findings: open_finding_count(campaign),
-            case_evidence_artifacts: case_evidence_artifact_count(campaign, profile),
+            case_evidence_artifacts: campaign_artifact_count(campaign, CASE_EVIDENCE_KINDS),
             target_coverage_ratio: coverage_ratio(
                 campaign.coverage_summary.as_ref(),
                 |summary| summary.proven_targets,
@@ -542,60 +497,6 @@ fn coverage_ratio(
     } else {
         covered(summary) as f64 / total as f64
     }
-}
-
-fn case_evidence_artifact_count(
-    campaign: &FuzzCampaign,
-    profile: &FuzzGateEvaluationProfile,
-) -> usize {
-    let campaign_artifacts = campaign
-        .artifacts
-        .iter()
-        .filter(|artifact| {
-            profile
-                .case_evidence_kinds
-                .contains(&artifact.kind.as_str())
-        })
-        .count();
-    campaign_artifacts + metadata_case_evidence_artifact_count(campaign.metadata.as_json(), profile)
-}
-
-fn metadata_case_evidence_artifact_count(
-    metadata: &serde_json::Value,
-    profile: &FuzzGateEvaluationProfile,
-) -> usize {
-    profile
-        .metadata_artifact_ref_keys
-        .iter()
-        .map(|key| metadata_artifact_refs(metadata.get(*key), profile))
-        .sum()
-}
-
-fn metadata_artifact_refs(
-    value: Option<&serde_json::Value>,
-    profile: &FuzzGateEvaluationProfile,
-) -> usize {
-    value
-        .and_then(|value| value.as_array())
-        .map(|artifacts| {
-            artifacts
-                .iter()
-                .filter(|artifact| metadata_artifact_has_case_evidence_kind(artifact, profile))
-                .count()
-        })
-        .unwrap_or(0)
-}
-
-fn metadata_artifact_has_case_evidence_kind(
-    artifact: &serde_json::Value,
-    profile: &FuzzGateEvaluationProfile,
-) -> bool {
-    let kind = artifact
-        .get("kind")
-        .or_else(|| artifact.get("role"))
-        .and_then(|value| value.as_str())
-        .unwrap_or_default();
-    profile.case_evidence_kinds.contains(&kind)
 }
 
 pub(super) fn fuzz_coverage_completeness(

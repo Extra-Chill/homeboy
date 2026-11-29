@@ -10,9 +10,9 @@ use homeboy::core::lifecycle::LifecyclePhaseStatus;
 use homeboy::core::observation::{ActiveObservation, NewRunRecord, RunStatus};
 use homeboy::fuzz::{
     fuzz_campaign_case_totals, fuzz_campaign_finding_totals, fuzz_gate_profile_contract,
-    parse_fuzz_results_file, FuzzArtifact, FuzzCampaign, FuzzEvidenceContract,
-    FuzzEvidenceViolation, FuzzEvidenceViolationCode, FuzzExecutionRequest, FuzzFindingStatus,
-    FuzzGateProfile, FuzzNonProofStatus, FuzzSamplingRequest, FuzzTargetInventory,
+    parse_fuzz_results_file, FuzzCampaign, FuzzEvidenceContract, FuzzEvidenceViolation,
+    FuzzEvidenceViolationCode, FuzzExecutionRequest, FuzzFindingStatus, FuzzGateProfile,
+    FuzzNonProofStatus, FuzzSamplingRequest, FuzzTargetInventory,
     FUZZ_ARTIFACT_ROOT_PRODUCER_CONTRACT, FUZZ_CONTRACT_VERSION, FUZZ_EXECUTION_REQUEST_SCHEMA,
     FUZZ_RESULTS_FILE_PRODUCER_CONTRACT,
 };
@@ -22,6 +22,7 @@ use homeboy_extension_contract::fuzz_config::FuzzConfig;
 use homeboy_extension_contract::ExtensionCapability;
 use uuid::Uuid;
 
+use super::artifact_refs::{campaign_artifact_count, visit_metadata_refs, visit_refs};
 use super::inspect::fuzz_failure_diagnostic;
 use super::planning::{load_sequence_plan, plan_inventory_selection, with_sequence_plan_metadata};
 use super::report::{
@@ -262,7 +263,13 @@ pub(super) fn run_run(mut args: FuzzRunArgs) -> homeboy::core::Result<(FuzzRunOu
             payloads: &payloads,
         },
     )
-    .map_err(&interrupted)?;
+    .map_err(|error| {
+        let error = match &artifact_ref_error {
+            Some(details) => error.with_hint(details),
+            None => error,
+        };
+        interrupted(error)
+    })?;
     let evidence_followups = fuzz_evidence_followups(
         args.run_id.as_deref(),
         combined_results_error,
@@ -392,27 +399,17 @@ pub(super) fn fuzz_run_artifact_validation_error(
     };
 
     let mut missing = Vec::new();
-    if args.effective_require_case_log()
-        && !campaign_has_artifact(campaign, &["case-log", "case_log"])
-    {
+    if args.effective_require_case_log() && campaign_artifact_count(campaign, &["case_log"]) == 0 {
         missing.push("case log (--require-case-log)");
     }
     if args.effective_require_coverage_summary()
         && campaign.coverage_summary.is_none()
-        && !campaign_has_artifact(campaign, &["coverage-summary", "coverage_summary"])
+        && campaign_artifact_count(campaign, &["coverage_summary"]) == 0
     {
         missing.push("coverage summary (--require-coverage-summary)");
     }
     if args.effective_require_result_envelope()
-        && !campaign_has_artifact(
-            campaign,
-            &[
-                "result-envelope",
-                "result_envelope",
-                "fuzz-result-envelope",
-                "fuzz_result_envelope",
-            ],
-        )
+        && campaign_artifact_count(campaign, &["result_envelope", "fuzz_result_envelope"]) == 0
     {
         missing.push("result envelope (--require-result-envelope)");
     }
@@ -463,42 +460,6 @@ fn fuzz_requested_settings(args: &FuzzRunArgs) -> serde_json::Value {
         "allow_destructive": args.effective_allow_destructive(),
         "isolation": args.effective_isolation().as_str(),
         "expect_metric": args.expect_metric,
-    })
-}
-
-fn campaign_has_artifact(campaign: &FuzzCampaign, aliases: &[&str]) -> bool {
-    campaign
-        .artifacts
-        .iter()
-        .any(|artifact| fuzz_artifact_matches(artifact, aliases))
-        || campaign_metadata_has_artifact_ref(campaign.metadata.as_json(), aliases)
-}
-
-fn fuzz_artifact_matches(artifact: &FuzzArtifact, aliases: &[&str]) -> bool {
-    aliases
-        .iter()
-        .any(|alias| artifact.id == *alias || artifact.kind == *alias)
-}
-
-fn campaign_metadata_has_artifact_ref(metadata: &serde_json::Value, aliases: &[&str]) -> bool {
-    metadata
-        .get("artifact_refs")
-        .and_then(|refs| refs.as_array())
-        .is_some_and(|refs| {
-            refs.iter()
-                .any(|artifact_ref| artifact_ref_matches_alias(artifact_ref, aliases))
-        })
-}
-
-fn artifact_ref_matches_alias(artifact_ref: &serde_json::Value, aliases: &[&str]) -> bool {
-    let fields = ["id", "kind", "name", "role", "semantic_key"];
-    aliases.iter().any(|alias| {
-        fields.iter().any(|field| {
-            artifact_ref
-                .get(field)
-                .and_then(|value| value.as_str())
-                .is_some_and(|value| value == *alias)
-        })
     })
 }
 
@@ -974,23 +935,48 @@ pub(super) fn fuzz_artifact_ref_validation(
         return FuzzEvidenceContract::satisfied();
     };
     let mut violations = Vec::new();
-    for artifact in &campaign.artifacts {
-        if let Some(contract) = artifact.artifact.as_ref() {
-            if let Some(path) = contract.path.as_deref() {
-                collect_artifact_ref_violation(
-                    path,
-                    Some(contract.artifact_type.as_str()),
-                    artifacts_dir,
-                    &mut violations,
-                );
-            }
+    let contracts = campaign
+        .artifacts
+        .iter()
+        .filter_map(|a| a.artifact.as_ref())
+        .chain(campaign.seeds.iter().filter_map(|s| s.artifact.as_ref()));
+    for contract in contracts {
+        if let Some(path) = contract.path.as_deref() {
+            collect_artifact_ref_violation(
+                path,
+                Some(&contract.artifact_type),
+                artifacts_dir,
+                &mut violations,
+            );
         }
     }
-    collect_artifact_ref_violations_from_metadata(
-        campaign.metadata.as_json(),
-        artifacts_dir,
-        &mut violations,
-    );
+    let mut validate = |reference: &serde_json::Value| {
+        let path = reference.as_str().or_else(|| {
+            ["path", "artifact", "ref"]
+                .iter()
+                .find_map(|key| reference.get(*key)?.as_str())
+        });
+        if let Some(path) = path {
+            let kind = reference
+                .get("artifact_type")
+                .and_then(serde_json::Value::as_str);
+            collect_artifact_ref_violation(path, kind, artifacts_dir, &mut violations);
+        }
+    };
+    visit_metadata_refs(campaign.metadata.as_json(), &mut validate);
+    for case in &campaign.cases {
+        visit_metadata_refs(&case.metadata, &mut validate);
+        visit_metadata_refs(&case.observed, &mut validate);
+        if let Some(refs) = case.extra.get("artifact_refs") {
+            visit_refs(refs, &mut validate);
+        }
+    }
+    if let Some(replay) = &campaign.replay {
+        visit_metadata_refs(&replay.metadata, &mut validate);
+        if let Some(refs) = replay.extra.get("artifact_refs") {
+            visit_refs(refs, &mut validate);
+        }
+    }
     violations.sort_by(|left, right| {
         left.declared_ref
             .cmp(&right.declared_ref)
@@ -1036,165 +1022,131 @@ pub(super) fn fuzz_evidence_contract(
     FuzzEvidenceContract::from_violations(violations)
 }
 
-fn collect_artifact_ref_violations_from_metadata(
-    value: &serde_json::Value,
-    artifacts_dir: &Path,
-    violations: &mut Vec<FuzzEvidenceViolation>,
-) {
-    match value {
-        serde_json::Value::Object(object) => {
-            if let Some(refs) = object.get("artifact_refs") {
-                collect_artifact_refs_value(refs, artifacts_dir, violations);
-            }
-            for value in object.values() {
-                collect_artifact_ref_violations_from_metadata(value, artifacts_dir, violations);
-            }
-        }
-        serde_json::Value::Array(values) => {
-            for value in values {
-                collect_artifact_ref_violations_from_metadata(value, artifacts_dir, violations);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn collect_artifact_refs_value(
-    value: &serde_json::Value,
-    artifacts_dir: &Path,
-    violations: &mut Vec<FuzzEvidenceViolation>,
-) {
-    match value {
-        serde_json::Value::String(path) => {
-            collect_artifact_ref_violation(path, None, artifacts_dir, violations)
-        }
-        serde_json::Value::Array(values) => {
-            for value in values {
-                collect_artifact_refs_value(value, artifacts_dir, violations);
-            }
-        }
-        serde_json::Value::Object(object) => {
-            let declared_type = object
-                .get("artifact_type")
-                .and_then(serde_json::Value::as_str);
-            for key in ["path", "artifact", "ref"] {
-                if let Some(path) = object.get(key).and_then(serde_json::Value::as_str) {
-                    collect_artifact_ref_violation(path, declared_type, artifacts_dir, violations);
-                    return;
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-/// How a declared artifact reference resolves against the artifact root.
-enum FuzzArtifactRefResolution {
-    /// Not resolved against this base: a URI, an empty string, or an absolute
-    /// path outside the artifact root. Not this contract's business.
-    NotLocal,
-    /// A relative reference that escapes the artifact root. Previously
-    /// discarded through the same branch as a legitimate remote URI, so a
-    /// campaign declaring `../outside.json` passed validation silently.
-    Escapes,
-    Local(PathBuf),
-}
-
 fn collect_artifact_ref_violation(
     path: &str,
     declared_type: Option<&str>,
     artifacts_dir: &Path,
     violations: &mut Vec<FuzzEvidenceViolation>,
 ) {
-    let base = artifacts_dir.display().to_string();
+    let Some(relative) = local_fuzz_artifact_path(path, artifacts_dir) else {
+        return;
+    };
+    let resolved = artifacts_dir.join(relative);
     let violation = |code: FuzzEvidenceViolationCode, message: String| {
         FuzzEvidenceViolation::new(code, message)
             .with_declared_ref(path)
-            .with_resolution_base(base.clone())
+            .with_resolution_base(artifacts_dir.display().to_string())
+            .with_resolved_path(resolved.display().to_string())
             .with_producer_contract(FUZZ_ARTIFACT_ROOT_PRODUCER_CONTRACT)
     };
-    match resolve_local_fuzz_artifact_ref(path, artifacts_dir) {
-        FuzzArtifactRefResolution::NotLocal => {}
-        FuzzArtifactRefResolution::Escapes => violations.push(violation(
+    if !relative.as_os_str().is_empty()
+        && (relative.to_string_lossy().contains('\\')
+            || homeboy::core::artifact_manifest::normalize_relative_artifact_path(relative)
+                .is_err())
+    {
+        violations.push(violation(
             FuzzEvidenceViolationCode::ArtifactRefUnresolvable,
-            "declared artifact reference resolves outside the fuzz artifact root".to_string(),
+            "declared artifact reference is not a confined artifact path".to_string(),
+        ));
+        return;
+    }
+    match inspect_fuzz_artifact_path(artifacts_dir, relative) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => violations.push(violation(
+            FuzzEvidenceViolationCode::ArtifactRefMissing,
+            "declared artifact is absent from the fuzz artifact root".to_string(),
         )),
-        FuzzArtifactRefResolution::Local(resolved) => match std::fs::symlink_metadata(&resolved) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+            violations.push(violation(
+                FuzzEvidenceViolationCode::ArtifactRefUnresolvable,
+                error.to_string(),
+            ))
+        }
+        Err(error) => violations.push(violation(
+            FuzzEvidenceViolationCode::ArtifactRefUnreadable,
+            format!("declared artifact could not be stat'd: {error}"),
+        )),
+        Ok(metadata) => {
+            // Only hold a producer to a kind it actually declared. A bare
+            // string in `artifact_refs` declares no `artifact_type`, so
+            // there is no promise to check and inventing one would fail
+            // campaigns that legitimately point at a directory.
+            let declared_kind_mismatch = match declared_type {
+                Some("directory") => !metadata.is_dir(),
+                Some("file") => !metadata.is_file(),
+                _ => false,
+            };
+            if declared_kind_mismatch {
                 violations.push(violation(
-                    FuzzEvidenceViolationCode::ArtifactRefMissing,
-                    "declared artifact is absent from the fuzz artifact root".to_string(),
-                ))
+                    FuzzEvidenceViolationCode::ArtifactRefWrongKind,
+                    format!(
+                        "declared artifact_type `{}` but the path on disk is a {}",
+                        declared_type.unwrap_or("file"),
+                        if metadata.is_dir() {
+                            "directory"
+                        } else {
+                            "file"
+                        }
+                    ),
+                ));
+            } else if !metadata.is_dir()
+                && (!metadata.is_file() || std::fs::File::open(&resolved).is_err())
+            {
+                violations.push(violation(
+                    FuzzEvidenceViolationCode::ArtifactRefUnreadable,
+                    "declared artifact exists but cannot be opened for reading".to_string(),
+                ));
             }
-            Err(error) => violations.push(violation(
-                FuzzEvidenceViolationCode::ArtifactRefUnreadable,
-                format!("declared artifact could not be stat'd: {error}"),
-            )),
-            Ok(metadata) => {
-                // Only hold a producer to a kind it actually declared. A bare
-                // string in `artifact_refs` declares no `artifact_type`, so
-                // there is no promise to check and inventing one would fail
-                // campaigns that legitimately point at a directory.
-                let declared_kind_mismatch = match declared_type {
-                    Some("directory") => !metadata.is_dir(),
-                    Some("file") => metadata.is_dir(),
-                    _ => false,
-                };
-                if declared_kind_mismatch {
-                    violations.push(violation(
-                        FuzzEvidenceViolationCode::ArtifactRefWrongKind,
-                        format!(
-                            "declared artifact_type `{}` but the path on disk is a {}",
-                            declared_type.unwrap_or("file"),
-                            if metadata.is_dir() {
-                                "directory"
-                            } else {
-                                "file"
-                            }
-                        ),
-                    ));
-                } else if !metadata.is_dir() && std::fs::File::open(&resolved).is_err() {
-                    violations.push(violation(
-                        FuzzEvidenceViolationCode::ArtifactRefUnreadable,
-                        "declared artifact exists but cannot be opened for reading".to_string(),
-                    ));
-                }
-            }
-        },
+        }
     }
 }
 
-fn resolve_local_fuzz_artifact_ref(path: &str, artifacts_dir: &Path) -> FuzzArtifactRefResolution {
+// Retention does not copy symlinks. Check every component, not just the leaf,
+// so neither validation nor its readability probe can follow an escaping link.
+fn inspect_fuzz_artifact_path(root: &Path, relative: &Path) -> std::io::Result<std::fs::Metadata> {
+    let inspect = |path: &Path| {
+        let metadata = std::fs::symlink_metadata(path)?;
+        if metadata.file_type().is_symlink() {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "symlinks are not retained as fuzz artifacts: {}",
+                    path.display()
+                ),
+            ))
+        } else {
+            Ok(metadata)
+        }
+    };
+    let mut path = root.to_path_buf();
+    let mut metadata = inspect(root)?;
+    for component in relative.components() {
+        path.push(component);
+        metadata = inspect(&path)?;
+    }
+    Ok(metadata)
+}
+
+fn local_fuzz_artifact_path<'a>(path: &'a str, artifacts_dir: &Path) -> Option<&'a Path> {
     let trimmed = path.trim();
-    if trimmed.is_empty()
-        || trimmed.contains("://")
-        || trimmed.starts_with("homeboy://")
-        || trimmed.starts_with("runner-artifact://")
-    {
-        return FuzzArtifactRefResolution::NotLocal;
+    let uri = trimmed.split_once("://").is_some_and(|(scheme, _)| {
+        scheme
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+            && scheme
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"+.-".contains(&byte))
+    });
+    if trimmed.is_empty() || uri {
+        return None;
     }
     let candidate = Path::new(trimmed);
     if candidate.is_absolute() {
-        // An absolute path outside the artifact root is not resolved against
-        // this base at all, so Homeboy holds no contract over it. Unchanged
-        // behavior: it stays out of the evidence verdict rather than becoming
-        // a new way for existing campaigns to fail.
-        if candidate.starts_with(artifacts_dir) {
-            FuzzArtifactRefResolution::Local(candidate.to_path_buf())
-        } else {
-            FuzzArtifactRefResolution::NotLocal
-        }
-    } else if trimmed.starts_with("..") {
-        // A relative ref is by contract relative to the artifact root, so
-        // escaping it is unambiguously a producer error, not a remote URI.
-        FuzzArtifactRefResolution::Escapes
+        // An absolute runner path outside this root is opaque, not a request
+        // to look up bytes on the controller.
+        candidate.strip_prefix(artifacts_dir).ok()
     } else {
-        let joined = artifacts_dir.join(candidate);
-        if joined.starts_with(artifacts_dir) {
-            FuzzArtifactRefResolution::Local(joined)
-        } else {
-            FuzzArtifactRefResolution::Escapes
-        }
+        Some(candidate.strip_prefix(".").unwrap_or(candidate))
     }
 }
 

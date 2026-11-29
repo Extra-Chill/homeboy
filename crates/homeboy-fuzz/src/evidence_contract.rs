@@ -115,7 +115,7 @@ pub enum FuzzEvidenceViolationCode {
     /// is there.
     ArtifactRefMissing,
     /// A declared artifact path is local-looking but escapes the artifact
-    /// root (`..` traversal or an absolute path outside the base).
+    /// root or crosses a symlink that cannot be retained.
     ArtifactRefUnresolvable,
     /// A declared artifact path exists but is the wrong kind — a directory
     /// where the contract declared a file, or the reverse.
@@ -176,6 +176,9 @@ pub struct FuzzEvidenceViolation {
     /// The base the declared reference was resolved against.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution_base: Option<String>,
+    /// The candidate filesystem path, even when it was rejected before lookup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_path: Option<String>,
     /// The contract or environment channel that owns producing this evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub producer_contract: Option<String>,
@@ -189,6 +192,7 @@ impl FuzzEvidenceViolation {
             message: message.into(),
             declared_ref: None,
             resolution_base: None,
+            resolved_path: None,
             producer_contract: None,
         }
     }
@@ -200,6 +204,11 @@ impl FuzzEvidenceViolation {
 
     pub fn with_resolution_base(mut self, base: impl Into<String>) -> Self {
         self.resolution_base = Some(base.into());
+        self
+    }
+
+    pub fn with_resolved_path(mut self, path: impl Into<String>) -> Self {
+        self.resolved_path = Some(path.into());
         self
     }
 
@@ -216,6 +225,9 @@ impl FuzzEvidenceViolation {
             line.push_str(&format!(" (declared ref: {declared_ref}"));
             if let Some(base) = self.resolution_base.as_deref() {
                 line.push_str(&format!(", resolved against: {base}"));
+            }
+            if let Some(path) = self.resolved_path.as_deref() {
+                line.push_str(&format!(", resolved path: {path}"));
             }
             if let Some(contract) = self.producer_contract.as_deref() {
                 line.push_str(&format!(", owed by: {contract}"));

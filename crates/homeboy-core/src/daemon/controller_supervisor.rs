@@ -87,7 +87,7 @@ fn supervise(
             crate::log_status!("observe", "phase timing persistence failed: {}", error);
         })
         .ok();
-    let timing_run_id = driver.linked_durable_run_id(&state.request);
+    let (timing_run_id, timing_child_id) = driver.phase_run_ids(&state.request);
     let timing = timing_store.as_ref().zip(timing_run_id.as_deref());
     if let Err(error) = timing
         .filter(|_| !recovery)
@@ -121,7 +121,7 @@ fn supervise(
         }
         return;
     }
-    run(&job, recovery, driver, prepared, cancel_rx);
+    run(&job, recovery, driver, prepared, cancel_rx, timing_child_id);
 }
 
 /// The durable timestamps cover time before any supervisor (and across a
@@ -175,6 +175,7 @@ fn record_queue_wait(
                 homeboy_version: crate::build_identity::current().version,
                 usage: None,
                 blocking_reason: Some(reason.into()),
+                child_run_id: None,
             }],
         },
     )
@@ -243,6 +244,7 @@ fn run(
     driver: Arc<dyn ControllerJobDriver>,
     prepared: Value,
     cancel_rx: mpsc::Receiver<()>,
+    timing_child_id: Option<String>,
 ) {
     let execute_driver = Arc::clone(&driver);
     let driver_job = ControllerJobHandle::new(job.clone(), Arc::clone(&driver));
@@ -250,16 +252,15 @@ fn run(
     let execute_prepared = prepared.clone();
     let (sender, receiver) = mpsc::sync_channel(1);
     let execute = std::thread::spawn(crate::observation::phase_context::inherit(move || {
-        let result = homeboy_engine_primitives::phase_timing::PhaseTimer::current().time(
-            "controller.job.driver",
-            || {
-                if recovery {
-                    execute_driver.resume(execute_prepared, driver_job)
-                } else {
-                    execute_driver.execute(execute_prepared, driver_job)
-                }
-            },
-        );
+        let mut phase = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+            .into_guard("controller.job.driver")
+            .with_child_run(timing_child_id);
+        let result = if recovery {
+            execute_driver.resume(execute_prepared, driver_job)
+        } else {
+            execute_driver.execute(execute_prepared, driver_job)
+        };
+        phase.complete(result.is_err());
         let _ = sender.send(result);
     }));
     let mut cancellation_failed = false;

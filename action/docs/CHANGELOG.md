@@ -2,6 +2,11 @@
 
 All notable changes to Homeboy Action will be documented in this file.
 
+## [2.28.4] - 2026-11-29
+
+### Fixed
+- preserve the scoped changed-file manifest through lint
+
 ## [2.28.3] - 2026-11-29
 
 ### Changed

@@ -27,6 +27,17 @@ impl ObservationStore {
         let run = self
             .get_run(run_id)?
             .ok_or_else(|| Error::internal_unexpected("run not found"))?;
+        self.phase_coverage_for_run(&run, limit, false)
+    }
+
+    /// With version scoping, linked runs from a different version cannot fill gaps.
+    pub fn phase_coverage_for_run(
+        &self,
+        run: &super::RunRecord,
+        limit: usize,
+        scope_linked_version: bool,
+    ) -> Result<PhaseCoverage> {
+        let run_id = &run.id;
         let parse = |s: &str| {
             chrono::DateTime::parse_from_rfc3339(s)
                 .map(|d| d.timestamp_millis() as f64)
@@ -40,15 +51,20 @@ impl ObservationStore {
             .transpose()?
             .unwrap_or_else(|| chrono::Utc::now().timestamp_millis() as f64)
             .max(start);
-        let mut run_ids = vec![run_id.to_owned()];
+        let mut run_ids = vec![run_id.clone()];
         let mut after = None;
         loop {
             let page = self.list_mission_runs_page(run_id, after.as_ref(), 1000)?;
             run_ids.extend(
                 page.runs
                     .into_iter()
-                    .map(|run| run.id)
-                    .filter(|id| id != run_id),
+                    .filter(|linked| {
+                        &linked.id != run_id
+                            && (!scope_linked_version
+                                || crate::performance_hotspots::run_version(linked)
+                                    == crate::performance_hotspots::run_version(run))
+                    })
+                    .map(|linked| linked.id),
             );
             after = page.next_cursor;
             if after.is_none() {
@@ -98,7 +114,7 @@ impl ObservationStore {
         gaps.truncate(limit);
         let wall = end - start;
         Ok(PhaseCoverage {
-            run_id: run_id.into(),
+            run_id: run_id.clone(),
             wall_ms: wall,
             covered_ms: covered,
             covered_percentage: if wall > 0.0 {

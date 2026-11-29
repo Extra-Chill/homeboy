@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-use crate::observation::{runs_service, ObservationStore, RunListFilter};
+use crate::observation::{runs_service, ObservationStore, RunListFilter, RunRecord};
 use crate::Result;
 use homeboy_engine_primitives::phase_timing::PhaseStatus;
 
@@ -29,7 +29,8 @@ pub struct PhaseHotspot {
     pub phase: String,
     pub timing: PhasePercentiles,
     /// Exclusive time: each instant of a run counts once, for its innermost
-    /// (shortest) covering span, so wrapper phases do not double-count.
+    /// (shortest) covering span. Overlap delegated to an included child
+    /// counts only on the child timeline.
     pub self_ms_total: f64,
     /// Fraction of the cohort's summed exclusive time.
     pub self_share: f64,
@@ -48,6 +49,8 @@ pub struct PhaseHotspot {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PhaseHotspots {
     pub run_ids: Vec<String>,
+    #[serde(skip)]
+    pub run_ids_by_version: BTreeMap<String, Vec<String>>,
     pub runs_with_spans: usize,
     /// Runs lacking spans are not zero-duration samples.
     pub runs_without_spans: usize,
@@ -78,26 +81,121 @@ struct Samples {
     skipped: usize,
 }
 
-/// Attribute each elementary interval of one run to its innermost covering
-/// span (`(start_ms, end_ms, phase)`), returning exclusive milliseconds.
-fn exclusive_ms(intervals: &[(f64, f64, String)]) -> BTreeMap<&str, f64> {
+#[derive(Debug)]
+struct Interval {
+    start: f64,
+    end: f64,
+    phase: String,
+    child_run_id: Option<String>,
+}
+
+fn timestamp_ms(timestamp: &str) -> Option<f64> {
+    Some(
+        chrono::DateTime::parse_from_rfc3339(timestamp)
+            .ok()?
+            .timestamp_micros() as f64
+            / 1000.0,
+    )
+}
+
+/// Delimit delegated time by both the linked wait and the child evidence in
+/// this cohort. Mask it on the entire parent timeline, including wrappers.
+fn delegated_intervals(
+    run: &RunRecord,
+    intervals: &[Interval],
+    coverage: &BTreeMap<&str, Vec<(f64, f64)>>,
+    mission_attempts: &BTreeMap<String, Vec<(f64, f64)>>,
+) -> Vec<(f64, f64)> {
+    union(
+        intervals
+            .iter()
+            .filter_map(|span| {
+                let child_id = span.child_run_id.as_deref().filter(|id| *id != run.id)?;
+                Some(
+                    coverage
+                        .get(child_id)
+                        .into_iter()
+                        .flatten()
+                        .chain(mission_attempts.get(child_id).into_iter().flatten())
+                        .filter_map(move |&(start, end)| {
+                            let overlap = (start.max(span.start), end.min(span.end));
+                            (overlap.0 < overlap.1).then_some(overlap)
+                        }),
+                )
+            })
+            .flatten()
+            // The mission row is an inclusive timeline for its attempts.
+            .chain(mission_attempts.get(&run.id).into_iter().flatten().copied())
+            .collect(),
+    )
+}
+
+fn union(mut intervals: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
+    intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut merged: Vec<(f64, f64)> = Vec::new();
+    for (start, end) in intervals {
+        if let Some(last) = merged.last_mut().filter(|last| start <= last.1) {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    merged
+}
+
+/// Attribute each nondelegated elementary interval to its shortest span.
+fn exclusive_ms<'a>(intervals: &'a [Interval], delegated: &[(f64, f64)]) -> BTreeMap<&'a str, f64> {
     let mut points = intervals
         .iter()
-        .flat_map(|(start, end, _)| [*start, *end])
+        .flat_map(|span| [span.start, span.end])
+        .chain(delegated.iter().flat_map(|&(start, end)| [start, end]))
         .collect::<Vec<_>>();
     points.sort_by(f64::total_cmp);
     points.dedup();
     let mut exclusive = BTreeMap::new();
+    let mut delegated = delegated.iter().peekable();
     for window in points.windows(2) {
+        while delegated.peek().is_some_and(|(_, end)| *end <= window[0]) {
+            delegated.next();
+        }
+        if delegated
+            .peek()
+            .is_some_and(|(start, _)| *start <= window[0])
+        {
+            continue;
+        }
         let innermost = intervals
             .iter()
-            .filter(|(start, end, _)| *start <= window[0] && *end >= window[1])
-            .min_by(|a, b| (a.1 - a.0).total_cmp(&(b.1 - b.0)));
-        if let Some((_, _, phase)) = innermost {
-            *exclusive.entry(phase.as_str()).or_default() += window[1] - window[0];
+            .filter(|span| span.start <= window[0] && span.end >= window[1])
+            .min_by(|a, b| (a.end - a.start).total_cmp(&(b.end - b.start)));
+        if let Some(span) = innermost {
+            *exclusive.entry(span.phase.as_str()).or_default() += window[1] - window[0];
         }
     }
     exclusive
+}
+
+fn child_coverage<'a>(
+    timelines: &[(&'a RunRecord, Vec<Interval>)],
+) -> BTreeMap<&'a str, Vec<(f64, f64)>> {
+    timelines
+        .iter()
+        .filter_map(|(run, spans)| {
+            let start = timestamp_ms(&run.started_at)?;
+            let end = match run.finished_at.as_deref() {
+                Some(end) => timestamp_ms(end)?,
+                None => chrono::Utc::now().timestamp_micros() as f64 / 1000.0,
+            };
+            let covered = spans
+                .iter()
+                .filter_map(|span| {
+                    let clipped = (span.start.max(start), span.end.min(end));
+                    (clipped.0 < clipped.1).then_some(clipped)
+                })
+                .collect();
+            Some((run.id.as_str(), union(covered)))
+        })
+        .collect()
 }
 
 fn percentiles(mut values: Vec<f64>) -> Option<PhasePercentiles> {
@@ -116,7 +214,7 @@ fn percentiles(mut values: Vec<f64>) -> Option<PhasePercentiles> {
 
 /// Scan at most 1000 recent matching rows. This deliberately does not use
 /// `require_run` (which can hydrate remote evidence). Kind/component filtering
-/// is pushed into the store; version selection uses each span's recorder.
+/// is pushed into the store; all metrics use the selected run's version.
 pub fn phase_hotspots(
     store: &ObservationStore,
     query: &PhaseHotspotQuery,
@@ -124,23 +222,57 @@ pub fn phase_hotspots(
     super::compare_phase_hotspots(store, query, &super::RegressionThresholds::default())
 }
 
-pub(super) fn phase_hotspots_raw(
+pub(super) fn recent_runs(
     store: &ObservationStore,
     query: &PhaseHotspotQuery,
-) -> Result<PhaseHotspots> {
+) -> Result<Vec<RunRecord>> {
     let runs = store.list_runs_best_effort(RunListFilter {
         kind: query.kind.clone(),
         component_id: query.component.clone(),
         limit: Some(query.last.clamp(1, 1000) as i64),
         ..Default::default()
     })?;
-    let runs = runs_service::dedupe_runner_execution_mirrors(runs).canonical;
+    Ok(runs_service::dedupe_runner_execution_mirrors(runs).canonical)
+}
+
+pub fn run_version(run: &RunRecord) -> &str {
+    run.homeboy_version
+        .as_deref()
+        .filter(|v| !v.is_empty())
+        .unwrap_or("unknown")
+}
+
+pub(super) fn phase_hotspots_raw(
+    store: &ObservationStore,
+    query: &PhaseHotspotQuery,
+    runs: &[RunRecord],
+) -> Result<PhaseHotspots> {
+    let runs = runs
+        .iter()
+        .filter(|run| {
+            let version = run_version(run);
+            query
+                .homeboy_version
+                .as_deref()
+                .is_none_or(|v| v == version)
+                && (query.candidate_version.is_none()
+                    || query.baseline_version.as_deref() == Some(version)
+                    || query.candidate_version.as_deref() == Some(version))
+        })
+        .collect::<Vec<_>>();
     let reliability = super::reliability::reliability(store, &runs, query);
     let mut groups: BTreeMap<String, Samples> = BTreeMap::new();
     let mut runs_with_spans = 0;
     let mut writers = BTreeMap::<String, RunnerJobWrites>::new();
     let run_ids = runs.iter().map(|run| run.id.clone()).collect::<Vec<_>>();
-    for run in runs {
+    let mut run_ids_by_version = BTreeMap::<_, Vec<_>>::new();
+    let mut timelines = Vec::new();
+    for &run in &runs {
+        let version = run_version(run);
+        run_ids_by_version
+            .entry(version.to_owned())
+            .or_default()
+            .push(run.id.clone());
         let report = match store.phase_spans(&run.id) {
             Ok(report) => report,
             Err(error) => {
@@ -151,19 +283,7 @@ pub(super) fn phase_hotspots_raw(
         let mut has_spans = false;
         let mut intervals = Vec::new();
         for span in report.spans {
-            let version = if span.homeboy_version.is_empty() {
-                run.homeboy_version.as_deref().unwrap_or_default()
-            } else {
-                &span.homeboy_version
-            };
-            if query
-                .homeboy_version
-                .as_deref()
-                .is_some_and(|filter| filter != version)
-            {
-                continue;
-            }
-            let Ok(started) = chrono::DateTime::parse_from_rfc3339(&span.started_at) else {
+            let Some(start) = timestamp_ms(&span.started_at) else {
                 crate::log_status!(
                     "runs",
                     "skipping malformed phase timestamp for {}: {}",
@@ -210,8 +330,12 @@ pub(super) fn phase_hotspots_raw(
                 }
             }
             group.all.push(ms);
-            let start = started.timestamp_micros() as f64 / 1000.0;
-            intervals.push((start, start + ms, span.id.clone()));
+            intervals.push(Interval {
+                start,
+                end: start + ms,
+                phase: span.id,
+                child_run_id: span.child_run_id,
+            });
             if span.status == PhaseStatus::Failed {
                 group.failed += 1;
             }
@@ -222,11 +346,29 @@ pub(super) fn phase_hotspots_raw(
                 group.candidate.push(ms);
             }
         }
-        for (phase, ms) in exclusive_ms(&intervals) {
-            groups.entry(phase.to_string()).or_default().self_ms += ms;
-        }
         if has_spans {
             runs_with_spans += 1;
+            timelines.push((run, intervals));
+        }
+    }
+    let coverage = child_coverage(&timelines);
+    let mut mission_attempts: BTreeMap<String, Vec<(f64, f64)>> = BTreeMap::new();
+    for (&run_id, covered) in &coverage {
+        if !covered.is_empty() {
+            if let Ok(Some(mission)) = store.get_run_mission(run_id) {
+                if mission != run_id {
+                    mission_attempts.entry(mission).or_default().extend(covered);
+                }
+            }
+        }
+    }
+    for covered in mission_attempts.values_mut() {
+        *covered = union(std::mem::take(covered));
+    }
+    for (run, intervals) in &timelines {
+        let delegated = delegated_intervals(run, intervals, &coverage, &mission_attempts);
+        for (phase, ms) in exclusive_ms(intervals, &delegated) {
+            groups.entry(phase.to_string()).or_default().self_ms += ms;
         }
     }
     let self_ms_sum: f64 = groups.values().map(|samples| samples.self_ms).sum();
@@ -274,6 +416,7 @@ pub(super) fn phase_hotspots_raw(
         runner_jobs_by_bytes_written,
         runs_without_spans: run_ids.len() - runs_with_spans,
         run_ids,
+        run_ids_by_version,
         runs_with_spans,
         phases,
         reliability,
@@ -335,6 +478,7 @@ mod tests {
                 .start_run(
                     NewRunRecord::builder("agent-task")
                         .component_id("engine")
+                        .homeboy_version(version)
                         .build(),
                 )
                 .unwrap();
@@ -409,6 +553,7 @@ mod tests {
             homeboy_version: "v".to_string(),
             usage: None,
             blocking_reason: None,
+            child_run_id: None,
         };
         let report = PhaseTimingReport {
             spans: vec![

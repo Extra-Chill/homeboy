@@ -544,17 +544,10 @@ pub fn upgrade_configured_runners(
 }
 
 pub(crate) fn runner_upgrade_targets(runner_targets: &[String]) -> Result<Vec<Runner>> {
-    if !runner_targets.is_empty() {
-        return runner_targets
-            .iter()
-            .map(|runner_id| runner::load(runner_id))
-            .collect();
-    }
-
-    Ok(runner::list()?
-        .into_iter()
-        .filter(|runner| runner.kind == RunnerKind::Ssh)
-        .collect())
+    runner_targets
+        .iter()
+        .map(|runner_id| runner::load(runner_id))
+        .collect()
 }
 
 pub(crate) fn upgrade_runners(

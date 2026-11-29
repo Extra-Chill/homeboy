@@ -11,10 +11,10 @@ use homeboy_engine_primitives::content_hash;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use super::artifact_transfer::{self, StagedArtifact};
 use crate::runners::{
     self as runner, RunnerExecOutput, RunnerExecPromotedOutput, RunnerExecStructuredSummary,
 };
-use crate::transport::RunnerPathKind;
 use homeboy_core::observation::{ArtifactRecord, ObservationStore};
 use homeboy_core::performance_hotspots::PERFORMANCE_HOTSPOTS_SUMMARY_SCHEMA;
 use homeboy_core::Error;
@@ -71,11 +71,10 @@ pub fn promote_runner_exec_artifact_dirs_in_store(
     let mut records = Vec::new();
     for declared_dir in artifact_dir_outputs {
         let runner_dir = resolve_runner_exec_artifact_path(&output.remote_cwd, declared_dir);
-        let record_dir = if let Some(runner) = runner.as_ref() {
-            copy_runner_exec_artifact_source_in_roots(&artifact_root, runner, &runner_dir)?
-        } else {
-            runner_dir.clone()
-        };
+        let staged = stage_runner_exec_source(&artifact_root, runner.as_ref(), &runner_dir)?;
+        let record_dir = staged
+            .as_ref()
+            .map_or(runner_dir.as_path(), StagedArtifact::path);
         if !record_dir.is_dir() {
             return Err(Error::validation_invalid_argument(
                 "artifact_dir",
@@ -87,14 +86,14 @@ pub fn promote_runner_exec_artifact_dirs_in_store(
                 None,
             ));
         }
-        let tree_sha256 = homeboy_core::observation::directory_tree_sha256(&record_dir)?;
+        let tree_sha256 = homeboy_core::observation::directory_tree_sha256(record_dir)?;
         homeboy_agents::agent_task_lifecycle::checkpoint_runner_exec_directory_tree_in_store(
             lifecycle_store,
             run_id,
             declared_dir,
             &tree_sha256,
         )?;
-        for (relative, record_path) in runner_exec_directory_children(&record_dir)? {
+        for (relative, record_path) in runner_exec_directory_children(record_dir)? {
             let relative_string = relative.display().to_string();
             if homeboy_agents::agent_task_lifecycle::runner_exec_directory_child_is_promoted_in_store(
                 lifecycle_store,
@@ -343,15 +342,15 @@ fn promote_runner_exec_outputs(
                 "promoted_by": "runner.exec",
                 "runner_path": runner_path.display().to_string(),
             });
-            let record_path = if let Some(runner) = runner.as_ref() {
+            if let Some(runner) = runner.as_ref() {
                 metadata["source"] = serde_json::json!("runner_path_attach");
                 metadata["runner_id"] = serde_json::json!(runner.id.clone());
-                metadata["runner_path"] = serde_json::json!(runner_path.display().to_string());
-                copy_runner_exec_artifact_source_in_roots(&artifact_root, runner, &runner_path)?
-            } else {
-                runner_path.clone()
-            };
-            record_runner_exec_output(&store, run_id, &kind, &record_path, metadata)
+            }
+            let staged = stage_runner_exec_source(&artifact_root, runner.as_ref(), &runner_path)?;
+            let record_path = staged
+                .as_ref()
+                .map_or(runner_path.as_path(), StagedArtifact::path);
+            record_runner_exec_output(&store, run_id, &kind, record_path, metadata)
         })
         .collect::<homeboy_core::Result<Vec<_>>>()
         .map(|records| records.into_iter().flatten().collect())
@@ -505,100 +504,30 @@ fn read_json_file(path: &Path) -> Option<serde_json::Value> {
     serde_json::from_reader(file).ok()
 }
 
-/// Download an SSH runner's declared output into the injected artifact root.
-///
-/// The artifact root is the caller's, not the environment's, so a promotion
-/// records bytes into the same home its observation store was opened against.
-fn copy_runner_exec_artifact_source_in_roots(
+fn stage_runner_exec_source(
     artifact_root: &Path,
-    runner: &runner::Runner,
+    runner: Option<&runner::Runner>,
     path: &Path,
-) -> homeboy_core::Result<PathBuf> {
-    let path_string = path.display().to_string();
-    match runner.kind {
-        RunnerKind::Local => Ok(path.to_path_buf()),
-        RunnerKind::Ssh => {
-            validate_runner_exec_artifact_path(runner, path)?;
-            let transfer = crate::RunnerFileTransfer::for_runner(runner)?;
-            let temp_path =
-                runner_exec_attach_download_path_in_roots(artifact_root, &runner.id, path);
-            if let Some(parent) = temp_path.parent() {
-                fs::create_dir_all(parent).map_err(|err| {
-                    Error::internal_io(
-                        err.to_string(),
-                        Some(format!("create {}", parent.display())),
-                    )
-                })?;
-            }
-            let temp_path_string = temp_path.display().to_string();
-            match transfer.path_kind(&path_string) {
-                Some(RunnerPathKind::Directory) if transfer.shares_local_filesystem() => {
-                    copy_dir_all(path, &temp_path)?
-                }
-                Some(RunnerPathKind::Directory) => {
-                    transfer.download_recursive(&path_string, &temp_path_string)?
-                }
-                Some(RunnerPathKind::File) => {
-                    transfer.download_file(&path_string, &temp_path_string)?
-                }
-                None => {
-                    return Err(Error::validation_invalid_argument(
-                        "path",
-                        "runner exec artifact path is not a file or directory",
-                        Some(path_string),
-                        None,
-                    ))
-                }
-            }
-            Ok(temp_path)
-        }
-    }
-}
-
-fn copy_dir_all(from: &Path, to: &Path) -> homeboy_core::Result<()> {
-    fs::create_dir_all(to).map_err(|err| {
-        Error::internal_io(err.to_string(), Some(format!("create {}", to.display())))
-    })?;
-    for entry in fs::read_dir(from).map_err(|err| {
-        Error::internal_io(err.to_string(), Some(format!("read {}", from.display())))
-    })? {
-        let entry = entry.map_err(|err| {
-            Error::internal_io(err.to_string(), Some(format!("read {}", from.display())))
-        })?;
-        let source = entry.path();
-        let destination = to.join(entry.file_name());
-        let metadata = entry.metadata().map_err(|err| {
-            Error::internal_io(err.to_string(), Some(format!("stat {}", source.display())))
-        })?;
-        if metadata.is_dir() {
-            copy_dir_all(&source, &destination)?;
-        } else if metadata.is_file() {
-            fs::copy(&source, &destination).map_err(|err| {
-                Error::internal_io(
-                    err.to_string(),
-                    Some(format!(
-                        "copy {} to {}",
-                        source.display(),
-                        destination.display()
-                    )),
-                )
-            })?;
-        }
-    }
-    Ok(())
+) -> homeboy_core::Result<Option<StagedArtifact>> {
+    let Some(runner) = runner.filter(|runner| runner.kind == RunnerKind::Ssh) else {
+        return Ok(None);
+    };
+    let roots = validate_runner_exec_artifact_path(runner, path)?;
+    let transfer = crate::RunnerFileTransfer::for_runner(runner)?;
+    artifact_transfer::download(transfer.client(), artifact_root, path, &roots).map(Some)
 }
 
 fn validate_runner_exec_artifact_path(
     runner: &runner::Runner,
     path: &Path,
-) -> homeboy_core::Result<()> {
+) -> homeboy_core::Result<Vec<String>> {
     let roots = allowed_runner_exec_artifact_roots(runner);
     match homeboy_core::paths::authorize_remote_artifact_path(
         path,
         &roots,
         homeboy_core::paths::RemotePathRootContainment::NativePath,
     ) {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(roots),
         Err(homeboy_core::paths::RemotePathAuthorizationError::NotAbsolute) => {
             Err(Error::validation_invalid_argument(
                 "path",
@@ -618,7 +547,7 @@ fn validate_runner_exec_artifact_path(
         Err(homeboy_core::paths::RemotePathAuthorizationError::OutsideAllowedRoots) => {
             Err(Error::validation_invalid_argument(
                 "path",
-                "runner exec artifact path must be under an allowed runner workspace/output root",
+                "runner exec artifact path must be under an allowed runner workspace/output root; directories are copied recursively to the controller, so select only the output you need",
                 Some(path.display().to_string()),
                 Some(vec![format!("Allowed roots: {}", roots.join(", "))]),
             ))
@@ -635,22 +564,6 @@ fn allowed_runner_exec_artifact_roots(runner: &runner::Runner) -> Vec<String> {
     roots.sort();
     roots.dedup();
     roots
-}
-
-fn runner_exec_attach_download_path_in_roots(
-    artifact_root: &Path,
-    runner_id: &str,
-    path: &Path,
-) -> PathBuf {
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| !name.is_empty())
-        .unwrap_or("artifact");
-    artifact_root
-        .join("runner-exec-attach")
-        .join(runner_id)
-        .join(format!("{}-{file_name}", uuid::Uuid::new_v4()))
 }
 
 fn resolve_runner_exec_artifact_path(remote_cwd: &str, declared: &str) -> PathBuf {

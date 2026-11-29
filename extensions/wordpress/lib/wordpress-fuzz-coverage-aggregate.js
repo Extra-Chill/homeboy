@@ -346,7 +346,6 @@ function normalizeArray(value) {
 
 function buildCoverageSummary(totals, items) {
 	return {
-		schema: 'homeboy/wordpress-fuzz-coverage-summary/v1',
 		surface_count: totals.total,
 		exercised_count: totals.exercised,
 		skipped_count: totals.skipped,

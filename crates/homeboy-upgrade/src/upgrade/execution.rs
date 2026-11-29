@@ -1248,7 +1248,7 @@ fn source_swap_failure_diagnostics_for_paths(
                     .to_string()
             )
         );
-        command.push_str(" --skip-runners --skip-extensions");
+        command.push_str(" --skip-extensions");
         command
     });
 

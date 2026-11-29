@@ -1383,6 +1383,15 @@ fn gate_inherits_shared_cargo_target_from_component_metadata() {
 fn cook_cargo_gates_skip_fmt_and_reuse_check_without_seeding() {
     homeboy_core::test_support::with_isolated_home(|_| {
         verdict::with_data_root(None, || {
+            // Cargo fetched itoa while building this test. Keep that cache
+            // reachable when the test helper and gate isolate HOME.
+            let _cargo_home = std::env::var_os("CARGO_HOME").is_none().then(|| {
+                let home = option_env!("HOME").or(option_env!("USERPROFILE")).unwrap();
+                homeboy_core::test_support::EnvVarGuard::set(
+                    "CARGO_HOME",
+                    Path::new(home).join(".cargo"),
+                )
+            });
             configure_fixture_cargo_capacity();
             let temp = tempfile::tempdir().unwrap();
             let modified = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
@@ -1395,70 +1404,37 @@ fn cook_cargo_gates_skip_fmt_and_reuse_check_without_seeding() {
             let _scope = homeboy_core::observation::phase_context::for_run(&observations, &run.id);
             let mut policy = AgentTaskGateEnvironmentPolicy::default();
             policy.shared_cargo_target = Some(true);
-            for index in 1..=3 {
-                // B overwrites the same physical source path used by gate 2.
-                let cwd = temp.path().join(format!("gate-{}", index.min(2)));
-                fs::create_dir_all(cwd.join("src")).unwrap();
-                for (name, content) in [
-                    ("Cargo.toml", "[package]\nname = \"candidate-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
-                    ("src/lib.rs", "pub fn candidate() {}\n"),
-                ] {
-                    let path = cwd.join(name);
-                    fs::write(&path, content).unwrap();
-                    fs::File::open(path).unwrap().set_modified(modified).unwrap();
+            for index in 1..=5 {
+                // Repeat on the same worktree, then replace the checkout for
+                // each candidate change as the Lab gate transport does.
+                let cwd = temp
+                    .path()
+                    .join(format!("gate-{}", if index == 2 { 1 } else { index }));
+                if index > 2 {
+                    fs::remove_dir_all(
+                        temp.path()
+                            .join(format!("gate-{}", if index == 3 { 1 } else { index - 1 })),
+                    )
+                    .unwrap();
                 }
-                // Fresh Git roots retain the same repository cache identity.
-                std::process::Command::new("git")
-                    .arg("init")
-                    .arg(&cwd)
-                    .output()
-                    .unwrap();
-                std::process::Command::new("git")
-                    .args([
-                        "-C",
-                        cwd.to_str().unwrap(),
-                        "remote",
-                        "add",
-                        "origin",
-                        "https://example.invalid/candidate",
-                    ])
-                    .output()
-                    .unwrap();
-                fs::write(cwd.join(".gitignore"), "target/\n").unwrap();
-                fs::write(cwd.join("Cargo.lock"), "# fixture lock\nversion = 4\n\n[[package]]\nname = \"candidate-fixture\"\nversion = \"0.1.0\"\n").unwrap();
-                for args in [
-                    vec!["add", "."],
-                    vec![
-                        "-c",
-                        "user.name=Fixture",
-                        "-c",
-                        "user.email=fixture@example.invalid",
-                        "commit",
-                        "-m",
-                        "fixture",
-                    ],
-                ] {
-                    if index == 3 {
-                        continue;
+                if index != 2 {
+                    write_cargo_gate_workspace(&cwd);
+                    commit_cargo_gate_workspace(&cwd);
+                }
+                let source = cwd.join("leaf/src/lib.rs");
+                match index {
+                    3 => fs::write(&source, "pub fn leaf() -> u32 { 2 }\n").unwrap(),
+                    5 => {
+                        fs::write(&source, "compile_error!(\"candidate must compile\");\n").unwrap()
                     }
-                    assert!(Command::new("git")
-                        .args(args)
-                        .env("GIT_AUTHOR_DATE", "2000-01-01T00:00:00Z")
-                        .env("GIT_COMMITTER_DATE", "2000-01-01T00:00:00Z")
-                        .current_dir(&cwd)
-                        .output()
-                        .unwrap()
-                        .status
-                        .success());
+                    _ => {}
                 }
-                if index == 3 {
-                    let source = cwd.join("src/lib.rs");
-                    fs::write(&source, "compile_error!(\"candidate B must compile\");\n").unwrap();
-                    fs::File::open(source)
-                        .unwrap()
-                        .set_modified(modified - Duration::from_secs(86400))
-                        .unwrap();
-                }
+                // Changes and reverts must invalidate even when checked out with
+                // source mtimes older than the previous compile.
+                fs::File::open(source)
+                    .unwrap()
+                    .set_modified(modified)
+                    .unwrap();
                 if index == 1 {
                     let fmt = run_gate_command_with_policy_and_runtime_tmpdir_and_environment(
                         &cwd,
@@ -1492,7 +1468,7 @@ fn cook_cargo_gates_skip_fmt_and_reuse_check_without_seeding() {
                 .unwrap();
                 assert_eq!(
                     report.exit_code,
-                    if index == 3 { 101 } else { 0 },
+                    if index == 5 { 101 } else { 0 },
                     "{}",
                     report.stderr
                 );
@@ -1502,17 +1478,21 @@ fn cook_cargo_gates_skip_fmt_and_reuse_check_without_seeding() {
                 );
                 reports.push(report);
             }
-            assert!(reports[0].stderr.contains("Checking candidate-fixture"));
-            assert!(
-                reports[1].stderr.contains("Fresh candidate-fixture"),
-                "{}",
-                reports[1].stderr
-            );
-            assert!(
-                !reports[1].stderr.contains("Running `"),
-                "{}",
-                reports[1].stderr
-            );
+            assert!(reports[0].stderr.contains("Checking consumer"));
+            let warm = &reports[1].stderr;
+            for package in ["leaf", "consumer", "unrelated", "itoa"] {
+                assert!(warm.contains(&format!("Fresh {package} ")), "{warm}");
+            }
+            assert!(!warm.contains("Running `"), "{warm}");
+            for report in &reports[2..4] {
+                let log = &report.stderr;
+                for package in ["leaf", "consumer"] {
+                    assert!(log.contains(&format!("Checking {package} ")), "{log}");
+                }
+                for package in ["unrelated", "itoa"] {
+                    assert!(log.contains(&format!("Fresh {package} ")), "{log}");
+                }
+            }
             let first = reports[0].environment.cargo_target.as_ref().unwrap();
             let second = reports[1].environment.cargo_target.as_ref().unwrap();
             assert_eq!(first.path, second.path);
@@ -1532,9 +1512,85 @@ fn cook_cargo_gates_skip_fmt_and_reuse_check_without_seeding() {
             let span = spans.span("cargo_target.seed").unwrap();
             assert!(span.duration_ms.is_some());
             assert_eq!(span.usage.as_ref().unwrap().io_write_bytes, Some(0));
-            assert!(reports[2].stderr.contains("candidate B must compile"));
+            assert!(reports[4].stderr.contains("candidate must compile"));
         })
     });
+}
+
+fn commit_cargo_gate_workspace(cwd: &Path) {
+    // Fresh Git roots retain the same repository cache identity.
+    for args in [
+        vec!["init", "-q"],
+        vec![
+            "remote",
+            "add",
+            "origin",
+            "https://example.invalid/candidate",
+        ],
+        vec!["add", "."],
+        vec![
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "fixture",
+        ],
+    ] {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+fn write_cargo_gate_workspace(cwd: &Path) {
+    fs::create_dir_all(cwd).unwrap();
+    fs::write(cwd.join(".gitignore"), "target/\n").unwrap();
+    fs::write(
+        cwd.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"leaf\", \"consumer\", \"unrelated\"]\n",
+    )
+    .unwrap();
+    for (name, dependencies, source) in [
+        ("leaf", "", "pub fn leaf() -> u32 {\n    1\n}\n"),
+        (
+            "consumer",
+            "leaf = { path = \"../leaf\" }\n",
+            "pub use leaf::leaf;\n",
+        ),
+        (
+            "unrelated",
+            "itoa = \"=1.0.18\"\n",
+            "pub use itoa::Buffer;\n",
+        ),
+    ] {
+        let package = cwd.join(name);
+        fs::create_dir_all(package.join("src")).unwrap();
+        fs::write(
+            package.join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\n{dependencies}"),
+        )
+        .unwrap();
+        fs::write(package.join("src/lib.rs"), source).unwrap();
+    }
+    let lock = Command::new("cargo")
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(cwd)
+        .output()
+        .unwrap();
+    assert!(
+        lock.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lock.stderr)
+    );
 }
 
 #[test]

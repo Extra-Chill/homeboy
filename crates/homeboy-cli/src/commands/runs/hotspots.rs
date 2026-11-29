@@ -19,6 +19,9 @@ use homeboy::fuzz::{
 use super::common::SkippedArtifactRow;
 use super::{CmdResult, RunsOutput};
 
+mod coverage;
+use coverage::CohortCoverage;
+
 #[derive(Args, Clone, Debug)]
 pub struct RunsHotspotsArgs {
     /// Report timeline coverage including mission-linked runs, and largest unattributed gaps.
@@ -30,10 +33,10 @@ pub struct RunsHotspotsArgs {
     /// Restrict the phase cohort to this component.
     #[arg(long)]
     pub component: Option<String>,
-    /// Restrict phase samples to this recording Homeboy version.
-    #[arg(long)]
+    /// Restrict the run cohort to this Homeboy version.
+    #[arg(long, conflicts_with_all = ["baseline_version", "candidate_version"])]
     pub homeboy_version: Option<String>,
-    /// Compare phase percentiles recorded by these two versions.
+    /// Compare run cohorts recorded by these two versions.
     #[arg(long, requires = "candidate_version")]
     pub baseline_version: Option<String>,
     #[arg(long, requires = "baseline_version")]
@@ -124,23 +127,16 @@ pub struct RunsHotspotsOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cook_wall_time: Option<super::cook_timing::CookWallTimeSummary>,
     pub gate_resources: Vec<super::gate_resources::GateCost>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub section_cohorts: BTreeMap<&'static str, SectionCohort>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cohort_comparison: Option<FuzzHotspotCohortComparison>,
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq)]
-pub struct CohortCoverage {
-    pub wall_ms: f64,
-    pub unattributed_ms: f64,
-    pub unattributed_percentage: f64,
-    pub largest_gaps: Vec<CohortCoverageGap>,
-}
-
-#[derive(Serialize, Debug, Clone, PartialEq)]
-pub struct CohortCoverageGap {
-    pub run_id: String,
-    #[serde(flatten)]
-    pub gap: homeboy::core::observation::PhaseCoverageGap,
+pub struct SectionCohort {
+    pub run_count: usize,
+    pub versions: BTreeMap<String, usize>,
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq)]
@@ -185,77 +181,56 @@ pub(crate) fn runs_hotspots(
     args: RunsHotspotsArgs,
 ) -> CmdResult<RunsOutput> {
     let limit = args.limit.clamp(1, 500);
-    if args.coverage {
-        if (args.run_ids.is_empty() && args.kind.is_none())
-            || !args.baseline_runs.is_empty()
+    let version_scoped = args.homeboy_version.is_some()
+        || args.baseline_version.is_some()
+        || args.candidate_version.is_some();
+    if args.coverage
+        && (!args.baseline_runs.is_empty()
             || !args.candidate_runs.is_empty()
-            || (!args.run_ids.is_empty() && (args.kind.is_some() || args.component.is_some()))
-            || args.homeboy_version.is_some()
-            || args.baseline_version.is_some()
-            || args.candidate_version.is_some()
-        {
+            || (args.run_ids.is_empty() && args.kind.is_none() && !version_scoped))
+    {
+        return Err(Error::validation_invalid_argument(
+            "coverage",
+            "coverage requires positional run ids, --kind, or a version selection",
+            None,
+            None,
+        ));
+    }
+    if args.coverage && !args.run_ids.is_empty() {
+        if args.kind.is_some() || args.component.is_some() || version_scoped {
             return Err(Error::validation_invalid_argument(
                 "coverage",
-                "coverage requires positional run ids or --kind; version comparisons are not supported",
+                "positional coverage run ids cannot be combined with cohort selectors",
                 None,
                 None,
             ));
         }
-        let run_ids = if args.run_ids.is_empty() {
-            runs_service::dedupe_runner_execution_mirrors(store.list_runs(
-                homeboy::core::observation::RunListFilter {
-                    kind: args.kind.clone(),
-                    component_id: args.component.clone(),
-                    limit: Some(args.last.clamp(1, 1000) as i64),
-                    ..Default::default()
-                },
-            )?)
-            .canonical
-            .into_iter()
-            .map(|run| run.id)
-            .collect()
-        } else {
-            args.run_ids
-        };
+        let run_ids = args.run_ids;
+        let mut versions = BTreeMap::new();
         let coverage = run_ids
             .iter()
-            .map(|id| store.phase_coverage(id, limit))
-            .collect::<homeboy::core::Result<Vec<_>>>()?;
-        let wall_ms = coverage.iter().map(|run| run.wall_ms).sum::<f64>();
-        let unattributed_ms = coverage
-            .iter()
-            .map(|run| run.wall_ms - run.covered_ms)
-            .sum::<f64>();
-        let mut largest_gaps = coverage
-            .iter()
-            .flat_map(|run| {
-                run.gaps.iter().cloned().map(|gap| CohortCoverageGap {
-                    run_id: run.run_id.clone(),
-                    gap,
-                })
+            .map(|id| {
+                let run = store
+                    .get_run(id)?
+                    .ok_or_else(|| Error::internal_unexpected("run not found"))?;
+                *versions
+                    .entry(homeboy::core::performance_hotspots::run_version(&run).to_owned())
+                    .or_insert(0) += 1;
+                store.phase_coverage_for_run(&run, limit, false)
             })
-            .collect::<Vec<_>>();
-        largest_gaps.sort_by(|a, b| {
-            b.gap
-                .duration_ms
-                .total_cmp(&a.gap.duration_ms)
-                .then(a.run_id.cmp(&b.run_id))
-                .then(a.gap.started_at.cmp(&b.gap.started_at))
-        });
-        largest_gaps.truncate(limit);
+            .collect::<homeboy::core::Result<Vec<_>>>()?;
+        let section_cohorts = BTreeMap::from([(
+            "cohort_coverage",
+            SectionCohort {
+                run_count: run_ids.len(),
+                versions,
+            },
+        )]);
         return Ok((
             RunsOutput::Hotspots(RunsHotspotsOutput {
                 store_write_health: store.write_health()?,
-                cohort_coverage: Some(CohortCoverage {
-                    wall_ms,
-                    unattributed_ms,
-                    unattributed_percentage: if wall_ms > 0.0 {
-                        unattributed_ms / wall_ms * 100.0
-                    } else {
-                        0.0
-                    },
-                    largest_gaps,
-                }),
+                cohort_coverage: Some(CohortCoverage::summarize(&coverage, limit, None, None)),
+                section_cohorts,
                 coverage,
                 command: "runs.hotspots",
                 run_ids,
@@ -272,12 +247,7 @@ pub(crate) fn runs_hotspots(
             0,
         ));
     }
-    if args.kind.is_some()
-        || args.component.is_some()
-        || args.homeboy_version.is_some()
-        || args.baseline_version.is_some()
-        || args.candidate_version.is_some()
-    {
+    if args.kind.is_some() || args.component.is_some() || version_scoped {
         if !args.run_ids.is_empty()
             || !args.baseline_runs.is_empty()
             || !args.candidate_runs.is_empty()
@@ -328,7 +298,7 @@ pub(crate) fn runs_hotspots(
                 homeboy::core::notification_route::NotificationRoute::new(transport, route)
             })
             .transpose()?;
-        let agent_task = args.kind.as_deref() == Some("agent-task");
+        let agent_task = args.kind.as_deref().is_none_or(|kind| kind == "agent-task");
         let mut phases = homeboy::core::performance_hotspots::compare_phase_hotspots(
             store,
             &homeboy::core::performance_hotspots::PhaseHotspotQuery {
@@ -341,6 +311,21 @@ pub(crate) fn runs_hotspots(
             },
             &thresholds,
         )?;
+        let (baseline_ids, candidate_ids) =
+            phases.comparison.as_ref().map_or((None, None), |pair| {
+                let ids = |version: Option<&String>| {
+                    version.map(|v| {
+                        phases
+                            .run_ids_by_version
+                            .get(v)
+                            .map_or(&[][..], Vec::as_slice)
+                    })
+                };
+                (
+                    ids(pair.baseline_version.as_ref()),
+                    ids(pair.candidate_version.as_ref()),
+                )
+            });
         let cook_wall_time = if agent_task {
             let mut samples = Vec::new();
             let mut seen = BTreeSet::new();
@@ -365,10 +350,45 @@ pub(crate) fn runs_hotspots(
             None
         };
         let gate_resources = if agent_task {
-            super::gate_resources::load(store, &phases.run_ids)?
+            super::gate_resources::load(store, &phases.run_ids, baseline_ids, candidate_ids)?
         } else {
             vec![]
         };
+        let (coverage, cohort_coverage) = if args.coverage {
+            let coverage = phases
+                .run_ids
+                .iter()
+                .map(|id| {
+                    let run = store
+                        .get_run(id)?
+                        .ok_or_else(|| Error::internal_unexpected("run not found"))?;
+                    store.phase_coverage_for_run(&run, limit, version_scoped)
+                })
+                .collect::<homeboy::core::Result<Vec<_>>>()?;
+            let summary = CohortCoverage::summarize(&coverage, limit, baseline_ids, candidate_ids);
+            (coverage, Some(summary))
+        } else {
+            (vec![], None)
+        };
+        let cohort = SectionCohort {
+            run_count: phases.run_ids.len(),
+            versions: phases
+                .run_ids_by_version
+                .iter()
+                .map(|(v, ids)| (v.clone(), ids.len()))
+                .collect(),
+        };
+        let mut section_cohorts = BTreeMap::from([
+            ("phase_hotspots", cohort.clone()),
+            ("reliability", cohort.clone()),
+        ]);
+        if agent_task {
+            section_cohorts.insert("cook_wall_time", cohort.clone());
+            section_cohorts.insert("gate_resources", cohort.clone());
+        }
+        if args.coverage {
+            section_cohorts.insert("cohort_coverage", cohort);
+        }
         let regressed = phases.comparison.as_ref().is_some_and(|c| {
             c.verdict == homeboy_engine_primitives::metric_comparison::CohortStatus::Regressed
         });
@@ -384,7 +404,8 @@ pub(crate) fn runs_hotspots(
             RunsOutput::Hotspots(RunsHotspotsOutput {
                 store_write_health: store.write_health()?,
                 command: "runs.hotspots",
-                cohort_coverage: None,
+                cohort_coverage,
+                section_cohorts,
                 run_ids: phases.run_ids.clone(),
                 inspected_artifact_count: 0,
                 matched_artifact_count: 0,
@@ -395,7 +416,7 @@ pub(crate) fn runs_hotspots(
                 phase_hotspots: Some(phases),
                 cook_wall_time,
                 gate_resources,
-                coverage: vec![],
+                coverage,
             }),
             exit_code,
         ));
@@ -415,6 +436,7 @@ pub(crate) fn runs_hotspots(
             store_write_health: store.write_health()?,
             command: "runs.hotspots",
             cohort_coverage: None,
+            section_cohorts: BTreeMap::new(),
             run_ids: ranking_run_ids,
             inspected_artifact_count: loaded.inspected_artifact_count,
             matched_artifact_count: loaded.artifacts.len(),
@@ -1268,9 +1290,9 @@ mod tests {
             panic!("hotspots expected")
         };
         let summary = output.cohort_coverage.unwrap();
-        assert_eq!(summary.wall_ms, 400.0);
-        assert_eq!(summary.unattributed_ms, 220.0);
-        assert!((summary.unattributed_percentage - 55.0).abs() < 1e-9);
+        assert_eq!(summary.totals.wall_ms, 400.0);
+        assert_eq!(summary.totals.unattributed_ms, 220.0);
+        assert!((summary.totals.unattributed_percentage - 55.0).abs() < 1e-9);
         assert_eq!(summary.largest_gaps.len(), 1);
         assert_eq!(summary.largest_gaps[0].run_id, ids[1]);
         assert_eq!(summary.largest_gaps[0].gap.duration_ms, 200.0);

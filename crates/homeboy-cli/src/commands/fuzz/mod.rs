@@ -1,3 +1,4 @@
+mod artifact_refs;
 mod compare;
 mod dispatch;
 mod doctor;
