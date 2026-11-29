@@ -23,6 +23,7 @@ const {
 	mapLayoutSweepSummaryToWorkloadResult,
 	buildLayoutSweepFuzzCampaign,
 } = require('../lib/wordpress-layout-sweep-workload');
+const { HOMEBOY_FUZZ_CAMPAIGN_SCHEMA } = require('../../scripts/lib/homeboy-fuzz-contract.cjs');
 
 // ---------------------------------------------------------------------------
 // Fixture: a minimal consumer declaration (a Canvas-style block), and two
@@ -316,7 +317,7 @@ assert.notDeepEqual(overflowInBaseline.evidence, overflowInCandidate.evidence);
 
 const baselineCampaign = buildLayoutSweepFuzzCampaign({ id: 'canvas-grid-trunk', declaration, summary: baselineSummary });
 const candidateCampaign = buildLayoutSweepFuzzCampaign({ id: 'canvas-grid-pr', declaration, summary: candidateSummary });
-assert.equal(baselineCampaign.schema, 'homeboy/fuzz-campaign/v1');
+assert.equal(baselineCampaign.schema, HOMEBOY_FUZZ_CAMPAIGN_SCHEMA);
 assert.equal(baselineCampaign.findings.length, 4);
 assert.equal(candidateCampaign.findings.length, 4);
 

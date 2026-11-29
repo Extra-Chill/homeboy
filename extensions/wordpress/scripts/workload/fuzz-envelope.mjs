@@ -17,7 +17,10 @@
  * External dependencies
  */
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
+
+const { HOMEBOY_FUZZ_CAMPAIGN_SCHEMA } = createRequire(import.meta.url)('../../../scripts/lib/homeboy-fuzz-contract.cjs');
 
 const [campaignPath, envelopePath, exitArg = '0', artifactPrefix = 'fuzz'] = process.argv.slice(2);
 if (!campaignPath || !envelopePath) {
@@ -45,17 +48,12 @@ function caseStatus(fuzzCase) {
 
 // Envelope artifacts: every artifact with a safe relative path that exists
 // under the fuzz artifact directory, addressed relative to
-// HOMEBOY_WORKLOAD_ARTIFACT_DIR. The runner writes its required artifacts
-// (case log, replay data, coverage, report) from the result envelope it embeds
-// in campaign metadata; campaign-level artifacts drop their paths whenever the
-// WP Codebox result carries its own artifact list, so read both.
+// HOMEBOY_WORKLOAD_ARTIFACT_DIR. The campaign is the runner's only result
+// contract: it lists both WP Codebox-reported artifacts and the required
+// artifacts the runner writes (case log, replay data, coverage, report).
 const artifacts = [];
 const artifactNames = new Set();
-const artifactSources = [
-  ...array(campaign.artifacts),
-  ...array(object(object(campaign.metadata).fuzz_result_envelope).artifacts),
-];
-for (const artifact of artifactSources) {
+for (const artifact of array(campaign.artifacts)) {
   const name = text(artifact.id) || text(artifact.name);
   const contract = object(artifact.artifact);
   const path = text(contract.path) || text(artifact.path) || '';
@@ -156,6 +154,6 @@ const envelope = {
   cases,
   metrics,
   artifacts,
-  payload: { ...campaign, schema: 'homeboy/fuzz-campaign/v1' },
+  payload: { ...campaign, schema: HOMEBOY_FUZZ_CAMPAIGN_SCHEMA },
 };
 writeFileSync(envelopePath, `${JSON.stringify(envelope, null, 2)}\n`);
