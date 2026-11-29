@@ -108,6 +108,8 @@ impl Commands {
         self.lab_route().ok()?.lab_contract()
     }
 
+    /// Parsed command policy for placement and other metadata-only callers.
+    /// Keep target and extension resolution in the offload route contract.
     pub(crate) fn portability_contract(&self) -> CommandPortabilityContract {
         let contract = match self {
             Commands::AgentTask(agent_task::AgentTaskArgs {
@@ -229,8 +231,7 @@ impl Commands {
         &self,
     ) -> crate::core::Result<Option<crate::command_contract::LabCommandRouteContract>> {
         let mut route = self.lab_route()?;
-        route.required_extensions =
-            self.lab_required_extensions_for(route.portability_contract())?;
+        route.required_extensions = self.lab_required_extensions_for(route.portability_contract());
         Ok(route.lab_route_contract())
     }
 
@@ -243,15 +244,12 @@ impl Commands {
             .is_ok_and(|route| route.lab_offload_captures_mutation_patch())
     }
 
-    fn lab_required_extensions_for(
-        &self,
-        portability: &CommandPortabilityContract,
-    ) -> crate::core::Result<Vec<String>> {
+    fn lab_required_extensions_for(&self, portability: &CommandPortabilityContract) -> Vec<String> {
         let Some(contract) = portability.lab_command() else {
-            return Ok(Vec::new());
+            return Vec::new();
         };
         if !contract.routing_policy.requires_extension_parity {
-            return Ok(Vec::new());
+            return Vec::new();
         }
 
         let mut extension_ids = BTreeSet::new();
@@ -262,12 +260,12 @@ impl Commands {
             }
             Commands::Review(args) => {
                 extension_ids.extend(args.effective_extension_override_ids().iter().cloned());
-                extension_ids.extend(review_lab_extension_ids(args)?);
+                extension_ids.extend(review_lab_extension_id(args));
             }
             _ => {}
         }
 
-        Ok(extension_ids.into_iter().collect())
+        extension_ids.into_iter().collect()
     }
 }
 
@@ -320,40 +318,19 @@ fn provider_requires_cwd_git_checkout_for_dispatch(
         || configured_backend.is_some_and(|backend| !backend.trim().is_empty())
 }
 
-pub(crate) fn review_lab_extension_ids(
-    args: &crate::commands::review::ReviewArgs,
-) -> crate::core::Result<Vec<String>> {
-    let resolve_for = |capability: Option<ExtensionCapability>| {
-        let component_args = args.effective_component_args();
-        execution_context::resolve(&ResolveOptions {
-            component_id: component_args.component.clone(),
-            path_override: component_args.path.clone(),
-            capability,
-            settings_overrides: Vec::new(),
-            settings_profile_json_overrides: Vec::new(),
-            settings_json_overrides: Vec::new(),
-            extension_overrides: args.effective_extension_override_ids().to_vec(),
-        })
-    };
-
-    // Computing a command's Lab route contract is a pre-dispatch shape check,
-    // not execution. When no component/extension context resolves (e.g. the
-    // command is inspected outside a configured component, as in contract
-    // tests), there is no specific required extension to enforce — yield an
-    // empty set rather than failing contract computation. A genuine
-    // misconfiguration is still surfaced when the command actually runs.
-    let Ok(source_context) = resolve_for(None) else {
-        return Ok(Vec::new());
-    };
-    if source_context
-        .component
-        .has_script(ExtensionCapability::Test)
-    {
-        return Ok(Vec::new());
-    }
-
-    let Ok(context) = resolve_for(Some(ExtensionCapability::Test)) else {
-        return Ok(Vec::new());
-    };
-    Ok(context.extension_id.into_iter().collect())
+fn review_lab_extension_id(args: &crate::commands::review::ReviewArgs) -> Option<String> {
+    let component_args = args.effective_component_args();
+    // Dispatch needs parity for the selected test extension. Execution context
+    // already honors scripts.test and returns no extension for script-backed
+    // tests. Unresolved context adds no inferred requirement; the command still
+    // reports configuration errors when it runs.
+    execution_context::resolve(&ResolveOptions {
+        component_id: component_args.component.clone(),
+        path_override: component_args.path.clone(),
+        capability: Some(ExtensionCapability::Test),
+        extension_overrides: args.effective_extension_override_ids().to_vec(),
+        ..Default::default()
+    })
+    .ok()?
+    .extension_id
 }

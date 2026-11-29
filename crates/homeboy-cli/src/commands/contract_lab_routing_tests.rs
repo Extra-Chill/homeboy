@@ -37,6 +37,53 @@ fn commands_without_workloads_have_no_lab_route_contract() {
 }
 
 #[test]
+fn review_route_dispatch_retains_test_extension_parity() {
+    crate::test_support::with_isolated_home(|home| {
+        let checkout = home.path().join("checkout");
+        std::fs::create_dir(&checkout).unwrap();
+        let extension = home.path().join(".config/homeboy/extensions/fixture-test");
+        std::fs::create_dir_all(&extension).unwrap();
+        std::fs::write(
+            extension.join("fixture-test.json"),
+            r#"{"name":"fixture-test","version":"1.0.0","test":{"extension_script":"test.sh"}}"#,
+        )
+        .unwrap();
+
+        for (manifest, overrides, expected) in [
+            (
+                r#"{"id":"fixture","extensions":{"fixture-test":{}}}"#,
+                [].as_slice(),
+                ["fixture-test"].as_slice(),
+            ),
+            (
+                r#"{"id":"fixture","extensions":{"fixture-test":{}},"scripts":{"test":["true"]}}"#,
+                [].as_slice(),
+                [].as_slice(),
+            ),
+            (
+                r#"{"id":"fixture","extensions":{"fixture-test":{}}}"#,
+                ["--extension", "missing-override"].as_slice(),
+                ["missing-override"].as_slice(),
+            ),
+        ] {
+            std::fs::write(checkout.join("homeboy.json"), manifest).unwrap();
+            let mut args = vec![
+                "homeboy",
+                "review",
+                "test",
+                "--path",
+                checkout.to_str().unwrap(),
+            ];
+            args.extend_from_slice(overrides);
+            let offload = crate::commands::route::lab_offload_command(&parsed_command(&args))
+                .expect("resolve Lab offload")
+                .expect("review test supports Lab");
+            assert_eq!(offload.required_extensions, expected);
+        }
+    });
+}
+
+#[test]
 fn runner_resident_agent_task_reads_are_low_noise_polling() {
     for args in [
         ["homeboy", "agent-task", "status", "agent-task-123"].as_slice(),
