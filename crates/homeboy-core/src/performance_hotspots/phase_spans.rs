@@ -52,9 +52,20 @@ pub struct PhaseHotspots {
     /// Runs lacking spans are not zero-duration samples.
     pub runs_without_spans: usize,
     pub phases: Vec<PhaseHotspot>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub runner_jobs_by_bytes_written: Vec<RunnerJobWrites>,
     pub reliability: super::Reliability,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub comparison: Option<super::RegressionComparison>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RunnerJobWrites {
+    pub run_id: String,
+    pub job_id: String,
+    pub homeboy_version: String,
+    pub bytes_written: u64,
+    pub estimated: bool,
 }
 
 #[derive(Default)]
@@ -127,6 +138,7 @@ pub(super) fn phase_hotspots_raw(
     let reliability = super::reliability::reliability(store, &runs, query);
     let mut groups: BTreeMap<String, Samples> = BTreeMap::new();
     let mut runs_with_spans = 0;
+    let mut writers = BTreeMap::<String, RunnerJobWrites>::new();
     let run_ids = runs.iter().map(|run| run.id.clone()).collect::<Vec<_>>();
     for run in runs {
         let report = match store.phase_spans(&run.id) {
@@ -177,6 +189,26 @@ pub(super) fn phase_hotspots_raw(
                 }
                 continue;
             };
+            if (query.baseline_version.is_none() && query.candidate_version.is_none())
+                || query.baseline_version.as_deref() == Some(version)
+                || query.candidate_version.as_deref() == Some(version)
+            {
+                if let Some((usage, job_id, bytes_written)) =
+                    span.usage.as_ref().and_then(|usage| {
+                        Some((usage, usage.runner_job_id.as_ref()?, usage.io_write_bytes?))
+                    })
+                {
+                    writers
+                        .entry(job_id.clone())
+                        .or_insert_with(|| RunnerJobWrites {
+                            run_id: run.id.clone(),
+                            job_id: job_id.clone(),
+                            homeboy_version: version.to_owned(),
+                            bytes_written,
+                            estimated: usage.estimated,
+                        });
+                }
+            }
             group.all.push(ms);
             let start = started.timestamp_micros() as f64 / 1000.0;
             intervals.push((start, start + ms, span.id.clone()));
@@ -235,7 +267,11 @@ pub(super) fn phase_hotspots_raw(
             .total_cmp(&a.self_ms_total)
             .then(a.phase.cmp(&b.phase))
     });
+    let mut runner_jobs_by_bytes_written: Vec<_> = writers.into_values().collect();
+    runner_jobs_by_bytes_written
+        .sort_by_key(|row| (std::cmp::Reverse(row.bytes_written), row.job_id.clone()));
     Ok(PhaseHotspots {
+        runner_jobs_by_bytes_written,
         runs_without_spans: run_ids.len() - runs_with_spans,
         run_ids,
         runs_with_spans,

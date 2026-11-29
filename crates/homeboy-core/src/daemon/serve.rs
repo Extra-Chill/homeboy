@@ -84,6 +84,9 @@ where
     helpers.spawn("health-snapshot-updater", |stop| {
         spawn_health_updater(job_store.clone(), stop)
     });
+    helpers.spawn("runner-consumer-sampler", |stop| {
+        std::thread::spawn(move || runner_consumers::sample_loop(stop))
+    });
     helpers.spawn("local-child-reservation-reconciler", |stop| {
         spawn_local_child_reservation_reconciler(job_store.clone(), stop)
     });

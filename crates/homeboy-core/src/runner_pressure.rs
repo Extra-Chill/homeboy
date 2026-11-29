@@ -75,6 +75,24 @@ impl Default for PressureThresholds {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PressureConsumers {
+    pub sampled_at: String,
+    pub window_ms: u64,
+    pub partial: bool,
+    pub jobs: Vec<PressureConsumer>,
+    pub outside_jobs: Vec<PressureConsumer>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PressureConsumer {
+    pub name: String,
+    pub job_id: Option<uuid::Uuid>,
+    pub pid: Option<u32>,
+    pub io_read_bytes: u64,
+    pub io_write_bytes: u64,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct RunnerPressure {
@@ -88,6 +106,7 @@ pub struct RunnerPressure {
     pub logical_cpus: Option<usize>,
     pub admission_reason: Option<String>,
     pub reservation: Option<serde_json::Value>,
+    pub top_consumers: Option<PressureConsumers>,
     /// Applied limits, when paired with this sample in an admission summary.
     pub pressure_thresholds: Option<PressureThresholds>,
 }
@@ -111,6 +130,9 @@ impl Serialize for RunnerPressure {
         }
         if let Some(thresholds) = &self.pressure_thresholds {
             value["pressure_thresholds"] = serde_json::json!(thresholds);
+        }
+        if let Some(consumers) = &self.top_consumers {
+            value["top_consumers"] = serde_json::json!(consumers);
         }
         value.serialize(serializer)
     }
@@ -167,6 +189,15 @@ impl RunnerPressure {
             self.above(thresholds).then(|| "pressure".to_string())
         };
     }
+    /// Diagnostics carry raw samples across the wire; show consumers only
+    /// after applying the selected runner's limits.
+    pub fn pressured_consumers(&self) -> Option<&PressureConsumers> {
+        self.pressure_thresholds
+            .as_ref()
+            .filter(|limits| self.above(limits))?;
+        self.top_consumers.as_ref()
+    }
+
     /// The one Lab admission predicate. `thresholds.cpu` is retained for config
     /// compatibility; CPU `some` PSI is telemetry. Without PSI, `cpu` carries
     /// load per logical CPU and is judged against `load_per_cpu`.

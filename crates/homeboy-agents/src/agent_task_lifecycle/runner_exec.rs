@@ -542,6 +542,11 @@ pub fn record_runner_exec_terminal_checkpoint_in_store(
         return Ok(());
     }
     validate_runner_exec_snapshot_binding(&run, snapshot)?;
+    if let Err(error) =
+        store.record_runner_phase_spans(&run_id, &snapshot.job.id.to_string(), &snapshot.events)
+    {
+        homeboy_core::log_status!("observe", "runner timing import failed: {}", error);
+    }
     let pending = run
         .metadata_json
         .get("runner_exec_artifact_declarations")

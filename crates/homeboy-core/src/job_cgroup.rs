@@ -356,6 +356,7 @@ impl JobCgroupCounters {
             io_write_bytes: self.io_write_bytes,
             source: homeboy_engine_primitives::resource_usage::USAGE_SOURCE_JOB_CGROUP.to_string(),
             estimated: false,
+            ..Default::default()
         })
     }
 }

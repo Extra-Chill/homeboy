@@ -366,6 +366,7 @@ fn compact_projection(report: &RunnerDoctorOutput) -> serde_json::Value {
             "cpu": { "count": report.resources.cpu.count },
         },
         "pressure": report.pressure.as_ref().map(compact_pressure),
+        "top_consumers": report.admission_summary.as_ref().and_then(|summary| summary.pressure.as_ref()).and_then(|pressure| pressure.pressured_consumers()),
         "checks": checks,
         "repairs": failed_repairs,
         "provider_readiness": if provider_total == 0 { serde_json::Value::Null } else { serde_json::json!({ "ready_for": ready_for, "blocked_for": blocked_for, "unverified_for": unverified_for, "guidance": unverified_remediation }) },
@@ -753,6 +754,17 @@ pub(crate) fn render_summary(payload: &serde_json::Value) -> Option<String> {
         }
     }
     lines.extend(render_pressure(payload));
+    if let Some(consumers) = payload
+        .get("top_consumers")
+        .cloned()
+        .and_then(|value| serde_json::from_value(value).ok())
+    {
+        lines.push(
+            super::status::render_consumers(&consumers)
+                .trim_end()
+                .to_string(),
+        );
+    }
     let next = ["error", "warn"]
         .iter()
         .find_map(|status| {

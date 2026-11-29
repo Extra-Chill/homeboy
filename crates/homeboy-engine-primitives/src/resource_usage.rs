@@ -40,6 +40,15 @@ pub struct ResourceUsage {
     /// `memory.peak`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_peak_bytes: Option<u64>,
+    /// Peak sampled sum of resident bytes across job processes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_rss_bytes: Option<u64>,
+    /// Peak sampled number of job processes, including the root (not threads).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_process_count: Option<u64>,
+    /// Durable daemon job identity when the usage belongs to a runner exec.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_job_id: Option<String>,
     /// `io.stat` `rbytes`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub io_read_bytes: Option<u64>,
