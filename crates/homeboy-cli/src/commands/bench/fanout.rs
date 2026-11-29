@@ -435,6 +435,7 @@ mod tests {
             rig_concurrency: 1,
             scenario_ids: Vec::new(),
             profile: None,
+            preset: None,
             ci_profile: None,
             ci_job: None,
             ignore_default_baseline: false,
