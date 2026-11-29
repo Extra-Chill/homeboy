@@ -1762,6 +1762,7 @@ done
 printf '{"trace":"cases/first/trace-result.json"}\n' > "$root/replay.json"
 printf '{"case_log":"case-log.jsonl","replay":"replay.json"}\n' > "$root/results.json"
 printf '{}\n' > "$root/coverage.json"
+printf 'seed\n' > "$root/seed.txt"
 cp campaign.json "$HOMEBOY_FUZZ_RESULTS_FILE"
 "#,
         )
@@ -1782,8 +1783,12 @@ cp campaign.json "$HOMEBOY_FUZZ_RESULTS_FILE"
                 "declared_targets": 1, "executable_targets": 1, "proven_targets": 1,
                 "declared_operations": 1, "executable_operations": 1, "proven_operations": 1
             },
-            "metadata": { "status": "passed", "artifact_refs": [
-                {"role": "case_log", "path": "case-log.jsonl"},
+            "seeds": [{"id": "seed", "kind": "file", "artifact": {
+                "kind": "seed", "artifact_type": "file", "path": "seed.txt"
+            }}],
+            "metadata": { "status": "passed", "evidence": {
+                "artifact_refs": {"semantic_key": "case-log", "path": "case-log.jsonl"}
+            }, "artifact_refs": [
                 {"role": "result_envelope", "path": "results.json"},
                 {"role": "coverage_summary", "path": "coverage.json"}
             ] }
@@ -1796,7 +1801,8 @@ cp campaign.json "$HOMEBOY_FUZZ_RESULTS_FILE"
                 // This case still executed, but its trace was not delivered.
                 let script = component.join("relative-fuzz.sh");
                 let mut contents = std::fs::read_to_string(&script).unwrap();
-                contents.push_str("rm \"$root/cases/second/trace-result.json\"\n");
+                contents
+                    .push_str("rm \"$root/cases/second/trace-result.json\" \"$root/seed.txt\"\n");
                 std::fs::write(script, contents).unwrap();
             }
             let mut args = fuzz_run_args_with_run_id(run_id);
@@ -1819,14 +1825,20 @@ cp campaign.json "$HOMEBOY_FUZZ_RESULTS_FILE"
             assert_eq!(evidence["complete"], expected_status == "passed");
             assert_eq!(run.metadata_json["case_totals"]["passed"], 2);
             if expected_status == "failed" {
-                let violation = &evidence["violations"][0];
-                let relative = "cases/second/trace-result.json";
-                assert_eq!(violation["declared_ref"], relative);
-                let base = Path::new(violation["resolution_base"].as_str().unwrap());
-                assert_eq!(
-                    violation["resolved_path"],
-                    base.join(relative).display().to_string()
-                );
+                let violations = evidence["violations"].as_array().unwrap();
+                assert_eq!(violations.len(), 2);
+                for (violation, relative) in violations
+                    .iter()
+                    .zip(["cases/second/trace-result.json", "seed.txt"])
+                {
+                    assert_eq!(violation["code"], "artifact_ref_missing");
+                    assert_eq!(violation["declared_ref"], relative);
+                    let base = Path::new(violation["resolution_base"].as_str().unwrap());
+                    assert_eq!(
+                        violation["resolved_path"],
+                        base.join(relative).display().to_string()
+                    );
+                }
                 continue;
             }
             let artifacts = store.list_artifacts(run_id).unwrap();
@@ -1844,6 +1856,7 @@ cp campaign.json "$HOMEBOY_FUZZ_RESULTS_FILE"
                 "replay.json",
                 "results.json",
                 "coverage.json",
+                "seed.txt",
             ] {
                 assert!(root.join(path).is_file());
             }
@@ -1876,11 +1889,13 @@ fn a_traversal_escaping_artifact_ref_is_reported_unresolvable() {
         let artifacts_dir = home.path().join("fuzz-artifacts");
         std::fs::create_dir_all(&artifacts_dir).expect("artifacts dir");
         let mut campaign = passing_campaign_with_declared_artifact("../outside.json");
-        campaign.metadata["artifact_refs"] = serde_json::json!([
+        let mut refs = campaign.metadata.as_json().clone();
+        refs["artifact_refs"] = serde_json::json!([
             "../outside.json",
             "cases/../../outside.json",
             "..\\outside.json"
         ]);
+        campaign.metadata = refs.into();
 
         let validation = fuzz_artifact_ref_validation(Some(&campaign), &artifacts_dir);
 

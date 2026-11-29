@@ -10,9 +10,9 @@ use homeboy::core::lifecycle::LifecyclePhaseStatus;
 use homeboy::core::observation::{ActiveObservation, NewRunRecord, RunStatus};
 use homeboy::fuzz::{
     fuzz_campaign_case_totals, fuzz_campaign_finding_totals, fuzz_gate_profile_contract,
-    parse_fuzz_results_file, FuzzArtifact, FuzzCampaign, FuzzEvidenceContract,
-    FuzzEvidenceViolation, FuzzEvidenceViolationCode, FuzzExecutionRequest, FuzzFindingStatus,
-    FuzzGateProfile, FuzzNonProofStatus, FuzzSamplingRequest, FuzzTargetInventory,
+    parse_fuzz_results_file, FuzzCampaign, FuzzEvidenceContract, FuzzEvidenceViolation,
+    FuzzEvidenceViolationCode, FuzzExecutionRequest, FuzzFindingStatus, FuzzGateProfile,
+    FuzzNonProofStatus, FuzzSamplingRequest, FuzzTargetInventory,
     FUZZ_ARTIFACT_ROOT_PRODUCER_CONTRACT, FUZZ_CONTRACT_VERSION, FUZZ_EXECUTION_REQUEST_SCHEMA,
     FUZZ_RESULTS_FILE_PRODUCER_CONTRACT,
 };
@@ -22,6 +22,7 @@ use homeboy_extension_contract::fuzz_config::FuzzConfig;
 use homeboy_extension_contract::ExtensionCapability;
 use uuid::Uuid;
 
+use super::artifact_refs::{campaign_artifact_count, visit_metadata_refs, visit_refs};
 use super::inspect::fuzz_failure_diagnostic;
 use super::planning::{load_sequence_plan, plan_inventory_selection, with_sequence_plan_metadata};
 use super::report::{
@@ -398,27 +399,17 @@ pub(super) fn fuzz_run_artifact_validation_error(
     };
 
     let mut missing = Vec::new();
-    if args.effective_require_case_log()
-        && !campaign_has_artifact(campaign, &["case-log", "case_log"])
-    {
+    if args.effective_require_case_log() && campaign_artifact_count(campaign, &["case_log"]) == 0 {
         missing.push("case log (--require-case-log)");
     }
     if args.effective_require_coverage_summary()
         && campaign.coverage_summary.is_none()
-        && !campaign_has_artifact(campaign, &["coverage-summary", "coverage_summary"])
+        && campaign_artifact_count(campaign, &["coverage_summary"]) == 0
     {
         missing.push("coverage summary (--require-coverage-summary)");
     }
     if args.effective_require_result_envelope()
-        && !campaign_has_artifact(
-            campaign,
-            &[
-                "result-envelope",
-                "result_envelope",
-                "fuzz-result-envelope",
-                "fuzz_result_envelope",
-            ],
-        )
+        && campaign_artifact_count(campaign, &["result_envelope", "fuzz_result_envelope"]) == 0
     {
         missing.push("result envelope (--require-result-envelope)");
     }
@@ -469,42 +460,6 @@ fn fuzz_requested_settings(args: &FuzzRunArgs) -> serde_json::Value {
         "allow_destructive": args.effective_allow_destructive(),
         "isolation": args.effective_isolation().as_str(),
         "expect_metric": args.expect_metric,
-    })
-}
-
-fn campaign_has_artifact(campaign: &FuzzCampaign, aliases: &[&str]) -> bool {
-    campaign
-        .artifacts
-        .iter()
-        .any(|artifact| fuzz_artifact_matches(artifact, aliases))
-        || campaign_metadata_has_artifact_ref(campaign.metadata.as_json(), aliases)
-}
-
-fn fuzz_artifact_matches(artifact: &FuzzArtifact, aliases: &[&str]) -> bool {
-    aliases
-        .iter()
-        .any(|alias| artifact.id == *alias || artifact.kind == *alias)
-}
-
-const FUZZ_ARTIFACT_REF_KEYS: [&str; 2] = ["artifact_refs", "artifactRefs"];
-
-fn campaign_metadata_has_artifact_ref(metadata: &serde_json::Value, aliases: &[&str]) -> bool {
-    FUZZ_ARTIFACT_REF_KEYS
-        .iter()
-        .filter_map(|key| metadata.get(*key).and_then(serde_json::Value::as_array))
-        .flatten()
-        .any(|artifact_ref| artifact_ref_matches_alias(artifact_ref, aliases))
-}
-
-fn artifact_ref_matches_alias(artifact_ref: &serde_json::Value, aliases: &[&str]) -> bool {
-    let fields = ["id", "kind", "name", "role", "semantic_key"];
-    aliases.iter().any(|alias| {
-        fields.iter().any(|field| {
-            artifact_ref
-                .get(field)
-                .and_then(|value| value.as_str())
-                .is_some_and(|value| value == *alias)
-        })
     })
 }
 
@@ -980,45 +935,46 @@ pub(super) fn fuzz_artifact_ref_validation(
         return FuzzEvidenceContract::satisfied();
     };
     let mut violations = Vec::new();
-    for artifact in &campaign.artifacts {
-        if let Some(contract) = artifact.artifact.as_ref() {
-            if let Some(path) = contract.path.as_deref() {
-                collect_artifact_ref_violation(
-                    path,
-                    Some(contract.artifact_type.as_str()),
-                    artifacts_dir,
-                    &mut violations,
-                );
-            }
+    let contracts = campaign
+        .artifacts
+        .iter()
+        .filter_map(|a| a.artifact.as_ref())
+        .chain(campaign.seeds.iter().filter_map(|s| s.artifact.as_ref()));
+    for contract in contracts {
+        if let Some(path) = contract.path.as_deref() {
+            collect_artifact_ref_violation(
+                path,
+                Some(&contract.artifact_type),
+                artifacts_dir,
+                &mut violations,
+            );
         }
     }
-    collect_artifact_ref_violations_from_metadata(
-        campaign.metadata.as_json(),
-        artifacts_dir,
-        &mut violations,
-    );
-    for case in &campaign.cases {
-        for value in [&case.metadata, &case.observed] {
-            collect_artifact_ref_violations_from_metadata(value, artifacts_dir, &mut violations);
+    let mut validate = |reference: &serde_json::Value| {
+        let path = reference.as_str().or_else(|| {
+            ["path", "artifact", "ref"]
+                .iter()
+                .find_map(|key| reference.get(*key)?.as_str())
+        });
+        if let Some(path) = path {
+            let kind = reference
+                .get("artifact_type")
+                .and_then(serde_json::Value::as_str);
+            collect_artifact_ref_violation(path, kind, artifacts_dir, &mut violations);
         }
-        for refs in FUZZ_ARTIFACT_REF_KEYS
-            .iter()
-            .filter_map(|key| case.extra.get(*key))
-        {
-            collect_artifact_refs_value(refs, artifacts_dir, &mut violations);
+    };
+    visit_metadata_refs(campaign.metadata.as_json(), &mut validate);
+    for case in &campaign.cases {
+        visit_metadata_refs(&case.metadata, &mut validate);
+        visit_metadata_refs(&case.observed, &mut validate);
+        if let Some(refs) = case.extra.get("artifact_refs") {
+            visit_refs(refs, &mut validate);
         }
     }
     if let Some(replay) = &campaign.replay {
-        collect_artifact_ref_violations_from_metadata(
-            &replay.metadata,
-            artifacts_dir,
-            &mut violations,
-        );
-        for refs in FUZZ_ARTIFACT_REF_KEYS
-            .iter()
-            .filter_map(|key| replay.extra.get(*key))
-        {
-            collect_artifact_refs_value(refs, artifacts_dir, &mut violations);
+        visit_metadata_refs(&replay.metadata, &mut validate);
+        if let Some(refs) = replay.extra.get("artifact_refs") {
+            visit_refs(refs, &mut validate);
         }
     }
     violations.sort_by(|left, right| {
@@ -1064,59 +1020,6 @@ pub(super) fn fuzz_evidence_contract(
         ));
     }
     FuzzEvidenceContract::from_violations(violations)
-}
-
-fn collect_artifact_ref_violations_from_metadata(
-    value: &serde_json::Value,
-    artifacts_dir: &Path,
-    violations: &mut Vec<FuzzEvidenceViolation>,
-) {
-    match value {
-        serde_json::Value::Object(object) => {
-            for (key, value) in object {
-                if FUZZ_ARTIFACT_REF_KEYS.contains(&key.as_str()) {
-                    collect_artifact_refs_value(value, artifacts_dir, violations);
-                } else {
-                    collect_artifact_ref_violations_from_metadata(value, artifacts_dir, violations);
-                }
-            }
-        }
-        serde_json::Value::Array(values) => {
-            for value in values {
-                collect_artifact_ref_violations_from_metadata(value, artifacts_dir, violations);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn collect_artifact_refs_value(
-    value: &serde_json::Value,
-    artifacts_dir: &Path,
-    violations: &mut Vec<FuzzEvidenceViolation>,
-) {
-    match value {
-        serde_json::Value::String(path) => {
-            collect_artifact_ref_violation(path, None, artifacts_dir, violations)
-        }
-        serde_json::Value::Array(values) => {
-            for value in values {
-                collect_artifact_refs_value(value, artifacts_dir, violations);
-            }
-        }
-        serde_json::Value::Object(object) => {
-            let declared_type = object
-                .get("artifact_type")
-                .and_then(serde_json::Value::as_str);
-            for key in ["path", "artifact", "ref"] {
-                if let Some(path) = object.get(key).and_then(serde_json::Value::as_str) {
-                    collect_artifact_ref_violation(path, declared_type, artifacts_dir, violations);
-                    return;
-                }
-            }
-        }
-        _ => {}
-    }
 }
 
 fn collect_artifact_ref_violation(

@@ -101,12 +101,17 @@ the command run directory for raw artifacts that are too specific to normalize i
 core during execution. Runners can place case logs, coverage reports, replay
 data, minimized reproducers, hotspot sets, and engine-native traces there, then
 reference those files with root-relative paths. `HOMEBOY_FUZZ_ARTIFACTS_DIR`
-(the campaign artifact root) is the base for `artifacts[].artifact.path` and
-`artifact_refs` in campaign metadata, case metadata or observations, and replay
-metadata. Cases and replay records can also carry `artifact_refs` directly. The
-`artifactRefs` spelling uses the same base.
-An `artifact_refs` entry can be a path string or an object with `path` (or
-`artifact` or `ref`) and an optional `artifact_type` of `file` or `directory`.
+(the campaign artifact root) is the base for `artifacts[].artifact.path`,
+`seeds[].artifact.path`, and `artifact_refs` in campaign metadata, case metadata
+or observations, and replay metadata. Cases and replay records can also carry
+`artifact_refs` directly.
+Case-log entry `artifact_refs[].path` also refers to this root, not to the
+log file's directory. Run validation checks the references in the campaign JSON,
+not references inside the files that JSON points to.
+
+An `artifact_refs` value can be a path string, an object with `path` (or
+`artifact` or `ref`) and an optional `artifact_type` of `file` or `directory`, or
+an array of entries.
 For example, declare `cases/case-1/trace-result.json` and `cases/case-1/artifacts`
 for case evidence, and `case-log.jsonl`, `replay.json`, and `results.json` for
 campaign evidence. These paths use the same base, not the current directory,
@@ -182,9 +187,10 @@ persists its normalized `fuzz_result_envelope` run artifact. In strict mode,
 `coverage_summary` or a `coverage-summary` / `coverage_summary` artifact; and
 `--require-result-envelope` requires the runner campaign to declare a
 `result-envelope` / `result_envelope` artifact when the runner itself owns that
-reviewer-facing envelope. Missing strict artifacts fail the run after extension
-execution, so the runner stdout/stderr and raw results path remain available for
-diagnosis.
+reviewer-facing envelope. A campaign can declare these artifacts in `artifacts`
+or in metadata `artifact_refs` using `kind`, `role`, `id`, `name`, or
+`semantic_key`. Missing strict artifacts fail the run after extension execution,
+so the runner stdout/stderr and raw results path remain available for diagnosis.
 
 Campaign `metadata` keeps its existing JSON shape. Homeboy projects run outcome
 signals from the top-level `status`, boolean `success`, and integer
