@@ -294,6 +294,119 @@ exit 1
 }
 
 #[test]
+fn lint_ratchet_only_persists_complete_full_scope_improvements() {
+    homeboy_core::test_support::with_isolated_home(|home| {
+        let source = tempfile::tempdir().unwrap();
+        let root = source.path();
+        let component = routed_lint_component(
+            home.path(),
+            root,
+            r#"#!/bin/sh
+set -eu
+cp "$HOMEBOY_COMPONENT_PATH/findings.json" "$HOMEBOY_LINT_FINDINGS_FILE"
+cp "$HOMEBOY_COMPONENT_PATH/producers.json" "$HOMEBOY_LINT_PRODUCERS_FILE"
+exit "$(cat "$HOMEBOY_COMPONENT_PATH/exit-code")"
+"#,
+        );
+        let run = |args| {
+            run_main_lint_workflow(&component, root, args, &RunDir::create().unwrap()).unwrap()
+        };
+        let evidence = |ids: &[&str], status, code| {
+            let findings: Vec<_> = ids
+                .iter()
+                .map(|id| {
+                    serde_json::json!({
+                        "tool": "phpcs", "message": id, "fingerprint": id, "file": "example.php"
+                    })
+                })
+                .collect();
+            std::fs::write(
+                root.join("findings.json"),
+                serde_json::to_vec(&findings).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("producers.json"),
+                serde_json::json!([
+                    {"tool": "phpcs", "status": status, "finding_count": ids.len()}
+                ])
+                .to_string(),
+            )
+            .unwrap();
+            std::fs::write(root.join("exit-code"), code).unwrap();
+        };
+        let config = root.join("homeboy.json");
+        let stored = || std::fs::read(&config).unwrap();
+        let mut ratchet = lint_args();
+        ratchet.baseline_flags.ratchet = true;
+        let mut save = lint_args();
+        save.baseline_flags.baseline = true;
+
+        evidence(&["keep", "resolve"], "failed", "1");
+        assert!(run(ratchet.clone()).baseline_comparison.is_none());
+        assert!(!config.exists());
+        let provenance = run(save.clone()).baseline_provenance.unwrap();
+        let original = stored();
+        run(ratchet.clone());
+        assert_eq!(stored(), original, "equal run must not write");
+
+        evidence(&["new"], "failed", "1");
+        assert_eq!(run(ratchet.clone()).exit_code, 1);
+        assert_eq!(stored(), original, "new fingerprint blocks the ratchet");
+
+        evidence(&[], "error", "2");
+        assert_ne!(run(ratchet.clone()).exit_code, 0);
+        assert_eq!(stored(), original, "hard error must not write");
+        evidence(&[], "skipped", "0");
+        run(ratchet.clone());
+        assert_eq!(stored(), original, "skipped producer must not write");
+        evidence(&[], "passed", "0");
+        std::fs::write(root.join("findings.json"), "").unwrap();
+        run(ratchet.clone());
+        assert_eq!(stored(), original, "blank sidecar must not write");
+
+        evidence(&["keep"], "failed", "1");
+        let mut ignored = ratchet.clone();
+        ignored.baseline_flags.ignore_baseline = true;
+        assert!(run(ignored).baseline_comparison.is_none());
+        assert_eq!(stored(), original, "ignored baseline must not write");
+
+        let mut file_scope = save;
+        file_scope.file = Some("example.php".into());
+        let scoped_provenance = run(file_scope.clone()).baseline_provenance.unwrap();
+        let with_scoped_baseline = stored();
+        evidence(&[], "passed", "0");
+        file_scope.baseline_flags = ratchet.baseline_flags.clone();
+        assert_eq!(
+            run(file_scope)
+                .baseline_comparison
+                .unwrap()
+                .resolved_fingerprints,
+            ["keep"]
+        );
+        assert_eq!(
+            stored(),
+            with_scoped_baseline,
+            "scoped ratchet must not write"
+        );
+
+        evidence(&["keep"], "failed", "1");
+        let comparison = run(ratchet.clone()).baseline_comparison.unwrap();
+        assert_eq!(comparison.resolved_fingerprints, ["resolve"]);
+        let load =
+            |scope| crate::extension::lint::baseline::load_baseline_for_scope(root, scope).unwrap();
+        assert_eq!(load(&provenance).known_fingerprints, ["keep"]);
+        assert_eq!(load(&scoped_provenance).known_fingerprints, ["keep"]);
+
+        evidence(&[], "passed", "0");
+        assert_eq!(run(ratchet).exit_code, 0);
+        let baseline = load(&provenance);
+        assert!(baseline.known_fingerprints.is_empty());
+        assert_eq!(baseline.item_count, 0);
+    });
+}
+
+#[test]
 fn unscoped_record_does_not_grant_baseline_comparison_authority() {
     homeboy_core::test_support::with_isolated_home(|home| {
         let source = tempfile::tempdir().unwrap();
@@ -573,7 +686,7 @@ exit 2
 }
 
 #[test]
-fn scoped_zero_findings_do_not_compare_unrelated_legacy_baseline() {
+fn changed_since_ratchet_reports_improvement_without_rewriting_full_baseline() {
     homeboy_core::test_support::with_isolated_home(|home| {
         let source = tempfile::tempdir().expect("source dir");
         let run_git = |args: &[&str]| {
@@ -611,9 +724,33 @@ exit 1
 "#,
         );
 
+        let full = crate::extension::lint::baseline::LintBaselineProvenance::new(
+            Vec::new(),
+            vec!["phpcs".into(), "phpstan".into()],
+            "full",
+            None,
+            false,
+            None,
+            None,
+        );
+        let recorded = ["known", "untouched"].map(|id| {
+            homeboy_core::finding::HomeboyFinding::builder("phpcs", id)
+                .fingerprint(id)
+                .build()
+        });
+        let config = crate::extension::lint::baseline::save_baseline_for_scope(
+            source.path(),
+            "fixture",
+            &recorded,
+            &full,
+        )
+        .unwrap();
+        let original = std::fs::read(&config).unwrap();
+
         let mut pr_args = lint_args();
         pr_args.changed_since = Some("baseline".to_string());
         pr_args.precomputed_changed_files = Some(vec!["legacy.php".to_string()]);
+        pr_args.baseline_flags.ratchet = true;
         let pr_result = run_main_lint_workflow(
             &component,
             source.path(),
@@ -625,9 +762,10 @@ exit 1
         assert_eq!(pr_result.status, "passed");
         assert_eq!(pr_result.exit_code, 0);
         assert!(pr_result.findings.as_ref().is_some_and(Vec::is_empty));
-        assert!(pr_result
-            .baseline_comparison
-            .is_some_and(|comparison| comparison.new_items.is_empty()));
+        let comparison = pr_result.baseline_comparison.unwrap();
+        assert!(comparison.new_items.is_empty());
+        assert_eq!(comparison.resolved_fingerprints, ["known"]);
+        assert_eq!(std::fs::read(config).unwrap(), original);
         let provenance = pr_result
             .baseline_provenance
             .as_ref()

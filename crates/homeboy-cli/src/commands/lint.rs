@@ -117,6 +117,12 @@ impl LintArgs {
     }
 
     pub(crate) fn lab_contract(&self) -> Option<LabCommandContract> {
+        if self.baseline_args.ratchet {
+            return Some(LabCommandContract::local_only(
+                LINT_LAB_LABEL,
+                "lint ratchets write source-owned baseline state on the controller",
+            ));
+        }
         if self.is_full_workspace_run()
             || self.changed.is_scoped()
             || self.file.is_some()
@@ -256,6 +262,11 @@ pub fn run(args: LintArgs) -> CmdResult<LintCommandOutput> {
     let ci_job = resolve_ci_job_for_command(args.ci_job.as_deref(), &ctx.component, "lint")?;
 
     let typed_settings = ctx.resolved_settings().typed_overrides();
+    // Ad hoc overrides are not part of the stored lint population key.
+    let ratchet = args.baseline_args.ratchet
+        && ci_job.is_none()
+        && args.extension_override.extensions.is_empty()
+        && !args.setting_args.has_overrides();
 
     if args.fix {
         return run_fix(args, &ctx, effective_id, typed_settings);
@@ -296,7 +307,7 @@ pub fn run(args: LintArgs) -> CmdResult<LintCommandOutput> {
             baseline_flags: homeboy::core::engine::baseline::BaselineFlags {
                 baseline: args.baseline_args.baseline,
                 ignore_baseline: args.baseline_args.ignore_baseline,
-                ratchet: args.baseline_args.ratchet,
+                ratchet,
             },
             json_summary: args.json_summary,
         },

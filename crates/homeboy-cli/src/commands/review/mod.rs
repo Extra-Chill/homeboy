@@ -375,6 +375,11 @@ impl ReviewArgs {
                 REVIEW_LAB_LABEL,
                 REVIEW_SCOPED_LAB_UNSUPPORTED_REASON,
             ))
+        } else if self.baseline_args.ratchet {
+            Some(LabCommandContract::local_only(
+                REVIEW_LAB_LABEL,
+                "review ratchets write source-owned baseline state on the controller",
+            ))
         } else {
             Some(LabCommandContract::portable(REVIEW_LAB_LABEL, None, true, &[]).release_gate())
         }
