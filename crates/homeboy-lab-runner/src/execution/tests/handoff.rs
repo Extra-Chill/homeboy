@@ -199,6 +199,26 @@ fn agent_task_workload() -> homeboy_core::lab_contract::LabRunnerWorkload {
 }
 
 #[test]
+fn detached_cook_launcher_exit_never_announces_the_cook_outcome() {
+    let route = homeboy_core::notification_route::NotificationRoute::new("fixture", "thread-15106")
+        .expect("route");
+    let mut cook = agent_task_workload();
+    cook.notification_route = Some(route.clone());
+    assert_eq!(
+        cook.agent_task.as_ref().map(|task| task.dispatch_kind),
+        Some(homeboy_core::lab_contract::LabRunnerWorkloadAgentTaskDispatchKind::Cook)
+    );
+    assert!(super::terminal_workload_notification_route(&cook).is_none());
+
+    let mut generic = cook;
+    generic.agent_task = None;
+    assert_eq!(
+        super::terminal_workload_notification_route(&generic),
+        Some(&route)
+    );
+}
+
+#[test]
 fn lab_offload_handoff_hints_render_durable_commands() {
     let hints = lab_offload_handoff_hints(
         "homeboy-lab",

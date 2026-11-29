@@ -1,5 +1,6 @@
 //! Portable repository checks evaluated from tracked Git objects.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -58,9 +59,54 @@ pub fn verify_tracked_symlink_portability(
     else {
         return Ok(());
     };
-    let exceptions = tracked_exceptions(path, tree.trim())?;
+    verify_symlinks(path, tree.trim(), revision, None, evidence)
+}
+
+/// Verify candidate symlinks added or changed relative to the recorded base.
+/// Both revisions must exist; no checkout or index state is consulted.
+pub fn verify_candidate_symlink_portability(
+    path: &Path,
+    base: &str,
+    candidate: &str,
+    evidence: Option<&RepositoryIntegrityEvidence>,
+) -> Result<()> {
+    let tree = git_bytes(
+        path,
+        &["rev-parse", "--verify", &format!("{candidate}^{{tree}}")],
+    )?;
+    let tree = std::str::from_utf8(&tree)
+        .map_err(|_| Error::git_command_failed("non-UTF-8 Git tree id".to_string()))?
+        .trim();
+    let changed = git_bytes(
+        path,
+        &[
+            "diff-tree",
+            "--no-commit-id",
+            "--name-only",
+            "--no-renames",
+            "-r",
+            "-z",
+            base,
+            tree,
+            "--",
+        ],
+    )?;
+    // Keep raw path bytes and disable rename collapsing: moving a link
+    // changes the directory against which its target is interpreted.
+    let changed = changed.split(|byte| *byte == 0).collect();
+    verify_symlinks(path, tree, candidate, Some(&changed), evidence)
+}
+
+fn verify_symlinks(
+    path: &Path,
+    tree: &str,
+    revision: &str,
+    changed: Option<&HashSet<&[u8]>>,
+    evidence: Option<&RepositoryIntegrityEvidence>,
+) -> Result<()> {
+    let exceptions = tracked_exceptions(path, tree)?;
     let operator_exceptions = validate_evidence(path, evidence)?;
-    let entries = git_bytes(path, &["ls-tree", "-rz", "--full-tree", tree.trim()])?;
+    let entries = git_bytes(path, &["ls-tree", "-rz", "--full-tree", tree])?;
     for entry in entries
         .split(|byte| *byte == 0)
         .filter(|entry| !entry.is_empty())
@@ -72,6 +118,9 @@ pub fn verify_tracked_symlink_portability(
         };
         let (header, raw_path) = entry.split_at(separator);
         let raw_path = &raw_path[1..];
+        if changed.is_some_and(|paths| !paths.contains(raw_path)) {
+            continue;
+        }
         let mut fields = header.split(|byte| *byte == b' ');
         if fields.next() != Some(b"120000".as_slice()) {
             continue;
@@ -471,6 +520,39 @@ mod tests {
             verify_tracked_symlink_portability(fixture.path(), "HEAD", None)
                 .unwrap_or_else(|err| panic!("{links:?}: {}", err.message));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn candidate_check_scopes_to_symlinks_changed_from_base() {
+        let fixture = repo_with_links(&[("build.sh", "../../../.github/build.sh")], None);
+        let rev = |name: &str| {
+            let output = Command::new("git")
+                .args(["rev-parse", name])
+                .current_dir(fixture.path())
+                .output()
+                .unwrap();
+            String::from_utf8(output.stdout).unwrap().trim().to_string()
+        };
+        let base = rev("HEAD");
+        fs::write(fixture.path().join("other.txt"), "edit\n").unwrap();
+        commit_all(fixture.path());
+        verify_candidate_symlink_portability(fixture.path(), &base, &rev("HEAD"), None)
+            .expect("an unchanged base link does not block the candidate");
+        fs::remove_file(fixture.path().join("build.sh")).unwrap();
+        commit_all(fixture.path());
+        let removed = rev("HEAD");
+        verify_candidate_symlink_portability(fixture.path(), &base, &removed, None)
+            .expect("removing the violating link is admissible");
+        std::os::unix::fs::symlink("/opt/build.sh", fixture.path().join("build.sh")).unwrap();
+        commit_all(fixture.path());
+        let error = verify_candidate_symlink_portability(fixture.path(), &base, &rev("HEAD"), None)
+            .expect_err("a retargeted link is checked");
+        assert!(error.message.contains("symlink at `build.sh`"));
+        let error =
+            verify_candidate_symlink_portability(fixture.path(), &removed, &rev("HEAD"), None)
+                .expect_err("an added link is checked");
+        assert!(error.message.contains("symlink at `build.sh`"));
     }
 
     #[cfg(unix)]
