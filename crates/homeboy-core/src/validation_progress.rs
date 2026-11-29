@@ -366,7 +366,8 @@ mod tests {
 
     #[test]
     fn appends_discovered_command_to_persisted_ledger() {
-        let run_dir = RunDir::create().expect("run dir");
+        let dir = tempfile::tempdir().expect("test directory");
+        let run_dir = RunDir::from_existing(dir.path().to_path_buf()).expect("run dir");
         let mut recorder = ValidationProgressRecorder::new(
             &run_dir,
             None,
