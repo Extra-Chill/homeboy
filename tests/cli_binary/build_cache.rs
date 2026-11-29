@@ -90,6 +90,7 @@ fn shared_package_build_cache_cli_table() {
         ("first", "built"),
         ("repeat", "cached"),
         ("unrelated-commit", "cached"),
+        ("corrupt-package", "built"),
         ("shared-commit", "built"),
         ("dirty", "built"),
         ("untracked", "built"),
@@ -98,6 +99,13 @@ fn shared_package_build_cache_cli_table() {
             std::fs::write(repo.join("unrelated"), "not a build input").unwrap();
             git(&repo, &["add", "."]);
             git(&repo, &["commit", "-qm", "unrelated change"]);
+        } else if case == "corrupt-package" {
+            for entry in std::fs::read_dir(home.join("cache")).unwrap() {
+                let package = entry.unwrap().path().join("package");
+                if package.is_file() {
+                    std::fs::write(package, "wrong bytes").unwrap();
+                }
+            }
         } else if case == "shared-commit" {
             std::fs::write(repo.join("shared/input"), "changed").unwrap();
             git(&repo, &["add", "."]);

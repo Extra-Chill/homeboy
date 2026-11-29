@@ -8,10 +8,12 @@ mod release_plan;
 mod strategies;
 
 pub(super) use prepare::{
-    execute_preflighted_component_deploy, prepare_component_deploy, PreparedComponentDeploy,
+    artifact_selection_evidence, execute_preflighted_component_deploy, prepare_component_deploy,
+    PreparedComponentDeploy,
 };
 pub(super) use release_plan::{
-    release_artifact_plan, resolve_planned_release_artifact, ReleaseArtifactPlan,
+    rejects_unbound_artifact, release_artifact_plan, resolve_planned_release_artifact,
+    ReleaseArtifactPlan, UNBOUND_ARTIFACT,
 };
 
 /// Maximum number of bytes retained when reading a version-target file out of a

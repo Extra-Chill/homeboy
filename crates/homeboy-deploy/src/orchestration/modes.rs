@@ -6,7 +6,9 @@ use homeboy_core::git::release_download::ReleaseArtifactLease;
 use homeboy_core::project::Project;
 use homeboy_core::server::SshClient;
 
-use super::super::execution::{release_artifact_plan, ReleaseArtifactPlan};
+use super::super::execution::{
+    rejects_unbound_artifact, release_artifact_plan, ReleaseArtifactPlan, UNBOUND_ARTIFACT,
+};
 use super::super::orchestration_ref_checkout::resolve_exact_ref;
 use super::super::orchestration_tag_checkout::{
     deploy_tag_for_version, latest_default_deploy_tag, TagCheckout,
@@ -356,6 +358,11 @@ pub(super) fn run_dry_run_mode(
             if let Some(deploy_ref) = planned_deploy_ref(c, config)? {
                 result = result.with_deployed_ref(deploy_ref);
             }
+            if config.expected_version.is_some() && config.requested_ref_for(&c.id).is_none() {
+                if let Some(artifact) = config.prepared_artifact.as_ref() {
+                    artifact.validate(&c.id, config.expected_version.as_deref())?;
+                }
+            }
             result = with_dry_run_artifact_plan(result, c, config);
             if crate::route::resolve(project, &c.id, config) == crate::route::DeployTarget::Server {
                 result.warnings.push(
@@ -406,6 +413,9 @@ fn with_dry_run_artifact_plan(
             "artifact source: verified prepared artifact from commit {}; build phase: skipped; deploy phase: would upload prepared artifact",
             artifact.source_commit
         ));
+        if config.expected_version.is_some() {
+            result.warnings.push(UNBOUND_ARTIFACT.to_string());
+        }
         return result
             .with_artifact_path(Some(artifact.effective_path().to_string()))
             .with_artifact_source(DeployArtifactSource::Prepared);
@@ -416,11 +426,26 @@ fn with_dry_run_artifact_plan(
             result.warnings.push(format!(
                 "artifact source: release asset for tag {tag}; build phase: skipped if asset is available; deploy phase: would upload downloaded asset"
             ));
+            if config.expected_version.is_some() {
+                result.warnings.push(UNBOUND_ARTIFACT.to_string());
+                result.local_version = config.expected_version.clone();
+            }
             result
                 .with_artifact_path(Some(url))
                 .with_artifact_source(DeployArtifactSource::ReleaseAsset)
         }
         ReleaseArtifactPlan::LocalBuild { reason } => {
+            if rejects_unbound_artifact(config, component) {
+                result
+                    .warnings
+                    .push(format!("release_asset not selected: {reason}"));
+                result.warnings.push(UNBOUND_ARTIFACT.to_string());
+                result.error = Some(UNBOUND_ARTIFACT.to_string());
+                return result.with_status("failed");
+            }
+            if config.expected_version.is_some() {
+                result.warnings.push(UNBOUND_ARTIFACT.to_string());
+            }
             result.warnings.push(format!(
                 "artifact source: local rebuild; reason: {reason}; build phase: would run before deploy; deploy phase: would upload local build_artifact"
             ));

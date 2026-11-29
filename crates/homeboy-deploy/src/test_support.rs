@@ -50,13 +50,13 @@ impl OfflineGithub {
     }
 
     fn with_curl(curl_script: &str) -> Self {
+        Self::with_binaries("#!/bin/sh\nexit 1\n", curl_script)
+    }
+
+    pub(crate) fn with_binaries(gh_script: &str, curl_script: &str) -> Self {
         let bin = tempfile::tempdir().expect("fake GitHub bin dir");
-        homeboy_test_support::write_executable(
-            &bin.path().join("gh"),
-            "#!/bin/sh\nexit 1\n",
-            0o755,
-        )
-        .expect("write fake gh");
+        homeboy_test_support::write_executable(&bin.path().join("gh"), gh_script, 0o755)
+            .expect("write fake gh");
         homeboy_test_support::write_executable(&bin.path().join("curl"), curl_script, 0o755)
             .expect("write fake curl");
         let mut path = bin.path().as_os_str().to_os_string();

@@ -32,14 +32,16 @@ pub(crate) fn release_artifact_plan(
     if config.tagged {
         return local_release_artifact_plan("--tagged forces a local tag build");
     }
-    if config.skip_build {
+    if config.skip_build
+        && config.expected_version.is_none()
+        && config.requested_ref_for(&component.id).is_none()
+    {
         return local_release_artifact_plan("build is skipped by caller");
     }
-    let Some(remote_url) = component.remote_url.as_ref() else {
-        return local_release_artifact_plan("component has no remote_url for release asset lookup");
-    };
-    let Some(github) = release_download::parse_github_url(remote_url) else {
-        return local_release_artifact_plan("component remote_url is not a GitHub repository URL");
+    let Some(github) = release_repository(component, config) else {
+        return local_release_artifact_plan(
+            "component has no GitHub repository for release asset lookup",
+        );
     };
     let Some(artifact_name) = release_download::resolve_artifact_name(component) else {
         return local_release_artifact_plan(
@@ -83,6 +85,28 @@ pub(crate) fn release_artifact_plan(
     }
 }
 
+fn release_repository(
+    component: &Component,
+    config: &DeployConfig,
+) -> Option<release_download::GitHubRepo> {
+    // Path-attached components may only have a repository's origin, not a
+    // standalone registry record carrying remote_url. An explicit URL wins.
+    let url = component.remote_url.clone().or_else(|| {
+        config.expected_version.as_ref()?;
+        homeboy_core::git::remote_origin_url(std::path::Path::new(&component.local_path))
+    })?;
+    release_download::parse_github_url(&url)
+}
+
+pub(crate) const UNBOUND_ARTIFACT: &str =
+    "local build output rejected: no durable provenance binds existing bytes to the requested version/ref";
+
+pub(crate) fn rejects_unbound_artifact(config: &DeployConfig, component: &Component) -> bool {
+    config.skip_build
+        && config.prepared_artifact.is_none()
+        && (config.expected_version.is_some() || config.requested_ref_for(&component.id).is_some())
+}
+
 fn local_release_artifact_plan(reason: impl Into<String>) -> ReleaseArtifactPlan {
     ReleaseArtifactPlan::LocalBuild {
         reason: reason.into(),
@@ -104,20 +128,14 @@ pub(super) fn should_try_download_release_artifact(
 
 pub(crate) fn resolve_planned_release_artifact(
     component: &Component,
+    config: &DeployConfig,
     tag: &str,
     store: &mut release_download::ReleaseArtifactStore,
 ) -> std::result::Result<release_download::ReleaseArtifactLease, Error> {
-    let remote_url = component.remote_url.as_deref().ok_or_else(|| {
+    let github = release_repository(component, config).ok_or_else(|| {
         Error::invalid_argument_for(
             "component.remote_url",
-            "component has no remote_url",
-            component.id.as_str(),
-        )
-    })?;
-    let github = release_download::parse_github_url(remote_url).ok_or_else(|| {
-        Error::invalid_argument_for(
-            "component.remote_url",
-            format!("component remote_url is not a GitHub repository URL: '{remote_url}'"),
+            "component has no GitHub repository for release asset lookup",
             component.id.as_str(),
         )
     })?;
@@ -154,6 +172,18 @@ fn release_asset_download_error(
     let mut converted = Error::new(error.code, message, error.details.clone());
     converted.hints = error.hints.clone();
     converted.retryable = error.retryable;
+    if let Some(details) = converted.details.as_object_mut() {
+        details.insert(
+            "artifact_candidates".to_string(),
+            serde_json::json!([
+                format!(
+                    "release_asset rejected: {tag}/{artifact_name}: {}",
+                    error.message
+                ),
+                "local build output rejected: no fallback from a selected release asset",
+            ]),
+        );
+    }
     converted.with_source(error).with_hint(
         "Refusing to fall back to local_build; use --tagged to request an explicit local tag build.",
     )

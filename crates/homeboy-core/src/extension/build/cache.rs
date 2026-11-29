@@ -81,7 +81,7 @@ fn key(component: &Component, trail: &mut Vec<PathBuf>) -> Option<String> {
         return None;
     }
     let mut hash = homeboy_engine_primitives::content_hash::sha256_hasher();
-    hash.update(b"homeboy-package-v1\0");
+    hash.update(b"homeboy-package-v2\0");
     hash.update(index);
     hash.update(serde_json::to_vec(&build_inputs(component)).ok()?);
     let resolved = resolve_build_command(component).ok()?;
@@ -217,7 +217,16 @@ pub fn restore(component: &Component, key: &str) -> bool {
     let Some(parent) = target.parent() else {
         return false;
     };
-    fs::create_dir_all(parent).is_ok() && fs::copy(dir.join("package"), target).is_ok()
+    let package = dir.join("package");
+    let Ok(expected_digest) = fs::read_to_string(dir.join("sha256")) else {
+        return false;
+    };
+    if !homeboy_engine_primitives::content_hash::sha256_file(&package)
+        .is_ok_and(|digest| digest == expected_digest)
+    {
+        return false;
+    }
+    fs::create_dir_all(parent).is_ok() && fs::copy(package, target).is_ok()
 }
 
 pub fn store(component: &Component, key: &str) {
@@ -234,7 +243,10 @@ pub fn store(component: &Component, key: &str) {
         let Ok(relative) = artifact.strip_prefix(&component.local_path) else {
             return;
         };
-        fs::copy(&artifact, temp.path().join("package")).is_ok()
+        let package = temp.path().join("package");
+        fs::copy(&artifact, &package).is_ok()
+            && homeboy_engine_primitives::content_hash::sha256_file(&package)
+                .is_ok_and(|digest| fs::write(temp.path().join("sha256"), digest).is_ok())
             && fs::write(
                 temp.path().join("path"),
                 relative.to_string_lossy().as_bytes(),

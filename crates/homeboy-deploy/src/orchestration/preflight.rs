@@ -6,7 +6,6 @@ use homeboy_core::git;
 use homeboy_core::project::{DeploymentProvenanceMode, Project};
 use homeboy_version::version;
 
-use super::super::execution::{release_artifact_plan, ReleaseArtifactPlan};
 use super::super::generated_artifacts::uncommitted_file_report_excluding_known_generated;
 use super::super::types::{DeployConfig, DeploymentProvenanceEvidence};
 
@@ -235,27 +234,6 @@ pub(super) fn guard_checkout_required_selectors(
                 .to_string(),
         ]),
     ))
-}
-
-/// Return the components whose payload depends on local source or a local artifact.
-/// Downloaded release assets are immutable remote inputs and intentionally bypass
-/// local-checkout safety guards.
-pub(super) fn local_build_components(
-    components: &[Component],
-    config: &DeployConfig,
-) -> Vec<Component> {
-    components
-        .iter()
-        .filter(|component| {
-            let is_git_deploy = component.deploy_strategy.as_deref() == Some("git");
-            let is_file_deploy = component.deploy_strategy.as_deref() == Some("file");
-            matches!(
-                release_artifact_plan(component, config, is_git_deploy, is_file_deploy),
-                ReleaseArtifactPlan::LocalBuild { .. }
-            )
-        })
-        .cloned()
-        .collect()
 }
 
 /// Refuse known-stale local source checkouts unless the operator explicitly
@@ -818,7 +796,7 @@ mod tests {
     use super::{
         guard_checkout_required_selectors, guard_deployment_provenance,
         guard_head_matches_invocation_checkout, guard_local_build_downgrades,
-        guard_local_build_source_freshness, local_build_components, warn_non_default_branch,
+        guard_local_build_source_freshness, warn_non_default_branch,
     };
     use crate::DeployConfig;
     use homeboy_core::component::Component;
@@ -1039,24 +1017,6 @@ mod tests {
             )
             .unwrap_or_else(|error| panic!("{local:?} must proceed: {error}"));
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn immutable_release_asset_bypasses_local_source_guards() {
-        let _lock = homeboy_core::test_support::env_lock();
-        let _github = crate::test_support::OfflineGithub::not_found();
-        let component = Component {
-            id: "example".to_string(),
-            local_path: "/not/a/checkout".to_string(),
-            remote_url: Some("https://github.com/example/example".to_string()),
-            build_artifact: Some("example.zip".to_string()),
-            ..Component::default()
-        };
-        let mut config = config();
-        config.expected_version = Some("1.2.3".to_string());
-
-        assert!(local_build_components(&[component], &config).is_empty());
     }
 
     fn checkout_less_component() -> Component {
