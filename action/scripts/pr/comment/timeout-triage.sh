@@ -32,7 +32,7 @@ timeout_safe_uint() {
   fi
 }
 
-timeout_import_command() {
+artifact_import_command() {
   local component repository artifact run_id
   component="${COMP_ID:-${COMPONENT_NAME:-}}"
   repository="${GITHUB_REPOSITORY:-}"
@@ -56,6 +56,14 @@ timeout_fallback_budget() {
   fi
 }
 
+timeout_payload_phase() {
+  jq -r '.data.timeout.phase // .data.failure.phase // .data.phase // "command_execution"' "$1" 2>/dev/null || printf 'command_execution'
+}
+
+timeout_payload_budget() {
+  jq -r --arg fallback "$2" '.data.timeout.budget_seconds // .data.timeout.timeout_seconds // .data.budget_seconds // .budget_seconds // $fallback' "$1" 2>/dev/null || printf '%s' "$2"
+}
+
 append_timeout_triage() {
   local command="$1" json_file="$2" phase_file phase elapsed budget selected counts diagnostic
   local run_url="${GITHUB_RUN_URL:-}" pr_url="${GITHUB_PR_URL:-}"
@@ -69,9 +77,9 @@ append_timeout_triage() {
   diagnostic="No bounded semantic diagnostic was recorded. Inspect the linked CI results artifact."
 
   if [ -n "${json_file}" ] && [ -f "${json_file}" ]; then
-    phase="$(jq -r '.data.timeout.phase // .data.failure.phase // .data.phase // "command_execution"' "${json_file}" 2>/dev/null || printf 'command_execution')"
+    phase="$(timeout_payload_phase "${json_file}")"
     elapsed="$(jq -r '.data.timeout.elapsed_seconds // .data.elapsed_seconds // .elapsed_seconds // empty' "${json_file}" 2>/dev/null || true)"
-    budget="$(jq -r --arg fallback "${budget}" '.data.timeout.budget_seconds // .data.timeout.timeout_seconds // .data.budget_seconds // .budget_seconds // $fallback' "${json_file}" 2>/dev/null || printf '%s' "${budget}")"
+    budget="$(timeout_payload_budget "${json_file}" "${budget}")"
     selected="$(jq -r '
       .data.selected_count // .data.selection.selected_count // .data.recipe_run.selected_count
       // (.data.selected_files? | if type == "array" then length else empty end)
@@ -117,7 +125,7 @@ append_timeout_triage() {
     SECTION_BODY+="- \`homeboy review ci triage ${pr_url}\`"$'\n'
   fi
   local import_command
-  import_command="$(timeout_import_command || true)"
+  import_command="$(artifact_import_command || true)"
   if [ -n "${import_command}" ]; then
     SECTION_BODY+="- \`${import_command}\`"$'\n'
   fi

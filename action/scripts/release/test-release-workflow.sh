@@ -67,7 +67,7 @@ assert_count 'actions/cache/save@v5' '2' "${ROOT_DIR}/action.yml" "composite act
 assert_contains 'actions/upload-artifact@v7' "${CI_WORKFLOW}" "reusable CI workflow uses artifact upload v7"
 assert_not_contains 'actions/upload-artifact@[^v]\|actions/upload-artifact@v[^7]\|actions/upload-artifact@v7[[:alnum:]._-]' "${CI_WORKFLOW}" "every reusable CI upload uses the supported v7 contract"
 assert_count 'actions/download-artifact@v7' '8' "${CI_WORKFLOW}" "reusable CI workflow uses artifact download v7"
-assert_count 'actions/create-github-app-token@v3' '4' "${CI_WORKFLOW}" "reusable CI workflow uses app-token v3"
+assert_count 'actions/create-github-app-token@v3' '5' "${CI_WORKFLOW}" "reusable CI workflow uses app-token v3"
 assert_not_contains 'actions/checkout@v4' "${CI_WORKFLOW}" "reusable CI workflow has no checkout v4 references"
 assert_not_contains 'actions/cache@v4' "${CI_WORKFLOW}" "reusable CI workflow has no cache v4 references"
 assert_not_contains 'actions/\(upload\|download\)-artifact@v4' "${CI_WORKFLOW}" "reusable CI workflow has no artifact v4 references"

@@ -771,13 +771,27 @@ jobs:
           path: differential-phase
           if-no-files-found: warn
 
-      # The action deliberately continues through publication so reconciliation
-      # receives terminal evidence. Under differential gating the final command
-      # job owns pass/fail; a known baseline failure must not leave a second raw
-      # candidate check red after reconciliation passes.
+      # Publish before failing. Differential gating may forgive comparable
+      # findings, but cannot make incomplete candidate execution successful.
       - name: Fail candidate phase when terminal evidence is not pass
-        if: always() && inputs.differential-gating != 'true' && steps.phase.outcome == 'failure'
-        run: exit 1
+        if: ${{ !cancelled() && steps.provenance.outcome == 'success' }}
+        env:
+          PHASE_OUTCOME: ${{ steps.phase.outcome }}
+          RESULTS: ${{ steps.phase.outputs.results }}
+          DIFFERENTIAL_GATING: ${{ inputs.differential-gating }}
+          COMMAND: ${{ matrix.command }}
+        run: |
+          source .homeboy-action/scripts/core/lib.sh
+          payload="differential-phase/candidate/homeboy-ci-results/$(command_result_filename "${COMMAND}")"
+          status="$(jq -r --arg command "${COMMAND}" '.[$command] // empty' <<< "${RESULTS:-'{}'}")"
+          case "${status}" in
+            timeout|error) exit 1 ;;
+            fail)
+              [ "${DIFFERENTIAL_GATING}" = true ] \
+                && jq -e '.exit_code == 1 and .data.failure.category != "infrastructure"' "${payload}" >/dev/null
+              ;;
+            *) [ "${PHASE_OUTCOME}" != failure ] ;;
+          esac
 
   baseline:
     name: Baseline ${{ matrix.title }}
@@ -949,6 +963,7 @@ jobs:
     if: ${{ !inputs.contract-probe && !cancelled() && needs.binary.result == 'success' && needs.plan.outputs.test-shards-enabled == 'true' }}
     runs-on: ubuntu-latest
     outputs:
+      component: ${{ steps.inventory.outputs.component }}
       test-matrix: ${{ steps.plan.outputs.matrix }}
       budget-verdict: ${{ steps.plan.outputs.budget-verdict }}
       budget-max-estimate-ms: ${{ steps.plan.outputs.budget-max-estimate-ms }}
@@ -1303,6 +1318,11 @@ jobs:
   reconcile-test-shards:
     name: Test
     needs: [candidate-test-result, candidate-test-plan, plan]
+    env:
+      GITHUB_PR_URL: ${{ github.event.pull_request.html_url }}
+      GITHUB_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      HOMEBOY_TEST_TIMEOUT_SECONDS: ${{ inputs.test-timeout-seconds }}
+      HOMEBOY_ACTION_EXECUTION_TIMEOUT_SECONDS: ${{ inputs.execution-timeout-seconds }}
     # Reconcile terminal upstream results for active runs. Cancellation must stop
     # admission here so stale runs do not outlive the caller's concurrency group.
     if: ${{ !inputs.contract-probe && !cancelled() && needs.plan.outputs.test-shards-enabled == 'true' }}
@@ -1321,17 +1341,20 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: bash .homeboy-action/scripts/core/check-pr-state.sh
       - name: Download candidate Test inventory failure provenance
+        id: inventory-artifact
         if: needs.candidate-test-plan.result != 'success'
         uses: actions/download-artifact@v7
         with:
           name: homeboy-test-inventory-failure-${{ github.run_attempt }}
           path: test-inventory-failure
       - name: Report candidate Test inventory generation failure
+        id: inventory-failure
         if: needs.candidate-test-plan.result != 'success'
         run: |
           provenance=test-inventory-failure/provenance.json
           command="$(jq -r .command "${provenance}")"
           results="$(jq -c .results "${provenance}")"
+          printf 'results=%s\n' "${results}" >> "${GITHUB_OUTPUT}"
           echo "::error::Test inventory generation failed for '${command}' (inventory=${{ needs.candidate-test-plan.result }}; results=${results}). Inspect Plan candidate Test shards for the underlying command failure."
           find test-inventory-failure/homeboy-ci-results -type f -maxdepth 1 -print -exec cat {} \; 2>/dev/null || true
           exit 1
@@ -1362,10 +1385,58 @@ jobs:
       # enforcement step running at all. Every reachable outcome above either
       # exits non-zero or falls through to exactly this step.
       - name: Enforce sharded Test result
+        id: reconcile
         if: needs.candidate-test-result.result == 'success'
         env:
           COMMAND: ${{ needs.plan.outputs.test-command }}
-        run: RESULTS="$(cat candidate-test-results/homeboy-ci-results/results.json)" COMMANDS="${COMMAND}" OPERATIONS_RESULTS='' PR_ACTIVE='' bash .homeboy-action/scripts/core/enforce-final-status.sh
+          ARTIFACT: ${{ steps.candidate-test-result-artifact.outputs.artifact-name }}
+        run: |
+          output=candidate-test-results/homeboy-ci-results
+          RESULTS="$(jq -c . candidate-test-results/homeboy-ci-results/results.json)"
+          printf 'results=%s\noutput-dir=%s\nartifact-name=%s\n' "${RESULTS}" "${output}" "${ARTIFACT}" >> "${GITHUB_OUTPUT}"
+          RESULTS="${RESULTS}" COMMANDS="${COMMAND}" OPERATIONS_RESULTS='' PR_ACTIVE='' bash .homeboy-action/scripts/core/enforce-final-status.sh
+      - name: Report failed sharded reconciliation
+        if: failure()
+        env:
+          COMMAND: ${{ needs.plan.outputs.test-command }}
+          JOB_CHECK_RUN_ID: ${{ job.check_run_id }}
+          HOMEBOY_OUTPUT_DIR: ${{ steps.reconcile.outputs.output-dir || (steps.inventory-artifact.outcome == 'success' && 'test-inventory-failure/homeboy-ci-results') || '' }}
+          HOMEBOY_OBSERVATIONS_ARTIFACT: ${{ steps.reconcile.outputs.artifact-name || (steps.inventory-artifact.outcome == 'success' && format('homeboy-test-inventory-failure-{0}', github.run_attempt)) || '' }}
+          COMPONENT_NAME: ${{ needs.candidate-test-plan.outputs.component || github.event.repository.name }}
+          RESULTS: ${{ steps.reconcile.outputs.results || steps.inventory-failure.outputs.results }}
+          TERMINAL_PHASE: ${{ needs.candidate-test-plan.result == 'failure' && 'test_inventory' || 'reconciliation' }}
+          RECONCILIATION_REPORT: ${{ runner.temp }}/homeboy-reconciliation.md
+        run: bash .homeboy-action/scripts/core/report-reconciliation-failure.sh
+      - name: Generate GitHub App token
+        id: app-token
+        if: failure() && steps.final-pr-state.outputs.active != 'false' && github.event_name == 'pull_request' && inputs.pr-comment != 'false' && inputs.pr-comment != 'off'
+        uses: actions/create-github-app-token@v3
+        continue-on-error: true
+        with:
+          client-id: ${{ secrets.HOMEBOY_APP_ID }}
+          private-key: ${{ secrets.HOMEBOY_APP_PRIVATE_KEY }}
+      - name: Install reconciled comment CLI
+        id: comment-cli
+        if: failure() && steps.app-token.outputs.token != ''
+        continue-on-error: true
+        env:
+          HOMEBOY_VERSION: '0.506.0'
+        run: bash .homeboy-action/scripts/setup/install-homeboy-release.sh
+      - name: Post sharded reconciliation comment
+        if: failure() && steps.comment-cli.outcome == 'success'
+        env:
+          GITHUB_ACTION_PATH: ${{ github.workspace }}/.homeboy-action
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          COMMANDS: ${{ needs.plan.outputs.test-command }}
+          RECONCILIATION_REPORT: ${{ runner.temp }}/homeboy-reconciliation.md
+          COMPONENT_NAME: ${{ needs.candidate-test-plan.outputs.component || github.event.repository.name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          COMMENT_KEY_INPUT: ${{ inputs.comment-key }}
+          COMMENT_SECTION_KEY_INPUT: ${{ inputs.comment-section-key || 'test' }}
+          COMMENT_SECTION_TITLE_INPUT: ${{ inputs.comment-section-title || 'Test' }}
+          PR_COMMENT_INPUT: ${{ inputs.pr-comment }}
+        run: bash .homeboy-action/scripts/pr/post-reconciled-comment.sh
 
   reconcile:
     # This is the sole verdict and retains the established required-check name.
@@ -1454,6 +1525,23 @@ jobs:
           RETRY_MAX_ATTEMPTS: ${{ inputs.retry-introduced-test-attempts }}
         run: bash .homeboy-action/scripts/core/reconcile-differential-phases.sh
 
+      - name: Report failed reconciliation
+        if: failure()
+        env:
+          COMMAND: ${{ matrix.command }}
+          JOB_CHECK_RUN_ID: ${{ job.check_run_id }}
+          GITHUB_PR_URL: ${{ github.event.pull_request.html_url }}
+          GITHUB_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          HOMEBOY_TEST_TIMEOUT_SECONDS: ${{ inputs.test-timeout-seconds }}
+          HOMEBOY_ACTION_EXECUTION_TIMEOUT_SECONDS: ${{ inputs.execution-timeout-seconds }}
+          HOMEBOY_OUTPUT_DIR: ${{ steps.reconcile.outputs.output-dir }}
+          HOMEBOY_OBSERVATIONS_ARTIFACT: ${{ steps.reconcile.outputs.artifact-name }}
+          COMPONENT_NAME: ${{ steps.reconcile.outputs.component }}
+          RESULTS: ${{ steps.reconcile.outputs.evidence-error != 'true' && steps.reconcile.outputs.results || '' }}
+          CANDIDATE_STATUS: ${{ steps.reconcile.outputs.candidate-status }}
+          RECONCILIATION_REPORT: ${{ runner.temp }}/homeboy-reconciliation.md
+        run: bash .homeboy-action/scripts/core/report-reconciliation-failure.sh
+
       - name: Upload exact-test retry evidence
         if: always()
         uses: actions/upload-artifact@v7
@@ -1466,15 +1554,23 @@ jobs:
 
       - name: Generate GitHub App token
         id: app-token
-        if: steps.final-pr-state.outputs.active != 'false' && always() && inputs.pr-comment != 'false'
+        if: steps.final-pr-state.outputs.active != 'false' && !cancelled() && github.event_name == 'pull_request' && inputs.pr-comment != 'false' && inputs.pr-comment != 'off'
         uses: actions/create-github-app-token@v3
         continue-on-error: true
         with:
           client-id: ${{ secrets.HOMEBOY_APP_ID }}
           private-key: ${{ secrets.HOMEBOY_APP_PRIVATE_KEY }}
 
+      - name: Install reconciled comment CLI
+        id: comment-cli
+        if: ${{ !cancelled() && steps.app-token.outputs.token != '' }}
+        continue-on-error: true
+        env:
+          HOMEBOY_VERSION: '0.506.0'
+        run: bash .homeboy-action/scripts/setup/install-homeboy-release.sh
+
       - name: Post reconciled PR comment
-        if: steps.final-pr-state.outputs.active != 'false' && always() && github.event_name == 'pull_request' && inputs.pr-comment != 'false'
+        if: ${{ !cancelled() && steps.final-pr-state.outputs.active != 'false' && steps.comment-cli.outcome == 'success' }}
         shell: bash
         env:
           GITHUB_ACTION_PATH: ${{ github.workspace }}/.homeboy-action
@@ -1488,13 +1584,15 @@ jobs:
           COMMENT_KEY_INPUT: ${{ inputs.comment-key }}
           COMMENT_SECTION_KEY_INPUT: ${{ inputs.comment-section-key || matrix.section_key }}
           COMMENT_SECTION_TITLE_INPUT: ${{ inputs.comment-section-title || matrix.section_title }}
-          HOMEBOY_CI_RESULTS_ARTIFACT: homeboy-differential-candidate-${{ matrix.artifact_key }}-${{ github.run_attempt }}
-          HOMEBOY_OBSERVATIONS_ARTIFACT: homeboy-differential-candidate-${{ matrix.artifact_key }}-${{ github.run_attempt }}
+          HOMEBOY_CI_RESULTS_ARTIFACT: ${{ steps.reconcile.outputs.artifact-name }}
+          HOMEBOY_OBSERVATIONS_ARTIFACT: ${{ steps.reconcile.outputs.artifact-name }}
+          PR_COMMENT_INPUT: ${{ inputs.pr-comment }}
+          RECONCILIATION_REPORT: ${{ runner.temp }}/homeboy-reconciliation.md
           GITHUB_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           GITHUB_PR_URL: ${{ github.event.pull_request.html_url }}
           HOMEBOY_TEST_TIMEOUT_SECONDS: ${{ inputs.test-timeout-seconds }}
           HOMEBOY_ACTION_EXECUTION_TIMEOUT_SECONDS: ${{ inputs.execution-timeout-seconds }}
-        run: bash .homeboy-action/scripts/pr/post-pr-comment.sh
+        run: bash .homeboy-action/scripts/pr/post-reconciled-comment.sh
 
   policy:
     name: PR Policy

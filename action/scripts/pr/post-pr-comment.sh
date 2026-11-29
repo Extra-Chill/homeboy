@@ -36,7 +36,8 @@ COMP_ID="$(resolve_component_id)"
 WORKSPACE="$(resolve_workspace)"
 REPO="${GITHUB_REPOSITORY}"
 
-if [ -z "${OUTPUT_DIR}" ] || [ -z "${PR_NUMBER:-}" ]; then
+RECONCILIATION_REPORT="${RECONCILIATION_REPORT:-}"
+if { [ -z "${OUTPUT_DIR}" ] && [ ! -s "${RECONCILIATION_REPORT}" ]; } || [ -z "${PR_NUMBER:-}" ]; then
   echo "Skipping PR comment — missing output dir or PR number"
   exit 0
 fi
@@ -45,12 +46,18 @@ fi
 # caller cannot authenticate. Rendering must not depend on PR write access.
 DIGEST_FILE="${HOMEBOY_FAILURE_DIGEST_FILE:-}"
 SECTION_TITLE="$(derive_section_title)"
-build_section_body
-if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-  { printf '%s\n' "${SECTION_BODY}"; build_tooling_footer; } >> "${GITHUB_STEP_SUMMARY}"
+if [ -s "${RECONCILIATION_REPORT}" ]; then
+  SECTION_BODY="$(<"${RECONCILIATION_REPORT}")"
+else
+  build_section_body
+  if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+    { printf '%s\n' "${SECTION_BODY}"; build_tooling_footer; } >> "${GITHUB_STEP_SUMMARY}"
+  fi
 fi
-export OUTPUT_DIR
-python3 "${GITHUB_ACTION_PATH}/scripts/pr/comment/new-findings.py"
+if [ -n "${OUTPUT_DIR}" ]; then
+  export OUTPUT_DIR
+  python3 "${GITHUB_ACTION_PATH}/scripts/pr/comment/new-findings.py"
+fi
 COMMENT_MODE="${PR_COMMENT_INPUT:-on-new-failures}"
 case "${COMMENT_MODE}" in
   off|false) echo "Skipping PR comment — comments disabled"; exit 0 ;;
@@ -81,12 +88,16 @@ fi
 # rendered pseudo-section.
 SECTION_ORDER="lint,build,test,bench"
 
-if printf '%s' "${RESULTS}" | jq -e 'length > 0 and all(.[]; . == "inconclusive")' >/dev/null; then
+if [ ! -s "${RECONCILIATION_REPORT}" ] && printf '%s' "${RESULTS}" | jq -e 'length > 0 and all(.[]; . == "inconclusive")' >/dev/null; then
   echo "Skipping PR comment — inconclusive differential result"
   exit 0
 fi
 
-if [ "${COMMENT_MODE}" != "always" ] && [ "${COMMENT_MODE}" != "true" ]; then
+if [ -s "${RECONCILIATION_REPORT}" ]; then
+  if [ -n "${OUTPUT_DIR}" ] && [ -s "${OUTPUT_DIR}/new-failures.md" ]; then
+    SECTION_BODY+=$'\n\n'"$(<"${OUTPUT_DIR}/new-failures.md")"
+  fi
+elif [ "${COMMENT_MODE}" != "always" ] && [ "${COMMENT_MODE}" != "true" ]; then
   SECTION_BODY="$(<"${OUTPUT_DIR}/new-failures.md")"
   if [ -z "${SECTION_BODY}" ]; then
     # Never create a green comment. Replace only this invocation's existing

@@ -37,11 +37,19 @@ feedback.
 
 For pull requests with `differential-gating: 'true'`, the reusable workflow
 materializes one candidate Homeboy binary, then runs candidate and base phases
-in separate jobs. A final reconciliation check is the only pass/fail decision:
+in separate jobs. The final reconciliation check owns differential attribution:
 it accepts only artifacts bound to the repository, candidate SHA, base SHA,
 command, component, action revision, CLI revision, and phase identity. Missing
-or mismatched evidence fails closed. This DAG behavior is specific to the
-reusable workflow; direct composite-action callers keep the combined behavior.
+or mismatched evidence fails closed. A candidate timeout or execution error
+fails the candidate job after evidence upload; comparable findings still defer
+to the differential verdict. Direct composite-action callers keep the combined
+behavior.
+
+Failed PR reconciliation prints an exact `homeboy review ci triage` command
+and, when evidence is available, an exact `homeboy runs import --from-gh-actions`
+command for the selected artifact, including on reruns that reuse an earlier
+attempt's artifact. The job summary and enabled PR comment link back to the
+failed job.
 
 For unsharded changed-scope Rust Test failures with valid per-test sidecars,
 the baseline enumerates the base inventory without executing it, then replays
