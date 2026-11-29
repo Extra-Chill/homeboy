@@ -5796,7 +5796,7 @@ fn retryable_pre_provider_cook(cook_id: &str, max_attempts: u32) -> CookRequest 
 }
 
 #[test]
-fn control_plane_recover_retries_pre_execution_failure() {
+fn cook_feedback_and_pre_execution_failure_recovery_queue_a_retry() {
     use homeboy_control_plane_contract::*;
     use std::time::{Duration, Instant};
 
@@ -5807,7 +5807,24 @@ fn control_plane_recover_retries_pre_execution_failure() {
         let bin = tempfile::tempdir().unwrap();
         homeboy_test_support::write_executable(
             &bin.path().join("gh"),
-            "#!/bin/sh\nprintf '%s\\n' '{\"state\":\"OPEN\"}'\n",
+            r#"#!/bin/sh
+case "$1 $2" in
+  '--version '|'auth status') exit 0 ;;
+  'repo view') echo '{"nameWithOwner":"example/fixture"}' ;;
+  'pr view')
+    case "$*" in
+      *'--json state') echo '{"state":"OPEN"}' ;;
+      *)
+        head=$(git ls-remote origin refs/heads/candidate | cut -f1)
+        printf '{"number":1,"title":"Existing PR","body":"","state":"OPEN","url":"https://github.com/example/fixture/pull/1","baseRefName":"main","headRefName":"candidate","headRefOid":"%s","headRepository":{"name":"fixture"},"headRepositoryOwner":{"login":"example"}}\n' "$head" ;;
+    esac ;;
+  'pr list') echo '[{"number":1,"title":"Existing PR","state":"OPEN","url":"https://github.com/example/fixture/pull/1","baseRefName":"main","headRefName":"candidate"}]' ;;
+  'api -X')
+    [ "$3 $4" = 'PATCH repos/example/fixture/pulls/1' ] || exit 1
+    echo '{"html_url":"https://github.com/example/fixture/pull/1"}' ;;
+  *) printf 'unexpected gh call: %s\n' "$*" >&2; exit 1 ;;
+esac
+"#,
             0o755,
         )
         .unwrap();
@@ -5819,13 +5836,13 @@ fn control_plane_recover_retries_pre_execution_failure() {
             .env("PATH", paths)
             .args([
                 "--exact",
-                "agent_task_service::cook::tests::control_plane_recover_retries_pre_execution_failure",
+                "agent_task_service::cook::tests::cook_feedback_and_pre_execution_failure_recovery_queue_a_retry",
                 "--nocapture",
             ])
             .env(CHILD, "1")
             .spawn()
             .expect("start recovery test child");
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(90);
         while Instant::now() < deadline {
             if let Some(status) = child.try_wait().expect("poll recovery test child") {
                 assert!(status.success(), "recovery test child failed: {status}");
@@ -5835,7 +5852,7 @@ fn control_plane_recover_retries_pre_execution_failure() {
         }
         let _ = child.kill();
         child.wait().expect("reap recovery test child");
-        panic!("Recover → Retry did not return within 15 seconds");
+        panic!("Cook recovery fixture did not finish within 90 seconds");
     }
 
     homeboy_core::test_support::with_isolated_home(|_| {
@@ -5869,15 +5886,66 @@ fn control_plane_recover_retries_pre_execution_failure() {
         let record = test_lifecycle_store().read_record(successor).unwrap();
         assert_eq!(record.metadata["retry_of"], source.as_str());
     });
+    recover_published_cook_from_feedback();
+}
+
+fn recover_published_cook_from_feedback() {
+    use homeboy_control_plane_contract::*;
 
     homeboy_core::test_support::with_isolated_home(|_| {
         let cook_id = "cook-published-recover";
         let pr = "https://github.com/example/fixture/pull/1";
+        let issue = "https://github.com/example/fixture/issues/42";
         let mut options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
         let source = format!("{cook_id}-attempt-1");
         options.identity.initial_run_id = source.clone();
+        let (remote, primary, root, destination) = behind_explicit_cwd_destination();
+        let git = |path: &Path, args: &[&str]| git_output(path, args).unwrap();
+        std::fs::write(destination.join("published"), "original work\n").unwrap();
+        std::fs::write(
+            destination.join("homeboy.json"),
+            r#"{"id":"fixture","remote_url":"https://github.com/example/fixture.git"}"#,
+        )
+        .unwrap();
+        git(&destination, &["add", "published", "homeboy.json"]);
+        git(&destination, &["commit", "-m", "published work"]);
+        git(
+            &destination,
+            &["push", "origin", "HEAD:candidate", "HEAD:refs/pull/1/head"],
+        );
+        let head = git(&destination, &["rev-parse", "HEAD"]);
+        let origin = "https://github.com/example/fixture.git";
+        git(primary.path(), &["remote", "set-url", "origin", origin]);
+        git(
+            primary.path(),
+            &[
+                "config",
+                &format!("url.{}.insteadOf", remote.path().display()),
+                origin,
+            ],
+        );
+        let _capacity =
+            homeboy_core::observation::disk_budget::test_seam::ample_disk_capacity_for_test(
+                root.path(),
+            );
+        let _load = homeboy_core::test_support::EnvVarGuard::set(
+            homeboy_core::local_dispatch_admission::TEST_LOAD_AVERAGES_ENV,
+            "0,0,0",
+        );
+        options.provider_transport.attempt_dispatcher = None;
+        options.finalization.no_finalize = false;
+        options.finalization.tracker_note = false;
+        options.finalization.head = Some("candidate".into());
+        options.workspace.to_worktree = destination.display().to_string();
+        options.workspace.source_worktree_path = Some(destination.clone());
+        options.workspace.source_refs = vec![issue.into()];
+        options.gates.verify = vec!["test -f addressed".into()];
+        let task = &mut options.identity.initial_plan.tasks[0];
+        task.workspace.root = Some(destination.display().to_string());
+        task.workspace.task_url = Some(issue.into());
+        task.executor.model = Some("fixture-model".into());
         options.retry_policy.max_attempts = 2;
-        persist_initial_recipe(&options).unwrap();
+        let original = persist_initial_recipe(&options).unwrap();
         super::super::materialize_initial_cook_attempt(&options).unwrap();
         agent_task_lifecycle::rewrite_record_for_test(&source, |record| {
             record.set_state_for_test(homeboy_lifecycle_contract::RunExecutionState::Succeeded);
@@ -5887,14 +5955,15 @@ fn control_plane_recover_retries_pre_execution_failure() {
         agent_task_lifecycle::record_cook_finalization_in_store(
             &test_lifecycle_store(),
             &source,
-            serde_json::json!({"status": "review_ready", "pr_url": pr}),
+            serde_json::json!({"status": "draft_published", "pr_url": pr}),
         )
         .unwrap();
-        crate::agent_task_feedback::CookFeedbackStore::from_current_data_root()
-            .unwrap()
+        let feedback =
+            crate::agent_task_feedback::CookFeedbackStore::from_current_data_root().unwrap();
+        feedback
             .submit(
                 cook_id,
-                "candidate",
+                &head,
                 "reviewer",
                 "pr",
                 "Address findings",
@@ -5921,11 +5990,93 @@ fn control_plane_recover_retries_pre_execution_failure() {
         assert_ne!(successor, source);
         let recipe = super::super::load_recipe(cook_id).unwrap();
         assert_eq!(recipe.attempts[1].run_id, successor);
+        assert_eq!(recipe.source_refs, [issue]);
+        assert_eq!(recipe.finalization, original.finalization);
+        assert_eq!(recipe.gate_policy, original.gate_policy);
         assert_eq!(
-            recipe.attempts[1].plan.tasks[0].inputs["cook_loop"]["operator_feedback"],
-            true
+            recipe.attempts[0].plan.tasks[0]
+                .workspace
+                .task_url
+                .as_deref(),
+            Some(issue)
+        );
+        let replay = super::super::cook_attempt_request(
+            &recipe,
+            successor,
+            &super::super::CookAttemptTransport::Recorded(
+                options.provider_transport.attempt_dispatcher,
+            ),
+        )
+        .unwrap();
+        let task = &replay.identity.initial_plan.tasks[0];
+        assert_eq!(task.inputs["cook_loop"]["operator_feedback"], true);
+        assert_eq!(task.workspace.task_url.as_deref(), Some(pr));
+        let intent = current_intent(&test_lifecycle_store(), successor);
+        let code = crate::agent_task_service::execute_execution_step(
+            &intent.intent_id,
+            Arc::new(PublishedFeedbackExecutor(head.clone())),
+            |_| Ok(None),
+            &QueuedRunTransport,
+        )
+        .unwrap();
+        let record = test_lifecycle_store().read_record(successor).unwrap();
+        assert_eq!(code, 0, "{:#?}", record.metadata["cook_controller_failure"]);
+        let delivery = delivery_of(successor);
+        assert_eq!(delivery.gates.len(), 1);
+        assert_eq!(
+            delivery.gates[0].state,
+            crate::agent_task_gate::AgentTaskGateStatus::Succeeded
+        );
+        let publication = delivery
+            .publication
+            .as_ref()
+            .expect("successor publication");
+        assert_eq!(publication.pr_url.as_deref(), Some(pr));
+        let pushed = git(remote.path(), &["rev-parse", "refs/heads/candidate"]);
+        assert_ne!(pushed, head);
+        assert_eq!(publication.pushed_sha.as_deref(), Some(pushed.as_str()));
+        assert_eq!(
+            git(remote.path(), &["show", "candidate:addressed"]),
+            "feedback addressed"
+        );
+        assert_eq!(
+            git(remote.path(), &["show", "candidate:published"]),
+            "original work"
+        );
+        assert_eq!(
+            feedback.list(cook_id).unwrap()[0]
+                .consumed_by_attempt_id
+                .as_deref(),
+            Some(successor)
         );
     });
+}
+
+struct PublishedFeedbackExecutor(String);
+
+impl AgentTaskExecutorAdapter for PublishedFeedbackExecutor {
+    fn execute(
+        &self,
+        request: AgentTaskRequest,
+        _: crate::agent_task_scheduler::AgentTaskExecutionContext,
+    ) -> crate::agent_task::AgentTaskOutcome {
+        assert_eq!(
+            request.inputs["homeboy"]["cook_feedback"][0]["text"],
+            "Address findings"
+        );
+        let root = Path::new(request.workspace.root.as_deref().unwrap());
+        assert_eq!(git_output(root, &["rev-parse", "HEAD"]).unwrap(), self.0);
+        std::fs::write(root.join("addressed"), "feedback addressed\n").unwrap();
+        git_output(root, &["add", "addressed"]).unwrap();
+        git_output(root, &["commit", "-m", "Address findings"]).unwrap();
+        crate::agent_task::AgentTaskOutcome {
+            task_id: request.task_id,
+            status: crate::agent_task::AgentTaskOutcomeStatus::Succeeded,
+            outputs: test_review_form_outputs(),
+            metadata: serde_json::json!({"model": request.executor.model()}),
+            ..Default::default()
+        }
+    }
 }
 
 fn retryable_lab_pre_provider_cook(cook_id: &str, message: &str) -> CookRequest {

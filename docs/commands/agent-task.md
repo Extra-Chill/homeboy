@@ -1394,13 +1394,16 @@ evidence to the agent.
 
 `homeboy agent-task cook-feedback <cook> --file feedback.md` records operator
 findings and invokes recovery when a revision is admissible. For a terminal,
-published Cook with an open PR, this reserves another attempt in the same Cook,
-keeps its destination and publication recipe, and returns the recovery receipt.
+published Cook with an open PR, this reserves another attempt in the same Cook
+and returns the recovery receipt. The successor uses the PR URL from the
+publication receipt to rework the existing head, not the original issue's
+workspace route. It keeps the issue context, destination and publication recipe.
 The provider receives pending feedback at dispatch; normal gates and publication
 still apply. If feedback is already pending, `homeboy agent-task recover <cook>`
 returns the queued successor's run ID, or a refusal if it cannot reserve one.
-Exhausted budgets, closed or merged PRs, and GitHub state checks that fail or
-time out refuse feedback rather than silently storing unactionable work.
+Exhausted budgets, closed or merged PRs, receipts without a GitHub PR URL,
+and GitHub state checks that fail or time out refuse feedback rather than
+silently storing unactionable work.
 
 To verify this flow live, use a published Cook whose PR the operator has
 approved for the test. It must be open and the Cook must have attempt budget
