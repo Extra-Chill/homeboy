@@ -2,6 +2,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use homeboy::core::api_jobs::{Job, JobEvent, JobStatus};
+use homeboy::core::server::{RunnerPolicy, RunnerSettings};
 use homeboy::core::{EntityCrudOutput, EntityRows};
 use homeboy::runner::readonly_probe::ReadOnlyProbeDegradation;
 use homeboy::runner::runners::{
@@ -511,6 +512,28 @@ pub enum RunnerDisconnectStatus {
 
 pub type RunnerOutput = EntityCrudOutput<Runner, RunnerExtra>;
 
+#[derive(Debug, Serialize)]
+pub struct RunnerShowOutput {
+    pub variant: &'static str,
+    pub command: &'static str,
+    pub id: String,
+    pub entity: RunnerShowEntity,
+    pub environment_command: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RunnerShowEntity {
+    pub id: String,
+    pub kind: homeboy_runner_contract::RunnerKind,
+    pub server_id: Option<String>,
+    pub workspace_root: Option<String>,
+    #[serde(flatten)]
+    pub settings: RunnerSettings,
+    pub resources: std::collections::HashMap<String, Value>,
+    #[serde(skip_serializing_if = "RunnerPolicy::is_empty")]
+    pub policy: RunnerPolicy,
+}
+
 pub(super) const REDACTED_ENV_VALUE: &str = "[redacted]";
 
 #[derive(Debug, Serialize)]
@@ -518,6 +541,7 @@ pub(super) const REDACTED_ENV_VALUE: &str = "[redacted]";
 pub enum RunnerCommandOutput {
     List(Box<RunnerListOutput>),
     Registry(Box<RunnerOutput>),
+    Show(Box<RunnerShowOutput>),
     Doctor(Box<serde_json::Value>),
     /// `runner plan`: the runner daemon's own lifecycle plan (#15557).
     LifecyclePlan(Box<serde_json::Value>),
@@ -693,6 +717,8 @@ pub struct RunnerEnvOutput {
     pub source: String,
     pub values_redacted: bool,
     pub env: BTreeMap<String, String>,
+    /// Contributing layers, lowest precedence first, for each displayed key.
+    pub env_sources: BTreeMap<String, Vec<&'static str>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub secret_env: BTreeMap<String, RunnerSecretEnvReferenceOutput>,
     pub diagnostics: RunnerEnvDiagnostics,
@@ -713,6 +739,5 @@ pub struct RunnerSecretEnvReferenceOutput {
 pub struct RunnerEnvDiagnostics {
     pub server_shell_env: String,
     pub runner_job_env: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub selected_tool: Option<RunnerToolDiagnostics>,
+    pub precedence: &'static str,
 }

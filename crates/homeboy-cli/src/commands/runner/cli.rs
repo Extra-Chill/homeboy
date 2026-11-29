@@ -446,10 +446,13 @@ Replace or clear the whole environment map:
         /// Runner ID
         id: String,
     },
-    /// Show the effective environment injected into runner jobs
+    /// Show runner job environment defaults without resolving secret values
     Env {
         /// Runner ID
         id: String,
+        /// Show only this environment variable (repeatable)
+        #[arg(long = "key", value_name = "NAME")]
+        keys: Vec<String>,
     },
     /// Evaluate runner workspace lifecycle and finalization readiness without mutating state
     Lifecycle {
