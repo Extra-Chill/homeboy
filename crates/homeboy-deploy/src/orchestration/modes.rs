@@ -200,7 +200,102 @@ pub(super) fn extension_skipped_results(
         .collect()
 }
 
-/// Dry-run mode: return planned results without building or deploying.
+/// Report a candidate that was already prepared for exact-ref content comparison.
+pub(super) fn outdated_preview_result(
+    prepared: &crate::execution::PreparedComponentDeploy,
+    project: &Project,
+    base_path: &str,
+    identity: Option<&super::super::orchestration_ref_checkout::ExactRefIdentity>,
+    selection_reason: Option<&str>,
+) -> Result<ComponentDeployResult> {
+    let component = &prepared.component;
+    let mut result = ComponentDeployResult::new_for_project(component, project, base_path)
+        .with_status(if selection_reason.is_some() {
+            "planned"
+        } else {
+            "current"
+        })
+        .with_versions(
+            prepared.local_version.clone(),
+            prepared.remote_version.clone(),
+        )
+        .with_source_identity(component, prepared.config.head)
+        .with_artifact_path(None);
+    if let Some(identity) = identity {
+        result = result
+            .with_deployed_ref(identity.requested_ref.clone())
+            .with_exact_ref_identity(
+                &identity.requested_ref,
+                &identity.resolved_sha,
+                &identity.source,
+                &identity.resolution_mode,
+            );
+    }
+    result.warnings.push(format!(
+        "outdated selection: {}",
+        selection_reason.unwrap_or("remote version and recorded content match")
+    ));
+    if let Some(source) = prepared.artifact_source {
+        result = result.with_artifact_source(source);
+    }
+    if crate::route::resolve(project, &component.id, &prepared.config)
+        == crate::route::DeployTarget::Server
+    {
+        result.warnings.push(
+            crate::route::server_route_disclosure(component, project, &prepared.config)
+                .unwrap_or_else(|| {
+                    "deployment route: standard (no project deployment provider target selected)"
+                        .to_string()
+                }),
+        );
+    }
+    if let Some(path) = prepared.artifact_path.as_deref() {
+        let digest = match &prepared.payload_sha256 {
+            Some(digest) => digest.clone(),
+            None => crate::sha256_file(path)?,
+        };
+        let root = homeboy_core::extension::build::cache::directory()
+            .ok_or_else(|| Error::internal_io("Build cache directory is unavailable", None))?;
+        let exported = export_preview_package(&root, path, &digest)?;
+        result.artifact_path = Some(exported.display().to_string());
+        result.content_key = Some(prepared.build_key.clone().unwrap_or(digest));
+    }
+    Ok(result)
+}
+
+/// Keep a named, byte-addressed copy independent of both the source checkout
+/// and the run-scoped prepared payload. Publish atomically for concurrent runs.
+fn export_preview_package(
+    cache_root: &std::path::Path,
+    source: &std::path::Path,
+    digest: &str,
+) -> Result<std::path::PathBuf> {
+    let directory = cache_root.join("deploy-preview").join(digest);
+    let io_error = |error| {
+        Error::internal_io(
+            format!("Could not export deploy preview package: {error}"),
+            Some(directory.display().to_string()),
+        )
+    };
+    let filename = source.file_name().ok_or_else(|| {
+        Error::internal_io(
+            "Prepared package has no filename",
+            Some(source.display().to_string()),
+        )
+    })?;
+    std::fs::create_dir_all(&directory).map_err(io_error)?;
+    let destination = directory.join(filename);
+    if !crate::sha256_file(&destination).is_ok_and(|existing| existing == digest) {
+        let temporary = tempfile::NamedTempFile::new_in(&directory).map_err(io_error)?;
+        std::fs::copy(source, temporary.path()).map_err(io_error)?;
+        temporary
+            .persist(&destination)
+            .map_err(|error| io_error(error.error))?;
+    }
+    destination.canonicalize().map_err(io_error)
+}
+
+/// Plan-only dry-run mode: return planned results without building or deploying.
 pub(super) fn run_dry_run_mode(
     components: &[Component],
     local_versions: &HashMap<String, String>,

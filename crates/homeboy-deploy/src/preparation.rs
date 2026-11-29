@@ -240,6 +240,8 @@ impl From<&DeployConfig> for PreparationConfig {
 pub(crate) struct PreparedComponentPayload {
     pub(crate) artifact: PreparedDeployArtifact,
     pub(crate) build_timing: Option<PhaseSpan>,
+    /// Cache key recorded by the build before it modified the source tree.
+    pub(crate) build_key: Option<String>,
     /// Whether preparing this payload ran a fresh build in this lifecycle.
     pub(crate) build_ran: bool,
     _release_artifact: Option<ReleaseArtifactLease>,
@@ -396,6 +398,7 @@ fn prepare_payload(
         return Ok(PreparedComponentPayload {
             artifact,
             build_timing: None,
+            build_key: None,
             build_ran: false,
             _release_artifact: None,
             _exact_ref_checkout: None,
@@ -449,6 +452,7 @@ fn prepare_payload(
     };
     let mut generated_source_artifact = None;
     let mut build_timing = None;
+    let mut build_key = None;
     let mut build_ran = false;
     if release_artifact.is_none() && !request.config.skip_build {
         let standalone;
@@ -461,6 +465,7 @@ fn prepare_payload(
             &standalone
         };
         build_timing = output.phase_timing.clone();
+        build_key = output.key.clone();
         build_ran = output.status == "built";
     }
     // Resolve the local build artifact only when there is no reusable release
@@ -554,6 +559,7 @@ fn prepare_payload(
     Ok(PreparedComponentPayload {
         artifact,
         build_timing,
+        build_key,
         build_ran,
         _release_artifact: release_artifact,
         _exact_ref_checkout: checkout,

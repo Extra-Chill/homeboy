@@ -240,13 +240,27 @@ fn monorepo_outdated_ref_and_receipt_check() {
         ],
     );
     let preview = read_result();
-    assert_eq!(
-        preview["data"]["results"].as_array().unwrap().len(),
-        1,
+    // Every component is reported; only the changed one is planned.
+    let statuses: Vec<_> = preview["data"]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row["id"].as_str().unwrap(), row["status"].as_str().unwrap()))
+        .collect();
+    assert_eq!(statuses.len(), 2, "{preview}");
+    assert!(statuses.contains(&("alpha", "planned")), "{preview}");
+    assert!(
+        statuses.iter().any(|(_, status)| *status == "current"),
         "{preview}"
     );
+    let planned = preview["data"]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "alpha")
+        .unwrap();
     assert!(
-        preview["data"]["results"][0]["warnings"]
+        planned["warnings"]
             .as_array()
             .unwrap()
             .iter()
