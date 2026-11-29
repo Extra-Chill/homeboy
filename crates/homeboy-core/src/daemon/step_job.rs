@@ -877,6 +877,10 @@ impl ControllerJobDriver for StepJobDriver {
             .filter(|run_id| !run_id.trim().is_empty())
     }
 
+    fn allows_terminal_linked_run(&self, request: &Value) -> bool {
+        StepJobRequest::parse(request).is_ok_and(|request| request.allows_terminal_linked_run)
+    }
+
     fn execution_owner(
         &self,
         request: &Value,
@@ -2905,6 +2909,94 @@ mod tests {
                 crate::api_jobs::JobStatus::Succeeded
             );
             assert!(marker.exists());
+        });
+    }
+
+    /// #19380: a `recover --regate` step targets a terminal attempt by design.
+    /// While it waits in `pending_resource_admission`, the daemon's
+    /// `terminal_jobs` maintenance pass must not retire it from that run's
+    /// terminal state; it stays queued until admitted, and then runs.
+    #[test]
+    fn queued_recovery_step_survives_terminal_linked_maintenance_pass() {
+        with_isolated_home(|home| {
+            let pressure = crate::test_support::EnvVarGuard::set(
+                crate::runner_pressure::SAMPLE_ENV,
+                r#"{"memory":9000}"#,
+            );
+            let fixtures = crate::test_support::AgentTaskTerminalRunFixtures::install();
+            let run_id = format!("run-regate-{}", uuid::Uuid::new_v4());
+            fixtures.terminal_run(&run_id, crate::api_jobs::JobStatus::Succeeded);
+            let marker = home.path().join("regated");
+            let mut request = request(
+                &format!("touch {}", marker.display()),
+                EnvMaterializationPlan::default(),
+            );
+            request.terminal_consumer = "agent-task.execution-step".into();
+            request.linked_durable_run_id = Some(run_id.clone());
+            request.allows_terminal_linked_run = true;
+            let harness = step_harness(&request, home.path());
+            harness.start_via_controller_boundary().unwrap();
+            let job_id = harness.job().unwrap().id;
+            assert_eq!(
+                harness.store().pending_admission_report(job_id).unwrap()
+                    ["pending_admission_reason"],
+                "pressure"
+            );
+
+            for _ in 0..3 {
+                let retired = harness
+                    .store()
+                    .reconcile_terminal_linked_daemon_jobs()
+                    .unwrap();
+                assert!(!retired.contains(&job_id), "regate step was retired");
+            }
+            let job = harness.job().unwrap();
+            assert_eq!(job.status, crate::api_jobs::JobStatus::Queued);
+            assert!(!marker.exists());
+
+            drop(pressure);
+            let _clear =
+                crate::test_support::EnvVarGuard::set(crate::runner_pressure::SAMPLE_ENV, "{}");
+            harness.store().reconcile_direct_admissions().unwrap();
+            assert_eq!(
+                harness.wait_until_terminal().unwrap().status,
+                crate::api_jobs::JobStatus::Succeeded
+            );
+            assert!(marker.exists(), "admitted regate step ran its child");
+            fixtures.remove(&run_id);
+        });
+    }
+
+    /// Ordinary step work linked to a terminal run is still retired while
+    /// queued; only intentional recovery is exempt (#19380).
+    #[test]
+    fn queued_ordinary_step_is_retired_by_terminal_linked_run() {
+        with_isolated_home(|home| {
+            let _pressure = crate::test_support::EnvVarGuard::set(
+                crate::runner_pressure::SAMPLE_ENV,
+                r#"{"memory":9000}"#,
+            );
+            let fixtures = crate::test_support::AgentTaskTerminalRunFixtures::install();
+            let run_id = format!("run-stale-{}", uuid::Uuid::new_v4());
+            fixtures.terminal_run(&run_id, crate::api_jobs::JobStatus::Succeeded);
+            let mut request = request("true", EnvMaterializationPlan::default());
+            request.terminal_consumer = "agent-task.execution-step".into();
+            request.linked_durable_run_id = Some(run_id.clone());
+            let harness = step_harness(&request, home.path());
+            harness.start_via_controller_boundary().unwrap();
+            let job_id = harness.job().unwrap().id;
+            assert_eq!(
+                harness.job().unwrap().status,
+                crate::api_jobs::JobStatus::Queued
+            );
+            assert_eq!(
+                harness
+                    .store()
+                    .reconcile_terminal_linked_daemon_jobs()
+                    .unwrap(),
+                vec![job_id]
+            );
+            fixtures.remove(&run_id);
         });
     }
 
