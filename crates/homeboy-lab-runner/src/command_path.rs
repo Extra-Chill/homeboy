@@ -15,16 +15,26 @@ pub(crate) fn normalize_runner_command_env(env: &mut HashMap<String, String>) {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct RunnerPathNormalization {
+    pub(crate) local_tool_path: bool,
+    pub(crate) homeboy_path_prefix: bool,
+    pub(crate) homeboy_command_default: bool,
+}
+
 pub(crate) fn normalize_runner_command_env_for_homeboy_path(
     env: &mut HashMap<String, String>,
     homeboy_path: Option<&str>,
-) {
+) -> RunnerPathNormalization {
+    let has_configured_path = env.contains_key("PATH");
     normalize_runner_command_env(env);
-
-    if let Some(parent) = absolute_homeboy_parent(homeboy_path) {
-        prepend_path_entry(env, parent);
+    let local_tool_path = !has_configured_path && env.contains_key("PATH");
+    RunnerPathNormalization {
+        local_tool_path,
+        homeboy_path_prefix: absolute_homeboy_parent(homeboy_path)
+            .is_some_and(|parent| prepend_path_entry(env, parent)),
+        homeboy_command_default: set_homeboy_command_selection(env, homeboy_path),
     }
-    set_homeboy_command_selection(env, homeboy_path);
 }
 
 /// Record the configured control binary without any controller-side `PATH`
@@ -35,18 +45,22 @@ pub(crate) fn normalize_runner_command_env_for_homeboy_path(
 pub(crate) fn set_homeboy_command_selection(
     env: &mut HashMap<String, String>,
     homeboy_path: Option<&str>,
-) {
+) -> bool {
     let Some(homeboy_path) = homeboy_path else {
-        return;
+        return false;
     };
     let homeboy_path = Path::new(homeboy_path);
     if !homeboy_path.is_absolute() {
-        return;
+        return false;
     }
     // A durable runner job can pin its command binary. Configuration selects
     // the daemon control binary only when the job did not make that selection.
-    env.entry("HOMEBOY_COMMAND".to_string())
-        .or_insert_with(|| homeboy_path.display().to_string());
+    if let std::collections::hash_map::Entry::Vacant(entry) = env.entry("HOMEBOY_COMMAND".into()) {
+        entry.insert(homeboy_path.display().to_string());
+        true
+    } else {
+        false
+    }
 }
 
 /// Select the daemon's own binary as a direct daemon child's Homeboy.
@@ -104,16 +118,17 @@ fn absolute_homeboy_parent(homeboy_path: Option<&str>) -> Option<&str> {
     homeboy_path.parent()?.to_str()
 }
 
-fn prepend_path_entry(env: &mut HashMap<String, String>, entry: &str) {
+fn prepend_path_entry(env: &mut HashMap<String, String>, entry: &str) -> bool {
     let path = env.entry("PATH".to_string()).or_default();
     if path.split(':').any(|part| part == entry) {
-        return;
+        return false;
     }
     if path.is_empty() {
         path.push_str(entry);
     } else {
         *path = format!("{entry}:{path}");
     }
+    true
 }
 
 /// Explicit path-translation preflight for a remote dispatch argv.

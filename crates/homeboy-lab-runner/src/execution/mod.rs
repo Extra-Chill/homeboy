@@ -135,7 +135,7 @@ pub(crate) use process::{
 };
 #[cfg(test)]
 pub(crate) use secrets::runner_exec_secret_env_names;
-pub(crate) use secrets::runner_exec_secret_env_plan;
+pub(crate) use secrets::{declared_runtime_provider_secret_env, runner_exec_secret_env_plan};
 
 mod queue_wait;
 mod request;

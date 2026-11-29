@@ -88,7 +88,9 @@ pub fn run(args: RunnerArgs) -> CmdResult<RunnerCommandOutput> {
         )),
         RunnerCommand::List { full } => list(full)
             .map(|(output, exit_code)| (RunnerCommandOutput::List(Box::new(output)), exit_code)),
-        RunnerCommand::Show { id } => map_registry(show(&id)),
+        RunnerCommand::Show { id } => {
+            show(&id).map(|(output, code)| (RunnerCommandOutput::Show(Box::new(output)), code))
+        }
         RunnerCommand::Set { args } => map_registry(set(args)),
         RunnerCommand::Trust {
             runner_id,
@@ -334,10 +336,20 @@ pub fn run(args: RunnerArgs) -> CmdResult<RunnerCommandOutput> {
                 &id,
                 &serde_json::json!({"quiet_below": quiet_below, "window": window, "wait_timeout": wait_timeout, "reason": reason, "release": release}),
             )?;
-            let (mut output, code) = super::registry::show(&id)?;
-            output.command = "runner.reserve".into();
-            output.extra.inventory = Some(value);
-            map_registry(Ok((output, code)))
+            let entity = runner::load(&id)?;
+            map_registry(Ok((
+                RunnerOutput {
+                    command: "runner.reserve".into(),
+                    id: Some(entity.id.clone()),
+                    entity: Some(entity),
+                    extra: super::types::RunnerExtra {
+                        inventory: Some(value),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                0,
+            )))
         }
         RunnerCommand::Exec(args) => map_execution(execute(args.into())),
         RunnerCommand::RecipeProviders => Ok((
@@ -374,7 +386,7 @@ pub fn run(args: RunnerArgs) -> CmdResult<RunnerCommandOutput> {
                 0,
             ))
         }
-        RunnerCommand::Env { id } => map_env(env_mod::env(&id)),
+        RunnerCommand::Env { id, keys } => map_env(env_mod::env(&id, &keys)),
         RunnerCommand::Lifecycle {
             runner_id,
             workspace,
@@ -688,7 +700,6 @@ fn runner_variant_from_command(command: &str) -> &'static str {
         "runner.add" => "add",
         "runner.enable" => "enable",
         "runner.list" => "list",
-        "runner.show" => "show",
         "runner.set" => "set",
         "runner.trust" => "trust",
         "runner.pair" => "pair",

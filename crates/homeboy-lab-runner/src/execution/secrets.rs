@@ -121,7 +121,7 @@ pub(crate) fn runner_exec_secret_env_plan(
             command,
         ));
     }
-    names.extend(declared_runtime_provider_secret_env(env));
+    names.extend(declared_runtime_provider_secret_env(env).map(str::to_string));
     let mut plan = SecretEnvPlan::from_secret_env_names(names);
     plan.allow_inherited_env_names([RUNTIME_SECRET_ENV_ALLOWLIST_ENV.to_string()]);
     if let Some(base_plan) = base_plan {
@@ -131,12 +131,12 @@ pub(crate) fn runner_exec_secret_env_plan(
 }
 
 /// Runtime/extension-declared secret env names for a hosted agent run.
-fn declared_runtime_provider_secret_env(env: &HashMap<String, String>) -> Vec<String> {
+pub(crate) fn declared_runtime_provider_secret_env(
+    env: &HashMap<String, String>,
+) -> impl Iterator<Item = &str> {
     env.get(RUNTIME_SECRET_ENV_ALLOWLIST_ENV)
         .into_iter()
         .flat_map(|value| value.split(','))
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .collect()
 }

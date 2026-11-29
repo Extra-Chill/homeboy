@@ -626,6 +626,18 @@ pub struct Runner {
     pub policy: RunnerPolicy,
 }
 
+impl Runner {
+    /// Names explicitly marked secret by this runner's configuration, without
+    /// resolving any reference or reading the runner host's environment.
+    pub fn configured_secret_env_names(&self) -> std::collections::HashSet<&str> {
+        self.secret_env
+            .keys()
+            .map(String::as_str)
+            .chain(execution::declared_runtime_provider_secret_env(&self.env))
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RunnerSpec {
     pub workspace_root: Option<String>,
@@ -698,21 +710,65 @@ impl RunnerSpec {
     }
 
     pub fn effective_env(&self) -> HashMap<String, String> {
+        self.normalized_env().0
+    }
+
+    /// Runner-wide baseline and its contributing layers, in precedence order
+    /// for each key. This does not resolve references or inspect a live job.
+    pub fn effective_env_with_sources(&self) -> HashMap<String, (String, Vec<&'static str>)> {
+        let (env, normalization) = self.normalized_env();
+        env.into_iter()
+            .map(|(key, value)| {
+                let mut sources = Vec::new();
+                if self.env.contains_key(&key) {
+                    sources.push("runner.env");
+                }
+                match key.as_str() {
+                    "PATH" => {
+                        if normalization.local_tool_path {
+                            sources.push("local_tool_path");
+                        }
+                        if normalization.homeboy_path_prefix {
+                            sources.push("runner.homeboy_path");
+                        }
+                    }
+                    "HOMEBOY_COMMAND" if normalization.homeboy_command_default => {
+                        sources.push("runner.homeboy_path");
+                    }
+                    _ => {}
+                }
+                (key, (value, sources))
+            })
+            .collect()
+    }
+
+    fn normalized_env(
+        &self,
+    ) -> (
+        HashMap<String, String>,
+        command_path::RunnerPathNormalization,
+    ) {
         let mut env = self.env.clone();
-        if self.kind == RunnerKind::Local {
+        let normalization = if self.kind == RunnerKind::Local {
             normalize_runner_command_env_for_homeboy_path(
                 &mut env,
                 self.settings.homeboy_path.as_deref(),
-            );
+            )
         } else {
             // A non-local runner executes on its own host. A controller-derived
             // `PATH` would leak controller-home entries into every remote job
             // and accumulate a `_homeboy_binaries` slot per refresh (#15158).
             // The runner computes `PATH` from its own environment at dispatch
             // time, so only the control-binary selection is effective here.
-            set_homeboy_command_selection(&mut env, self.settings.homeboy_path.as_deref());
-        }
-        env
+            command_path::RunnerPathNormalization {
+                homeboy_command_default: set_homeboy_command_selection(
+                    &mut env,
+                    self.settings.homeboy_path.as_deref(),
+                ),
+                ..Default::default()
+            }
+        };
+        (env, normalization)
     }
 }
 
