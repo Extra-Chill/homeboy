@@ -80,6 +80,46 @@ pub(crate) struct ExecutionCustody {
     pub supervisor: Option<ExecutionSupervisor>,
 }
 
+/// Whether the policy-selected Lab runner accepted a Cook before provisioning.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LabPreacceptanceState {
+    Ready,
+    Failed,
+}
+
+/// Why a refused Lab preacceptance continued the same attempt elsewhere.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LabPreacceptanceFallbackReason {
+    LabPreacceptanceFailed,
+}
+
+/// The placement a refused preacceptance continued with, before any provider
+/// execution was consumed.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LabPreacceptanceFallback {
+    pub effective: homeboy_lab_contract::EffectiveExecutionPlacement,
+    pub reason: LabPreacceptanceFallbackReason,
+    pub provider_executions_consumed: u64,
+}
+
+/// Durable receipt of the Cook's Lab preacceptance probe for one attempt.
+/// Written only by [`AgentTaskLifecycleStore::record_lab_preacceptance`].
+///
+/// [`AgentTaskLifecycleStore::record_lab_preacceptance`]: super::AgentTaskLifecycleStore::record_lab_preacceptance
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LabPreacceptanceReceipt {
+    pub state: LabPreacceptanceState,
+    pub decision: homeboy_lab_contract::ExecutionPlacementDecision,
+    pub runner_id: String,
+    pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<LabPreacceptanceFallback>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ExecutionStepProcess {
     pub intent_id: String,
@@ -240,6 +280,10 @@ pub struct AgentTaskRunRecord {
     execution_custody: Option<ExecutionCustody>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     detached_handoff: Option<DetachedHandoff>,
+    /// Cook-owned Lab preacceptance receipt; changes only through
+    /// [`AgentTaskRunRecord::lab_preacceptance_mut`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lab_preacceptance: Option<LabPreacceptanceReceipt>,
     /// Controller-owned progress for an externally prepared candidate being
     /// verified against this durable cook run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -642,6 +686,7 @@ pub(crate) const CONTROLLER_PRE_PROVIDER_PHASES: &[&str] = &[
     "durable_identity",
     "destination_resolution",
     "destination_provisioning",
+    "lab_preacceptance",
     "workspace_provider_canonicalization",
     "prior_attempt_candidate_preservation",
     "workspace_base_preflight",
@@ -699,6 +744,7 @@ impl AgentTaskRunRecord {
             lab_handoff: None,
             execution_custody: None,
             detached_handoff: None,
+            lab_preacceptance: None,
             candidate_adoption: None,
             landing_events: Vec::new(),
             adoption_run_id: None,
@@ -1004,6 +1050,15 @@ impl AgentTaskRunRecord {
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_detached_handoff_for_test(&mut self, handoff: Option<DetachedHandoff>) {
         self.set_detached_handoff(handoff);
+    }
+
+    pub fn lab_preacceptance(&self) -> Option<&LabPreacceptanceReceipt> {
+        self.lab_preacceptance.as_ref()
+    }
+
+    /// Prepare the Lab preacceptance receipt for a typed lifecycle transition.
+    pub(crate) fn lab_preacceptance_mut(&mut self) -> &mut Option<LabPreacceptanceReceipt> {
+        &mut self.lab_preacceptance
     }
 
     pub(crate) fn execution_custody(&self) -> Option<&ExecutionCustody> {

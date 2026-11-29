@@ -1269,6 +1269,8 @@ mod tests {
             runtime_generation: "test".to_string(),
             sensitive_mappings: Vec::new(),
             harvest_context: Default::default(),
+            defaulted_gate_runner: false,
+            preacceptance_fallback: None,
         }
     }
 

@@ -337,7 +337,6 @@ pub(crate) fn route_after_parse_with_provenance(
         cli,
         &normalized_args,
         output_file,
-        provenance,
         &preflight,
         lab_command,
         run_handoff,
@@ -349,7 +348,6 @@ fn dispatch_materialized_lab_command(
     cli: &Cli,
     normalized_args: &[String],
     output_file: Option<&str>,
-    provenance: Option<&crate::cli_surface::CommandArgumentProvenance>,
     preflight: &homeboy::core::parsed_command_preflight::ParsedCommandPreflightResult,
     lab_command: Option<runners::LabOffloadCommand>,
     run_handoff: Option<AgentTaskRunHandoff>,
@@ -380,13 +378,6 @@ fn dispatch_materialized_lab_command(
     } else {
         lab_command
     };
-    let cook_plan = if lab_command.is_some() && route_runner_id.is_some() {
-        materialize_agent_task_cook_plan(cli, provenance)?
-    } else {
-        None
-    };
-    let normalized_args =
-        inject_agent_task_cook_attempt_plan(&normalized_args, cook_plan.as_ref())?;
     let read_only_polling = cli
         .command
         .portability_contract()
@@ -397,8 +388,7 @@ fn dispatch_materialized_lab_command(
         && route_runner_id.is_some()
         && detach_after_handoff
         && run_handoff.is_none()
-        && retry_handoff.is_none()
-        && cook_plan.is_none();
+        && retry_handoff.is_none();
     let observer = lab_dispatch_observer(cli, &normalized_args, route_runner_id);
 
     let capture_mutation_patch = cli.command.lab_offload_captures_mutation_patch();
@@ -436,18 +426,10 @@ fn dispatch_materialized_lab_command(
         .unwrap_or_else(|| authoritative_lab_source_path(routed_args))?;
     let job_overrides = lab_job_overrides(cli)?;
 
-    // Cook materializes its provider task before routing. Bind that stable task
-    // identity into the initial decision so the first Lab attempt is not an
-    // artificial replacement of a generic command-level decision.
-    let placement_task = cook_plan
-        .as_ref()
-        .and_then(|plan| plan.tasks.first())
-        .map(|task| task.task_id.as_str())
-        .unwrap_or("command");
     let placement_decision = preflight
         .placement
         .finalize(materialized_placement_identity(
-            placement_task,
+            "command",
             Some(&routing_source_path),
         ));
     let generic_detached_handoff = needs_generic_detached_handoff
@@ -477,12 +459,7 @@ fn dispatch_materialized_lab_command(
     let durable_plan = run_handoff
         .as_ref()
         .map(|handoff| &handoff.plan)
-        .or_else(|| {
-            retry_handoff
-                .as_ref()
-                .map(|handoff| &handoff.plan)
-                .or(cook_plan.as_ref())
-        })
+        .or_else(|| retry_handoff.as_ref().map(|handoff| &handoff.plan))
         .or_else(|| {
             generic_detached_handoff
                 .as_ref()
@@ -2505,12 +2482,9 @@ pub(crate) fn execute_admitted_cook_arguments(
     argv: Vec<String>,
     runner: Option<String>,
 ) -> homeboy::core::Result<(serde_json::Value, i32)> {
-    let mut cli = Cli::try_parse_from(&argv).map_err(|error| {
+    let cli = Cli::try_parse_from(&argv).map_err(|error| {
         Error::validation_invalid_argument("execution_intent.argv", error.to_string(), None, None)
     })?;
-    if runner.is_some() {
-        cli.runner = runner;
-    }
     let Commands::AgentTask(crate::commands::agent_task::AgentTaskArgs {
         command: crate::commands::agent_task::AgentTaskCommand::Cook(cook),
     }) = &cli.command
@@ -2522,7 +2496,8 @@ pub(crate) fn execute_admitted_cook_arguments(
             None,
         ));
     };
-    if cli.placement != homeboy::cli_surface::Placement::Local {
+    let selected_runner = if cli.placement != homeboy::cli_surface::Placement::Local {
+        let runner_ref = cli.runner.as_deref().or(runner.as_deref());
         let required = cook
             .dispatch
             .required_capabilities
@@ -2530,17 +2505,19 @@ pub(crate) fn execute_admitted_cook_arguments(
             .map(String::as_str)
             .collect();
         let selection = crate::cli_runtime::select_unmaterialized_cook_runner(
-            cli.runner.as_deref(),
-            &required,
+            runner_ref, &required,
         )?
         .map_err(|reason| {
-            unmaterialized_selection_refusal(reason, cli.runner.clone(), || {
+            unmaterialized_selection_refusal(reason, runner_ref.map(str::to_owned), || {
                 homeboy::runner::lab_runner_wait_target().ok().flatten()
             })
         })?;
-        cli.runner = Some(selection);
-    }
-    let preflight = crate::cli_runtime::execution_step_cook_preflight(&cli, &argv)?;
+        Some(selection)
+    } else {
+        None
+    };
+    let preflight =
+        crate::cli_runtime::execution_step_cook_preflight(&cli, &argv, selected_runner.as_deref())?;
     // The Cook report is returned with its exit code so the execution step can
     // publish the report's declared failure as its own cause (#19411).
     if let Some(reported) = run_split_placement_cook_with_runtime(
@@ -2599,7 +2576,7 @@ impl crate::agents::agent_task_service::ExecutionStepTransport for CliExecutionS
                 retry_plan_primary_workspace(plan)?;
             }
             let (cli, argv) = execution_step_run_arguments(record, intent)?;
-            crate::cli_runtime::execution_step_cook_preflight(&cli, &argv)?;
+            crate::cli_runtime::execution_step_cook_preflight(&cli, &argv, None)?;
         }
         Ok(())
     }
@@ -2614,12 +2591,11 @@ impl crate::agents::agent_task_service::ExecutionStepTransport for CliExecutionS
             return Ok(None);
         }
         let (cli, argv) = execution_step_run_arguments(record, intent)?;
-        let preflight = crate::cli_runtime::execution_step_cook_preflight(&cli, &argv)?;
+        let preflight = crate::cli_runtime::execution_step_cook_preflight(&cli, &argv, None)?;
         let handoff = retry_handoff_for_reserved_plan(record, plan.clone(), &argv)?;
         dispatch_materialized_lab_command(
             &cli,
             &argv,
-            None,
             None,
             &preflight,
             lab_offload_command(&cli.command)?,
@@ -3073,37 +3049,18 @@ fn run_split_placement_cook_with_runtime(
         return Ok(None);
     };
 
-    let plan = materialize_agent_task_cook_plan(cli, provenance)
-        .map_err(|error| annotate_cook_controller_preparation_error(error, runner_id))?
-        .expect("cook plan");
-    let serialized_plan = serde_json::to_string(&plan).map_err(|error| {
-        Error::internal_json(
-            error.to_string(),
-            Some("serialize Lab cook attempt plan".to_string()),
-        )
-    })?;
     let cook_id = cook
         .dispatch
         .run_id
         .clone()
         .unwrap_or_else(|| format!("agent-task-{}", uuid::Uuid::new_v4()));
     let attempt_run_id = agent_task_lifecycle::cook_attempt_run_id(&cook_id, 1);
-    let source_path = plan
-        .tasks
-        .first()
-        .and_then(|task| task.workspace.root.as_ref())
-        .map(PathBuf::from);
-    let placement_task = plan
-        .tasks
-        .first()
-        .map(|task| task.task_id.as_str())
-        .unwrap_or("cook-provider-attempt");
+    let source_path = cook.dispatch.cwd.as_ref().map(PathBuf::from);
     let progress_reporter =
         crate::commands::agent_task::CookProgressReporter::new(cook.no_progress);
     let mut controller = cook.clone();
     controller.dispatch.run_id = Some(cook_id);
-    controller.attempt_run_id = Some(attempt_run_id);
-    controller.attempt_plan = Some(serialized_plan);
+    controller.attempt_run_id = Some(attempt_run_id.clone());
     let dispatcher = if let Some(dispatcher) = dispatcher_override {
         dispatcher
     } else {
@@ -3111,7 +3068,7 @@ fn run_split_placement_cook_with_runtime(
             runner_id: runner_id.to_string(),
             placement_decision: finalize_placement(
                 directive,
-                placement_task,
+                &attempt_run_id,
                 source_path.as_deref(),
             ),
             allow_local_fallback: cli.runner.is_none() && cli.placement.allows_local_fallback(),
@@ -3293,8 +3250,20 @@ impl crate::agents::agent_task_service::AgentTaskCookAttemptDispatcher
         }))
     }
 
+    fn placement_decision(&self) -> Option<&homeboy_lab_contract::ExecutionPlacementDecision> {
+        Some(&self.placement_decision)
+    }
+
+    fn allows_preacceptance_fallback(&self) -> bool {
+        self.placement_decision.permits_local_fallback()
+    }
+
     fn prepare_for_cook(&self) -> homeboy::core::Result<()> {
-        runners::prepare_explicit_lab_runner_for_offload(&self.runner_id)
+        runners::prepare_explicit_lab_runner_for_offload(&self.runner_id)?;
+        runners::preaccept_cook_runner(
+            &self.runner_id,
+            self.job_overrides.workspace_root.as_deref(),
+        )
     }
 
     fn pre_execution_failure_phase(&self) -> &'static str {
@@ -3722,84 +3691,6 @@ fn lab_cook_attempt_args(serialized_plan: String, run_id: &str) -> Vec<String> {
         "--record-run-id".to_string(),
         run_id.to_string(),
     ]
-}
-
-/// Transfer the exact controller-compiled cook plan rather than asking the
-/// runner to rebuild it from command-line inputs after the durable handoff.
-fn inject_agent_task_cook_attempt_plan(
-    args: &[String],
-    plan: Option<&homeboy::agents::agent_task_schedule::AgentTaskPlan>,
-) -> homeboy::core::Result<Vec<String>> {
-    let Some(plan) = plan else {
-        return Ok(args.to_vec());
-    };
-    let agent_task_index = args.iter().position(|arg| arg == "agent-task");
-    let cook_index = agent_task_index.and_then(|index| {
-        args[index + 1..]
-            .iter()
-            .position(|arg| arg == "cook")
-            .map(|offset| index + offset + 1)
-    });
-    let Some(cook_index) = cook_index else {
-        return Ok(args.to_vec());
-    };
-    let serialized = serde_json::to_string(plan).map_err(|error| {
-        Error::internal_json(
-            error.to_string(),
-            Some("serialize agent-task cook attempt plan for Lab handoff".to_string()),
-        )
-    })?;
-    let mut rewritten = args.to_vec();
-    rewritten.splice(
-        cook_index + 1..cook_index + 1,
-        ["--attempt-plan".to_string(), serialized],
-    );
-    Ok(rewritten)
-}
-
-/// Materialize a cook's scheduler plan on the controller before the Lab
-/// handoff. The handoff record is transport state; this plan is the durable
-/// user task a later retry must execute.
-fn materialize_agent_task_cook_plan(
-    cli: &Cli,
-    provenance: Option<&crate::cli_surface::CommandArgumentProvenance>,
-) -> homeboy::core::Result<Option<homeboy::agents::agent_task_schedule::AgentTaskPlan>> {
-    let Commands::AgentTask(crate::commands::agent_task::AgentTaskArgs {
-        command: crate::commands::agent_task::AgentTaskCommand::Cook(cook),
-    }) = &cli.command
-    else {
-        return Ok(None);
-    };
-    let mut args = *cook.clone();
-    let repository = crate::commands::agent_task::run::prepare_cook_request(&mut args, provenance)?;
-    let cook =
-        crate::commands::agent_task::run::resolve_cook_destination(args, repository.as_ref())?;
-    let provision = crate::commands::agent_task::run::provision_cook_destination(
-        &cook,
-        repository.as_ref(),
-        false,
-    )?;
-    let mut plan = crate::commands::agent_task::run::compile_cook_plan(&cook, provision, None)?;
-    if let Some(provenance) = provenance {
-        crate::commands::agent_task::run::record_cook_argument_provenance(&mut plan, provenance);
-    }
-    Ok(Some(plan))
-}
-
-fn annotate_cook_controller_preparation_error(mut error: Error, runner_id: &str) -> Error {
-    let cause = error.message.clone();
-    error.message = format!(
-        "agent-task cook failed during controller-owned target preparation before its Lab provider attempt was dispatched: {cause}"
-    );
-    if !error.details.is_object() {
-        error.details = serde_json::json!({ "cause": error.details });
-    }
-    error.details["cook_phase"] = serde_json::json!("controller_target_preparation");
-    error.details["provider_execution_placement"] = serde_json::json!("lab");
-    error.details["selected_runner_id"] = serde_json::json!(runner_id);
-    error.with_hint(
-        "The controller must resolve and provision the managed target before portable provider execution can start; repair this controller preparation failure and retry the same Lab placement.",
-    )
 }
 
 fn inject_effective_validation_dependency_setting(

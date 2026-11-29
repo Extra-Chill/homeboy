@@ -4983,6 +4983,254 @@ fn pending_cook_ensures_native_destination_after_durable_admission_idempotently(
     });
 }
 
+#[test]
+fn lab_preacceptance_failure_falls_back_before_ensuring_one_worktree() {
+    use homeboy_lab_contract::{
+        EffectiveExecutionPlacement, ExecutionPlacementDecision, ExecutionPlacementRequirement,
+        Placement, RunnerSelectionSource,
+    };
+
+    #[derive(Debug)]
+    struct RejectingLab {
+        decision: ExecutionPlacementDecision,
+        run_id: String,
+        handle: String,
+        probes: Arc<AtomicUsize>,
+    }
+    impl AgentTaskCookAttemptDispatcher for RejectingLab {
+        fn durable_recipe(&self) -> Result<Value> {
+            Ok(
+                serde_json::json!({"kind":"lab", "runner_id":"fixture-lab", "execution_placement_decision":self.decision}),
+            )
+        }
+        fn placement_decision(&self) -> Option<&ExecutionPlacementDecision> {
+            Some(&self.decision)
+        }
+        fn allows_preacceptance_fallback(&self) -> bool {
+            true
+        }
+        fn prepare_for_cook(&self) -> Result<()> {
+            self.probes.fetch_add(1, Ordering::SeqCst);
+            let record = agent_task_lifecycle::exact_record(&self.run_id)?;
+            assert_eq!(
+                record.metadata["execution_placement_decision"]["decision_id"],
+                self.decision.decision_id
+            );
+            assert_eq!(record.provider_executions_consumed(), 0);
+            assert!(homeboy_core::worktree::resolve_if_present(&self.handle)?.is_none());
+            Err(Error::validation_invalid_argument(
+                "runner",
+                "injected Lab preacceptance refusal",
+                None,
+                None,
+            ))
+        }
+        fn dispatch_attempt(
+            &self,
+            _: AgentTaskPlan,
+            _: &str,
+            _: Option<&DerivedCookBaselineCapability>,
+        ) -> Result<()> {
+            panic!("preacceptance failure must not dispatch or retry Lab")
+        }
+    }
+
+    for (requested, required, runner_source, local_allowed, replay, falls_back) in [
+        (
+            Placement::Auto,
+            ExecutionPlacementRequirement::Either,
+            RunnerSelectionSource::Policy,
+            true,
+            false,
+            true,
+        ),
+        (
+            Placement::Auto,
+            ExecutionPlacementRequirement::Either,
+            RunnerSelectionSource::Policy,
+            true,
+            true,
+            true,
+        ),
+        (
+            Placement::Auto,
+            ExecutionPlacementRequirement::Either,
+            RunnerSelectionSource::Policy,
+            false,
+            false,
+            false,
+        ),
+        (
+            Placement::Auto,
+            ExecutionPlacementRequirement::Lab,
+            RunnerSelectionSource::Policy,
+            true,
+            false,
+            false,
+        ),
+        (
+            Placement::Lab,
+            ExecutionPlacementRequirement::Either,
+            RunnerSelectionSource::Policy,
+            true,
+            false,
+            false,
+        ),
+        (
+            Placement::Auto,
+            ExecutionPlacementRequirement::Either,
+            RunnerSelectionSource::Explicit,
+            true,
+            false,
+            false,
+        ),
+    ] {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let (_repo, source) =
+                homeboy_core::test_support::shared_committed_git_repo_fixture("fixture");
+            let git = homeboy_core::test_support::run_git_fixture_command;
+            git(
+                &source,
+                &["remote", "add", "origin", source.to_str().unwrap()],
+            );
+            git(&source, &["fetch", "origin", "main"]);
+            let cook_id = "lab-preacceptance";
+            let handle = "fixture@lab-preacceptance";
+            let run_id = format!("{cook_id}-run");
+            let decision = ExecutionPlacementDecision::new(
+                "fixture-policy",
+                "v1",
+                homeboy_lab_contract::ExecutionPlacementIdentity {
+                    repository: "fixture".into(),
+                    workspace: handle.into(),
+                    task: "provider".into(),
+                    candidate: None,
+                    base: None,
+                },
+                requested,
+                required,
+                EffectiveExecutionPlacement::Lab,
+                Some(homeboy_lab_contract::ExecutionPlacementRunnerSelection {
+                    runner_id: "fixture-lab".into(),
+                    source: runner_source,
+                }),
+                homeboy_lab_contract::ExecutionPlacementFallback {
+                    local_allowed,
+                    reason: None,
+                },
+                homeboy_lab_contract::ExecutionPlacementOverrideAuthorization {
+                    authorized: false,
+                    authority: None,
+                },
+            );
+            let probes = Arc::new(AtomicUsize::new(0));
+            let mut options = batch_cook_options(
+                cook_id,
+                Arc::new(RejectingLab {
+                    decision,
+                    run_id: run_id.clone(),
+                    handle: handle.into(),
+                    probes: probes.clone(),
+                }),
+            );
+            options.identity.initial_plan.metadata["cook_provision"] = serde_json::json!({
+                "action":"lookup_pending", "kind":"native", "handle":handle,
+                "provision_intent":{"repo":source, "base":"main", "head":"lab-preacceptance"},
+                "lifecycle_intent":{"purpose":"agent_task_cook", "cleanup_policy":"remove_on_success"},
+            });
+            let starts = Arc::new(AtomicUsize::new(0));
+            let executor = Arc::new(RecordingImmediateSuccessExecutor {
+                starts: starts.clone(),
+            });
+            if replay {
+                // Drive only the durable startup boundary, simulating a
+                // controller exit after fallback but before workspace lookup.
+                let store = CookRecipeStore::from_current_data_root().unwrap();
+                let lifecycle = AgentTaskLifecycleStore::from_environment().unwrap();
+                let mut staged = options.clone();
+                let materialized = store.persist_initial_recipe_with_outcome(&staged).unwrap();
+                super::super::cook_pre_execution::materialize_initial_cook_attempt_with_stores_outcome(
+                    &store, &lifecycle, &staged, materialized.created,
+                ).unwrap();
+                let mut recipe = materialized.recipe;
+                super::super::cook_preacceptance::resolve_before_provisioning(
+                    &store,
+                    &lifecycle,
+                    &mut recipe,
+                    &mut staged,
+                    None,
+                )
+                .unwrap();
+                let record = agent_task_lifecycle::exact_record(&run_id).expect("fallback record");
+                assert_eq!(
+                    record.metadata["execution_placement_outcome"]["effective"],
+                    "local"
+                );
+                assert_eq!(record.provider_executions_consumed(), 0);
+                assert_eq!(starts.load(Ordering::SeqCst), 0);
+                assert!(homeboy_core::worktree::resolve_if_present(handle)
+                    .unwrap()
+                    .is_none());
+            }
+            let result = run_cook(CookContext::new(options, executor));
+            assert_eq!(probes.load(Ordering::SeqCst), 1, "{result:?}");
+            let record = agent_task_lifecycle::exact_record(&run_id).expect("durable attempt");
+            let receipt = record
+                .lab_preacceptance()
+                .expect("typed preacceptance receipt");
+            assert_eq!(
+                receipt.state,
+                agent_task_lifecycle::LabPreacceptanceState::Failed
+            );
+            assert_eq!(receipt.runner_id, "fixture-lab");
+            assert!(receipt.error_code.is_some());
+            assert_eq!(
+                starts.load(Ordering::SeqCst),
+                usize::from(falls_back),
+                "{result:?}"
+            );
+            let recipe = super::super::load_recipe(cook_id).expect("durable recipe");
+            assert_eq!(recipe.attempts.len(), 1, "no transport retry");
+            let worktrees = homeboy_core::worktree::list()
+                .expect("managed worktrees")
+                .worktrees;
+            assert_eq!(worktrees.len(), usize::from(falls_back));
+            if falls_back {
+                let provisioned = homeboy_core::worktree::resolve_if_present(handle)
+                    .unwrap()
+                    .unwrap();
+                let plan = agent_task_lifecycle::load_controller_plan(&run_id).unwrap();
+                assert_eq!(
+                    plan.tasks[0].workspace.root.as_deref(),
+                    Some(provisioned.worktree_path.as_str())
+                );
+                let fallback = receipt.fallback.as_ref().expect("fallback receipt");
+                assert_eq!(fallback.provider_executions_consumed, 0);
+                assert_eq!(fallback.effective, EffectiveExecutionPlacement::Local);
+                assert_eq!(recipe.preacceptance_fallback.as_ref(), Some(receipt));
+                assert!(recipe.defaulted_gate_runner);
+                assert_eq!(
+                    record.metadata["execution_placement_outcome"]["effective"],
+                    "local"
+                );
+                assert_eq!(
+                    recipe.promotion_transport["attempt_dispatch"]["kind"],
+                    "local"
+                );
+                assert!(recipe.gate_policy["gate_environment"]["lab_runner"].is_null());
+            } else {
+                assert_eq!(record.provider_executions_consumed(), 0);
+                assert!(receipt.fallback.is_none());
+                assert!(recipe.preacceptance_fallback.is_none());
+                assert_eq!(
+                    recipe.promotion_transport["attempt_dispatch"]["kind"],
+                    "lab"
+                );
+            }
+        });
+    }
+}
+
 /// Two Cooks on one issue derive the same native destination. The one that
 /// starts second must follow the live owner, not fail its claim.
 #[test]

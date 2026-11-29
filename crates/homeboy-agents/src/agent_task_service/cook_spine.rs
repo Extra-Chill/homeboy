@@ -111,7 +111,7 @@ pub(super) fn run_cook_spine(
         Ok(_) | Err(_) => store.persist_initial_recipe_with_outcome(&options)?,
     };
     let existing_recipe = !recipe_materialization.created;
-    let recipe = recipe_materialization.recipe;
+    let mut recipe = recipe_materialization.recipe;
     // A recipe can survive an interruption before its first lifecycle record.
     // Resume from the validated durable inputs so ambient transport state cannot
     // turn replay into a conflicting new cook.
@@ -123,14 +123,15 @@ pub(super) fn run_cook_spine(
             .is_some_and(|record| transport_admission_reset_available(Some(record)));
     let mut options = if existing_recipe {
         let adoption = adopted_model.is_some() || replay_keeps_recorded_transport;
-        let mut reconstructed = if local_placement_override && !adoption {
-            super::reconstruct_options_without_dispatcher(&recipe)?
-        } else {
-            super::reconstruct_options_with_dispatcher(
-                &recipe,
-                options.provider_transport.attempt_dispatcher,
-            )?
-        };
+        let mut reconstructed =
+            if recipe.preacceptance_fallback.is_some() || (local_placement_override && !adoption) {
+                super::reconstruct_options_without_dispatcher(&recipe)?
+            } else {
+                super::reconstruct_options_with_dispatcher(
+                    &recipe,
+                    options.provider_transport.attempt_dispatcher,
+                )?
+            };
         if let Some(attempt) = recipe
             .attempts
             .iter()
@@ -238,6 +239,21 @@ pub(super) fn run_cook_spine(
             .unwrap_or_default(),
         previously_started,
     );
+    if !verification_pending_continuation
+        && !persisted_finalization
+        && cook_attempt_needs_execution_with_store(
+            lifecycle_store,
+            &options.identity.initial_run_id,
+        )
+    {
+        super::cook_preacceptance::resolve_before_provisioning(
+            store,
+            lifecycle_store,
+            &mut recipe,
+            &mut options,
+            durable_observer,
+        )?;
+    }
     // Canonicalization and native-worktree discovery can block on provider
     // runtime state. The recipe and lifecycle attempt above must therefore own
     // their result before either check begins.
@@ -947,7 +963,12 @@ pub(super) fn run_cook_spine(
     // provision a destination or contact a provider. Contention only commits
     // a durable, budget-free successor above.
     if !verification_pending_continuation {
-        if let Some(dispatcher) = &options.provider_transport.attempt_dispatcher {
+        if let Some(dispatcher) = options
+            .provider_transport
+            .attempt_dispatcher
+            .as_ref()
+            .filter(|dispatcher| dispatcher.placement_decision().is_none())
+        {
             if let Err(error) = dispatcher.prepare_for_cook() {
                 lifecycle_store.record_pre_execution_failure(
                     &options.identity.initial_run_id,

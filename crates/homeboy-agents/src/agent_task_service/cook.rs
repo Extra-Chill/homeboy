@@ -885,9 +885,19 @@ pub trait AgentTaskCookAttemptDispatcher: Send + Sync + std::fmt::Debug {
     /// dispatcher in a fresh controller process.
     fn durable_recipe(&self) -> Result<Value>;
 
-    /// Establish transport readiness before the cook pins its runtime
-    /// generation. A reconnect can promote the runner runtime, which must not
-    /// wait on the cook that needs that reconnect.
+    /// The policy-selected transport's canonical decision, when it supports
+    /// durable preacceptance before managed workspace provisioning.
+    fn placement_decision(&self) -> Option<&homeboy_lab_contract::ExecutionPlacementDecision> {
+        None
+    }
+
+    /// Whether this invocation can continue locally if preacceptance fails.
+    /// The engine independently checks the persisted placement policy.
+    fn allows_preacceptance_fallback(&self) -> bool {
+        false
+    }
+
+    /// Establish transport readiness without submitting a provider job.
     fn prepare_for_cook(&self) -> Result<()> {
         Ok(())
     }

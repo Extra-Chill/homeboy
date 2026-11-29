@@ -703,7 +703,6 @@ pub(super) use super::run_execution::dispatch_args_for_cook;
 pub(crate) use super::run_execution::preflight_cook_execution_request;
 pub(crate) use super::run_execution::prepare_cook_request;
 pub(crate) use super::run_execution::promotion_provider;
-pub(crate) use super::run_execution::record_cook_argument_provenance;
 #[allow(unused_imports)] // Preserve the existing run module path.
 pub(crate) use super::run_execution::record_cook_provision;
 pub(crate) use super::run_execution::require_model_override_acknowledgement_for_cook;
