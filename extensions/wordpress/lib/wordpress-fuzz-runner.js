@@ -345,7 +345,6 @@ function buildWordPressFuzzRunnerSummary({
 	executionRequest,
 	codeboxResult,
 }) {
-	codeboxResult = withHomeboyRequiredFuzzArtifacts(codeboxResult, { workloadId });
 	const coverage = aggregateCoverage(workload, codeboxResult);
 	const status = normalizeRunnerStatus(codeboxResult, coverage);
 	const homeboyFuzzResultEnvelope = buildHomeboyFuzzResultEnvelope({ runId, workloadId, seed, maxDuration, workload, plan, codeboxResult, status, executionRequest });
@@ -917,99 +916,6 @@ function buildHomeboyFuzzResultEnvelope({ runId, workloadId, seed, maxDuration, 
 		}),
 		dispatch: fuzzDispatchIdentity({ codeboxResult, executionRequest }),
 		dispatch_identity: dispatchIdentity,
-	});
-}
-
-function withHomeboyRequiredFuzzArtifacts(codeboxResult = {}, options = {}) {
-	if (!codeboxFuzzResultSucceeded(codeboxResult)) {
-		return codeboxResult;
-	}
-	const artifacts = normalizeArray(codeboxResult.artifacts);
-	const workloadId = options.workloadId || codeboxResult.workload_id || codeboxResult.workloadId || 'wordpress-fuzz';
-	const normalizedArtifacts = [
-		...artifacts,
-		...homeboyRequiredFuzzArtifacts({ codeboxResult, workloadId }),
-	];
-	return {
-		...codeboxResult,
-		artifacts: dedupeFuzzArtifacts(normalizedArtifacts),
-	};
-}
-
-function codeboxFuzzResultSucceeded(codeboxResult = {}) {
-	const status = String(codeboxResult.status || '').toLowerCase();
-	return codeboxResult.succeeded === true || ['succeeded', 'success', 'passed', 'ok'].includes(status);
-}
-
-function homeboyRequiredFuzzArtifacts({ codeboxResult = {}, workloadId = 'wordpress-fuzz' } = {}) {
-	const normalizedResult = codeboxResult.wordpress_fuzz_result || codeboxResult.wordpressFuzzResult;
-	const coverageSummary = codeboxResult.coverage_summary || codeboxResult.coverageSummary;
-	const cases = normalizeArray(normalizedResult?.cases || codeboxResult.cases);
-	return [
-		{
-			name: 'wp-codebox-fuzz-suite-result',
-			role: 'codebox_result',
-			semantic_key: 'fuzz.result.normalized',
-			path: 'files/wp-codebox-fuzz-suite-result.json',
-			content_type: 'application/json',
-			payload: normalizedResult || codeboxResult,
-		},
-		{
-			name: 'wordpress-fuzz-coverage',
-			role: 'coverage_summary_gaps',
-			semantic_key: 'fuzz.coverage',
-			path: 'files/wordpress-fuzz-coverage.json',
-			content_type: 'application/json',
-			payload: coverageSummary || codeboxResult.coverage || { schema: 'homeboy/wordpress-fuzz-coverage-summary/v1', status: codeboxResult.status },
-		},
-		{
-			name: 'coverage-summary',
-			role: 'coverage_summary',
-			semantic_key: 'fuzz.coverage.summary',
-			path: 'files/coverage-summary.json',
-			content_type: 'application/json',
-			payload: coverageSummary || { schema: 'homeboy/wordpress-fuzz-coverage-summary/v1', status: codeboxResult.status },
-		},
-		{
-			name: 'case-log',
-			role: 'case_log',
-			semantic_key: 'fuzz.case.log',
-			path: 'files/case-log.jsonl',
-			content_type: 'application/jsonl',
-			payload: cases.length > 0 ? cases : [{ id: codeboxResult.request_id, status: codeboxResult.status }],
-		},
-		{
-			name: 'replay-data',
-			role: 'replay_data',
-			semantic_key: 'fuzz.replay.data',
-			path: 'files/replay-data.json',
-			content_type: 'application/json',
-			payload: {
-				schema: 'homeboy/fuzz-replay-data/v1',
-				request_id: codeboxResult.request_id,
-				cases: cases.map((testCase) => ({ id: testCase.id, status: testCase.status })),
-			},
-		},
-		{
-			name: workloadId,
-			role: 'fuzz_report',
-			semantic_key: 'fuzz.report',
-			path: `${workloadId}/${workloadId}.json`,
-			content_type: 'application/json',
-			payload: normalizedResult || codeboxResult,
-		},
-	].filter((artifact) => artifact.payload !== undefined);
-}
-
-function dedupeFuzzArtifacts(artifacts = []) {
-	const seen = new Set();
-	return normalizeArray(artifacts).filter((artifact) => {
-		const key = [artifact.name, artifact.role, artifact.semantic_key || artifact.semanticKey, artifact.path].filter(Boolean).join(':');
-		if (!key || seen.has(key)) {
-			return false;
-		}
-		seen.add(key);
-		return true;
 	});
 }
 
