@@ -2,6 +2,11 @@
 
 All notable changes to the **nodejs** extension will be documented in this file.
 
+## [3.9.17] - 2026-11-29
+
+### Fixed
+- share workspace build locks across worker TMPDIRs
+
 ## [3.9.16] - 2026-11-29
 
 ### Fixed

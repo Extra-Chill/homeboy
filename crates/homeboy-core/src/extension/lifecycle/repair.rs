@@ -38,12 +38,12 @@ pub fn replace_with_revision(
     if is_git_url(source) {
         replace_from_url(source, id_override, revision)
     } else {
-        replace_from_path(source, id_override, false, revision)
+        replace_from_path(source, id_override, false, revision, None)
     }
 }
 
 pub fn relink(extension_id: &str, source: &str) -> Result<ReplaceResult> {
-    replace_from_path(source, Some(extension_id), true, None)
+    replace_from_path(source, Some(extension_id), true, None, None)
 }
 
 fn replace_from_url(
@@ -117,7 +117,7 @@ fn replace_from_checkout(
         return Err(err);
     }
 
-    if let Err(error) = run_install_setup(extension_id, url, revision, true) {
+    if let Err(error) = run_install_setup(extension_id, url, revision, true, None) {
         let _ = remove_existing_install(&extension_dir);
         let _ = restore_existing_install(&backup_dir, &extension_dir);
         return Err(error);
@@ -291,7 +291,7 @@ fn install_or_replace_from_checkout(
     resolve_cloned_extension(clone_dir, extension_id, &extension_dir, url)?;
     write_source_metadata(&extension_dir, url, source_revision.clone());
     write_requested_source_ref(&extension_dir, revision);
-    if let Err(err) = run_install_setup(extension_id, url, revision, false) {
+    if let Err(err) = run_install_setup(extension_id, url, revision, false, None) {
         let _ = remove_existing_install(&extension_dir);
         return Err(err);
     }
@@ -305,11 +305,12 @@ fn install_or_replace_from_checkout(
     })
 }
 
-fn replace_from_path(
+pub(super) fn replace_from_path(
     source_path: &str,
     id_override: Option<&str>,
     require_existing_link: bool,
     requested_revision: Option<&str>,
+    setup_replay: Option<&[String]>,
 ) -> Result<ReplaceResult> {
     let source = super::install_sources::local_source_directory(source_path)?;
     let extension_id =
@@ -364,6 +365,7 @@ fn replace_from_path(
         &source.to_string_lossy(),
         requested_revision,
         true,
+        setup_replay,
     ) {
         restore_relinked_install(&extension_dir, &backup_dir, &metadata);
         return Err(err);

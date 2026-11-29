@@ -98,7 +98,7 @@ pub fn install_with_revision(
     if is_git_url(source) {
         install_from_url(source, id_override, revision)
     } else {
-        install_from_path(source, id_override, revision)
+        install_from_path(source, id_override, revision, None)
     }
 }
 
