@@ -262,7 +262,13 @@ pub(super) fn run_run(mut args: FuzzRunArgs) -> homeboy::core::Result<(FuzzRunOu
             payloads: &payloads,
         },
     )
-    .map_err(&interrupted)?;
+    .map_err(|error| {
+        let error = match &artifact_ref_error {
+            Some(details) => error.with_hint(details),
+            None => error,
+        };
+        interrupted(error)
+    })?;
     let evidence_followups = fuzz_evidence_followups(
         args.run_id.as_deref(),
         combined_results_error,
@@ -480,14 +486,14 @@ fn fuzz_artifact_matches(artifact: &FuzzArtifact, aliases: &[&str]) -> bool {
         .any(|alias| artifact.id == *alias || artifact.kind == *alias)
 }
 
+const FUZZ_ARTIFACT_REF_KEYS: [&str; 2] = ["artifact_refs", "artifactRefs"];
+
 fn campaign_metadata_has_artifact_ref(metadata: &serde_json::Value, aliases: &[&str]) -> bool {
-    metadata
-        .get("artifact_refs")
-        .and_then(|refs| refs.as_array())
-        .is_some_and(|refs| {
-            refs.iter()
-                .any(|artifact_ref| artifact_ref_matches_alias(artifact_ref, aliases))
-        })
+    FUZZ_ARTIFACT_REF_KEYS
+        .iter()
+        .filter_map(|key| metadata.get(*key).and_then(serde_json::Value::as_array))
+        .flatten()
+        .any(|artifact_ref| artifact_ref_matches_alias(artifact_ref, aliases))
 }
 
 fn artifact_ref_matches_alias(artifact_ref: &serde_json::Value, aliases: &[&str]) -> bool {
@@ -991,6 +997,30 @@ pub(super) fn fuzz_artifact_ref_validation(
         artifacts_dir,
         &mut violations,
     );
+    for case in &campaign.cases {
+        for value in [&case.metadata, &case.observed] {
+            collect_artifact_ref_violations_from_metadata(value, artifacts_dir, &mut violations);
+        }
+        for refs in FUZZ_ARTIFACT_REF_KEYS
+            .iter()
+            .filter_map(|key| case.extra.get(*key))
+        {
+            collect_artifact_refs_value(refs, artifacts_dir, &mut violations);
+        }
+    }
+    if let Some(replay) = &campaign.replay {
+        collect_artifact_ref_violations_from_metadata(
+            &replay.metadata,
+            artifacts_dir,
+            &mut violations,
+        );
+        for refs in FUZZ_ARTIFACT_REF_KEYS
+            .iter()
+            .filter_map(|key| replay.extra.get(*key))
+        {
+            collect_artifact_refs_value(refs, artifacts_dir, &mut violations);
+        }
+    }
     violations.sort_by(|left, right| {
         left.declared_ref
             .cmp(&right.declared_ref)
@@ -1043,11 +1073,12 @@ fn collect_artifact_ref_violations_from_metadata(
 ) {
     match value {
         serde_json::Value::Object(object) => {
-            if let Some(refs) = object.get("artifact_refs") {
-                collect_artifact_refs_value(refs, artifacts_dir, violations);
-            }
-            for value in object.values() {
-                collect_artifact_ref_violations_from_metadata(value, artifacts_dir, violations);
+            for (key, value) in object {
+                if FUZZ_ARTIFACT_REF_KEYS.contains(&key.as_str()) {
+                    collect_artifact_refs_value(value, artifacts_dir, violations);
+                } else {
+                    collect_artifact_ref_violations_from_metadata(value, artifacts_dir, violations);
+                }
             }
         }
         serde_json::Value::Array(values) => {
@@ -1088,113 +1119,131 @@ fn collect_artifact_refs_value(
     }
 }
 
-/// How a declared artifact reference resolves against the artifact root.
-enum FuzzArtifactRefResolution {
-    /// Not resolved against this base: a URI, an empty string, or an absolute
-    /// path outside the artifact root. Not this contract's business.
-    NotLocal,
-    /// A relative reference that escapes the artifact root. Previously
-    /// discarded through the same branch as a legitimate remote URI, so a
-    /// campaign declaring `../outside.json` passed validation silently.
-    Escapes,
-    Local(PathBuf),
-}
-
 fn collect_artifact_ref_violation(
     path: &str,
     declared_type: Option<&str>,
     artifacts_dir: &Path,
     violations: &mut Vec<FuzzEvidenceViolation>,
 ) {
-    let base = artifacts_dir.display().to_string();
+    let Some(relative) = local_fuzz_artifact_path(path, artifacts_dir) else {
+        return;
+    };
+    let resolved = artifacts_dir.join(relative);
     let violation = |code: FuzzEvidenceViolationCode, message: String| {
         FuzzEvidenceViolation::new(code, message)
             .with_declared_ref(path)
-            .with_resolution_base(base.clone())
+            .with_resolution_base(artifacts_dir.display().to_string())
+            .with_resolved_path(resolved.display().to_string())
             .with_producer_contract(FUZZ_ARTIFACT_ROOT_PRODUCER_CONTRACT)
     };
-    match resolve_local_fuzz_artifact_ref(path, artifacts_dir) {
-        FuzzArtifactRefResolution::NotLocal => {}
-        FuzzArtifactRefResolution::Escapes => violations.push(violation(
+    if !relative.as_os_str().is_empty()
+        && (relative.to_string_lossy().contains('\\')
+            || homeboy::core::artifact_manifest::normalize_relative_artifact_path(relative)
+                .is_err())
+    {
+        violations.push(violation(
             FuzzEvidenceViolationCode::ArtifactRefUnresolvable,
-            "declared artifact reference resolves outside the fuzz artifact root".to_string(),
+            "declared artifact reference is not a confined artifact path".to_string(),
+        ));
+        return;
+    }
+    match inspect_fuzz_artifact_path(artifacts_dir, relative) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => violations.push(violation(
+            FuzzEvidenceViolationCode::ArtifactRefMissing,
+            "declared artifact is absent from the fuzz artifact root".to_string(),
         )),
-        FuzzArtifactRefResolution::Local(resolved) => match std::fs::symlink_metadata(&resolved) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+            violations.push(violation(
+                FuzzEvidenceViolationCode::ArtifactRefUnresolvable,
+                error.to_string(),
+            ))
+        }
+        Err(error) => violations.push(violation(
+            FuzzEvidenceViolationCode::ArtifactRefUnreadable,
+            format!("declared artifact could not be stat'd: {error}"),
+        )),
+        Ok(metadata) => {
+            // Only hold a producer to a kind it actually declared. A bare
+            // string in `artifact_refs` declares no `artifact_type`, so
+            // there is no promise to check and inventing one would fail
+            // campaigns that legitimately point at a directory.
+            let declared_kind_mismatch = match declared_type {
+                Some("directory") => !metadata.is_dir(),
+                Some("file") => !metadata.is_file(),
+                _ => false,
+            };
+            if declared_kind_mismatch {
                 violations.push(violation(
-                    FuzzEvidenceViolationCode::ArtifactRefMissing,
-                    "declared artifact is absent from the fuzz artifact root".to_string(),
-                ))
+                    FuzzEvidenceViolationCode::ArtifactRefWrongKind,
+                    format!(
+                        "declared artifact_type `{}` but the path on disk is a {}",
+                        declared_type.unwrap_or("file"),
+                        if metadata.is_dir() {
+                            "directory"
+                        } else {
+                            "file"
+                        }
+                    ),
+                ));
+            } else if !metadata.is_dir()
+                && (!metadata.is_file() || std::fs::File::open(&resolved).is_err())
+            {
+                violations.push(violation(
+                    FuzzEvidenceViolationCode::ArtifactRefUnreadable,
+                    "declared artifact exists but cannot be opened for reading".to_string(),
+                ));
             }
-            Err(error) => violations.push(violation(
-                FuzzEvidenceViolationCode::ArtifactRefUnreadable,
-                format!("declared artifact could not be stat'd: {error}"),
-            )),
-            Ok(metadata) => {
-                // Only hold a producer to a kind it actually declared. A bare
-                // string in `artifact_refs` declares no `artifact_type`, so
-                // there is no promise to check and inventing one would fail
-                // campaigns that legitimately point at a directory.
-                let declared_kind_mismatch = match declared_type {
-                    Some("directory") => !metadata.is_dir(),
-                    Some("file") => metadata.is_dir(),
-                    _ => false,
-                };
-                if declared_kind_mismatch {
-                    violations.push(violation(
-                        FuzzEvidenceViolationCode::ArtifactRefWrongKind,
-                        format!(
-                            "declared artifact_type `{}` but the path on disk is a {}",
-                            declared_type.unwrap_or("file"),
-                            if metadata.is_dir() {
-                                "directory"
-                            } else {
-                                "file"
-                            }
-                        ),
-                    ));
-                } else if !metadata.is_dir() && std::fs::File::open(&resolved).is_err() {
-                    violations.push(violation(
-                        FuzzEvidenceViolationCode::ArtifactRefUnreadable,
-                        "declared artifact exists but cannot be opened for reading".to_string(),
-                    ));
-                }
-            }
-        },
+        }
     }
 }
 
-fn resolve_local_fuzz_artifact_ref(path: &str, artifacts_dir: &Path) -> FuzzArtifactRefResolution {
+// Retention does not copy symlinks. Check every component, not just the leaf,
+// so neither validation nor its readability probe can follow an escaping link.
+fn inspect_fuzz_artifact_path(root: &Path, relative: &Path) -> std::io::Result<std::fs::Metadata> {
+    let inspect = |path: &Path| {
+        let metadata = std::fs::symlink_metadata(path)?;
+        if metadata.file_type().is_symlink() {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "symlinks are not retained as fuzz artifacts: {}",
+                    path.display()
+                ),
+            ))
+        } else {
+            Ok(metadata)
+        }
+    };
+    let mut path = root.to_path_buf();
+    let mut metadata = inspect(root)?;
+    for component in relative.components() {
+        path.push(component);
+        metadata = inspect(&path)?;
+    }
+    Ok(metadata)
+}
+
+fn local_fuzz_artifact_path<'a>(path: &'a str, artifacts_dir: &Path) -> Option<&'a Path> {
     let trimmed = path.trim();
-    if trimmed.is_empty()
-        || trimmed.contains("://")
-        || trimmed.starts_with("homeboy://")
-        || trimmed.starts_with("runner-artifact://")
-    {
-        return FuzzArtifactRefResolution::NotLocal;
+    let uri = trimmed.split_once("://").is_some_and(|(scheme, _)| {
+        scheme
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+            && scheme
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"+.-".contains(&byte))
+    });
+    if trimmed.is_empty() || uri {
+        return None;
     }
     let candidate = Path::new(trimmed);
     if candidate.is_absolute() {
-        // An absolute path outside the artifact root is not resolved against
-        // this base at all, so Homeboy holds no contract over it. Unchanged
-        // behavior: it stays out of the evidence verdict rather than becoming
-        // a new way for existing campaigns to fail.
-        if candidate.starts_with(artifacts_dir) {
-            FuzzArtifactRefResolution::Local(candidate.to_path_buf())
-        } else {
-            FuzzArtifactRefResolution::NotLocal
-        }
-    } else if trimmed.starts_with("..") {
-        // A relative ref is by contract relative to the artifact root, so
-        // escaping it is unambiguously a producer error, not a remote URI.
-        FuzzArtifactRefResolution::Escapes
+        // An absolute runner path outside this root is opaque, not a request
+        // to look up bytes on the controller.
+        candidate.strip_prefix(artifacts_dir).ok()
     } else {
-        let joined = artifacts_dir.join(candidate);
-        if joined.starts_with(artifacts_dir) {
-            FuzzArtifactRefResolution::Local(joined)
-        } else {
-            FuzzArtifactRefResolution::Escapes
-        }
+        Some(candidate.strip_prefix(".").unwrap_or(candidate))
     }
 }
 

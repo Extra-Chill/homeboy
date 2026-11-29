@@ -1740,23 +1740,178 @@ fn passing_campaign_with_declared_artifact(declared_ref: &str) -> FuzzCampaign {
 }
 
 #[test]
+fn strict_fuzz_retains_portable_artifacts_from_multiple_cases() {
+    with_isolated_home(|home| {
+        let component = home.path().join("component");
+        std::fs::create_dir(&component).unwrap();
+        std::fs::write(
+            component.join("homeboy.json"),
+            serde_json::json!({ "id": "relative-fuzz", "scripts": { "fuzz": ["bash relative-fuzz.sh"] } }).to_string(),
+        ).unwrap();
+        std::fs::write(
+            component.join("relative-fuzz.sh"),
+            r#"set -eu
+root="$HOMEBOY_FUZZ_ARTIFACTS_DIR"
+: > "$root/case-log.jsonl"
+for id in first second; do
+    mkdir -p "$root/cases/$id/artifacts"
+    printf '{"status":"passed"}\n' > "$root/cases/$id/trace-result.json"
+    printf '%s\n' "$id" > "$root/cases/$id/artifacts/trace.log"
+    printf '{"case_id":"%s","status":"passed"}\n' "$id" >> "$root/case-log.jsonl"
+done
+printf '{"trace":"cases/first/trace-result.json"}\n' > "$root/replay.json"
+printf '{"case_log":"case-log.jsonl","replay":"replay.json"}\n' > "$root/results.json"
+printf '{}\n' > "$root/coverage.json"
+cp campaign.json "$HOMEBOY_FUZZ_RESULTS_FILE"
+"#,
+        )
+        .unwrap();
+        let campaign = serde_json::json!({
+            "id": "relative-fuzz",
+            "safety_class": "read_only",
+            "cases": (["first", "second"].map(|id| serde_json::json!({
+                "id": id,
+                "status": "passed",
+                "metadata": { "artifact_refs": [
+                    {"path": format!("cases/{id}/trace-result.json"), "artifact_type": "file"},
+                    {"path": format!("cases/{id}/artifacts"), "artifact_type": "directory"}
+                ] }
+            }))),
+            "replay": { "id": "replay", "seed": "1234", "artifact_refs": ["replay.json"] },
+            "coverage_summary": {
+                "declared_targets": 1, "executable_targets": 1, "proven_targets": 1,
+                "declared_operations": 1, "executable_operations": 1, "proven_operations": 1
+            },
+            "metadata": { "status": "passed", "artifact_refs": [
+                {"role": "case_log", "path": "case-log.jsonl"},
+                {"role": "result_envelope", "path": "results.json"},
+                {"role": "coverage_summary", "path": "coverage.json"}
+            ] }
+        });
+        std::fs::write(component.join("campaign.json"), campaign.to_string()).unwrap();
+
+        for (run_id, expected_status) in [("portable-fuzz", "passed"), ("missing-trace", "failed")]
+        {
+            if expected_status == "failed" {
+                // This case still executed, but its trace was not delivered.
+                let script = component.join("relative-fuzz.sh");
+                let mut contents = std::fs::read_to_string(&script).unwrap();
+                contents.push_str("rm \"$root/cases/second/trace-result.json\"\n");
+                std::fs::write(script, contents).unwrap();
+            }
+            let mut args = fuzz_run_args_with_run_id(run_id);
+            args.rig = None;
+            args.workload_id = None;
+            args.comp.component = Some("relative-fuzz".to_string());
+            args.comp.path = Some(component.display().to_string());
+            args.gate_profile = FuzzGateProfileArg::Strict;
+            args.require_case_log = true;
+            args.require_coverage_summary = true;
+            args.require_result_envelope = true;
+            let (output, code) = super::super::execution::run_run(args).expect("run campaign");
+            assert_eq!(output.status, expected_status);
+            assert_eq!(code, i32::from(expected_status == "failed"));
+            assert!(output.gates.iter().all(|gate| gate.status == "passed"));
+
+            let store = ObservationStore::open_initialized().unwrap();
+            let run = store.get_run(run_id).unwrap().unwrap();
+            let evidence = &run.metadata_json["evidence_contract"];
+            assert_eq!(evidence["complete"], expected_status == "passed");
+            assert_eq!(run.metadata_json["case_totals"]["passed"], 2);
+            if expected_status == "failed" {
+                let violation = &evidence["violations"][0];
+                let relative = "cases/second/trace-result.json";
+                assert_eq!(violation["declared_ref"], relative);
+                let base = Path::new(violation["resolution_base"].as_str().unwrap());
+                assert_eq!(
+                    violation["resolved_path"],
+                    base.join(relative).display().to_string()
+                );
+                continue;
+            }
+            let artifacts = store.list_artifacts(run_id).unwrap();
+            let retained =
+                |kind| Path::new(&artifacts.iter().find(|a| a.kind == kind).unwrap().path);
+            let root = retained("fuzz_artifacts");
+            for id in ["first", "second"] {
+                assert!(root.join(format!("cases/{id}/trace-result.json")).is_file());
+                assert!(root
+                    .join(format!("cases/{id}/artifacts/trace.log"))
+                    .is_file());
+            }
+            for path in [
+                "case-log.jsonl",
+                "replay.json",
+                "results.json",
+                "coverage.json",
+            ] {
+                assert!(root.join(path).is_file());
+            }
+            let envelope: homeboy::fuzz::FuzzResultEnvelope =
+                serde_json::from_slice(&std::fs::read(retained("fuzz_result_envelope")).unwrap())
+                    .unwrap();
+            // Replay carries the same refs against the promoted copy, not the
+            // original materialization directory.
+            assert!(fuzz_artifact_ref_validation(envelope.campaign.as_ref(), root).complete);
+            let envelope = serde_json::to_value(envelope).unwrap();
+            assert_eq!(
+                envelope["campaign"]["replay"]["artifact_refs"],
+                serde_json::json!(["replay.json"])
+            );
+            assert_eq!(
+                envelope["campaign"]["cases"][1]["metadata"]["artifact_refs"][0]["path"],
+                "cases/second/trace-result.json"
+            );
+            assert_ne!(
+                root,
+                Path::new(&output.execution.unwrap().run_dir).join("fuzz-artifacts")
+            );
+        }
+    });
+}
+
+#[test]
 fn a_traversal_escaping_artifact_ref_is_reported_unresolvable() {
     with_isolated_home(|home| {
         let artifacts_dir = home.path().join("fuzz-artifacts");
         std::fs::create_dir_all(&artifacts_dir).expect("artifacts dir");
-        let campaign = passing_campaign_with_declared_artifact("../outside.json");
+        let mut campaign = passing_campaign_with_declared_artifact("../outside.json");
+        campaign.metadata["artifact_refs"] = serde_json::json!([
+            "../outside.json",
+            "cases/../../outside.json",
+            "..\\outside.json"
+        ]);
 
         let validation = fuzz_artifact_ref_validation(Some(&campaign), &artifacts_dir);
 
-        // Not "missing" — it never resolved at all.
-        assert!(!validation.violations.iter().any(|violation| violation.code
-            == homeboy::fuzz::FuzzEvidenceViolationCode::ArtifactRefMissing));
-        assert_eq!(
-            validation.violations[0].code,
-            homeboy::fuzz::FuzzEvidenceViolationCode::ArtifactRefUnresolvable
-        );
+        assert_eq!(validation.violations.len(), 3);
+        assert!(validation.violations.iter().all(|violation| violation.code
+            == homeboy::fuzz::FuzzEvidenceViolationCode::ArtifactRefUnresolvable));
         assert!(!validation.complete);
     });
+}
+
+#[cfg(unix)]
+#[test]
+fn fuzz_artifact_refs_reject_leaf_and_ancestor_symlinks() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("artifacts");
+    let outside = temp.path().join("outside");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("trace.json"), "{}").unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("linked-dir")).unwrap();
+    std::os::unix::fs::symlink(outside.join("trace.json"), root.join("linked-file")).unwrap();
+    for path in ["linked-dir/trace.json", "linked-file"] {
+        let campaign = passing_campaign_with_declared_artifact(path);
+        let validation = fuzz_artifact_ref_validation(Some(&campaign), &root);
+        let violation = &validation.violations[0];
+        assert_eq!(
+            violation.code,
+            homeboy::fuzz::FuzzEvidenceViolationCode::ArtifactRefUnresolvable
+        );
+        assert_eq!(violation.resolved_path.as_deref(), root.join(path).to_str());
+    }
 }
 
 #[test]
