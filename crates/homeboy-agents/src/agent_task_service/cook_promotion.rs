@@ -6447,9 +6447,32 @@ mod recovery_action_tests {
                 vec!["status", "diagnose", "resume"],
             ),
             ("review_ready", false, false, vec!["status", "diagnose"]),
+            ("gate_failed", false, false, vec!["status", "diagnose"]),
+            (
+                "promotion_failed",
+                false,
+                false,
+                vec!["status", "diagnose", "resume"],
+            ),
+            (
+                "durable_failure",
+                true,
+                false,
+                vec!["status", "diagnose", "resume"],
+            ),
         ];
 
         for (status, retry_available, exact_checkpoint_candidate_mismatch, expected) in cases {
+            let denied = cook_recovery_actions(
+                status,
+                "cook-state-matrix-attempt-1",
+                false,
+                false,
+                retry_available,
+                exact_checkpoint_candidate_mismatch,
+                None,
+            );
+            assert!(denied.legal_actions.is_empty(), "{status}");
             let recovery = cook_recovery_actions(
                 status,
                 "cook-state-matrix-attempt-1",
@@ -6560,41 +6583,6 @@ mod recovery_action_tests {
     }
 
     #[test]
-    fn recovery_actions_match_continuation_admission_for_failure_states() {
-        let actions = |status, admitted| {
-            cook_recovery_actions(
-                status,
-                "recovery-state-attempt-1",
-                true,
-                false,
-                admitted,
-                false,
-                None,
-            )
-            .legal_actions
-            .into_iter()
-            .map(|action| action.action)
-            .collect::<Vec<_>>()
-        };
-
-        assert_eq!(actions("gate_failed", false), vec!["status", "diagnose"]);
-        assert!(actions("gate_failed", true).contains(&"resume".to_string()));
-        assert!(actions("durable_failure", true).contains(&"resume".to_string()));
-        assert!((cook_recovery_actions(
-            "gate_failed",
-            "recovery-state-attempt-1",
-            false,
-            false,
-            true,
-            false,
-            None,
-        )
-        .legal_actions)
-            .iter()
-            .all(|action| action.action != "resume"));
-    }
-
-    #[test]
     fn denied_continuation_admission_withholds_resume_even_when_retry_is_admitted() {
         let admission = serde_json::json!({
             "schema": "homeboy/cook-continuation-admission/v1",
@@ -6610,32 +6598,6 @@ mod recovery_action_tests {
             false
         ));
         assert!(continuation_action_admitted(None, true));
-    }
-
-    #[test]
-    fn patch_evidence_does_not_select_a_recovery_candidate() {
-        let recovery = cook_recovery_actions(
-            "promotion_failed",
-            "ambiguous-attempt-1",
-            true,
-            false,
-            false,
-            false,
-            None,
-        );
-
-        assert_eq!(
-            recovery
-                .legal_actions
-                .iter()
-                .map(|action| action.command.as_str())
-                .collect::<Vec<_>>(),
-            vec![
-                "homeboy agent-task status ambiguous-attempt-1",
-                "homeboy agent-task diagnose ambiguous-attempt-1",
-                "homeboy agent-task recover ambiguous-attempt-1",
-            ]
-        );
     }
 }
 
@@ -6729,12 +6691,16 @@ mod replacement_green_gate_status_tests {
     }
 
     #[test]
-    fn non_green_replacement_gate_is_named_with_exit_code_and_tail() {
+    fn non_green_replacement_gate_is_named_with_exit_code_and_bounded_tail() {
+        let stderr = format!(
+            "thread 'it_breaks' panicked: marker-16236 {}",
+            "x".repeat(64 * 1024)
+        );
         let report = replacement(serde_json::json!([
             {"id": "gate-0", "status": "succeeded", "command": ["sh", "-c", "true"], "exit_code": 0},
             {"id": "gate-1", "status": "failed", "command": ["sh", "-c", "cargo test"],
              "exit_code": 101, "stdout": "running 3 tests\ntest it_breaks ... FAILED",
-             "stderr": "thread 'it_breaks' panicked: marker-16236"}
+             "stderr": stderr}
         ]));
 
         let error = validate_replacement_proof_finalization_eligibility("run-16236", &report)
@@ -6764,10 +6730,9 @@ mod replacement_green_gate_status_tests {
             .as_str()
             .unwrap()
             .contains("it_breaks ... FAILED"));
-        assert!(failing[0]["stderr_tail"]
-            .as_str()
-            .unwrap()
-            .contains("marker-16236"));
+        let tail = failing[0]["stderr_tail"].as_str().unwrap();
+        assert!(tail.contains("marker-16236"));
+        assert!(tail.len() <= 4096 + "…[truncated]".len());
     }
 
     #[test]
@@ -6781,23 +6746,6 @@ mod replacement_green_gate_status_tests {
         assert!(error.message.contains("runner.lab_transport_failure"));
         assert!(!error.message.contains("exited 0"));
         assert_eq!(error.details["failing_gates"][0]["executed"], false);
-    }
-
-    #[test]
-    fn replacement_gate_tail_is_bounded() {
-        let huge = "x".repeat(64 * 1024);
-        let report = replacement(serde_json::json!([
-            {"id": "gate-1", "status": "failed", "command": ["sh", "-c", "cargo test"],
-             "exit_code": 101, "stderr": huge}
-        ]));
-
-        let error = validate_replacement_proof_finalization_eligibility("run-16236", &report)
-            .expect_err("non-green replacement gate is rejected");
-
-        let tail = error.details["failing_gates"][0]["stderr_tail"]
-            .as_str()
-            .unwrap();
-        assert!(tail.len() <= 4096 + "…[truncated]".len());
     }
 }
 

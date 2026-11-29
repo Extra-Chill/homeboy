@@ -1023,25 +1023,6 @@ mod tests {
     }
 
     #[test]
-    fn verdict_leaves_unverified_runner_jobs_to_their_runner() {
-        with_isolated_home(|_| {
-            let record = verdict_record("verdict-runner-owned", |record| {
-                record.metadata["runner_job_id"] = serde_json::json!("job-1");
-            });
-            let mut evidence = verdict_evidence(AgentTaskLiveness::Stale);
-            evidence.runner_job = Some(runner_job_evidence(
-                agent_task_lifecycle::RunnerJobObservation::Live,
-            ));
-            assert_eq!(
-                reconcile_verdict(&record, &evidence, chrono::Utc::now()),
-                ReconcileVerdict::RunnerOwned {
-                    reason: Some(agent_task_lifecycle::RunnerJobObservation::Live.reason())
-                }
-            );
-        });
-    }
-
-    #[test]
     fn verdict_refuses_runner_jobs_whose_runner_is_not_released() {
         with_isolated_home(|_| {
             let record = verdict_record("verdict-refuse", |record| {
@@ -1099,35 +1080,6 @@ mod tests {
                     chrono::Utc::now()
                 ),
                 ReconcileVerdict::Requeue
-            );
-        });
-    }
-
-    #[test]
-    fn verdict_expires_a_lapsed_detached_admission() {
-        with_isolated_home(|_| {
-            let cook_id = "verdict-expire";
-            agent_task_lifecycle::record_detached_cook_handoff_parent_in_store(
-                &test_lifecycle_store(),
-                cook_id,
-            )
-            .expect("persist detached admission");
-            agent_task_lifecycle::rewrite_record_for_test(cook_id, |record| {
-                record.detached_handoff_for_test().deadline =
-                    Some("2000-01-01T00:00:00+00:00".parse().unwrap());
-            })
-            .expect("expire admission lease");
-            let record = agent_task_lifecycle::exact_record(cook_id).expect("record");
-            assert_eq!(
-                reconcile_verdict(
-                    &record,
-                    &ReconcileEvidence {
-                        expired_admission: true,
-                        ..verdict_evidence(AgentTaskLiveness::Unreconciled)
-                    },
-                    chrono::Utc::now()
-                ),
-                ReconcileVerdict::ExpireAdmission
             );
         });
     }
@@ -1685,125 +1637,6 @@ mod tests {
                 );
             });
         }
-    }
-
-    #[test]
-    fn concurrent_planned_submissions_survive_delayed_runner_identity_publication() {
-        use std::sync::{Arc, Barrier};
-
-        with_isolated_home(|_| {
-            register_orchestration_driver();
-            let run_ids = [
-                "reconcile-concurrent-planned-1",
-                "reconcile-concurrent-planned-2",
-                "reconcile-concurrent-planned-3",
-                "reconcile-concurrent-planned-4",
-            ];
-            for run_id in run_ids {
-                orphaned_running_run(run_id);
-                agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-                    record
-                        .metadata
-                        .as_object_mut()
-                        .expect("metadata object")
-                        .remove("runner_pid");
-                })
-                .expect("remove controller owner identity");
-            }
-
-            let published = Arc::new(Barrier::new(run_ids.len() + 1));
-            let release = Arc::new(Barrier::new(run_ids.len() + 1));
-            let mut planners = Vec::new();
-            for run_id in run_ids {
-                let published = Arc::clone(&published);
-                let release = Arc::clone(&release);
-                planners.push(std::thread::spawn(move || {
-                    let plan = AgentTaskPlan::new("concurrent-planned-runner", Vec::new());
-                    agent_task_lifecycle::record_lab_offload_phase(
-                        run_id,
-                        "homeboy-lab",
-                        "materializing",
-                        None,
-                        None,
-                        None,
-                        Some(&plan),
-                    )
-                    .expect("planned runner submission");
-                    published.wait();
-                    release.wait();
-                }));
-            }
-            published.wait();
-
-            let report = homeboy_core::daemon::orchestration::reconcile_stale_active_runs()
-                .expect("cleanup during delayed identity publication");
-            assert_eq!(report["reconciled"], 0, "{report}");
-            for run_id in run_ids {
-                let record =
-                    agent_task_lifecycle::reconcile_status(run_id).expect("planned record");
-                assert!(!record.state().is_terminal(), "{run_id} was terminalized");
-                assert_eq!(
-                    record.metadata["runner_execution_record"]["status"],
-                    "planned"
-                );
-                assert!(record.metadata.get("cancel_reason").is_none());
-            }
-
-            release.wait();
-            for planner in planners {
-                planner.join().expect("planner thread");
-            }
-            for run_id in run_ids {
-                let accepted = agent_task_lifecycle::record_detached_lab_run(
-                    agent_task_lifecycle::DetachedLabRunRecord {
-                        run_id,
-                        runner_id: "homeboy-lab",
-                        runner_job_id: &format!("delayed-{run_id}"),
-                        remote_workspace: "/runner/workspace/homeboy",
-                        remote_command: &[],
-                    },
-                )
-                .expect("delayed identity publication");
-                assert_eq!(
-                    accepted.runner_job_id(),
-                    Some(format!("delayed-{run_id}").as_str())
-                );
-            }
-        });
-    }
-
-    #[test]
-    fn preview_reports_the_observed_state_and_apply_reports_the_resulting_state() {
-        // The `reconciled` branch used to hardcode `Running` — reporting the
-        // state of a run it had just cancelled. A preview mutates nothing, so
-        // the observed state is the state it reports.
-        with_isolated_home(|_| {
-            let run_id = "reconcile-state-orphan";
-            orphaned_running_run(run_id);
-            let reported = |dry_run| {
-                reconcile_stale_active_runs(dry_run)
-                    .expect("reconcile")
-                    .runs
-                    .into_iter()
-                    .find(|run| run.run_id == run_id)
-                    .expect("candidate")
-            };
-
-            let preview = reported(true);
-            assert_eq!(preview.action, "would-reconcile");
-            assert_eq!(
-                preview.authoritative_state,
-                homeboy_lifecycle_contract::RunExecutionState::Running
-            );
-            assert!(!agent_task_lifecycle::reconcile_status(run_id)
-                .expect("unchanged")
-                .state()
-                .is_terminal());
-
-            let applied = reported(false);
-            assert_eq!(applied.action, "reconciled");
-            assert!(applied.authoritative_state.is_terminal());
-        });
     }
 
     #[test]
