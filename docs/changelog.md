@@ -4,6 +4,19 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.507.0] - 2026-11-29
+
+### Added
+- add a compact stale-source inventory
+
+### Changed
+- make workspace sync output compact by default
+
+### Fixed
+- probe migration + self-delegated system units
+- preserve declared bench paths alongside immutable refs
+- persist safe baseline ratchet improvements
+
 ## [0.506.2] - 2026-11-29
 
 ### Changed
