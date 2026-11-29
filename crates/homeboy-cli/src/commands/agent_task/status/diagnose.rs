@@ -244,7 +244,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         retry_replay_action(&replay_record)
     });
     let replay_probe_timed_out = retry_probe.is_none();
-    let mut retry = retry_probe.unwrap_or_else(|| {
+    let retry = retry_probe.unwrap_or_else(|| {
         RetryReplayAction::unavailable(
             json!({ "runner_id": record.runner_id() }),
             "probe_timed_out: replay workspace admission",
@@ -257,23 +257,19 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         .map(|runner| runner.runner_id.as_str())
         .or_else(|| record.runner_id());
     let lab_cook = record.metadata["cook_id"].is_string()
-        && decision.as_ref().is_some_and(|decision| {
+        && (decision.as_ref().is_some_and(|decision| {
             decision.selected == homeboy_lab_contract::EffectiveExecutionPlacement::Lab
-        });
+        }) || (decision.as_ref().is_none_or(|decision| {
+            decision.is_submission_stamp() && !decision.override_authorization.authorized
+        }) && record.runner_id().is_some()));
     let runner_readiness = runner_id
         .filter(|_| lab_cook)
         .map(diagnose_runner_readiness);
-    if retry.action.is_some()
-        && retry.owner["runner_id"].as_str() == runner_id
-        && runner_readiness
-            .as_ref()
-            .is_some_and(|readiness| readiness["connected"] != true)
-    {
-        retry = RetryReplayAction::unavailable(
-            retry.owner,
-            "runner connection is not confirmed; check runner status before retrying",
-        );
-    }
+    let retry = if lab_cook {
+        retry.require_connected_cook_runner(runner_id, runner_readiness.as_ref())
+    } else {
+        retry
+    };
     let lab_snapshot_failure = lab_snapshot_recovery_projection(&record, &retry);
     let next_commands = if gate_failure.is_some() {
         Vec::new() // The shared classification table below owns gate actions.
@@ -1335,6 +1331,27 @@ impl RetryReplayAction {
             action: None,
             continuation: None,
         }
+    }
+
+    /// Replay admission can follow a newer attempt than the diagnosis. Do not
+    /// advertise that retry as preserving this Cook's placement unless its
+    /// target still matches the runner we observed.
+    pub(super) fn require_connected_cook_runner(
+        self,
+        runner_id: Option<&str>,
+        readiness: Option<&Value>,
+    ) -> Self {
+        if self.action.is_none() {
+            return self;
+        }
+        let reason = if runner_id.is_none() || self.owner["runner_id"].as_str() != runner_id {
+            "replay does not target the Cook's recorded Lab runner"
+        } else if !readiness.is_some_and(|value| value["connected"] == true) {
+            "runner connection is not confirmed; check runner status before retrying"
+        } else {
+            return self;
+        };
+        Self::unavailable(self.owner, reason)
     }
 
     pub(super) fn projection(&self) -> Value {

@@ -299,19 +299,44 @@ fn cook_retry_uses_the_recorded_lab_runner_or_offers_runner_repair() {
         step: CookRecoveryStep::Retry,
     };
     let owner = json!({ "placement": "runner", "runner_id": "homeboy-lab" });
-    let mut retry = RetryReplayAction::unavailable(owner.clone(), "runner disconnected");
-    let disconnected =
-        cook_diagnose_recovery_actions(&plan, "homeboy", Some("homeboy-lab"), &retry);
-    assert_eq!(
-        commands(&disconnected)[0],
-        "homeboy runner status homeboy-lab"
-    );
+    let connected_readiness = json!({ "connected": true });
+    for (owner, replay_runner, readiness) in [
+        (owner.clone(), Some("homeboy-lab"), None),
+        (
+            owner.clone(),
+            Some("homeboy-lab"),
+            Some(json!({ "connected": false })),
+        ),
+        (
+            json!({ "placement": "local" }),
+            None,
+            Some(connected_readiness.clone()),
+        ),
+        (
+            json!({ "placement": "runner", "runner_id": "other-lab" }),
+            Some("other-lab"),
+            Some(connected_readiness.clone()),
+        ),
+    ] {
+        let mut retry = RetryReplayAction::unavailable(owner.clone(), "fixture");
+        retry.action = Some(owner_bound_retry_action(&plan.run_id, replay_runner, owner));
+        let retry = retry.require_connected_cook_runner(Some("homeboy-lab"), readiness.as_ref());
+        assert!(retry.projection()["action"].is_null());
+        let actions = cook_diagnose_recovery_actions(&plan, "homeboy", Some("homeboy-lab"), &retry);
+        assert_eq!(commands(&actions)[0], "homeboy runner status homeboy-lab");
+        assert!(commands(&actions)
+            .iter()
+            .all(|command| !command.contains("agent-task retry")));
+    }
 
+    let mut retry = RetryReplayAction::unavailable(owner.clone(), "fixture");
     retry.action = Some(owner_bound_retry_action(
         &plan.run_id,
         Some("homeboy-lab"),
         owner,
     ));
+    let retry =
+        retry.require_connected_cook_runner(Some("homeboy-lab"), Some(&connected_readiness));
     let connected = cook_diagnose_recovery_actions(&plan, "homeboy", Some("homeboy-lab"), &retry);
     assert_eq!(
         commands(&connected),
