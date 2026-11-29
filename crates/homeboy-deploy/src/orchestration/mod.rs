@@ -2971,6 +2971,8 @@ mod tests {
                 "scripts": {"build": ["sleep 0.1 && mkdir -p build && echo payload > build/fixture.bin"]}
             }).to_string()).unwrap();
             run_git(root, &["init", "-q"]);
+            run_git(root, &["config", "user.email", "test@example.com"]);
+            run_git(root, &["config", "user.name", "Test"]);
             run_git(root, &["add", "."]);
             run_git(root, &["commit", "-qm", "fixture"]);
             run_git(root, &["branch", "build-source"]);
