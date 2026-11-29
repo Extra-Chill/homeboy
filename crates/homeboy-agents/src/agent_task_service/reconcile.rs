@@ -266,6 +266,29 @@ impl ReconcileEvidence {
     }
 }
 
+/// A root whose detached handoff materialized stays live while its attempt
+/// holds custody, so it settles here, from its attempt's terminal state,
+/// instead of being reaped as a dead owner (#19515).
+fn settle_materialized_root(store: &LifecycleStore, record: &AgentTaskRunRecord) -> Result<()> {
+    let Some(attempt_run_id) = record
+        .detached_handoff()
+        .filter(|handoff| {
+            handoff.admission == agent_task_lifecycle::DetachedAdmission::Materialized
+        })
+        .and_then(|handoff| handoff.attempt_run_id.as_deref())
+    else {
+        return Ok(());
+    };
+    if !record.state().is_terminal()
+        && store
+            .read_record(attempt_run_id)
+            .is_ok_and(|attempt| attempt.state().is_terminal())
+    {
+        agent_task_lifecycle::settle_cook_root_in_store(store, &record.run_id, attempt_run_id)?;
+    }
+    Ok(())
+}
+
 /// A queued or pre-spawn attempt has no runner pid by design. While a
 /// controller holds its Cook's driver lock it is waiting on that driver
 /// (admission, worktree or provider lookup), not dead, so it is `Active` and
@@ -484,6 +507,9 @@ pub fn reconcile_stale_active_runs(dry_run: bool) -> Result<AgentTaskReconcileRe
             continue;
         };
         let record = agent_task_lifecycle::exact_record_in_store(&lifecycle_store, &run.run_id)?;
+        if !dry_run {
+            settle_materialized_root(&lifecycle_store, &record)?;
+        }
         let liveness = pre_spawn_driver_liveness(&lifecycle_store, &record, liveness);
         let in_flight_handoff = agent_task_lifecycle::CookRunState::accepted_lab_handoff(&record)
             && !(record.state().is_terminal() && record.runner_job_id().is_some());
@@ -1665,6 +1691,40 @@ mod tests {
                 parent.detached_admission(),
                 Some(&agent_task_lifecycle::DetachedAdmission::PreSupervisor)
             );
+        });
+    }
+
+    /// Once its attempt takes custody, a materialized root's own step exits.
+    /// The sweep settles the root with its attempt's outcome instead of reaping
+    /// it as a dead owner, which would fence the attempt (#19515).
+    #[test]
+    fn materialized_root_settles_from_its_attempt_instead_of_being_reaped() {
+        with_isolated_home(|_| {
+            let store = test_lifecycle_store();
+            let cook_id = "materialized-root";
+            let attempt_id = "materialized-root-attempt-1";
+            agent_task_lifecycle::record_detached_cook_handoff_parent_in_store(&store, cook_id)
+                .unwrap();
+            agent_task_lifecycle::rewrite_record_for_test(cook_id, |record| {
+                agent_task_lifecycle::set_run_state(record, RunExecutionState::Running);
+                record.metadata["runner_pid"] = serde_json::json!(999_999u32);
+                let handoff = record.detached_handoff_for_test();
+                handoff.admission = agent_task_lifecycle::DetachedAdmission::Materialized;
+                handoff.attempt_run_id = Some(attempt_id.to_string());
+            })
+            .unwrap();
+            let plan = AgentTaskPlan::new("materialized-attempt", Vec::new());
+            agent_task_lifecycle::submit_plan(&plan, Some(attempt_id)).unwrap();
+            agent_task_lifecycle::rewrite_record_for_test(attempt_id, |record| {
+                agent_task_lifecycle::set_run_state(record, RunExecutionState::Failed);
+            })
+            .unwrap();
+            store.record_cook_attempt(cook_id, 1, attempt_id).unwrap();
+
+            reconcile_stale_active_runs(false).unwrap();
+
+            let root = agent_task_lifecycle::exact_record_in_store(&store, cook_id).unwrap();
+            assert_eq!(root.state(), RunExecutionState::Failed);
         });
     }
 

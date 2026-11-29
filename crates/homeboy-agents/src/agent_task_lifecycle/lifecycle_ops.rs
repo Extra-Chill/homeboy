@@ -1285,7 +1285,10 @@ pub fn detached_cook_admission_is_live(
             detached_process_is_live(handoff.child.as_ref(), handoff, now)
         }
         DetachedAdmission::PreSupervisor => detached_cook_launcher_is_live(record, now),
-        _ => false,
+        // Custody moved to the attempt; the root's own step exits by design
+        // and the root settles from its attempt, never by reaping (#19515).
+        DetachedAdmission::Materialized => !record.state().is_terminal(),
+        DetachedAdmission::Failed { .. } => false,
     }
 }
 
