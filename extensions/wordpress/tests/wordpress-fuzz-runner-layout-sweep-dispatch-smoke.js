@@ -12,7 +12,6 @@ const path = require('node:path');
  * Internal dependencies
  */
 const {
-	HOMEBOY_FUZZ_CAMPAIGN_SCHEMA,
 	WORDPRESS_FUZZ_RUNNER_RESULT_SCHEMA,
 	dispatchWordPressFuzzRunnerResult,
 	isLayoutSweepWorkloadDeclaration,
@@ -20,6 +19,7 @@ const {
 	writeHomeboyFuzzArtifactFiles,
 	writeHomeboyFuzzResultsFile,
 } = require('../lib/wordpress-fuzz-runner');
+const { HOMEBOY_FUZZ_CAMPAIGN_SCHEMA } = require('../../scripts/lib/homeboy-fuzz-contract.cjs');
 const {
 	LAYOUT_SWEEP_COMMAND,
 	LAYOUT_SWEEP_SUMMARY_SCHEMA,

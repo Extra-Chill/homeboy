@@ -51,7 +51,7 @@ async function main() {
 		assert.deepEqual(result.wp_codebox_result.wordpress_fuzz_result.cases.map((entry) => entry.id), ['case-a', 'case-b']);
 		assert.equal(result.wp_codebox_result.coverage_summary.proven_operations, 1);
 		assert.equal(result.homeboy_fuzz_campaign.cases.length, 2);
-		assert.equal(result.homeboy_fuzz_result_envelope.campaign.cases.length, 2);
+		assert.equal(result.homeboy_fuzz_result_envelope, undefined, 'core derives the result envelope from the campaign; the runner must not emit its own');
 		assert.equal(result.wp_codebox_result.artifacts.some((artifact) => artifact.metadata?.sourcePath), false);
 		assert.equal(result.wp_codebox_result.artifacts.find((artifact) => artifact.name === 'mdi_native_sqlite_differential').path, path.relative(root, reportPath));
 		// Only artifacts the suite actually produced may appear; nothing is synthesized to satisfy gates.
@@ -73,10 +73,6 @@ async function main() {
 		assert.deepEqual(missingEvidence.wp_codebox_result.artifacts, []);
 		assert.deepEqual(missingEvidence.homeboy_fuzz_campaign.artifacts, []);
 		assert.equal(missingEvidence.wp_codebox_result.coverage_summary.exercised_count, 1);
-		const requiredArtifacts = missingEvidence.homeboy_fuzz_result_envelope.gates.required_artifacts;
-		for (const role of ['case_log', 'replay_data', 'coverage_summary', 'result_envelope']) {
-			assert.equal(requiredArtifacts.find((entry) => entry.role === role).status, 'missing');
-		}
 		assert.equal(missingEvidence.status, 'failed');
 		assert.equal(missingEvidence.succeeded, false);
 	} finally {

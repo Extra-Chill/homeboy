@@ -1,0 +1,72 @@
+{
+  "finding_statuses": [
+    "open",
+    "confirmed",
+    "mitigated",
+    "suppressed"
+  ],
+  "operation_families": [
+    "read",
+    "create",
+    "update",
+    "delete",
+    "list",
+    "search",
+    "navigate",
+    "render",
+    "query",
+    "load",
+    "submit",
+    "performance_probe"
+  ],
+  "safety_classes": [
+    "read_only",
+    "idempotent",
+    "isolated_mutation",
+    "destructive"
+  ],
+  "schema": "homeboy/fuzz-core-contract/v1",
+  "schemas": {
+    "action_model": "homeboy/fuzz-action-model/v1",
+    "artifact": "homeboy/fuzz-artifact/v1",
+    "campaign": "homeboy/fuzz-campaign/v1",
+    "case": "homeboy/fuzz-case/v1",
+    "case_log": "homeboy/fuzz-case-log/v1",
+    "coverage": "homeboy/fuzz-coverage/v1",
+    "coverage_reconciliation": "homeboy/fuzz-coverage-reconciliation/v1",
+    "coverage_summary": "homeboy/fuzz-coverage-summary/v1",
+    "execution_request": "homeboy/fuzz-execution-request/v1",
+    "exploration_policy": "homeboy/fuzz-exploration-policy/v1",
+    "finding": "homeboy/fuzz-finding/v1",
+    "gate": "homeboy/fuzz-gate/v1",
+    "hotspot_set": "homeboy/fuzz-hotspot-set/v1",
+    "isolation_proof": "homeboy/isolation-proof/v1",
+    "lifecycle_contract": "homeboy/lifecycle-contract/v1",
+    "lifecycle_result": "homeboy/lifecycle-result/v1",
+    "lifecycle_snapshot_ref": "homeboy/lifecycle-snapshot-ref/v1",
+    "observation_set": "homeboy/fuzz-observation-set/v1",
+    "provenance": "homeboy/fuzz-provenance/v1",
+    "replay": "homeboy/fuzz-replay/v1",
+    "required_artifact": "homeboy/fuzz-required-artifact/v1",
+    "result_envelope": "homeboy/fuzz-result-envelope/v1",
+    "sampling_request": "homeboy/fuzz-sampling-request/v1",
+    "seed": "homeboy/fuzz-seed/v1",
+    "sequence_plan": "homeboy/fuzz-sequence-plan/v1",
+    "sequence_result": "homeboy/fuzz-sequence-result/v1",
+    "surface": "homeboy/fuzz-surface/v1",
+    "target": "homeboy/fuzz-target/v1",
+    "target_inventory": "homeboy/fuzz-target-inventory/v1",
+    "threshold": "homeboy/fuzz-threshold/v1",
+    "workload": "homeboy/fuzz-workload/v1"
+  },
+  "skip_reason_codes": [
+    "unsafe",
+    "destructive",
+    "auth_required",
+    "unavailable",
+    "legacy",
+    "unsupported",
+    "config_required"
+  ],
+  "version": 1
+}

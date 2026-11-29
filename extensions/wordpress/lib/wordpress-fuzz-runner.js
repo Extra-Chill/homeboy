@@ -33,10 +33,13 @@ const {
 	runWordPressLayoutSweepWorkload,
 } = require('./wordpress-layout-sweep-workload');
 
+const {
+	HOMEBOY_FUZZ_CAMPAIGN_SCHEMA,
+	HOMEBOY_FUZZ_CONTRACT_VERSION,
+	HOMEBOY_FUZZ_SCHEMAS,
+} = require('../../scripts/lib/homeboy-fuzz-contract.cjs');
+
 const WORDPRESS_FUZZ_RUNNER_RESULT_SCHEMA = 'homeboy/wordpress-fuzz-runner-result/v1';
-const HOMEBOY_FUZZ_CAMPAIGN_SCHEMA = 'homeboy/fuzz-campaign/v1';
-const HOMEBOY_FUZZ_RESULT_ENVELOPE_SCHEMA = 'homeboy/fuzz-result-envelope/v1';
-const HOMEBOY_FUZZ_CONTRACT_VERSION = 1;
 
 function readWordPressFuzzRunnerEnv(env = process.env) {
 	return stripUndefined({
@@ -220,8 +223,8 @@ function isPromotableWorkloadFuzzReport(candidate) {
 		objectOrUndefined(candidate)
 		&& Array.isArray(candidate.cases)
 		&& candidate.cases.length > 0
-		&& candidate.cases.every((entry) => objectOrUndefined(entry) && entry.schema === 'homeboy/fuzz-case/v1')
-		&& candidate.coverage_summary?.schema === 'homeboy/fuzz-coverage-summary/v1'
+		&& candidate.cases.every((entry) => objectOrUndefined(entry) && entry.schema === HOMEBOY_FUZZ_SCHEMAS.case)
+		&& candidate.coverage_summary?.schema === HOMEBOY_FUZZ_SCHEMAS.coverage_summary
 	);
 }
 
@@ -329,7 +332,7 @@ function isWpCodeboxBackedWorkload(workload = {}) {
 	const entry = workload.workload?.entry || workload.entry || workload.metadata?.entry;
 	return String(runner || '').toLowerCase() === 'wp-codebox'
 		|| String(entry || '').startsWith('wp-codebox/')
-		|| workload.schema === 'homeboy/fuzz-workload/v1';
+		|| workload.schema === HOMEBOY_FUZZ_SCHEMAS.workload;
 }
 
 function buildWordPressFuzzRunnerSummary({
@@ -347,8 +350,7 @@ function buildWordPressFuzzRunnerSummary({
 }) {
 	const coverage = aggregateCoverage(workload, codeboxResult);
 	const status = normalizeRunnerStatus(codeboxResult, coverage);
-	const homeboyFuzzResultEnvelope = buildHomeboyFuzzResultEnvelope({ runId, workloadId, seed, maxDuration, workload, plan, codeboxResult, status, executionRequest });
-	const homeboyFuzzCampaign = buildHomeboyFuzzCampaign({ runId, workloadId, plan, codeboxResult, status, homeboyFuzzResultEnvelope });
+	const homeboyFuzzCampaign = buildHomeboyFuzzCampaign({ runId, workloadId, plan, codeboxResult, status });
 
 	return stripUndefined({
 		schema: WORDPRESS_FUZZ_RUNNER_RESULT_SCHEMA,
@@ -369,7 +371,6 @@ function buildWordPressFuzzRunnerSummary({
 		observation_set: codeboxResult.observation_set,
 		hotspot_summary: codeboxResult.hotspot_summary || coverage?.hotspot_summary,
 		homeboy_fuzz_campaign: homeboyFuzzCampaign,
-		homeboy_fuzz_result_envelope: homeboyFuzzResultEnvelope,
 		metadata: objectOrUndefined(workload.metadata),
 	});
 }
@@ -520,7 +521,7 @@ function buildWpCodeboxInput({ workload, plan, runId, workloadId, seed, maxDurat
 }
 
 function homeboyFuzzWorkloadForCodebox(workload = {}, { workloadId } = {}) {
-	if (workload.schema === 'homeboy/fuzz-workload/v1') {
+	if (workload.schema === HOMEBOY_FUZZ_SCHEMAS.workload) {
 		return workload;
 	}
 	if (!isWpCodeboxBackedWorkload(workload)) {
@@ -533,7 +534,7 @@ function homeboyFuzzWorkloadForCodebox(workload = {}, { workloadId } = {}) {
 	}
 	return stripUndefined({
 		...workload,
-		schema: 'homeboy/fuzz-workload/v1',
+		schema: HOMEBOY_FUZZ_SCHEMAS.workload,
 		id: workload.id || workloadId,
 		workload: stripUndefined({
 			...(objectOrUndefined(workload.workload) || {}),
@@ -847,7 +848,7 @@ function normalizeRunnerStatus(codeboxResult, coverage) {
 	return status;
 }
 
-function buildHomeboyFuzzCampaign({ runId, workloadId, plan, codeboxResult, status, homeboyFuzzResultEnvelope }) {
+function buildHomeboyFuzzCampaign({ runId, workloadId, plan, codeboxResult, status }) {
 	const diagnostics = normalizeArray(codeboxResult?.failures || codeboxResult?.metadata?.diagnostics || codeboxResult?.diagnostics);
 	return stripUndefined({
 		schema: HOMEBOY_FUZZ_CAMPAIGN_SCHEMA,
@@ -870,7 +871,6 @@ function buildHomeboyFuzzCampaign({ runId, workloadId, plan, codeboxResult, stat
 			hotspot_summary: codeboxResult?.hotspot_summary,
 			observation: codeboxResult?.observation,
 			wordpress_fuzz_result: codeboxResult?.wordpress_fuzz_result,
-			fuzz_result_envelope: homeboyFuzzResultEnvelope,
 		}),
 	});
 }
@@ -879,139 +879,26 @@ function reportedCodeboxArtifactRefs(codeboxResult = {}) {
 	return normalizeArray(codeboxResult.artifacts).filter((artifact) => objectOrUndefined(artifact) && artifact.payload === undefined);
 }
 
-function buildHomeboyFuzzResultEnvelope({ runId, workloadId, seed, maxDuration, workload, plan, codeboxResult, status, executionRequest }) {
-	const artifacts = normalizeArray(codeboxResult?.artifacts);
-	const requiredArtifacts = requiredFuzzArtifactStatuses({ artifacts, executionRequest, workload });
-	const failures = normalizeArray(codeboxResult?.failures || codeboxResult?.metadata?.diagnostics || codeboxResult?.diagnostics);
-	const dispatchIdentity = fuzzDispatchIdentityPassthrough({ codeboxResult, executionRequest, workload });
-	return stripUndefined({
-		schema: HOMEBOY_FUZZ_RESULT_ENVELOPE_SCHEMA,
-		version: HOMEBOY_FUZZ_CONTRACT_VERSION,
-		id: codeboxResult?.request_id || runId,
-		status,
-		succeeded: codeboxResult?.succeeded,
-		campaign: stripUndefined({
-			id: runId,
-			workload_id: workloadId,
-			plan_id: plan?.id,
-			safety_class: deriveHomeboyFuzzSafetyClass(plan),
-			seed,
-			max_duration_seconds: maxDuration,
-			metadata: objectOrUndefined(workload?.metadata),
-			cases: normalizeArray(codeboxResult?.wordpress_fuzz_result?.cases || codeboxResult?.cases),
-			coverage_summary: codeboxResult?.coverage_summary,
-		}),
-		result: stripUndefined({
-			provider: 'wp-codebox',
-			provider_result_schema: codeboxResult?.result_schema,
-			wordpress_fuzz_result: codeboxResult?.wordpress_fuzz_result,
-			observation: codeboxResult?.observation,
-			observation_set: codeboxResult?.observation_set,
-			hotspot_summary: codeboxResult?.hotspot_summary,
-		}),
-		artifacts,
-		gates: stripUndefined({
-			required_artifacts: requiredArtifacts.length > 0 ? requiredArtifacts : undefined,
-			failures: failures.length > 0 ? failures : undefined,
-		}),
-		dispatch: fuzzDispatchIdentity({ codeboxResult, executionRequest }),
-		dispatch_identity: dispatchIdentity,
-	});
-}
-
-function requiredFuzzArtifactStatuses({ artifacts = [], executionRequest = {}, workload = {} } = {}) {
-	const declarations = dedupeRequiredArtifactDeclarations([
-		...normalizeArray(executionRequest.artifact_declarations),
-		...normalizeArray(workload?.artifacts?.expected),
-		...normalizeArray(workload?.artifacts?.required),
-		...normalizeArray(workload?.cases).flatMap((entry) => normalizeArray(entry?.artifacts).filter((artifact) => artifact?.required === true)),
-	]);
-	return declarations.map((declaration) => stripUndefined({
-		name: declaration.name,
-		role: declaration.role || declaration.kind,
-		semantic_key: declaration.semantic_key || declaration.semanticKey || declaration.metadata?.semantic_key,
-		schema: declaration.schema || declaration.metadata?.schema,
-		path: declaration.path,
-		required: declaration.required !== false,
-		status: artifacts.some((artifact) => fuzzArtifactMatchesDeclaration(artifact, declaration)) ? 'present' : 'missing',
-	}));
-}
-
-function dedupeRequiredArtifactDeclarations(declarations = []) {
-	const seen = new Set();
-	return declarations.filter((declaration) => {
-		if (!objectOrUndefined(declaration)) {
-			return false;
-		}
-		if (declaration.required === false) {
-			return false;
-		}
-		const key = [
-			declaration.name,
-			declaration.path,
-			declaration.semantic_key || declaration.semanticKey || declaration.metadata?.semantic_key,
-			declaration.schema || declaration.metadata?.schema,
-		].filter(Boolean).join(':');
-		if (!key || seen.has(key)) {
-			return false;
-		}
-		seen.add(key);
-		return true;
-	});
-}
-
-function fuzzArtifactMatchesDeclaration(artifact = {}, declaration = {}) {
-	const declarationSemanticKey = declaration.semantic_key || declaration.semanticKey || declaration.metadata?.semantic_key;
-	const artifactSemanticKey = artifact.semantic_key || artifact.semanticKey || artifact.metadata?.semantic_key;
-	const declarationSchema = declaration.schema || declaration.metadata?.schema;
-	const artifactSchema = artifact.schema || artifact.metadata?.schema;
-	return Boolean(
-		(declaration.name && artifact.name === declaration.name)
-		|| (declaration.path && artifact.path === declaration.path)
-		|| (declarationSemanticKey && artifactSemanticKey === declarationSemanticKey)
-		|| (declarationSchema && artifactSchema === declarationSchema)
-	);
-}
-
-function fuzzDispatchIdentity({ codeboxResult = {}, executionRequest = {} } = {}) {
-	const taskId = executionRequest.task_id || codeboxResult.request_id;
-	if (!taskId && !executionRequest.ability && !executionRequest.metadata?.runtime) {
-		return undefined;
-	}
-	return stripUndefined({
-		task_id: taskId,
-		provider: 'wp-codebox',
-		runtime: executionRequest.metadata?.runtime,
-		ability: executionRequest.ability,
-	});
-}
-
-function fuzzDispatchIdentityPassthrough({ codeboxResult = {}, executionRequest = {}, workload = {} } = {}) {
-	return firstObject(
-		codeboxResult.dispatch_identity,
-		codeboxResult.dispatchIdentity,
-		codeboxResult.metadata?.dispatch_identity,
-		codeboxResult.metadata?.dispatchIdentity,
-		executionRequest.dispatch_identity,
-		executionRequest.dispatchIdentity,
-		executionRequest.metadata?.dispatch_identity,
-		executionRequest.metadata?.dispatchIdentity,
-		executionRequest.input?.dispatch_identity,
-		executionRequest.input?.dispatchIdentity,
-		executionRequest.input?.metadata?.dispatch_identity,
-		executionRequest.input?.metadata?.dispatchIdentity,
-		workload.dispatch_identity,
-		workload.dispatchIdentity,
-		workload.metadata?.dispatch_identity,
-		workload.metadata?.dispatchIdentity,
-	);
-}
-
+// The campaign is the only result contract the runner hands off, so it lists
+// every artifact a consumer can resolve: the artifacts nested in the WP Codebox
+// fuzz result plus every top-level artifact, including the ones the runner
+// writes to disk from inline payloads. Entries are deduped by id; when the same
+// id appears more than once, the entry carrying a file path wins so consumers
+// can always locate written artifacts.
 function homeboyFuzzCampaignArtifacts(codeboxResult = {}) {
 	const nestedArtifacts = normalizeArray(codeboxResult?.wordpress_fuzz_result?.artifacts || codeboxResult?.wordpressFuzzResult?.artifacts);
-	return (nestedArtifacts.length > 0 ? nestedArtifacts : normalizeArray(codeboxResult?.artifacts))
-		.map(homeboyFuzzCampaignArtifact)
-		.filter(Boolean);
+	const topLevelArtifacts = normalizeArray(codeboxResult?.artifacts);
+	const byId = new Map();
+	for (const artifact of [...nestedArtifacts, ...topLevelArtifacts].map(homeboyFuzzCampaignArtifact)) {
+		if (!artifact) {
+			continue;
+		}
+		const existing = byId.get(artifact.id);
+		if (!existing || (!existing.artifact?.path && artifact.artifact?.path)) {
+			byId.set(artifact.id, artifact);
+		}
+	}
+	return [...byId.values()];
 }
 
 function homeboyFuzzCampaignArtifact(artifact = {}) {
@@ -1024,7 +911,7 @@ function homeboyFuzzCampaignArtifact(artifact = {}) {
 		return null;
 	}
 	return stripUndefined({
-		schema: 'homeboy/fuzz-artifact/v1',
+		schema: HOMEBOY_FUZZ_SCHEMAS.artifact,
 		id: String(id),
 		kind: String(kind),
 		artifact: artifact.path || artifact.url ? stripUndefined({
@@ -1202,10 +1089,6 @@ function objectOrUndefined(value) {
 	return value && typeof value === 'object' && !Array.isArray(value) ? value : undefined;
 }
 
-function firstObject(...values) {
-	return values.find(objectOrUndefined);
-}
-
 function numericValue(value) {
 	if (value === undefined || value === null || value === '') {
 		return undefined;
@@ -1224,8 +1107,6 @@ function stripUndefined(value) {
 }
 
 module.exports = {
-	HOMEBOY_FUZZ_CAMPAIGN_SCHEMA,
-	HOMEBOY_FUZZ_RESULT_ENVELOPE_SCHEMA,
 	WORDPRESS_FUZZ_RUNNER_RESULT_SCHEMA,
 	buildWordPressFuzzRunnerResult,
 	runWordPressFuzzRunnerResult,
