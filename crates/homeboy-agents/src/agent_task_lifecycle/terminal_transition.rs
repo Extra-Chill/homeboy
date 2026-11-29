@@ -263,10 +263,7 @@ impl AgentTaskTransition {
     pub fn target_state(&self) -> RunExecutionState {
         match self {
             Self::Terminate { outcome, .. } => *outcome,
-            Self::EndDetachedHandoff { handoff, .. } => match handoff.admission {
-                super::DetachedAdmission::Materialized => RunExecutionState::Succeeded,
-                _ => RunExecutionState::Failed,
-            },
+            Self::EndDetachedHandoff { .. } => RunExecutionState::Failed,
             Self::ProjectAggregate { prepared, .. }
             | Self::CommitRecord { prepared }
             | Self::Annotate { prepared }
@@ -283,22 +280,18 @@ impl AgentTaskTransition {
     ) -> Result<(AgentTaskRunRecord, Option<AgentTaskAggregate>)> {
         match self {
             Self::EndDetachedHandoff { handoff, metadata } => {
-                let outcome = match handoff.admission {
-                    super::DetachedAdmission::Materialized => RunExecutionState::Succeeded,
-                    super::DetachedAdmission::Failed { .. } => RunExecutionState::Failed,
-                    _ => {
-                        return Err(illegal_transition(
-                            &stored,
-                            stored.state(),
-                            "terminate",
-                            "expected a terminal detached admission",
-                        ))
-                    }
-                };
+                let outcome = RunExecutionState::Failed;
+                if !matches!(handoff.admission, super::DetachedAdmission::Failed { .. }) {
+                    return Err(illegal_transition(
+                        &stored,
+                        outcome,
+                        "terminate",
+                        "expected a failed detached admission",
+                    ));
+                }
                 if stored.detached_handoff().is_none()
                     || (stored.state().is_terminal()
-                        && !(outcome == RunExecutionState::Failed
-                            && stored.state() != RunExecutionState::Cancelled
+                        && !(stored.state() != RunExecutionState::Cancelled
                             && stored.detached_admission()
                                 == Some(&super::DetachedAdmission::Materialized)))
                 {
