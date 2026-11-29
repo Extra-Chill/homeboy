@@ -825,7 +825,9 @@ limit the other is waiting on. `runner status --full` includes the active `press
 (whole percent) next to `pressure` (hundredths) in the daemon runtime snapshot.
 Limits block only new admissions; existing work and the concurrency
 ceiling are unchanged. Placement avoids pressured runners and reports `pressure`
-when none are eligible.
+when none are eligible. Human-readable `runner list` and `runner status` show
+which readings exceed their limits, comparing PSI in percent and fallback load
+in load per logical CPU.
 
 The JSON payload uses `command: "runner.status"` and reports whether a saved
 session exists, whether the tunnel still appears live, and the recorded endpoint

@@ -69,7 +69,7 @@ pub(super) fn render_human_status(output: &RunnerOutput) -> String {
             };
             text.push_str(&format!(
                 "Pressure: CPU {}, IO {}, memory {}\n",
-                percent(pressure.cpu),
+                percent(pressure.cpu.filter(|_| !pressure.load_fallback)),
                 percent(pressure.io),
                 percent(pressure.memory)
             ));
@@ -78,6 +78,19 @@ pub(super) fn render_human_status(output: &RunnerOutput) -> String {
                     "Load: {:.2} per CPU (5 min)\n",
                     load as f64 / 10_000.0
                 ));
+            }
+            if let Some(limits) = &pressure.pressure_thresholds {
+                text.push_str(&format!(
+                    "Pressure thresholds: IO {}%, memory {}%, fallback load {:.2} per CPU\n",
+                    limits.io,
+                    limits.memory,
+                    f64::from(limits.load_per_cpu) / 100.0,
+                ));
+                if pressure.admission_reason.as_deref() == Some("pressure") {
+                    if let Some(description) = pressure.refusal_summary(limits) {
+                        text.push_str(&format!("Pressure over limit: {description}\n"));
+                    }
+                }
             }
             if let Some(reservation) = &pressure.reservation {
                 text.push_str(&format!("Blocking reservation: {reservation}\n"));
@@ -1670,6 +1683,7 @@ mod tests {
             },
             ..Default::default()
         };
+        assert!(render_human_status(&output).contains("io pressure 14.75% > 12%"));
         let wire = serde_json::to_value(output).unwrap();
         let pressure = &wire["admission_summary"]["pressure"];
         assert_eq!(pressure["admission_reason"], "pressure");

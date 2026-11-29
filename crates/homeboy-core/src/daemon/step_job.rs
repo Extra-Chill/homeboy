@@ -107,7 +107,7 @@ pub fn durable_step_program() -> Result<PathBuf> {
     )))
 }
 
-/// Non-transient runner refusals have a bounded convergence budget.
+/// Runner convergence and pressure refusals have a bounded wait budget.
 pub fn runner_wait_budget() -> Duration {
     Duration::from_secs(
         std::env::var("HOMEBOY_RUNNER_WAIT_BUDGET_SECONDS")
@@ -120,7 +120,7 @@ pub fn runner_wait_budget() -> Duration {
 pub fn runner_wait_is_bounded(reason: &str) -> bool {
     matches!(
         reason,
-        "daemon_incompatible" | "daemon_not_fresh" | "stale_jobs"
+        "daemon_incompatible" | "daemon_not_fresh" | "stale_jobs" | "pressure"
     )
 }
 
@@ -497,16 +497,6 @@ fn secret_resolver() -> &'static RwLock<Option<StepSecretResolver>> {
 fn runner_eligibility() -> &'static RwLock<Option<StepRunnerEligibility>> {
     static PROBE: OnceLock<RwLock<Option<StepRunnerEligibility>>> = OnceLock::new();
     PROBE.get_or_init(|| RwLock::new(None))
-}
-
-/// Probe the runner selected by an execution step before spawning its child.
-pub(crate) fn admission_reason(request: &Value) -> Option<String> {
-    let runner = request.pointer("/wait/runner_eligible")?.as_str()?;
-    let probe = runner_eligibility()
-        .read()
-        .expect("step runner eligibility lock")
-        .clone()?;
-    probe(runner).err().filter(|reason| reason == "pressure")
 }
 
 pub type StepRunnerWaitContext = Arc<dyn Fn(&str) -> Value + Send + Sync>;
@@ -1389,9 +1379,23 @@ fn await_wait_with(
                 if blocked_since.is_some_and(|since| now() + prior_elapsed >= since + budget)
                     && runner_wait_is_bounded(reason)
                 {
-                    let mut error = Error::internal_unexpected(format!(
-                        "runner {runner} eligibility wait budget exhausted: {reason}"
-                    ));
+                    let mut message =
+                        format!("runner {runner} eligibility wait budget exhausted: {reason}");
+                    if reason == "pressure" {
+                        let context = job.job().store().step_runner_wait(&request.key)?;
+                        if let Some(summary) = context.as_ref().and_then(|wait| {
+                            crate::runner_pressure::RunnerPressure::refusal_from_wait_context(
+                                &wait["builds"],
+                            )
+                        }) {
+                            message.push_str(&format!(" ({summary})"));
+                        }
+                        let runner = crate::error::posix_quote_arg(runner);
+                        message.push_str(&format!(
+                            "; inspect with `homeboy runner status {runner} --full` and recover the Cook once pressure clears, or resubmit with an explicitly authorized local placement"
+                        ));
+                    }
+                    let mut error = Error::internal_unexpected(message);
                     error.details["step_outcome"] = json!("runner_eligibility_timeout");
                     error.details["runner_id"] = json!(runner);
                     error.details["wait_reason"] = json!(reason);
@@ -1441,6 +1445,9 @@ fn await_wait_with(
                 if last_observation.as_ref() != Some(&observation)
                     || last_position != position
                     || eta_moved
+                    || observation
+                        .as_ref()
+                        .is_err_and(|reason| reason == "pressure")
                 {
                     last_estimated_start = estimated_start;
                     if let Err(reason) = &observation {

@@ -174,7 +174,13 @@ fn progress_line(view: &Value) -> String {
             .map(|children| {
                 children
                     .iter()
-                    .map(|child| format!("{}:{}", child["issue_ref"], child["phase"]))
+                    .map(|child| {
+                        let mut label = format!("{}:{}", child["issue_ref"], child["phase"]);
+                        if let Some(wait) = child["admission_wait"].as_str() {
+                            label.push_str(&format!(" ({wait})"));
+                        }
+                        label
+                    })
                     .collect::<Vec<_>>()
                     .join(" ")
             })
@@ -248,6 +254,18 @@ mod tests {
     use crate::cli_surface::{Cli, Commands};
     use clap::Parser;
     use serde_json::json;
+
+    #[test]
+    fn cook_watch_line_shows_admission_wait() {
+        let line = progress_line(&json!({
+            "instance": "wf-cook-batch-watch", "counts": {"queued": 1}, "all_terminal": false,
+            "children": [{"issue_ref": "repo#1", "phase": "queued", "admission_wait":
+                "waiting for homeboy-lab: io pressure 19.05% > 10%, 8m12s"}]
+        }));
+        assert!(line.ends_with(
+            "\"repo#1\":\"queued\" (waiting for homeboy-lab: io pressure 19.05% > 10%, 8m12s)"
+        ));
+    }
 
     #[test]
     fn three_child_batch_watch_reaches_all_terminal() {
