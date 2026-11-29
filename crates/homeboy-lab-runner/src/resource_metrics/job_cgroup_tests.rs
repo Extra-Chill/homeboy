@@ -191,8 +191,6 @@ fn delegated_setsid_fork_bomb() {
     assert_job_cgroups_removed(jobs);
 }
 
-/// The process limit counts processes: one process with more threads than
-/// the limit runs to completion (`pids.max` counts threads).
 #[test]
 fn leftover_processes_are_reported_at_settle() {
     in_delegated_scope("delegated_leftover_evidence", &[]);
@@ -218,7 +216,23 @@ fn delegated_leftover_evidence() {
         &[
             "bash".to_string(),
             "-c".to_string(),
-            "setsid nohup sleep 777 >/dev/null 2>&1 </dev/null & echo $!; sleep 0.2".to_string(),
+            // Wait until the detached process has exec'd sleep. Settling while
+            // setsid or nohup still owns the PID reports the wrong command name.
+            r#"
+setsid nohup sleep 777 >/dev/null 2>&1 </dev/null &
+pid=$!
+deadline=$((SECONDS + 30))
+while (( SECONDS < deadline )); do
+    if { read -r comm < "/proc/$pid/comm"; } 2>/dev/null && [[ $comm == sleep ]]; then
+        echo "$pid"
+        exit 0
+    fi
+    sleep 0.02
+done
+echo "leftover process $pid did not exec sleep" >&2
+exit 1
+"#
+            .to_string(),
         ],
     )
     .expect("durable job command");
@@ -233,8 +247,8 @@ fn delegated_leftover_evidence() {
         Some(1),
     )
     .unwrap();
-    assert!(output.output.status.success());
     let stderr = String::from_utf8_lossy(&output.output.stderr);
+    assert!(output.output.status.success(), "{stderr}");
     let pid = String::from_utf8_lossy(&output.output.stdout)
         .trim()
         .parse::<u32>()
@@ -251,6 +265,8 @@ fn delegated_leftover_evidence() {
     assert_job_cgroups_removed(jobs);
 }
 
+/// The process limit counts processes: one process with more threads than
+/// the limit runs to completion (`pids.max` counts threads).
 #[test]
 fn a_multithreaded_job_under_its_process_limit_runs() {
     in_delegated_scope(
