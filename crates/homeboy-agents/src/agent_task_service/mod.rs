@@ -35,7 +35,9 @@ pub use cook_attempt_workspace::{
     gate_cook_base, gate_cook_target_branch, rebased_gate_base, AttemptWorkspaceNotAtBase,
 };
 mod cook_baseline;
-pub(crate) use cook_baseline::compare_gate_failures_to_verified_base;
+pub(crate) use cook_baseline::{
+    awaits_base_comparison, compare_gate_failures, compare_gate_failures_to_verified_base,
+};
 mod cook_budget;
 mod cook_delivery;
 /// The named readers of the artifacts the `cook_delivery` record holds.

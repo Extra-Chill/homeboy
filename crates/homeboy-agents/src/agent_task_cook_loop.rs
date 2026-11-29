@@ -413,8 +413,11 @@ pub fn evaluate_cook_loop(options: AgentTaskCookLoopOptions) -> AgentTaskCookLoo
         AgentTaskCookLoopStatus::IntentionalNoChange
     } else if quality.classification == AgentTaskCookLoopQualityClassification::NoChanges {
         AgentTaskCookLoopStatus::Gate(GateVerdict::NoChanges)
-    } else if baseline_red {
+    } else if baseline_red && failed_gate_results.is_empty() {
         AgentTaskCookLoopStatus::BaselineRed
+    } else if baseline_red {
+        // The inherited failure is evidence, not the verdict on a later regression.
+        AgentTaskCookLoopStatus::Gate(GateVerdict::GateFailed)
     } else if !failed_gates.is_empty() {
         AgentTaskCookLoopStatus::RetriesExhausted
     } else {
@@ -2085,6 +2088,44 @@ mod tests {
             baseline_red.metadata["failure_origin"],
             "inherited_infrastructure"
         );
+    }
+
+    #[test]
+    fn ordered_fail_fast_inherited_then_regression_is_not_a_baseline_red_verdict() {
+        let mut inherited = failed_gate();
+        inherited.baseline_comparison =
+            Some(crate::agent_task_gate::AgentTaskGateBaselineComparison {
+                base_ref: "base".to_string(),
+                exit_code: 1,
+                failure_fingerprint: "shared failure".to_string(),
+                matches_candidate_failure: true,
+                result: crate::agent_task_gate::AgentTaskGateDifferentialResult::BaselineRed,
+                diagnostic: None,
+                failure_attribution: None,
+            });
+        inherited.accept_inherited_failure();
+        let mut regression = failed_gate();
+        regression.id = "gate-2".to_string();
+        let feedback = evaluate_cook_loop(AgentTaskCookLoopOptions {
+            source_request: source_request(),
+            promotion_report: promotion_report(
+                AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed),
+                vec![inherited, regression],
+            ),
+            attempt: 1,
+            max_attempts: 1,
+            source_run_id: None,
+            current_diff: String::new(),
+            review_form: None,
+            metadata: Value::Null,
+        });
+        assert_eq!(
+            feedback.status,
+            AgentTaskCookLoopStatus::Gate(GateVerdict::GateFailed)
+        );
+        assert_eq!(feedback.metadata["baseline_red"], true);
+        assert_eq!(feedback.failed_gate_results.len(), 1);
+        assert_eq!(feedback.failed_gate_results[0].id, "gate-2");
     }
 
     #[test]

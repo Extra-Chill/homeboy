@@ -2552,13 +2552,7 @@ pub(super) fn run_cook_spine(
             }
             AgentTaskCookLoopStatus::BaselineRed => {
                 if promotion.finalization_eligible() {
-                    return super::cook_delivery::publish_accepted(
-                        &mut delivery,
-                        &promotion,
-                        "accepted inherited baseline-red gate",
-                        None,
-                        Some("finalized with proven inherited baseline-red gate evidence"),
-                    );
+                    return super::cook_delivery::ensure_published(&mut delivery, promotion);
                 }
                 let stop_reason = super::cook_recovery::baseline_red_refusal(&cook_id);
                 return Ok(stores.report(CookReportInput {

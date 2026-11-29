@@ -3,6 +3,7 @@ use super::super::promote::{
     promote_with_provider_and_checkpoint_in_observation_store, CandidateDestinationMoved,
     CandidateTreeMismatch,
 };
+use super::super::types::AgentTaskPromotionStatus;
 use super::*;
 use crate::agent_task::{AgentTaskCandidate, AgentTaskOutcome, AgentTaskOutcomeStatus};
 use homeboy_core::cook_status::GateVerdict;
@@ -88,6 +89,96 @@ fn request(repo: &Path, candidate: Option<AgentTaskCandidate>) -> AgentTaskPromo
     options.source_worktree_path = Some(repo.into());
     options.gates.verify = vec!["true".to_string()];
     options
+}
+
+fn ordered_fail_fast_inherited_then(
+    second_gate: &str,
+    check: impl FnOnce(AgentTaskPromotionReport),
+) {
+    use crate::agent_task_gate::{AgentTaskGateDifferentialResult, AgentTaskGateStatus};
+
+    fixture(|repo, candidate, store| {
+        let mut provider = FakePromotionWorkspaceProvider {
+            workspace_path: Some(repo.into()),
+            run_verify_command: true,
+            ..Default::default()
+        };
+        let mut options = request(repo, Some(candidate.clone()));
+        options.gates.execution_policy =
+            crate::agent_task_gate::AgentTaskGateExecutionPolicy::OrderedFailFast;
+        options.gates.verify = vec![
+            "printf 'shared test failure\\n' >&2; exit 1".to_string(),
+            second_gate.to_string(),
+        ];
+        let report = promote_with_provider_and_checkpoint_in_observation_store(
+            options,
+            &mut provider,
+            &mut |_| Ok(()),
+            store,
+        )
+        .unwrap();
+        assert_eq!(report.deterministic_gates.len(), 2);
+        let inherited = &report.deterministic_gates[0];
+        assert_eq!(
+            inherited.status,
+            AgentTaskGateStatus::AcceptedInheritedFailure
+        );
+        assert_eq!(
+            inherited.step.status,
+            homeboy_core::plan::PlanStepStatus::Success
+        );
+        assert_eq!(inherited.exit_code, 1);
+        let comparison = inherited.baseline_comparison.as_ref().unwrap();
+        assert_eq!(comparison.base_ref, candidate.base_sha);
+        assert_eq!(
+            comparison.result,
+            AgentTaskGateDifferentialResult::BaselineRed
+        );
+        assert!(comparison.matches_candidate_failure);
+        assert!(report.deterministic_gates[1].skip_reason.is_none());
+        check(report);
+    });
+}
+
+#[test]
+fn ordered_fail_fast_inherited_then_passing_gate_promotes() {
+    ordered_fail_fast_inherited_then("test -f provider", |report| {
+        assert_eq!(
+            report.deterministic_gates[1].status,
+            crate::agent_task_gate::AgentTaskGateStatus::Succeeded
+        );
+        assert_eq!(report.status, AgentTaskPromotionStatus::Applied);
+        assert!(report.applied_with_passing_verdict());
+        assert!(report
+            .operator_notification
+            .message
+            .contains("gate-1: baseline-red"));
+    });
+}
+
+#[test]
+fn ordered_fail_fast_inherited_then_regression_reports_the_second_gate() {
+    ordered_fail_fast_inherited_then("test ! -f provider", |report| {
+        assert_eq!(
+            report.status,
+            AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
+        );
+        let blockers: Vec<_> = report.finalization_blocking_gates().collect();
+        assert_eq!(blockers.len(), 1);
+        assert_eq!(blockers[0].id, "gate-2");
+        assert_eq!(
+            blockers[0].status,
+            crate::agent_task_gate::AgentTaskGateStatus::Failed
+        );
+        assert_eq!(
+            blockers[0].baseline_comparison.as_ref().unwrap().result,
+            crate::agent_task_gate::AgentTaskGateDifferentialResult::CandidateRegression
+        );
+        assert!(report
+            .operator_notification
+            .message
+            .contains("failed=[gate-2]"));
+    });
 }
 
 #[test]
@@ -380,6 +471,8 @@ fn gate_feedback_applies_after_a_failed_gate_restores_its_workspace() {
             first.gates.verify = vec![
             "printf 'gate output\\n' > base; rm provider; printf 'generated\\n' > gate-created; exit 1".into(),
         ];
+            // This fixture needs a gate that rejects even when the base is red.
+            first.gates.repro = first.gates.verify.clone();
             let failed = promote_with_provider_and_checkpoint_in_observation_store(
                 first,
                 &mut provider,
