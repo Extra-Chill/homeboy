@@ -730,6 +730,8 @@ pub(super) struct ExtensionSkippedComponent {
 /// Result of loading project components, including skipped (non-deployable) component IDs.
 pub(super) struct LoadedComponents {
     pub(crate) deployable: Vec<Component>,
+    /// Resolved path claimants, including peers outside an explicit selection.
+    pub(crate) path_claimants: Vec<Component>,
     pub(crate) skipped: Vec<String>,
     /// Components skipped because this host cannot resolve them (missing
     /// extension, unresolvable artifact, or absent local checkout). Only
@@ -743,19 +745,16 @@ pub(super) fn load_project_components_with_projection(
     check: bool,
     projection: Option<&super::types::PreparedDeployProjection>,
 ) -> Result<LoadedComponents> {
+    let mut path_claimants = Vec::new();
     let mut deployable = Vec::new();
     let mut skipped = Vec::new();
     let mut extension_skipped = Vec::new();
     let standalone_snapshot = project::StandaloneComponentConfigSnapshot::load();
 
-    for attachment in project
-        .components
-        .iter()
-        .filter(|attachment| requested_ids.is_empty() || requested_ids.contains(&attachment.id))
-    {
-        // When specific components are requested, skip extension validation for
-        // unrelated components — a missing extension on an unrequested component
-        // should not block deploying the ones you asked for.
+    for attachment in &project.components {
+        if project.remote_path_owner(&attachment.id) != attachment.id {
+            continue;
+        }
         let is_requested = requested_ids.is_empty() || requested_ids.contains(&attachment.id);
 
         // `resolve_project_component` tries every fallback it has — a
@@ -787,6 +786,7 @@ pub(super) fn load_project_components_with_projection(
             projection,
         ) {
             Ok(component) => component,
+            Err(_) if !is_requested => continue,
             Err(error) if check => {
                 let reason = crate::content_manifest::diagnostic_text(&error);
                 homeboy_core::log_status!(
@@ -803,6 +803,13 @@ pub(super) fn load_project_components_with_projection(
             }
             Err(error) => return Err(error),
         };
+
+        if loaded.is_active_lifecycle() {
+            path_claimants.push(loaded.clone());
+        }
+        if !is_requested {
+            continue;
+        }
 
         // Bundled/retired components are not standalone deploy targets.
         // Skip them before extension validation and artifact resolution so they
@@ -867,36 +874,21 @@ pub(super) fn load_project_components_with_projection(
                             continue;
                         }
 
-                        if is_requested {
-                            return Err(err);
-                        }
-
-                        homeboy_core::log_status!(
-                            "deploy",
-                            "Skipping '{}': missing required extension (not requested for deploy)",
-                            loaded.id
-                        );
-                        skipped.push(loaded.id.clone());
-                        continue;
+                        return Err(err);
                     }
 
                     None
                 }
                 Err(err) => {
-                    if is_requested && !check {
+                    if !check {
                         return Err(err);
                     }
-
                     let reason = err.message.clone();
                     homeboy_core::log_status!("deploy", "Skipping '{}': {}", loaded.id, reason);
-                    if check {
-                        extension_skipped.push(ExtensionSkippedComponent {
-                            id: loaded.id.clone(),
-                            reason,
-                        });
-                    } else {
-                        skipped.push(loaded.id.clone());
-                    }
+                    extension_skipped.push(ExtensionSkippedComponent {
+                        id: loaded.id.clone(),
+                        reason,
+                    });
                     continue;
                 }
             }
@@ -932,6 +924,7 @@ pub(super) fn load_project_components_with_projection(
 
     Ok(LoadedComponents {
         deployable,
+        path_claimants,
         skipped,
         extension_skipped,
     })

@@ -24,10 +24,14 @@ pub struct ComponentLocalPathDiagnostic {
 
 pub fn calculate_deploy_readiness(project: &Project) -> (bool, Vec<String>) {
     let mut blockers = Vec::new();
+    if let Err(error) = project.validate_remote_path_aliases() {
+        blockers.push(error.message);
+    }
     let standalone_snapshot = StandaloneComponentConfigSnapshot::load();
     let resolved_components = project
         .components
         .iter()
+        .filter(|attachment| project.remote_path_owner(&attachment.id) == attachment.id)
         .filter_map(|attachment| {
             super::resolve_project_component_with_standalone_snapshot(
                 project,
@@ -74,6 +78,19 @@ pub fn calculate_deploy_readiness(project: &Project) -> (bool, Vec<String>) {
         ));
     }
 
+    if let Some(base_path) = project.base_path.as_deref() {
+        let server_components = resolved_components.iter().filter(|component| {
+            project.components.iter().any(|attachment| {
+                attachment.id == component.id && !attachment.selects_deployment_provider()
+            })
+        });
+        blockers.extend(
+            super::remote_path_conflicts(project, base_path, server_components)
+                .iter()
+                .map(ToString::to_string),
+        );
+    }
+
     if project.components.is_empty() {
         blockers.push(format!(
             "No components linked - add with: homeboy project components add {} <component-id> or attach a repo: homeboy project components attach-path {} <component-id> <path>",
@@ -86,20 +103,18 @@ pub fn calculate_deploy_readiness(project: &Project) -> (bool, Vec<String>) {
             Some(&standalone_snapshot),
         ));
 
-        let has_deployable =
-            resolved_components
-                .iter()
-                .zip(&project.components)
-                .any(|(comp, attachment)| {
-                    let has_provider = attachment.selects_deployment_provider();
-                    let is_git = comp.deploy_strategy.as_deref() == Some("git");
-                    // An ambiguous artifact owner is an authoring error, not a
-                    // readiness signal, and this closure has no error channel. Treat
-                    // it as "not deployable" here; `build`/`deploy` surface the
-                    // actionable ambiguity error when the component is used.
-                    let has_artifact = component::resolve_artifact(comp).ok().flatten().is_some();
-                    has_provider || is_git || has_artifact
-                });
+        let has_deployable = resolved_components.iter().any(|comp| {
+            let has_provider = project.components.iter().any(|attachment| {
+                attachment.id == comp.id && attachment.selects_deployment_provider()
+            });
+            let is_git = matches!(comp.deploy_strategy.as_deref(), Some("git" | "file"));
+            // An ambiguous artifact owner is an authoring error, not a
+            // readiness signal, and this closure has no error channel. Treat
+            // it as "not deployable" here; `build`/`deploy` surface the
+            // actionable ambiguity error when the component is used.
+            let has_artifact = component::resolve_artifact(comp).ok().flatten().is_some();
+            has_provider || is_git || has_artifact
+        });
 
         if !has_deployable {
             blockers.push(format!(
@@ -144,6 +159,11 @@ pub fn validate_deploy_component_local_paths(
     let mut scoped_blockers = Vec::new();
     let mut hygiene_blockers = Vec::new();
     for attachment in &project.components {
+        if project.remote_path_owner(&attachment.id) != attachment.id
+            && !scoped_ids.contains(&attachment.id)
+        {
+            continue;
+        }
         let Some(blocker) = component_local_path_diagnostic(project, attachment) else {
             continue;
         };
@@ -272,6 +292,7 @@ fn component_local_path_blockers_with_snapshot(
     project
         .components
         .iter()
+        .filter(|attachment| project.remote_path_owner(&attachment.id) == attachment.id)
         .filter_map(|attachment| component_local_path_diagnostic(project, attachment))
         .filter(|diagnostic| !is_checkout_less_eligible_missing(diagnostic, standalone_snapshot))
         .map(|diagnostic| diagnostic.message)

@@ -13,6 +13,7 @@ mod effective_remote_path;
 mod path_resolution;
 pub mod pins;
 mod readiness;
+mod remote_path_ownership;
 pub mod report;
 mod status;
 mod types;
@@ -47,6 +48,7 @@ pub use readiness::{
     validate_deploy_component_local_paths, ComponentLocalPathDiagnostic,
     ComponentLocalPathDiagnosticStatus,
 };
+pub use remote_path_ownership::{remote_path_conflicts, RemotePathClaimant, RemotePathConflict};
 pub use report::{
     build_components_output, build_create_output, build_delete_output, build_init_output,
     build_list_output, build_path_resolution_output, build_pin_output, build_remove_output,
@@ -116,6 +118,9 @@ pub struct Project {
     /// Example: `{"sample-plugin": {"extract_command": "...", "remote_owner": "www-data:www-data"}}`
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub component_overrides: HashMap<String, ProjectComponentOverrides>,
+    /// Read-only component ID → canonical component ID for a shared server path.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub remote_path_aliases: HashMap<String, String>,
 
     /// Service names to check in fleet health status (e.g. ["sample-worker", "php8.4-fpm", "nginx"]).
     /// These are checked via `systemctl is-active <name>` on the remote server.
@@ -224,7 +229,7 @@ impl ConfigEntity for Project {
                 return Err(Error::server_not_found(sid.clone(), suggestions));
             }
         }
-        Ok(())
+        self.validate_remote_path_aliases()
     }
     fn aliases(&self) -> &[String] {
         &self.aliases

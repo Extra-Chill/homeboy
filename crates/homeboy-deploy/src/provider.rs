@@ -65,6 +65,7 @@ pub(super) fn prepare_if_configured(
         project
             .components
             .iter()
+            .filter(|component| project.remote_path_owner(&component.id) == component.id)
             .map(|component| component.id.as_str())
             .collect::<Vec<_>>()
     } else {

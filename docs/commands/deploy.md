@@ -239,6 +239,25 @@ homeboy release changes --project myproject
 homeboy release changes --project myproject --git-diffs
 ```
 
+## Shared remote paths
+
+A project has one deploy owner per effective server path. Homeboy resolves relative
+paths against the project base or managed path root before comparing them with
+absolute paths. Comparison ignores redundant slashes, `.` segments, and trailing
+slashes; it does not follow remote symlinks.
+
+`--check` replaces the competing status rows with one `deploy.remote_path_collision`
+diagnostic per path. The `remote_path_conflict` field identifies the server, path,
+and every competing component ID and local checkout. Unrelated checks still run;
+a targeted check reports only collisions involving a selected component. The check
+exits nonzero when it finds a collision. Deploys refuse ambiguous ownership before
+building or writing to the remote.
+
+If two names intentionally refer to the same installation, declare the non-owning
+name in the project's [`remote_path_aliases`](../reference/schemas/project-schema.md#fields).
+Project-wide deploys and checks use only the canonical owner. An explicit check of
+an alias checks its owner; to deploy, select the owner directly.
+
 ## Dual-deliverable components
 
 A component can ship two things at once: a build artifact installed at a project's `remote_path`, and a target owned by a deployment provider it declares in its own `homeboy.json` (a Worker runtime, a hosted service, anything the provider owns).
