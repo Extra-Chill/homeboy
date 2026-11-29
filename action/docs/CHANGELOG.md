@@ -2,6 +2,11 @@
 
 All notable changes to Homeboy Action will be documented in this file.
 
+## [2.28.2] - 2026-11-29
+
+### Fixed
+- publish Homeboy recovery commands when reconciliation fails
+
 ## [2.28.1] - 2026-11-28
 
 ### Fixed
