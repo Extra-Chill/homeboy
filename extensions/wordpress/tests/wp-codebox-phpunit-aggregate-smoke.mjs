@@ -223,6 +223,68 @@ printf '%s\\n' '${JSON.stringify({ data: { entity: { local_path: conflictingData
   ]);
   assert.deepEqual(metadataProvenance.source_refs.slice(1), [{ slug: 'data-machine', source: dataMachine }]);
 
+  // Composed header-to-recipe boundary: a real `Requires Plugins` header with
+  // no declared validation_dependencies must mount and activate the resolved
+  // dependency graph (transitive first) before the plugin under test.
+  const headerComponent = path.join(root, 'header-component');
+  const headerDependency = path.join(root, 'header-dependency');
+  const headerBase = path.join(root, 'header-base');
+  const headerBin = path.join(root, 'header-bin');
+  await mkdir(path.join(headerComponent, 'tests'), { recursive: true });
+  await mkdir(headerDependency);
+  await mkdir(headerBase);
+  await mkdir(headerBin);
+  await writeFile(path.join(headerComponent, 'header-component.php'), '<?php\n/**\n * Plugin Name: Header Component\n * Requires Plugins: header-dependency\n */\n');
+  await writeFile(path.join(headerComponent, 'tests', 'bootstrap.php'), '<?php require getenv("WP_TESTS_DIR") . "/includes/bootstrap.php";\n');
+  await writeFile(path.join(headerComponent, 'phpunit.xml.dist'), '<phpunit bootstrap="tests/bootstrap.php"><testsuites><testsuite name="suite"><directory>tests</directory></testsuite></testsuites></phpunit>\n');
+  await writeFile(path.join(headerDependency, 'header-dependency.php'), '<?php\n/**\n * Plugin Name: Header Dependency\n * Requires Plugins: header-base\n */\n');
+  await writeFile(path.join(headerBase, 'header-base.php'), '<?php\n/**\n * Plugin Name: Header Base\n */\n');
+  const registryEntry = (localPath) => JSON.stringify({ data: { entity: localPath ? { local_path: localPath } : {} } });
+  await writeFile(path.join(headerBin, 'homeboy'), [
+    '#!/usr/bin/env sh',
+    'case "$3" in',
+    `  header-dependency) printf '%s\\n' '${registryEntry(headerDependency)}' ;;`,
+    `  header-base) printf '%s\\n' '${registryEntry(headerBase)}' ;;`,
+    `  *) printf '%s\\n' '${registryEntry()}' ;;`,
+    'esac',
+    '',
+  ].join('\n'));
+  await chmod(path.join(headerBin, 'homeboy'), 0o755);
+  const headerArtifacts = path.join(root, 'header-artifacts');
+  const headerRun = spawnSync(runner, [], {
+    env: {
+      ...process.env,
+      PATH: `${headerBin}:${process.env.PATH}`,
+      FIXTURE: JSON.stringify({ sidecar: unknownSidecar, output: green }),
+      HOMEBOY_COMPONENT_PATH: headerComponent,
+      COMPONENT_ID: 'header-component',
+      HOMEBOY_WP_CODEBOX_BIN: cli,
+      HOMEBOY_WP_CODEBOX_ARTIFACTS_DIR: headerArtifacts,
+      HOMEBOY_RUNTIME_WRITE_TEST_RESULTS: resultsWriter,
+      HOMEBOY_TEST_RESULTS_FILE: path.join(root, 'header-results.json'),
+      HOMEBOY_WORDPRESS_DEPENDENCY_PATHS: '',
+      HOMEBOY_SETTINGS_JSON: '{}',
+    },
+    encoding: 'utf8',
+  });
+  assert.equal(headerRun.status, 0, headerRun.stderr);
+  const headerRunArtifact = path.join(headerArtifacts, (await readdir(headerArtifacts)).find((entry) => entry.startsWith('wp-codebox-phpunit.')));
+  const headerOptions = JSON.parse(await readFile(path.join(headerRunArtifact, 'wp-codebox-phpunit-recipe-options.json'), 'utf8'));
+  const headerProvenance = JSON.parse(await readFile(path.join(headerRunArtifact, 'wp-codebox-phpunit-provenance.json'), 'utf8'));
+  assert.deepEqual(
+    headerOptions.extra_plugins.map(({ source, slug, activate }) => [slug, source, activate]),
+    [
+      ['header-base', headerBase, true],
+      ['header-dependency', headerDependency, true],
+      ['header-component', headerComponent, true],
+    ],
+    'Requires Plugins dependencies are mounted and activated before the plugin under test',
+  );
+  assert.deepEqual(headerProvenance.source_refs.slice(1).map(({ slug, source }) => [slug, source]), [
+    ['header-base', headerBase],
+    ['header-dependency', headerDependency],
+  ]);
+
   const malformedManifestArtifacts = path.join(root, 'malformed-manifest-artifacts');
   await mkdir(malformedManifestArtifacts);
   await writeFile(path.join(malformedManifestArtifacts, 'homeboy-artifact-manifest.json'), '{"schema":"homeboy/artifact-manifest/v1","artifacts":{}}\n');
