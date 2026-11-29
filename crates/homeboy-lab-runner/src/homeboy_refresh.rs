@@ -440,26 +440,42 @@ pub(crate) fn install_controller_release_with(
         Ok(refreshed) => refreshed,
         Err(error) => return ControllerReleaseInstall::Failed(error.attributed_message()),
     };
-    if exit_code == 0 && output.daemon_refreshed && output.failure.is_none() {
-        return ControllerReleaseInstall::Installed {
-            path_binaries: output.path_binaries.clone(),
-            identity: output
-                .identity
-                .as_ref()
-                .and_then(|identity| identity.get("data").unwrap_or(identity).get("display"))
-                .and_then(Value::as_str)
-                .map(str::to_string),
-        };
+    if let Err(detail) = verify_daemon_refresh(&output, exit_code) {
+        return ControllerReleaseInstall::Failed(detail);
     }
-    let detail = output
-        .failure
-        .and_then(|failure| {
-            failure.verification.or_else(|| {
-                Some(failure.stderr.trim().to_string()).filter(|stderr| !stderr.is_empty())
+    ControllerReleaseInstall::Installed {
+        path_binaries: output.path_binaries,
+        identity: output
+            .identity
+            .as_ref()
+            .and_then(|identity| identity.get("data").unwrap_or(identity).get("display"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    }
+}
+
+/// A refresh command completing is not evidence that its daemon refreshed.
+pub(crate) fn verify_daemon_refresh(
+    output: &HomeboyBinaryRefreshOutput,
+    exit_code: i32,
+) -> std::result::Result<(), String> {
+    if let Some(failure) = &output.failure {
+        return Err(failure
+            .verification
+            .clone()
+            .or_else(|| {
+                let stderr = failure.stderr.trim();
+                (!stderr.is_empty()).then(|| stderr.to_string())
             })
-        })
-        .unwrap_or_else(|| format!("runner refresh-homeboy exited {exit_code}"));
-    ControllerReleaseInstall::Failed(detail)
+            .unwrap_or_else(|| format!("runner refresh-homeboy reported failure: {failure:?}")));
+    }
+    if exit_code != 0 {
+        return Err(format!("runner refresh-homeboy exited {exit_code}"));
+    }
+    if !output.daemon_refreshed {
+        return Err("runner refresh-homeboy did not verify a daemon refresh".to_string());
+    }
+    Ok(())
 }
 
 fn new_refresh_output(

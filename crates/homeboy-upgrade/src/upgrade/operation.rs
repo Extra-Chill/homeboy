@@ -1959,6 +1959,12 @@ mod tests {
                     exit_code: 1,
                     detail: "post-swap identity verification failed".to_string(),
                 });
+                assert!(result.upgraded, "the controller replacement succeeded");
+                assert_ne!(
+                    result.exit_code(),
+                    0,
+                    "the selected runner did not converge"
+                );
                 operation
                     .finish_completed_durable(&result)
                     .expect("persist terminal failure");

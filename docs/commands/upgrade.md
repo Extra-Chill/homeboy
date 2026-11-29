@@ -49,7 +49,7 @@ Only a `converged` or `already_current` binary continues to:
 - report a stale connected runner daemon (`stale_daemon`) whose session version does not match the target;
 - reconcile the runner-service unit binaries (`service_binaries`), restarting a stale runner service through the in-place `refresh-homeboy` handoff.
 
-If runner binary convergence fails, there is no follow-up service restart. A failure after a restart (for example, if reconnect fails) is still reported as failed convergence. A selected runner that does not converge makes the command exit nonzero even if `upgraded: true` records a successful controller replacement.
+If runner binary convergence fails, there is no follow-up service restart. A zero exit from `refresh-homeboy` is not sufficient: the refresh must verify the daemon, and after service handoff the same unit must be observed active and running the target version. A selected runner that does not converge makes the command exit nonzero even if `upgraded: true` records a successful controller replacement.
 
 Controller upgrades install the verified binary, stop the resident daemon by
 its exact lease, and start the installed binary in the same state directory.
