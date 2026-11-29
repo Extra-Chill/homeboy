@@ -163,6 +163,19 @@ Detached, in-flight, and otherwise uncertain daemon ownership always
 relinquishes the local cleanup handle. Those paths remain fail-closed and are
 never treated as terminal deletion or debug-retention outcomes.
 
+## Lab Dependency Cache Retention
+
+Lab dependency hydration restores completed, lockfile-keyed installs into private
+workspaces. Runner archives expire after seven idle days, including interrupted
+archive publications; hydration sweeps them without deleting entries in use.
+The gate output cache and prepared-source cache also expire idle trees after
+seven days and retain their existing entry-count bounds. Manager download caches
+are separate and remain warm across lockfile changes.
+
+Workspace copies of `node_modules` and `vendor` are removed with their owning
+workspaces, not independently while a Cook or a gate might still use them. The
+Lab workspace lifecycle above handles failed or abandoned workspaces.
+
 ## Runner Binary Cache Retention
 
 `homeboy cleanup --include runner-binary-caches` composes the runner-owned
