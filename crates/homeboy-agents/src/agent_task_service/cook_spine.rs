@@ -1078,6 +1078,8 @@ pub(super) fn run_cook_spine(
             }
             let mut failed_dispatch_plan = None;
             let execution = (|| {
+                let preparation = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+                    .into_guard("cook.prepare_attempt");
                 let workspace_base = if options.provider_transport.attempt_dispatcher.is_none()
                     || options.workspace.source_worktree_path.is_some()
                 {
@@ -1242,17 +1244,21 @@ pub(super) fn run_cook_spine(
                     bind_dispatch_workspace_attestations(&mut dispatch_plan)?;
                 }
                 failed_dispatch_plan = Some(dispatch_plan.clone());
+                drop(preparation);
                 if let Some(dispatcher) = &options.provider_transport.attempt_dispatcher {
                     admit_explicit_cook_workspace_before_provider(
                         lifecycle_store,
                         &options,
                         &run_id,
                     )?;
-                    let dispatched = dispatcher.dispatch_attempt(
-                        dispatch_plan,
-                        &run_id,
-                        effective_baseline.map(CookFollowUpBaseline::capability),
-                    );
+                    let dispatched = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+                        .time("cook.dispatch_provider", || {
+                            dispatcher.dispatch_attempt(
+                                dispatch_plan,
+                                &run_id,
+                                effective_baseline.map(CookFollowUpBaseline::capability),
+                            )
+                        });
                     // A detached dispatcher hands the baseline to Lab staging,
                     // which materializes it from a separate controller job
                     // after `dispatch_attempt` returns. Dropping the guard at

@@ -1221,40 +1221,43 @@ pub(super) fn ensure_published(
         ));
     }
     ctx.progress("finalization", None)?;
-    let finalization =
-        match (ctx.side_effects).finalize(lifecycle_store, options, run_id, &promotion) {
-            Ok(finalization) => finalization,
-            Err(error) if error.message.contains("awaiting_acceptance") => {
-                return Ok(ctx.report(
-                    CookStatus::AwaitingAcceptance,
-                    Some(serde_json::json!({
-                        "status": "awaiting_acceptance",
-                        "reason": error.message,
-                        "run_id": run_id,
-                        "status_command": cook_recovery_command_in_store(
-                            lifecycle_store,
-                            run_id,
-                            &["status", run_id, "--full"],
-                        ),
-                    })),
-                    Some(
-                        "deterministic gates passed; an independent acceptance verdict \
-     is required before PR finalization",
+    let finalized = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+        .time("cook.publish", || {
+            (ctx.side_effects).finalize(lifecycle_store, options, run_id, &promotion)
+        });
+    let finalization = match finalized {
+        Ok(finalization) => finalization,
+        Err(error) if error.message.contains("awaiting_acceptance") => {
+            return Ok(ctx.report(
+                CookStatus::AwaitingAcceptance,
+                Some(serde_json::json!({
+                    "status": "awaiting_acceptance",
+                    "reason": error.message,
+                    "run_id": run_id,
+                    "status_command": cook_recovery_command_in_store(
+                        lifecycle_store,
+                        run_id,
+                        &["status", run_id, "--full"],
                     ),
-                    1,
-                ));
-            }
-            Err(error) => {
-                // A refusal is decided from durable facts the next pass reads
-                // unchanged: stop on it instead of re-running gates (#16441).
-                let Some(code) = CookDeliveryBlockerCode::of_error(&error) else {
-                    return Err(error);
-                };
-                let ControlFlow::Break(report) =
-                    ctx.blocked::<std::convert::Infallible>(code, error.message, Vec::new())?;
-                return Ok(report);
-            }
-        };
+                })),
+                Some(
+                    "deterministic gates passed; an independent acceptance verdict \
+     is required before PR finalization",
+                ),
+                1,
+            ));
+        }
+        Err(error) => {
+            // A refusal is decided from durable facts the next pass reads
+            // unchanged: stop on it instead of re-running gates (#16441).
+            let Some(code) = CookDeliveryBlockerCode::of_error(&error) else {
+                return Err(error);
+            };
+            let ControlFlow::Break(report) =
+                ctx.blocked::<std::convert::Infallible>(code, error.message, Vec::new())?;
+            return Ok(report);
+        }
+    };
     let (final_status, published) = publication_status(&finalization);
     let stop_reason = (final_status == CookStatus::Gate(GateVerdict::NoChanges)).then_some(
         "cook completed provider execution and gates, but finalization found no changed files; task likely still requires review or retry",

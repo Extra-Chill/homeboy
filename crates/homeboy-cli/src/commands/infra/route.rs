@@ -3266,6 +3266,14 @@ impl crate::agents::agent_task_service::AgentTaskCookAttemptDispatcher
         run_id: &str,
         derived_cook_baseline: Option<&DerivedCookBaselineCapability>,
     ) -> homeboy::core::Result<()> {
+        let timing = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
+            .and_then(|store| store.open_observation_initialized())
+            .ok();
+        let _timing = timing
+            .as_ref()
+            .map(|store| homeboy::core::observation::phase_context::for_run(store, run_id));
+        let _dispatch = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+            .into_guard("stage.lab.handoff");
         // Preserve the controller's canonical decision across ordinary retry,
         // continuation, and fanout replay. A derived baseline is the declared
         // pre-staging transition where a changed candidate may replace it.

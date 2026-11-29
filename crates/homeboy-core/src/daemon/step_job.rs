@@ -1007,30 +1007,36 @@ fn run_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> Res
     };
     let capacity_permit = if !checkpoint.request.waits_for_children {
         let mut last_standing = None;
-        let Some(permit) =
-            crate::lab_capacity::acquire_step(limit, claim, |standing, capacity| {
-                if job.is_cancelled() {
-                    return Ok(false);
-                }
-                // Re-publish when the standing (position, holders, ETA) changes.
-                if last_standing.as_ref() != Some(standing) {
-                    job.progress(json!({
-                        "waiting_for": "lab_capacity",
-                        "queue_position": standing.queue_position,
-                        "waiters_ahead": standing.waiters_ahead,
-                        "active_slots": standing.active_slots,
-                        "priority": standing.priority,
-                        "owner_slot_cap": standing.owner_slot_cap,
-                        "load_average_1m": capacity.load_average_1m,
-                        "effective_budget": capacity.effective_budget,
-                        "eta_seconds": standing.eta_seconds,
-                        "eta_kind": "upper_bound_from_declared_budgets",
-                    }))?;
-                    last_standing = Some(standing.clone());
-                }
-                Ok(true)
-            })?
-        else {
+        let mut queue_wait = None;
+        let permit = crate::lab_capacity::acquire_step(limit, claim, |standing, capacity| {
+            if job.is_cancelled() {
+                return Ok(false);
+            }
+            queue_wait.get_or_insert_with(|| {
+                homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+                    .into_guard("controller.queue.wait")
+                    .with_blocking_reason("capacity")
+            });
+            // Re-publish when the standing (position, holders, ETA) changes.
+            if last_standing.as_ref() != Some(standing) {
+                job.progress(json!({
+                    "waiting_for": "lab_capacity",
+                    "queue_position": standing.queue_position,
+                    "waiters_ahead": standing.waiters_ahead,
+                    "active_slots": standing.active_slots,
+                    "priority": standing.priority,
+                    "owner_slot_cap": standing.owner_slot_cap,
+                    "load_average_1m": capacity.load_average_1m,
+                    "effective_budget": capacity.effective_budget,
+                    "eta_seconds": standing.eta_seconds,
+                    "eta_kind": "upper_bound_from_declared_budgets",
+                }))?;
+                last_standing = Some(standing.clone());
+            }
+            Ok(true)
+        });
+        drop(queue_wait);
+        let Some(permit) = permit? else {
             return Ok(checkpoint.result());
         };
         Some(permit)
@@ -1143,6 +1149,8 @@ fn run_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> Res
     }
     job.progress(checkpoint.progress())?;
 
+    let child_wait = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+        .into_guard("controller.step.wait_for_child");
     loop {
         if job.is_cancelled() {
             record_cgroup_usage(&job_id, cgroup.as_ref());
@@ -1166,6 +1174,7 @@ fn run_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> Res
             }
         }
     }
+    drop(child_wait);
     // Descendants the child left behind end with their step.
     stop_finished_cgroup(&job_id, cgroup.as_ref());
     checkpoint.phase = StepPhase::Exited;
@@ -1363,6 +1372,8 @@ fn await_wait_with(
     let mut next_probe = now();
     let mut backoff = RUNNER_WAIT_INITIAL;
     let mut last_observation: Option<std::result::Result<(), String>> = None;
+    let mut wait_span = None;
+    let mut wait_label = None;
     loop {
         if job.is_cancelled()
             || (!request.allows_terminal_linked_run
@@ -1510,6 +1521,33 @@ fn await_wait_with(
             } else {
                 WAIT_POLL
             };
+        }
+        if !delay.is_zero() {
+            let (phase, reason) = match last_observation
+                .as_ref()
+                .and_then(|result| result.as_ref().err())
+            {
+                Some(reason) => (
+                    "admit.runner.wait",
+                    match reason.as_str() {
+                        "capacity_reached" | "capacity_unknown" => "capacity",
+                        "pressure" => "pressure",
+                        "not_connected" => "runner_connect",
+                        _ => "runner_eligibility",
+                    },
+                ),
+                None => ("controller.queue.wait", "not_before"),
+            };
+            let label = (phase, reason);
+            if wait_label != Some(label) {
+                drop(wait_span.take());
+                wait_span = Some(
+                    homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+                        .into_guard(phase)
+                        .with_blocking_reason(reason),
+                );
+                wait_label = Some(label);
+            }
         }
         sleep(delay);
     }

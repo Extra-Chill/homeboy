@@ -61,9 +61,14 @@ pub(crate) fn materialize_artifact(
         &artifact.id,
     );
     let path = materialized_path(run_id, task_id, &artifact.id)?;
-    let download = homeboy_core::observation::runs_service::with_runner_evidence(|provider| {
-        provider.download_remote_artifact(&remote_ref, Some(path.clone()))
-    })?;
+    let download = homeboy_engine_primitives::phase_timing::PhaseTimer::current().time(
+        "stage.lab.artifact_download",
+        || {
+            homeboy_core::observation::runs_service::with_runner_evidence(|provider| {
+                provider.download_remote_artifact(&remote_ref, Some(path.clone()))
+            })
+        },
+    )?;
     validate_file(artifact, &download.output_path)?;
     artifact.path = Some(download.output_path.display().to_string());
     set_materialization_metadata(

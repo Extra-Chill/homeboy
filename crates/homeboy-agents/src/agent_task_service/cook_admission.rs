@@ -30,6 +30,8 @@ pub(super) fn await_dispatch_acceptance_receipt(
     operation_key: &str,
     timeout: std::time::Duration,
 ) -> Result<Option<Value>> {
+    let _wait = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+        .into_guard("stage.lab.wait_for_acceptance");
     let deadline = std::time::Instant::now() + timeout;
     loop {
         if let Some(receipt) = agent_task_lifecycle::dispatch_acceptance_receipt_in_store(
@@ -200,6 +202,7 @@ pub(super) fn wait_out_transient_failure(
         backoff.min(remaining).as_secs(),
         started.elapsed().as_secs()
     );
+    let _wait = homeboy_core::substrate_wait::admission_wait_guard(error);
     let wake = std::time::Instant::now() + backoff.min(remaining);
     while std::time::Instant::now() < wake {
         if cancelled() {
