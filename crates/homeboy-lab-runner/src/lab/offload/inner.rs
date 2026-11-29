@@ -222,7 +222,8 @@ pub(crate) fn materialize_lab_at_files_on_runner(
             lab_at_file_materialization_error(
                 runner_id,
                 spec,
-                format!("failed to create remote parent directory: {}", err.message),
+                "failed to create remote parent directory",
+                err,
             )
         })?;
         let upload = if spec.private {
@@ -235,11 +236,7 @@ pub(crate) fn materialize_lab_at_files_on_runner(
             transfer.upload_file(&spec.local_path.display().to_string(), &spec.remote_path)
         };
         upload.map_err(|err| {
-            lab_at_file_materialization_error(
-                runner_id,
-                spec,
-                format!("failed to upload file: {}", err.message),
-            )
+            lab_at_file_materialization_error(runner_id, spec, "failed to upload file", err)
         })?;
     }
 
@@ -266,16 +263,17 @@ pub(crate) fn lab_artifact_directory_error(runner_id: &str, parent: &str, err: E
     )
 }
 
-pub(crate) fn lab_at_file_materialization_error(
+fn lab_at_file_materialization_error(
     runner_id: &str,
     spec: &LabAtFileSpec,
-    reason: String,
+    operation: &str,
+    source: Error,
 ) -> Error {
-    Error::validation_invalid_argument(
+    let mut error = Error::validation_invalid_argument(
         "at_file",
         format!(
-            "Lab offload cannot materialize @file argument `{}` on runner `{}`: {}",
-            spec.original_spec, runner_id, reason
+            "Lab offload cannot materialize @file argument `{}` on runner `{runner_id}`: {operation}: {}",
+            spec.original_spec, source.message
         ),
         Some(spec.local_path.display().to_string()),
         Some(vec![
@@ -283,7 +281,14 @@ pub(crate) fn lab_at_file_materialization_error(
             format!("Runner-side file: {}", spec.remote_path),
             "Ensure the selected runner is reachable and its workspace root is writable, then retry Lab offload.".to_string(),
         ]),
-    )
+    );
+    if source.code == homeboy_core::error::ErrorCode::RunnerLabTransportFailure {
+        error.details["source_error"] = serde_json::json!({
+            "code": source.code.as_str(),
+            "details": source.details,
+        });
+    }
+    error
 }
 
 pub(crate) fn preflight_lab_offload_remote_dispatch_paths(
@@ -882,7 +887,17 @@ pub(crate) fn exec_lab_context(
     }
     let artifact_import_started = std::time::Instant::now();
     let mut output_file_content = match context.remote_output_file.as_deref() {
-        Some(path) => Some(download_lab_output_file(runner_id, path)?),
+        Some(path) => match download_lab_output_file(runner_id, path) {
+            Ok(content) => Some(content),
+            // A failed output transfer must not mask a complete child result
+            // (including its diagnostics and evidence) captured by the runner.
+            Err(_)
+                if homeboy_core::lab_routing::is_command_result_envelope(&exec_output.stdout) =>
+            {
+                Some(exec_output.stdout.clone())
+            }
+            Err(error) => return Err(error),
+        },
         None => None,
     };
     context.observation.timer.record_ok(

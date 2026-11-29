@@ -2232,6 +2232,7 @@ fn provider_admission_rejects_dirty_missing_primary_outside_and_branch_mismatch_
 
 #[test]
 fn identityless_manifest_is_a_diagnostic_and_does_not_stop_residue_retirement() {
+    let _home = crate::test_support::HomeGuard::new();
     let dir = tempfile::tempdir().unwrap();
     let source = git_repo();
     let store = dir.path().join("store");

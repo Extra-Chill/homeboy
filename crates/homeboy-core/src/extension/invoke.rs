@@ -65,6 +65,7 @@ pub use runtime_helper::{
     RUNTIME_SETTINGS_HELPER_ENV, RUNTIME_SETTINGS_HELPER_ID,
 };
 pub use scenario_runner::{build_scenario_runner, ScenarioRunnerOptions};
+pub use settings::apply_setting_overrides;
 pub(crate) use settings::build_settings_json;
 use settings::serialize_settings;
 pub use tool::exec_tool;

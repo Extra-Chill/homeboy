@@ -329,6 +329,10 @@ pub fn run_main_lint_workflow(
             &lint_findings,
         ) {
             Ok(result) => result,
+            Err(error) if error.code == homeboy_core::ErrorCode::DependencyStepFailed => {
+                finish_scoped_lint_run_dirs(&child_run_dirs, false);
+                return Err(error);
+            }
             Err(error) => {
                 eprintln!(
                     "[lint] Changed-since baseline unavailable; preserving full finding set: {}",
@@ -877,6 +881,11 @@ pub(super) fn process_changed_since_baseline(
                     .collect(),
             );
             source_args.baseline_flags.ignore_baseline = true;
+            prepare_comparison_dependencies(
+                &source_component,
+                &owner_path,
+                &repo_root.join(&owner),
+            )?;
             let source_run_dir = RunDir::create()?;
             let result = run_main_lint_workflow(
                 &source_component,
@@ -921,6 +930,11 @@ pub(super) fn process_changed_since_baseline(
                 .collect(),
         );
         baseline_args.baseline_flags.ignore_baseline = true;
+        prepare_comparison_dependencies(
+            &baseline_component,
+            &baseline_component_path,
+            source_path,
+        )?;
         let baseline_run_dir = RunDir::create()?;
         let result = run_main_lint_workflow(
             &baseline_component,
@@ -970,4 +984,42 @@ pub(super) fn process_changed_since_baseline(
     );
     let exit_override = Some(if comparison.drift_increased { 1 } else { 0 });
     Ok((Some(comparison), exit_override, provenance))
+}
+
+fn prepare_comparison_dependencies(
+    component: &Component,
+    path: &Path,
+    candidate: &Path,
+) -> homeboy_core::Result<()> {
+    use homeboy_core::deps::{hydrate_comparison_dependencies, DependencyHydrationStatus};
+
+    let failure = |reason: &str, status, cause| {
+        let mut error = homeboy_core::Error::dependency_step_failed(
+            "lint.changed_since_baseline.dependency_setup",
+            &component.id,
+            status,
+            vec![reason.to_string()],
+            Vec::new(),
+            None,
+            cause,
+        );
+        error.message = format!(
+            "Dependency setup failed for changed-since baseline checkout {}: {reason}",
+            path.display()
+        );
+        error
+    };
+    let outcomes = hydrate_comparison_dependencies(component, path, candidate)
+        .map_err(|error| failure(&error.to_string(), None, None).with_source(error))?;
+    if let Some(outcome) = outcomes
+        .iter()
+        .find(|outcome| outcome.status == DependencyHydrationStatus::Failed)
+    {
+        return Err(failure(
+            &format!("{}: {}", outcome.provider_id, outcome.reason),
+            outcome.exit_code,
+            serde_json::to_value(outcome).ok(),
+        ));
+    }
+    Ok(())
 }

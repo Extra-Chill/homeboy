@@ -470,6 +470,14 @@ pub struct ReleaseOptions {
     pub(crate) readiness: Option<ReleaseReadinessEnvelope>,
     #[serde(skip)]
     pub(crate) control_plane: Option<ReleaseControlPlaneContext>,
+    /// Plan using only local Git history and declarative inputs.
+    #[serde(skip)]
+    pub(crate) cascade_preview: bool,
+    /// The dependent will receive a new dependency commit before release.
+    #[serde(skip)]
+    pub(crate) pending_cascade_pin: bool,
+    #[serde(skip)]
+    pub(crate) cascade_source: Option<(String, String)>,
 }
 
 #[derive(Debug, Clone)]

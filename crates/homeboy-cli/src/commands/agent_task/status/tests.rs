@@ -634,6 +634,7 @@ fn compact_cook_failure_diagnostic_truncates_a_long_cause_instead_of_dropping_it
         "latest_run_id": "run-1",
         "status": "durable_failure",
         "attempts": [],
+        "stop_reason": format!("Promotion failed: {cause}"),
         "failure_context": {
             "diagnostic": {
                 "message": cause,
@@ -647,8 +648,14 @@ fn compact_cook_failure_diagnostic_truncates_a_long_cause_instead_of_dropping_it
         }
     });
 
-    let diagnostic = &compact_cook_report(report, false)["failure_context"]["diagnostic"];
+    let compact = compact_cook_report(report, false);
+    let reason = compact["stop_reason"]
+        .as_str()
+        .expect("promotion stop reason");
+    assert!(reason.starts_with("Promotion failed: Invalid argument 'promotion_provider.patch'"));
+    assert!(reason.chars().count() <= COMPACT_TEXT_LIMIT + 1);
 
+    let diagnostic = &compact["failure_context"]["diagnostic"];
     assert_eq!(diagnostic["field"], "promotion_provider.patch");
     let message = diagnostic["message"]
         .as_str()

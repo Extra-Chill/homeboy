@@ -23,6 +23,7 @@ struct RigBenchContext {
     id: String,
     source: rig::RigSourceContext,
     snapshot: RigStateSnapshot,
+    settings: super::SettingArgs,
     _lease: Option<ActiveRigRunLease>,
 }
 
@@ -53,8 +54,9 @@ fn prepare_rig_bench_context(
     let declared_spec = spec.clone();
     apply_bench_path_override(&mut spec, args);
     source.spec = spec.clone();
+    let settings = super::presets::effective_settings(args, &spec)?;
     rig::preflight_effective_component_checkouts(&spec)?;
-    let prepare_settings = bench_prepare_settings(args);
+    let prepare_settings = bench_prepare_settings(&settings);
     let lease = rig::lease::acquire_active_run_lease_with_settings(
         roots.config(),
         &spec,
@@ -72,6 +74,7 @@ fn prepare_rig_bench_context(
         id,
         source,
         snapshot,
+        settings,
         _lease: lease,
     })
 }
@@ -121,13 +124,13 @@ fn bench_prepare_failure_message(prepare: &BenchPrepareReport) -> String {
     }
 }
 
-fn bench_prepare_settings(args: &BenchRunArgs) -> Vec<(String, String)> {
-    args.setting_args
+fn bench_prepare_settings(settings: &super::SettingArgs) -> Vec<(String, String)> {
+    settings
         .setting
         .iter()
         .cloned()
         .chain(
-            args.setting_args
+            settings
                 .setting_json
                 .iter()
                 .map(|(key, value)| (key.clone(), value.to_string())),
@@ -135,7 +138,7 @@ fn bench_prepare_settings(args: &BenchRunArgs) -> Vec<(String, String)> {
         .collect()
 }
 
-fn apply_bench_path_override(spec: &mut RigSpec, args: &BenchRunArgs) {
+pub(super) fn apply_bench_path_override(spec: &mut RigSpec, args: &BenchRunArgs) {
     let Some(path) = args.comp.path.as_ref() else {
         return;
     };
@@ -223,7 +226,7 @@ fn format_available_profiles(profiles: &[String]) -> String {
     }
 }
 
-fn selected_scenario_ids(
+pub(super) fn selected_scenario_ids(
     args: &BenchRunArgs,
     rig_spec: Option<&RigSpec>,
 ) -> homeboy::core::Result<Vec<String>> {
@@ -673,20 +676,31 @@ fn run_component_with_rig_context(
         .as_ref()
         .and_then(|spec| rig_component_for_bench(spec, &effective_id));
 
-    let mut resolve_options = ResolveOptions::with_capability_and_json(
+    let setting_args = rig_context.map_or(&args.setting_args, |context| &context.settings);
+    let mut resolve_options = ResolveOptions::with_capability(
         &effective_id,
         path_override.clone(),
         ExtensionCapability::Bench,
-        args.setting_args.setting.clone(),
-        args.setting_args.setting_json.clone(),
+        Vec::new(),
     );
+    if args.preset.is_none() {
+        resolve_options.settings_overrides = setting_args.setting.clone();
+        resolve_options.settings_json_overrides = setting_args.setting_json.clone();
+    }
     resolve_options.extension_overrides =
         super::effective_extension_overrides(&args.extension_override.extensions, rig_spec);
 
-    let ctx = execution_context::resolve_with_component(&resolve_options, component_override)?;
+    let mut ctx = execution_context::resolve_with_component(&resolve_options, component_override)?;
+    if args.preset.is_some() {
+        // Normalize dotted overrides on top of component defaults before the
+        // bench runner projects the typed bench_env object to process env.
+        let mut settings = ctx.settings.into_iter().collect();
+        super::presets::apply_overrides(&mut settings, setting_args);
+        ctx.settings = settings.into_iter().collect();
+    }
     super::warn_unknown_setting_keys(
         &ctx,
-        &args.setting_args,
+        setting_args,
         rig_spec
             .and_then(|spec| spec.bench.as_ref())
             .map(|bench| bench.accepted_settings.as_slice())
@@ -731,11 +745,16 @@ fn run_component_with_rig_context(
     let selected_scenarios = selected_scenario_ids(args, rig_spec)?;
 
     if let Some(spec) = rig_spec {
+        let mut check_settings = ctx.resolved_settings().string_overrides();
+        if args.preset.is_some() {
+            // Keep the flat invocation keys available to rig pipeline interpolation.
+            check_settings.extend(bench_prepare_settings(setting_args));
+        }
         run_rig_workload_preflight(
             spec,
             ctx.extension_id.as_deref(),
             &selected_scenarios,
-            &ctx.resolved_settings().string_overrides(),
+            &check_settings,
         )?;
     }
 
@@ -985,6 +1004,7 @@ mod tests {
             rig_concurrency: 1,
             scenario_ids: Vec::new(),
             profile: None,
+            preset: None,
             ci_profile: None,
             ci_job: None,
             ignore_default_baseline: false,

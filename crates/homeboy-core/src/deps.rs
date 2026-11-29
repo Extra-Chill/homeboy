@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod checkout_reuse;
 mod dependency_graph;
 mod output_cache;
 mod stack_refresh;
@@ -30,6 +31,24 @@ pub use dependency_graph::{
     DependencyStackEdgeOutdatedStatus, DependencyStackEdgeStatus, DependencyStackOutdatedStatus,
     DependencyStackPlan, DependencyStackPlanStep, DependencyStackStatus,
 };
+/// Dependency metadata read without invoking package managers or provider scripts.
+#[derive(Debug, Default)]
+pub struct DependencyDeclarations {
+    pub identities: std::collections::BTreeSet<String>,
+    pub packages: Vec<DependencyDeclaration>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DependencyDeclaration {
+    pub package: DependencyPackage,
+    pub manifest: Option<PathBuf>,
+    pub lockfile: Option<PathBuf>,
+}
+
+pub fn dependency_declarations(component: &Component) -> Result<DependencyDeclarations> {
+    provider::static_dependency_snapshot(component, Path::new(&component.local_path))
+}
+
 pub use stack_refresh::{
     release_range_breaking_verdict, stack_refresh, stack_refresh_for_component,
     stack_refresh_nonbreaking_for_component, DependencyStackBreakingVerdict,
@@ -253,6 +272,7 @@ pub fn hydrate_declared_dependencies_for_component(
                 package_root,
                 policy,
                 deadline,
+                None,
             )
         }
         DependencyHydrationComponent::Unavailable => Ok(Vec::new()),
@@ -357,6 +377,27 @@ pub fn hydrate_declared_dependencies_with_component(
         package_root,
         policy,
         Instant::now() + policy.timeout,
+        None,
+    )
+}
+
+/// Prepare a comparison checkout using the normal dependency hydration pipeline.
+/// When both checkouts declare the same keyed install, try copying its outputs
+/// from the candidate before using the shared cache or running an install.
+pub(crate) fn hydrate_comparison_dependencies(
+    component: &Component,
+    path: &Path,
+    candidate: &Path,
+) -> Result<Vec<DependencyHydrationOutcome>> {
+    let policy = DependencyHydrationPolicy::default();
+    hydrate_declared_dependencies_unlocked(
+        component,
+        path,
+        "lint_changed_since_baseline",
+        ".",
+        &policy,
+        Instant::now() + policy.timeout,
+        Some(candidate),
     )
 }
 
@@ -367,6 +408,7 @@ fn hydrate_declared_dependencies_unlocked(
     package_root: &str,
     policy: &DependencyHydrationPolicy,
     deadline: Instant,
+    reuse_from: Option<&Path>,
 ) -> Result<Vec<DependencyHydrationOutcome>> {
     let mut component = component.clone();
     if hydration_deadline_expired(policy, deadline) {
@@ -397,6 +439,7 @@ fn hydrate_declared_dependencies_unlocked(
     let mut cache_mappings = BTreeMap::new();
     let mut auth_mappings = BTreeMap::new();
     let mut secrets = HydrationSecrets::default();
+    let mut candidate_plans = None;
 
     for provider in providers {
         if hydration_deadline_expired(policy, deadline) {
@@ -425,6 +468,36 @@ fn hydrate_declared_dependencies_unlocked(
         if hydration_deadline_expired(policy, deadline) {
             outcomes.push(deadline_hydration_outcome(policy, workspace, package_root));
             break;
+        }
+        if let Some(candidate) =
+            reuse_from.filter(|candidate| !plan.cache_key_files.is_empty() && candidate.is_dir())
+        {
+            let plans = candidate_plans.get_or_insert_with(|| {
+                checkout_reuse::candidate_plans(&component, candidate, policy, deadline)
+            });
+            if hydration_deadline_expired(policy, deadline) {
+                outcomes.push(deadline_hydration_outcome(policy, workspace, package_root));
+                break;
+            }
+            if plans
+                .iter()
+                .any(|candidate| checkout_reuse::reuse(&plan, candidate))
+            {
+                outcomes.push(hydration_outcome(
+                    workspace,
+                    package_root,
+                    crate::redaction::redact_string(&plan.provider_id),
+                    crate::redaction::redact_argv(&plan.install.argv()),
+                    plan.install.cwd.display().to_string(),
+                    "matching_candidate_install".to_string(),
+                    DependencyHydrationTermination::NotStarted,
+                    DependencyHydrationStatus::Reused,
+                    None,
+                    String::new(),
+                    String::new(),
+                ));
+                continue;
+            }
         }
         let (auth_environment, auth_evidence) =
             hydration_download_auth(&plan, &policy.environment, &mut secrets)?;

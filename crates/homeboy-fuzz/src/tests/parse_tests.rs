@@ -60,6 +60,31 @@ fn parse_fuzz_results_file_reads_campaign_contract() {
 }
 
 #[test]
+fn fuzz_campaign_metadata_round_trips_legacy_json() {
+    for metadata in [
+        json!(null),
+        json!({}),
+        json!("runner note"),
+        json!([null, {"status": " NOT-EXECUTED "}]),
+        json!({
+            "status": "future_status",
+            "success": "unrecognized",
+            "case_counts": {"errored": 0, "runner_category": 3},
+            "artifact_refs": ["report.json"],
+            "runner_specific": {"details": [1, null, "note"]}
+        }),
+    ] {
+        let raw = json!({"id": "campaign", "safety_class": "read_only", "metadata": metadata});
+        let campaign: FuzzCampaign = serde_json::from_value(raw).expect("parse campaign");
+        let serialized = serde_json::to_value(campaign).expect("serialize campaign");
+        assert_eq!(
+            serialized.get("metadata"),
+            (!metadata.is_null()).then_some(&metadata)
+        );
+    }
+}
+
+#[test]
 fn parse_fuzz_target_inventory_file_reads_and_normalizes_inventory_contract() {
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().join("fuzz-inventory.json");

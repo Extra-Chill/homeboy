@@ -580,6 +580,39 @@ mod release_deadline_tests {
     }
 }
 
+/// Only portable workload contracts are covered, not read-only subcommands
+/// (bench history, fuzz doctor) or runner-side invocations of those workloads.
+fn lab_local_execution_denial(cli: &Cli) -> Option<&'static str> {
+    use crate::core::resource_policy_context as context;
+    if crate::core::lab_routing::is_lab_offload_subprocess()
+        || context::is_managed_runner_placement_context()
+        || context::has_lab_execution_provenance()
+    {
+        return None;
+    }
+    let contract = cli
+        .command
+        .lab_contract()
+        .filter(|contract| contract.is_portable())?;
+    let config = crate::core::defaults::load_config();
+    match contract.hot_label {
+        "review lint" => config.lab_local_execution_denial("lint"),
+        "review test" => config.lab_local_execution_denial("test").or_else(|| {
+            // The ordinary test pipeline can also run the lint gate.
+            if let Commands::Review(review) = &cli.command {
+                if matches!(&review.command, Some(crate::commands::review::ReviewCommand::Test(args)) if !args.skip_lint) {
+                    return config.lab_local_execution_denial("lint");
+                }
+            }
+            None
+        }),
+        "review" => config
+            .lab_local_execution_denial("lint")
+            .or_else(|| config.lab_local_execution_denial("test")),
+        class => config.lab_local_execution_denial(class),
+    }
+}
+
 fn generic_route_policy_snapshot(
     cli: &Cli,
     selected_runner_id: Option<String>,
@@ -1450,6 +1483,7 @@ impl CliRuntime {
             return std::process::ExitCode::from(2);
         }
 
+        place_colocated_auto_cook(&mut cli, crate::runner::lab_runner_wait_target);
         if let Err(error) = place_required_environment(&mut cli) {
             output_runtime::emit_json_result_for_identity(
                 Err(error),
@@ -1695,7 +1729,7 @@ impl CliRuntime {
                 live_lab_readiness,
                 crate::runner::lab_runner_wait_target,
             );
-            let result = match crate::core::parsed_command_preflight::resolve_parsed_command_preflight(
+            let result = match crate::core::parsed_command_preflight::resolve_with_local_execution_policy(
                 normalized.clone(),
                 preflight_input.clone(),
                 crate::core::parsed_command_preflight::ParsedCommandPolicySnapshot {
@@ -1717,6 +1751,7 @@ impl CliRuntime {
                     }),
                     auto_local_capacity_fallback: false,
                 },
+                lab_local_execution_denial(&cli),
             ) {
                 Ok(result) => result,
                 Err(err) => {
@@ -2775,6 +2810,8 @@ fn preflight_hot_command_with_input(
     }
     if let Some(hot_command) = resource_policy::hot_command_for_cli(cli) {
         if let Ok((resources, _)) = preflight() {
+            let local_execution_denial = lab_local_execution_denial(cli)
+                .filter(|_| !cli.placement.is_explicit_local_override());
             let mut lab_readiness = if hot_command.lab_offload_supported {
                 parsed_command_runner_evidence(
                     cli,
@@ -2860,7 +2897,8 @@ fn preflight_hot_command_with_input(
                     .as_ref()
                     .and_then(|readiness| readiness.selected_runner_id.as_deref()),
             );
-            let required_lab_placement = required_lab_placement(cli, hot_command);
+            let required_lab_placement =
+                local_execution_denial.is_some() || required_lab_placement(cli, hot_command);
             let runner_admits_offload = resource_policy::runner_admits_lab_dispatch(
                 hot_command,
                 &resources,
@@ -2882,12 +2920,13 @@ fn preflight_hot_command_with_input(
                             .unwrap_or(false)
                     })
                 });
-            let auto_local_capacity_fallback = resource_policy::admits_auto_local_capacity_fallback(
-                hot_command,
-                &resources,
-                lab_readiness.as_ref(),
-                cli.placement,
-            );
+            let auto_local_capacity_fallback = local_execution_denial.is_none()
+                && resource_policy::admits_auto_local_capacity_fallback(
+                    hot_command,
+                    &resources,
+                    lab_readiness.as_ref(),
+                    cli.placement,
+                );
             let required_lab_runner = required_lab_placement
                 .then_some(selected_lab_runner)
                 .flatten();
@@ -2952,7 +2991,7 @@ fn preflight_hot_command_with_input(
             let selected_runner_id = resource_policy_context.runner_selection.runner_id.clone();
             resource_policy::capture_context(resource_policy_context.clone());
             let result =
-                match crate::core::parsed_command_preflight::resolve_parsed_command_preflight(
+                match crate::core::parsed_command_preflight::resolve_with_local_execution_policy(
                     normalized_args.to_vec(),
                     preflight_input.clone(),
                     crate::core::parsed_command_preflight::ParsedCommandPolicySnapshot {
@@ -2993,6 +3032,7 @@ fn preflight_hot_command_with_input(
                         runner_admitted: runner_admits_offload,
                         auto_local_capacity_fallback,
                     },
+                    local_execution_denial,
                 ) {
                     Ok(result) => result,
                     Err(err) => {
@@ -3069,10 +3109,41 @@ fn live_lab_readiness(
         .unwrap_or_else(crate::runner::refresh_lab_runner_readiness_for_admission)
 }
 
+/// On a co-located controller the only Lab runner is this host's own daemon,
+/// so `--placement auto` for a Cook means local execution. Resolving it once,
+/// before admission, keeps every later stage on the local route: offloading
+/// would hand the Cook back to this machine, and a queued admission would wait
+/// on that daemon's runner admission instead of this host's local Cook slots.
+fn place_colocated_auto_cook(
+    cli: &mut Cli,
+    lab_wait_target: impl FnOnce() -> crate::core::Result<Option<String>>,
+) {
+    let cook = matches!(
+        cli.command,
+        Commands::AgentTask(crate::commands::agent_task::AgentTaskArgs {
+            command: crate::commands::agent_task::AgentTaskCommand::Cook(_),
+        })
+    );
+    if cook
+        && cli.placement == crate::cli_surface::Placement::Auto
+        && cli.runner.is_none()
+        && lab_wait_target()
+            .ok()
+            .flatten()
+            .as_deref()
+            .is_some_and(crate::runner::runners::is_host_daemon_runner)
+    {
+        cli.placement = crate::cli_surface::Placement::Local;
+    }
+}
+
 fn place_required_environment(cli: &mut Cli) -> crate::core::Result<()> {
     let Some(requested) = &cli.require_environment else {
         return Ok(());
     };
+    let requires_remote = cli.placement.requests_lab()
+        || (cli.placement != crate::cli_surface::Placement::Local
+            && lab_local_execution_denial(cli).is_some());
     let mut offered = Vec::new();
     for runner in crate::runner::runners::list()? {
         if cli.runner.as_ref().is_some_and(|id| id != &runner.id) {
@@ -3083,8 +3154,7 @@ fn place_required_environment(cli: &mut Cli) -> crate::core::Result<()> {
         {
             continue;
         }
-        if cli.placement.requests_lab() && runner.kind == homeboy_runner_contract::RunnerKind::Local
-        {
+        if requires_remote && runner.kind == homeboy_runner_contract::RunnerKind::Local {
             continue;
         }
         offered.push(homeboy_runner_contract::RunnerEnvironmentOffer {
@@ -3166,21 +3236,6 @@ fn parsed_command_runner_evidence(
                 )), Some(runner_id.to_string()));
             }
         }
-    }
-    // On a co-located controller the only Lab runner is this host's own
-    // daemon, so Auto runs the Cook here. That holds whatever the daemon's
-    // admission state: under pressure it selects no runner, and queueing for
-    // it would wait on the same machine that has free local slots.
-    if split_cook
-        && matches!(input.placement, PlacementIntent::Auto)
-        && cli.runner.is_none()
-        && lab_wait_target()
-            .ok()
-            .flatten()
-            .as_deref()
-            .is_some_and(crate::runner::runners::is_host_daemon_runner)
-    {
-        return (None, None);
     }
     let readiness = match refresh(cli.runner.as_deref()) {
         Ok(readiness) => Some(readiness),
@@ -4155,25 +4210,6 @@ mod tests {
             assert_eq!(result.selected_runner_id.as_deref(), Some("lab-a"));
         }
 
-        // A co-located host daemon is not a remote offload destination, even
-        // while pressure leaves it selecting no runner: Auto runs locally.
-        let (readiness, selected) = parsed_command_runner_evidence(
-            &cli,
-            &input,
-            |_| {
-                let mut blocked =
-                    lab_readiness(crate::runner::runners::LabRunnerReadinessState::CapacityBlocked);
-                blocked.selected_runner_id = None;
-                blocked.available_runner_ids = Vec::new();
-                blocked.reasons = vec!["capacity_unknown".to_string(), "pressure".to_string()];
-                Ok(blocked)
-            },
-            || Ok(Some("host-daemon".to_string())),
-        );
-        let local = resolve(readiness, selected).expect("Cook on the Lab resolves locally");
-        assert_eq!(local.placement.selected, EffectiveExecutionPlacement::Local);
-        assert!(local.selected_runner_id.is_none());
-
         let explicit_args: Vec<&str> = args.iter().copied().chain(["--placement", "lab"]).collect();
         let explicit = Cli::parse_from(explicit_args);
         let explicit_input =
@@ -4229,6 +4265,66 @@ mod tests {
         assert!(error
             .message
             .contains("`--placement auto` does not run this workload on the controller"));
+    }
+
+    #[test]
+    fn auto_cook_on_a_colocated_lab_is_local_before_admission() {
+        let cook = |placement: &'static str, runner: Option<&'static str>| {
+            let mut args = vec!["homeboy"];
+            match runner {
+                Some(runner) => args.extend(["--runner", runner]),
+                None => args.extend(["--placement", placement]),
+            }
+            args.extend([
+                "agent-task",
+                "cook",
+                "--prompt",
+                "x",
+                "--to-worktree",
+                "fixture@task",
+                "--verify",
+                "true",
+            ]);
+            Cli::parse_from(args)
+        };
+        let auto_status = Cli::parse_from(["homeboy", "agent-task", "status", "run-1"]);
+        for (mut cli, lab_runner, expected) in [
+            // The Lab runner is this host: Auto runs locally, so the Cook takes
+            // no durable admission that would wait on the busy host daemon.
+            (
+                cook("auto", None),
+                "host-daemon",
+                crate::cli_surface::Placement::Local,
+            ),
+            // A remote Lab keeps Auto routing and its queued admission.
+            (
+                cook("auto", None),
+                "homeboy-lab",
+                crate::cli_surface::Placement::Auto,
+            ),
+            // Explicit placement and runner pins are the caller's choice.
+            (
+                cook("lab", None),
+                "host-daemon",
+                crate::cli_surface::Placement::Lab,
+            ),
+            (
+                cook("auto", Some("lab-a")),
+                "host-daemon",
+                crate::cli_surface::Placement::Auto,
+            ),
+            (
+                auto_status,
+                "host-daemon",
+                crate::cli_surface::Placement::Auto,
+            ),
+        ] {
+            place_colocated_auto_cook(&mut cli, || Ok(Some(lab_runner.to_string())));
+            assert_eq!(cli.placement, expected, "{lab_runner}");
+            if expected == crate::cli_surface::Placement::Local {
+                assert!(!nonlocal_cook_requires_durable_admission(&cli));
+            }
+        }
     }
 
     #[test]

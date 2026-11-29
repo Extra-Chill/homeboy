@@ -70,9 +70,42 @@ Unresolvable or failed edges still block release. This policy does not change
 `homeboy deps stack refresh`. In-release refresh does not run in `--head` or
 prepared-release resume mode.
 
+## Cascade releases
+
+Preview a root release and its dependents before authorizing any mutation:
+
+```sh
+homeboy release <component> --path <checkout> --cascade --dry-run
+homeboy release <component> --path <checkout> --cascade --apply --cascade-plan <ID>
+```
+
+The preview returns `data.cascade_plan`, including the plan `id`, whether the
+whole cascade is `applicable`, and topologically ordered `nodes`. Each node
+reports the checkout, source revision, versions, tag, required preflight gates,
+and incoming pin changes where those details can be resolved. Use the per-node
+`preview_command` or `release_command` for independent releases. For dependents,
+review and commit their listed pin changes before using the release command.
+
+Preview reads registered components, explicit `dependency_stack` edges, and
+package identities and pins exposed by declarative dependency adapters. It does
+not run dependency scripts, package managers, gates, or extension actions, and
+it queries remote refs without fetching. Declare an explicit stack edge if a
+dependency is known only to a script or points to an unregistered component.
+Ambiguous ownership, unresolved pins, and release policies requiring separate
+work are reported rather than guessed. Sync missing history or tags yourself,
+then rerun the preview. A dependency cycle prevents a valid plan.
+
+Apply requires the ID from a fresh preview and the same release options. It
+refuses stale or inapplicable plans before release, and stops on the first
+failed node; it does not roll back releases already published. Cascading apply
+requires clean default-branch checkouts, local gates, and supported pin updates.
+Use independent releases for CI-owned, protected-branch, or staged releases.
+
 ## Options
 
 - `--dry-run`: Preview the release plan without executing
+- `--cascade`: Include downstream dependency pin updates and releases for a single root
+- `--cascade-plan <ID>`: Verify the reviewed cascade plan before applying it with `--cascade --apply`
 - `--project <PROJECT>` / `-p <PROJECT>`: Release components from a project
 - `--outdated`: With `--project`, release only components with unreleased commits
 - `--path <PATH>`: Override local path for a single-component release

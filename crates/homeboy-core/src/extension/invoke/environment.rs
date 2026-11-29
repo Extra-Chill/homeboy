@@ -40,9 +40,14 @@ pub(crate) fn prepare_capability_run(
             .and_then(|requires| requires.homeboy.as_deref()),
         homeboy_core::extension::lifecycle::read_source_revision(&execution.extension_id),
     )?;
+    let extension_settings = super::settings::overlay_checkout_validation_dependencies(
+        Path::new(shellexpand::tilde(&execution.component.local_path).as_ref()),
+        &execution.extension_id,
+        &execution.settings,
+    )?;
     let settings_json = build_settings_json(
         &manifest.settings,
-        &execution.settings,
+        &extension_settings,
         settings_overrides,
         settings_json_overrides,
     )?;

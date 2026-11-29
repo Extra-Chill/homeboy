@@ -1190,6 +1190,7 @@ mod tests {
 
     #[test]
     fn dependency_hygiene_fails_when_trace_dependency_is_behind_upstream() {
+        let _home = crate::test_support::HomeGuard::new();
         let local = tempfile::tempdir().unwrap();
         let remote = init_repo_with_upstream(local.path());
         let _writer = push_remote_update(remote.path());

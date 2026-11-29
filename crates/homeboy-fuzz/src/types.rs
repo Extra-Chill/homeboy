@@ -398,8 +398,8 @@ pub struct FuzzCampaign {
     pub replay: Option<FuzzReplayMetadata>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifecycle: Option<LifecycleResultMetadata>,
-    #[serde(default, skip_serializing_if = "Value::is_null")]
-    pub metadata: Value,
+    #[serde(default, skip_serializing_if = "crate::FuzzCampaignMetadata::is_null")]
+    pub metadata: crate::FuzzCampaignMetadata,
     #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, Value>,
 }

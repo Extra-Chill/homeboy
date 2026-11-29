@@ -3109,7 +3109,13 @@ fn continuation_source_run_id(
             lifecycle_store,
             &latest_run_id,
         ) && !super::cook_pre_execution::retryable_pre_execution_failure(&latest);
-    if !empty_terminal_attempt {
+    // Pending feedback can replace a zero-execution failure even when its
+    // original error wasn't marked retryable. Keep the replacement source,
+    // rather than falling back to the earlier attempt that published the PR.
+    if !empty_terminal_attempt
+        || (super::cook_pre_execution::can_replace_pre_execution_attempt(&latest)
+            && crate::agent_task_feedback::has_pending(lifecycle_store, &recipe.cook_id))
+    {
         return latest_run_id;
     }
     recipe
