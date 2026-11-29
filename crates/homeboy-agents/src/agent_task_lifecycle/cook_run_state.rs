@@ -563,7 +563,15 @@ impl CookRunState {
         now: chrono::DateTime<chrono::Utc>,
         jobs: &SupervisorJobs,
     ) -> Self {
-        let execution_phase = CookRunPhase::of_execution(record.state());
+        let execution_phase = match CookRunPhase::of_execution(record.state()) {
+            // A published pull request is the Cook's success receipt. A record
+            // a later projection left at `candidate_recoverable` after its
+            // publication committed still delivered its candidate (#19370).
+            CookRunPhase::CandidateRecoverable if delivery_published(record) => {
+                CookRunPhase::Succeeded
+            }
+            phase => phase,
+        };
         // Delivery, fences and live owners refine the execution phase; they
         // are observations, not durable phase-transition facts.
         let liveness = classify_liveness(record, now, jobs);
@@ -661,6 +669,12 @@ impl CookRunState {
             CookRunPhase::Queued | CookRunPhase::Running => "publication not reached",
         })
     }
+}
+
+/// The record's durable delivery published its candidate as a pull request.
+pub(crate) fn delivery_published(record: &AgentTaskRunRecord) -> bool {
+    crate::agent_task_service::CookDelivery::from_run_metadata(&record.metadata)
+        .is_some_and(|delivery| delivery.published())
 }
 
 /// A refused state write. It never mutates the record.
@@ -1234,6 +1248,73 @@ mod tests {
             assert_eq!(CookRunState::of(&next).phase, phase);
             transition_record(&next, Some(&next)).unwrap();
         }
+    }
+
+    fn published_finalization() -> Value {
+        serde_json::json!({
+            "status": "review_ready",
+            "pr_number": 1862,
+            "pr_url": "https://github.com/Extra-Chill/extrachill/pull/1862",
+        })
+    }
+
+    /// #19370: a published Cook attempt that a later projection left at
+    /// `candidate_recoverable` is classified as succeeded, not recoverable.
+    #[test]
+    fn published_delivery_settles_a_candidate_recoverable_attempt_as_succeeded() {
+        use crate::agent_task_service::set_cook_delivery_artifact_for_test;
+        let mut metadata = serde_json::json!({ "cook_id": "cook" });
+        set_cook_delivery_artifact_for_test(
+            &mut metadata,
+            "/finalization",
+            published_finalization(),
+        );
+        let state = CookRunState::of(&record(RunExecutionState::CandidateRecoverable, metadata));
+        assert_eq!(state.phase, P::Succeeded);
+        assert!(!state.recoverable);
+
+        let unpublished = record(
+            RunExecutionState::CandidateRecoverable,
+            serde_json::json!({ "cook_id": "cook" }),
+        );
+        assert_eq!(
+            CookRunState::of(&unpublished).phase,
+            P::CandidateRecoverable
+        );
+    }
+
+    /// #19370: a delivery receipt on a published run left short of
+    /// `Succeeded` moves the durable record to `Succeeded`, even when the
+    /// receipt leaves the delivery unchanged.
+    #[test]
+    fn unchanged_published_delivery_receipt_settles_the_record() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            use crate::agent_task_service::set_cook_delivery_artifact_for_test;
+            let store = crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
+                .expect("store");
+            let plan = crate::agent_task_scheduler::AgentTaskPlan::new("plan", Vec::new());
+            super::super::submit_plan_in_store(&store, &plan, Some("run-published")).expect("run");
+            store
+                .mutate_record("run-published", |record| {
+                    record.set_state_for_test(RunExecutionState::CandidateRecoverable);
+                    set_cook_delivery_artifact_for_test(
+                        &mut record.metadata,
+                        "/finalization",
+                        published_finalization(),
+                    );
+                    true
+                })
+                .expect("seed published candidate_recoverable record");
+
+            let record = super::super::record_cook_finalization_in_store(
+                &store,
+                "run-published",
+                published_finalization(),
+            )
+            .expect("record finalization");
+            assert_eq!(record.state(), RunExecutionState::Succeeded);
+            assert_eq!(CookRunState::of(&record).phase, P::Succeeded);
+        });
     }
 
     /// #19108: a candidate latched recoverable while a live owner still runs
