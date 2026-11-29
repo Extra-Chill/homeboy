@@ -1529,32 +1529,38 @@ mod tests {
     }
 
     #[test]
-    fn explicit_dispatch_task_id_overrides_repo_default() {
-        let plan = build_dispatch_plan(&dispatch_request(DispatchRequestOverrides {
-            prompt: Some("Cook the controller action.".to_string()),
-            repo: Some("sample-plugin".to_string()),
-            task_id: Some("controller-loop-action-1".to_string()),
-            ..DispatchRequestOverrides::default()
-        }))
-        .expect("dispatch plan");
+    fn explicit_dispatch_task_ids_preserve_repo_grouping_and_suffix_wave_tasks() {
+        let id = "controller-loop-action";
+        for (prompt, tasks, expected) in [
+            (Some("Single task"), vec![], vec![id]),
+            (
+                None,
+                vec!["First task", "Second task"],
+                vec![id, "controller-loop-action-2"],
+            ),
+        ] {
+            let plan = build_dispatch_plan(&dispatch_request(DispatchRequestOverrides {
+                prompt: prompt.map(str::to_string),
+                tasks: tasks.into_iter().map(str::to_string).collect(),
+                repo: Some("sample-plugin".to_string()),
+                task_id: Some(id.to_string()),
+                ..DispatchRequestOverrides::default()
+            }))
+            .expect("dispatch plan");
 
-        assert_eq!(plan.group_key.as_deref(), Some("sample-plugin"));
-        assert_eq!(plan.tasks[0].task_id, "controller-loop-action-1");
-        assert_eq!(plan.tasks[0].group_key.as_deref(), Some("sample-plugin"));
-    }
-
-    #[test]
-    fn explicit_dispatch_task_id_suffixes_wave_tasks() {
-        let plan = build_dispatch_plan(&dispatch_request(DispatchRequestOverrides {
-            tasks: vec!["First task".to_string(), "Second task".to_string()],
-            repo: Some("sample-plugin".to_string()),
-            task_id: Some("controller-loop-action".to_string()),
-            ..DispatchRequestOverrides::default()
-        }))
-        .expect("dispatch plan");
-
-        assert_eq!(plan.tasks[0].task_id, "controller-loop-action");
-        assert_eq!(plan.tasks[1].task_id, "controller-loop-action-2");
+            assert_eq!(plan.group_key.as_deref(), Some("sample-plugin"));
+            assert_eq!(
+                plan.tasks
+                    .iter()
+                    .map(|task| task.task_id.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert!(plan
+                .tasks
+                .iter()
+                .all(|task| task.group_key.as_deref() == Some("sample-plugin")));
+        }
     }
 
     #[test]

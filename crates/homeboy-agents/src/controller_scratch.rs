@@ -5564,68 +5564,6 @@ mod tests {
     }
 
     #[test]
-    fn bounded_cleanup_reports_continuation() {
-        let data_root = tempfile::tempdir().expect("data root");
-        let (_observation_root, observation) = observation_store();
-        let root = tempfile::tempdir().expect("root");
-        let remote = root.path().join("remote.git");
-        run_git(
-            root.path(),
-            &["init", "--bare", remote.to_str().expect("remote")],
-        );
-        let first = clean_checkout(root.path(), &remote, "first");
-        let second = root.path().join("second");
-        run_git(
-            root.path(),
-            &[
-                "clone",
-                "-b",
-                "main",
-                remote.to_str().expect("remote"),
-                second.to_str().expect("second"),
-            ],
-        );
-        let mut first_resource = resource(&first, root.path());
-        first_resource.lifecycle_state = "released".to_string();
-        let mut second_resource = resource(&second, root.path());
-        second_resource.lease_id = "second-lease".to_string();
-        second_resource.lifecycle_state = "released".to_string();
-        write_index_at(
-            data_root.path(),
-            &ControllerScratchIndex {
-                schema: schema(),
-                resources: vec![first_resource, second_resource],
-                walk_resume: None,
-            },
-        );
-
-        let output = cleanup_at(
-            data_root.path(),
-            &observation,
-            ControllerScratchCleanupOptions {
-                apply: false,
-                limit: 1,
-                full: false,
-                retention_override_seconds: None,
-            },
-        );
-        assert_eq!(output.candidate_count, 1);
-        assert_eq!(output.candidates.len(), 1);
-        assert_eq!(output.inspected_count, 1);
-        assert_eq!(output.uninspected_resource_count, 1);
-        assert!(output.has_more);
-        assert!(output
-            .next_command
-            .as_deref()
-            .expect("continuation")
-            .contains("--cursor controller-scratch:"));
-        assert_eq!(
-            output.drain_command,
-            "homeboy cleanup --include controller-scratch --limit 10 --apply"
-        );
-    }
-
-    #[test]
     fn cleanup_commands_preserve_retention_override_and_action() {
         let options = ControllerScratchCleanupOptions {
             apply: true,
@@ -5978,10 +5916,18 @@ mod tests {
             output.candidate_count, 1,
             "limit must bound inspection, not only returned rows"
         );
+        assert_eq!(output.candidates.len(), 1);
+        assert_eq!(output.inspected_count, 1);
+        assert_eq!(output.uninspected_resource_count, 31);
+        assert!(output.has_more);
         assert!(output
             .next_command
             .as_deref()
-            .is_some_and(|command| command.contains("--cursor")));
+            .is_some_and(|command| command.contains("--cursor controller-scratch:")));
+        assert_eq!(
+            output.drain_command,
+            "homeboy cleanup --include controller-scratch --limit 10 --apply"
+        );
         assert_eq!(fs::read_dir(root.path()).expect("leases").count(), 32);
     }
 
@@ -5999,7 +5945,8 @@ mod tests {
                 let mut stored = resource(&path, root.path());
                 stored.lifecycle_state = "released".to_string();
                 stored.ephemeral = true;
-                if number % 2 == 0 {
+                // Start with a retained prefix and interleave further retained rows.
+                if [0, 1, 4, 6].contains(&number) {
                     stored.owner_pid = std::process::id();
                     protected.push(path);
                 }
@@ -6020,6 +5967,21 @@ mod tests {
             full: false,
             retention_override_seconds: Some(0),
         };
+        let preview = cleanup_at(
+            data_root.path(),
+            &observation,
+            ControllerScratchCleanupOptions {
+                apply: false,
+                limit: 2,
+                ..options
+            },
+        );
+        assert_eq!(
+            preview.candidate_count, 2,
+            "retained prefix starved the page"
+        );
+        assert_eq!(preview.applied_count, 0);
+
         let mut cursor = None;
         let mut removed = 0;
         let mut inspected = 0;
@@ -6055,73 +6017,6 @@ mod tests {
             fs::read_dir(root.path()).expect("remaining leases").count(),
             4
         );
-    }
-
-    /// A bounded pass restarts from the head of the index (the aggregate and
-    /// automatic retention never resume a cursor), so retained leases that sort
-    /// first must not consume the whole page. Live: `inspected_count 1000`,
-    /// `uninspected_resource_count 6920`, ~6 GB estimated of a 393 GB root.
-    #[test]
-    fn bounded_pass_reaches_reclaimable_scratch_behind_retained_prefix() {
-        let data_root = tempfile::tempdir().expect("data root");
-        let (_observation_root, observation) = observation_store();
-        let root = tempfile::tempdir().expect("root");
-        let mut paths: Vec<PathBuf> = (0..4)
-            .map(|number| {
-                let path = root.path().join(format!("lease-{number}"));
-                fs::create_dir(&path).expect("lease");
-                fs::write(path.join("evidence"), "evidence").expect("evidence");
-                path
-            })
-            .collect();
-        // Index order is the sweep order; the first `limit` are retained.
-        paths.sort();
-        let (retained, reclaimable) = paths.split_at(2);
-        let resources = paths
-            .iter()
-            .map(|path| {
-                let mut stored = resource(path, root.path());
-                stored.lifecycle_state = "released".to_string();
-                stored.ephemeral = true;
-                if retained.contains(path) {
-                    stored.owner_pid = std::process::id();
-                }
-                stored
-            })
-            .collect();
-        write_index_at(
-            data_root.path(),
-            &ControllerScratchIndex {
-                schema: schema(),
-                resources,
-                walk_resume: None,
-            },
-        );
-
-        let options = ControllerScratchCleanupOptions {
-            apply: false,
-            limit: 2,
-            full: false,
-            retention_override_seconds: Some(0),
-        };
-        let preview = cleanup_at(data_root.path(), &observation, options);
-        assert_eq!(
-            preview.candidate_count, 2,
-            "retained prefix starved the page: {:?}",
-            preview.retention_reasons
-        );
-
-        let applied = cleanup_at(
-            data_root.path(),
-            &observation,
-            ControllerScratchCleanupOptions {
-                apply: true,
-                ..options
-            },
-        );
-        assert_eq!(applied.applied_count, 2);
-        assert!(reclaimable.iter().all(|path| !path.exists()));
-        assert!(retained.iter().all(|path| path.join("evidence").is_file()));
     }
 
     /// Public cleanup must publish a partial page rather than eagerly sizing

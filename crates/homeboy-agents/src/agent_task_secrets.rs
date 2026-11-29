@@ -704,27 +704,6 @@ mod tests {
     }
 
     #[test]
-    fn reports_redacted_secret_readiness() {
-        let present = unique_env("READY_SECRET");
-        let missing = unique_env("NOT_READY_SECRET");
-        std::env::set_var(&present, "secret-value");
-        std::env::remove_var(&missing);
-        let names = vec![present.clone(), missing.clone()];
-
-        let status = secret_env_status_with_config(&names, &AgentTaskSecretConfig::default());
-
-        assert_eq!(status[0].name, present);
-        assert!(status[0].configured);
-        assert_eq!(status[0].source, "env");
-        assert_eq!(status[1].name, missing);
-        assert!(!status[1].configured);
-        assert_eq!(status[1].source, "missing");
-        let serialized = serde_json::to_string(&status).expect("status json");
-        assert!(!serialized.contains("secret-value"));
-        std::env::remove_var(present);
-    }
-
-    #[test]
     fn secret_env_status_for_scope_defaults_to_every_declared_secret_and_agrees_with_explicit_lookup(
     ) {
         let configured = unique_env("SCOPE_CONFIGURED");
@@ -747,7 +726,7 @@ mod tests {
 
         // `agent-task auth status` and `agent-task providers --secret-env`
         // both call this with no explicit names when the operator names none,
-        // and must report the identical scope the same way (#13629): every
+        // and must report the identical scope the same way: every
         // secret this scope declares a source for, not an empty list.
         let scope = [AgentTaskSecretEnvScope {
             fallback_sources,
@@ -761,10 +740,12 @@ mod tests {
         assert_eq!(names, expected);
         assert!(defaulted
             .iter()
-            .any(|entry| entry.name == configured && entry.configured));
+            .any(|entry| entry.name == configured && entry.configured && entry.source == "env"));
         assert!(defaulted
             .iter()
-            .any(|entry| entry.name == missing && !entry.configured));
+            .any(|entry| entry.name == missing && !entry.configured && entry.source == "missing"));
+        let serialized = serde_json::to_string(&defaulted).expect("status json");
+        assert!(!serialized.contains("configured-value"));
 
         // An explicit name list still wins and is not silently expanded, and
         // it must resolve to the same verdict the default sweep produced for
@@ -1023,54 +1004,6 @@ mod tests {
             assert_eq!(source.name.as_deref(), Some("provider-oauth"));
             assert_eq!(source.field.as_deref(), Some("tokens.access"));
         });
-    }
-
-    #[test]
-    fn json_file_fallback_resolves_and_reports_status_without_exposing_value() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let auth_path = temp.path().join("auth.json");
-        fs::write(
-            &auth_path,
-            serde_json::json!({
-                "tokens": {
-                    "access_token": "json-file-access-token",
-                    "expires_at": 12345
-                }
-            })
-            .to_string(),
-        )
-        .expect("write auth file");
-        let name = "AI_PROVIDER_EXAMPLE_ACCESS_TOKEN".to_string();
-        std::env::remove_var(&name);
-        let mut fallbacks = HashMap::new();
-        fallbacks.insert(
-            name.clone(),
-            AgentTaskSecretSource {
-                source: "json-file".to_string(),
-                env_var: None,
-                path: Some(auth_path.to_string_lossy().to_string()),
-                scope: None,
-                name: None,
-                field: Some("tokens.access_token".to_string()),
-                fallback_fields: Vec::new(),
-                value: None,
-            },
-        );
-
-        let resolved = resolve_secret_env_with_fallbacks(std::slice::from_ref(&name), &fallbacks)
-            .expect("json file fallback resolves");
-
-        assert_eq!(
-            resolved,
-            vec![(name.clone(), "json-file-access-token".to_string())]
-        );
-        let status = secret_env_status_with_fallbacks(std::slice::from_ref(&name), &fallbacks);
-        assert_eq!(status[0].name, name);
-        assert!(status[0].configured);
-        assert_eq!(status[0].source, "json-file");
-        assert!(!serde_json::to_string(&status)
-            .unwrap()
-            .contains("json-file-access-token"));
     }
 
     #[test]

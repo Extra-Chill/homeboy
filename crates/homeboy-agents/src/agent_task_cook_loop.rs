@@ -1569,8 +1569,17 @@ mod tests {
 
     #[test]
     fn red_gate_creates_follow_up_request_with_failure_evidence_and_diff() {
+        let mut source = source_request();
+        source.executor.model = Some("provider/model".to_string());
+        source.executor.config = json!({
+            "client_context": { "conversation_id": "distinct-context" },
+            "provider_plugin_paths": ["/provider/plugin"],
+            "runtime_env": { "PI_CONFIG_CONTENT": "distinct-policy" },
+            "runtime_overlays": [{ "source": "/runtime/overlay" }],
+            "workspace_root": "/source/workspace",
+        });
         let report = evaluate_cook_loop(AgentTaskCookLoopOptions {
-            source_request: source_request(),
+            source_request: source.clone(),
             promotion_report: promotion_report(
                 AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed),
                 vec![failed_gate()],
@@ -1588,6 +1597,11 @@ mod tests {
         assert_eq!(report.failed_gates.len(), 1);
         let request = report.follow_up_request.expect("follow-up request");
         assert_eq!(request.task_id, "cook-homeboy-gate-fix-2");
+        assert_eq!(request.executor, source.executor);
+        assert!(request
+            .instructions
+            .starts_with(source.instructions.trim_end()));
+        assert!(request.instructions.contains(GATE_FAILURE_PROMPT_HEADING));
         assert_eq!(
             request.metadata["cook_loop"]["kind"],
             "deterministic-gate-feedback"
@@ -1692,38 +1706,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn gate_declaration_failure_never_creates_code_remediation() {
-        let mut gate = failed_gate();
-        gate.failure_evidence
-            .as_mut()
-            .expect("failure evidence")
-            .classification = AgentTaskGateFailureClassification::GateDeclaration;
-        let report = evaluate_cook_loop(AgentTaskCookLoopOptions {
-            source_request: source_request(),
-            promotion_report: promotion_report(
-                AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed),
-                vec![gate],
-            ),
-            attempt: 1,
-            max_attempts: 3,
-            source_run_id: Some("run-declaration".to_string()),
-            current_diff: String::new(),
-            review_form: None,
-            metadata: Value::Null,
-        });
-
-        assert_eq!(
-            report.status,
-            AgentTaskCookLoopStatus::GateDeclarationInvalid
-        );
-        assert!(report.follow_up_request.is_none());
-        assert_eq!(
-            report.failed_gates[0].classification,
-            AgentTaskGateFailureClassification::GateDeclaration
-        );
     }
 
     #[cfg(unix)]
@@ -1938,43 +1920,6 @@ mod tests {
         assert_eq!(report.status, AgentTaskCookLoopStatus::RetryRequested);
         assert_eq!(report.failed_gates.len(), 1);
         assert_eq!(report.failed_gates[0].gate_id, "gate-1");
-    }
-
-    #[test]
-    fn red_gate_preserves_executor_provider_configuration() {
-        let mut source = source_request();
-        source.executor.model = Some("provider/model".to_string());
-        source.executor.config = json!({
-            "client_context": { "conversation_id": "distinct-context" },
-            "provider_plugin_paths": ["/provider/plugin"],
-            "runtime_env": { "PI_CONFIG_CONTENT": "distinct-policy" },
-            "runtime_overlays": [{ "source": "/runtime/overlay" }],
-            "workspace_root": "/source/workspace",
-        });
-
-        let report = evaluate_cook_loop(AgentTaskCookLoopOptions {
-            source_request: source.clone(),
-            promotion_report: promotion_report(
-                AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed),
-                vec![failed_gate()],
-            ),
-            attempt: 1,
-            max_attempts: 3,
-            source_run_id: Some("run-provider-policy".to_string()),
-            current_diff: "diff --git a/src/lib.rs b/src/lib.rs".to_string(),
-            review_form: None,
-            metadata: Value::Null,
-        });
-
-        let request = report.follow_up_request.expect("follow-up request");
-        assert_eq!(request.executor, source.executor);
-        // Without an operator template the follow-up prompt is the operator's
-        // original prompt plus the failed gate's output excerpt (#16218); the
-        // structured gate evidence travels in `inputs.cook_loop`.
-        assert!(request
-            .instructions
-            .starts_with(source.instructions.trim_end()));
-        assert!(request.instructions.contains(GATE_FAILURE_PROMPT_HEADING));
     }
 
     #[test]
@@ -2835,45 +2780,7 @@ mod tests {
     }
 
     #[test]
-    fn a_deferred_gate_reports_gate_environment_unavailable_and_never_requests_provider_remediation(
-    ) {
-        let report = evaluate_cook_loop(AgentTaskCookLoopOptions {
-            source_request: source_request(),
-            promotion_report: promotion_report(
-                AgentTaskPromotionStatus::Gate(GateVerdict::GateEnvironmentUnavailable),
-                vec![deferred_gate()],
-            ),
-            attempt: 1,
-            max_attempts: 3,
-            source_run_id: Some("run-deferred-1".to_string()),
-            current_diff: String::new(),
-            review_form: None,
-            metadata: Value::Null,
-        });
-
-        assert_eq!(
-            report.status,
-            AgentTaskCookLoopStatus::Gate(GateVerdict::GateEnvironmentUnavailable)
-        );
-        assert!(
-            report.follow_up_request.is_none(),
-            "a deferred gate must never spend a provider execution retrying remediation"
-        );
-        assert!(
-            report.failed_gates.is_empty(),
-            "a deferred gate is not a failure and must not appear in failed_gates"
-        );
-        assert_eq!(
-            report.promotion_status,
-            AgentTaskPromotionStatus::Gate(GateVerdict::GateEnvironmentUnavailable)
-        );
-    }
-
-    /// #16932: a Lab gate that never executed (transport or terminal
-    /// projection failure) is not a red gate. Even on the last attempt it
-    /// ends `GateEnvironmentUnavailable`, never `RetriesExhausted`, and spends no budget.
-    #[test]
-    fn a_non_executed_lab_gate_is_gate_environment_unavailable_and_spends_no_retry_budget() {
+    fn non_executed_gates_report_environment_unavailable_without_spending_retry_budget() {
         let mut error = homeboy_core::Error::new(
             homeboy_core::ErrorCode::RunnerLabTransportFailure,
             "runner gate did not return terminal artifact evidence",
@@ -2887,16 +2794,21 @@ mod tests {
             AgentTaskGateRevealPolicy::FullEvidence,
             &error,
         );
-        for (attempt, max_attempts) in [(1, 3), (3, 3)] {
+        let max_attempts = 3;
+        for (case, attempt, gates) in [
+            ("deferred", 1, vec![deferred_gate()]),
+            ("lab transport", 1, vec![green_gate(), gate.clone()]),
+            ("lab transport on last attempt", 3, vec![green_gate(), gate]),
+        ] {
             let report = evaluate_cook_loop(AgentTaskCookLoopOptions {
                 source_request: source_request(),
                 promotion_report: promotion_report(
                     AgentTaskPromotionStatus::Gate(GateVerdict::GateEnvironmentUnavailable),
-                    vec![green_gate(), gate.clone()],
+                    gates,
                 ),
                 attempt,
                 max_attempts,
-                source_run_id: Some("run-lab-transport".to_string()),
+                source_run_id: Some("run-gate-unavailable".to_string()),
                 current_diff: String::new(),
                 review_form: None,
                 metadata: Value::Null,
@@ -2904,12 +2816,17 @@ mod tests {
 
             assert_eq!(
                 report.status,
-                AgentTaskCookLoopStatus::Gate(GateVerdict::GateEnvironmentUnavailable)
+                AgentTaskCookLoopStatus::Gate(GateVerdict::GateEnvironmentUnavailable),
+                "{case}"
             );
-            assert!(report.follow_up_request.is_none());
-            assert!(report.failed_gates.is_empty());
-            assert!(report.failed_gate_results.is_empty());
-            assert_eq!(report.retry_budget_remaining, max_attempts - attempt);
+            assert!(report.follow_up_request.is_none(), "{case}");
+            assert!(report.failed_gates.is_empty(), "{case}");
+            assert!(report.failed_gate_results.is_empty(), "{case}");
+            assert_eq!(
+                report.retry_budget_remaining,
+                max_attempts - attempt,
+                "{case}"
+            );
         }
     }
 

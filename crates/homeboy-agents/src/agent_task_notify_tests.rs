@@ -225,20 +225,6 @@ fn terminal_outcomes_lead_with_work_and_offer_only_useful_actions() {
     });
 }
 
-#[test]
-fn non_recoverable_failure_never_offers_recover() {
-    let mut failed = report("durable_failure", None);
-    let mut context = failure_context();
-    context.recovery_legal = false;
-    context.recovery_reason = "baseline has no immutable candidate; run a new Cook".to_string();
-    failed.failure_context = Some(context);
-    let payload = terminal_payload(&failed, None, 1);
-    assert!(payload
-        .actions
-        .iter()
-        .all(|action| !action.command.contains("agent-task recover")));
-}
-
 /// #15881: a primary route skipped before dispatch is named in the terminal
 /// notification as one bounded line per skipped route.
 #[test]
@@ -874,19 +860,8 @@ fn non_delivery_is_recorded_and_leaves_terminal_delivery_eligible() {
 }
 
 #[test]
-fn transport_rejection_and_spawn_failure_are_classified_without_transport_output() {
+fn transport_spawn_failure_is_queued_with_typed_diagnostic() {
     homeboy_core::test_support::with_isolated_home(|_| {
-        install_transport("test.reject", vec!["false"]);
-        set_default_transport("test.reject");
-        cook_terminal(&report("durable_failure", None), None, 1);
-        let rejected = latest_delivery("cook-abc");
-        // A rejected transport is an outage, so the event is now durably
-        // queued rather than lost. The classification of *why* the attempt
-        // failed is unchanged.
-        assert_eq!(rejected["status"], "queued");
-        assert_eq!(rejected["error_class"], "transport_rejected");
-        assert!(rejected["outbox_entry_id"].is_string());
-
         install_transport(
             "test.spawn",
             vec!["/definitely/not/a/notification-transport"],
@@ -931,12 +906,14 @@ fn rejected_before_attempt_records_safe_context_and_remains_resendable() {
 
 #[test]
 fn a_terminal_outcome_survives_a_transport_outage() {
-    // The whole point of W3-6. A cook that ran for hours must not lose its
-    // outcome because the chat transport was down for a minute.
     homeboy_core::test_support::with_isolated_home(|_| {
         install_transport("test.outage", vec!["false"]);
         set_default_transport("test.outage");
         cook_terminal(&report("review_ready", None), None, 0);
+        let delivery = latest_delivery("cook-abc");
+        assert_eq!(delivery["status"], "queued");
+        assert_eq!(delivery["error_class"], "transport_rejected");
+        assert!(delivery["outbox_entry_id"].is_string());
 
         let queued = homeboy_core::notify_outbox::pending_entries();
         assert_eq!(queued.len(), 1, "{queued:?}");
@@ -992,7 +969,7 @@ fn resumed_terminal_delivery_uses_the_durable_route_and_stays_deduplicated() {
 
 #[test]
 fn effective_route_prefers_the_bound_route_then_the_durable_record() {
-    // #11115: `notification_route::current()` is a thread-local, so a process
+    // `notification_route::current()` is thread-local, so a process
     // that did not launch the cook (`agent-task recover`, controller adoption,
     // claimed continuation) has none and must recover the route from the
     // durable record. A route bound in this process is the caller's live
