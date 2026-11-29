@@ -2,6 +2,11 @@
 
 All notable changes to Homeboy Action will be documented in this file.
 
+## [2.28.3] - 2026-11-29
+
+### Changed
+- delegate extension refresh and dependency setup to core
+
 ## [2.28.2] - 2026-11-29
 
 ### Fixed
