@@ -5,18 +5,20 @@ use homeboy_core::{Error, Result};
 
 use super::*;
 
-pub(super) fn push_path_setting_value(raw: &str, values: &mut Vec<String>) {
+pub(super) fn push_path_setting_value(raw: &str, is_json: bool, values: &mut Vec<String>) {
     let Some((key, value)) = raw.split_once('=') else {
         return;
     };
     if key.trim().is_empty() || value.trim().is_empty() {
         return;
     }
-    if let Ok(json) = serde_json::from_str::<serde_json::Value>(value) {
-        collect_path_setting_json_values(&json, values);
-    } else {
-        values.push(value.to_string());
+    if is_json {
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(value) {
+            collect_path_setting_json_values(&json, values);
+            return;
+        }
     }
+    values.push(value.to_string());
 }
 
 pub(super) fn collect_path_setting_json_values(
