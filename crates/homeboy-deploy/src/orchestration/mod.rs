@@ -687,16 +687,12 @@ pub(super) fn prepare_components(
         }
         prepared_deployments.deployments = selected;
         if config.dry_run || prepared_deployments.is_empty() {
-            let skipped = preview_results
-                .iter()
-                .filter(|entry| entry.status == "skipped")
-                .count() as u32;
             let mut result = DeployOrchestrationResult {
                 summary: DeploySummary {
                     total: preview_results.len() as u32,
                     succeeded: 0,
                     failed: 0,
-                    skipped,
+                    skipped: 0,
                 },
                 results: preview_results,
                 deploy_run_id: None,
@@ -1655,12 +1651,12 @@ mod tests {
                 PreparedDeployment::Apply(_) => panic!("preview must not apply"),
             };
             assert_eq!(preview.summary.total, 2, "{:?}", preview.results);
-            assert_eq!(preview.summary.skipped, 1);
+            assert_eq!(preview.summary.skipped, 0);
             let json = serde_json::to_value(preview.results).unwrap();
             let rows = json.as_array().unwrap();
             let changed = rows.iter().find(|row| row["id"] == "changed").unwrap();
             let matching = rows.iter().find(|row| row["id"] == "matching").unwrap();
-            for (row, status) in [(changed, "planned"), (matching, "skipped")] {
+            for (row, status) in [(changed, "planned"), (matching, "current")] {
                 assert_eq!(row["status"], status);
                 let path = Path::new(row["artifact_path"].as_str().unwrap());
                 assert!(path.is_absolute() && path.is_file(), "{}", path.display());

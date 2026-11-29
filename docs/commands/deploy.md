@@ -74,7 +74,7 @@ If no component IDs are provided and none of `--all`, `--outdated`, `--behind-up
   "results": [
     {
       "id": "<component_id>",
-      "status": "deployed|applied_unverified|failed|skipped|planned|checked",
+      "status": "deployed|applied_unverified|failed|skipped|planned|current|checked",
       "deploy_reason": "explicitly_selected|all_selected|version_mismatch|unknown_local_version|unknown_remote_version",
       "component_status": "up_to_date|version_up_to_date_content_unverified|needs_update|behind_remote|behind_upstream|source_stale|remote_modified|missing|mixed_drift|unknown",
       "local_version": "<v>|null",
@@ -130,7 +130,7 @@ Notes:
 - `deploy_reason` is omitted when not applicable.
 - `status: "applied_unverified"` means the artifact mutation completed, but Homeboy could not complete a post-deploy verification read from the applied tree after bounded retries. Treat it as terminal-no-retry for mutation, inspect the preserved artifact and exit-code evidence, and reverify with `homeboy deploy <project> --check`.
 - `component_status` is only present when using `--check` or `--check --dry-run`.
-- `artifact_path` normally describes the configured artifact. In exact-ref `--outdated` previews it is the absolute path to the prepared package, for both `planned` and `skipped` (already matching) results. Strategies without a package have no package path.
+- `artifact_path` normally describes the configured artifact. In exact-ref `--outdated` previews it is the absolute path to the prepared package, for both `planned` and `current` (already matching the target) results. Strategies without a package have no package path.
 - `content_key`, when present, identifies the build cache entry. For preview packages that are not cacheable, it is the SHA-256 of the exported bytes instead.
 - Deploy output does not include `build_command`. Builds are resolved from the linked extension, and deploy records only build/deploy exit codes plus the artifact path used.
 - `deployed_ref` is omitted when no tag or branch ref was deployed.

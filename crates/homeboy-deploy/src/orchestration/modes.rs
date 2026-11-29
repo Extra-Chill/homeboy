@@ -213,7 +213,7 @@ pub(super) fn outdated_preview_result(
         .with_status(if selection_reason.is_some() {
             "planned"
         } else {
-            "skipped"
+            "current"
         })
         .with_versions(
             prepared.local_version.clone(),
