@@ -1128,6 +1128,25 @@ _homeboy_report_resolved_dependency() {
     fi
 }
 
+_homeboy_report_local_validation_dependency() {
+    local dependency="$1" source="$2" resolved="$3" component_path="$4"
+    [ "${HOMEBOY_SUPPRESS_DEPENDENCY_RESOLUTION_LOG:-}" = "1" ] && return 0
+
+    # Compare worktree roots, not common Git directories: a separate linked
+    # worktree can share the repository but be at a different commit.
+    local component_root resolved_root
+    if [ -n "$component_path" ] &&
+        component_root=$(git -C "$component_path" rev-parse --show-toplevel 2>/dev/null) &&
+        resolved_root=$(git -C "$resolved" rev-parse --show-toplevel 2>/dev/null) &&
+        [ -n "$component_root" ] && [ "$component_root" = "$resolved_root" ]; then
+        echo "Resolved dependency '${dependency}' via ${source}: ${resolved} (same worktree as component)" >&2
+        return 0
+    fi
+
+    _homeboy_report_resolved_dependency "$dependency" "$source" "$resolved"
+    _homeboy_warn_if_dependency_stale "$dependency" "$resolved"
+}
+
 homeboy_resolve_validation_dependency_path() {
     local dependency="${1:-}"
     local direct_path="$dependency"
@@ -1166,8 +1185,7 @@ homeboy_resolve_validation_dependency_path() {
 
         if [ "$direct_path_is_slug" -eq 0 ] || _homeboy_is_plugin_shaped_path "$direct_path"; then
             direct_path=$(cd "$direct_path" && pwd -P)
-            _homeboy_report_resolved_dependency "$dependency" "direct path" "$direct_path"
-            _homeboy_warn_if_dependency_stale "$dependency" "$direct_path"
+            _homeboy_report_local_validation_dependency "$dependency" "direct path" "$direct_path" "${_HOMEBOY_DEP_PLUGIN_PATH:-}"
             printf '%s\n' "$direct_path"
             return 0
         fi
@@ -2121,7 +2139,6 @@ homeboy_export_validation_dependency_paths() {
         [ -n "$dependency_path" ] || continue
         [ -d "$dependency_path" ] || continue
         dependency_slug=$(homeboy_get_validation_dependency_slug "$dependency_path" || basename "$dependency_path")
-        _homeboy_report_resolved_dependency "$dependency_slug" "final validation dependency path" "$dependency_path"
-        _homeboy_warn_if_dependency_stale "$dependency_slug" "$dependency_path"
+        _homeboy_report_local_validation_dependency "$dependency_slug" "final validation dependency path" "$dependency_path" "$plugin_path"
     done <<< "$merged_paths"
 }
