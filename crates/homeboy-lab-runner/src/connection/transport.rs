@@ -266,6 +266,7 @@ fn open_transport(
         version: Some(owner.homeboy_version.clone()),
         build_identity: owner.homeboy_build_identity.clone(),
         inspected_freshness: None,
+        adopted_replaced_lease: None,
     };
     let session_path = session_path(runner_id)?;
     let connection_daemon::RemoteDaemonConnection {
