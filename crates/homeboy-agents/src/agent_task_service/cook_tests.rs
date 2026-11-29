@@ -7842,7 +7842,21 @@ fn pre_provider_retry_replaces_only_runner_side_losses() {
         }),
     )
     .with_retryable(true);
+    let stale_reason = "attached_exec_owner_abandoned: client heartbeat expired";
+    let cancelled_hydration = Error::new(
+        homeboy_core::ErrorCode::RunnerJobCancelled,
+        format!("Lab workspace dependency hydration runner job `j` was cancelled: {stale_reason}"),
+        serde_json::json!({
+            "field": "runner_job_cancelled", "job_id": "j", "stale_reason": stale_reason,
+        }),
+    )
+    .with_retryable(true);
     let cases = [
+        (
+            "cancelled-hydration",
+            cancelled_hydration,
+            PreProviderRetry::Replace,
+        ),
         ("count-drift", count_drift, PreProviderRetry::Wait),
         ("dead-lease", dead_lease, PreProviderRetry::Replace),
         (
@@ -7887,10 +7901,18 @@ fn pre_provider_retry_replaces_only_runner_side_losses() {
 
             let base = format!("{cook_id}-attempt-1");
             let run_ids = dispatcher.dispatched_run_ids.lock().unwrap().clone();
-            if name == "count-drift" {
-                assert!(durable_transient_pre_execution_failure(
-                    &agent_task_lifecycle::exact_record(&base).unwrap()
-                ));
+            if matches!(name, "count-drift" | "cancelled-hydration") {
+                let record = agent_task_lifecycle::exact_record(&base).unwrap();
+                assert!(durable_transient_pre_execution_failure(&record));
+                if name == "cancelled-hydration" {
+                    let resource =
+                        crate::orchestration::project_record(&record, None, None).unwrap();
+                    assert_eq!(resource.phase.as_deref(), Some("pre_execution_failure"));
+                    let blocker = resource.blocker.expect("hydration cancellation blocker");
+                    assert_eq!(blocker.code.as_deref(), Some("runner.job_cancelled"));
+                    assert!(blocker.message.contains(stale_reason));
+                    assert!(!blocker.message.contains("exited"));
+                }
             }
             if expected == PreProviderRetry::Stop {
                 assert_eq!(

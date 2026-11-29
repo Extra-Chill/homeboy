@@ -133,6 +133,7 @@ pub enum ErrorCode {
     RunnerLabTransportFailure,
     RunnerControllerDisconnected,
     RunnerJobLost,
+    RunnerJobCancelled,
     /// A Lab runner is configured, but none is ready for a Lab-preferring
     /// `--placement auto` workload. Auto never substitutes the controller.
     RunnerLabUnavailable,
@@ -237,6 +238,7 @@ impl ErrorCode {
             ErrorCode::RunnerLabTransportFailure => "runner.lab_transport_failure",
             ErrorCode::RunnerControllerDisconnected => "runner.controller_disconnected",
             ErrorCode::RunnerJobLost => "runner.job_lost",
+            ErrorCode::RunnerJobCancelled => "runner.job_cancelled",
             ErrorCode::RunnerLabUnavailable => "runner.lab_unavailable",
             ErrorCode::RunnerVersionSkew => "runner.version_skew",
             ErrorCode::DaemonStaleCapability => "daemon.stale_capability",
@@ -313,6 +315,7 @@ impl ErrorCode {
             "runner.lab_transport_failure" => Self::RunnerLabTransportFailure,
             "runner.controller_disconnected" => Self::RunnerControllerDisconnected,
             "runner.job_lost" => Self::RunnerJobLost,
+            "runner.job_cancelled" => Self::RunnerJobCancelled,
             "runner.lab_unavailable" => Self::RunnerLabUnavailable,
             "runner.version_skew" => Self::RunnerVersionSkew,
             "daemon.stale_capability" => Self::DaemonStaleCapability,
