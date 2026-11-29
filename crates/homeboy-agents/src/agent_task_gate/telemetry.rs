@@ -8,6 +8,23 @@ pub struct GateResources {
     pub peak_rss_bytes: u64,
 }
 
+/// On Linux this includes waited-for descendants. Only sample on the dedicated
+/// Lab gate process, not a controller running unrelated gates concurrently.
+#[cfg(target_os = "linux")]
+pub(super) fn write_bytes() -> Option<u64> {
+    std::fs::read_to_string("/proc/self/io")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("write_bytes: "))?
+        .parse()
+        .ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn write_bytes() -> Option<u64> {
+    None
+}
+
 pub fn host_pressure() -> serde_json::Value {
     serde_json::json!({
         "load": homeboy_engine_primitives::host_telemetry::load_average(),
@@ -58,7 +75,15 @@ pub fn delta(before: Option<GateResources>, after: Option<GateResources>) -> Opt
 
 /// Called on the controller AFTER dispatch, so Lab receipt metrics are retained
 /// in the same observation store as local gates, without private command output.
-pub fn record(environment: &super::AgentTaskGateEnvironment) {
+pub fn record(report: &super::AgentTaskGateReport) {
+    if report
+        .verdict
+        .as_ref()
+        .is_some_and(|verdict| verdict.reused)
+    {
+        return;
+    }
+    let environment = &report.environment;
     let Some((path, run_id)) = homeboy_core::observation::phase_context::current() else {
         return;
     };
@@ -67,11 +92,15 @@ pub fn record(environment: &super::AgentTaskGateEnvironment) {
     }
     let result = (|| -> homeboy_core::Result<()> {
         let store = homeboy_core::observation::ObservationStore::open_initialized_at(path)?;
+        if let Some(target) = &environment.cargo_target {
+            record_seed_span(&store, &run_id, target)?;
+        }
         let file = tempfile::NamedTempFile::new()
             .map_err(|error| homeboy_core::Error::internal_unexpected(error.to_string()))?;
         let metrics = serde_json::json!({
             "phase": environment.phase_name,
             "resources": environment.resources,
+            "write_bytes": environment.write_bytes,
             "cargo_target": environment.cargo_target.as_ref().map(|target| serde_json::json!({
                 "state": target.state, "acquire_ms": target.acquire_ms,
                 "seed_ms": target.seed_ms, "seed_bytes": target.seed_bytes,
@@ -95,6 +124,43 @@ pub fn record(environment: &super::AgentTaskGateEnvironment) {
     }
 }
 
+fn record_seed_span(
+    store: &homeboy_core::observation::ObservationStore,
+    run_id: &str,
+    target: &super::AgentTaskGateCargoTargetEvidence,
+) -> homeboy_core::Result<()> {
+    use homeboy_engine_primitives::phase_timing::{
+        PhaseSpan, PhaseStatus, PhaseTimingReport, ResourceUsage,
+    };
+    let (Some(start), Some(ms), Some(bytes)) =
+        (target.seed_started_at, target.seed_ms, target.seed_bytes)
+    else {
+        return Ok(()); // Older runners did not provide a start time.
+    };
+    let started_at = start.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let span = PhaseSpan {
+        id: "cargo_target.seed".into(),
+        attempt_id: None,
+        status: PhaseStatus::Ok,
+        duration_ms: Some(ms as f64),
+        started_at,
+        homeboy_version: homeboy_core::build_identity::current().version,
+        usage: Some(ResourceUsage {
+            wall_ms: ms.try_into().unwrap_or(u64::MAX),
+            io_write_bytes: Some(bytes),
+            source: "cargo_target_artifact_transfer".into(),
+            estimated: true,
+            ..Default::default()
+        }),
+    };
+    store.record_phase_spans(
+        run_id,
+        &uuid::Uuid::new_v4().to_string(),
+        &PhaseTimingReport { spans: vec![span] },
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -116,9 +182,24 @@ mod tests {
             "resources":{"cpu_user_ms":42,"cpu_system_ms":7,"peak_rss_bytes":4096},
             "host_pressure_start":{"load":{"one":1.0,"five":2.0,"fifteen":3.0}},
             "host_pressure_end":{"load":{"one":4.0,"five":5.0,"fifteen":6.0}},
-            "cargo_target":{"path":"/unreachable/lab/target", "resolution":"isolated", "owner":"agent-task-gate", "state":"seeded", "acquire_ms":3, "seed_ms":2, "seed_bytes":100, "growth_bytes":20}
+            "cargo_target":{"path":"/unreachable/lab/target", "resolution":"pooled", "owner":"agent-task-gate", "state":"reused", "acquire_ms":3, "seed_started_at":"2026-11-25T12:00:00Z", "seed_ms":2, "seed_bytes":0, "growth_bytes":20}
         })).unwrap();
-        record(&environment);
+        let report = super::super::AgentTaskGateReport::new(
+            "gate-1",
+            vec![],
+            0,
+            String::new(),
+            String::new(),
+            None,
+            super::super::AgentTaskGateVisibility::Visible,
+            super::super::AgentTaskGateRevealPolicy::FullEvidence,
+            environment,
+        );
+        record(&report);
+        let spans = store.phase_spans(&run.id).unwrap();
+        let span = spans.span("cargo_target.seed").unwrap();
+        assert_eq!(span.duration_ms, Some(2.0));
+        assert_eq!(span.usage.as_ref().unwrap().io_write_bytes, Some(0));
         let artifacts = store.list_artifacts(&run.id).unwrap();
         assert_eq!(artifacts.len(), 1);
         let metrics = &artifacts[0].metadata_json;

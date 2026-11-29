@@ -4,6 +4,23 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.505.0] - 2026-11-29
+
+### Added
+- reuse lockfile-keyed dependency installs
+
+### Changed
+- prune duplicate Cook service coverage
+- prune duplicate lifecycle regression tests
+- prune duplicate lifecycle tests by behavior
+- prune overlapping agent-task service tests
+
+### Fixed
+- explain and bound runner pressure waits
+- synchronize flaky lifecycle and workspace lock tests
+- recover Cook attempts after agent execution
+- validate shipped scripts and restore release coverage
+
 ## [0.504.4] - 2026-11-29
 
 ### Fixed
