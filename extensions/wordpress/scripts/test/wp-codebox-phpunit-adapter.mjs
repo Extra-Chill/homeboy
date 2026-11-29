@@ -89,6 +89,9 @@ let defaultProfile;
 if (!defaultSuite.name && bootstrapMode === 'auto') {
   defaultProfile = await resolvePhpunitProfile(settings, pluginSourceDirectory, slug, defaultSuite.config);
   if (defaultProfile.environment === 'standalone-php') {
+    // A config discovered on disk is optional when PHPUnit is missing. A
+    // legacy explicit config still requests a test run.
+    defaultSuite.allowMissingPhpunit = !defaultSuite.config;
     defaultSuite.name = 'default';
     defaultSuite.runtime = 'host';
     defaultSuite.config = defaultProfile.hostConfig;
@@ -143,12 +146,12 @@ const runArtifacts = path.join(artifacts, `wp-codebox-phpunit.${process.pid}${ac
 // Validation dependencies are external checkouts nobody built, so the recipe
 // declares that they may need Composer preparation. It does not decide whether
 // they do: WP Codebox owns the detection (no composer.json, or an existing
-// vendor/autoload.php, are both no-ops) and owns running composer. This runner
-// never inspects a dependency's vendor state and never shells out to composer.
+// vendor/autoload.php, are both no-ops) and owns running Composer for those
+// sandbox dependencies.
 //
 // The component under review is deliberately absent from this: its vendor/ is
-// produced by the declared dependency-materialization phase before the runner
-// is ever invoked.
+// produced by the declared dependency-materialization phase before the sandbox
+// runner is invoked.
 const dependencies = (discoveryOnly ? [] : await dependencyPaths(settings, [componentPath, pluginSourceDirectory])).map((source) => {
   const dependencySlug = path.basename(source).replace(/@[^/]+$/, '');
   return { source, slug: dependencySlug, sandboxDirectory: sandboxPluginDirectory(dependencySlug), composer: 'install' };
@@ -387,6 +390,67 @@ async function runHostSuites(suites) {
   return exitCode;
 }
 
+// Use only component-owned PHPUnit binaries, never a global or harness copy.
+// Relative Composer settings are rooted in the owning project, including the
+// conventional tools/ project used by components without root dev tooling.
+async function resolveHostPhpunit(env, suiteArtifacts) {
+  const projects = [];
+  for (const directory of [pluginSourceDirectory, path.join(pluginSourceDirectory, 'tools')]) {
+    let manifest;
+    try {
+      manifest = JSON.parse(await readFile(path.join(directory, 'composer.json'), 'utf8'));
+    } catch {
+      // Keep supporting an already installed root vendor/bin without a manifest.
+      if (directory !== pluginSourceDirectory) continue;
+    }
+    const config = manifest?.config;
+    const vendorSetting = env.COMPOSER_VENDOR_DIR || (typeof config?.['vendor-dir'] === 'string' && config['vendor-dir']) || 'vendor';
+    const binSetting = env.COMPOSER_BIN_DIR || (typeof config?.['bin-dir'] === 'string' && config['bin-dir']) || '{$vendor-dir}/bin';
+    const vendorDirectory = path.resolve(directory, vendorSetting);
+    const binary = path.resolve(directory, binSetting.replaceAll('{$vendor-dir}', () => vendorSetting), 'phpunit');
+    projects.push({ directory, manifest, vendorDirectory, binary });
+  }
+
+  async function isExecutable(binary) {
+    try {
+      await access(binary, constants.X_OK);
+      return statSync(binary).isFile();
+    } catch {
+      return false;
+    }
+  }
+  for (const { binary } of projects) {
+    if (await isExecutable(binary)) return { binary };
+  }
+
+  const installFailures = [];
+  for (const { directory, manifest, vendorDirectory, binary } of projects) {
+    if (!manifest) continue;
+    try { await access(path.join(directory, 'composer.lock')); } catch { continue; }
+    try {
+      await access(vendorDirectory);
+      continue;
+    } catch (error) {
+      if (error.code !== 'ENOENT') continue;
+    }
+    const install = spawnSync('composer', ['install', '--no-interaction', '--prefer-dist'], {
+      cwd: directory,
+      env: { ...env, COMPOSER_NO_DEV: '0' },
+      encoding: 'utf8',
+      timeout: phpunitTimeoutSeconds * 1000,
+    });
+    const logPath = path.join(suiteArtifacts, `composer-${directory === pluginSourceDirectory ? 'root' : 'tools'}.log`);
+    await writeFile(logPath, `${install.stdout || ''}${install.stderr || ''}`);
+    if (install.status !== 0) {
+      installFailures.push(`Composer install in ${directory} failed (${install.error?.code || `exit ${install.status}`}); see ${path.basename(logPath)}.`);
+    } else if (await isExecutable(binary)) {
+      return { binary };
+    }
+  }
+  const searched = projects.map(({ binary }) => path.relative(pluginSourceDirectory, binary)).join(', ');
+  return { diagnostic: [`no executable component PHPUnit found (checked ${searched}).`, ...installFailures].join(' ') };
+}
+
 // Execute one host suite against the component checkout.
 //
 // A host suite's tests bootstrap without WordPress, so there is nothing for a
@@ -398,21 +462,18 @@ async function runHostSuite(suite) {
   const suiteArtifacts = path.join(artifacts, `wp-codebox-phpunit.${process.pid}.${suite.name}`);
   await mkdir(suiteArtifacts, { recursive: true });
 
-  const binary = path.join(pluginSourceDirectory, 'vendor', 'bin', 'phpunit');
-  try {
-    await access(binary);
-  } catch {
-    return {
-      status: 'failed',
-      exitCode: 1,
-      diagnostic: `Host suite "${suite.name}" needs the component's own PHPUnit at vendor/bin/phpunit; install dependencies before running host suites.`,
-    };
+  const env = environmentWithoutDatabaseAdministration(declaredDatabaseAdministrationEnvironmentNames(settings));
+  const { binary, diagnostic } = await resolveHostPhpunit(env, suiteArtifacts);
+  if (!binary) {
+    return suite.allowMissingPhpunit
+      ? { status: 'skipped', exitCode: 0, diagnostic: `Inferred host suite "${suite.name}" skipped: ${diagnostic}` }
+      : { status: 'failed', exitCode: 1, diagnostic: `Host suite "${suite.name}" cannot run: ${diagnostic} Install the component's PHPUnit dependencies before running host suites.` };
   }
 
   const logPath = path.join(suiteArtifacts, 'phpunit.log');
   const execution = spawnSync(binary, ['--configuration', suite.config], {
     cwd: pluginSourceDirectory,
-    env: environmentWithoutDatabaseAdministration(declaredDatabaseAdministrationEnvironmentNames(settings)),
+    env,
     encoding: 'utf8',
     timeout: phpunitTimeoutSeconds * 1000,
     maxBuffer: 64 * 1024 * 1024,
