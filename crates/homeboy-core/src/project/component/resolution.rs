@@ -90,10 +90,9 @@ fn resolve_project_component_core(
             // at all: its portable config is readable directly from the
             // repository (#14782). Try the local_path validation first so every
             // existing message and code path is unchanged for the common case;
-            // only on that failure do we attempt the checkout-less fallback, and
-            // only a `remote_url` resolvable to a GitHub repo with at least one
-            // release makes that fallback succeed. Anything else re-raises the
-            // original local_path error verbatim.
+            // only on that failure do we attempt the checkout-less fallback.
+            // Ineligible components keep the original path error; eligible
+            // components report failures from the remote instead.
             let local_path_error =
                 match super::super::validate_component_local_path(project, component_id) {
                     Ok(()) => None,
@@ -186,13 +185,9 @@ fn resolve_project_component_core(
 /// repository's latest release, for a component whose local checkout is
 /// unavailable (#14782).
 ///
-/// Returns `Ok(None)` when this component cannot be resolved this way — no
-/// standalone registry entry, no `remote_url`, a non-GitHub `remote_url`, or a
-/// repository with no releases yet — so the caller falls back to the original
-/// local_path error. A GitHub API/network failure still surfaces as `Err`: the
-/// remote is reachable in principle (the repo is GitHub-backed) but something
-/// went wrong resolving it, which is a different, actionable failure from "no
-/// checkout and nothing else to try".
+/// Returns `Ok(None)` only when this component is not eligible (no standalone
+/// registry entry or no GitHub `remote_url`). For eligible components, a failed
+/// metadata lookup, no matching release, or unreadable config is an error.
 ///
 /// The `remote_url` is read from the standalone component registry rather
 /// than the project attachment — `ProjectComponentAttachment` deliberately has
@@ -216,51 +211,60 @@ fn resolve_checkout_less_release_component(
     component_id: &str,
     standalone_snapshot: Option<&StandaloneComponentConfigSnapshot>,
 ) -> Result<Option<crate::component::Component>> {
-    let Some(standalone) =
-        standalone_component_config(config_root, component_id, standalone_snapshot)
+    use crate::git::release_download::{
+        fetch_component_config_at_tag, latest_release_tag_for_component,
+    };
+
+    let Some((standalone, github)) =
+        checkout_less_release_source(config_root, component_id, standalone_snapshot)
     else {
         return Ok(None);
     };
-    let Some(remote_url) = standalone.remote_url.as_deref() else {
-        return Ok(None);
-    };
-    let Some(github) = crate::git::release_download::parse_github_url(remote_url) else {
-        return Ok(None);
-    };
+    let repository = format!("{}/{}/{}", github.host, github.owner, github.repo);
+    let tag = latest_release_tag_for_component(&github, &standalone.github, component_id)
+        .map_err(|mut error| {
+            error.message = format!(
+                "Could not read release metadata for '{component_id}' from {repository}: {}",
+                error.message
+            );
+            error
+        })?
+        .ok_or_else(|| {
+            Error::validation_invalid_argument(
+                "github.release",
+                format!("No matching GitHub Release for '{component_id}' in {repository}"),
+                None,
+                None,
+            )
+        })?;
 
-    let Some(tag) = crate::git::release_download::latest_release_tag_for_component(
-        &github,
-        &standalone.github,
-        component_id,
-    )?
-    else {
-        return Ok(None);
-    };
-
-    let mut component = crate::git::release_download::fetch_component_config_at_tag(
-        &github,
-        &standalone.github,
-        &tag,
-        component_id,
-    )?;
+    let config = fetch_component_config_at_tag(&github, &standalone.github, &tag, component_id);
+    let mut component = config.map_err(|mut error| {
+        error.message = format!(
+            "Could not read homeboy.json for '{component_id}' from {repository} at '{tag}': {}",
+            error.message
+        );
+        error
+    })?;
     component.id = component_id.to_string();
     Ok(Some(component))
 }
 
-/// The standalone registry entry for `component_id`, read from a snapshot when
-/// one is supplied or loaded fresh from `config_root` (ambient when `None`)
-/// otherwise. Shared by [`resolve_checkout_less_release_component`] and
-/// [`is_checkout_less_release_candidate`] so both read the exact same source
-/// (#14795).
-fn standalone_component_config(
+/// Read the checkout-less source from the standalone registry, without network I/O.
+fn checkout_less_release_source(
     config_root: Option<&Path>,
     component_id: &str,
     standalone_snapshot: Option<&StandaloneComponentConfigSnapshot>,
-) -> Option<crate::component::Component> {
-    match standalone_snapshot {
+) -> Option<(
+    crate::component::Component,
+    crate::git::release_download::GitHubRepo,
+)> {
+    let standalone = match standalone_snapshot {
         Some(snapshot) => snapshot.get(component_id).cloned(),
         None => load_standalone_component_config_core(config_root, component_id),
-    }
+    }?;
+    let github = crate::git::release_download::parse_github_url(standalone.remote_url.as_deref()?)?;
+    Some((standalone, github))
 }
 
 /// Whether `component_id` is structurally eligible to resolve from a GitHub
@@ -276,22 +280,13 @@ fn standalone_component_config(
 /// making a readiness/preflight pass over dozens of components perform one per
 /// component would defeat the point of "no checkout" being cheap. A component
 /// that is a candidate by this predicate but turns out to have no releases
-/// still fails, just later and with its own actionable error, exactly as it
-/// does today when resolution itself is asked to fall back.
+/// fails with a release-specific error when resolution runs.
 pub(crate) fn is_checkout_less_release_candidate(
     config_root: Option<&Path>,
     component_id: &str,
     standalone_snapshot: Option<&StandaloneComponentConfigSnapshot>,
 ) -> bool {
-    let Some(standalone) =
-        standalone_component_config(config_root, component_id, standalone_snapshot)
-    else {
-        return false;
-    };
-    let Some(remote_url) = standalone.remote_url.as_deref() else {
-        return false;
-    };
-    crate::git::release_download::parse_github_url(remote_url).is_some()
+    checkout_less_release_source(config_root, component_id, standalone_snapshot).is_some()
 }
 
 /// `remote_path` auto-resolution at the boundary this resolution is running on.
@@ -791,6 +786,7 @@ mod tests {
     fn missing_local_path_without_github_remote_reports_the_missing_path() {
         for standalone in [
             None,
+            Some(serde_json::json!({})),
             Some(serde_json::json!({ "remote_url": "https://gitlab.com/example/fixture.git" })),
         ] {
             with_isolated_home(|home| {
@@ -890,6 +886,66 @@ mod tests {
         homeboy_test_support::write_executable(path, script, 0o755).expect("write fake binary");
     }
 
+    #[cfg(unix)]
+    fn use_fake_release_commands(home: &TempDir, curl_script: &str) -> EnvVarGuard {
+        let bin_dir = home.path().join("fake-bin");
+        std::fs::create_dir_all(&bin_dir).expect("bin dir");
+        write_fake_binary(&bin_dir.join("gh"), "#!/bin/sh\necho fake-test-token\n");
+        write_fake_binary(&bin_dir.join("curl"), curl_script);
+        let mut path = bin_dir.into_os_string();
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        EnvVarGuard::set("PATH", path)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkout_less_resolution_reports_release_lookup_failures() {
+        for (status, expected) in [
+            (404, "HTTP 404"),
+            (429, "HTTP 429"),
+            (200, "No matching GitHub Release"),
+        ] {
+            with_isolated_home(|home| {
+                let repository = format!("Extra-Chill-Test/release-lookup-{status}");
+                write_standalone_component(
+                    home,
+                    "fixture",
+                    serde_json::json!({ "remote_url": format!("https://github.com/{repository}") }),
+                );
+                let _path = use_fake_release_commands(
+                    home,
+                    &format!(
+                        "#!/bin/sh\n\
+                         cat > /dev/null 2>&1\n\
+                         for arg in \"$@\"; do last=\"$arg\"; done\n\
+                         case \"$last\" in\n\
+                         *releases?per_page=*) printf '[]\\n{status}' ;;\n\
+                         *releases/latest*) printf '\\n404' ;;\n\
+                         *) exit 1 ;;\n\
+                         esac\n"
+                    ),
+                );
+                let project = project_with_attachment(None, String::new());
+
+                let err = resolve_project_component(&project, "fixture")
+                    .expect_err("checkout-less resolution should report the release failure");
+                let message = err.attributed_message();
+                assert!(message.contains(expected), "{message}");
+                assert!(message.contains("'fixture'"), "{message}");
+                assert!(message.contains(&repository), "{message}");
+                assert!(!message.contains("local_path"), "{message}");
+                assert!(!format!("{err:?}").contains("fake-test-token"));
+                assert_eq!(
+                    err.hints
+                        .iter()
+                        .any(|hint| hint.message.contains("Contents: read")),
+                    status == 404
+                );
+            });
+        }
+    }
+
     /// Checkout-less resolution (#14782) fetches the portable `homeboy.json`
     /// from the GitHub Release and applies the same remote_path precedence as
     /// local discovery (#244), while preserving the declared local_path that
@@ -942,35 +998,25 @@ mod tests {
                     );
                 }
 
-                let bin_dir = home.path().join("fake-bin");
-                std::fs::create_dir_all(&bin_dir).expect("bin dir");
-                write_fake_binary(
-                    &bin_dir.join("gh"),
-                    "#!/bin/sh\necho fake-test-token\nexit 0\n",
-                );
                 let manifest = serde_json::json!({
                     "id": "fixture",
                     "remote_path": portable,
                     "build_artifact": "dist/fixture.zip"
                 });
-                write_fake_binary(
-                    &bin_dir.join("curl"),
+                let _path = use_fake_release_commands(
+                    home,
                     &format!(
                         "#!/bin/sh\n\
                          cat > /dev/null 2>&1\n\
                          for arg in \"$@\"; do last=\"$arg\"; done\n\
                          case \"$last\" in\n\
+                         \x20\x20*releases?per_page=*) printf '[{{\"tag_name\":\"v1.2.3\"}}]\\n200' ;;\n\
                          \x20\x20*releases/latest*) printf '%s' '{{\"tag_name\":\"v1.2.3\"}}'; printf '\\n200' ;;\n\
                          \x20\x20*homeboy.json*) printf '%s' '{manifest}'; printf '\\n200' ;;\n\
                          \x20\x20*) printf '\\n404' ;;\n\
                          esac\n"
                     ),
                 );
-                let existing = std::env::var_os("PATH").unwrap_or_default();
-                let mut new_path = bin_dir.as_os_str().to_os_string();
-                new_path.push(":");
-                new_path.push(existing);
-                let _path = EnvVarGuard::set("PATH", new_path);
 
                 let component = resolve_project_component(&project, "fixture")
                     .expect("resolves via the release fallback without a checkout");
