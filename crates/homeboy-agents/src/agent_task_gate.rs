@@ -6,7 +6,10 @@ pub mod failure_excerpt;
 pub mod phases;
 pub mod placement;
 pub mod telemetry;
+mod test_evidence;
 pub mod verdict;
+
+pub(crate) use test_evidence::command_success_label;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -730,8 +733,8 @@ pub struct AgentTaskGateReport {
     /// Signal that terminated the gate process, when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal: Option<i32>,
-    /// Adapter-owned terminal result for a declared test plan. Shell gates do
-    /// not set this because their result is intentionally just process status.
+    /// Test execution evidence, independent of command status. Absent for a
+    /// shell command that did not report a test result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_execution_outcome:
         Option<homeboy_engine_primitives::test_execution::TestExecutionOutcome>,
