@@ -666,10 +666,24 @@ fn base_observation_identity(
 /// Eager observation is an explicit policy choice: it reports a red base
 /// before paid provider work is dispatched, which lazy (failure-only)
 /// comparison cannot. Its cost is bounded by the shared cache above.
+#[cfg(test)]
 pub(crate) fn admit_base_gates(
     options: &super::cook::CookRequest,
     store: &ObservationStore,
     base_sha: &str,
+) -> Result<Value> {
+    admit_base_gates_observed(options, store, base_sha, &|_| {})
+}
+
+/// [`admit_base_gates`] reporting what admission is doing to `progress`:
+/// which gate runs on which runner, or which Cook holds the base-gate lock
+/// this admission is waiting on (#19554). Progress is observation only; it
+/// never changes which gates run or how the locks are taken.
+pub(crate) fn admit_base_gates_observed(
+    options: &super::cook::CookRequest,
+    store: &ObservationStore,
+    base_sha: &str,
+    progress: &dyn Fn(Value),
 ) -> Result<Value> {
     let Some(root) = options.workspace.source_worktree_path.as_ref() else {
         return Ok(serde_json::json!([]));
@@ -698,8 +712,17 @@ pub(crate) fn admit_base_gates(
         .write(true)
         .open(lock_root.join(&key))
         .map_err(|error| Error::internal_unexpected(error.to_string()))?;
-    lock.lock()
-        .map_err(|error| Error::internal_unexpected(error.to_string()))?;
+    let holder = BaseGateLockHolder {
+        cook_id: &options.identity.cook_id,
+        run_id: &options.identity.initial_run_id,
+    };
+    lock_base_gate_observed(
+        &lock,
+        &lock_root.join(&key),
+        &holder,
+        serde_json::json!({"scope": "admission"}),
+        progress,
+    )?;
     if let Some(record) = store.coordination_record(BASELINE_RECORDS, &key)? {
         return Ok(record.payload);
     }
@@ -762,15 +785,45 @@ pub(crate) fn admit_base_gates(
                         .write(true)
                         .open(lock_root.join(&observation_key))
                         .map_err(|error| Error::internal_unexpected(error.to_string()))?;
-                    gate_lock
-                        .lock()
-                        .map_err(|error| Error::internal_unexpected(error.to_string()))?;
+                    let command = commands.get(index).cloned();
+                    let runner_id = environment.lab_runner.clone().or_else(|| {
+                        command.as_deref().and_then(|command| {
+                            crate::agent_task_gate::placement::declared_runner(command)
+                                .ok()
+                                .flatten()
+                                .filter(|runner| !runner.is_empty())
+                        })
+                    });
+                    let gate = serde_json::json!({
+                        "scope": "gate",
+                        "gate_index": index + 1,
+                        "gate_count": commands.len()
+                            + usize::from(gates.test_execution_plan.is_some()),
+                        "command": command
+                            .clone()
+                            .unwrap_or_else(|| "declared test execution plan".to_string()),
+                        "runner_id": runner_id,
+                    });
+                    lock_base_gate_observed(
+                        &gate_lock,
+                        &lock_root.join(&observation_key),
+                        &holder,
+                        gate.clone(),
+                        progress,
+                    )?;
                     if let Some(record) =
                         store.coordination_record(BASELINE_RECORDS, &observation_key)?
                     {
+                        let mut reused = gate;
+                        reused["state"] = serde_json::json!("reused");
+                        progress(reused);
                         results.push(record.payload);
                         continue;
                     }
+                    let mut running = gate;
+                    running["state"] = serde_json::json!("running");
+                    running["since"] = serde_json::json!(base_gate_now());
+                    progress(running);
                     let run_dir = homeboy_core::engine::run_dir::RunDir::create()?;
                     let result = (|| {
                         let runtime = homeboy_core::engine::invocation::InvocationGuard::acquire(
@@ -853,6 +906,61 @@ pub(crate) fn admit_base_gates(
         },
     )?;
     Ok(results)
+}
+
+/// The Cook that owns a base-gate admission lock, recorded beside the lock so
+/// a Cook blocked on it can name its holder.
+struct BaseGateLockHolder<'a> {
+    cook_id: &'a str,
+    run_id: &'a str,
+}
+
+fn base_gate_now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn base_gate_holder_path(lock_path: &std::path::Path) -> PathBuf {
+    let mut path = lock_path.as_os_str().to_owned();
+    path.push(".holder.json");
+    PathBuf::from(path)
+}
+
+/// Take `lock` exactly as before (a blocking exclusive lock), reporting a
+/// `waiting_for_lock` observation naming the recorded holder when another
+/// process already holds it. Holder files are best-effort observation.
+fn lock_base_gate_observed(
+    lock: &std::fs::File,
+    lock_path: &std::path::Path,
+    holder: &BaseGateLockHolder<'_>,
+    subject: Value,
+    progress: &dyn Fn(Value),
+) -> Result<()> {
+    let holder_path = base_gate_holder_path(lock_path);
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let mut waiting = subject.clone();
+            waiting["state"] = serde_json::json!("waiting_for_lock");
+            waiting["since"] = serde_json::json!(base_gate_now());
+            waiting["holder"] = std::fs::read(&holder_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .unwrap_or(Value::Null);
+            progress(waiting);
+            lock.lock()
+                .map_err(|error| Error::internal_unexpected(error.to_string()))?;
+        }
+        Err(std::fs::TryLockError::Error(error)) => {
+            return Err(Error::internal_unexpected(error.to_string()));
+        }
+    }
+    let mut record = subject;
+    record["cook_id"] = serde_json::json!(holder.cook_id);
+    record["run_id"] = serde_json::json!(holder.run_id);
+    record["pid"] = serde_json::json!(std::process::id());
+    record["since"] = serde_json::json!(base_gate_now());
+    let _ = std::fs::write(&holder_path, record.to_string());
+    Ok(())
 }
 
 fn baseline_record_key(
