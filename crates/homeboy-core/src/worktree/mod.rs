@@ -1009,16 +1009,10 @@ pub fn queue_create(options: WorktreeQueueCreateOptions) -> Result<WorktreeQueue
         let handle = worktree_handle(&options.repo, &request.branch);
 
         if options.dry_run {
-            let planned = component::resolve_target(TargetSpec {
-                component_id: Some(&options.repo),
-                allow_synthetic: true,
-                accept_bare_directory: true,
-                ..Default::default()
-            })
-            .and_then(|target| {
+            let planned = resolve_create_target(&options.repo, None).and_then(|target| {
                 planned_create_path(
                     &target.component_id,
-                    &queue_ops::source_checkout_for_worktree(&target)?,
+                    &source_checkout_for_worktree(&target)?,
                     &request.branch,
                     &options.from,
                 )

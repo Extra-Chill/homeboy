@@ -686,15 +686,7 @@ fn create_with_store_unlocked(
     store_dir: &Path,
     destination: Option<&Path>,
 ) -> Result<WorktreeCreateOutput> {
-    let target = component::resolve_target(TargetSpec {
-        component_id: Some(&options.component_id),
-        path_override: options.source_path.as_deref(),
-        project: None,
-        capability: None,
-        allow_synthetic: true,
-        accept_bare_directory: true,
-        ..TargetSpec::default()
-    })?;
+    let target = resolve_create_target(&options.component_id, options.source_path.as_deref())?;
     let source_checkout = source_checkout_for_worktree(&target)?;
     let git_transport = git::git_transport_env_for_command(
         &source_checkout,

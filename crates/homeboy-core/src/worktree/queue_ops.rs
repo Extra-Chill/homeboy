@@ -1,5 +1,22 @@
 use super::*;
 
+pub(super) fn resolve_create_target(
+    component_id: &str,
+    source_path: Option<&str>,
+) -> Result<component::ResolvedTarget> {
+    // Creating a worktree by registered ID starts from its registered source,
+    // not from a clone, linked worktree, or materialized snapshot in the CWD.
+    if source_path.is_none()
+        && crate::engine::identifier::validate_component_id(component_id).is_ok()
+    {
+        if let Some(registered) = component::registered_by_id(component_id)? {
+            return Ok(component::resolve_target_from_component(registered, None));
+        }
+    }
+
+    component::resolve_target(TargetSpec::new(Some(component_id), source_path))
+}
+
 pub(super) fn source_checkout_for_worktree(target: &component::ResolvedTarget) -> Result<PathBuf> {
     if let Some(git_root) = &target.git_root {
         return git_root.canonicalize().map_err(|err| {
@@ -10,22 +27,31 @@ pub(super) fn source_checkout_for_worktree(target: &component::ResolvedTarget) -
         });
     }
 
-    if let Some(checkout) = lab_runner_workspace_checkout(&target.component_id)? {
+    let snapshot_path = target
+        .source_path
+        .canonicalize()
+        .unwrap_or_else(|_| target.source_path.clone());
+    if let Some(checkout) = lab_runner_workspace_checkout(&snapshot_path, &target.component_id)? {
         return Ok(checkout);
     }
 
     Err(Error::validation_invalid_argument(
         "component",
-        "Component local_path is not inside a git checkout",
-        Some(target.component_id.clone()),
+        format!(
+            "Could not resolve a Git checkout for component '{}' at {}",
+            target.component_id,
+            target.source_path.display()
+        ),
+        Some(target.source_path.display().to_string()),
         Some(vec!["Register a git-backed component checkout".to_string()]),
     ))
 }
 
-fn lab_runner_workspace_checkout(component_id: &str) -> Result<Option<PathBuf>> {
-    let cwd = std::env::current_dir()
-        .map_err(|err| Error::internal_io(err.to_string(), Some("current_dir".to_string())))?;
-    let Some(runner_root) = runner_workspace_root_from_lab_snapshot(&cwd) else {
+fn lab_runner_workspace_checkout(
+    snapshot_path: &Path,
+    component_id: &str,
+) -> Result<Option<PathBuf>> {
+    let Some(runner_root) = runner_workspace_root_from_lab_snapshot(snapshot_path) else {
         return Ok(None);
     };
     let candidate = runner_root.join(component_id);
@@ -51,8 +77,8 @@ fn lab_runner_workspace_checkout(component_id: &str) -> Result<Option<PathBuf>> 
         .map_err(|err| Error::internal_io(err.to_string(), Some(candidate.display().to_string())))
 }
 
-fn runner_workspace_root_from_lab_snapshot(cwd: &Path) -> Option<PathBuf> {
-    for ancestor in cwd.ancestors() {
+fn runner_workspace_root_from_lab_snapshot(snapshot_path: &Path) -> Option<PathBuf> {
+    for ancestor in snapshot_path.ancestors() {
         if ancestor.file_name().and_then(|name| name.to_str()) == Some("_lab_workspaces") {
             return ancestor.parent().map(Path::to_path_buf);
         }

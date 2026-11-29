@@ -5,7 +5,11 @@ Manage component-backed task worktrees for generic Homeboy workflows.
 Creation, resolution, listing, status, and cleanup use Homeboy's native
 task-worktree registry. Homeboy creates each task worktree from its registered
 local component checkout and records its lifecycle, owner run, and cleanup
-policy in that registry.
+policy in that registry. When given a registered component ID, `worktree create`
+uses its registered `local_path` even if you run it from a different clone or
+worktree. To create from a different checkout, pass its absolute directory path
+instead of the component ID. If Homeboy cannot resolve a Git checkout from the
+selected source path, the error names that path.
 
 ## Commands
 
