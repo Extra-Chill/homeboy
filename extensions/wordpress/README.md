@@ -400,16 +400,22 @@ that as a host-specific addition on top of the shared file.
 WooCommerce stubs. Level 7 unlocks argument-type flow analysis (catches
 `false` / `null` leaking into strict-typed callees). `missingType.*`
 identifiers are suppressed by default to keep the signal-to-noise ratio
-high. Tests are analyzed alongside source.
+high. Homeboy uses the same production scope for single-file, PR, release-range,
+and full lint: PHP files in `tests/` directories (including support fixtures)
+and standalone smoke harnesses get syntax checks instead of production PHPCS
+or PHPStan. PHPStan also excludes their declarations from runtime symbol
+discovery so harness stand-ins cannot override WordPress signatures.
 
-Components with pre-existing findings can capture a baseline:
+Components with pre-existing production findings can capture a baseline.
+When invoking PHPStan directly, pass only production paths and exclude test
+and smoke-harness files from discovery in the local configuration:
 
 ```bash
 path/to/extension/vendor/bin/phpstan analyse \
-    --configuration=path/to/extension/phpstan.neon.dist \
+    --configuration=phpstan.neon \
     --level=7 --memory-limit=2G \
     --generate-baseline=phpstan-baseline.neon \
-    .
+    plugin.php inc/
 ```
 
 Commit `phpstan-baseline.neon` at the component root. The runner detects
