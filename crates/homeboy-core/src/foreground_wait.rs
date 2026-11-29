@@ -393,12 +393,6 @@ pub fn stop_requested() -> Option<WaitStop> {
 mod tests {
     use super::*;
 
-    fn signal_lock() -> std::sync::MutexGuard<'static, ()> {
-        crate::server::process_cleanup::SIGNAL_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
     fn capture() -> (Sink, Arc<Mutex<Vec<String>>>) {
         let lines = Arc::new(Mutex::new(Vec::new()));
         let sink_lines = lines.clone();
@@ -412,7 +406,6 @@ mod tests {
     /// admission wait, never work that already started.
     #[test]
     fn wait_reports_its_subject_and_its_bound_stops_only_admission() {
-        let _signals = signal_lock();
         let (sink, lines) = capture();
         let policy = ForegroundWaitPolicy {
             admission_timeout: Some(Duration::from_millis(20)),
@@ -459,22 +452,25 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn sigterm_after_the_cleanup_handler_owns_it_stops_the_scope() {
-        let _signals = signal_lock();
-        let (sink, _) = capture();
-        with_foreground_wait_reporting(ForegroundWaitPolicy::default(), sink, || {
-            observe_signals();
-            assert_eq!(stop_requested(), None);
-            assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while stop_requested().is_none() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            let stop = stop_requested().expect("SIGTERM stops the foreground wait");
-            assert_eq!(stop, WaitStop::Signal(libc::SIGTERM));
-            assert_eq!(stop.exit_code(), 143);
-        });
-        // Leave no pending interruption for another test's child wait.
-        let _ = crate::server::process_cleanup::active_cleanup_signal();
+        crate::test_support::with_isolated_signal_test(
+            module_path!(),
+            "sigterm_after_the_cleanup_handler_owns_it_stops_the_scope",
+            || {
+                let (sink, _) = capture();
+                with_foreground_wait_reporting(ForegroundWaitPolicy::default(), sink, || {
+                    observe_signals();
+                    assert_eq!(stop_requested(), None);
+                    assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while stop_requested().is_none() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    let stop = stop_requested().expect("SIGTERM stops the foreground wait");
+                    assert_eq!(stop, WaitStop::Signal(libc::SIGTERM));
+                    assert_eq!(stop.exit_code(), 143);
+                });
+            },
+        );
     }
 
     /// A refusal's runner and admission reason come from its details.

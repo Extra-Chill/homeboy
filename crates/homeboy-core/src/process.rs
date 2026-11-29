@@ -828,11 +828,6 @@ extern "C" fn record_terminate(
     PREVIOUS_SIGTERM.forward(signal, info, context);
 }
 
-#[cfg(all(test, unix))]
-pub(crate) fn reset_terminate_request_for_test() {
-    TERMINATE_REQUESTED.store(false, Ordering::SeqCst);
-}
-
 /// Route SIGTERM to a graceful-stop flag instead of the default immediate
 /// exit, and forward it into `stop`. Supervisors (systemd, launchd,
 /// containers) stop a foreground server with SIGTERM and expect it to drain
