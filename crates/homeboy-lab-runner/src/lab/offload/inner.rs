@@ -882,7 +882,17 @@ pub(crate) fn exec_lab_context(
     }
     let artifact_import_started = std::time::Instant::now();
     let mut output_file_content = match context.remote_output_file.as_deref() {
-        Some(path) => Some(download_lab_output_file(runner_id, path)?),
+        Some(path) => match download_lab_output_file(runner_id, path) {
+            Ok(content) => Some(content),
+            // A failed output transfer must not mask a complete child result
+            // (including its diagnostics and evidence) captured by the runner.
+            Err(_)
+                if homeboy_core::lab_routing::is_command_result_envelope(&exec_output.stdout) =>
+            {
+                Some(exec_output.stdout.clone())
+            }
+            Err(error) => return Err(error),
+        },
         None => None,
     };
     context.observation.timer.record_ok(

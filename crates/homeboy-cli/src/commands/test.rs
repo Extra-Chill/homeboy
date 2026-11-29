@@ -34,7 +34,9 @@ use super::utils::args::{
     filter_passthrough_args, BaselineArgs, ExtensionOverrideArgs, LabChangedScopeArgs,
     PassthroughCommand, PositionalComponentArgs, SettingArgs,
 };
-use super::utils::response::actionable_metadata_value_for_run_ref;
+use super::utils::response::{
+    actionable_metadata_value_for_run_ref, attach_portable_review_error_run,
+};
 use super::CmdResult;
 use crate::command_contract::{
     LabCommandContract, LAB_COMPONENT_TEST_SECRET_ENV_SOURCES, TEST_LAB_LABEL,
@@ -276,13 +278,22 @@ pub fn run(args: TestArgs) -> CmdResult<TestCommandOutput> {
         let scratch_succeeded = workflow
             .as_ref()
             .is_ok_and(|workflow| workflow.exit_code == 0);
-        let workflow = runner.finish_with_scratch_outcome(
-            observation,
-            workflow,
-            scratch_succeeded,
-            |observation, workflow| finish_test_observation(Some(observation), workflow),
-            |observation, error| finish_test_observation_error(Some(observation), error),
-        )?;
+        let workflow = runner
+            .finish_with_scratch_outcome(
+                observation,
+                workflow,
+                scratch_succeeded,
+                |observation, workflow| finish_test_observation(Some(observation), workflow),
+                |observation, error| finish_test_observation_error(Some(observation), error),
+            )
+            .map_err(|error| {
+                attach_portable_review_error_run(
+                    error,
+                    args.release_readiness_source.is_some(),
+                    run_id.as_deref(),
+                    "test",
+                )
+            })?;
 
         let (mut output, exit_code) = report::from_main_workflow(workflow, &test_execution_plan);
         attach_test_actionable(&mut output, run_id);
@@ -380,7 +391,15 @@ pub fn run(args: TestArgs) -> CmdResult<TestCommandOutput> {
             |observation, workflow| finish_test_observation(Some(observation), workflow),
             |observation, error| finish_test_observation_error(Some(observation), error),
         )
-    }?;
+    }
+    .map_err(|error| {
+        attach_portable_review_error_run(
+            error,
+            args.release_readiness_source.is_some(),
+            run_id.as_deref(),
+            "test",
+        )
+    })?;
 
     let (mut output, exit_code) = report::from_main_workflow_with_ci_context(
         workflow,

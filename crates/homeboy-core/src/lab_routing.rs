@@ -399,6 +399,11 @@ fn lab_offload_outcome_to_route_outcome(
                 },
                 lab_dispatch_metadata(runner_id, "offloaded_complete", finish_metadata),
             );
+            // A terminal child may return its command result as captured stdout
+            // rather than a downloaded file. Preserve it before terminal-only
+            // rendering strips the envelope (including review readiness).
+            let output_file_content = output_file_content
+                .or_else(|| is_command_result_envelope(&stdout).then(|| stdout.clone()));
             let (stdout, stderr) = compact_lab_terminal_output(
                 &stdout,
                 &stderr,
@@ -459,11 +464,7 @@ fn lab_offload_outcome_to_route_outcome(
 /// Projects a nested command-result envelope into concise terminal output.
 /// The remote envelope is intentionally left untouched for explicit readers.
 pub fn compact_command_result_output(stream: &str) -> Option<String> {
-    let value = serde_json::from_str::<serde_json::Value>(stream).ok()?;
-    if value.get("schema").and_then(serde_json::Value::as_str) != Some("homeboy/command-result/v3")
-    {
-        return None;
-    }
+    let value = parse_command_result_envelope(stream)?;
 
     let mut lines = Vec::new();
     let command = value
@@ -681,12 +682,20 @@ fn compact_lab_terminal_output(
     (bound_terminal_output(rendered), String::new())
 }
 
-fn command_result_payload(stream: &str) -> Option<String> {
+/// Whether the captured stream is a complete command-result envelope rather
+/// than progress or handoff output.
+pub fn is_command_result_envelope(stream: &str) -> bool {
+    parse_command_result_envelope(stream).is_some()
+}
+
+fn parse_command_result_envelope(stream: &str) -> Option<serde_json::Value> {
     let value = serde_json::from_str::<serde_json::Value>(stream).ok()?;
-    if value.get("schema").and_then(serde_json::Value::as_str) != Some("homeboy/command-result/v3")
-    {
-        return None;
-    }
+    (value.get("schema").and_then(serde_json::Value::as_str) == Some("homeboy/command-result/v3"))
+        .then_some(value)
+}
+
+fn command_result_payload(stream: &str) -> Option<String> {
+    let value = parse_command_result_envelope(stream)?;
     serde_json::to_string_pretty(value.get("data")?)
         .ok()
         .map(|mut payload| {
