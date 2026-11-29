@@ -32,6 +32,8 @@ pub struct RigRunArtifactRef {
     pub artifact_type: String,
     pub path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub get_command: Option<String>,
@@ -152,6 +154,17 @@ fn build(
         })
         .map(artifact_ref)
         .collect::<Vec<_>>();
+    let mut retrieval_commands = vec![
+        artifacts_command.clone(),
+        evidence_command.clone(),
+        export_command.clone(),
+    ];
+    if registered_artifact_refs
+        .iter()
+        .any(|artifact| artifact.artifact_type == "directory")
+    {
+        retrieval_commands.push(format!("homeboy runs artifacts {run_id} --pull"));
+    }
     RigRunArtifactIndex {
         run_id: run_id.to_string(),
         rig_id: rig_id.to_string(),
@@ -164,7 +177,7 @@ fn build(
             artifacts_command: artifacts_command.clone(),
         },
         export_command: export_command.clone(),
-        retrieval_commands: vec![artifacts_command, evidence_command, export_command],
+        retrieval_commands,
         registered_artifact_refs,
         key_report_refs,
         failed_step_refs,
@@ -199,6 +212,11 @@ fn artifact_ref(artifact: &ArtifactRecord) -> RigRunArtifactRef {
         kind: artifact.kind.clone(),
         artifact_type: artifact.artifact_type.clone(),
         path: artifact.path.clone(),
+        schema: artifact
+            .metadata_json
+            .get("schema")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
         url: artifact
             .url
             .clone()

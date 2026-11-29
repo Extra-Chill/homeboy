@@ -72,7 +72,10 @@ pub(crate) use lease::{
 pub use lease::{active_run_leases, release_active_run_lease, ReleaseLeaseOutcome};
 pub use materialized_rig::{MaterializedRigResource, MATERIALIZED_RIG_RESOURCE_SCHEMA};
 
-pub use local_artifact::{register_current_run_artifact, LocalArtifactRegistration};
+pub use local_artifact::{
+    register_current_run_artifact, register_current_run_artifact_with_schema,
+    LocalArtifactRegistration,
+};
 pub use pipeline::PipelineOutcome;
 pub use pipeline::PipelineStepOutcome;
 

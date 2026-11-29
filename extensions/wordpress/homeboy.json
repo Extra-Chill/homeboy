@@ -43,6 +43,7 @@
       "bash tests/extension-composer-vendor-integrity-smoke.sh",
       "bash tests/wp-codebox-composer-prepare-smoke.sh",
       "node tests/wp-codebox-phpunit-multisite-smoke.mjs",
+      "node rigs/wordpress-multisite-e2e/tests/artifact-registration.test.mjs",
       "node tests/wp-codebox-phpunit-aggregate-smoke.mjs",
       "node tests/wp-codebox-phpunit-evidence-smoke.mjs",
       "node tests/wp-codebox-timeout-diagnostics-smoke.mjs",
