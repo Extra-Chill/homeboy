@@ -320,6 +320,7 @@ runs:
       shell: bash
       env:
         BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         SCOPE_INPUT: ${{ inputs.scope }}
       run: bash ${{ github.action_path }}/scripts/core/phase-progress.sh run changed_scope_resolution -- bash ${{ github.action_path }}/scripts/scope/resolve.sh
@@ -673,6 +674,7 @@ runs:
       shell: bash
       env:
         COMPONENT_NAME: ${{ steps.read-config.outputs.portable-id }}
+        HOMEBOY_LINT_DIFF_HEAD: ${{ github.event.pull_request.head.sha }}
         EXTRA_ARGS: ${{ inputs.args }}
         BENCH_RIG: ${{ inputs.rig }}
         BENCH_SCENARIO: ${{ inputs.scenario }}

@@ -5,9 +5,7 @@
 //! `lint` and `test` commands and collapsing their structured
 //! results into a single consolidated report.
 //!
-//! The umbrella is deliberately thin: scoping logic lives in the underlying
-//! commands (and in `core/git/changes.rs::get_files_changed_since`). Review
-//! orchestrates ordering, short-circuits on empty changesets, and assembles
+//! Review resolves a shared changeset, runs the stages in order, and assembles
 //! the consolidated output envelope.
 //!
 //! See: https://github.com/Extra-Chill/homeboy/issues/1500
@@ -560,11 +558,19 @@ pub fn run(mut args: ReviewArgs) -> CmdResult<Value> {
                 ))
             }
         }
-        Some(ReviewCommand::Lint(lint_args)) => {
+        Some(ReviewCommand::Lint(mut lint_args)) => {
             let deadline = ReviewPreflightDeadline::start();
             let requested_source = lint_args.release_readiness_source.clone();
             let component = load_component_with_deadline(&lint_args.comp, deadline)?;
-            reject_manual_release_owned_edits_for_lint(&component, &lint_args)?;
+            // CI can lint a merge checkout while selecting files from the PR head.
+            let diff_head = std::env::var("HOMEBOY_LINT_DIFF_HEAD")
+                .ok()
+                .filter(|head| !head.is_empty());
+            lint_args.changed.lab.since.precomputed_changed_files = guarded_review_lint_scope(
+                &component,
+                &lint_args,
+                diff_head.as_deref().unwrap_or("HEAD"),
+            )?;
             let result = prepare_local_review_dependencies(&component, &None, deadline)
                 .and_then(|()| lint::run(review_lint_args(lint_args)));
             to_value_with_readiness_provenance(
@@ -1542,25 +1548,14 @@ fn manual_changelog_edit(
     )
 }
 
-fn reject_manual_release_owned_edits_for_lint(
+fn guarded_review_lint_scope(
     component: &homeboy::core::component::Component,
     args: &lint::LintArgs,
-) -> homeboy::core::Result<()> {
-    let changed_files = match (args.changed.changed_since(), args.changed.changed_only) {
-        _ if args.changed.lab.lab_changed_files_json.is_some()
-            || args.changed.lab.since.precomputed_changed_files.is_some() =>
-        {
-            args.changed.resolve()?
-        }
-        (Some(git_ref), _) => Some(git::get_files_changed_since(
-            &component.local_path,
-            git_ref,
-        )?),
-        (_, true) => Some(git::get_dirty_files(&component.local_path)?),
-        _ => None,
-    };
+    head: &str,
+) -> homeboy::core::Result<Option<Vec<String>>> {
+    let changed_files = resolve_review_scope(&args.changed, &component.local_path, Some(head))?;
     let Some(changed_files) = changed_files else {
-        return Ok(());
+        return Ok(None);
     };
     if let Some(violation) = changelog::detect_manual_changelog_edit(
         component.changelog_target.as_deref(),
@@ -1580,6 +1575,7 @@ fn reject_manual_release_owned_edits_for_lint(
         &component.local_path,
         &args.changed,
         &changed_files,
+        head,
     );
     if !violations.is_empty() {
         return Err(homeboy::core::Error::validation_invalid_argument(
@@ -1593,7 +1589,7 @@ fn reject_manual_release_owned_edits_for_lint(
             None,
         ));
     }
-    Ok(())
+    Ok(Some(changed_files))
 }
 
 fn manual_release_owned_mutations(
@@ -1605,7 +1601,7 @@ fn manual_release_owned_mutations(
     let Some(changed_files) = review_context.precomputed_changed_files() else {
         return Vec::new();
     };
-    release_owned_mutations_for_scope(component, source_path, &args.changed, changed_files)
+    release_owned_mutations_for_scope(component, source_path, &args.changed, changed_files, "HEAD")
 }
 
 fn release_owned_mutations_for_scope(
@@ -1613,6 +1609,7 @@ fn release_owned_mutations_for_scope(
     source_path: &str,
     changed: &ChangedScopeArgs,
     changed_files: &[String],
+    head: &str,
 ) -> Vec<version::ReleaseOwnedMutationViolation> {
     let baseline = changed
         .changed_since()
@@ -1623,7 +1620,9 @@ fn release_owned_mutations_for_scope(
 
     let mutations = changed_files
         .iter()
-        .filter_map(|file| version_mutation_at(source_path, baseline, file, changed.changed_only))
+        .filter_map(|file| {
+            version_mutation_at(source_path, baseline, head, file, changed.changed_only)
+        })
         .collect::<Vec<_>>();
     version::detect_manual_release_owned_mutations(component, &mutations, None)
 }
@@ -1631,6 +1630,7 @@ fn release_owned_mutations_for_scope(
 fn version_mutation_at(
     source_path: &str,
     baseline: &str,
+    head: &str,
     file: &str,
     dirty_worktree: bool,
 ) -> Option<version::VersionMutation> {
@@ -1638,7 +1638,7 @@ fn version_mutation_at(
     let after = if dirty_worktree {
         std::fs::read_to_string(Path::new(source_path).join(file)).ok()?
     } else {
-        git_file_at(source_path, "HEAD", file)?
+        git_file_at(source_path, head, file)?
     };
     Some(version::VersionMutation {
         file: file.to_string(),
@@ -1671,6 +1671,24 @@ fn attach_review_actionable(output: &mut ReviewCommandOutput) {
     }
 }
 
+fn resolve_review_scope(
+    changed: &ChangedScopeArgs,
+    source_path: &str,
+    diff_head: Option<&str>,
+) -> homeboy::core::Result<Option<Vec<String>>> {
+    if let Some(files) = changed.resolve()? {
+        return Ok(Some(files));
+    }
+    match (changed.changed_since(), diff_head, changed.changed_only) {
+        (Some(base), Some(head), _) => {
+            git::get_committed_files_changed_between(source_path, base, head).map(Some)
+        }
+        (Some(base), None, _) => git::get_files_changed_since(source_path, base).map(Some),
+        (None, _, true) => git::get_dirty_files(source_path).map(Some),
+        _ => Ok(None),
+    }
+}
+
 fn preflight_review_scope(
     changed: &ChangedScopeArgs,
     source_path: &str,
@@ -1691,12 +1709,7 @@ fn preflight_review_scope(
         // Probe once at the umbrella level so review can short-circuit before
         // extension setup, include a stable changed-file count in its artifact,
         // and pass the same resolved scope to each internal stage.
-        let precomputed_changed_files = match (changed.changed_since(), changed.changed_only) {
-            _ if changed.lab.lab_changed_files_json.is_some() => changed.resolve()?,
-            (Some(git_ref), _) => Some(git::get_files_changed_since(&source_path, git_ref)?),
-            (_, true) => Some(git::get_dirty_files(&source_path)?),
-            _ => None,
-        };
+        let precomputed_changed_files = resolve_review_scope(&changed, &source_path, None)?;
         let changed_file_count = precomputed_changed_files.as_ref().map(Vec::len);
 
         Ok(ReviewExecutionContext {
@@ -2515,7 +2528,7 @@ mod tests {
             ..Default::default()
         };
 
-        let error = reject_manual_release_owned_edits_for_lint(&component, &args)
+        let error = guarded_review_lint_scope(&component, &args, "HEAD")
             .expect_err("CI lint must reject release-owned changelog edits");
 
         assert_eq!(
@@ -2566,13 +2579,13 @@ mod tests {
             r#"{"version":"1.0.0","description":"new metadata"}"#,
         )
         .unwrap();
-        assert!(reject_manual_release_owned_edits_for_lint(&component, &args).is_ok());
+        assert!(guarded_review_lint_scope(&component, &args, "HEAD").is_ok());
 
         // The changelog exemption must not exempt version targets as well.
         component.release.allow_manual_changelog_edits = true;
         std::fs::write(root.join("package.json"), r#"{"version":"1.0.1"}"#).unwrap();
 
-        let error = reject_manual_release_owned_edits_for_lint(&component, &args).unwrap_err();
+        let error = guarded_review_lint_scope(&component, &args, "HEAD").unwrap_err();
         assert_eq!(
             error.code,
             homeboy::core::ErrorCode::ValidationInvalidArgument
@@ -2585,9 +2598,9 @@ mod tests {
         git(&["commit", "-m", "candidate"]);
         args.changed.changed_only = false;
         args.changed.lab.since.changed_since = Some("HEAD~1".to_string());
-        assert!(reject_manual_release_owned_edits_for_lint(&component, &args).is_err());
+        assert!(guarded_review_lint_scope(&component, &args, "HEAD").is_err());
         component.release.manual_version_targets = vec!["package.json".to_string()];
-        assert!(reject_manual_release_owned_edits_for_lint(&component, &args).is_ok());
+        assert!(guarded_review_lint_scope(&component, &args, "HEAD").is_ok());
 
         component.release.manual_version_targets.clear();
         // Compare the lockfile-only candidate with the original fixture, not the
@@ -2608,7 +2621,7 @@ mod tests {
         std::fs::write(root.join("package-lock.json"), "changed lockfile").unwrap();
         git(&["add", "."]);
         git(&["commit", "-m", "lockfile candidate"]);
-        assert!(reject_manual_release_owned_edits_for_lint(&component, &args).is_ok());
+        assert!(guarded_review_lint_scope(&component, &args, "HEAD").is_ok());
     }
 
     #[test]
@@ -2664,11 +2677,11 @@ mod tests {
             };
             let mut args = lint::LintArgs::for_test("fixture", root.to_str().unwrap());
             args.changed.changed_only = true;
-            let error = reject_manual_release_owned_edits_for_lint(&component, &args).unwrap_err();
+            let error = guarded_review_lint_scope(&component, &args, "HEAD").unwrap_err();
             assert!(error.message.contains(file));
             assert!(error.message.contains("revert the manual bump"));
             component.release.manual_version_targets = vec![file.to_string()];
-            assert!(reject_manual_release_owned_edits_for_lint(&component, &args).is_ok());
+            assert!(guarded_review_lint_scope(&component, &args, "HEAD").is_ok());
         }
     }
 
