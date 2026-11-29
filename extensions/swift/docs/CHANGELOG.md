@@ -2,6 +2,11 @@
 
 All notable changes to the **swift** extension will be documented in this file.
 
+## [2.8.7] - 2026-11-29
+
+### Fixed
+- validate shipped scripts and restore release coverage
+
 ## [2.8.6] - 2026-11-01
 
 ### Fixed

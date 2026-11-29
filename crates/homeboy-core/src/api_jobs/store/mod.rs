@@ -3439,9 +3439,11 @@ impl JobStore {
                 .and_then(Value::as_str)
                 .is_some()
             {
-                // A controller may run on a different host from its selected Lab.
-                pressure.admission_reason =
-                    crate::daemon::step_job::admission_reason(&controller.request);
+                // The step supervisor owns remote admission, including its
+                // durable wait evidence and timeout. Local host pressure is
+                // not a proxy for the selected runner. Clear any pre-upgrade
+                // pending admission so the supervisor can take over.
+                pressure.admission_reason = None;
             }
         }
         if convergence {

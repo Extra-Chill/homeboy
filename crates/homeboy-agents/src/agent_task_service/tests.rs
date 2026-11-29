@@ -999,7 +999,7 @@ fn live_claimed_cook_admission_is_not_requeued() {
 }
 
 #[test]
-fn unobserved_readiness_requeues_queued_cook_admission_instead_of_failing() {
+fn unobserved_readiness_requeues_until_the_bound_then_fails_with_evidence() {
     with_isolated_home(|home| {
         let store = test_lifecycle_store();
         let subject = "readiness-wait";
@@ -1022,25 +1022,21 @@ fn unobserved_readiness_requeues_queued_cook_admission_instead_of_failing() {
         );
         assert_eq!(scheduling["admission_wait"]["consecutive_observations"], 1);
         assert_eq!(current_intent(&store, subject).epoch, intent.epoch + 1);
-    });
-}
 
-#[test]
-fn unobserved_readiness_fails_after_the_bound_with_readiness_evidence() {
-    with_isolated_home(|home| {
-        let store = test_lifecycle_store();
-        let subject = "readiness-exhausted";
-        record_queued_admission(&store, home.path(), subject);
-
-        let mut receipt = Value::Null;
-        for _ in 0..20 {
-            receipt = unobserved_readiness_admission_tick(&store, subject).0;
-            if receipt["disposition"] != "runner_wait" {
-                break;
-            }
+        // The first observation above started the wait. Only the twentieth
+        // may exhaust it, and the terminal failure must retain the evidence.
+        for observation in 2..=20 {
+            let (receipt, _) = unobserved_readiness_admission_tick(&store, subject);
+            let expected = if observation < 20 {
+                "runner_wait"
+            } else {
+                "exhausted"
+            };
+            assert_eq!(
+                receipt["disposition"], expected,
+                "observation {observation}"
+            );
         }
-
-        assert_eq!(receipt["disposition"], "exhausted");
         let record = store.read_record(subject).unwrap();
         assert_eq!(record.state(), RunExecutionState::Failed);
         assert_eq!(
@@ -1306,83 +1302,42 @@ fn unmaterialized_admission_advances_as_its_first_attempt_materializes() {
 }
 
 #[test]
-fn materialized_attempt_inherits_cook_notification_route() {
+fn materialized_attempt_prefers_its_own_notification_route_then_inherits() {
     with_isolated_home(|_| {
         let store = test_lifecycle_store();
-        let parent = "routed-cook";
-        let child = "routed-cook-attempt-1";
-        let route = homeboy_core::notification_route::NotificationRoute {
-            transport: "discord.run-completion".to_string(),
-            route: "discord:v1:thread:16179".to_string(),
-        };
-        agent_task_lifecycle::prepare_unmaterialized_cook_admission(
-            parent,
-            serde_json::json!({}),
-            "queued",
-            "test",
-        )
-        .unwrap();
-        agent_task_lifecycle::persist_notification_route(parent, &route).unwrap();
-        agent_task_lifecycle::reserve_detached_cook_handoff_materialization_in_store(
-            &store, parent, child,
-        )
-        .unwrap();
-        // The attempt is created by a process that does not hold the route.
-        agent_task_lifecycle::submit_plan_in_store(&store, &test_plan(), Some(child)).unwrap();
-        assert_eq!(
-            homeboy_core::notification_route::NotificationRoute::from_metadata(
-                &store.read_record(child).unwrap().metadata
-            ),
-            None
-        );
-
-        agent_task_lifecycle::record_cook_attempt_in_store(&store, parent, 1, child).unwrap();
-        assert_eq!(
-            homeboy_core::notification_route::NotificationRoute::from_metadata(
-                &store.read_record(child).unwrap().metadata
-            ),
-            Some(route.clone())
-        );
-        // Terminal announcements resolve the route from the attempt.
-        assert_eq!(
-            agent_task_lifecycle::durable_notification_route(child),
-            Some(route)
-        );
-    });
-}
-
-#[test]
-fn attempt_keeps_its_own_notification_route_over_the_cook_route() {
-    with_isolated_home(|_| {
-        let store = test_lifecycle_store();
-        let parent = "own-route-cook";
-        let child = "own-route-cook-attempt-1";
-        let route = |thread: &str| homeboy_core::notification_route::NotificationRoute {
+        let route = |thread| homeboy_core::notification_route::NotificationRoute {
             transport: "discord.run-completion".to_string(),
             route: format!("discord:v1:thread:{thread}"),
         };
-        agent_task_lifecycle::prepare_unmaterialized_cook_admission(
-            parent,
-            serde_json::json!({}),
-            "queued",
-            "test",
-        )
-        .unwrap();
-        agent_task_lifecycle::persist_notification_route(parent, &route("cook")).unwrap();
-        agent_task_lifecycle::reserve_detached_cook_handoff_materialization_in_store(
-            &store, parent, child,
-        )
-        .unwrap();
-        agent_task_lifecycle::submit_plan_in_store(&store, &test_plan(), Some(child)).unwrap();
-        agent_task_lifecycle::persist_notification_route(child, &route("attempt")).unwrap();
+        for (parent, child_route, expected) in [
+            ("inherited-route", None, "16179"),
+            ("explicit-route", Some("16180"), "16180"),
+        ] {
+            let child = format!("{parent}-attempt-1");
+            agent_task_lifecycle::prepare_unmaterialized_cook_admission(
+                parent,
+                serde_json::json!({}),
+                "queued",
+                "test",
+            )
+            .unwrap();
+            agent_task_lifecycle::persist_notification_route(parent, &route("16179")).unwrap();
+            agent_task_lifecycle::reserve_detached_cook_handoff_materialization_in_store(
+                &store, parent, &child,
+            )
+            .unwrap();
+            agent_task_lifecycle::submit_plan_in_store(&store, &test_plan(), Some(&child)).unwrap();
+            if let Some(thread) = child_route {
+                agent_task_lifecycle::persist_notification_route(&child, &route(thread)).unwrap();
+            }
 
-        agent_task_lifecycle::record_cook_attempt_in_store(&store, parent, 1, child).unwrap();
-        assert_eq!(
-            homeboy_core::notification_route::NotificationRoute::from_metadata(
-                &store.read_record(child).unwrap().metadata
-            ),
-            Some(route("attempt"))
-        );
+            agent_task_lifecycle::record_cook_attempt_in_store(&store, parent, 1, &child).unwrap();
+            assert_eq!(
+                agent_task_lifecycle::durable_notification_route(&child),
+                Some(route(expected)),
+                "{parent}"
+            );
+        }
     });
 }
 
@@ -2981,10 +2936,6 @@ fn discovery_active_classifies_liveness_and_source() {
 
 #[test]
 fn reconcile_previews_then_cancels_a_running_record_whose_owner_is_dead() {
-    // #9718: a `running` record whose owner pid is present but dead (and whose
-    // heartbeat is not yet age-stale) must classify Stale, so
-    // `agent-task reconcile --all --apply` terminalizes it without a manual
-    // `cancel`. A preview reports it without writing.
     with_isolated_home(|_| {
         agent_task_lifecycle::submit_plan(&discovery_plan(), Some("run-dead-owner"))
             .expect("submitted");
@@ -3009,6 +2960,10 @@ fn reconcile_previews_then_cancels_a_running_record_whose_owner_is_dead() {
         assert_eq!(preview.considered, 1);
         assert_eq!(preview.runs[0].action, "would-reconcile");
         assert_eq!(
+            preview.runs[0].authoritative_state,
+            RunExecutionState::Running
+        );
+        assert_eq!(
             lifecycle_status("run-dead-owner").expect("status").state(),
             RunExecutionState::Running
         );
@@ -3018,6 +2973,10 @@ fn reconcile_previews_then_cancels_a_running_record_whose_owner_is_dead() {
         assert_eq!(applied.reconciled, 1);
         assert_eq!(applied.failed, 0);
         assert_eq!(applied.runs[0].action, "reconciled");
+        assert_eq!(
+            applied.runs[0].authoritative_state,
+            RunExecutionState::Cancelled
+        );
         assert_eq!(
             lifecycle_status("run-dead-owner").expect("status").state(),
             RunExecutionState::Cancelled

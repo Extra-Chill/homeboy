@@ -801,6 +801,17 @@ impl InstalledDependencyAdapter {
         self.lockfile_priority
             .iter()
             .chain(&self.project_signals.root_files)
+            .map(String::as_str)
+            .chain(
+                match self.package_manager().id.as_str() {
+                    "npm" | "pnpm" | "yarn" => {
+                        [".npmrc", ".pnpmfile.cjs", ".yarnrc", ".yarnrc.yml"].as_slice()
+                    }
+                    _ => &[],
+                }
+                .iter()
+                .copied(),
+            )
             .map(|name| self.install_path.join(name))
             .filter(|path| path.is_file())
             .collect()

@@ -9,17 +9,21 @@ see [`docs/architecture/provider-fanout-boundary.md`](../architecture/provider-f
 ## Runner-eligibility waits
 
 Queued Cook execution steps report the controller daemon's live runner wait in
-`status`, `diagnose`, and `recover`: runner, refusal reason, waiting-since time,
-and next action. `recover` probes eligibility again; it does not bypass the step's
+`status`, `diagnose`, and `recover`: runner, refusal reason, elapsed wait, and
+next action. `runs show` and `runs watch` include the reason and elapsed wait for
+Cook batch children. When pressure is the blocker, the wait identifies the
+readings above their applied limits. `recover` probes eligibility again; it does not bypass the step's
 spawn gate. Build/freshness refusals recommend
 `homeboy runner refresh-homeboy <runner> --reconnect` and include recorded builds
 when available. Stale jobs recommend runner reconciliation.
 
-`daemon_incompatible`, `daemon_not_fresh`, and `stale_jobs` waits fail with a typed
-`runner_eligibility_timeout` after ten minutes. Configure the controller daemon's
-`HOMEBOY_RUNNER_WAIT_BUDGET_SECONDS` to override that budget. Recorded wait time
-survives daemon adoption. Capacity and pressure refusals continue waiting rather
-than failing on that budget.
+`daemon_incompatible`, `daemon_not_fresh`, `stale_jobs`, and `pressure` waits fail
+with a typed `runner_eligibility_timeout` after ten minutes. Configure the
+controller daemon's `HOMEBOY_RUNNER_WAIT_BUDGET_SECONDS` to override that budget.
+Recorded wait time survives daemon adoption. A pressure timeout does not switch
+placement: inspect `homeboy runner status <runner> --full` and recover once
+pressure clears, or resubmit with local execution explicitly authorized. Slot
+capacity refusals are not subject to this budget.
 
 ## Declared gate host inputs
 
@@ -1397,6 +1401,37 @@ still apply. If feedback is already pending, `homeboy agent-task recover <cook>`
 returns the queued successor's run ID, or a refusal if it cannot reserve one.
 Exhausted budgets, closed or merged PRs, and GitHub state checks that fail or
 time out refuse feedback rather than silently storing unactionable work.
+
+To verify this flow live, use a published Cook whose PR the operator has
+approved for the test. It must be open and the Cook must have attempt budget
+left. Put a small, specific change that is not already present in `feedback.md`.
+From the controller that owns the Cook, record the PR's branch and head before
+submitting the finding. Confirm the selected Cook candidate matches the PR head,
+then set `reviewed_head` to that `headRefOid`:
+
+```bash
+gh pr view "$pr_url" --json url,state,headRefName,headRefOid
+homeboy agent-task status "$cook_id" --full
+homeboy agent-task cook-feedback "$cook_id" --candidate "$reviewed_head" \
+  --file feedback.md --output ./feedback-receipt.json
+```
+
+A recovery receipt may acknowledge admission before it identifies the next
+attempt. Use `homeboy agent-task status "$cook_id" --full` to resolve the new
+attempt, then watch that attempt by ID rather than watching the already terminal
+source attempt. After it publishes, check the ledger and the PR again:
+
+```bash
+homeboy agent-task status "$attempt_id" --exact --watch
+homeboy agent-task cook-feedback "$cook_id" --status
+gh pr view "$pr_url" --json url,state,headRefName,headRefOid
+```
+
+Quote the receipt, successor attempt ID and gate verdict, and before/after PR
+heads in the review. The finding's `consumed_by_attempt_id` must identify the
+successor, the PR URL and branch must be unchanged, and the new commit must
+address the finding. A queued receipt or a changed head alone does not prove
+this flow worked.
 
 When a promotion's gates fail, Cook converts the promotion report and the
 original `AgentTaskRequest` into a provider-neutral feedback decision

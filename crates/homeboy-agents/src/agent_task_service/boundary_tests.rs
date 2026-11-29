@@ -88,6 +88,101 @@ fn agent_task_execution_wait_blockers_and_budget() {
     });
 }
 
+#[test]
+fn pressured_runner_admission_reports_wait_and_terminalizes_without_spawning() {
+    use homeboy_core::runner_pressure::{self, PressureThresholds};
+    use homeboy_core::test_support::EnvVarGuard;
+    use serde_json::json;
+
+    with_isolated_home(|home| {
+        let _sample = EnvVarGuard::set(
+            runner_pressure::SAMPLE_ENV,
+            r#"{"cpu":7,"io":1905,"observed_load_per_cpu":4700}"#,
+        );
+        let _budget = EnvVarGuard::set("HOMEBOY_RUNNER_WAIT_BUDGET_SECONDS", "5");
+        let limits = PressureThresholds {
+            io: 10,
+            ..Default::default()
+        };
+        let sample = runner_pressure::sample(&limits);
+        let reason = sample.admission_reason.clone().expect("pressured runner");
+        let context = json!({"pressure": sample, "pressure_thresholds": limits});
+        step_job::register_step_runner_wait_context(Arc::new(move |runner| {
+            if runner == "pressured-fixture" {
+                context.clone()
+            } else {
+                Value::Null
+            }
+        }));
+        step_job::register_step_runner_eligibility(Arc::new(move |runner| {
+            assert_eq!(runner, "pressured-fixture");
+            Err(reason.clone())
+        }));
+        register_execution_step_hooks();
+
+        let store = test_lifecycle_store();
+        let subject = "cook-pressured-fixture";
+        let binding = admission_binding(&home.path().join("inputs"), subject, None);
+        agent_task_lifecycle::record_unmaterialized_cook_admission_in_store(
+            &store, subject, binding, "queued", "test",
+        )
+        .unwrap();
+        let mut request = current_intent(&store, subject).step;
+        let marker = home.path().join("child-started");
+        request.program = "/bin/sh".into();
+        request.args = vec![
+            "-c".into(),
+            "touch \"$1\"".into(),
+            "sh".into(),
+            marker.display().to_string(),
+        ];
+        request.wait.runner_eligible = Some("pressured-fixture".into());
+        request.wait.not_before = None;
+        let harness = ControllerJobHarness::durable_queued(
+            Arc::new(StepJobDriver),
+            json!(request),
+            &homeboy_core::paths::observation_db().unwrap(),
+            "pressure-fixture",
+        )
+        .unwrap();
+        harness.start_via_controller_boundary().unwrap();
+        let wait = (0..200)
+            .find_map(|_| {
+                let record = store.read_record(subject).unwrap();
+                let wait = execution_step_wait(&record);
+                if wait.is_none() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                wait
+            })
+            .expect("supervisor published a live admission wait");
+        let headline = wait["headline"].as_str().unwrap();
+        assert!(headline.starts_with("waiting for pressured-fixture: io pressure 19.05% > 10% (cpu 0.07%, load 0.47/CPU), "), "{headline}");
+        assert!(headline.ends_with('s'));
+        println!("{headline}");
+
+        assert_eq!(
+            harness.wait_until_terminal().unwrap().status,
+            homeboy_core::api_jobs::JobStatus::Failed
+        );
+        harness.store().deliver_pending_step_terminals().unwrap();
+        let record = store.read_record(subject).unwrap();
+        assert_eq!(record.state(), RunExecutionState::Failed);
+        let failure = &record.metadata["execution_step_failure"];
+        assert_eq!(
+            failure["diagnostic"]["data"]["step_outcome"],
+            "runner_eligibility_timeout"
+        );
+        assert!(failure["message"]
+            .as_str()
+            .unwrap()
+            .contains("homeboy runner status pressured-fixture --full"));
+        assert!(execution_step_wait(&record).is_none());
+        assert!(!marker.exists());
+        step_job::register_step_runner_eligibility(Arc::new(|_| Ok(())));
+    });
+}
+
 struct Materializer {
     subject: String,
     calls: Arc<AtomicUsize>,

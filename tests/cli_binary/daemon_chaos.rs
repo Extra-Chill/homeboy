@@ -310,6 +310,16 @@ fn whole_daemon_process_group_killed_recovers_without_edits() {
             .join(" ")
     );
 
+    // A dead leader is not proof that the kernel has released every copy of
+    // the owner lock. Recovery correctly refuses to start while it is held.
+    wait_status(
+        &bin,
+        home.path(),
+        Duration::from_secs(60),
+        "owner lock released after group SIGKILL",
+        |data| data["owner_lock"]["state"] == "free",
+    );
+
     let recovered = homeboy_at(&bin, home.path())
         .args(["daemon", "recover", "--yes"])
         .output()
@@ -327,6 +337,10 @@ fn whole_daemon_process_group_killed_recovers_without_edits() {
         serving_and_admitting,
     );
     reaper.track(daemon_pid(&after["data"]));
+    assert_ne!(
+        after["data"]["daemon"]["lease_id"], current["data"]["daemon"]["lease_id"],
+        "recovered daemon must publish a new lease"
+    );
     let _ = homeboy_at(&bin, home.path())
         .args(["daemon", "stop"])
         .status();

@@ -24,13 +24,29 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 EXTENSION_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 HELPER="${EXTENSION_DIR}/../scripts/lib/local-workspace-deps.sh"
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/homeboy-lwd-concurrency.XXXXXX")"
-trap 'rm -rf "$TMP_DIR"' EXIT
+holder_pid=""
+trap 'if [ -n "$holder_pid" ]; then kill "$holder_pid" 2>/dev/null || true; wait "$holder_pid" 2>/dev/null || true; fi; rm -rf "$TMP_DIR"' EXIT
+export TMPDIR="$TMP_DIR"
 
 command -v npm >/dev/null 2>&1 || { echo "npm is required" >&2; exit 1; }
 
 fail() {
     echo "FAIL: $1" >&2
     exit 1
+}
+
+wait_for() {
+    local description="$1" deadline=$((SECONDS + 60))
+    shift
+    until "$@"; do
+        [ "$SECONDS" -lt "$deadline" ] || fail "$description"
+        sleep 0.05
+    done
+}
+
+waiting_for_lock() {
+    local dir="$1" output="$2"
+    grep -Fxq "[local-workspace-deps] waiting for another build in $dir" "$output" 2>/dev/null
 }
 
 CONSUMERS=6
@@ -58,7 +74,14 @@ const sentinel = '.building';
 try { fs.writeFileSync(sentinel, String(process.pid), { flag: 'wx' }); }
 catch (e) { console.error('overlapping build in the same source directory'); process.exit(1); }
 fs.rmSync('dist', { recursive: true, force: true });
-Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400);
+const release = process.env.COMPONENT_BUILD_RELEASE;
+const deadline = Date.now() + 65000;
+const pause = new Int32Array(new SharedArrayBuffer(4));
+while (release && !fs.existsSync(release)) {
+  if (Date.now() >= deadline) throw new Error('component build was never released');
+  Atomics.wait(pause, 0, 0, 25);
+}
+if (!release) Atomics.wait(pause, 0, 0, 400);
 fs.mkdirSync('dist', { recursive: true });
 fs.writeFileSync('dist/index.js', 'module.exports = "built";\\n');
 Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
@@ -143,13 +166,24 @@ component_build() {
     bash -c 'source "$1"; homeboy_local_workspace_lock_acquire "$2" h || exit 1; ( cd "$2" && node build.js ); rc=$?; homeboy_local_workspace_lock_release h; exit $rc' \
         _ "$HELPER" "${comp_src}/packages/shared"
 }
-component_build > "${TMP_DIR}/component.out" 2>&1 &
+COMPONENT_BUILD_RELEASE="${TMP_DIR}/component-release" component_build > "${TMP_DIR}/component.out" 2>&1 &
 component_pid=$!
-# Start the consumers only once the component build is mid-build, so a missing
-# lock collides deterministically instead of depending on scheduling.
-for _ in $(seq 1 100); do [ -e "${comp_src}/packages/shared/.building" ] && break; sleep 0.05; done
-[ -e "${comp_src}/packages/shared/.building" ] || fail "component build never started"
-run_parallel "$comp_src" "${TMP_DIR}/component-consumer" || fail "consumers collided with the package's own component build"
+comp_pkg="$(cd "${comp_src}/packages/shared" && pwd -P)"
+wait_for "component build never started" test -e "${comp_pkg}/.building"
+run_parallel "$comp_src" "${TMP_DIR}/component-consumer" &
+consumers_pid=$!
+component_consumer_waiting() {
+    local i
+    for i in $(seq 1 "$CONSUMERS"); do
+        if waiting_for_lock "$comp_pkg" "${TMP_DIR}/component-consumer-${i}.out"; then
+            return 0
+        fi
+    done
+    return 1
+}
+wait_for "no consumer waited for the component build lock" component_consumer_waiting
+: > "${TMP_DIR}/component-release"
+wait "$consumers_pid" || fail "consumers collided with the package's own component build"
 wait "$component_pid" || { sed 's/^/  /' "${TMP_DIR}/component.out" >&2; fail "component build collided with its consumers"; }
 assert_installed "${TMP_DIR}/component-consumer"
 echo "ok: the package's own component build and its consumers never overlap"
@@ -167,15 +201,30 @@ echo "ok: locks on different directories nest and release"
 stale_src="${TMP_DIR}/stale-monorepo"
 make_source "$stale_src"
 make_consumers "${TMP_DIR}/stale-consumer"
-lock_root="${TMPDIR:-/tmp}/homeboy-local-workspace-deps-locks"
-mkdir -p "$lock_root"
-stale_key="$(printf '%s' "$(cd "${stale_src}" && pwd -P)" | { command -v sha256sum >/dev/null 2>&1 && sha256sum || shasum -a 256; } | awk '{print $1}')"
-mkdir -p "${lock_root}/${stale_key}.lock"
-printf '%s' 999999999 > "${lock_root}/${stale_key}.lock/pid"
-HOMEBOY_LOCAL_WORKSPACE_DEP_LOCK=mkdir run_parallel "$stale_src" "${TMP_DIR}/stale-consumer" \
-    || fail "a stale lock wedged the build"
+stale_src="$(cd "$stale_src" && pwd -P)"
+HOMEBOY_LOCAL_WORKSPACE_DEP_LOCK="mkdir" bash -c '
+    source "$1"
+    homeboy_local_workspace_lock_acquire "$2" lock_handle || exit 1
+    printf "%s\n" "${lock_handle#dir:}"
+    exec sleep 180
+' _ "$HELPER" "$stale_src" > "${TMP_DIR}/stale-holder.out" &
+holder_pid=$!
+wait_for "mkdir lock holder never acquired the lock" test -s "${TMP_DIR}/stale-holder.out"
+read -r stale_lock < "${TMP_DIR}/stale-holder.out"
+[ "$(< "${stale_lock}/pid")" = "$holder_pid" ] || fail "mkdir lock did not record its holder"
+HOMEBOY_LOCAL_WORKSPACE_DEP_LOCK="mkdir" HOMEBOY_LOCAL_WORKSPACE_DEP_LOCK_TIMEOUT=60 \
+    run_parallel "$stale_src" "${TMP_DIR}/stale-consumer" &
+consumers_pid=$!
+for i in $(seq 1 "$CONSUMERS"); do
+    wait_for "consumer $i never waited for the live mkdir lock holder" \
+        waiting_for_lock "$stale_src" "${TMP_DIR}/stale-consumer-${i}.out"
+done
+kill -KILL "$holder_pid"
+wait "$holder_pid" 2>/dev/null || true
+holder_pid=""
+wait "$consumers_pid" || fail "consumers failed after the mkdir lock holder died"
 assert_installed "${TMP_DIR}/stale-consumer"
-[ ! -d "${lock_root}/${stale_key}.lock" ] || fail "mkdir lock left behind"
+[ ! -d "$stale_lock" ] && [ ! -d "${stale_lock}.reclaim" ] || fail "mkdir lock left behind"
 builds="$(grep -c build "$builds_log")"
 [ "$builds" -eq "$CONSUMERS" ] || fail "expected ${CONSUMERS} serialized mkdir-locked builds, got ${builds}"
 echo "ok: mkdir fallback serializes builds and reclaims a lock left by a dead process"

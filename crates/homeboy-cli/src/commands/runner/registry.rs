@@ -333,6 +333,15 @@ pub(crate) fn render_list_summary(payload: &Value) -> Option<String> {
             summary.get("drift")?.as_str()?,
             summary.get("next_action")?.as_str()?,
         ));
+        if summary["admission_state"] == "pressure" {
+            let pressure: Option<homeboy::core::runner_pressure::RunnerPressure> =
+                serde_json::from_value(summary["pressure"].clone()).ok();
+            if let Some(description) = pressure.as_ref().and_then(|pressure| {
+                pressure.refusal_summary(pressure.pressure_thresholds.as_ref()?)
+            }) {
+                rendered.push_str(&format!("\nPressure over limit: {description}"));
+            }
+        }
         if let Some(environment) = summary.get("environment").cloned().and_then(|value| {
             serde_json::from_value::<homeboy_runner_contract::RunnerEnvironment>(value).ok()
         }) {

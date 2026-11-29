@@ -816,6 +816,14 @@ fn child_run(cook_id: &str) -> Option<Vec<(&'static str, Value)>> {
         ("run_id", json!(record.run_id)),
         ("state", json!(verdict.state)),
         ("execution_phase", json!(verdict.phase)),
+        (
+            "admission_wait",
+            run.blocker
+                .as_ref()
+                .and_then(|blocker| blocker.details.as_ref())
+                .map(|details| details["headline"].clone())
+                .unwrap_or(Value::Null),
+        ),
         ("diagnose", json!(verdict.diagnose_command)),
         ("verdict", json!(verdict.state)),
         ("reason", json!(verdict.reason)),

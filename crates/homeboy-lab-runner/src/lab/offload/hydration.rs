@@ -66,6 +66,7 @@ pub struct LabWorkspaceHydrationOutput {
     /// `reused_prepared_cache` when dependencies arrived in a private cached view.
     pub(crate) status: &'static str,
     pub(crate) workspace: String,
+    pub(crate) duration_ms: u64,
     pub(crate) steps: Vec<LabWorkspaceHydrationStep>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) cache_source: Option<String>,
@@ -79,6 +80,7 @@ impl LabWorkspaceHydrationOutput {
             schema: HYDRATION_SCHEMA,
             status: SKIPPED_NO_PROVIDER,
             workspace: workspace.to_string(),
+            duration_ms: 0,
             steps: Vec::new(),
             cache_source: None,
             prepared_source_cache_observations: None,
@@ -90,6 +92,7 @@ impl LabWorkspaceHydrationOutput {
             schema: HYDRATION_SCHEMA,
             status: REUSED_PREPARED_CACHE,
             workspace: workspace.to_string(),
+            duration_ms: 0,
             steps: Vec::new(),
             cache_source: Some("runner_prepared_source".to_string()),
             prepared_source_cache_observations: None,
@@ -219,12 +222,39 @@ fn hydrate_lab_workspace_dependencies_with_policy(
             }
         }
     });
+    let started = std::time::Instant::now();
+    let result = homeboy_engine_primitives::phase_timing::PhaseTimer::current().time_with_outcome(
+        "stage.lab.dependency_hydration",
+        || {
+            hydrate_workspace(
+                runner_id,
+                local_path,
+                remote_path,
+                parent_run_id,
+                offline_only,
+                component_id,
+            )
+        },
+        |_| false,
+    );
+    result.map(|mut output| {
+        output.duration_ms = started.elapsed().as_millis() as u64;
+        output
+    })
+}
+
+fn hydrate_workspace(
+    runner_id: &str,
+    local_path: &str,
+    remote_path: &str,
+    parent_run_id: Option<&str>,
+    offline_only: bool,
+    component_id: Option<&str>,
+) -> Result<LabWorkspaceHydrationOutput> {
     let plan = deps::dependency_install_plan_for_component(
         std::path::Path::new(local_path),
         component_id,
     )?;
-    let local_workspace_root =
-        deps::dependency_install_workspace_root(std::path::Path::new(local_path))?;
     if plan.is_empty() {
         return Ok(LabWorkspaceHydrationOutput::skipped_no_provider(
             remote_path,
@@ -240,16 +270,30 @@ fn hydrate_lab_workspace_dependencies_with_policy(
             remote_path,
         ));
     }
-    let cache = hydration_cache(runner_id, &local_workspace_root, remote_path, &plan)?;
-    if let Some(cache) = &cache {
-        if remote_checks_succeed(runner_id, remote_path, vec![cache.restore.clone()])? {
+    let runner = crate::load(runner_id)?;
+    if offline_only {
+        let mut all_cached = true;
+        for (index, step) in plan.iter().enumerate() {
+            let cwd = dependency_root(remote_path, step)?;
+            let command = runner_hydration_command(&step.invocation)?;
+            let Some(argv) = cache_command(&runner, step, &command, true)? else {
+                all_cached = false;
+                break;
+            };
+            let options = hydration_runner_exec_options(argv, &cwd, parent_run_id, index);
+            if exec_hydration(runner_id, options)?.1 != 0 {
+                all_cached = false;
+                break;
+            }
+        }
+        if all_cached {
             return Ok(LabWorkspaceHydrationOutput {
                 cache_source: Some("runner_lockfile_cache".to_string()),
                 ..LabWorkspaceHydrationOutput::reused_prepared_cache(remote_path)
             });
         }
-    }
-    if offline_only {
+        let local_workspace_root =
+            deps::dependency_install_workspace_root(std::path::Path::new(local_path))?;
         // Resolved inside the offline branch only: online hydration never
         // touches the controller package cache, so it keeps resolving nothing
         // it does not use.
@@ -259,11 +303,11 @@ fn hydrate_lab_workspace_dependencies_with_policy(
             &plan,
         )? {
             restore_controller_dependency_package(runner_id, remote_path, &package, &plan)?;
-            publish_hydration_cache(runner_id, remote_path, cache.as_ref())?;
             return Ok(LabWorkspaceHydrationOutput {
                 schema: HYDRATION_SCHEMA,
                 status: RESTORED_CONTROLLER_CACHE,
                 workspace: remote_path.to_string(),
+                duration_ms: 0,
                 steps: Vec::new(),
                 cache_source: Some("controller_package".to_string()),
                 prepared_source_cache_observations: None,
@@ -283,26 +327,23 @@ fn hydrate_lab_workspace_dependencies_with_policy(
     }
 
     let mut steps = Vec::new();
+    let mut cache_hits = 0;
     for (index, plan_step) in plan.iter().enumerate() {
         let command = runner_hydration_command(&plan_step.invocation)?;
         let component_root = dependency_root(remote_path, plan_step)?;
-        let options =
-            hydration_runner_exec_options(command.clone(), &component_root, parent_run_id, index);
-        let (output, exit_code) = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
-            .time_with_outcome::<_, homeboy_core::Error>(
-            "stage.lab.dependency_hydration",
-            || {
-                exec_hydration(
-                    runner_id,
-                    // The install command is provider-built shell argv, not a
-                    // Homeboy-routed command, so dispatch it raw exactly as produced.
-                    // Hydration is a workspace-setup sub-step of the agent-task offload,
-                    // so do not mirror it as a standalone controller-side run record.
-                    options,
-                )
-            },
-            |(_, exit_code)| *exit_code != 0,
-        )?;
+        let wrapped = cache_command(&runner, plan_step, &command, false)?;
+        let is_wrapped = wrapped.is_some();
+        let options = hydration_runner_exec_options(
+            wrapped.unwrap_or_else(|| command.clone()),
+            &component_root,
+            parent_run_id,
+            index,
+        );
+        let (output, exit_code) = exec_hydration(runner_id, options)?;
+        if is_wrapped && exit_code == 0 && output.stdout.lines().last() == Some(CACHE_HIT_MARKER) {
+            cache_hits += 1;
+            continue;
+        }
         let step = LabWorkspaceHydrationStep {
             provider_id: plan_step.provider_id.clone(),
             command,
@@ -326,110 +367,133 @@ fn hydrate_lab_workspace_dependencies_with_policy(
         ));
     }
 
-    publish_hydration_cache(runner_id, remote_path, cache.as_ref())?;
     Ok(LabWorkspaceHydrationOutput {
         schema: HYDRATION_SCHEMA,
-        status: HYDRATED,
+        status: if steps.is_empty() {
+            REUSED_PREPARED_CACHE
+        } else {
+            HYDRATED
+        },
         workspace: remote_path.to_string(),
         steps,
-        cache_source: None,
+        cache_source: (cache_hits > 0).then(|| "runner_lockfile_cache".to_string()),
+        duration_ms: 0,
         prepared_source_cache_observations: None,
     })
 }
 
-struct HydrationCache {
-    restore: String,
-    publish: String,
-}
+const CACHE_HIT_MARKER: &str = "homeboy_dependency_cache event=hit";
 
-/// Only complete, lockfile-backed plans can be cached. The runner supplies the
-/// platform and executable identity: controller toolchains must not key runner artifacts.
-fn hydration_cache(
-    runner_id: &str,
-    local_root: &std::path::Path,
-    remote_path: &str,
-    plan: &[deps::DependencyInstallPlanStep],
-) -> Result<Option<HydrationCache>> {
-    if declared_output_checks_for_complete_plan(remote_path, plan)?.is_none() {
-        return Ok(None);
-    }
-    let locks = super::dependency_package::lockfile_identity(local_root)?;
-    if locks.is_empty() {
-        return Ok(None);
-    }
-    let runner = crate::load(runner_id)?;
-    let Some(root) = runner.workspace_root else {
+fn cache_command(
+    runner: &crate::Runner,
+    step: &deps::DependencyInstallPlanStep,
+    command: &[String],
+    offline: bool,
+) -> Result<Option<Vec<String>>> {
+    let Some(root) = runner.workspace_root.as_deref() else {
         return Ok(None);
     };
-    let identity = homeboy_engine_primitives::content_hash::sha256_hex(
-        &serde_json::to_vec(&("lab-hydration-v1", plan, locks)).map_err(|error| {
-            Error::internal_json(
-                error.to_string(),
-                Some("hydration cache identity".to_string()),
-            )
-        })?,
-    );
-    let mut tools = Vec::new();
-    let mut outputs = Vec::new();
-    for step in plan {
-        let command = runner_hydration_command(&step.invocation)?;
-        // Adapter commands are commonly wrapped as `sh -c 'tool install'`.
-        // Fingerprint that tool as well as the shell, not just the wrapper.
-        let shell_tool = command
-            .get(1)
-            .filter(|arg| *arg == "-c")
-            .and_then(|_| command.get(2))
-            .and_then(|script| script.split_whitespace().next());
-        for program in command
-            .first()
-            .map(String::as_str)
-            .into_iter()
-            .chain(shell_tool)
-            .chain(std::iter::once(step.provider_id.as_str()))
-        {
-            let program = posix_quote_arg(program);
-            tools.push(format!(
-                "command -v {program}; {program} --version 2>/dev/null || true"
-            ));
-        }
-        for output in &step.outputs {
-            let path = deps::dependency_install_step_output_path(
-                std::path::Path::new(remote_path),
-                step,
-                output,
-            )?;
-            let relative = path
-                .strip_prefix(remote_path)
-                .map_err(|_| Error::internal_unexpected("hydration output escaped workspace"))?;
-            outputs.push(posix_quote_arg(&relative.display().to_string()));
-        }
+    let download_env = step.download_cache_env.as_deref().filter(|env| {
+        !env.is_empty()
+            && env
+                .bytes()
+                .enumerate()
+                .all(|(i, c)| c.is_ascii_alphabetic() || c == b'_' || (i > 0 && c.is_ascii_digit()))
+    });
+    // Custom entrypoints and workspace installs may have undeclared outputs.
+    let cacheable = !step.cache_key_files.is_empty()
+        && !step.outputs.is_empty()
+        && matches!(
+            step.invocation,
+            deps::DependencyInstallInvocation::Argv { .. }
+        );
+    if !(cacheable || !offline && download_env.is_some()) {
+        return Ok(None);
     }
-    let prefix = format!(
-        "cache={}; toolchain=$( (uname -sm; {}) | shasum -a 256 | awk '{{print $1}}'); archive=\"$cache/{identity}-$toolchain.tar\"; ",
-        posix_quote_arg(&format!("{}/_dependency_cache/hydration", root.trim_end_matches('/'))),
-        tools.join("; "),
+    let root = format!("{}/_dependency_cache", root.trim_end_matches('/'));
+    let provider = homeboy_engine_primitives::content_hash::sha256_hex(step.provider_id.as_bytes());
+    let mut script = format!(
+        "mode={}; cache={}; download_env={}; download_dir={}; hit_marker={}; ttl_minutes=10080; identity=;\n",
+        if offline { "offline" } else { "online" },
+        posix_quote_arg(&format!("{root}/hydration-v2")),
+        posix_quote_arg(if offline { "" } else { download_env.unwrap_or_default() }),
+        posix_quote_arg(&format!("{root}/downloads/{provider}")),
+        posix_quote_arg(CACHE_HIT_MARKER),
     );
-    let checks = declared_output_checks(remote_path, plan)?.join(" && ");
-    Ok(Some(HydrationCache {
-        restore: format!("{prefix}test -f \"$archive\" && tar -xf \"$archive\" && {checks}"),
-        publish: format!(
-            "{prefix}umask 077; mkdir -p \"$cache\" && tmp=$(mktemp \"$cache/.hydrate.XXXXXX\") && {{ tar -cf \"$tmp\" -- {} && mv -f \"$tmp\" \"$archive\"; }}; result=$?; test -z \"$tmp\" || rm -f \"$tmp\"; exit $result",
-            outputs.join(" "),
-        ),
-    }))
-}
-
-fn publish_hydration_cache(
-    runner_id: &str,
-    remote_path: &str,
-    cache: Option<&HydrationCache>,
-) -> Result<()> {
-    if let Some(cache) = cache {
-        if !remote_checks_succeed(runner_id, remote_path, vec![cache.publish.clone()])? {
-            homeboy_core::log_status!("deps", "could not publish runner hydration cache");
+    if cacheable {
+        use std::fmt::Write as _;
+        let identity = serde_json::to_vec(step)
+            .map_err(|error| Error::internal_json(error.to_string(), None))?;
+        let identity = homeboy_engine_primitives::content_hash::sha256_hex(&identity);
+        // Use the actual runner's runtime as well as the package manager version.
+        let tool = posix_quote_arg(&step.provider_id);
+        let (runtime, config) = match step.provider_id.as_str() {
+            "npm" | "pnpm" | "yarn" => (
+                "node --version",
+                "./.npmrc ./.pnpmfile.cjs ./.yarnrc ./.yarnrc.yml",
+            ),
+            "composer" => ("php --version", ""),
+            _ => ("true", ""),
+        };
+        let key_files = step
+            .cache_key_files
+            .iter()
+            .map(|path| posix_quote_arg(&format!("./{}", path.display())))
+            .collect::<Vec<_>>()
+            .join(" ");
+        writeln!(script, "identity={identity}; fingerprint() {{ inputs=$(command -v {tool} && {tool} --version && uname -sm && {runtime} && shasum -a 256 -- {key_files}) || return 1; for config in {config}; do if [ -f \"$config\" ]; then digest=$(shasum -a 256 -- \"$config\") || return 1; inputs=\"$inputs $digest\"; fi; done; printf '%s\\n' \"$identity\" \"$inputs\" | shasum -a 256 | awk '{{print $1}}'; }}").unwrap();
+        let mut here = step.clone();
+        here.workspace_relative_root.clear();
+        let checks = declared_output_checks(".", &[here])?.join(" && ");
+        let mut outputs: Vec<_> = step
+            .outputs
+            .iter()
+            .map(|output| std::path::Path::new(&output.path))
+            .collect();
+        outputs.sort_unstable();
+        outputs.dedup();
+        // If a directory and one of its files were both declared, move only
+        // the directory. Restrict moves to top-level dependency trees/files.
+        let roots = outputs
+            .iter()
+            .filter(|path| {
+                !outputs
+                    .iter()
+                    .any(|other| path != &other && path.starts_with(other))
+            })
+            .collect::<Vec<_>>();
+        if roots.iter().any(|path| {
+            path.components().count() != 1
+                || !matches!(
+                    path.components().next(),
+                    Some(std::path::Component::Normal(_))
+                )
+        }) {
+            script.push_str("identity=;\n");
         }
+        let args = roots
+            .iter()
+            .map(|path| posix_quote_arg(&format!("./{}", path.display())))
+            .collect::<Vec<_>>()
+            .join(" ");
+        writeln!(script, "outputs_ready() {{ {checks}; }}").unwrap();
+        writeln!(script, "outputs_absent() {{ for path in {args}; do [ ! -L \"$path\" ] || return 1; if [ -e \"$path\" ]; then rmdir -- \"$path\" 2>/dev/null || return 1; fi; done; }}").unwrap();
+        writeln!(script, "move_outputs() {{ for path in {args}; do mv -- \"$stage/$path\" \"$path\" || return 1; done; }}").unwrap();
+        writeln!(script, "pack_outputs() {{ tar -cf \"$tmp\" -- {args}; }}").unwrap();
     }
-    Ok(())
+    script.push_str(include_str!("hydration_cache.sh"));
+    Ok(Some(
+        [
+            vec![
+                "sh".into(),
+                "-c".into(),
+                script,
+                "homeboy-dependency-cache".into(),
+            ],
+            command.to_vec(),
+        ]
+        .concat(),
+    ))
 }
 
 fn restore_controller_dependency_package(
@@ -861,6 +925,13 @@ fn hydrate_for_lab_workspace_exec_internal(
     // Persist a source/dependency preparation only after hydration has completed.
     // The next same-commit job receives a private view of this immutable cache.
     if let LabWorkspaceHydrationRecord::Applied(output) = &mut record {
+        // A lockfile hit already has a reusable dependency tree. Avoid
+        // copying the entire hydrated checkout again for every new commit.
+        if output.status == REUSED_PREPARED_CACHE
+            && output.cache_source.as_deref() == Some("runner_lockfile_cache")
+        {
+            return Ok(LabOffloadDependencyHydration { plan, record });
+        }
         output.prepared_source_cache_observations = Some(
             crate::workspace::save_prepared_source_cache(runner_id, local_path, remote_path)?
                 .observations,
@@ -1060,6 +1131,7 @@ mod tests {
                     "id":"npm",
                     "selection":{"priority":1,"files":["package-lock.json"],"default":true},
                     "commands":{"install":{"command":"npm ci","requires_lockfile":true}},
+                    "download_cache":{"env":"npm_config_cache"},
                     "outputs":[{"path":"node_modules","kind":"directory"}]
                 }]
             }"#,
@@ -1672,13 +1744,20 @@ mod tests {
         });
     }
 
-    /// Reuse crosses fresh materializations through the public offline interface;
-    /// lockfile and runner toolchain changes both invalidate the saved tree.
+    /// Cold and warm Lab hydration run in fresh workspaces, and offline
+    /// hydration can consume the same archive without starting an install.
     #[test]
+    #[cfg(target_os = "linux")]
     fn public_runner_hydration_reuses_lockfile_and_toolchain_cache() {
         crate::test_support::with_isolated_home(|home| {
             write_detected_node_adapter(home.path());
-            let bin = FakeBinGuard::install("npm", "#!/bin/sh\nif test \"$1\" = --version; then echo toolchain-v1; else mkdir -p node_modules; printf installed > node_modules/dependency; fi\n");
+            let bin = FakeBinGuard::install("npm", "#!/bin/sh\nif test \"$1\" = --version; then echo toolchain-v1; else mkdir -p node_modules; printf installed > node_modules/dependency; printf x >> \"$npm_config_cache/installs\"; fi\n");
+            homeboy_test_support::write_executable(
+                &bin._bin.path().join("node"),
+                "#!/bin/sh\necho node-fixture\n",
+                0o755,
+            )
+            .unwrap();
             let family = tempfile::tempdir().expect("workspace family");
             let mut spec: serde_json::Value =
                 serde_json::from_str(&bin.local_runner_spec("cache-runner")).unwrap();
@@ -1691,6 +1770,9 @@ mod tests {
             std::fs::write(source.path().join("node_modules/dependency"), "installed").unwrap();
             let hydrate = |online: bool| {
                 let workspace = tempfile::tempdir_in(family.path()).unwrap();
+                for name in ["package.json", "package-lock.json"] {
+                    std::fs::copy(source.path().join(name), workspace.path().join(name)).unwrap();
+                }
                 let hydrate = if online {
                     hydrate_lab_workspace_dependencies
                 } else {
@@ -1709,14 +1791,48 @@ mod tests {
                 );
                 serde_json::to_value(output).unwrap()
             };
-            assert_eq!(hydrate(true)["status"], HYDRATED);
+            let cold = hydrate(true);
+            let warm = hydrate(true);
+            assert_eq!(cold["status"], HYDRATED);
+            assert_eq!(warm["cache_source"], "runner_lockfile_cache");
+            assert!(cold["duration_ms"].is_u64() && warm["duration_ms"].is_u64());
+            eprintln!(
+                "stage.lab.dependency_hydration: cold={} ms, warm={} ms",
+                cold["duration_ms"], warm["duration_ms"]
+            );
             let hit = hydrate(false);
             assert_eq!(hit["status"], REUSED_PREPARED_CACHE);
             assert_eq!(hit["cache_source"], "runner_lockfile_cache");
             assert_eq!(hit["steps"], serde_json::json!([]));
             std::fs::write(source.path().join("package-lock.json"), "lock-v2").unwrap();
-            assert_eq!(hydrate(true)["status"], HYDRATED);
+            let pair = std::thread::scope(|scope| {
+                let other = scope.spawn(|| hydrate(true));
+                [hydrate(true), other.join().unwrap()]
+            });
+            assert_eq!(
+                pair.iter()
+                    .filter(|output| output["status"] == HYDRATED)
+                    .count(),
+                1
+            );
+            assert_eq!(
+                pair.iter()
+                    .filter(|output| output["cache_source"] == "runner_lockfile_cache")
+                    .count(),
+                1
+            );
             assert_eq!(hydrate(false)["cache_source"], "runner_lockfile_cache");
+            let downloads = family.path().join("_dependency_cache/downloads");
+            let npm_cache = std::fs::read_dir(downloads)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            assert_eq!(
+                std::fs::read_to_string(npm_cache.join("installs")).unwrap(),
+                "xx"
+            );
             homeboy_test_support::write_executable(
                 &bin._bin.path().join("npm"),
                 "#!/bin/sh\nif test \"$1\" = --version; then echo toolchain-v2; else mkdir -p node_modules; printf installed > node_modules/dependency; fi\n",
@@ -1725,6 +1841,35 @@ mod tests {
             .unwrap();
             assert_eq!(hydrate(true)["status"], HYDRATED);
             assert_eq!(hydrate(false)["cache_source"], "runner_lockfile_cache");
+
+            let cache = family.path().join("_dependency_cache/hydration-v2");
+            let archive_count = || {
+                std::fs::read_dir(&cache)
+                    .unwrap()
+                    .flatten()
+                    .filter(|entry| entry.path().is_dir())
+                    .flat_map(|bucket| std::fs::read_dir(bucket.path()).unwrap().flatten())
+                    .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "tar"))
+                    .map(|entry| entry.path())
+                    .collect::<Vec<_>>()
+            };
+            let old_archives = archive_count();
+            assert_eq!(old_archives.len(), 3);
+            for path in old_archives
+                .iter()
+                .chain(std::iter::once(&cache.join(".sweep")))
+            {
+                let expired =
+                    std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 86400);
+                std::fs::File::options()
+                    .write(true)
+                    .open(path)
+                    .unwrap()
+                    .set_modified(expired)
+                    .unwrap();
+            }
+            assert_eq!(hydrate(true)["status"], HYDRATED);
+            assert_eq!(archive_count().len(), 1);
         });
     }
 

@@ -1,5 +1,5 @@
 //! Split partition of agent_task_lifecycle tests (see mod.rs for shared setup):
-//! generic runner-exec run creation and identity (#9927).
+//! generic runner-exec run creation and identity.
 #![cfg(test)]
 
 use super::*;
@@ -145,17 +145,13 @@ fn diagnostic_ssh_run_id_creates_generic_run_without_a_runner_job() {
 fn pre_handoff_connection_failure_is_terminal_local_evidence_without_a_runner_job() {
     with_isolated_home(|_| {
         let run_id = "runner-exec-connection-failure";
-        ensure_generic_runner_exec_run(
-            run_id,
-            "homeboy-lab",
-            "/runner/workspace",
-            &[
-                "homeboy".to_string(),
-                "review".to_string(),
-                "test".to_string(),
-            ],
-        )
-        .expect("persist attempt before connection");
+        let command = [
+            "homeboy".to_string(),
+            "review".to_string(),
+            "test".to_string(),
+        ];
+        ensure_generic_runner_exec_run(run_id, "homeboy-lab", "/runner/workspace", &command)
+            .expect("persist attempt before connection");
         record_runner_exec_pre_handoff_phase(run_id, "connection").expect("record phase");
         let error = Error::new(
             ErrorCode::InternalUnexpected,
@@ -171,6 +167,19 @@ fn pre_handoff_connection_failure_is_terminal_local_evidence_without_a_runner_jo
             &error
         )
         .expect("terminalize connection failure"));
+
+        let replay =
+            ensure_generic_runner_exec_run(run_id, "homeboy-lab", "/runner/workspace", &command)
+                .expect("duplicate lookup reuses the persisted attempt");
+        assert_eq!(replay.status, "fail");
+        assert!(!finish_runner_exec_pre_handoff_failure(
+            run_id,
+            "pre_handoff",
+            "connection",
+            false,
+            &Error::internal_unexpected("different connection error"),
+        )
+        .expect("duplicate terminalization is ignored"));
 
         let store = homeboy_core::observation::ObservationStore::open_initialized().expect("store");
         let run = store.get_run(run_id).expect("read").expect("persisted run");
@@ -206,43 +215,6 @@ fn pre_handoff_connection_failure_is_terminal_local_evidence_without_a_runner_jo
                 .expect("retry command")
                 .contains("--run-id <new-run-id>")
         );
-    });
-}
-
-#[test]
-fn duplicate_pre_handoff_failure_is_idempotent() {
-    with_isolated_home(|_| {
-        let run_id = "runner-exec-duplicate-pre-handoff";
-        let command = vec!["homeboy".to_string(), "review".to_string()];
-        ensure_generic_runner_exec_run(run_id, "homeboy-lab", "/runner/workspace", &command)
-            .expect("first attempt");
-        let error = Error::internal_unexpected("connection refused");
-        assert!(finish_runner_exec_pre_handoff_failure(
-            run_id,
-            "pre_handoff",
-            "connection",
-            false,
-            &error
-        )
-        .expect("first terminal failure"));
-
-        let duplicate =
-            ensure_generic_runner_exec_run(run_id, "homeboy-lab", "/runner/workspace", &command)
-                .expect("duplicate lookup reuses the persisted attempt");
-        assert_eq!(duplicate.status, "fail");
-        assert!(!finish_runner_exec_pre_handoff_failure(
-            run_id,
-            "pre_handoff",
-            "connection",
-            false,
-            &error
-        )
-        .expect("duplicate terminalization is ignored"));
-
-        let store = homeboy_core::observation::ObservationStore::open_initialized().expect("store");
-        let run = store.get_run(run_id).expect("read").expect("run");
-        assert!(run.metadata_json.get("runner_job_id").is_none());
-        assert!(store.list_artifacts(run_id).expect("artifacts").is_empty());
     });
 }
 
@@ -369,13 +341,13 @@ fn generic_runner_exec_terminal_projection_is_authoritative_and_idempotent() {
                 .expect("terminal snapshot checkpoint persists before promotion");
             record_runner_exec_artifact_refs_in_store(&test_lifecycle_store(), run_id, &[])
                 .expect("empty declared promotion completes before terminal projection");
-            assert!(project_terminal_runner_exec_result_in_store(
+            assert!(project_terminal_runner_result_in_store(
                 &test_lifecycle_store(),
                 run_id,
                 &snapshot
             )
             .expect("terminal daemon result projects"));
-            assert!(!project_terminal_runner_exec_result_in_store(
+            assert!(!project_terminal_runner_result_in_store(
                 &test_lifecycle_store(),
                 run_id,
                 &snapshot
@@ -417,57 +389,6 @@ fn generic_runner_exec_terminal_projection_is_authoritative_and_idempotent() {
                     status
                 );
             }
-        }
-    });
-}
-
-#[test]
-fn terminal_runner_result_projection_stays_handled_when_a_generic_runner_exec_snapshot_repeats() {
-    // A replayed terminal snapshot of a generic runner-exec run must stay
-    // handled by its observation branch instead of falling through to the
-    // agent-task record lookup, which such a run cannot satisfy (#14169).
-    with_isolated_home(|_| {
-        let command = vec!["node".to_string(), "fuzz.mjs".to_string()];
-        for (run_id, status, expected_status) in [
-            ("runner-result-repeat-success", "succeeded", "pass"),
-            ("runner-result-repeat-failure", "failed", "fail"),
-        ] {
-            record_runner_exec_job_identity(
-                run_id,
-                "homeboy-lab",
-                "00000000-0000-0000-0000-000000000123",
-                "/runner/workspace",
-                &command,
-            )
-            .expect("generic run bound to daemon job");
-            record_runner_exec_artifact_refs_in_store(&test_lifecycle_store(), run_id, &[])
-                .expect("empty declared promotion completes before terminal projection");
-
-            let snapshot = runner_snapshot(status);
-            assert!(project_terminal_runner_result_in_store(
-                &test_lifecycle_store(),
-                run_id,
-                &snapshot
-            )
-            .expect("terminal daemon result projects"));
-            assert!(!project_terminal_runner_result_in_store(
-                &test_lifecycle_store(),
-                run_id,
-                &snapshot
-            )
-            .expect("repeated terminal snapshot stays handled"));
-
-            let run = homeboy_core::observation::ObservationStore::open_initialized()
-                .expect("store")
-                .get_run(run_id)
-                .expect("read run")
-                .expect("projected run");
-            assert_eq!(run.status, expected_status);
-            assert!(run.finished_at.is_some());
-            assert_eq!(
-                run.metadata_json["runner_terminal_projection"]["state"],
-                "projected"
-            );
         }
     });
 }

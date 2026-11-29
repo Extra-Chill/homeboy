@@ -315,64 +315,30 @@ mod tests {
     }
 
     #[test]
-    fn writing_a_file_resets_the_stall_clock() {
-        let mut supervisor = supervisor(vec![AgentSupervisionBudget::new(
-            AgentSupervisionMetric::NoProgressSeconds,
-            60,
-            AgentSupervisionAction::Stop,
-        )]);
+    fn edits_and_commits_reset_the_stall_clock() {
+        for (progress, before, after, commits) in [("edit", 0, 3, 0), ("commit", 4, 0, 1)] {
+            let mut supervisor = supervisor(vec![AgentSupervisionBudget::new(
+                AgentSupervisionMetric::NoProgressSeconds,
+                60,
+                AgentSupervisionAction::Stop,
+            )]);
+            let mut initial = activity(15, 100, 2);
+            initial.files_changed = Some(before);
+            supervisor.observe(&initial);
 
-        supervisor.observe(&activity(15, 100, 2));
-        assert_eq!(
-            supervisor
-                .observe(&activity(60, 100, 2))
-                .sample
-                .no_progress_seconds,
-            Some(45)
-        );
+            let mut changed = activity(80, 100, 2);
+            changed.files_changed = Some(after);
+            changed.commits_written = Some(commits);
+            let tick = supervisor.observe(&changed);
+            assert_eq!(tick.sample.no_progress_seconds, Some(0), "{progress}");
+            assert!(tick.decisions.is_empty(), "{progress}");
+            assert!(!tick.stop_now, "{progress}");
 
-        let mut edited = activity(70, 100, 2);
-        edited.files_changed = Some(3);
-        assert_eq!(
-            supervisor.observe(&edited).sample.no_progress_seconds,
-            Some(0)
-        );
-
-        let mut still_editing = activity(100, 100, 2);
-        still_editing.files_changed = Some(3);
-        assert_eq!(
-            supervisor
-                .observe(&still_editing)
-                .sample
-                .no_progress_seconds,
-            Some(30)
-        );
-    }
-
-    #[test]
-    fn a_commit_is_progress_even_though_it_clears_the_pending_edit_count() {
-        // A provider that commits leaves a clean tree. Watching `files_changed`
-        // alone would read that as having undone its work and start a stall
-        // clock on a cook that just succeeded at something.
-        let mut supervisor = supervisor(vec![AgentSupervisionBudget::new(
-            AgentSupervisionMetric::NoProgressSeconds,
-            60,
-            AgentSupervisionAction::Stop,
-        )]);
-
-        let mut editing = activity(15, 100, 2);
-        editing.files_changed = Some(4);
-        supervisor.observe(&editing);
-
-        let mut committed = activity(80, 100, 2);
-        committed.files_changed = Some(0);
-        committed.commits_written = Some(1);
-
-        let tick = supervisor.observe(&committed);
-
-        assert_eq!(tick.sample.no_progress_seconds, Some(0));
-        assert!(tick.decisions.is_empty());
-        assert!(!tick.stop_now);
+            changed.elapsed_seconds = Some(110);
+            let tick = supervisor.observe(&changed);
+            assert_eq!(tick.sample.no_progress_seconds, Some(30), "{progress}");
+            assert!(!tick.stop_now, "{progress}");
+        }
     }
 
     #[test]

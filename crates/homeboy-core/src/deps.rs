@@ -502,11 +502,21 @@ fn hydrate_declared_dependencies_unlocked(
             .chain(environment.iter().cloned())
             .collect::<Vec<_>>();
         let output_cache = output_cache::OutputCache::for_plan(&plan, &probe_environment);
-        if output_cache
+        let cache_lease = output_cache
             .as_ref()
-            .is_some_and(|cache| cache.restore(&plan.install.cwd))
+            .and_then(|cache| cache.lock(|| hydration_deadline_expired(policy, deadline)));
+        if hydration_deadline_expired(policy, deadline) {
+            outcomes.push(deadline_hydration_outcome(policy, workspace, package_root));
+            break;
+        }
+        let locked_cache = output_cache.as_ref().filter(|_| cache_lease.is_some());
+        if locked_cache.is_some_and(|cache| cache.restore(&plan.install.cwd))
             && declared_outputs_ready(&plan.install.cwd, &plan.outputs)
         {
+            drop(cache_lease);
+            if let Some(cache) = locked_cache {
+                cache.evict();
+            }
             outcomes.push(hydration_outcome(
                 workspace,
                 package_root,
@@ -640,8 +650,10 @@ fn hydrate_declared_dependencies_unlocked(
             .last_mut()
             .expect("install outcome")
             .install_attempts = install_attempts;
-        if let Some(cache) = &output_cache {
+        if let Some(cache) = locked_cache {
             cache.publish(&plan.install.cwd);
+            drop(cache_lease);
+            cache.evict();
         }
     }
 
@@ -1410,6 +1422,12 @@ pub struct DependencyInstallPlanStep {
     /// Filesystem outputs that prove this provider's install/build preparation
     /// is present in a materialized workspace.
     pub outputs: Vec<DependencyInstallOutput>,
+    /// Lockfile-backed cache inputs relative to the provider's install root.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cache_key_files: Vec<PathBuf>,
+    /// Package manager environment variable for shared downloads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_cache_env: Option<String>,
 }
 
 /// A provider-declared output required before a prepared source can be reused.
@@ -1505,6 +1523,13 @@ pub fn dependency_install_plan_for_component(
                     &plan.install.cwd,
                 )?,
                 outputs: plan.outputs,
+                cache_key_files: plan
+                    .cache_key_files
+                    .iter()
+                    .map(|file| file.strip_prefix(&plan.install.cwd).map(Path::to_path_buf))
+                    .collect::<std::result::Result<_, _>>()
+                    .unwrap_or_default(),
+                download_cache_env: plan.download_cache.map(|cache| cache.env),
             });
         }
     }
@@ -1611,6 +1636,8 @@ fn dependency_workspace_relative_root(workspace: &Path, root: &Path) -> Result<S
         invocation: DependencyInstallInvocation::Argv { argv: Vec::new() },
         workspace_relative_root: relative.display().to_string(),
         outputs: Vec::new(),
+        cache_key_files: Vec::new(),
+        download_cache_env: None,
     };
     dependency_install_step_workspace_root(&workspace, &step)?;
     Ok(step.workspace_relative_root)
@@ -2595,6 +2622,8 @@ esac
             invocation: DependencyInstallInvocation::Argv { argv: Vec::new() },
             workspace_relative_root: root.to_string(),
             outputs: Vec::new(),
+            cache_key_files: Vec::new(),
+            download_cache_env: None,
         };
         let output = DependencyInstallOutput {
             path: "../outside".to_string(),

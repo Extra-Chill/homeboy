@@ -840,6 +840,20 @@ impl AgentTaskRunRecord {
         self
     }
 
+    /// Durable proof that execution reached the agent, not merely that the
+    /// Cook reserved a workspace or submitted a runner job.
+    pub(crate) fn has_cook_agent_progress(&self) -> bool {
+        self.has_recorded_provider_progress()
+            || self.provider_executions_consumed() > 0
+            || self.has_harvested_candidate()
+    }
+
+    pub(crate) fn has_harvested_candidate(&self) -> bool {
+        self.candidate
+            .as_ref()
+            .is_some_and(|candidate| candidate.candidate_sha != candidate.base_sha)
+    }
+
     /// Preserve completed provider work across transport failure (#9377).
     /// Acceptance alone is not completed-work evidence.
     pub(crate) fn has_recorded_provider_progress(&self) -> bool {

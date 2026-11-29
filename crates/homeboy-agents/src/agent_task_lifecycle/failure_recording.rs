@@ -50,7 +50,9 @@ pub fn record_pre_execution_failure_in_store(
         // A completed provider candidate still needs its non-terminal transport
         // follow-up marker. Bare cancellation and other terminal winners are
         // returned unchanged rather than being overwritten by this aggregate.
-        if record.state().is_terminal() && !record.has_recorded_provider_progress() {
+        if record.state() == RunExecutionState::Cancelled
+            || (record.state().is_terminal() && !has_progress_to_preserve(&record))
+        {
             return Ok((record, None));
         }
         record_pre_execution_failure_locked(lifecycle_store, record, plan, phase, error)
@@ -592,6 +594,11 @@ pub fn record_workspace_snapshot_fence_invalidation_in_store(
     Ok(record)
 }
 
+fn has_progress_to_preserve(record: &AgentTaskRunRecord) -> bool {
+    record.has_recorded_provider_progress()
+        || (record.metadata["cook_id"].is_string() && record.has_cook_agent_progress())
+}
+
 fn record_pre_execution_failure_locked(
     lifecycle_store: &AgentTaskLifecycleStore,
     mut record: AgentTaskRunRecord,
@@ -607,7 +614,7 @@ fn record_pre_execution_failure_locked(
     // and record the follow-up failure as a non-terminal, recoverable marker so
     // controller reconciliation can adopt the completed candidate without
     // rerunning the provider.
-    if record.has_recorded_provider_progress()
+    if has_progress_to_preserve(&record)
         || (CookRunState::accepted_lab_handoff(&record)
             && crate::agent_task_service::is_store_contention(error))
     {

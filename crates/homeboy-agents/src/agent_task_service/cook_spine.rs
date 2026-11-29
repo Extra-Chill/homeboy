@@ -1600,7 +1600,31 @@ pub(super) fn run_cook_spine(
                     promotion: None,
                     feedback: None,
                 });
-                let retry = if record
+                // A dispatch error can arrive after the agent's result. Do
+                // not spend a transport retry on an already-executed attempt.
+                let retry = if super::cook_pre_execution::cook_attempt_reached_agent(
+                    lifecycle_store,
+                    &run_id,
+                ) {
+                    if record.as_ref().is_some_and(|record| {
+                        record.state().is_terminal() && record.has_cook_agent_progress()
+                    }) {
+                        // The dispatch boundary above left the terminal result
+                        // alone. Attach the failure without replacing its output.
+                        let phase = pre_execution_failure_phase(
+                            &error,
+                            options.provider_transport.attempt_dispatcher.as_deref(),
+                        );
+                        record_pre_execution_failure(
+                            lifecycle_store,
+                            &plan,
+                            &run_id,
+                            &error,
+                            phase,
+                        )?;
+                    }
+                    PreProviderRetry::Stop
+                } else if record
                     .as_ref()
                     .is_some_and(durable_transient_pre_execution_failure)
                     && (!transient_infrastructure_failure(&error)
@@ -2211,6 +2235,7 @@ pub(super) fn run_cook_spine(
                         && diagnostic.data["pre_provider"] == Value::Bool(true)
                 });
             let status = if record.metadata["pre_execution_failure"].is_object()
+                && !record.has_cook_agent_progress()
                 || cargo_admission_failure.is_some()
             {
                 CookStatus::PreExecutionFailure
