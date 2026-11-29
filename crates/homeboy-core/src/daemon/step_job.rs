@@ -216,6 +216,13 @@ pub struct StepJobRequest {
 }
 
 impl StepJobRequest {
+    fn phase_child_run(&self) -> Option<&str> {
+        let root = self.root_durable_run_id.as_deref()?;
+        self.linked_durable_run_id
+            .as_deref()
+            .filter(|id| !id.is_empty() && *id != root)
+    }
+
     pub fn new(
         key: impl Into<String>,
         program: impl Into<String>,
@@ -877,6 +884,17 @@ impl ControllerJobDriver for StepJobDriver {
             .filter(|run_id| !run_id.trim().is_empty())
     }
 
+    fn phase_run_ids(&self, request: &Value) -> (Option<String>, Option<String>) {
+        let Ok(request) = StepJobRequest::parse(request) else {
+            return (None, None);
+        };
+        let child = request.phase_child_run().map(str::to_owned);
+        let owner = request
+            .root_durable_run_id
+            .or(request.linked_durable_run_id);
+        (owner, child)
+    }
+
     fn allows_terminal_linked_run(&self, request: &Value) -> bool {
         StepJobRequest::parse(request).is_ok_and(|request| request.allows_terminal_linked_run)
     }
@@ -966,7 +984,10 @@ fn run_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> Res
             // Recovery owns this job's named cgroup, not whichever cgroup a
             // reused or migrated PID might currently inhabit.
             let cgroup = JobCgroup::for_job(&job_id).ok().flatten();
-            supervise_adopted(&child, cgroup.as_ref(), job)?;
+            let mut wait = step_child_wait(&checkpoint.request);
+            let result = supervise_adopted(&child, cgroup.as_ref(), job);
+            wait.complete(result.is_err());
+            result?;
             stop_finished_cgroup(&job_id, cgroup.as_ref());
             checkpoint.exit_code = recorded_step_exit_code(&job_id);
             checkpoint.phase = StepPhase::Exited;
@@ -1153,8 +1174,7 @@ fn run_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> Res
     }
     job.progress(checkpoint.progress())?;
 
-    let child_wait = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
-        .into_guard("controller.step.wait_for_child");
+    let mut child_wait = step_child_wait(&checkpoint.request);
     loop {
         if job.is_cancelled() {
             record_cgroup_usage(&job_id, cgroup.as_ref());
@@ -1178,13 +1198,21 @@ fn run_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> Res
             }
         }
     }
-    drop(child_wait);
+    child_wait.complete(checkpoint.exit_code != Some(0));
     // Descendants the child left behind end with their step.
     stop_finished_cgroup(&job_id, cgroup.as_ref());
     checkpoint.phase = StepPhase::Exited;
     job.checkpoint(to_value(&checkpoint)?)?;
     job.progress(checkpoint.progress())?;
     finish(&job_id, checkpoint)
+}
+
+fn step_child_wait(
+    request: &StepJobRequest,
+) -> homeboy_engine_primitives::phase_timing::PhaseGuard<'static> {
+    homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+        .into_guard("controller.step.wait_for_child")
+        .with_child_run(request.phase_child_run().map(str::to_owned))
 }
 
 fn finish(job_id: &str, checkpoint: StepJobCheckpoint) -> Result<Value> {

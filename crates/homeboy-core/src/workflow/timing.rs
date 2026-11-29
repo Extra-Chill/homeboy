@@ -10,6 +10,9 @@ pub struct WorkflowTiming {
     pub active: BTreeMap<String, u64>,
     #[serde(default)]
     pub completed: PhaseTimingReport,
+    /// A retry may replace the current run ID before the prior span closes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub child_runs: BTreeMap<String, String>,
 }
 
 pub fn capture(next: &mut InstanceState, now: u64) {
@@ -27,6 +30,7 @@ pub fn capture(next: &mut InstanceState, now: u64) {
                     step.phase == StepPhase::Done,
                     step.outcome.clone(),
                     step.usage.clone(),
+                    step.run_id.as_deref(),
                 ),
             );
         }
@@ -39,12 +43,13 @@ pub fn capture(next: &mut InstanceState, now: u64) {
                         item.phase == StepPhase::Done,
                         item.outcome.clone(),
                         item.usage.clone(),
+                        item.run_id.as_deref(),
                     ),
                 );
             }
         }
     }
-    for (phase, (attempt, done, outcome, usage)) in live {
+    for (phase, (attempt, done, outcome, usage, child_run)) in live {
         // Approval has no submitted attempt; retain its waiting origin when approved.
         let key = format!("{phase}/{}", attempt.max(1));
         let old: Vec<_> = next
@@ -69,6 +74,12 @@ pub fn capture(next: &mut InstanceState, now: u64) {
             continue;
         }
         next.timing.active.entry(key.clone()).or_insert(now);
+        if let Some(child_run) = child_run {
+            next.timing
+                .child_runs
+                .entry(key.clone())
+                .or_insert_with(|| child_run.to_owned());
+        }
         if done || next.status.is_terminal() {
             finish(
                 &mut next.timing,
@@ -100,6 +111,7 @@ fn finish(
     failed: bool,
     usage: Option<homeboy_engine_primitives::resource_usage::ResourceUsage>,
 ) {
+    let child_run_id = timing.child_runs.remove(key);
     let Some(start) = timing.active.remove(key) else {
         return;
     };
@@ -119,5 +131,6 @@ fn finish(
         homeboy_version: crate::build_identity::current().version,
         usage,
         blocking_reason: None,
+        child_run_id,
     });
 }
