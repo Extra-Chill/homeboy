@@ -26,14 +26,15 @@ fn bench_preset_plans_and_runs_with_expanded_settings() {
                         "bench_env": {"BENCH_ENV_PROJECTION": "default"}
                     }}}
                 }},
-                "bench": {"default_component": "fixture", "accepted_settings": ["bench_env", "fixture_path"]},
+                "bench": {"default_component": "fixture", "accepted_settings": ["bench_env", "fixture_path", "fixture_namespace"]},
                 "bench_setting_presets": {"smoke": {
-                    "bench_env.BENCH_ENV_PROJECTION": "preset",
-                    "fixture_path": "${components.fixture.path}/${env.FIXTURE_PRESET_SUFFIX}"
+                    "bench_env.BENCH_ENV_PROJECTION": "present",
+                    "fixture_path": "${components.fixture.path}/${env.FIXTURE_PRESET_SUFFIX}",
+                    "fixture_namespace": "default-run"
                 }},
                 "pipeline": {"bench_prepare": [{
-                    "kind": "command", "label": "record fixture path",
-                    "command": "printf '%s' \"$HOMEBOY_SETTINGS_FIXTURE_PATH\" > '${components.fixture.path}/prepared'"
+                    "kind": "command", "label": "record fixture namespace",
+                    "command": "printf '%s' \"$HOMEBOY_SETTINGS_FIXTURE_NAMESPACE\" > '${components.fixture.path}/prepared'"
                 }]}
             }).to_string(),
         ).expect("rig config");
@@ -45,7 +46,7 @@ fn bench_preset_plans_and_runs_with_expanded_settings() {
             "--preset",
             "smoke",
             "--setting",
-            "bench_env.BENCH_ENV_PROJECTION=present",
+            "fixture_namespace=smoke-run",
             "--iterations",
             "1",
         ];
@@ -58,6 +59,7 @@ fn bench_preset_plans_and_runs_with_expanded_settings() {
         let settings = &plan["payload"]["rigs"][0]["settings"];
         assert_eq!(settings["bench_env"]["BENCH_ENV_PROJECTION"], "present");
         assert_eq!(settings["fixture_path"], fixture_path.to_str().unwrap());
+        assert_eq!(settings["fixture_namespace"], "smoke-run");
         assert!(!marker.exists(), "dry-run must not prepare the rig");
 
         let (output, exit) =
@@ -72,10 +74,7 @@ fn bench_preset_plans_and_runs_with_expanded_settings() {
                 .get("bench_env_projected"),
             Some(1.0)
         );
-        assert_eq!(
-            fs::read_to_string(marker).unwrap(),
-            fixture_path.to_str().unwrap()
-        );
+        assert_eq!(fs::read_to_string(marker).unwrap(), "smoke-run");
 
         let unknown = Invocation::try_parse_from(["bench", "--rig", "fixture", "--preset", "bad"])
             .expect("unknown name is checked after parsing");

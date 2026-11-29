@@ -204,10 +204,12 @@ independently to select scenarios. Explicit `--setting` or `--setting-json`
 overrides take precedence over the bundle.
 
 Add `--dry-run` to print the expanded invocation settings as JSON for each
-selected rig, without running rig preparation, checks, or benchmarks. The plan
-includes values expanded from environment variables, so avoid sharing it if
-those values are sensitive. For comparisons, each rig must define the named
-preset and can supply different values.
+selected rig, without running rig preparation, checks, or benchmarks. The
+settings shown are the preset and CLI overrides; they do not include defaults
+from the component or extension. The plan includes values expanded from
+environment variables, so avoid sharing it if those values are sensitive. For
+comparisons, each rig must define the named preset and can supply different
+values.
 
 ## Matrix Fan-Out
 
