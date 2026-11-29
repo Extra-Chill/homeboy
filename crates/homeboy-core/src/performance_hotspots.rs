@@ -11,7 +11,7 @@ mod verdict;
 mod verdict_tests;
 pub use notification::notify_regression;
 pub use phase_spans::{
-    phase_hotspots, PhaseHotspot, PhaseHotspotQuery, PhaseHotspots, PhasePercentiles,
+    phase_hotspots, run_version, PhaseHotspot, PhaseHotspotQuery, PhaseHotspots, PhasePercentiles,
 };
 pub use reliability::{FailingPhase, Reliability, ReliabilityComparison, VersionReliability};
 pub use resource_profile::{

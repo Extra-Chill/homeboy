@@ -1,4 +1,4 @@
-//! Read-only mission reliability, using run versions (not span recorder versions).
+//! Read-only mission reliability over the selected run cohort.
 use std::collections::{BTreeMap, BTreeSet};
 
 use homeboy_engine_primitives::phase_timing::PhaseStatus;
@@ -162,7 +162,7 @@ fn diagnostic(run: &RunRecord) -> Option<String> {
 
 pub(super) fn reliability(
     store: &ObservationStore,
-    runs: &[RunRecord],
+    runs: &[&RunRecord],
     query: &PhaseHotspotQuery,
 ) -> Reliability {
     let mut versions = BTreeMap::<String, VersionReliability>::new();
@@ -184,15 +184,10 @@ pub(super) fn reliability(
                 continue;
             }
         };
-        if !seen.insert(mission) {
-            continue;
-        }
-        let version = run.homeboy_version.as_deref().unwrap_or("unknown");
-        if query
-            .homeboy_version
-            .as_deref()
-            .is_some_and(|v| v != version)
-        {
+        let version = super::run_version(run);
+        // A mission retried after an upgrade contributes once to each side.
+        let comparison_version = query.candidate_version.is_some().then_some(version);
+        if !seen.insert((mission, comparison_version)) {
             continue;
         }
         let group = versions
@@ -457,7 +452,8 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(filtered.reliability.versions.is_empty());
+        assert_eq!(filtered.reliability.versions[0].homeboy_version, "old");
+        assert_eq!(filtered.reliability.versions[0].runs, 1);
     }
 
     #[test]
