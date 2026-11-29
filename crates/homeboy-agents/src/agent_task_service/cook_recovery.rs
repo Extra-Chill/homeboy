@@ -1356,6 +1356,25 @@ pub fn published_feedback_admission(id: &str) -> Result<()> {
     check_published_pr_open(&pr)
 }
 
+pub(super) fn published_feedback_pr_url(pr: &str) -> Result<&str> {
+    let url = pr
+        .trim()
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(pr)
+        .trim_end_matches('/');
+    if super::is_github_pull_request_url(url) {
+        Ok(url)
+    } else {
+        Err(Error::validation_invalid_argument(
+            "cook_feedback",
+            "Published Cook feedback requires a GitHub PR URL in the publication receipt",
+            Some(pr.to_string()),
+            None,
+        ))
+    }
+}
+
 fn published_feedback_budget(recipe: &super::cook_recipe::AgentTaskCookRecipe) -> Result<()> {
     let maximum = recipe.retry_budget["max_attempts"].as_u64().unwrap_or(0);
     if recipe
@@ -1383,6 +1402,7 @@ fn check_published_pr_open(pr: &str) -> Result<()> {
     use std::process::{Command, Stdio};
     use std::time::Duration;
 
+    let pr = published_feedback_pr_url(pr)?;
     let refuse = |reason: String| {
         Error::validation_invalid_argument("cook_feedback", reason, Some(pr.to_string()), None)
     };
@@ -1454,7 +1474,9 @@ mod published_feedback_tests {
 
 /// The pull request a publication receipt proves the attempt is published as
 /// (ready for review or as a draft).
-fn published_pull_request(record: &agent_task_lifecycle::AgentTaskRunRecord) -> Option<String> {
+pub(super) fn published_pull_request(
+    record: &agent_task_lifecycle::AgentTaskRunRecord,
+) -> Option<String> {
     let delivery = super::CookDelivery::from_run_metadata(&record.metadata)?;
     let publication = delivery.publication.as_ref().filter(|p| p.published)?;
     publication

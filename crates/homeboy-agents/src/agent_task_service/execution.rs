@@ -2596,7 +2596,17 @@ fn retryable_cook_attempt(
     if operator_revision {
         let promotion =
             super::persisted_promotion_for_attempt_in_store(lifecycle_store, &source.run_id)?;
+        let published_pr = super::cook_recovery::published_pull_request(source);
+        let rework_url = published_pr
+            .as_deref()
+            .map(super::cook_recovery::published_feedback_pr_url)
+            .transpose()?;
         for task in &mut plan.tasks {
+            if let Some(pr) = rework_url {
+                // The issue still supplies the Cook's source context; the
+                // attempt must enter through the published PR's rework route.
+                task.workspace.task_url = Some(pr.to_string());
+            }
             if let Some(root) = promotion
                 .as_ref()
                 .and_then(|report| report.provenance["worktree_path"].as_str())
@@ -2608,8 +2618,7 @@ fn retryable_cook_attempt(
             if !task.inputs.is_object() {
                 task.inputs = serde_json::json!({});
             }
-            // Keep the destination binding and publication recipe. The next
-            // provider starts from the delivered branch, not an old artifact.
+            // Keep the destination binding and publication recipe.
             task.inputs["cook_loop"] = serde_json::json!({
                 "source_run_id": source.run_id,
                 "operator_feedback": true,
