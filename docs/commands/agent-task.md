@@ -1398,6 +1398,37 @@ returns the queued successor's run ID, or a refusal if it cannot reserve one.
 Exhausted budgets, closed or merged PRs, and GitHub state checks that fail or
 time out refuse feedback rather than silently storing unactionable work.
 
+To verify this flow live, use a published Cook whose PR the operator has
+approved for the test. It must be open and the Cook must have attempt budget
+left. Put a small, specific change that is not already present in `feedback.md`.
+From the controller that owns the Cook, record the PR's branch and head before
+submitting the finding. Confirm the selected Cook candidate matches the PR head,
+then set `reviewed_head` to that `headRefOid`:
+
+```bash
+gh pr view "$pr_url" --json url,state,headRefName,headRefOid
+homeboy agent-task status "$cook_id" --full
+homeboy agent-task cook-feedback "$cook_id" --candidate "$reviewed_head" \
+  --file feedback.md --output ./feedback-receipt.json
+```
+
+A recovery receipt may acknowledge admission before it identifies the next
+attempt. Use `homeboy agent-task status "$cook_id" --full` to resolve the new
+attempt, then watch that attempt by ID rather than watching the already terminal
+source attempt. After it publishes, check the ledger and the PR again:
+
+```bash
+homeboy agent-task status "$attempt_id" --exact --watch
+homeboy agent-task cook-feedback "$cook_id" --status
+gh pr view "$pr_url" --json url,state,headRefName,headRefOid
+```
+
+Quote the receipt, successor attempt ID and gate verdict, and before/after PR
+heads in the review. The finding's `consumed_by_attempt_id` must identify the
+successor, the PR URL and branch must be unchanged, and the new commit must
+address the finding. A queued receipt or a changed head alone does not prove
+this flow worked.
+
 When a promotion's gates fail, Cook converts the promotion report and the
 original `AgentTaskRequest` into a provider-neutral feedback decision
 (`homeboy/agent-task-cook-feedback-report/v1`) and runs the retry itself. Continue
