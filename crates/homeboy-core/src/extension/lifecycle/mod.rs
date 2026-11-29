@@ -1,5 +1,4 @@
 use homeboy_core::error::{Error, Result};
-use homeboy_core::git;
 use homeboy_core::paths;
 use homeboy_engine_primitives::identifier;
 use std::path::{Path, PathBuf};
@@ -40,6 +39,7 @@ pub struct UpdateResult {
 }
 
 mod maintenance;
+mod refresh;
 mod repair;
 mod source;
 pub mod source_metadata;
@@ -48,15 +48,16 @@ mod sparse_clone;
 mod sparse_clone_tests;
 
 pub use maintenance::update_all;
+pub use refresh::{refresh, RefreshResult};
 pub use repair::{
     install_many_with_revision, relink, replace, replace_with_revision, BatchInstallEntry,
     ReplaceResult,
 };
 pub use source::{
     check_update_available, check_update_available_until, is_generated_extension_metadata_path,
-    is_git_url, is_local_source, read_source_cleanliness, read_source_cleanliness_at,
-    read_source_revision, read_source_revision_at, read_source_url, ExtensionSourceCleanliness,
-    UpdateAvailable,
+    is_git_url, is_local_source, managed_snapshot_path, read_source_cleanliness,
+    read_source_cleanliness_at, read_source_revision, read_source_revision_at, read_source_url,
+    recorded_local_source, ExtensionSourceCleanliness, UpdateAvailable,
 };
 use source::{read_source_metadata_value, source_metadata_dir};
 
@@ -97,7 +98,7 @@ pub fn install_with_revision(
     if is_git_url(source) {
         install_from_url(source, id_override, revision)
     } else {
-        install_from_path(source, id_override, None, revision)
+        install_from_path(source, id_override, revision)
     }
 }
 
@@ -140,9 +141,9 @@ pub fn install_for_component(
             continue;
         }
 
-        installed.push(install_configured_extension(
+        installed.push(install_with_revision(
             source,
-            &extension_id,
+            Some(&extension_id),
             revision,
         )?);
     }
@@ -174,211 +175,18 @@ pub fn install_for_component_release(
                     .as_deref()
                     == Some(revision) => {}
             Ok(_) => {
-                let candidate = std::path::Path::new(source).join(id);
-                let install_source =
-                    if !is_git_url(source) && candidate.join(format!("{id}.json")).exists() {
-                        candidate.to_string_lossy().into_owned()
-                    } else {
-                        source.to_string()
-                    };
-                refresh(&install_source, Some(id), Some(revision))?;
+                refresh(source, Some(id), Some(revision))?;
             }
             Err(_) => {
-                install_configured_extension(source, id, Some(revision))?;
+                install_with_revision(source, Some(id), Some(revision))?;
             }
         }
     }
     Ok(())
-}
-
-#[derive(Debug, Clone)]
-pub struct RefreshResult {
-    pub extension_id: String,
-    pub url: String,
-    pub path: PathBuf,
-    pub manifest_path: PathBuf,
-    pub source_revision: Option<String>,
-    /// Whether a previous install was removed before reinstalling. False on a
-    /// first-time install (nothing to uninstall).
-    pub uninstalled_previous: bool,
-}
-
-/// Refresh a single extension from a source.
-///
-/// This is the core-owned replacement for CI's hardcoded
-/// "uninstall (if present) then install" shell sequence. Existing installs use
-/// the transactional replacement path so a failed preparation leaves them live.
-pub fn refresh(
-    source: &str,
-    id_override: Option<&str>,
-    revision: Option<&str>,
-) -> Result<RefreshResult> {
-    let extension_id = match id_override {
-        Some(id) => slugify_id(id)?,
-        None => derive_id_from_url(source)?,
-    };
-
-    let local_source_revision = if is_git_url(source) {
-        None
-    } else {
-        git::head_sha(&absolute_source_path(source)?)
-    };
-    let effective_revision = revision.or(local_source_revision.as_deref());
-    let install_source = durable_refresh_source(source, &extension_id)?;
-
-    let extension_dir = paths::extension(&extension_id)?;
-    let uninstalled_previous = std::fs::symlink_metadata(&extension_dir).is_ok();
-    let installed = if uninstalled_previous {
-        let replaced = repair::replace_with_revision(
-            &install_source,
-            Some(&extension_id),
-            effective_revision,
-        )?;
-        InstallResult {
-            extension_id: replaced.extension_id,
-            url: replaced.source,
-            path: replaced.new_path,
-            manifest_path: replaced.manifest_path,
-            source_revision: replaced.source_revision,
-        }
-    } else {
-        install_with_revision(&install_source, Some(&extension_id), effective_revision)?
-    };
-
-    Ok(RefreshResult {
-        extension_id: installed.extension_id,
-        url: installed.url,
-        path: installed.path,
-        manifest_path: installed.manifest_path,
-        source_revision: installed.source_revision,
-        uninstalled_previous,
-    })
-}
-
-fn durable_refresh_source(source: &str, extension_id: &str) -> Result<String> {
-    if is_git_url(source) {
-        return Ok(source.to_string());
-    }
-
-    let source = absolute_source_path(source)?;
-    if !source.exists() {
-        return Err(Error::validation_invalid_argument(
-            "source",
-            format!("Path does not exist: {}", source.display()),
-            Some(source.to_string_lossy().to_string()),
-            None,
-        ));
-    }
-
-    let extension_sources_root = paths::homeboy()?.join("extension-sources");
-    let durable_root = extension_sources_root.join(extension_id);
-    let staging_root = extension_sources_root.join(format!(".{}-refresh-tmp", extension_id));
-    if std::fs::symlink_metadata(&staging_root).is_ok() {
-        remove_path(&staging_root, "replace staged durable extension source")?;
-    }
-
-    let manifest_at_source = source.join(format!("{}.json", extension_id));
-    if manifest_at_source.exists() {
-        let staged_extension = staging_root.join(extension_id);
-        copy_dir_recursive(&source, &staged_extension)?;
-        copy_shared_refresh_assets(source.parent(), &staging_root)?;
-        replace_durable_refresh_source(&staging_root, &durable_root)?;
-        let durable_extension = durable_root.join(extension_id);
-        return Ok(durable_extension.to_string_lossy().to_string());
-    }
-
-    let monorepo_manifest = source
-        .join(extension_id)
-        .join(format!("{}.json", extension_id));
-    if monorepo_manifest.exists() {
-        copy_dir_recursive(&source, &staging_root)?;
-        replace_durable_refresh_source(&staging_root, &durable_root)?;
-        return Ok(durable_root.to_string_lossy().to_string());
-    }
-
-    Err(Error::validation_invalid_argument(
-        "source",
-        format!(
-            "No {}.json found at {} or {}/{}",
-            extension_id,
-            source.display(),
-            source.display(),
-            extension_id
-        ),
-        Some(source.to_string_lossy().to_string()),
-        None,
-    ))
-}
-
-fn absolute_source_path(source: &str) -> Result<PathBuf> {
-    let source = Path::new(source);
-    if source.is_absolute() {
-        return Ok(source.to_path_buf());
-    }
-
-    Ok(std::env::current_dir()
-        .map_err(|e| Error::internal_io(e.to_string(), Some("get current dir".to_string())))?
-        .join(source))
-}
-
-fn copy_shared_refresh_assets(source_root: Option<&Path>, durable_root: &Path) -> Result<()> {
-    let Some(source_root) = source_root else {
-        return Ok(());
-    };
-
-    let root_manifest = source_root.join("homeboy-extension-root.json");
-    if root_manifest.is_file() {
-        std::fs::copy(
-            &root_manifest,
-            durable_root.join("homeboy-extension-root.json"),
-        )
-        .map_err(|e| {
-            Error::internal_io(
-                e.to_string(),
-                Some("copy extension root manifest for durable refresh".to_string()),
-            )
-        })?;
-    }
-
-    for shared_dir in install_sources::shared_assets_for_root(source_root) {
-        let source = source_root.join(&shared_dir);
-        if source.is_dir() {
-            copy_dir_recursive(&source, &durable_root.join(shared_dir))?;
-        }
-    }
-
-    Ok(())
-}
-
-fn replace_durable_refresh_source(staging_root: &Path, durable_root: &Path) -> Result<()> {
-    if std::fs::symlink_metadata(durable_root).is_ok() {
-        remove_path(durable_root, "replace durable extension source")?;
-    }
-    rename_dir(staging_root, durable_root)
-}
-
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
-    homeboy_core::io::copy_tree(
-        src,
-        dst,
-        "extension.lifecycle.durable_refresh_source",
-        homeboy_core::io::EntryPolicy::CopyAnyNonDir,
-    )
-}
-
-fn remove_path(path: &Path, action: &str) -> Result<()> {
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|e| Error::internal_io(e.to_string(), Some(action.to_string())))?;
-    let result = if meta.file_type().is_symlink() || meta.is_file() {
-        std::fs::remove_file(path)
-    } else {
-        std::fs::remove_dir_all(path)
-    };
-    result.map_err(|e| Error::internal_io(e.to_string(), Some(action.to_string())))
 }
 
 mod install_sources;
-use install_sources::{install_configured_extension, install_from_path, install_from_url};
+use install_sources::{install_from_path, install_from_url};
 /// Returns the non-empty shared asset paths declared by an extension source root.
 pub fn shared_assets_for_root(source_root: &Path) -> Vec<String> {
     install_sources::shared_assets_for_root(source_root)
@@ -899,11 +707,9 @@ exec '{}' "$@"
             )
             .expect("failing replacement manifest");
 
-            install(
-                &old_source.join("wordpress").to_string_lossy(),
-                Some("wordpress"),
-            )
-            .expect("pre-install");
+            let first = refresh(&old_source.to_string_lossy(), Some("wordpress"), None)
+                .expect("install previous snapshot");
+            let previous_target = fs::read_link(&first.path).expect("snapshot link");
 
             let err = refresh(&invalid_source.to_string_lossy(), Some("wordpress"), None)
                 .expect_err("refresh should reject the invalid replacement");
@@ -912,7 +718,11 @@ exec '{}' "$@"
             let installed_path = home.join(".config/homeboy/extensions/wordpress");
             assert_eq!(
                 fs::read_link(&installed_path).expect("preserved extension link"),
-                old_source.join("wordpress")
+                previous_target
+            );
+            assert_eq!(
+                read_source_url(&installed_path).as_deref(),
+                Some(first.url.as_str())
             );
             assert_eq!(
                 load_extension("wordpress")
@@ -2314,16 +2124,15 @@ exec '{}' "$@"
                 serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
             manifest["source_url"] = serde_json::json!(url);
             fs::write(manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
-            // Simulate a legacy snapshot without a requested ref. The default
-            // branch stays at A, so recovering the release line matters.
-            fs::remove_file(
-                legacy
-                    .path
-                    .parent()
-                    .unwrap()
-                    .join(".wordpress.source-requested-ref"),
-            )
-            .unwrap();
+            // Refreshing without a revision leaves no requested ref, like a
+            // legacy snapshot. The default branch stays at A, so recovering
+            // the release line matters.
+            assert!(!legacy
+                .path
+                .parent()
+                .unwrap()
+                .join(".wordpress.source-requested-ref")
+                .exists());
             write_extension_fixture_with_version(&source, "wordpress", "1.1.0");
             assert!(commit_all(&source, "next release"));
             assert!(run_git(&source, &["tag", "wordpress-v1.1.0"]));

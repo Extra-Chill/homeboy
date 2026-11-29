@@ -123,9 +123,38 @@ Installs an extension into Homeboy's extensions directory.
 
 - If `<source>` is a Git URL, Homeboy clones it and records the URL in the installed source metadata, even when extracting only one extension from a monorepo.
 - For Git URL installs, `--ref` checks out the requested branch, tag, or commit. Source metadata records both the requested ref and the resolved commit SHA.
-- If `<source>` is a local path, Homeboy symlinks the directory into the extensions directory.
+- If `<source>` is a local path, Homeboy links directly to the source directory. With `--id`, the path can also be a checkout containing `<id>/<id>.json` under a directory declared by `homeboy-extension-root.json`.
 - By default, install refuses to overwrite an existing extension. Use `--replace` to explicitly replace an existing install or link.
 - Repeat `--id` to install several extensions from one source. A git source is fetched once and every extension installs from that one checkout; the result is `extension.install_batch`.
+
+### `refresh`
+
+```sh
+homeboy extension refresh <installed-id>
+homeboy extension refresh <source> [--id <extension_id>] [--ref <git-ref>]
+```
+
+Refreshes an installed extension and reruns setup. Refresh by ID reuses the
+recorded source and requested ref; `--ref` can override the saved ref for Git
+URLs. A live local link refreshed by ID stays linked. An explicit local path
+creates a managed snapshot so the install survives cleanup of the input
+checkout. Use `install --replace` to switch a snapshot to a live link.
+
+For a checkout containing multiple extensions, supply `--id` to resolve the
+manifest from the checkout root. Older snapshots that recorded only the
+private copy need one explicit refresh from the original source.
+
+### `diff-installed`
+
+```sh
+homeboy extension diff-installed [extension_id] [--runner <runner_id>]
+```
+
+Managed local snapshots report `linked: false` and `copied: true`. The command
+compares their installed revision to the recorded source checkout's HEAD and
+reports `stale` if they differ. If source HEAD cannot be determined (for example,
+the checkout was removed or the snapshot predates source tracking), it reports
+`snapshot`, not `current`. Readiness is reported separately.
 
 ### `install-for-component`
 
@@ -158,7 +187,7 @@ Rapid iteration flow for extension authors. Homeboy snapshots the local extensio
 - Uses runner workspace sync safety for source materialization.
 - Runs `homeboy extension refresh <remote_source> --id <extension_id>` on the runner before the requested command.
 - Sets `HOMEBOY_EXTENSION_DEV_RUN_PROVENANCE_JSON` for the refresh and requested command.
-- Leaves the runner extension refreshed/linked to the synced source path and reports the previous probe plus persistent state in JSON output.
+- Leaves a durable snapshot of the synced source installed on the runner and reports the previous probe plus persistent state in JSON output.
 
 ### `update`
 
