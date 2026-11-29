@@ -76,6 +76,118 @@ fn install_then_remove_source_a(context: &HermeticTestContext, source_a: &Path) 
     fs::remove_dir_all(source_a).expect("remove source A");
 }
 
+#[test]
+fn source_inventory_bounds_stale_worktrees_and_keeps_lossless_filtered_records() {
+    let context = HermeticTestContext::new();
+    let root = tempfile::tempdir().expect("worktree root");
+    let active = root.path().join("active/worktree");
+    let stale = root.path().join("old user's worktree/worktree");
+    write_package_rig(&active, "active-rig");
+    write_package_rig(&stale, "stale-rig");
+    let active_path = active.to_str().expect("active path");
+    let stale_path = stale.to_str().expect("stale path");
+    let install = ["rig", "install", active_path];
+    assert_success(run_homeboy(&context, &install), &install);
+    install_then_remove_source_a(&context, &stale);
+
+    let metadata_dir = context.config_dir().join("rig-sources");
+    for index in 0..100 {
+        let path = root.path().join(format!("historical-{index}/worktree"));
+        fs::write(
+            metadata_dir.join(format!("historical-{index}.json")),
+            serde_json::json!({ "source": path, "package_path": path,
+                "rig_path": path.join("rig.json"), "linked": true })
+            .to_string(),
+        )
+        .expect("historical metadata");
+    }
+    fs::write(metadata_dir.join("broken.json"), "not json").expect("invalid metadata");
+
+    let args = ["rig", "sources", "list"];
+    let output = run_homeboy(&context, &args);
+    let compact = String::from_utf8(output.stdout.clone()).expect("compact text");
+    assert_success(output, &args);
+    assert!(compact.contains("Rig sources: 1 active, 101 stale | Rigs: 1 active, 101 stale"));
+    assert!(compact.contains("present | worktree"));
+    assert!(compact.contains("active-rig"));
+    assert!(compact.contains("94 more sources not shown"));
+    assert!(compact.lines().count() <= 11);
+    assert!(!compact.contains("config_path"));
+    assert!(!compact.contains("rig.json"));
+
+    let artifact = root.path().join("sources.json");
+    let args = [
+        "rig",
+        "sources",
+        "list",
+        "--output",
+        artifact.to_str().unwrap(),
+    ];
+    let output = run_homeboy(&context, &args);
+    assert_eq!(output.stdout, compact.as_bytes());
+    assert_success(output, &args);
+    let full: serde_json::Value = serde_json::from_slice(&fs::read(artifact).unwrap()).unwrap();
+    let report = &full["data"]["payload"]["payload"];
+    assert_eq!(report["sources"].as_array().unwrap().len(), 102);
+    assert_eq!(report["invalid"][0]["id"], "broken");
+
+    let args = [
+        "rig",
+        "sources",
+        "list",
+        "--stale",
+        "--rig",
+        "stale-rig",
+        "--source",
+        stale_path,
+        "--json",
+    ];
+    let output = run_homeboy(&context, &args);
+    let filtered: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_success(output, &args);
+    let report = &filtered["data"]["payload"]["payload"];
+    assert_eq!(report["stale_source_count"], 1);
+    assert_eq!(report["active_source_count"], 0);
+    assert_eq!(report["stale_rig_count"], 1);
+    let source = &report["sources"][0];
+    let record = &source["rigs"][0];
+    assert_eq!(source["package_path"], stale_path);
+    assert_eq!(record["id"], "stale-rig");
+    let stale_config = record["config_path"]
+        .as_str()
+        .expect("recorded config path");
+    assert_eq!(source["next_action"], record["next_action"]);
+    let action = source["next_action"].as_str().unwrap();
+    let args = ["rig", "sources", "list", "--stale", "--source", "worktree"];
+    let output = run_homeboy(&context, &args);
+    let stale_only = String::from_utf8(output.stdout.clone()).expect("stale view");
+    assert_success(output, &args);
+    assert!(stale_only.contains("Rig sources: 0 active, 101 stale"));
+    assert!(!stale_only.contains("active-rig"));
+
+    let args = ["rig", "sources", "list", "--rig", "stale-rig"];
+    let output = run_homeboy(&context, &args);
+    let selected = String::from_utf8(output.stdout.clone()).expect("selected rig");
+    assert_success(output, &args);
+    assert!(selected.contains(action));
+
+    let output = context
+        .command(TestBinary::HomeboyFixture)
+        .args(["--placement", "local"])
+        .args(
+            shlex::split(action)
+                .expect("shell-safe action")
+                .into_iter()
+                .skip(1),
+        )
+        .output()
+        .expect("execute generated cleanup command");
+    assert_success(output, &[action]);
+    assert!(fs::symlink_metadata(stale_config).is_err());
+    assert!(!metadata_dir.join("stale-rig.json").exists());
+    assert!(metadata_dir.join("active-rig.json").exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn bench_repairs_missing_linked_rig_source_from_path_override() {

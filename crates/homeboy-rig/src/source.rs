@@ -3,6 +3,7 @@
 use homeboy_core::error::{Error, Result};
 use homeboy_core::git;
 use homeboy_core::paths;
+use homeboy_engine_primitives::shell::shell_arg;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,9 +12,9 @@ use super::install::{write_rig_config_from_source, write_source_metadata, RigSou
 
 mod types;
 pub use types::{
-    FailedRigSourceUpdate, InvalidRigSourceMetadata, RemovedRigSourceRig, RigSourceGroup,
-    RigSourceListResult, RigSourceRemoveResult, RigSourceRig, RigSourceUpdateResult,
-    RigSourceUpdatedRig, SkippedRigSourceRig, SkippedRigSourceUpdate,
+    FailedRigSourceUpdate, InvalidRigSourceMetadata, RemovedRigSourceRig, RigSourceCounts,
+    RigSourceGroup, RigSourceListResult, RigSourceRemoveResult, RigSourceRig,
+    RigSourceUpdateResult, RigSourceUpdatedRig, SkippedRigSourceRig, SkippedRigSourceUpdate,
 };
 
 pub fn list_sources(config_root: &Path) -> Result<RigSourceListResult> {
@@ -21,13 +22,31 @@ pub fn list_sources(config_root: &Path) -> Result<RigSourceListResult> {
     group_source_entries(config_root, entries)
 }
 
+impl RigSourceListResult {
+    /// Filter source groups and, when a rig ID is given, show only that rig's
+    /// records. Unreadable metadata can only be matched by its recorded ID.
+    pub fn select(mut self, stale: bool, rig: Option<&str>, source: Option<&str>) -> Self {
+        self.sources.retain_mut(|group| {
+            if source.is_some_and(|selector| !source_matches(group, selector)) {
+                return false;
+            }
+            if let Some(id) = rig {
+                group.rigs.retain(|record| record.id == id);
+                if group.rigs.is_empty() {
+                    return false;
+                }
+            }
+            !stale || group.stale_reason.is_some()
+        });
+        self.invalid
+            .retain(|entry| !stale && source.is_none() && rig.is_none_or(|id| entry.id == id));
+        self.counts = source_counts(&self.sources);
+        self
+    }
+}
+
 pub fn remove_source(config_root: &Path, selector: &str) -> Result<RigSourceRemoveResult> {
-    let list = list_sources(config_root)?;
-    let matches = list
-        .sources
-        .into_iter()
-        .filter(|source| source_matches(source, selector))
-        .collect::<Vec<_>>();
+    let matches = matching_sources(list_sources(config_root)?.sources, selector);
 
     if matches.is_empty() {
         return Err(Error::validation_invalid_argument(
@@ -59,7 +78,7 @@ pub fn remove_source(config_root: &Path, selector: &str) -> Result<RigSourceRemo
     for rig in &source.rigs {
         let metadata_path = paths::rig_source_metadata_in_root(config_root, &rig.id);
         let config_path = PathBuf::from(&rig.config_path);
-        let remove_config = rig.config_present && rig.config_owned;
+        let remove_config = rig.config_owned && fs::symlink_metadata(&config_path).is_ok();
         if remove_config {
             fs::remove_file(&config_path)
                 .map_err(|e| Error::internal_io(e.to_string(), Some("remove rig config".into())))?;
@@ -176,11 +195,7 @@ pub fn update_source(config_root: &Path, selector: Option<&str>) -> Result<RigSo
         return update_all_sources(config_root);
     };
 
-    let matches = list_sources(config_root)?
-        .sources
-        .into_iter()
-        .filter(|source| source_matches(source, selector))
-        .collect::<Vec<_>>();
+    let matches = matching_sources(list_sources(config_root)?.sources, selector);
 
     if matches.is_empty() {
         return Err(Error::validation_invalid_argument(
@@ -406,12 +421,48 @@ fn group_source_entries(config_root: &Path, entries: SourceEntries) -> Result<Ri
     let mut sources = groups.into_values().collect::<Vec<_>>();
     for source in &mut sources {
         source.rigs.sort_by(|a, b| a.id.cmp(&b.id));
+        if source.stale_reason.is_none() && source.rigs.iter().any(|rig| rig.stale_reason.is_some())
+        {
+            source.stale_reason = Some("one or more installed rig records are stale".to_string());
+        }
+        if source.stale_reason.is_some() {
+            let action = format!(
+                "homeboy rig sources remove -- {}",
+                shell_arg(&source.package_path)
+            );
+            for rig in &mut source.rigs {
+                if rig.stale_reason.is_some() {
+                    rig.next_action = Some(action.clone());
+                }
+            }
+            source.next_action = Some(action);
+        }
     }
 
     Ok(RigSourceListResult {
+        counts: source_counts(&sources),
         sources,
         invalid: entries.invalid,
     })
+}
+
+fn source_counts(sources: &[RigSourceGroup]) -> RigSourceCounts {
+    let mut counts = RigSourceCounts::default();
+    for source in sources {
+        if source.stale_reason.is_some() {
+            counts.stale_source_count += 1;
+        } else {
+            counts.active_source_count += 1;
+        }
+        for rig in &source.rigs {
+            if rig.stale_reason.is_some() {
+                counts.stale_rig_count += 1;
+            } else {
+                counts.active_rig_count += 1;
+            }
+        }
+    }
+    counts
 }
 
 fn new_source_group(
@@ -435,7 +486,15 @@ fn new_source_group(
         linked,
         source_revision,
         source_content_hash,
-        stale_reason: stale_source_reason(linked, package_present),
+        stale_reason: (!package_present).then(|| {
+            if linked {
+                "linked local rig source path is missing"
+            } else {
+                "installed rig package path is missing"
+            }
+            .to_string()
+        }),
+        next_action: None,
         rigs: Vec::new(),
     }
 }
@@ -486,21 +545,13 @@ fn source_rig(
         config_present,
         config_owned,
         stale_reason: stale_config_reason(rig_present, config_present),
+        next_action: None,
     }
-}
-
-fn stale_source_reason(linked: bool, package_present: bool) -> Option<String> {
-    (linked && !package_present).then(|| {
-        "linked local rig source path is missing; restore it or run `homeboy rig sources remove <source>` and reinstall".to_string()
-    })
 }
 
 fn stale_config_reason(spec_present: bool, config_present: bool) -> Option<String> {
     if !spec_present {
-        Some(
-            "recorded source spec path is missing; refresh/remove the rig source and reinstall"
-                .to_string(),
-        )
+        Some("recorded source spec path is missing".to_string())
     } else if !config_present {
         Some(
             "installed rig config is missing or points at a missing linked source path".to_string(),
@@ -514,6 +565,18 @@ fn source_config_path(config_path: Option<PathBuf>) -> String {
     config_path
         .map(|path| path.to_string_lossy().to_string())
         .unwrap_or_default()
+}
+
+fn matching_sources(sources: Vec<RigSourceGroup>, selector: &str) -> Vec<RigSourceGroup> {
+    let mut matches = sources
+        .into_iter()
+        .filter(|source| source_matches(source, selector))
+        .collect::<Vec<_>>();
+    // An exact package path disambiguates matches against other source aliases.
+    if matches.iter().any(|source| source.package_path == selector) {
+        matches.retain(|source| source.package_path == selector);
+    }
+    matches
 }
 
 fn source_matches(source: &RigSourceGroup, selector: &str) -> bool {

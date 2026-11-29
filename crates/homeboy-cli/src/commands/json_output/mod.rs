@@ -262,6 +262,9 @@ pub(crate) fn run_command_output(
             super::runner::doctor::compact_command_run(result.0, result.1)
         }
         Commands::Runner(args) => runner::run_command_output(args),
+        Commands::Rig(args) if args.source_list_json() == Some(false) => {
+            super::rig::source_list_command_run(args)
+        }
         Commands::Bench(args) => {
             let summarize = args.is_run_invocation() && !args.wants_full_json();
             command_run_with_summary(

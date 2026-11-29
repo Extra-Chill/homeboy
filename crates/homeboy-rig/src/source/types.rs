@@ -4,6 +4,16 @@ use serde::Serialize;
 pub struct RigSourceListResult {
     pub sources: Vec<RigSourceGroup>,
     pub invalid: Vec<InvalidRigSourceMetadata>,
+    #[serde(flatten)]
+    pub counts: RigSourceCounts,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RigSourceCounts {
+    pub active_source_count: usize,
+    pub stale_source_count: usize,
+    pub active_rig_count: usize,
+    pub stale_rig_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -22,6 +32,8 @@ pub struct RigSourceGroup {
     pub source_content_hash: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stale_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_action: Option<String>,
     pub rigs: Vec<RigSourceRig>,
 }
 
@@ -35,6 +47,8 @@ pub struct RigSourceRig {
     pub config_owned: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stale_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_action: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
