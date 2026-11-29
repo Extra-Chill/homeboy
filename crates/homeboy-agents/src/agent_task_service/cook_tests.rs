@@ -8977,11 +8977,11 @@ pub(crate) fn promotion(run_id: &str) -> AgentTaskPromotionReport {
             "target": {"worktree": "homeboy@8058", "path": worktree_path},
             "candidate": {"base_sha": "base", "candidate_sha": "patch", "tree_sha": "fixture-patch-sha"},
             "changed_files": ["src/lib.rs"],
-            "deterministic_gates": [{"id": "gate", "visibility": "visible", "reveal_policy": "full_evidence", "status": "succeeded", "command": ["sh", "-c", "cargo test --locked agent_task_promotion --lib"], "exit_code": 0, "candidate_checkout": {"schema": "homeboy/agent-task-gate-candidate-checkout/v2", "commit": "candidate", "tree": "candidate-tree"}}],
+            "deterministic_gates": [{"id": "gate", "visibility": "visible", "reveal_policy": "full_evidence", "status": "succeeded", "command": ["sh", "-c", "cargo test --locked agent_task_promotion --lib"], "exit_code": 0, "candidate_checkout": {"schema": "homeboy/agent-task-gate-candidate-checkout/v2", "commit": "patch", "tree": "fixture-patch-sha"}}],
             "gate_results": [{"id": "gate", "name": "cargo test --locked agent_task_promotion --lib", "kind": "command", "status": "passed"}],
             "operator_notification": {"status": "completed", "message": "complete"},
             "verified_base": {"base": "main", "sha": "verified-base"},
-            "provenance": {"worktree_path": worktree_path, "candidate_checkout": {"schema": "homeboy/agent-task-gate-candidate-checkout/v2", "commit": "candidate", "tree": "candidate-tree"}}
+            "provenance": {"worktree_path": worktree_path, "candidate_checkout": {"schema": "homeboy/agent-task-gate-candidate-checkout/v2", "commit": "patch", "tree": "fixture-patch-sha"}}
         })).unwrap()
 }
 

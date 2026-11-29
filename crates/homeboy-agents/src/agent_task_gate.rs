@@ -828,6 +828,10 @@ pub struct AgentTaskGateCandidateCheckout {
     pub schema: String,
     pub commit: String,
     pub tree: String,
+    /// The workspace digest recorded by v1 synthetic checkouts. In v2 the
+    /// Git tree itself identifies the candidate content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

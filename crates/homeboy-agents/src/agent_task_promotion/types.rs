@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::agent_task_gate::{AgentTaskGateReport, AgentTaskGateStatus, VerifyGateOptions};
+use crate::agent_task_gate::{
+    AgentTaskGateCandidateCheckout, AgentTaskGateReport, AgentTaskGateStatus, VerifyGateOptions,
+};
 use homeboy_core::command_invocation::CommandInvocation;
 use homeboy_core::cook_status::GateVerdict;
 use homeboy_core::gate::{HomeboyGateResult, HomeboyGateVisibility};
@@ -188,18 +190,60 @@ impl AgentTaskPromotionReport {
     /// A reviewer-visible command needs a durable passing gate for this exact
     /// command and immutable candidate. Status-only evidence never qualifies.
     pub fn has_visible_passed_gate_for_command(&self, command: &str) -> bool {
-        matches!(
+        self.visible_passed_gates().any(|(gate, _, _)| {
+            gate.invocation()
+                .is_ok_and(|invocation| invocation.reviewer_command() == command)
+        })
+    }
+
+    /// Reviewer-visible receipts, with the bound source commit and checkout.
+    pub(crate) fn visible_passed_gates(
+        &self,
+    ) -> impl Iterator<Item = (&AgentTaskGateReport, &str, &AgentTaskGateCandidateCheckout)> {
+        let verified = matches!(
             self.gate_outcome().status,
             AgentTaskPromotionStatus::Applied | AgentTaskPromotionStatus::VerifiedNoChanges
-        ) && self.deterministic_gates.iter().any(|gate| {
-            gate.visibility == HomeboyGateVisibility::Visible
-                && gate
-                    .invocation()
-                    .map(|invocation| invocation.reviewer_command() == command)
-                    .unwrap_or(false)
-                && durable_gate_passed(gate)
-                && self.gate_candidate_identity_matches(gate)
+        );
+        self.deterministic_gates.iter().filter_map(move |gate| {
+            if !verified
+                || gate.visibility != HomeboyGateVisibility::Visible
+                || !durable_gate_passed(gate)
+                || !self.gate_candidate_identity_matches(gate)
+            {
+                return None;
+            }
+            let checkout = gate.candidate_checkout.as_ref()?;
+            Some((gate, self.gate_source_commit(checkout)?, checkout))
         })
+    }
+
+    /// A current promotion names the source commit directly. Older existing-
+    /// candidate receipts bind the pre-gate revision to the synthetic checkout
+    /// through the recorded workspace fingerprint.
+    fn gate_source_commit<'a>(
+        &'a self,
+        checkout: &'a AgentTaskGateCandidateCheckout,
+    ) -> Option<&'a str> {
+        let candidate = self.candidate.as_ref();
+        if candidate.is_some_and(|candidate| candidate.tree_sha != checkout.tree) {
+            return None;
+        }
+        let source = candidate.map(|candidate| candidate.candidate_sha.as_str());
+        if source == Some(checkout.commit.as_str())
+            || checkout.schema != "homeboy/agent-task-gate-candidate-checkout/v1"
+        {
+            return Some(source.unwrap_or(&checkout.commit));
+        }
+        let digest = checkout.candidate_sha256.as_deref()?;
+        let source = source
+            .or_else(|| self.provenance["verified_revision"].as_str())
+            .or_else(|| self.provenance.pointer("/adoption/candidate_ref")?.as_str())?;
+        let fingerprint = self.provenance.pointer("/candidate/fingerprint")?;
+        (!digest.is_empty()
+            && fingerprint["head"].as_str() == Some(source)
+            && fingerprint["tree"].as_str() == Some(checkout.tree.as_str())
+            && fingerprint["sha256"].as_str() == Some(digest))
+        .then_some(source)
     }
 
     fn gate_candidate_identity_matches(&self, gate: &AgentTaskGateReport) -> bool {

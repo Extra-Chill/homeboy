@@ -633,6 +633,14 @@ Do not commit per-issue verification reports, command transcripts, or handoff
 notes under `evidence/`, `docs/evidence/`, or another repository directory.
 Lasting user or architecture guidance belongs in the relevant documentation page.
 
+In the review dossier, `verified_commands[].candidate_commit` and
+`candidate_tree` identify the source candidate. If a gate ran on a different
+commit with the same content, `synthetic_gate_checkout` records that projection
+separately. The PR's Verification section leads with the source commit and its
+Cook run details show the shared Git tree and any recorded workspace digest
+that bind the two identities. Gates run directly on the candidate keep the
+compact single-commit display.
+
 At publication (including preflight), Homeboy compares the verified base with the
 candidate tree. Added files under `evidence/` or `docs/evidence/` produce a visible
 warning in the PR's Evidence section asking for removal before merge; they do

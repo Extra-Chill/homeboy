@@ -3548,6 +3548,7 @@ impl CandidateGateCheckout {
                 schema: "homeboy/agent-task-gate-candidate-checkout/v2".to_string(),
                 commit,
                 tree: fingerprint.tree,
+                candidate_sha256: None,
             },
         };
         let status = git_output(

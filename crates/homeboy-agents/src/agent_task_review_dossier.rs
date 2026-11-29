@@ -79,8 +79,11 @@ pub struct AgentTaskReviewVerifiedCommand {
     pub elapsed_ms: Option<u128>,
     pub command: String,
     pub status: String,
+    /// Source candidate, not the commit of a synthetic gate checkout.
     pub candidate_commit: String,
     pub candidate_tree: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synthetic_gate_checkout: Option<crate::agent_task_gate::AgentTaskGateCandidateCheckout>,
     pub evidence_ref: String,
     /// Visible gate output published with the review body when no external
     /// artifact service is configured. Private gates never enter this projection.
@@ -733,14 +736,11 @@ pub(crate) fn verified_commands_from_promotion(
     promotion: &crate::agent_task_promotion::AgentTaskPromotionReport,
 ) -> Vec<AgentTaskReviewVerifiedCommand> {
     promotion
-        .deterministic_gates
-        .iter()
-        .filter_map(|gate| {
+        .visible_passed_gates()
+        .filter_map(|(gate, source_commit, checkout)| {
             let command = gate.invocation().ok()?.reviewer_command();
-            if !promotion.has_visible_passed_gate_for_command(&command) {
-                return None;
-            }
-            let candidate = gate.candidate_checkout.as_ref()?;
+            let synthetic_gate_checkout =
+                (source_commit != checkout.commit).then(|| checkout.clone());
             let (total, passed, failed, ignored) = test_counts(&gate.stdout).map_or(
                 (None, None, None, None),
                 |(total, passed, failed, ignored)| {
@@ -757,8 +757,9 @@ pub(crate) fn verified_commands_from_promotion(
                 elapsed_ms: gate.verdict.as_ref().map(|verdict| verdict.elapsed_ms),
                 command,
                 status: format!("{:?}", gate.status).to_ascii_lowercase(),
-                candidate_commit: candidate.commit.clone(),
-                candidate_tree: candidate.tree.clone(),
+                candidate_commit: source_commit.to_string(),
+                candidate_tree: checkout.tree.clone(),
+                synthetic_gate_checkout,
                 evidence_ref: gate.id.clone(),
                 output: published_gate_output(&gate.stdout, &gate.stderr),
                 total,
@@ -1541,10 +1542,17 @@ fn render_verification(dossier: &AgentTaskReviewDossier) -> Option<String> {
                 (Some(passed), Some(total)) => format!(" ({passed}/{total})"),
                 _ => String::new(),
             };
-            let result = format!(
-                "{status}{counts} on `{}`{base}.",
-                short_sha(&command.candidate_commit)
-            );
+            let result = match &command.synthetic_gate_checkout {
+                Some(checkout) => format!(
+                    "{status}{counts} for source candidate `{}`{base}. Synthetic verification projection `{}`.",
+                    short_sha(&command.candidate_commit),
+                    short_sha(&checkout.commit),
+                ),
+                None => format!(
+                    "{status}{counts} on `{}`{base}.",
+                    short_sha(&command.candidate_commit)
+                ),
+            };
             let label = if command.label.trim().is_empty() {
                 gate_fallback_label(&command.command)
             } else {
@@ -1634,11 +1642,29 @@ fn render_cook_run(dossier: &AgentTaskReviewDossier) -> Option<String> {
                     }
                     _ => String::new(),
                 };
-                format!(
-                    "- Gate {}: tree `{}`{counts}",
-                    position + 1,
-                    code(&command.candidate_tree),
-                )
+                let gate = position + 1;
+                let tree = code(&command.candidate_tree);
+                match &command.synthetic_gate_checkout {
+                    Some(checkout) => {
+                        let fingerprint = checkout
+                            .candidate_sha256
+                            .as_ref()
+                            .map(|digest| format!(", workspace fingerprint `{}`", code(digest)))
+                            .unwrap_or_default();
+                        let binding = if checkout.candidate_sha256.is_some() {
+                            "The shared Git tree and recorded workspace fingerprint bind the projection to the source candidate."
+                        } else {
+                            "The shared Git tree is the content fingerprint that binds the projection to the source candidate."
+                        };
+                        format!(
+                            "- Gate {gate}: source candidate commit `{}`, tree `{tree}`{fingerprint}{counts}. Synthetic verification projection commit `{}`, tree `{}`. {binding}",
+                            code(&command.candidate_commit),
+                            code(&checkout.commit),
+                            code(&checkout.tree),
+                        )
+                    }
+                    None => format!("- Gate {gate}: tree `{tree}`{counts}"),
+                }
             }),
     );
     (!lines.is_empty()).then(|| {
@@ -2855,7 +2881,7 @@ mod tests {
             "source": { "kind": "fixture", "task_id": "task" },
             "to_worktree": "fixture",
             "target": { "worktree": "fixture" },
-            "candidate": { "base_sha": "base", "candidate_sha": "patch", "tree_sha": "tree" },
+            "candidate": { "base_sha": "base", "candidate_sha": "candidate-commit", "tree_sha": candidate_tree },
             "deterministic_gates": [{
                 "id": "gate-connection",
                 "visibility": "visible",
@@ -3081,8 +3107,134 @@ mod tests {
         ] {
             assert!(body.contains(expected), "missing `{expected}` in {body}");
         }
-        // The verified gate is not restated as a reviewer step.
+        // The verified gate is neither restated as a reviewer step nor expanded
+        // into two identities when it ran on the source commit directly.
         assert!(!body.contains("Run `cargo test connection`"), "{body}");
+        assert!(
+            !body.contains("Synthetic verification projection"),
+            "{body}"
+        );
+        assert!(serde_json::to_value(&value.verified_commands[0]).unwrap()
+            ["synthetic_gate_checkout"]
+            .is_null());
+    }
+
+    #[test]
+    fn existing_candidate_verified_in_a_synthetic_checkout_keeps_both_identities() {
+        use crate::agent_task_gate::{
+            run_gate_command_with_supervision, AgentTaskGateEnvironmentPolicy,
+            AgentTaskGateRevealPolicy,
+        };
+        use homeboy_core::gate::HomeboyGateVisibility;
+        use homeboy_core::git::run_git;
+        use sha2::{Digest, Sha256};
+
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            run_git(&repo, args, "review candidate fixture")
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        git(&["init"]);
+        git(&["config", "user.name", "Fixture"]);
+        git(&["config", "user.email", "fixture@example.test"]);
+        git(&["commit", "--allow-empty", "-m", "base"]);
+        std::fs::write(repo.join("candidate.txt"), "reviewed\n").unwrap();
+        git(&["add", "candidate.txt"]);
+        git(&["commit", "-m", "existing candidate"]);
+        let source = git(&["rev-parse", "HEAD"]);
+        let tree = git(&["rev-parse", "HEAD^{tree}"]);
+        let digest = format!("{:x}", Sha256::digest(tree.as_bytes()));
+        let synthetic = git(&[
+            "commit-tree",
+            &tree,
+            "-p",
+            &source,
+            "-m",
+            "verification projection",
+        ]);
+        let checkout_path = temp.path().join("verification");
+        git(&[
+            "worktree",
+            "add",
+            "--detach",
+            checkout_path.to_str().unwrap(),
+            &synthetic,
+        ]);
+        let command = format!(
+            "test \"$(git rev-parse HEAD)\" = {synthetic} && grep -qx reviewed candidate.txt"
+        );
+        let mut gate = run_gate_command_with_supervision(
+            &checkout_path,
+            1,
+            &command,
+            HomeboyGateVisibility::Visible,
+            AgentTaskGateRevealPolicy::FullEvidence,
+            None,
+            None,
+            &AgentTaskGateEnvironmentPolicy {
+                hydrate_rust_cache: false,
+                ..Default::default()
+            },
+            &[],
+        )
+        .unwrap();
+        assert_eq!(gate.exit_code, 0);
+
+        // Replay the durable shape recorded before Cook switched to checking
+        // out the source commit directly. The digest is receipt evidence.
+        let checkout = serde_json::json!({
+            "schema": "homeboy/agent-task-gate-candidate-checkout/v1",
+            "commit": synthetic,
+            "tree": tree,
+            "candidate_sha256": digest,
+        });
+        gate.candidate_checkout = Some(serde_json::from_value(checkout.clone()).unwrap());
+        let mut proof = promotion(&command, &tree);
+        proof.status = crate::agent_task_promotion::AgentTaskPromotionStatus::VerifiedNoChanges;
+        proof.candidate = None;
+        proof.deterministic_gates = vec![gate];
+        proof.provenance = serde_json::json!({
+            "verified_revision": source,
+            "candidate_checkout": checkout,
+            "candidate": {"kind": "git", "fingerprint": {"head": source, "tree": tree, "sha256": digest}},
+        });
+        let mut value = dossier();
+        value.verified_commands = valid_form().verify_against_promotion(&proof).unwrap();
+        let machine = serde_json::to_value(&value).unwrap();
+        let verified = &machine["verified_commands"][0];
+        assert_eq!(verified["candidate_commit"], source);
+        assert_eq!(verified["candidate_tree"], tree);
+        assert_eq!(verified["synthetic_gate_checkout"], checkout);
+
+        let body = render_review_dossier(&value, &default_profile());
+        assert!(
+            body.contains(&format!(
+                "source candidate commit `{source}`, tree `{tree}`"
+            )),
+            "{body}"
+        );
+        assert!(
+            body.contains(&format!(
+                "Synthetic verification projection commit `{synthetic}`, tree `{tree}`"
+            )),
+            "{body}"
+        );
+        assert!(
+            body.contains(&format!("tree `{tree}`, workspace fingerprint `{digest}`"))
+                && body.contains("The shared Git tree and recorded workspace fingerprint bind the projection to the source candidate."),
+            "{body}"
+        );
+        assert!(
+            !body.contains(&format!("source candidate commit `{synthetic}`")),
+            "{body}"
+        );
+
+        proof.provenance["candidate"]["fingerprint"]["sha256"] = serde_json::json!("different");
+        assert!(verified_commands_from_promotion(&proof).is_empty());
     }
 
     #[test]
@@ -3230,6 +3382,7 @@ mod tests {
             status: "succeeded".into(),
             candidate_commit: "cf5ddd58adabe779d1c9d26b16d90d83be16805b".into(),
             candidate_tree: "645eaae2998d0612cd2f08c977a31b49c06fec7d".into(),
+            synthetic_gate_checkout: None,
             evidence_ref: "https://github.com/Extra-Chill/homeboy/actions/runs/123".into(),
             output: String::new(),
             total: Some(65),
@@ -3466,6 +3619,7 @@ mod tests {
                 status: "passed".into(),
                 candidate_commit: "565192a0000000000000000000000000000000000".into(),
                 candidate_tree: "645eaae2998d0612cd2f08c977a31b49c06fec7d".into(),
+                synthetic_gate_checkout: None,
                 evidence_ref: "gate-1".into(),
                 output: verified[0].output.clone(),
                 total: None,
