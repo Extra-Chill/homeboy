@@ -17,9 +17,21 @@ pub(super) struct SelectedGateEnvironment {
     /// Declared extensions neither installed nor installable on this host,
     /// with the command that provisions each.
     pub(super) unprovisioned_extensions: Vec<(String, String)>,
+    // Remove private tooling state before releasing the target lease, including
+    // on an early return before the gate starts.
+    pub(super) _pooled_rust_overlay: Option<PooledRustOverlay>,
     pub(super) _cargo_target: Option<homeboy_core::cleanup::ManagedCargoTarget>,
+    pub(super) cargo_source_lease: Option<(File, PathBuf, String)>,
     pub(super) _scratch: Option<tempfile::TempDir>,
     pub(super) _rust_overlay: Option<tempfile::TempDir>,
+}
+
+pub(super) struct PooledRustOverlay(PathBuf);
+
+impl Drop for PooledRustOverlay {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 impl SelectedGateEnvironment {
@@ -420,13 +432,7 @@ impl SelectedGateEnvironment {
                 None,
             )
         })?;
-        let overlay_root = home.join(".homeboy-rust-cache");
-        fs::create_dir_all(&overlay_root)
-            .map_err(|error| Error::internal_io(error.to_string(), None))?;
-        let overlay_guard = tempfile::tempdir_in(&overlay_root)
-            .map_err(|error| Error::internal_io(error.to_string(), None))?;
-        let overlay = overlay_guard.path().to_path_buf();
-        self._rust_overlay = Some(overlay_guard);
+        let overlay = self.rust_overlay(&home)?;
         copy_tree_preserving_safe_symlinks(&cache.join("cargo"), &overlay.join("cargo"))?;
         hydrate_gate_rustup(&cache.join("rustup"), &overlay.join("rustup"))?;
         self.values.insert(
@@ -469,11 +475,44 @@ impl SelectedGateEnvironment {
         Ok(())
     }
 
+    fn rust_overlay(&mut self, home: &Path) -> Result<PathBuf> {
+        let io = |error: std::io::Error| {
+            Error::internal_io(error.to_string(), Some("prepare gate Rust overlay".into()))
+        };
+        if let Some(path) = self
+            ._cargo_target
+            .as_ref()
+            .and_then(|target| target.gate_tooling_dir())
+        {
+            // Cargo fingerprints absolute registry source paths. Reset this
+            // private overlay at the same path under the exclusive target lease;
+            // never trust writable Cargo state left by a previous command.
+            match fs::remove_dir_all(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(io(error)),
+            }
+            fs::create_dir(&path).map_err(io)?;
+            self._pooled_rust_overlay = Some(PooledRustOverlay(path.clone()));
+            return Ok(path);
+        }
+        let root = home.join(".homeboy-rust-cache");
+        fs::create_dir_all(&root).map_err(io)?;
+        let overlay = tempfile::tempdir_in(&root).map_err(io)?;
+        let path = overlay.path().to_path_buf();
+        self._rust_overlay = Some(overlay);
+        Ok(path)
+    }
+
     pub(super) fn configure_cargo_target(
         &mut self,
         cwd: &Path,
         override_enabled: Option<bool>,
+        argv: &[String],
     ) -> Result<()> {
+        if format_only_cargo_gate(argv) {
+            return Ok(());
+        }
         let admitted_component_id = self.admitted_component_id.clone();
         let enabled = override_enabled.unwrap_or_else(|| {
             homeboy_core::component::resolve_effective(
@@ -491,53 +530,39 @@ impl SelectedGateEnvironment {
         // this gate runs in, not a target an operator chose for it. Forwarding
         // it as a caller-owned explicit target would put two concurrent gates
         // in one Cargo directory, which is the contention this lease removes.
-        // The value still reaches the child through `self.values`.
         let acquire_started = Instant::now();
-        let tree = verdict::tree(cwd);
-        let target = if let Some(tree) = tree {
-            homeboy_core::cleanup::acquire_candidate_cargo_target_for_environment(
-                "agent-task-gate",
-                cwd,
-                &self.values,
-                &tree,
-            )
-        } else {
-            homeboy_core::cleanup::acquire_managed_cargo_target_for_environment(
-                "agent-task-gate",
-                cwd,
-                None,
-                &self.values,
-            )
-        }
-        .map_err(|error| placement::with_local_reserve_recovery(error))?;
-        if target.resolution() != "candidate" {
-            target.stamp_isolated_sources(cwd)?;
-        }
+        self.cargo_source_lease = lease_cargo_source(cwd);
+        let seed_started_at = chrono::Utc::now();
+        let seed_started = Instant::now();
+        let target = homeboy_core::cleanup::acquire_gate_cargo_target(
+            "agent-task-gate",
+            cwd,
+            &self.values,
+            self.cargo_source_lease
+                .as_ref()
+                .map(|(_, workspace, tree)| (workspace.as_path(), tree.as_str())),
+        )
+        .map_err(placement::with_local_reserve_recovery)?;
+        let seed_ms = seed_started.elapsed().as_millis();
         let acquire_ms = acquire_started.elapsed().as_millis();
-        // Store sizing is evidence only. A concurrent gate may update the
-        // shared target while this observation walks it.
         let bytes_before = target.size_bytes().ok();
-        // Report the target this gate actually owns, rather than the shared
-        // warm-cache identity from which it may have been seeded.
-        let identity = target
-            .target_dir()
-            .file_name()
-            .map(|name| name.to_string_lossy().to_string());
+        let identity = target.store_identity();
         self.values.insert(
             "CARGO_TARGET_DIR".to_string(),
             target.target_dir().to_string_lossy().to_string(),
         );
         self.report.cargo_target = Some(AgentTaskGateCargoTargetEvidence {
             acquire_ms: Some(acquire_ms),
-            seed_ms: Some(target.seed_ms()),
-            seed_bytes: Some(target.seed_bytes()),
+            seed_started_at: Some(seed_started_at),
+            seed_ms: Some(seed_ms),
+            seed_bytes: Some(0),
             growth_bytes: None,
             path: target.target_dir().to_string_lossy().to_string(),
             resolution: target.resolution().to_string(),
             owner: target.evidence().owner,
             identity,
             state: bytes_before
-                .map(|bytes| if bytes == 0 { "empty" } else { "seeded" }.to_string()),
+                .map(|bytes| if bytes == 0 { "empty" } else { "reused" }.to_string()),
             bytes_before,
             bytes_after: None,
         });
@@ -545,7 +570,7 @@ impl SelectedGateEnvironment {
         Ok(())
     }
 
-    pub(super) fn finish_cargo_target(&mut self) -> Result<()> {
+    pub(super) fn finish_cargo_target(&mut self, passed: bool) -> Result<()> {
         let (Some(target), Some(evidence)) =
             (&mut self._cargo_target, &mut self.report.cargo_target)
         else {
@@ -556,7 +581,85 @@ impl SelectedGateEnvironment {
             .bytes_after
             .zip(evidence.bytes_before)
             .map(|(after, before)| after.saturating_sub(before));
-        target.publish()?;
+        if passed
+            && target.resolution() == "pooled"
+            && self
+                .cargo_source_lease
+                .as_ref()
+                .is_some_and(|(_, workspace, tree)| {
+                    cargo_source_identity(workspace).as_ref() == Some(tree)
+                })
+        {
+            target.confirm_gate_tree()?;
+        }
         Ok(())
+    }
+}
+
+// Only skip for commands we recognize in their entirety. Shell operators,
+// substitutions, wrappers, aliases and mixed gates retain the managed target.
+fn format_only_cargo_gate(argv: &[String]) -> bool {
+    fn cargo_fmt(words: &[&str]) -> bool {
+        matches!(words, ["cargo", "fmt", ..])
+            && words.iter().all(|word| {
+                word.bytes()
+                    .all(|ch| ch.is_ascii_alphanumeric() || b"_-.=/".contains(&ch))
+            })
+    }
+    match argv {
+        [shell, flag, script] if shell == "sh" && flag == "-c" => {
+            let mut lines = script
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty());
+            let Some(mut line) = lines.next() else {
+                return false;
+            };
+            if matches!(line, "set -e" | "set -eu") {
+                let Some(command) = lines.next() else {
+                    return false;
+                };
+                line = command;
+            }
+            lines.next().is_none() && cargo_fmt(&line.split_ascii_whitespace().collect::<Vec<_>>())
+        }
+        _ => cargo_fmt(&argv.iter().map(String::as_str).collect::<Vec<_>>()),
+    }
+}
+
+fn lease_cargo_source(cwd: &Path) -> Option<(File, PathBuf, String)> {
+    use fs4::fs_std::FileExt;
+    let workspace = homeboy_core::git::repo_root(cwd)?.canonicalize().ok()?;
+    let git_dir = homeboy_core::git::run_git_bytes_with_env(
+        &workspace,
+        &["rev-parse", "--absolute-git-dir"],
+        "resolve gate worktree metadata",
+        &[],
+    )
+    .ok()?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(
+            Path::new(std::str::from_utf8(&git_dir).ok()?.trim_end_matches('\n'))
+                .join("homeboy-gate-source.lock"),
+        )
+        .ok()?;
+    if !lock.try_lock_exclusive().ok()? {
+        return None;
+    }
+    let tree = cargo_source_identity(&workspace)?;
+    Some((lock, workspace, tree))
+}
+
+fn cargo_source_identity(workspace: &Path) -> Option<String> {
+    use crate::agent_task_promotion::{candidate_fingerprint, AgentTaskPromotionCandidate};
+    match candidate_fingerprint(workspace.to_str()?).ok()? {
+        AgentTaskPromotionCandidate::Git { fingerprint } => {
+            Some(format!("{}:{}", fingerprint.head, fingerprint.tree))
+        }
+        AgentTaskPromotionCandidate::NonGit { .. } => None,
     }
 }

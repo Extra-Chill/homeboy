@@ -490,12 +490,13 @@ pub(super) fn copy_rust_cache_tree(
             if linked {
                 continue;
             }
-            fs::copy(&source_path, &destination_path).map_err(|error| {
-                Error::internal_io(
-                    error.to_string(),
-                    Some("copy Rust gate cache entry".to_string()),
-                )
-            })?;
+            // Preserve source mtimes for Cargo's build-script input checks.
+            fs::copy(&source_path, &destination_path)
+                .and_then(|_| fs::metadata(&source_path)?.modified())
+                .and_then(|modified| fs::File::open(&destination_path)?.set_modified(modified))
+                .map_err(|error| {
+                    Error::internal_io(error.to_string(), Some("copy Rust gate cache entry".into()))
+                })?;
         } else {
             return Err(Error::internal_io(
                 "Rust cache contains an unsupported file type".to_string(),

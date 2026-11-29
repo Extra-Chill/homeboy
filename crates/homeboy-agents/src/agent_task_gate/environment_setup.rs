@@ -259,7 +259,9 @@ pub(super) fn selected_gate_environment(
         extension_sources: policy.extension_sources.clone(),
         unprovisioned_extensions: Vec::new(),
         _rust_overlay: None,
+        _pooled_rust_overlay: None,
         _cargo_target: None,
+        cargo_source_lease: None,
         _scratch: scratch,
     })
 }
