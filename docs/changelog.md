@@ -4,6 +4,19 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.506.1] - 2026-11-29
+
+### Changed
+- remove unreachable Cook lifecycle metadata paths
+
+### Fixed
+- refill build lanes as nodes finish and report build timing
+- skip entries that vanish mid-snapshot and make installed-extension Lab handoffs workspace-less
+- collect resource telemetry on the active runner daemon
+- keep queued recovery steps from terminal-linked retirement
+- surface replay materialization failures and keep recipe-only Cooks recoverable
+- lead queued Cook output with its own id and redact Lab pressure holders
+
 ## [0.506.0] - 2026-11-29
 
 ### Added
