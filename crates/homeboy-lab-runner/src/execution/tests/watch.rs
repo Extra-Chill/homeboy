@@ -235,6 +235,125 @@ fn watch_follow_reproduces_the_daemon_event_log_and_reports_promotion_once() {
 }
 
 #[test]
+fn attached_hydration_heartbeats_past_owner_deadline_while_watch_is_stalled() {
+    use homeboy_core::api_jobs::ATTACHED_EXEC_DEADLINE_MS;
+    use serde_json::json;
+    use std::time::Instant;
+
+    crate::test_support::with_isolated_home(|_| {
+        let workspace = tempfile::tempdir().unwrap();
+        let cwd = workspace.path().display().to_string();
+        let runner = ssh_runner();
+        let run_id = "cook-attempt-1-lab-hydration-0";
+        let command = vec!["deps-runner.sh".to_string(), "install".to_string()];
+        homeboy_agents::agent_task_lifecycle::ensure_generic_runner_exec_run(
+            run_id, &runner.id, &cwd, &command,
+        )
+        .unwrap();
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", server.server_addr());
+        let runner_id = runner.id.clone();
+        let daemon = std::thread::spawn(move || {
+            fn respond(request: tiny_http::Request, body: Value) {
+                let _ = request.respond(tiny_http::Response::from_string(
+                    json!({"success": true, "data": {"body": body}}).to_string(),
+                ));
+            }
+            let mut submit = server.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+            assert_eq!(submit.url(), "/exec");
+            let payload: Value = serde_json::from_reader(submit.as_reader()).unwrap();
+            let metadata = &payload["submission"]["envelope"]["metadata"];
+            assert_eq!(metadata["attached_exec"], true);
+            assert_eq!(metadata["queued_owner_heartbeat"], true);
+            let id = uuid::Uuid::new_v4().to_string();
+            let queued = json!({
+                "id": id, "operation": "runner.exec", "status": "queued", "target_runner_id": runner_id,
+                "created_at_ms": 1, "updated_at_ms": 1, "event_count": 0, "artifacts": []
+            });
+            let accepted = Instant::now();
+            let deadline = Duration::from_millis(ATTACHED_EXEC_DEADLINE_MS);
+            let mut last_heartbeat = accepted;
+            let mut missed_deadline = false;
+            let mut held_watch = Vec::new();
+            let mut watch_started = None;
+            respond(
+                submit,
+                json!({"job": queued, "admission": {"pending_admission_reason": "pressure"}}),
+            );
+
+            // Stall the watch through the entire owner expiry window while
+            // leaving the observe route available. The daemon would cancel if
+            // no owner heartbeat arrived during the stalled control read.
+            while watch_started.unwrap_or(accepted).elapsed() < deadline + Duration::from_secs(1) {
+                let request = server.recv_timeout(Duration::from_millis(100)).unwrap();
+                missed_deadline |= last_heartbeat.elapsed() >= deadline;
+                if let Some(request) = request {
+                    if request.url().ends_with("/observe") {
+                        last_heartbeat = Instant::now();
+                        respond(request, json!({"job": queued}));
+                    } else if request.url().contains("/watch?") {
+                        watch_started.get_or_insert_with(Instant::now);
+                        held_watch.push(request);
+                    } else {
+                        panic!("unexpected request: {}", request.url());
+                    }
+                }
+            }
+            assert!(!held_watch.is_empty(), "the foreground watch never began");
+            let mut terminal = queued;
+            terminal["status"] = json!(if missed_deadline { "cancelled" } else { "succeeded" });
+            let watch = json!({"response": {
+                "schema": "homeboy/runner-api-watch-response/v1",
+                "api_version": homeboy_runner_contract::RUNNER_API_V1,
+                "job_id": id, "events": [], "next_sequence": 0,
+                "terminal": true, "terminal_outcome": terminal["status"],
+            }});
+            for request in held_watch {
+                respond(request, watch.clone());
+            }
+            loop {
+                let Some(request) = server.recv_timeout(Duration::from_secs(3)).unwrap() else {
+                    break;
+                };
+                if request.url().contains("/watch?") {
+                    respond(request, watch.clone());
+                } else {
+                    respond(request, json!({"job": terminal}));
+                }
+            }
+            assert!(!missed_deadline, "the queued attached owner expired");
+        });
+
+        let result = exec_via_daemon(
+            &runner,
+            &endpoint,
+            None,
+            cwd,
+            None,
+            command,
+            Default::default(),
+            Default::default(),
+            false,
+            None,
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some(run_id.to_string()),
+            true,
+            false,
+            false,
+            false,
+            None,
+            false,
+        );
+        daemon.join().unwrap();
+        assert_eq!(result.unwrap().0.job.unwrap().status, JobStatus::Succeeded);
+    });
+}
+
+#[test]
 fn watch_follow_resumes_a_dropped_connection_without_losing_events() {
     crate::test_support::with_isolated_home(|_| {
         allow_unauthenticated_loopback_broker();

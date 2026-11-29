@@ -166,10 +166,12 @@ pub(super) fn exec_via_daemon(
             Some("serialize direct runner submission".to_string()),
         )
     })?;
+    let mut submitted_endpoint = local_url.to_string();
     let response = submit_daemon_exec_with_session_recovery(
         local_url,
         accepted_session.as_ref(),
         |endpoint| {
+            submitted_endpoint = endpoint.to_string();
             daemon_post_json_text(
                 &client,
                 endpoint,
@@ -210,10 +212,13 @@ pub(super) fn exec_via_daemon(
     let job: Job = serde_json::from_value(job_value.clone()).map_err(|err| {
         Error::internal_json(err.to_string(), Some("parse daemon exec job".to_string()))
     })?;
+    let owner_transport = JobOwnerTransport::new(accepted_session.as_ref());
+    let owner_heartbeat = (!detach_after_handoff && !job.status.is_terminal())
+        .then(|| ExecOwnerHeartbeat::start(&client, &submitted_endpoint, job.id.to_string()));
     // A newly accepted job is briefly Queued before its worker acquires
     // capacity. Do not mistake that publication window for an admission wait.
     if body["admission"]["pending_admission_reason"].is_string() {
-        observe_exec_admission(&client, local_url, &body, &job)?;
+        observe_exec_admission(&client, &submitted_endpoint, &body, &job)?;
     }
     if detach_after_handoff && print_handoff_output {
         eprintln!("Job {} detached.\nhomeboy runner job logs {} {} --follow\nhomeboy runner job cancel {} {}", job.id, runner.id, job.id, runner.id, job.id);
@@ -224,9 +229,7 @@ pub(super) fn exec_via_daemon(
         .map(|_| ObservationStore::open_initialized_in_roots(&roots))
         .transpose()?;
     let foreground_source_lease = std::cell::RefCell::new(None);
-    let daemon_endpoint = std::cell::RefCell::new(local_url.to_string());
-    let owner_transport = JobOwnerTransport::new(accepted_session.as_ref());
-    let queued_owner_heartbeat = QueuedOwnerHeartbeat::default();
+    let daemon_endpoint = std::cell::RefCell::new(submitted_endpoint);
     // The runner owns the job's event log; the controller keeps only a
     // cursor into it (#13881 step 2).
     let watch_follow = std::cell::RefCell::new(DaemonWatchFollow::default());
@@ -316,12 +319,13 @@ pub(super) fn exec_via_daemon(
                     ));
                 }
             }
-            // Attached exec ownership continues after admission; queued-only
-            // clients remain compatible with the same observe endpoint.
-            if !current.status.is_terminal() {
-                queued_owner_heartbeat.beat(&client, &daemon_endpoint.borrow(), &job_id);
-            }
-            let reload = || owner_transport.reload(&runner.id, &client, &job_id);
+            let reload = || {
+                let endpoint = owner_transport.reload(&runner.id, &client, &job_id)?;
+                if let (Some(heartbeat), Some(endpoint)) = (&owner_heartbeat, &endpoint) {
+                    heartbeat.set_endpoint(endpoint);
+                }
+                Ok(endpoint)
+            };
             let poll_failure = |err| {
                 terminal_runner_poll_failure(
                     runner,
@@ -1900,20 +1904,89 @@ const DAEMON_TERMINAL_WAIT_INITIAL_BACKOFF: Duration = Duration::from_millis(200
 /// steady low rate instead of 5 times a second for its whole duration.
 const DAEMON_TERMINAL_WAIT_MAX_BACKOFF: Duration = Duration::from_secs(5);
 
-/// How often a waiting client renews its owner heartbeat on a queued job. The
-/// daemon reaps an opted-in queued job after
-/// [`homeboy_core::api_jobs::QUEUED_OWNER_DEADLINE_MS`] of silence (#18601).
+/// Renew well within both the attached-exec deadline and the longer
+/// queued-only owner deadline (#18601).
 const QUEUED_OWNER_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 
-/// A waiting client's heartbeat for queued or running daemon work.
-///
-/// While the job is queued, each [`Self::beat`] tells the daemon, at most once
-/// per [`QUEUED_OWNER_HEARTBEAT_INTERVAL`], that this client still waits for
-/// it. If the client is cancelled, killed, or gives up, the beats stop and the
-/// daemon frees the job's queue position instead of holding it for hours.
-/// Beats stop once the daemon reports the job settled, or rejects
-/// the route (an older daemon keeps its no-deadline queue policy). A failed
-/// beat is never an observation failure: the poll loop owns transport errors.
+/// Keep foreground ownership independent of watch/status reads. Even one
+/// slow daemon read can take the entire attached-owner deadline, and the
+/// resilient watch can spend much longer reconnecting without a poll tick.
+struct ExecOwnerHeartbeat {
+    endpoint: Arc<Mutex<String>>,
+    stop: Sender<()>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ExecOwnerHeartbeat {
+    fn start(client: &Client, endpoint: &str, job_id: String) -> Self {
+        let endpoint = Arc::new(Mutex::new(endpoint.to_string()));
+        let (stop, stopped) = mpsc::channel();
+        let worker = {
+            let endpoint = endpoint.clone();
+            let client = client.clone();
+            std::thread::spawn(move || {
+                while stopped.try_recv() == Err(mpsc::TryRecvError::Empty) {
+                    let url = endpoint.lock().unwrap().clone();
+                    if send_owner_heartbeat(&client, &url, &job_id)
+                        || stopped.recv_timeout(QUEUED_OWNER_HEARTBEAT_INTERVAL)
+                            != Err(mpsc::RecvTimeoutError::Timeout)
+                    {
+                        break;
+                    }
+                }
+            })
+        };
+        Self {
+            endpoint,
+            stop,
+            worker: Some(worker),
+        }
+    }
+
+    fn set_endpoint(&self, endpoint: &str) {
+        *self.endpoint.lock().unwrap() = endpoint.to_string();
+    }
+}
+
+impl Drop for ExecOwnerHeartbeat {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// Returns true if the daemon reports the job settled or doesn't implement
+/// the route. Transport errors and temporary refusals must not stop renewal.
+fn send_owner_heartbeat(client: &Client, endpoint: &str, job_id: &str) -> bool {
+    let Ok(response) = daemon_post_json_text(
+        client,
+        endpoint,
+        &format!("/jobs/{job_id}/observe"),
+        &json!({}),
+        DaemonPostOptions {
+            connection_close: true,
+            timeout: Some(Duration::from_secs(2)),
+        },
+    ) else {
+        return false;
+    };
+    if matches!(response.status_code, 405 | 501) {
+        return true;
+    }
+    if response.status_code >= 400 {
+        return false;
+    }
+    serde_json::from_str::<Value>(&response.body)
+        .ok()
+        .and_then(|body| body.pointer("/data/body/job/status").cloned())
+        .and_then(|status| serde_json::from_value::<JobStatus>(status).ok())
+        .is_some_and(JobStatus::is_terminal)
+}
+
+/// Best-effort queue heartbeat for observers that do not own the foreground
+/// exec lease. Their queued-only deadline is much longer than a poll tick.
 #[derive(Default)]
 struct QueuedOwnerHeartbeat {
     last: std::cell::Cell<Option<Instant>>,
@@ -1931,26 +2004,7 @@ impl QueuedOwnerHeartbeat {
             return;
         }
         self.last.set(Some(Instant::now()));
-        let Ok(response) = daemon_post_json_text(
-            client,
-            endpoint,
-            &format!("/jobs/{job_id}/observe"),
-            &json!({}),
-            DaemonPostOptions::default(),
-        ) else {
-            return;
-        };
-        if response.status_code >= 400 {
-            self.done.set(true);
-            return;
-        }
-        let status = serde_json::from_str::<Value>(&response.body)
-            .ok()
-            .and_then(|body| body.pointer("/data/body/job/status").cloned())
-            .and_then(|status| serde_json::from_value::<JobStatus>(status).ok());
-        if status.is_some_and(|status| status.is_terminal()) {
-            self.done.set(true);
-        }
+        self.done.set(send_owner_heartbeat(client, endpoint, job_id));
     }
 }
 

@@ -292,7 +292,7 @@ fn hydrate_lab_workspace_dependencies_with_policy(
             .time_with_outcome::<_, homeboy_core::Error>(
             "stage.lab.dependency_hydration",
             || {
-                exec(
+                exec_hydration(
                     runner_id,
                     // The install command is provider-built shell argv, not a
                     // Homeboy-routed command, so dispatch it raw exactly as produced.
@@ -481,7 +481,7 @@ fn restore_controller_dependency_package_with_transfer(
         archive = posix_quote_arg(&archive), max = super::dependency_package::MAX_PACKAGE_BYTES,
         sha = posix_quote_arg(&package.sha256), workspace = posix_quote_arg(remote_path),
     );
-    let (_, exit_code) = exec(
+    let (_, exit_code) = exec_hydration(
         runner_id,
         RunnerExecOptions::raw_command(vec![
             "sh".to_string(),
@@ -584,7 +584,7 @@ fn dependency_root(remote_path: &str, step: &deps::DependencyInstallPlanStep) ->
 }
 
 fn remote_checks_succeed(runner_id: &str, remote_path: &str, checks: Vec<String>) -> Result<bool> {
-    let (output, exit_code) = exec(
+    let (_, exit_code) = exec_hydration(
         runner_id,
         RunnerExecOptions::raw_command(vec![
             "sh".to_string(),
@@ -594,8 +594,18 @@ fn remote_checks_succeed(runner_id: &str, remote_path: &str, checks: Vec<String>
         .with_cwd(remote_path)
         .without_evidence_mirror(),
     )?;
-    let _ = output;
     Ok(exit_code == 0)
+}
+
+fn exec_hydration(
+    runner_id: &str,
+    options: RunnerExecOptions,
+) -> Result<(crate::execution::RunnerExecOutput, i32)> {
+    let (output, exit_code) = exec(runner_id, options)?;
+    if let Some(error) = hydration_cancellation_error(output.job.as_ref()) {
+        return Err(error);
+    }
+    Ok((output, exit_code))
 }
 
 /// Convert the controller-created declaration into runner-owned argv. Extension
@@ -678,6 +688,33 @@ fn output_tail(text: &str, max_chars: usize) -> &str {
         }
     }
     tail
+}
+
+/// A runner cancellation is not a provider exit, even if runner.exec
+/// synthesized an exit code to represent the terminal job.
+fn hydration_cancellation_error(job: Option<&homeboy_core::api_jobs::Job>) -> Option<Error> {
+    use homeboy_core::{api_jobs::JobStatus, ErrorCode};
+
+    let job = job.filter(|job| job.status == JobStatus::Cancelled)?;
+    let reason = job
+        .stale_reason
+        .as_deref()
+        .filter(|reason| !reason.trim().is_empty())
+        .unwrap_or("runner did not report a cancellation reason");
+    Some(
+        Error::new(
+            ErrorCode::RunnerJobCancelled,
+            format!("Lab workspace dependency hydration runner job `{}` was cancelled: {reason}", job.id),
+            serde_json::json!({
+                "schema": HYDRATION_SCHEMA,
+                "field": "runner_job_cancelled",
+                "pre_execution_phase": "lab_workspace_dependency_hydration",
+                "job_id": job.id,
+                "stale_reason": job.stale_reason,
+            }),
+        )
+        .with_retryable(true),
+    )
 }
 
 /// Build the pre-executor failure for a hydration step that exited non-zero.
@@ -869,6 +906,33 @@ pub(crate) fn dependency_hydration_metadata(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_hydration_preserves_the_runner_reason_without_a_provider_exit() {
+        let id = uuid::Uuid::new_v4();
+        for reason in [
+            Some("attached_exec_owner_abandoned: client heartbeat expired"),
+            Some("runner daemon restarted"),
+            Some("Lab capacity reclaimed"),
+            None,
+        ] {
+            let mut job: homeboy_core::api_jobs::Job = serde_json::from_value(serde_json::json!({
+                "id": id, "operation": "runner.exec", "status": "cancelled",
+                "created_at_ms": 1, "updated_at_ms": 2, "event_count": 0,
+                "stale_reason": reason,
+            }))
+            .unwrap();
+            let error = hydration_cancellation_error(Some(&job)).unwrap();
+            assert_eq!(error.code.as_str(), "runner.job_cancelled");
+            assert_eq!(error.retryable, Some(true));
+            assert_eq!(error.details["job_id"], id.to_string());
+            assert_eq!(error.details["stale_reason"], serde_json::json!(reason));
+            assert!(error.message.contains(reason.unwrap_or("did not report a cancellation reason")));
+            assert!(!error.message.contains("exited"));
+            job.status = homeboy_core::api_jobs::JobStatus::Failed;
+            assert!(hydration_cancellation_error(Some(&job)).is_none());
+        }
+    }
 
     #[test]
     fn hydration_execution_ids_are_parent_scoped_and_own_generic_runner_exec_lifecycles() {

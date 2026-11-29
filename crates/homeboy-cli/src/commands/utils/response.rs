@@ -523,6 +523,7 @@ pub(crate) fn exit_code_for_error(code: ErrorCode) -> i32 {
         | ErrorCode::RunnerLabTransportFailure
         | ErrorCode::RunnerControllerDisconnected
         | ErrorCode::RunnerJobLost
+        | ErrorCode::RunnerJobCancelled
         | ErrorCode::RunnerLabUnavailable
         | ErrorCode::RunnerVersionSkew
         | ErrorCode::DaemonStaleCapability
