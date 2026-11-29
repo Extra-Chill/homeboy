@@ -10,7 +10,7 @@
  * External dependencies
  */
 import { strict as assert } from 'node:assert';
-import { chmod, copyFile, mkdir, mkdtemp, readFile, unlink, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, readFile, realpath, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -97,14 +97,15 @@ process.stdout.write(JSON.stringify({
 `);
 await chmod(cli, 0o755);
 
-function execute(name, settings, { hostOutput = '', hostStatus = '0', hostOnly = false, discoveryOnly = false } = {}) {
+function execute(name, settings, { hostOutput = '', hostStatus = '0', hostOnly = false, discoveryOnly = false, binDirectory } = {}) {
   const capturedConfigs = path.join(root, `${name}-configs.txt`);
   const capturedHostRuns = path.join(root, `${name}-host-runs.txt`);
+  const capturedComposerRuns = path.join(root, `${name}-composer-runs.txt`);
   const script = discoveryOnly ? path.join(extension, 'scripts/test/test-runner-wp-codebox.sh') : runner;
   const run = spawnSync('bash', [script], {
     env: {
       // Replace-mode gate: no login-shell environment or host HOME.
-      PATH: process.env.PATH,
+      PATH: binDirectory ? `${binDirectory}${path.delimiter}${process.env.PATH}` : process.env.PATH,
       HOME: path.join(root, 'gate-home'),
       TMPDIR: root,
       HOMEBOY_TEST_RESULTS_FILE: path.join(root, `${name}-results.json`),
@@ -114,6 +115,7 @@ function execute(name, settings, { hostOutput = '', hostStatus = '0', hostOnly =
       HOMEBOY_RUNTIME_SETTINGS_HELPER: path.join(path.dirname(writeResults), 'settings.sh'),
       CAPTURED_CONFIGS: capturedConfigs,
       CAPTURED_HOST_RUNS: capturedHostRuns,
+      CAPTURED_COMPOSER_RUNS: capturedComposerRuns,
       HOST_PHPUNIT_OUTPUT: hostOutput,
       HOST_PHPUNIT_STATUS: hostStatus,
       HOMEBOY_COMPONENT_PATH: component,
@@ -125,7 +127,7 @@ function execute(name, settings, { hostOutput = '', hostStatus = '0', hostOnly =
     },
     encoding: 'utf8',
   });
-  return { run, capturedConfigs, capturedHostRuns };
+  return { run, capturedConfigs, capturedHostRuns, capturedComposerRuns };
 }
 
 // --- A host suite runs on the host and reports like any other suite --------
@@ -274,12 +276,92 @@ for (const [name, suite, config, settings] of [
     { assertions: 0, total: 0, passed: 0, failed: 0, skipped: 0 });
 }
 
+const phpunitStub = await readFile(path.join(component, 'vendor/bin/phpunit'), 'utf8');
 await unlink(path.join(component, 'vendor/bin/phpunit'));
+await unlink(path.join(component, 'phpunit.xml'));
+const distConfig = path.join(component, 'phpunit.xml.dist');
+await copyFile(path.join(component, 'phpunit-unit.xml.dist'), distConfig);
+const autoSettings = { wp_codebox_phpunit_bootstrap_mode: 'auto' };
+
+// A standalone default with no Composer manifest or binary is discoverable,
+// but not runnable. Only this inferred suite may skip for a missing binary.
 {
-  const { run } = execute('host-only-missing-phpunit', hostOnlySettings, { hostOnly: true });
-  assert.equal(run.status, 1);
-  assert.match(run.stdout, /needs the component's own PHPUnit at vendor\/bin\/phpunit; install dependencies/);
+  const { run, capturedConfigs, capturedHostRuns } = execute('auto-missing-phpunit', autoSettings, { hostOnly: true });
+  assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+  assert.match(run.stdout, /Inferred host suite "default" skipped: no executable component PHPUnit found/);
+  assert.match(run.stdout, /PHPUNIT_SUITE_RESULT:name=default status=skipped/);
+  await assert.rejects(readFile(capturedConfigs), { code: 'ENOENT' });
+  await assert.rejects(readFile(capturedHostRuns), { code: 'ENOENT' });
+}
+for (const [suite, settings] of [
+  ['unit', hostOnlySettings],
+  ['default', { ...autoSettings, wp_codebox_phpunit_config: 'phpunit.xml.dist' }],
+]) {
+  const { run } = execute(`explicit-${suite}-missing-phpunit`, settings, { hostOnly: true });
+  assert.equal(run.status, 1, `${run.stdout}\n${run.stderr}`);
+  assert.match(run.stdout, /no executable component PHPUnit found \(checked vendor\/bin\/phpunit\)/);
+  assert.match(run.stdout, new RegExp(`PHPUNIT_SUITE_RESULT:name=${suite} status=failed`));
+}
+
+// Match a component whose standalone tooling lives entirely in tools/.
+const tools = path.join(component, 'tools');
+const toolsBin = path.join(tools, 'installed', 'executables');
+await mkdir(tools, { recursive: true });
+await writeFile(path.join(tools, 'composer.json'), JSON.stringify({
+  'require-dev': { 'phpunit/phpunit': '^9.0' },
+  config: { 'vendor-dir': 'installed', 'bin-dir': '{$vendor-dir}/executables' },
+}));
+
+// No network or actual Composer install in the smoke. The stub records where
+// it was called and creates a proxy only in the manifest's custom bin-dir.
+const composerBin = path.join(root, 'composer-bin');
+await mkdir(composerBin);
+await writeFile(path.join(composerBin, 'composer'), `#!/usr/bin/env node
+import fs from 'node:fs';
+fs.writeFileSync(process.env.CAPTURED_COMPOSER_RUNS, JSON.stringify({ cwd: process.cwd(), args: process.argv.slice(2) }));
+fs.mkdirSync('installed/executables', { recursive: true });
+fs.writeFileSync('installed/executables/phpunit', ${JSON.stringify(phpunitStub)}, { mode: 0o755 });
+`);
+await chmod(path.join(composerBin, 'composer'), 0o755);
+const toolOptions = { hostOnly: true, binDirectory: composerBin };
+{
+  const { run, capturedComposerRuns } = execute('tools-unlocked', autoSettings, toolOptions);
+  assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+  assert.match(run.stdout, /PHPUNIT_SUITE_RESULT:name=default status=skipped/);
+  await assert.rejects(readFile(capturedComposerRuns), { code: 'ENOENT' });
+}
+await writeFile(path.join(tools, 'composer.lock'), '{}');
+for (const name of ['tools-cold', 'tools-warm']) {
+  const { run, capturedHostRuns, capturedComposerRuns } = execute(name, autoSettings, toolOptions);
+  assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+  assert.match(run.stdout, /PHPUNIT_SUITE_RESULT:name=default status=passed/);
+  assert.equal((await readFile(capturedHostRuns, 'utf8')).trim(), `--configuration ${distConfig}`);
+  if (name === 'tools-cold') {
+    const install = JSON.parse(await readFile(capturedComposerRuns, 'utf8'));
+    // process.cwd() reports the physical path, even when TMPDIR is a symlink.
+    assert.equal(install.cwd, await realpath(tools));
+    assert.equal(install.args[0], 'install');
+    assert.ok(install.args.includes('--no-interaction'));
+  } else {
+    await assert.rejects(readFile(capturedComposerRuns), { code: 'ENOENT' });
+  }
+}
+
+// Auto routing is optional only when the binary is absent, not when it runs
+// and reports a real test failure.
+{
+  const { run } = execute('tools-test-failure', autoSettings, {
+    ...toolOptions, hostOutput: 'Tests: 7, Assertions: 9, Failures: 2.\n', hostStatus: '2',
+  });
+  assert.equal(run.status, 2, `${run.stdout}\n${run.stderr}`);
+  assert.match(run.stdout, /PHPUNIT_SUITE_RESULT:name=default status=failed/);
+}
+await unlink(path.join(toolsBin, 'phpunit'));
+{
+  const { run, capturedComposerRuns } = execute('tools-vendor-present', hostOnlySettings, toolOptions);
+  assert.equal(run.status, 1, `${run.stdout}\n${run.stderr}`);
   assert.match(run.stdout, /PHPUNIT_SUITE_RESULT:name=unit status=failed/);
+  await assert.rejects(readFile(capturedComposerRuns), { code: 'ENOENT' });
 }
 
 process.stdout.write('wp-codebox-phpunit-host-suite-smoke: ok\n');
