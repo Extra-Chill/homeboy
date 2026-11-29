@@ -142,14 +142,14 @@
         "model": "cook-heavy",
         "model_identity": {
           "actual": "cook-heavy",
-          "attempted": "roadie/cook-heavy",
+          "attempted": "sample-provider/cook-heavy",
           "candidate_producing": "cook-heavy",
           "provider_reported": "cook-heavy",
-          "requested": "roadie/cook-heavy",
-          "resolved": "roadie/cook-heavy"
+          "requested": "sample-provider/cook-heavy",
+          "resolved": "sample-provider/cook-heavy"
         },
         "model_ms": 392072.0,
-        "provider": "roadie",
+        "provider": "sample-provider",
         "publication": {
           "owner": "controller",
           "status": "not_attempted"
