@@ -842,6 +842,15 @@ pub struct AgentTaskCookRecipe {
     pub runtime_generation: String,
     pub sensitive_mappings: Vec<String>,
     pub harvest_context: crate::agent_task_scheduler::HarvestExecutionContext,
+    /// The admitted gate policy's Lab runner followed the attempt dispatcher
+    /// instead of an explicit request, so a local fallback may clear it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub defaulted_gate_runner: bool,
+    /// The refused Lab preacceptance that pinned this Cook local before its
+    /// managed workspace was provisioned. Replay continues locally from it
+    /// without contacting Lab again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preacceptance_fallback: Option<agent_task_lifecycle::LabPreacceptanceReceipt>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1087,6 +1096,8 @@ pub(super) fn admitted_gate_policy(
 fn initial_recipe(options: &CookRequest) -> Result<AgentTaskCookRecipe> {
     let attempt_dispatch = durable_attempt_dispatch(options)?;
     let gates = admitted_gate_policy(options)?;
+    let defaulted_gate_runner = options.gates.gate_environment.lab_runner.is_none()
+        && gates.gate_environment.lab_runner.is_some();
     let recipe = AgentTaskCookRecipe {
         schema: COOK_RECIPE_SCHEMA.to_string(),
         cook_id: options.identity.cook_id.clone(),
@@ -1130,6 +1141,8 @@ fn initial_recipe(options: &CookRequest) -> Result<AgentTaskCookRecipe> {
         runtime_generation: homeboy_core::build_identity::current().display,
         sensitive_mappings: sensitive_mappings(&options.identity.initial_plan)?,
         harvest_context: options.harvest_context.clone(),
+        defaulted_gate_runner,
+        preacceptance_fallback: None,
     };
     Ok(recipe)
 }
@@ -1146,6 +1159,10 @@ fn compatible_existing_recipe(
         // Harvest transport belongs to the original controller execution. A
         // replay must use that persisted context rather than ambient state.
         expected.harvest_context = existing.harvest_context.clone();
+        // A preacceptance fallback is a durable outcome, not a request input.
+        expected
+            .preacceptance_fallback
+            .clone_from(&existing.preacceptance_fallback);
         // Base capture can finish between two concurrent initial admissions.
         // A request that has not captured a base yet must adopt the durable
         // recipe boundary instead of superseding the recipe another controller
@@ -1434,7 +1451,9 @@ fn recipe_mismatch_fields(
     if left.promotion_transport != right.promotion_transport {
         fields.push("promotion_transport");
     }
-    if left.gate_policy != right.gate_policy {
+    if left.gate_policy != right.gate_policy
+        || left.defaulted_gate_runner != right.defaulted_gate_runner
+    {
         fields.push("gate_policy");
     }
     if !retry_budgets_match(&left.retry_budget, &right.retry_budget) {
@@ -4214,6 +4233,8 @@ mod tests {
             runtime_generation: homeboy_core::build_identity::current().display,
             sensitive_mappings: vec!["TEST_TOKEN".to_string()],
             harvest_context: Default::default(),
+            defaulted_gate_runner: false,
+            preacceptance_fallback: None,
         }
     }
 

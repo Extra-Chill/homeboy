@@ -851,6 +851,20 @@ Lab runner is ready, these commands report the runner readiness verdict and its
 remediation commands rather than claiming Lab placement is unsupported. Use
 `--placement lab-or-local` to authorize controller execution as a fallback.
 
+When Cook selects Lab, it records the placement decision and runs
+`lab_preacceptance` before provisioning a managed worktree. If preacceptance
+fails, a policy-selected route that permits local execution
+switches to local on the same attempt, without submitting or retrying a Lab
+job. If the controller stops before provisioning, replay uses the recorded
+local route rather than probing Lab again. `--placement lab`, an explicit
+`--runner` pin, and policies that forbid local execution fail closed. The run
+record separates the placement decision, the typed `lab_preacceptance` receipt
+(`state`, `decision`, `runner_id`, `error_code`, `fallback`), effective
+placement, and workspace startup phases. The Cook recipe keeps the fallback
+receipt in `preacceptance_fallback`, and clears the gate runner on fallback
+only when `defaulted_gate_runner` shows it followed the Lab dispatcher rather
+than an explicit request.
+
 Concurrent single-cook submissions do not race: controller-generation admission
 is a FIFO queue, so parallel cooks wait their turn and re-running an identical
 command after a contended attempt queues rather than collides. Admission

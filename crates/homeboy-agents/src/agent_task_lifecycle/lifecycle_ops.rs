@@ -2418,6 +2418,9 @@ where
         if let Some(supervisor) = existing.execution_supervisor() {
             record.execution_custody_mut().supervisor = Some(supervisor.clone());
         }
+        if let Some(receipt) = existing.lab_preacceptance() {
+            *record.lab_preacceptance_mut() = Some(receipt.clone());
+        }
         for key in ["cook_id", "cook_attempt", "cook_progress"] {
             if let Some(value) = existing.metadata.get(key) {
                 record.metadata[key] = value.clone();
@@ -2442,6 +2445,20 @@ where
                 if let Some(value) = existing.metadata.get(key) {
                     record.metadata[key] = value.clone();
                 }
+            }
+        }
+        if execution_runner_id.is_none()
+            && existing
+                .lab_preacceptance()
+                .is_some_and(|receipt| receipt.fallback.is_some())
+        {
+            // Local dispatch re-submits the plan, but cannot undo the Cook's
+            // durable placement outcome selected before provisioning.
+            for key in [
+                "execution_placement_decision",
+                "execution_placement_outcome",
+            ] {
+                record.metadata[key] = existing.metadata[key].clone();
             }
         }
         if pre_execution_recovery {

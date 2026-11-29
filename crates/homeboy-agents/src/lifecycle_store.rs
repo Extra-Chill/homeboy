@@ -1129,6 +1129,24 @@ impl AgentTaskLifecycleStore {
         .map(|_| ())
     }
 
+    /// Persist the Cook's Lab preacceptance receipt for one attempt.
+    pub(crate) fn record_lab_preacceptance(
+        &self,
+        run_id: &str,
+        receipt: super::LabPreacceptanceReceipt,
+    ) -> Result<()> {
+        let run_id = sanitize_run_id(run_id);
+        self.mutate_record(&run_id, |record| {
+            if record.lab_preacceptance() == Some(&receipt) {
+                return false;
+            }
+            *record.lab_preacceptance_mut() = Some(receipt.clone());
+            record.updated_at = Some(super::now_timestamp());
+            true
+        })
+        .map(|_| ())
+    }
+
     /// Atomically persist a metadata value only when it is absent or already
     /// byte-for-byte identical. This prevents concurrent recovery callers from
     /// publishing against a receipt another caller authored.

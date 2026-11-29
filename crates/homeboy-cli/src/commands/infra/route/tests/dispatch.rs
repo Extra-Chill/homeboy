@@ -3339,8 +3339,16 @@ fn cook_admission_and_handoff_validate_before_destination_io() {
             );
             let admission = admit_unmaterialized_cook(&cli, &normalized, &preflight, None, None)
                 .expect_err("invalid request cannot be queued");
-            let handoff = materialize_agent_task_cook_plan(&cli, None)
-                .expect_err("invalid request cannot be handed off");
+            let handoff = run_split_placement_cook_with_runtime(
+                &cli,
+                None,
+                Some("fixture-lab"),
+                &crate::cli_runtime::placement_directive(&cli, Some("fixture-lab"), false),
+                None,
+                None,
+                None,
+            )
+            .expect_err("invalid request cannot be handed off");
             for error in [admission, handoff] {
                 if queue_only {
                     assert!(error
@@ -3957,31 +3965,6 @@ fn split_placement_cook_without_a_runner_reports_readiness_not_a_placement_contr
             "remediation must confirm the documented spelling: {hints:?}"
         );
     }
-}
-
-#[test]
-fn lab_cook_preparation_failure_names_controller_phase_and_selected_runner() {
-    let error = Error::validation_invalid_argument(
-        "to_worktree",
-        "worktree provider lookup failed",
-        Some("fixture@target".to_string()),
-        None,
-    );
-
-    let error = annotate_cook_controller_preparation_error(error, "homeboy-lab");
-
-    assert!(error
-        .message
-        .contains("controller-owned target preparation"));
-    assert!(error
-        .message
-        .contains("before its Lab provider attempt was dispatched"));
-    assert_eq!(error.details["cook_phase"], "controller_target_preparation");
-    assert_eq!(error.details["provider_execution_placement"], "lab");
-    assert_eq!(error.details["selected_runner_id"], "homeboy-lab");
-    assert!(error.hints.iter().any(|hint| hint
-        .message
-        .contains("repair this controller preparation failure")));
 }
 
 #[test]

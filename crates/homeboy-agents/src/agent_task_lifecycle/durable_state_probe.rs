@@ -240,6 +240,8 @@ fn seed_terminal_cook_attempts(
         runtime_generation: homeboy_core::build_identity::current().display,
         sensitive_mappings: Vec::new(),
         harvest_context: Default::default(),
+        defaulted_gate_runner: false,
+        preacceptance_fallback: None,
     })?;
     for (attempt, (run_id, outcome, executor_evidence)) in (1..).zip(attempts) {
         store.submit_plan_with_runtime_admission(plan, run_id, |_| Ok(serde_json::json!({})))?;

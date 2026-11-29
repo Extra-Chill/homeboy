@@ -2002,6 +2002,8 @@ mod tests {
                     runtime_generation: homeboy_core::build_identity::current().display,
                     sensitive_mappings: Vec::new(),
                     harvest_context: Default::default(),
+                    defaulted_gate_runner: false,
+                    preacceptance_fallback: None,
                 })
                 .expect("persist Cook recipe");
             let _probe = agent_task_lifecycle::RunnerContinuationTestGuard::install(Box::new(

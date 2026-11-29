@@ -1944,25 +1944,27 @@ impl CliRuntime {
 pub(crate) fn execution_step_cook_preflight(
     cli: &Cli,
     argv: &[String],
+    admitted_runner: Option<&str>,
 ) -> crate::core::Result<crate::core::parsed_command_preflight::ParsedCommandPreflightResult> {
     use crate::core::parsed_command_preflight as preflight;
     let input = resource_policy::parsed_command_preflight_input(cli, argv);
+    // An admission worker's selected runner is not an operator pin.
+    let runner = cli.runner.as_deref().or(admitted_runner);
     let readiness = if cli.placement == crate::cli_surface::Placement::Local {
         None
     } else {
         Some(
-            cli.runner
-                .as_deref()
+            runner
                 .map(crate::runner::lab_runner_readiness_for_admission)
                 .unwrap_or_else(crate::runner::refresh_lab_runner_readiness_for_admission)?,
         )
     };
-    let selected = cli.runner.clone().or_else(|| {
+    let selected = runner.map(str::to_string).or_else(|| {
         readiness
             .as_ref()
             .and_then(|value| value.selected_runner_id.clone())
     });
-    if let Some(runner_id) = cli.runner.as_deref() {
+    if let Some(runner_id) = runner {
         if !crate::runner::runners::runner_admission_snapshot(
             runner_id,
             None,

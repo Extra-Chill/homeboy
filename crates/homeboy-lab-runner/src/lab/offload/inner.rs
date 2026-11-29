@@ -1294,6 +1294,52 @@ fn collect_direct_readiness_evidence(
     })
 }
 
+/// Validate the runner side of a Cook handoff without a destination checkout
+/// or a submission. Workspace-specific checks still run at dispatch.
+pub fn preaccept_cook_runner(runner_id: &str, workspace_root: Option<&str>) -> Result<()> {
+    let runner = load(runner_id)?;
+    if workspace_root
+        .or(runner.workspace_root.as_deref())
+        .is_none()
+    {
+        return Err(Error::validation_invalid_argument(
+            "workspace_root",
+            "Lab Cook requires a runner workspace root",
+            Some(runner_id.to_string()),
+            None,
+        ));
+    }
+    let status = status_for_admission(runner_id)?;
+    if status
+        .session
+        .as_ref()
+        .is_some_and(|session| session.mode == RunnerTunnelMode::DirectSsh)
+    {
+        let readiness = collect_direct_readiness_evidence(runner_id, runner, status, None)?;
+        let exact = require_exact_runner_version(&readiness.runner.settings);
+        if capability_admission_has_blocking_drift(&readiness.capability_admission, exact) {
+            return Err(capability_admission_error(
+                runner_id,
+                &readiness.capability_admission,
+                exact,
+            ));
+        }
+        require_available_lab_runner(
+            runner_id,
+            &readiness.status,
+            readiness.runner.settings.concurrency_limit,
+            "agent-task cook",
+        )
+    } else {
+        require_available_lab_runner(
+            runner_id,
+            &status,
+            runner.settings.concurrency_limit,
+            "agent-task cook",
+        )
+    }
+}
+
 fn direct_readiness_homeboy_path(
     runner: &Runner,
     converged_homeboy_path: Option<&str>,
