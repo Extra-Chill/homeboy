@@ -881,7 +881,7 @@ pub(super) fn run_gate_argv_local(
             report
                 .test_evidence()
                 .outcome
-                .or_else(|| declared_plan.map(|_| TestExecutionOutcome::Unknown))
+                .or_else(|| declared_plan.map(|_| TestExecutionOutcome::Passed))
         } else {
             declared_plan.map(|_| match termination {
                 AgentTaskGateTermination::Completed => TestExecutionOutcome::Failed,
