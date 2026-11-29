@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.507.2] - 2026-11-29
+
+### Fixed
+- diagnose prepared releases missing a tag
+- report snapshot drift against the original checkout
+
 ## [0.507.1] - 2026-11-29
 
 ### Fixed
