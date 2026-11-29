@@ -156,6 +156,19 @@ const dependencies = (discoveryOnly ? [] : await dependencyPaths(settings, [comp
   const dependencySlug = path.basename(source).replace(/@[^/]+$/, '');
   return { source, slug: dependencySlug, sandboxDirectory: sandboxPluginDirectory(dependencySlug), composer: 'install' };
 });
+// WP Codebox mounts every validation dependency as a plugin and requires a
+// `<slug>.php` entry file, so a theme dependency fails recipe validation and the
+// run used to collapse into a silent zero-test result (Extra-Chill/homeboy#19563).
+// Refuse it up front, before any recipe is built or run.
+const themeDependencies = await themeShapedDependencies(dependencies);
+if (themeDependencies.length > 0) {
+  for (const { slug: dependencySlug, source } of themeDependencies) {
+    process.stdout.write(`PHPUNIT_THEME_DEPENDENCY_UNSUPPORTED: validation dependency '${dependencySlug}' (${source}) is a WordPress theme. The WP Codebox PHPUnit backend cannot mount theme dependencies yet (Automattic/wp-codebox#2604); remove '${dependencySlug}' from validation_dependencies or guard the code that calls into it.\n`);
+  }
+  process.stderr.write(`WP Codebox PHPUnit refused ${themeDependencies.length} theme validation dependenc${themeDependencies.length === 1 ? 'y' : 'ies'}: ${themeDependencies.map(({ slug: dependencySlug, source }) => `${dependencySlug} (${source})`).join(', ')}\n`);
+  await new Promise((resolve) => process.stdout.write('', resolve));
+  process.exit(1);
+}
 const selectedTestFile = (process.env.HOMEBOY_WORDPRESS_PHPUNIT_TEST_FILE || '').trim();
 // Host-relative form is what an operator reads in the diagnosis and provenance
 // artifacts. The sandbox-absolute form is what WP Codebox can actually match.
@@ -827,6 +840,32 @@ async function dependencyPaths(configuration, primarySources) {
   return resolved
     .filter(({ canonicalSource }) => !primary.has(canonicalSource) && !seen.has(canonicalSource) && Boolean(seen.add(canonicalSource)))
     .map(({ source }) => source);
+}
+// A theme is a directory whose style.css declares `Theme Name:` and that has no
+// root PHP file declaring a `Plugin Name:` header.
+async function isThemeShapedDirectory(directory) {
+  let style;
+  try { style = await readFile(path.join(directory, 'style.css'), 'utf8'); } catch { return false; }
+  if (!/^[ \t/*#@]*Theme Name\s*:/im.test(style)) {
+    return false;
+  }
+  let entries = [];
+  try { entries = await readdir(directory, { withFileTypes: true }); } catch { return true; }
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith('.php')) {
+      continue;
+    }
+    try {
+      if (/^[ \t/*#@]*Plugin Name\s*:/im.test(await readFile(path.join(directory, entry.name), 'utf8'))) {
+        return false;
+      }
+    } catch {}
+  }
+  return true;
+}
+async function themeShapedDependencies(dependencyList) {
+  const flags = await Promise.all(dependencyList.map(({ source }) => isThemeShapedDirectory(source)));
+  return dependencyList.filter((_, index) => flags[index]);
 }
 function sandboxPluginDirectory(pluginSlug) {
   return `/wordpress/wp-content/plugins/${pluginSlug}`;
@@ -1827,6 +1866,13 @@ async function preservePhpunitOutput(artifactDirectory, execution, managedRuntim
     process.stdout.write(`SCOPED_ZERO_TESTS_FAILED cause=${diagnosis.cause}: the changed-file scope selected suite-owned tests but none executed; refusing to report this suite as passed.\n`);
   }
 
+  // A recipe WP Codebox refused or aborted never ran anything; it is a failure
+  // whatever exit code or phpunit_no_tests policy applies (#19563).
+  if (results && typeof results === 'object' && diagnosis.recipe_error) {
+    results.status = 'failed';
+    await writeFile(testResultsPath, `${JSON.stringify(results, null, 2)}\n`);
+  }
+
   process.stdout.write('Structured PHPUnit evidence: artifact://files/test-results.json\n');
   process.stdout.write('Full PHPUnit output: artifact://files/phpunit-output.log\n');
   process.stdout.write('PHPUnit execution diagnosis: artifact://files/phpunit-execution-diagnosis.json\n');
@@ -1841,6 +1887,12 @@ async function preservePhpunitOutput(artifactDirectory, execution, managedRuntim
     process.stdout.write(`PHPUNIT_ZERO_TESTS cause=${diagnosis.cause}\n`);
     process.stdout.write(`  ${diagnosis.detail}\n`);
     process.stdout.write(`  ${diagnosis.remediation}\n`);
+    if (diagnosis.recipe_error) {
+      process.stdout.write(`  recipe error: ${diagnosis.recipe_error.name}: ${diagnosis.recipe_error.message}\n`);
+      for (const issue of diagnosis.recipe_error.issues) {
+        process.stdout.write(`  recipe issue: code=${issue.code || 'unknown'} path=${issue.path || '$'} message=${issue.message || ''}\n`);
+      }
+    }
     const declared = declaredZeroTestFailure(suite, results?.summary?.total);
     if (declared) {
       process.stdout.write(`PHPUNIT_ZERO_TESTS_FAILED: suite "${suite.name || 'default'}" declares ${declared.files.length} test file(s) under ${declared.directories.join(', ')} but PHPUnit executed 0 tests; refusing to report this suite as passed. Set phpunit_no_tests to "skipped" only if an empty run is expected.\n`);
@@ -1954,6 +2006,22 @@ async function phpunitExecutionDiagnosis(artifactDirectory, results, execution, 
         remediation: crash.wasm_frame
           ? 'A PHP-WASM trap leaves the interpreter unusable, so the recipe-run cannot recover. Read logs/recipe-run.stderr.log for the faulting stack and identify the PHP call that trapped; an unsupported extension call (for example async mysqli polling) is the usual cause.'
           : 'Read logs/recipe-run.stderr.log for the faulting stack; the runtime terminated before PHPUnit could be invoked.',
+      };
+    }
+    // WP Codebox reports a recipe it refused (validation) or aborted as a
+    // top-level `error` object with no executions. That error is the cause;
+    // the empty step ledger is only its consequence.
+    if (recipeRunSteps?.recipe_error) {
+      const recipeError = recipeRunSteps.recipe_error;
+      const validation = recipeError.name === 'RecipeValidationError';
+      const issues = recipeError.issues.map((issue) => `[${issue.code || 'issue'}] ${issue.path || '$'}: ${issue.message || ''}`.trim());
+      return {
+        cause: validation ? 'recipe_validation_failed' : 'recipe_run_failed',
+        detail: `WP Codebox ${validation ? 'rejected the recipe during validation' : 'failed the recipe-run'} (${recipeError.name || 'Error'}): ${recipeError.message || 'no message'}${issues.length > 0 ? ` Issues: ${issues.join('; ')}` : ''}`,
+        remediation: validation
+          ? 'Fix the recipe inputs named by each issue path; a validation dependency that is not a plugin (for example a theme) cannot be mounted as an extra plugin. artifact://files/recipe-run-steps.json retains the structured error.'
+          : 'Read the recipe-run error in artifact://files/recipe-run-steps.json and logs/recipe-run.stdout.log.',
+        recipe_error: recipeError,
       };
     }
     if (recipeRunSteps?.parse_status === 'unparseable') {
@@ -2187,6 +2255,7 @@ function parseRecipeRunPayload(stdout, stderr = '') {
     };
   }
   const executions = isObject(payload) && Array.isArray(payload.executions) ? payload.executions : [];
+  const recipeError = recipeRunError(payload);
   const phpunitIndexes = [];
   executions.forEach((execution, index) => { if (isPhpunitExecution(execution)) { phpunitIndexes.push(index); } });
   return {
@@ -2194,6 +2263,26 @@ function parseRecipeRunPayload(stdout, stderr = '') {
     executions,
     phpunitIndexes,
     parse_status: executions.length > 0 ? 'executions' : 'no_executions',
+    ...(recipeError ? { recipe_error: recipeError } : {}),
+  };
+}
+function recipeRunError(payload) {
+  const error = isObject(payload) ? payload.error : undefined;
+  if (!isObject(error) && !(typeof error === 'string' && error !== '')) {
+    return null;
+  }
+  if (typeof error === 'string') {
+    return { name: 'Error', message: redactSecrets(error), issues: [] };
+  }
+  const text = (value) => (typeof value === 'string' ? redactSecrets(value) : undefined);
+  return {
+    name: text(error.name) || 'Error',
+    message: text(error.message) || '',
+    issues: (Array.isArray(error.issues) ? error.issues : []).filter(isObject).map((issue) => clean({
+      code: text(issue.code),
+      path: text(issue.path),
+      message: text(issue.message),
+    })),
   };
 }
 function extractRecipeRunJson(stdout) {
@@ -2288,6 +2377,7 @@ function buildRecipeRunStepsLedger(recipeRun) {
     phpunit_step_indexes: recipeRun.phpunitIndexes,
     executions,
     ...(recipeRun.parse_diagnostics ? { parse_diagnostics: recipeRun.parse_diagnostics } : {}),
+    ...(recipeRun.recipe_error ? { recipe_error: recipeRun.recipe_error } : {}),
   };
 }
 function recipeStepName(step) {

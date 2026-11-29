@@ -8,6 +8,7 @@
  */
 import { strict as assert } from 'node:assert';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -81,9 +82,15 @@ process.stdout.write(JSON.stringify({ success: true, executions: [{ stdout: 'Tes
 `);
 await chmod(cli, 0o755);
 
+// Mirror the other runner smokes: default the runtime settings helper to the
+// in-repo copy when Homeboy has not exported one.
+const repositorySettingsHelper = path.resolve(extension, '../../crates/homeboy-core/src/extension/runtime/settings.sh');
+const settingsHelper = process.env.HOMEBOY_RUNTIME_SETTINGS_HELPER || (existsSync(repositorySettingsHelper) ? repositorySettingsHelper : undefined);
+
 const run = spawnSync('bash', [runner], {
   env: {
     ...process.env,
+    ...(settingsHelper ? { HOMEBOY_RUNTIME_SETTINGS_HELPER: settingsHelper } : {}),
     HOMEBOY_RUNTIME_RUNNER_PRELUDE: runnerPrelude,
     HOMEBOY_EXTENSION_PATH: extension,
     HOMEBOY_COMPONENT_PATH: component,
