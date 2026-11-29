@@ -4,6 +4,18 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.506.2] - 2026-11-29
+
+### Changed
+- consolidate overlapping behavior coverage
+- prune promotion, finalization, and dossier tests by behavior
+- prune overlapping scheduler and provider coverage
+- prune duplicate gate coverage by behavior
+
+### Fixed
+- auto-adopt a healthy replaced daemon lease on connect
+- expose prepared packages in exact-ref outdated previews
+
 ## [0.506.1] - 2026-11-29
 
 ### Changed
