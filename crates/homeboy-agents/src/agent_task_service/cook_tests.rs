@@ -7852,7 +7852,11 @@ fn pre_provider_retry_replaces_only_runner_side_losses() {
     )
     .with_retryable(true);
     let cases = [
-        ("cancelled-hydration", cancelled_hydration, PreProviderRetry::Replace),
+        (
+            "cancelled-hydration",
+            cancelled_hydration,
+            PreProviderRetry::Replace,
+        ),
         ("count-drift", count_drift, PreProviderRetry::Wait),
         ("dead-lease", dead_lease, PreProviderRetry::Replace),
         (
@@ -7901,7 +7905,8 @@ fn pre_provider_retry_replaces_only_runner_side_losses() {
                 let record = agent_task_lifecycle::exact_record(&base).unwrap();
                 assert!(durable_transient_pre_execution_failure(&record));
                 if name == "cancelled-hydration" {
-                    let resource = crate::orchestration::project_record(&record, None, None).unwrap();
+                    let resource =
+                        crate::orchestration::project_record(&record, None, None).unwrap();
                     assert_eq!(resource.phase.as_deref(), Some("pre_execution_failure"));
                     let blocker = resource.blocker.expect("hydration cancellation blocker");
                     assert_eq!(blocker.code.as_deref(), Some("runner.job_cancelled"));

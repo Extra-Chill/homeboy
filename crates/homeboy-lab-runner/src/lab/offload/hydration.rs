@@ -704,7 +704,10 @@ fn hydration_cancellation_error(job: Option<&homeboy_core::api_jobs::Job>) -> Op
     Some(
         Error::new(
             ErrorCode::RunnerJobCancelled,
-            format!("Lab workspace dependency hydration runner job `{}` was cancelled: {reason}", job.id),
+            format!(
+                "Lab workspace dependency hydration runner job `{}` was cancelled: {reason}",
+                job.id
+            ),
             serde_json::json!({
                 "schema": HYDRATION_SCHEMA,
                 "field": "runner_job_cancelled",
@@ -927,7 +930,9 @@ mod tests {
             assert_eq!(error.retryable, Some(true));
             assert_eq!(error.details["job_id"], id.to_string());
             assert_eq!(error.details["stale_reason"], serde_json::json!(reason));
-            assert!(error.message.contains(reason.unwrap_or("did not report a cancellation reason")));
+            assert!(error
+                .message
+                .contains(reason.unwrap_or("did not report a cancellation reason")));
             assert!(!error.message.contains("exited"));
             job.status = homeboy_core::api_jobs::JobStatus::Failed;
             assert!(hydration_cancellation_error(Some(&job)).is_none());

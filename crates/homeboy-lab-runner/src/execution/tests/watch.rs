@@ -260,7 +260,10 @@ fn attached_hydration_heartbeats_past_owner_deadline_while_watch_is_stalled() {
                     json!({"success": true, "data": {"body": body}}).to_string(),
                 ));
             }
-            let mut submit = server.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+            let mut submit = server
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .unwrap();
             assert_eq!(submit.url(), "/exec");
             let payload: Value = serde_json::from_reader(submit.as_reader()).unwrap();
             let metadata = &payload["submission"]["envelope"]["metadata"];
@@ -302,7 +305,11 @@ fn attached_hydration_heartbeats_past_owner_deadline_while_watch_is_stalled() {
             }
             assert!(!held_watch.is_empty(), "the foreground watch never began");
             let mut terminal = queued;
-            terminal["status"] = json!(if missed_deadline { "cancelled" } else { "succeeded" });
+            terminal["status"] = json!(if missed_deadline {
+                "cancelled"
+            } else {
+                "succeeded"
+            });
             let watch = json!({"response": {
                 "schema": "homeboy/runner-api-watch-response/v1",
                 "api_version": homeboy_runner_contract::RUNNER_API_V1,

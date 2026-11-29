@@ -2004,7 +2004,8 @@ impl QueuedOwnerHeartbeat {
             return;
         }
         self.last.set(Some(Instant::now()));
-        self.done.set(send_owner_heartbeat(client, endpoint, job_id));
+        self.done
+            .set(send_owner_heartbeat(client, endpoint, job_id));
     }
 }
 
