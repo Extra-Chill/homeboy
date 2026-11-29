@@ -7,7 +7,18 @@
 
 use std::time::Instant;
 
-use homeboy_engine_primitives::phase_timing::PhaseTimer;
+use homeboy_engine_primitives::phase_timing::{PhaseSpan, PhaseTimer};
+
+/// Log a phase already measured by its executor.
+pub(crate) fn log_span(subject: &str, span: &PhaseSpan) {
+    if let Some(duration) = span.duration_ms {
+        homeboy_core::log_status!(
+            "deploy",
+            "phase={} {subject} duration_ms={duration:.3}",
+            span.id
+        );
+    }
+}
 
 /// Record `phase` as finished now, started at `started`. `subject` identifies
 /// what was timed (e.g. `component=foo` or `target=/srv/site/foo`).

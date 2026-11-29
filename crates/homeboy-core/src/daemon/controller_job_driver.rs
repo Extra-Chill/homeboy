@@ -128,6 +128,15 @@ pub trait ControllerJobDriver: Send + Sync {
         None
     }
 
+    /// Whether this request intentionally targets a linked durable run that
+    /// may already be terminal (an operator recovery/regate step). Such a
+    /// run's terminal state is not evidence that this job's work finished, so
+    /// generic terminal-linked reconciliation must leave the job to its driver
+    /// (#19380).
+    fn allows_terminal_linked_run(&self, _request: &Value) -> bool {
+        false
+    }
+
     /// Interpret private typed state without preparing, advancing, or mutating
     /// work. Before checkpoint publication the admitted request is authoritative.
     /// `None` retains the existing generic local-child/linked-run contract;

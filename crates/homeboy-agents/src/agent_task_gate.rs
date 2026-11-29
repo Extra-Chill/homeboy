@@ -10,7 +10,7 @@ pub mod verdict;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -906,6 +906,9 @@ pub struct AgentTaskGateEnvironment {
     pub admission_wait_ms: Option<u128>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<telemetry::GateResources>,
+    /// Linux Lab gate process and reaped descendants, including target setup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -948,6 +951,8 @@ pub struct AgentTaskGateEnvironment {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentTaskGateCargoTargetEvidence {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_started_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acquire_ms: Option<u128>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

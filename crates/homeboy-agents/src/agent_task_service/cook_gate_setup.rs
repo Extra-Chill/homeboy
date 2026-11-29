@@ -62,6 +62,9 @@ pub(super) fn promote_with_gate_setup_retries(
                 retry += 1;
                 let delay = gate_setup_retry_delay(retry);
                 on_retry(retry, delay, &error);
+                let _wait = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+                    .into_guard("promote.retry_backoff")
+                    .with_blocking_reason("gate_setup");
                 std::thread::sleep(delay);
             }
             result => return result,

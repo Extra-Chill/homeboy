@@ -63,6 +63,8 @@ fn subprocess_lab_offload_metadata(lab_metadata: &serde_json::Value) -> serde_js
         "sync_mode": lab_metadata.get("sync_mode"),
         "source_snapshot": lab_metadata.get("source_snapshot"),
         "execution_bundle": lab_metadata.get("execution_bundle"),
+        "runner_command_build": lab_metadata.pointer("/runner_homeboy/job_command_binary_build_identity"),
+        "controller_setup_ms": lab_metadata.get("controller_setup_ms"),
         "workspace_cleanliness": {
             "allow_dirty_lab_workspace": lab_metadata.pointer("/workspace_cleanliness/allow_dirty_lab_workspace"),
         },

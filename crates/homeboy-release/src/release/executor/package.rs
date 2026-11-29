@@ -694,6 +694,7 @@ mod build_failure_tests {
             cargo_target: None,
             success: false,
             duration_ms: 30_000,
+            phase_timing: None,
             termination: Some("timeout".to_string()),
         };
 

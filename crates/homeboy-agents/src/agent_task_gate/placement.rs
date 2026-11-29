@@ -1675,6 +1675,7 @@ fn execute_with_context_and_resources(
         Err(budget.exhausted_before_command_error())
     } else {
         let started = Instant::now();
+        let writes_before = telemetry::write_bytes();
         run_gate_argv_local(
             cwd,
             request.index,
@@ -1695,6 +1696,15 @@ fn execute_with_context_and_resources(
             request.declared_plan.as_ref(),
         )
         .map(|mut report| {
+            if !report
+                .verdict
+                .as_ref()
+                .is_some_and(|verdict| verdict.reused)
+            {
+                report.environment.write_bytes = telemetry::write_bytes()
+                    .zip(writes_before)
+                    .map(|(after, before)| after.saturating_sub(before));
+            }
             budget.name_limit(&mut report, started.elapsed(), setup_elapsed);
             report
         })

@@ -877,6 +877,10 @@ impl ControllerJobDriver for StepJobDriver {
             .filter(|run_id| !run_id.trim().is_empty())
     }
 
+    fn allows_terminal_linked_run(&self, request: &Value) -> bool {
+        StepJobRequest::parse(request).is_ok_and(|request| request.allows_terminal_linked_run)
+    }
+
     fn execution_owner(
         &self,
         request: &Value,
@@ -1007,30 +1011,36 @@ fn run_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> Res
     };
     let capacity_permit = if !checkpoint.request.waits_for_children {
         let mut last_standing = None;
-        let Some(permit) =
-            crate::lab_capacity::acquire_step(limit, claim, |standing, capacity| {
-                if job.is_cancelled() {
-                    return Ok(false);
-                }
-                // Re-publish when the standing (position, holders, ETA) changes.
-                if last_standing.as_ref() != Some(standing) {
-                    job.progress(json!({
-                        "waiting_for": "lab_capacity",
-                        "queue_position": standing.queue_position,
-                        "waiters_ahead": standing.waiters_ahead,
-                        "active_slots": standing.active_slots,
-                        "priority": standing.priority,
-                        "owner_slot_cap": standing.owner_slot_cap,
-                        "load_average_1m": capacity.load_average_1m,
-                        "effective_budget": capacity.effective_budget,
-                        "eta_seconds": standing.eta_seconds,
-                        "eta_kind": "upper_bound_from_declared_budgets",
-                    }))?;
-                    last_standing = Some(standing.clone());
-                }
-                Ok(true)
-            })?
-        else {
+        let mut queue_wait = None;
+        let permit = crate::lab_capacity::acquire_step(limit, claim, |standing, capacity| {
+            if job.is_cancelled() {
+                return Ok(false);
+            }
+            queue_wait.get_or_insert_with(|| {
+                homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+                    .into_guard("controller.queue.wait")
+                    .with_blocking_reason("capacity")
+            });
+            // Re-publish when the standing (position, holders, ETA) changes.
+            if last_standing.as_ref() != Some(standing) {
+                job.progress(json!({
+                    "waiting_for": "lab_capacity",
+                    "queue_position": standing.queue_position,
+                    "waiters_ahead": standing.waiters_ahead,
+                    "active_slots": standing.active_slots,
+                    "priority": standing.priority,
+                    "owner_slot_cap": standing.owner_slot_cap,
+                    "load_average_1m": capacity.load_average_1m,
+                    "effective_budget": capacity.effective_budget,
+                    "eta_seconds": standing.eta_seconds,
+                    "eta_kind": "upper_bound_from_declared_budgets",
+                }))?;
+                last_standing = Some(standing.clone());
+            }
+            Ok(true)
+        });
+        drop(queue_wait);
+        let Some(permit) = permit? else {
             return Ok(checkpoint.result());
         };
         Some(permit)
@@ -1143,6 +1153,8 @@ fn run_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> Res
     }
     job.progress(checkpoint.progress())?;
 
+    let child_wait = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+        .into_guard("controller.step.wait_for_child");
     loop {
         if job.is_cancelled() {
             record_cgroup_usage(&job_id, cgroup.as_ref());
@@ -1166,6 +1178,7 @@ fn run_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> Res
             }
         }
     }
+    drop(child_wait);
     // Descendants the child left behind end with their step.
     stop_finished_cgroup(&job_id, cgroup.as_ref());
     checkpoint.phase = StepPhase::Exited;
@@ -1363,6 +1376,8 @@ fn await_wait_with(
     let mut next_probe = now();
     let mut backoff = RUNNER_WAIT_INITIAL;
     let mut last_observation: Option<std::result::Result<(), String>> = None;
+    let mut wait_span = None;
+    let mut wait_label = None;
     loop {
         if job.is_cancelled()
             || (!request.allows_terminal_linked_run
@@ -1510,6 +1525,33 @@ fn await_wait_with(
             } else {
                 WAIT_POLL
             };
+        }
+        if !delay.is_zero() {
+            let (phase, reason) = match last_observation
+                .as_ref()
+                .and_then(|result| result.as_ref().err())
+            {
+                Some(reason) => (
+                    "admit.runner.wait",
+                    match reason.as_str() {
+                        "capacity_reached" | "capacity_unknown" => "capacity",
+                        "pressure" => "pressure",
+                        "not_connected" => "runner_connect",
+                        _ => "runner_eligibility",
+                    },
+                ),
+                None => ("controller.queue.wait", "not_before"),
+            };
+            let label = (phase, reason);
+            if wait_label != Some(label) {
+                drop(wait_span.take());
+                wait_span = Some(
+                    homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+                        .into_guard(phase)
+                        .with_blocking_reason(reason),
+                );
+                wait_label = Some(label);
+            }
         }
         sleep(delay);
     }
@@ -2867,6 +2909,94 @@ mod tests {
                 crate::api_jobs::JobStatus::Succeeded
             );
             assert!(marker.exists());
+        });
+    }
+
+    /// #19380: a `recover --regate` step targets a terminal attempt by design.
+    /// While it waits in `pending_resource_admission`, the daemon's
+    /// `terminal_jobs` maintenance pass must not retire it from that run's
+    /// terminal state; it stays queued until admitted, and then runs.
+    #[test]
+    fn queued_recovery_step_survives_terminal_linked_maintenance_pass() {
+        with_isolated_home(|home| {
+            let pressure = crate::test_support::EnvVarGuard::set(
+                crate::runner_pressure::SAMPLE_ENV,
+                r#"{"memory":9000}"#,
+            );
+            let fixtures = crate::test_support::AgentTaskTerminalRunFixtures::install();
+            let run_id = format!("run-regate-{}", uuid::Uuid::new_v4());
+            fixtures.terminal_run(&run_id, crate::api_jobs::JobStatus::Succeeded);
+            let marker = home.path().join("regated");
+            let mut request = request(
+                &format!("touch {}", marker.display()),
+                EnvMaterializationPlan::default(),
+            );
+            request.terminal_consumer = "agent-task.execution-step".into();
+            request.linked_durable_run_id = Some(run_id.clone());
+            request.allows_terminal_linked_run = true;
+            let harness = step_harness(&request, home.path());
+            harness.start_via_controller_boundary().unwrap();
+            let job_id = harness.job().unwrap().id;
+            assert_eq!(
+                harness.store().pending_admission_report(job_id).unwrap()
+                    ["pending_admission_reason"],
+                "pressure"
+            );
+
+            for _ in 0..3 {
+                let retired = harness
+                    .store()
+                    .reconcile_terminal_linked_daemon_jobs()
+                    .unwrap();
+                assert!(!retired.contains(&job_id), "regate step was retired");
+            }
+            let job = harness.job().unwrap();
+            assert_eq!(job.status, crate::api_jobs::JobStatus::Queued);
+            assert!(!marker.exists());
+
+            drop(pressure);
+            let _clear =
+                crate::test_support::EnvVarGuard::set(crate::runner_pressure::SAMPLE_ENV, "{}");
+            harness.store().reconcile_direct_admissions().unwrap();
+            assert_eq!(
+                harness.wait_until_terminal().unwrap().status,
+                crate::api_jobs::JobStatus::Succeeded
+            );
+            assert!(marker.exists(), "admitted regate step ran its child");
+            fixtures.remove(&run_id);
+        });
+    }
+
+    /// Ordinary step work linked to a terminal run is still retired while
+    /// queued; only intentional recovery is exempt (#19380).
+    #[test]
+    fn queued_ordinary_step_is_retired_by_terminal_linked_run() {
+        with_isolated_home(|home| {
+            let _pressure = crate::test_support::EnvVarGuard::set(
+                crate::runner_pressure::SAMPLE_ENV,
+                r#"{"memory":9000}"#,
+            );
+            let fixtures = crate::test_support::AgentTaskTerminalRunFixtures::install();
+            let run_id = format!("run-stale-{}", uuid::Uuid::new_v4());
+            fixtures.terminal_run(&run_id, crate::api_jobs::JobStatus::Succeeded);
+            let mut request = request("true", EnvMaterializationPlan::default());
+            request.terminal_consumer = "agent-task.execution-step".into();
+            request.linked_durable_run_id = Some(run_id.clone());
+            let harness = step_harness(&request, home.path());
+            harness.start_via_controller_boundary().unwrap();
+            let job_id = harness.job().unwrap().id;
+            assert_eq!(
+                harness.job().unwrap().status,
+                crate::api_jobs::JobStatus::Queued
+            );
+            assert_eq!(
+                harness
+                    .store()
+                    .reconcile_terminal_linked_daemon_jobs()
+                    .unwrap(),
+                vec![job_id]
+            );
+            fixtures.remove(&run_id);
         });
     }
 

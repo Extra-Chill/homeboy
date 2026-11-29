@@ -892,6 +892,8 @@ pub(super) fn preflight_cook_workspace_resolved_base_ancestry(
     adopted_dirty_candidate: bool,
     task_url: Option<&str>,
 ) -> Result<Option<Value>> {
+    let _ancestry = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+        .into_guard("resolve.git_base.destination_ancestry");
     let AgentTaskPromotionCandidate::Git { fingerprint } =
         candidate_fingerprint(target.to_string_lossy().as_ref())?
     else {

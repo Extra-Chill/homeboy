@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.506.0] - 2026-11-29
+
+### Added
+- attribute Cook and controller job wall time with durable phase spans
+
+### Fixed
+- reuse Cargo gate targets without copying artifacts
+
 ## [0.505.0] - 2026-11-29
 
 ### Added

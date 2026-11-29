@@ -142,36 +142,30 @@ pub(crate) fn prepare_component_deploy(
     let subject = phase_clock::component_subject(&component.id);
 
     // Build (git-deploy, file-deploy, skip-build, and release-download skip this step)
-    let (build_exit_code, build_error) =
-        if is_git_deploy || is_file_deploy || config.skip_build || release_artifact.is_some() {
-            (Some(0), None)
-        } else {
-            let cached = build::cache::content_key(component)
-                .as_deref()
-                .is_some_and(|key| build::cache::restore(component, key));
-            phase_clock::time(
-                &mut timer,
-                &subject,
-                if cached { "build.cached" } else { "build" },
-                || {
-                    if cached {
-                        (Some(0), None)
-                    } else {
-                        build::build_component(component)
-                    }
-                },
-            )
-        };
-
-    if let Some(ref error) = build_error {
-        return Err(ComponentDeployResult::failed(
-            component,
-            base_path,
-            local_version,
-            remote_version,
-            error.clone(),
-        )
-        .with_build_exit_code(build_exit_code));
+    let mut build_timing = None;
+    let mut build_ran = false;
+    let mut build_exit_code = Some(0);
+    if !(is_git_deploy || is_file_deploy || config.skip_build || release_artifact.is_some()) {
+        match build::build_component_for_deploy(component) {
+            Ok((output, code)) => {
+                build_exit_code = Some(code);
+                build_ran = output.status == "built";
+                build_timing = output.phase_timing;
+                if let Some(span) = &build_timing {
+                    phase_clock::log_span(&subject, span);
+                }
+            }
+            Err((code, error)) => {
+                return Err(ComponentDeployResult::failed(
+                    component,
+                    base_path,
+                    local_version,
+                    remote_version,
+                    error,
+                )
+                .with_build_exit_code(Some(code)));
+            }
+        }
     }
 
     // Auto-resolve remote_path from linked extension deploy policy when not explicitly set.
@@ -275,8 +269,6 @@ pub(crate) fn prepare_component_deploy(
 
     // Capture provenance now, while the source tree is at the built state and the
     // artifact still exists on disk (it may be cleaned up after a successful deploy).
-    let build_ran =
-        !(is_git_deploy || is_file_deploy || config.skip_build || release_artifact.is_some());
     let build_source = if is_git_deploy {
         BuildSource::GitPush
     } else if is_file_deploy {
@@ -285,7 +277,7 @@ pub(crate) fn prepare_component_deploy(
         BuildSource::PreparedArtifact
     } else if release_artifact.is_some() {
         BuildSource::DownloadedRelease
-    } else if config.skip_build {
+    } else if !build_ran {
         BuildSource::ReusedArtifact
     } else {
         BuildSource::FreshBuild
@@ -335,6 +327,10 @@ pub(crate) fn prepare_component_deploy(
         None => (None, None),
     };
 
+    let mut phase_timings = timer.into_report();
+    if let Some(span) = build_timing {
+        phase_timings.spans.insert(0, span);
+    }
     Ok(PreparedComponentDeploy {
         component: component.clone(),
         config: config.clone(),
@@ -350,7 +346,7 @@ pub(crate) fn prepare_component_deploy(
         payload_sha256,
         build_provenance,
         cleanup_local_artifact,
-        phase_timings: timer.into_report(),
+        phase_timings,
     })
 }
 

@@ -61,7 +61,8 @@ mod cook_supervision;
 mod discovery;
 mod lab_admission;
 pub use lab_admission::{
-    cook_admission_wait, execution_step_wait, queued_admission, QueuedAdmission,
+    cook_admission_wait, cook_identity_first_json, execution_step_wait, local_run_exists,
+    project_pressure_holders, queued_admission, QueuedAdmission,
 };
 mod execution;
 mod execution_step;

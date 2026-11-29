@@ -100,7 +100,7 @@ fn exact_ref_deploy_reports_ordered_phase_timings_and_status_lines() {
             "source.verify",
             "source.dependencies",
             "source.package_inputs",
-            "build",
+            "build.built",
             "transfer",
             "verify.version",
             "hooks",

@@ -943,6 +943,12 @@ pub fn project_terminal_runner_exec_result_in_store(
     }
     metadata.insert("runner_job_id".to_string(), json!(snapshot.job.id));
     metadata.insert("runner_job_status".to_string(), json!(snapshot.job.status));
+    if let Some(sample) = super::lifecycle_runner_projection::lab_host_telemetry(snapshot) {
+        metadata.insert(
+            homeboy_lab_contract::LAB_HOST_TELEMETRY_KEY.to_string(),
+            sample.clone(),
+        );
+    }
     let events = bounded_runner_diagnostics(json!(snapshot.events));
     metadata.insert("runner_job_events".to_string(), events.clone());
     let mut execution_record = metadata

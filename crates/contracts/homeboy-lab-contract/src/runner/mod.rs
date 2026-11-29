@@ -145,6 +145,27 @@ pub fn required_lab_handoff_capabilities() -> Vec<LabCapabilityVersion> {
 /// Optional readiness contract: resolve an executable without invoking a probe.
 pub const GATE_READINESS_RESOLVE_ONLY_CAPABILITY: &str = "gate-readiness-resolve-only";
 
+/// Daemon-owned before/after resource evidence on managed Lab jobs.
+pub const LAB_HOST_TELEMETRY_CAPABILITY: &str = "lab-host-telemetry";
+pub const LAB_HOST_TELEMETRY_KEY: &str = "lab_host_telemetry";
+pub const LAB_HOST_TELEMETRY_VERSION_KEY: &str = "lab_host_telemetry_version";
+
+/// Controller facts for one managed Lab dispatch. Daemon and collector
+/// identity are never supplied by the controller.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct LabHostTelemetryRequest {
+    pub controller: String,
+    pub command_build: Option<String>,
+    pub transport: Option<homeboy_runner_contract::RunnerTunnelMode>,
+    pub has_workspace_artifacts: bool,
+    pub controller_setup_ms: Option<u64>,
+}
+
+/// Homeboy-owned artifacts live beside a materialized checkout.
+pub fn lab_workspace_artifact_dir(workspace: &str) -> String {
+    format!("{}-homeboy-artifacts", workspace.trim_end_matches('/'))
+}
+
 /// Conditionally negotiated runner contracts, not universal handoff requirements.
 pub fn runner_optional_capabilities() -> Vec<LabCapabilityVersion> {
     vec![LabCapabilityVersion {

@@ -6,6 +6,7 @@ use homeboy_engine_primitives::phase_timing::PhaseTimer;
 pub(crate) struct OffloadObservation {
     pub(crate) timer: PhaseTimer,
     started_at: chrono::DateTime<chrono::Utc>,
+    started: std::time::Instant,
     run_id: Option<String>,
     attempted: Option<serde_json::Value>,
     fallback_reason: Option<String>,
@@ -20,11 +21,16 @@ impl OffloadObservation {
     pub(crate) fn for_run(run_id: Option<String>) -> Self {
         Self {
             started_at: chrono::Utc::now(),
+            started: std::time::Instant::now(),
             timer: PhaseTimer::new(),
             run_id,
             attempted: None,
             fallback_reason: None,
         }
+    }
+
+    pub(crate) fn setup_elapsed_ms(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
     pub(crate) fn set_attempted(&mut self, runner_id: &str, source: &str, mode: Option<&str>) {

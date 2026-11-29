@@ -833,6 +833,69 @@ fn workspace_content_manifest_and_hash_share_one_traversal_instant() {
     );
 }
 
+/// Entries listed by `read_dir` that vanish before they are stat'd (a build
+/// cleaning a temp file, a scratch dir being removed) are skipped instead of
+/// failing the whole snapshot with ENOENT (#19405).
+#[test]
+fn workspace_content_walk_skips_entries_that_vanish_after_discovery() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let root = workspace
+        .path()
+        .canonicalize()
+        .expect("canonical workspace");
+    fs::write(root.join("kept.txt"), "kept\n").expect("kept file");
+    let vanishing_file = root.join("vanishing.txt");
+    fs::write(&vanishing_file, "gone\n").expect("vanishing file");
+    let vanishing_dir = root.join("vanishing-dir");
+    fs::create_dir(&vanishing_dir).expect("vanishing dir");
+    fs::write(vanishing_dir.join("inner.txt"), "inner\n").expect("inner file");
+
+    let file_to_remove = vanishing_file.clone();
+    let _file_hook = register_after_snapshot_directory_discovery_hook(vanishing_file, move || {
+        fs::remove_file(file_to_remove).expect("remove file after discovery");
+    });
+    let dir_to_remove = vanishing_dir.clone();
+    let _dir_hook = register_after_snapshot_directory_discovery_hook(vanishing_dir, move || {
+        fs::remove_dir_all(dir_to_remove).expect("remove dir after discovery");
+    });
+
+    let (manifest, identity) = workspace_content_manifest_and_hash_for_policy(
+        &root,
+        &[],
+        WORKSPACE_CONTENT_PERMISSION_PORTABLE,
+    )
+    .expect("vanished entries must not fail the snapshot");
+
+    let paths: Vec<_> = manifest.entries.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(paths, vec!["kept.txt"]);
+    assert_eq!(manifest.entry_count, 1);
+    assert_eq!(
+        identity,
+        workspace_content_hash_for_policy(&root, &[], WORKSPACE_CONTENT_PERMISSION_PORTABLE)
+            .expect("identity of the settled tree"),
+        "the walk must hash the tree as if the vanished entries were never listed"
+    );
+}
+
+#[test]
+fn local_snapshot_stats_skip_entries_that_vanish_after_discovery() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let root = workspace.path().to_path_buf();
+    fs::write(root.join("kept.txt"), "kept\n").expect("kept file");
+    let vanishing_file = root.join("vanishing.txt");
+    fs::write(&vanishing_file, "gone\n").expect("vanishing file");
+
+    let file_to_remove = vanishing_file.clone();
+    let _hook = register_after_snapshot_directory_discovery_hook(vanishing_file, move || {
+        fs::remove_file(file_to_remove).expect("remove file after discovery");
+    });
+
+    let stats = crate::workspace::local_snapshot_stats(&root, &[], &[])
+        .expect("vanished entries must not fail snapshot stats");
+    assert_eq!(stats.files, 1);
+    assert_eq!(stats.bytes, 5);
+}
+
 #[test]
 fn snapshot_sync_applies_default_excludes_and_keeps_build_outputs() {
     crate::test_support::with_isolated_home(|_| {

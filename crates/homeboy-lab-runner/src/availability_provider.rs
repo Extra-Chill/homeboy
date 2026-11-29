@@ -149,7 +149,15 @@ pub fn register() {
                     .and_then(|snapshot| snapshot.status.daemon_freshness.as_ref())
                     .and_then(|freshness| freshness.runtime_paths.as_ref())
                     .map(|paths| &paths.pressure_thresholds),
-                "pressure_holders": snapshot.as_ref().map(|snapshot| &snapshot.status.active_jobs),
+                // Never project other controllers' command lines, paths, or
+                // run ids into this controller's wait evidence (#19371).
+                "pressure_holders": snapshot.as_ref().map(|snapshot| {
+                    homeboy_agents::agent_task_service::project_pressure_holders(
+                        &serde_json::to_value(&snapshot.status.active_jobs)
+                            .unwrap_or(serde_json::Value::Null),
+                        homeboy_agents::agent_task_service::local_run_exists,
+                    )
+                }),
             })
         },
     ));

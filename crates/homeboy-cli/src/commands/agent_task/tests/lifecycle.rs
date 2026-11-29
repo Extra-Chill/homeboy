@@ -7862,3 +7862,76 @@ fn failed_execution_step_publishes_its_recovery_report_failure() {
     let bare = super::super::execution_step_result("intent-1", &Value::Null, 1);
     assert!(bare.get("failure").is_none(), "{bare:#}");
 }
+
+/// #19411: an admission replay that printed a structured `durable_failure`
+/// Cook report publishes the report's cause, never the bare "exited 1
+/// without reporting a failure cause".
+#[test]
+fn failed_admission_step_publishes_the_cook_reports_declared_cause() {
+    let summary_of = |result: Value| {
+        let response = crate::commands::utils::response::cli_response_for_json_result_for_identity(
+            &Ok(result),
+            1,
+            &crate::commands::utils::response::CommandIdentity::with_operation(
+                "agent-task",
+                "execution-step",
+            ),
+            None,
+        );
+        serde_json::to_value(response).expect("serialize response")["summary"]
+            .as_str()
+            .expect("summary")
+            .to_string()
+    };
+    let context = serde_json::json!({
+        "lifecycle_state": "recipe_persisted_without_lifecycle_record",
+        "reason_code": "recipe_persisted_without_lifecycle_record",
+        "phase": "provider",
+        "provider_executions_consumed": 0,
+        "recovery_legal": true,
+        "recovery_reason": "Continue the exact attempt to materialize it from the recipe",
+    });
+
+    // The materialization error is the Cook's primary failure.
+    let with_primary = serde_json::json!({
+        "cook_id": "agent-task-19411",
+        "status": "durable_failure",
+        "failure_context": context,
+        "primary_failure": {
+            "operation": "internal.io_error",
+            "phase": "controller",
+            "stderr_excerpt": "IO error: write lifecycle record: No space left on device",
+            "diagnostic": {"message": "IO error: write lifecycle record: No space left on device"},
+        },
+    });
+    let result = super::super::execution_step_result("intent-1", &with_primary, 1);
+    assert_eq!(result["failure"]["code"], "internal.io_error", "{result:#}");
+    let summary = summary_of(result);
+    assert!(summary.contains("No space left on device"), "{summary}");
+    assert!(
+        !summary.contains("without reporting a failure cause"),
+        "{summary}"
+    );
+
+    // Without a primary failure the reason code still names the cause.
+    let reason_only = serde_json::json!({
+        "cook_id": "agent-task-19411",
+        "status": "durable_failure",
+        "failure_context": context,
+        "primary_failure": null,
+    });
+    let result = super::super::execution_step_result("intent-1", &reason_only, 1);
+    assert_eq!(
+        result["failure"]["code"], "agent_task.recipe_persisted_without_lifecycle_record",
+        "{result:#}"
+    );
+    let summary = summary_of(result);
+    assert!(
+        summary.contains("recipe_persisted_without_lifecycle_record"),
+        "{summary}"
+    );
+    assert!(
+        !summary.contains("without reporting a failure cause"),
+        "{summary}"
+    );
+}

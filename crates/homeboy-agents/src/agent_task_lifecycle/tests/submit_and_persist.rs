@@ -1410,13 +1410,6 @@ fn cook_write_siblings_persist_progress_and_delivery_evidence() {
     .expect("record a supervision tick into the injected store");
     record_cook_supervision_stop_in_store(&seeded, run_id, 1, json!({ "signalled": true }))
         .expect("record a supervision stop into the injected store");
-    record_cook_recovery_checkpoint_in_store(
-        &seeded,
-        run_id,
-        "verification_pending",
-        "homeboy agent-task recover",
-    )
-    .expect("record a recovery checkpoint into the injected store");
     record_cook_force_with_lease_receipt_in_store(
         &seeded,
         run_id,
@@ -1458,10 +1451,6 @@ fn cook_write_siblings_persist_progress_and_delivery_evidence() {
     assert_eq!(supervision_events.len(), 2);
     assert_eq!(supervision_events[0]["kind"], "budget_breached");
     assert_eq!(supervision_events[1]["kind"], "stop_executed");
-    assert_eq!(
-        persisted.metadata["cook_recovery_checkpoint"]["phase"],
-        "verification_pending"
-    );
     assert_eq!(
         persisted.metadata["cook_delivery"]["artifacts"]["force_with_lease"]["remote_sha"],
         "abc123"
@@ -1935,7 +1924,7 @@ fn rooted_applied_promotion() -> Value {
 }
 
 #[test]
-fn run_outcome_siblings_record_placement_acceptance_and_dependency_invalidation() {
+fn run_outcome_siblings_record_placement_and_acceptance() {
     // The acceptance verifier registry is process-global trust material and
     // is installed through its own serializing guard.
     let seeded_context = homeboy_core::test_support::HermeticTestContext::new();
@@ -1985,12 +1974,6 @@ fn run_outcome_siblings_record_placement_acceptance_and_dependency_invalidation(
             &json!({ "reason": "rooted-controller-failure" }),
         )
         .expect("seed a controller failure");
-        record_cook_finalization_in_store(
-            lifecycle_store,
-            run_id,
-            json!({ "status": "published", "pr": 1 }),
-        )
-        .expect("seed a finalization");
         record_promotion_in_store(lifecycle_store, run_id, rooted_applied_promotion())
             .expect("seed an applied promotion");
         lifecycle_store
@@ -2061,17 +2044,6 @@ fn run_outcome_siblings_record_placement_acceptance_and_dependency_invalidation(
 
     clear_cook_controller_failure_in_store(&seeded, run_id)
         .expect("clear the controller failure in the injected store");
-    let invalidated = invalidate_cook_finalization_for_dependency_in_store(
-        &seeded,
-        run_id,
-        "dependency-sha",
-        "homeboy agent-task recover",
-    )
-    .expect("re-arm the finalization in the injected store");
-    assert_eq!(
-        invalidated.metadata["cook_delivery"]["artifacts"]["promotion"]["status"],
-        "verification_pending"
-    );
 
     // The positive: every outcome is durable in the store that was handed in.
     let persisted = seeded
@@ -2101,16 +2073,6 @@ fn run_outcome_siblings_record_placement_acceptance_and_dependency_invalidation(
     assert_eq!(acceptance.actor.as_deref(), Some("rooted-reviewer"));
     assert_eq!(acceptance.signature.as_deref(), Some("rooted-signature"));
     assert!(persisted.metadata.get("cook_controller_failure").is_none());
-    assert!(persisted.metadata["cook_delivery"]["artifacts"]["finalization"].is_null());
-    assert_eq!(
-        persisted.metadata["cook_delivery"]["artifacts"]["source_checkpoint"]
-            ["dependency_revision"],
-        "dependency-sha"
-    );
-    assert_eq!(
-        persisted.metadata["cook_delivery"]["artifacts"]["promotion"]["status"],
-        "verification_pending"
-    );
 
     assert!(
         !normalize_missing_execution_placement_decision_in_store(&seeded, run_id, &decision)

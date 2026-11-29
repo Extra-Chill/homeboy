@@ -118,5 +118,6 @@ fn finish(
         started_at: date.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         homeboy_version: crate::build_identity::current().version,
         usage,
+        blocking_reason: None,
     });
 }

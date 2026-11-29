@@ -136,14 +136,12 @@ pub(crate) enum LocalOwnerLiveness {
 pub enum AgentTaskRecordHealthReason {
     MissingMetadata,
     MalformedMetadata,
-    FixtureRunnerProvenance,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentTaskRecordHealthItem {
     pub run_id: String,
     pub reason: AgentTaskRecordHealthReason,
-    pub quarantined: bool,
     pub remediation: String,
 }
 
@@ -152,8 +150,6 @@ pub struct AgentTaskRecordHealthSummary {
     pub schema: String,
     pub healthy: usize,
     pub malformed: usize,
-    pub fixture: usize,
-    pub quarantined: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub samples: Vec<AgentTaskRecordHealthItem>,
 }

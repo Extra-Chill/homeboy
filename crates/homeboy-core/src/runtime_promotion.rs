@@ -1138,6 +1138,7 @@ fn pin_cook_generation_with_deadline(
         let started = Instant::now();
         let deadline = timeout.map(|timeout| started + timeout);
         let mut last_progress: Option<Instant> = None;
+        let mut wait_span = None;
         loop {
             if is_cancelled() {
                 return Err(pin_admission_cancelled(started.elapsed()));
@@ -1167,11 +1168,19 @@ fn pin_cook_generation_with_deadline(
                         });
                         last_progress = Some(Instant::now());
                     }
-                    let Some((deadline, timeout)) = deadline.zip(timeout) else {
+                    let remaining =
+                        deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+                    if remaining != Some(Duration::ZERO) {
+                        wait_span.get_or_insert_with(|| {
+                            homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+                                .into_guard("admit.runtime.wait")
+                                .with_blocking_reason("lease")
+                        });
+                    }
+                    let Some((remaining, timeout)) = remaining.zip(timeout) else {
                         std::thread::sleep(COMPATIBLE_WAIT_POLL);
                         continue;
                     };
-                    let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
                         return Err(pin_admission_wait_timeout(
                             &owner,

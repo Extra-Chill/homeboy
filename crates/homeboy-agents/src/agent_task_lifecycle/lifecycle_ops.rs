@@ -2571,9 +2571,7 @@ where
             // pre-execution admission failure when the waiter wakes up.
             // Bounded: this run's own just-committed row, not history (#14962).
             if let Ok(cancelled) = lifecycle_store.read_record_bounded(&run_id) {
-                if cancelled.state() == RunExecutionState::Cancelled
-                    || cancelled.metadata["controller_admission_cancellation_requested"] == true
-                {
+                if cancelled.state() == RunExecutionState::Cancelled {
                     return Ok(cancelled);
                 }
             }
@@ -6455,92 +6453,6 @@ impl CookAttemptRegistration {
         lifecycle_store.project_terminal_record_after_unlock(&self.run_id)?;
         Ok(self.index)
     }
-}
-
-pub fn record_cook_recovery_checkpoint_in_store(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    run_id: &str,
-    phase: &str,
-    next_command: &str,
-) -> Result<AgentTaskRunRecord> {
-    let run_id = sanitize_run_id(run_id);
-    let checkpoint = json!({
-        "schema": "homeboy/agent-task-cook-recovery-checkpoint/v1",
-        "phase": phase,
-        "next_command": next_command,
-    });
-    let record = lifecycle_store.mutate_record(&run_id, |record| {
-        if record.metadata.get("cook_recovery_checkpoint") == Some(&checkpoint) {
-            return false;
-        }
-        record.updated_at = Some(now_timestamp());
-        record
-            .ensure_metadata_object()
-            .insert("cook_recovery_checkpoint".to_string(), checkpoint.clone());
-        true
-    })?;
-    match record {
-        Some(record) => Ok(record),
-        None => lifecycle_store.read_record(&run_id),
-    }
-}
-
-/// Re-arm a finalized candidate inside an explicitly rooted store.
-///
-/// This is the invalidating half of [`record_cook_finalization_in_store`], and
-/// it has to erase from the same root that recorded. Its idempotence guard reads the checkpoint it is
-/// about to write, so an ambient reach would decide "already re-armed" from
-/// another home's evidence and leave this store's finalization standing — the
-/// exact state that lets a stale review be published as if its gates had been
-/// rerun.
-///
-/// The unchanged-record fallback read follows the injected store too, so the
-/// record handed back to the caller is always the one this call operated on.
-pub fn invalidate_cook_finalization_for_dependency_in_store(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    run_id: &str,
-    dependency_revision: &str,
-    next_command: &str,
-) -> Result<AgentTaskRunRecord> {
-    record_cook_delivery(lifecycle_store, run_id, |record, draft| {
-        let artifacts = &mut draft.artifacts;
-        // Retrying the same invalidation after an interrupted coordinator must
-        // preserve the original review evidence and leave its timestamp stable.
-        if artifacts.finalization.is_none()
-            && artifacts
-                .source_checkpoint
-                .as_ref()
-                .is_some_and(|checkpoint| {
-                    checkpoint["phase"] == "verification_pending"
-                        && checkpoint["dependency_revision"] == dependency_revision
-                })
-        {
-            return None;
-        }
-        let prior = artifacts.finalization.take();
-        let original_prior = artifacts
-            .source_checkpoint
-            .as_ref()
-            .and_then(|checkpoint| checkpoint.get("prior_finalization"))
-            .cloned()
-            .unwrap_or_else(|| prior.clone().unwrap_or(Value::Null));
-        let Some(promotion) = artifacts.promotion.as_mut() else {
-            // A terminal child can have no promotion only when it was never a
-            // review-ready Cook; retain an inspectable invalidation marker.
-            record.ensure_metadata_object().insert("dependency_rebase".to_string(), json!({ "revision": dependency_revision, "next_command": next_command, "prior_finalization": original_prior }));
-            return Some(CookDeliveryCommit::FollowDelivery);
-        };
-        promotion["status"] = json!("verification_pending");
-        promotion["dependency_revision"] = json!(dependency_revision);
-        artifacts.source_checkpoint = Some(json!({
-            "schema": "homeboy/agent-task-cook-recovery-checkpoint/v1",
-            "phase": "verification_pending",
-            "next_command": next_command,
-            "dependency_revision": dependency_revision,
-            "prior_finalization": original_prior,
-        }));
-        Some(CookDeliveryCommit::FollowDelivery)
-    })
 }
 
 pub fn cook_index(cook_id: &str) -> Result<AgentTaskCookIndex> {

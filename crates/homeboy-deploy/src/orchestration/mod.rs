@@ -429,7 +429,7 @@ pub(super) fn prepare_components(
         warn_non_default_branch(&local_build_components, config)?;
     }
 
-    // Check and dry-run modes return early without building or deploying
+    // Check and plan-only dry runs return early without building or deploying.
     if config.check {
         let mut result = run_check_mode(CheckModeInput {
             data_root,
@@ -3051,6 +3051,134 @@ mod tests {
             "deploy gate must not fall back to the stale plain tag: {}",
             err.message
         );
+    }
+
+    #[test]
+    fn outdated_dry_run_reports_build_then_cache_timing() {
+        // The exact-ref checkout and cache must not see another test's Homeboy roots.
+        const CHILD: &str = "HOMEBOY_DEPLOY_TIMING_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            use homeboy_core::test_support::{HermeticTestContext, TestBinary};
+            let output = HermeticTestContext::new()
+                .command(TestBinary::CurrentTest)
+                .args([
+                    "--exact",
+                    "orchestration::tests::outdated_dry_run_reports_build_then_cache_timing",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .expect("run isolated dry-run fixture");
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        with_isolated_home(|_| {
+            let extension = homeboy_core::paths::extension("timing-fixture").unwrap();
+            std::fs::create_dir_all(&extension).unwrap();
+            std::fs::write(
+                extension.join("timing-fixture.json"),
+                r#"{
+                "name":"Timing fixture", "version":"1.0.0",
+                "build":{"cache":{"recipe":"timing-fixture"}}
+            }"#,
+            )
+            .unwrap();
+            std::fs::write(
+                extension.join(".source-requested-ref"),
+                format!("v{}", homeboy_product_identity::product_version()),
+            )
+            .unwrap();
+
+            let source = TempDir::new().unwrap();
+            let target = TempDir::new().unwrap();
+            let root = source.path();
+            std::fs::write(root.join(".gitignore"), "build/\n").unwrap();
+            std::fs::write(root.join("version.txt"), "1.0.0\n").unwrap();
+            std::fs::write(root.join("homeboy.json"), serde_json::json!({
+                "id": "fixture",
+                "remote_path": "plugins/fixture",
+                "build_artifact": "build/fixture.bin",
+                "extensions": {"timing-fixture": {}},
+                "version_targets": [{"file": "version.txt", "pattern": "(1\\.0\\.0)"}],
+                "scripts": {"build": ["sleep 0.1 && mkdir -p build && echo payload > build/fixture.bin"]}
+            }).to_string()).unwrap();
+            run_git(root, &["init", "-q"]);
+            run_git(root, &["config", "user.email", "test@example.com"]);
+            run_git(root, &["config", "user.name", "Test"]);
+            run_git(root, &["add", "."]);
+            run_git(root, &["commit", "-qm", "fixture"]);
+            run_git(root, &["branch", "build-source"]);
+            // Both runs use a fresh detached tree, so the second can only
+            // obtain the package from the content-keyed cache.
+            run_git(root, &["commit", "--allow-empty", "-qm", "advance HEAD"]);
+            let project = project_with_component_dirs(&[("fixture", root)]);
+            let base_path = target.path().to_string_lossy();
+            let ctx = RemoteProjectContext {
+                project: project.clone(),
+                server_id: "fixture".into(),
+                server: homeboy_core::server::Server {
+                    id: "fixture".into(),
+                    aliases: Vec::new(),
+                    host: "localhost".into(),
+                    user: "test".into(),
+                    port: 22,
+                    identity_file: None,
+                    kind: None,
+                    auth: None,
+                    env: HashMap::new(),
+                    runner: None,
+                },
+                client: crate::test_support::local_client(),
+                base_path: Some(base_path.to_string()),
+            };
+            let config = DeployConfig {
+                outdated: true,
+                dry_run: true,
+                requested_ref: Some("build-source".into()),
+                skip_deps_hydration: true,
+                no_pull: true,
+                ..Default::default()
+            };
+            let data_root = homeboy_core::paths::homeboy_data().unwrap();
+            for expected in ["build.built", "build.cache"] {
+                let deployment = prepare_components(
+                    &data_root,
+                    &config,
+                    &project,
+                    &ctx,
+                    &base_path,
+                    &mut crate::preparation::DeploymentArtifactStore::default(),
+                    None,
+                )
+                .expect("prepare dry run");
+                let PreparedDeployment::Complete(result) = deployment else {
+                    panic!("dry run must not apply");
+                };
+                assert_eq!(result.results.len(), 1, "{:?}", result.results);
+                let report = result.results[0]
+                    .phase_timings
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("missing timings: {:?}", result.results[0]));
+                let build_spans: Vec<_> = report
+                    .spans
+                    .iter()
+                    .filter(|span| span.id.starts_with("build."))
+                    .collect();
+                assert_eq!(build_spans.len(), 1, "{report:?}");
+                assert_eq!(build_spans[0].id, expected);
+                let duration = build_spans[0].duration_ms.unwrap();
+                assert!(duration > 0.0);
+                if expected == "build.built" {
+                    assert!(duration >= 100.0, "fresh build took {duration} ms");
+                }
+            }
+            assert!(!target.path().join("plugins/fixture").exists());
+        });
     }
 
     #[test]

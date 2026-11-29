@@ -195,8 +195,7 @@ pub struct AgentTaskDiscoveryReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<usize>,
     pub runs: Vec<AgentTaskDiscoveryRun>,
-    /// Bounded health evidence for malformed, legacy, conflicting, or
-    /// lifecycle-quarantined rows in the returned page.
+    /// Bounded health evidence for missing or invalid lifecycle records in the returned page.
     pub record_health: agent_task_lifecycle::AgentTaskRecordHealthSummary,
     /// Health for the records read: the indexed active set for active discovery,
     /// the pages walked for latest discovery, otherwise the bounded registry.
@@ -480,7 +479,7 @@ fn read_discovery_record_page(
     let (records, physical_count, physical_truncated, next) =
         if filter == AgentTaskDiscoveryFilter::Active {
             let (records, health) = store.read_active_records()?;
-            let physical_count = health.healthy + health.malformed + health.fixture;
+            let physical_count = health.healthy + health.malformed;
             active_health = Some(health);
             let records = records
                 .into_iter()

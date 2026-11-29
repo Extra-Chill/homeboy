@@ -198,6 +198,11 @@ impl Commands {
             Commands::Workload(args) => {
                 return CommandPortabilityContract::lab_optional(args.lab_contract())
             }
+            // Workspace-less: these act on the runner's installed extension,
+            // so the invocation cwd is neither snapshotted nor uploaded.
+            Commands::Extension(args) if args.acts_on_installed_extension() => {
+                LabCommandContract::runner_resident(args.update_command_label())
+            }
             Commands::Extension(args) if args.is_update_command() => {
                 LabCommandContract::explicit_runner_simple(args.update_command_label())
             }

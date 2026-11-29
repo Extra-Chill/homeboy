@@ -320,6 +320,13 @@ pub(super) fn compact_control_plane_status(value: Value) -> Value {
         "terminal_outcome": bounded_control_plane_value(value.get("terminal_outcome").unwrap_or(&Value::Null)),
         "recoverable": value.get("recoverable"),
     });
+    let telemetry_key = homeboy_lab_contract::LAB_HOST_TELEMETRY_KEY;
+    if let Some(telemetry) = value
+        .get(telemetry_key)
+        .filter(|sample| serialized_len(sample) <= 2048)
+    {
+        compact[telemetry_key] = telemetry.clone();
+    }
     // The bound model the run executes with (or its latest executor recorded)
     // belongs next to the state, so operators plan rotations on facts (#15854).
     if let Some(provider) = value.get("provider").filter(|provider| !provider.is_null()) {
@@ -444,6 +451,7 @@ pub(super) fn enforce_control_plane_status_budget(mut value: Value) -> Value {
     for field in [
         "lab_snapshot_failure",
         "lab_staging_diagnostic",
+        homeboy_lab_contract::LAB_HOST_TELEMETRY_KEY,
         "publication",
         "candidate",
         "gates",

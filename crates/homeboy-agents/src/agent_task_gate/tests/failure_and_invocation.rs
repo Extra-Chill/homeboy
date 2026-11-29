@@ -1393,88 +1393,26 @@ fn gate_inherits_shared_cargo_target_from_component_metadata() {
 }
 
 #[test]
-fn isolated_cargo_targets_report_warm_cache_hits_and_distinct_allocations() {
+fn cook_cargo_gates_skip_fmt_and_reuse_check_without_seeding() {
     homeboy_core::test_support::with_isolated_home(|_| {
-        configure_fixture_cargo_capacity();
-        let temp = tempfile::tempdir().expect("gate fixture");
-        let store = homeboy_core::observation::ObservationStore::open_initialized().unwrap();
-        let run_id = store
-            .start_run(homeboy_core::observation::NewRunRecord::builder("agent-task").build())
-            .unwrap()
-            .id;
-        let _timing = homeboy_core::observation::phase_context::for_run(&store, &run_id);
-        let mut policy = AgentTaskGateEnvironmentPolicy::default();
-        policy.shared_cargo_target = Some(true);
-        policy
-            .variables
-            .insert("CARGO_TARGET_DIR".to_string(), String::new());
-
-        let first = run_gate_command_with_policy_and_runtime_tmpdir_and_environment(
-            temp.path(),
-            1,
-            "printf artifact > \"$CARGO_TARGET_DIR/artifact\"",
-            AgentTaskGateVisibility::Visible,
-            AgentTaskGateRevealPolicy::FullEvidence,
-            None,
-            &policy,
-            &[],
-        )
-        .expect("first managed gate");
-        let first = first
-            .environment
-            .cargo_target
-            .expect("first target evidence");
-        assert_eq!(first.state.as_deref(), Some("empty"));
-        assert!(first.acquire_ms.is_some());
-        assert!(first.seed_ms.is_some());
-        assert!(first.growth_bytes.is_some());
-        assert_eq!(first.bytes_before, Some(0));
-        assert!(first.bytes_after.expect("target bytes") > 0);
-
-        let second = run_gate_command_with_policy_and_runtime_tmpdir_and_environment(
-            temp.path(),
-            2,
-            "printf artifact > \"$CARGO_TARGET_DIR/artifact\"",
-            AgentTaskGateVisibility::Visible,
-            AgentTaskGateRevealPolicy::FullEvidence,
-            None,
-            &policy,
-            &[],
-        )
-        .expect("reused managed gate");
-        let second = second
-            .environment
-            .cargo_target
-            .expect("second target evidence");
-        assert_eq!(second.state.as_deref(), Some("seeded"));
-        assert!(second.seed_bytes.unwrap() > 0);
-        assert_ne!(first.identity, second.identity);
-        assert_ne!(first.path, second.path);
-        let spans = store.phase_spans(&run_id).unwrap();
-        for (phase, count) in [
-            ("gate.printf-artifact-cargo-target-dir-artifac", 2),
-            ("publish.gate_cargo_target", 2),
-        ] {
-            assert_eq!(
-                spans.spans.iter().filter(|span| span.id == phase).count(),
-                count
-            );
-        }
-    });
-}
-
-#[test]
-fn agent_task_gate_candidate_target_is_fresh_and_cross_candidate_rebuilds() {
-    homeboy_core::test_support::with_isolated_home(|_| {
-        configure_fixture_cargo_capacity();
-        let temp = tempfile::tempdir().unwrap();
-        let modified = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        let mut reports = Vec::new();
-        for index in 1..=3 {
-            // B overwrites the same physical source path used by gate 2.
-            let cwd = temp.path().join(format!("gate-{}", index.min(2)));
-            fs::create_dir_all(cwd.join("src")).unwrap();
-            for (name, content) in [
+        verdict::with_data_root(None, || {
+            configure_fixture_cargo_capacity();
+            let temp = tempfile::tempdir().unwrap();
+            let modified = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+            let mut reports = Vec::new();
+            let observations =
+                homeboy_core::observation::ObservationStore::open_initialized().unwrap();
+            let run = observations
+                .start_run(homeboy_core::observation::NewRunRecord::builder("agent-task").build())
+                .unwrap();
+            let _scope = homeboy_core::observation::phase_context::for_run(&observations, &run.id);
+            let mut policy = AgentTaskGateEnvironmentPolicy::default();
+            policy.shared_cargo_target = Some(true);
+            for index in 1..=3 {
+                // B overwrites the same physical source path used by gate 2.
+                let cwd = temp.path().join(format!("gate-{}", index.min(2)));
+                fs::create_dir_all(cwd.join("src")).unwrap();
+                for (name, content) in [
                     ("Cargo.toml", "[package]\nname = \"candidate-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
                     ("src/lib.rs", "pub fn candidate() {}\n"),
                 ] {
@@ -1482,78 +1420,82 @@ fn agent_task_gate_candidate_target_is_fresh_and_cross_candidate_rebuilds() {
                     fs::write(&path, content).unwrap();
                     fs::File::open(path).unwrap().set_modified(modified).unwrap();
                 }
-            // Fresh Git roots retain the same repository cache identity.
-            std::process::Command::new("git")
-                .arg("init")
-                .arg(&cwd)
-                .output()
-                .unwrap();
-            std::process::Command::new("git")
-                .args([
-                    "-C",
-                    cwd.to_str().unwrap(),
-                    "remote",
-                    "add",
-                    "origin",
-                    "https://example.invalid/candidate",
-                ])
-                .output()
-                .unwrap();
-            fs::write(cwd.join(".gitignore"), "target/\n").unwrap();
-            fs::write(cwd.join("Cargo.lock"), "# fixture lock\nversion = 4\n\n[[package]]\nname = \"candidate-fixture\"\nversion = \"0.1.0\"\n").unwrap();
-            for args in [
-                vec!["add", "."],
-                vec![
-                    "-c",
-                    "user.name=Fixture",
-                    "-c",
-                    "user.email=fixture@example.invalid",
-                    "commit",
-                    "-m",
-                    "fixture",
-                ],
-            ] {
-                if index == 3 {
-                    continue;
-                }
-                assert!(Command::new("git")
-                    .args(args)
-                    .current_dir(&cwd)
+                // Fresh Git roots retain the same repository cache identity.
+                std::process::Command::new("git")
+                    .arg("init")
+                    .arg(&cwd)
                     .output()
-                    .unwrap()
-                    .status
-                    .success());
-            }
-            if index == 3 {
-                let source = cwd.join("src/lib.rs");
-                fs::write(&source, "compile_error!(\"candidate B must compile\");\n").unwrap();
-                fs::File::open(source)
-                    .unwrap()
-                    .set_modified(modified - Duration::from_secs(86400))
                     .unwrap();
-            }
-            if index == 2 {
-                // The pre-reuse behavior: seed a fresh target and invalidate
-                // workspace sources. Compare the exact same Cargo workload.
-                let original_lock = fs::read(cwd.join("Cargo.lock")).unwrap();
-                let baseline = homeboy_core::cleanup::acquire_managed_cargo_target(
-                    "agent-task-gate",
-                    &cwd,
-                    None,
-                )
-                .unwrap();
-                baseline.stamp_isolated_sources(&cwd).unwrap();
-                let before = baseline.size_bytes().unwrap();
-                let mut policy = AgentTaskGateEnvironmentPolicy::default();
-                policy.shared_cargo_target = Some(false);
-                policy.variables.insert(
-                    "CARGO_TARGET_DIR".into(),
-                    baseline.target_dir().display().to_string(),
-                );
+                std::process::Command::new("git")
+                    .args([
+                        "-C",
+                        cwd.to_str().unwrap(),
+                        "remote",
+                        "add",
+                        "origin",
+                        "https://example.invalid/candidate",
+                    ])
+                    .output()
+                    .unwrap();
+                fs::write(cwd.join(".gitignore"), "target/\n").unwrap();
+                fs::write(cwd.join("Cargo.lock"), "# fixture lock\nversion = 4\n\n[[package]]\nname = \"candidate-fixture\"\nversion = \"0.1.0\"\n").unwrap();
+                for args in [
+                    vec!["add", "."],
+                    vec![
+                        "-c",
+                        "user.name=Fixture",
+                        "-c",
+                        "user.email=fixture@example.invalid",
+                        "commit",
+                        "-m",
+                        "fixture",
+                    ],
+                ] {
+                    if index == 3 {
+                        continue;
+                    }
+                    assert!(Command::new("git")
+                        .args(args)
+                        .env("GIT_AUTHOR_DATE", "2000-01-01T00:00:00Z")
+                        .env("GIT_COMMITTER_DATE", "2000-01-01T00:00:00Z")
+                        .current_dir(&cwd)
+                        .output()
+                        .unwrap()
+                        .status
+                        .success());
+                }
+                if index == 3 {
+                    let source = cwd.join("src/lib.rs");
+                    fs::write(&source, "compile_error!(\"candidate B must compile\");\n").unwrap();
+                    fs::File::open(source)
+                        .unwrap()
+                        .set_modified(modified - Duration::from_secs(86400))
+                        .unwrap();
+                }
+                if index == 1 {
+                    let fmt = run_gate_command_with_policy_and_runtime_tmpdir_and_environment(
+                        &cwd,
+                        10,
+                        "set -e\ncargo fmt --all -- --check",
+                        AgentTaskGateVisibility::Visible,
+                        AgentTaskGateRevealPolicy::FullEvidence,
+                        None,
+                        &policy,
+                        &[],
+                    )
+                    .unwrap();
+                    assert_eq!(fmt.exit_code, 0, "{}", fmt.stderr);
+                    assert!(fmt.environment.cargo_target.is_none());
+                    assert!(observations
+                        .phase_spans(&run.id)
+                        .unwrap()
+                        .span("cargo_target.seed")
+                        .is_none());
+                }
                 let report = run_gate_command_with_policy_and_runtime_tmpdir_and_environment(
                     &cwd,
-                    20,
-                    "cargo check --verbose",
+                    index,
+                    "cargo check --workspace --all-targets --locked --verbose",
                     AgentTaskGateVisibility::Visible,
                     AgentTaskGateRevealPolicy::FullEvidence,
                     None,
@@ -1561,49 +1503,50 @@ fn agent_task_gate_candidate_target_is_fresh_and_cross_candidate_rebuilds() {
                     &[],
                 )
                 .unwrap();
-                assert_eq!(report.exit_code, 0);
-                assert!(report.stderr.contains("Checking candidate-fixture"));
-                fs::write(cwd.join("Cargo.lock"), original_lock).unwrap();
-                eprintln!(
-                    "isolated second gate: growth_bytes={}, {:?}",
-                    baseline.size_bytes().unwrap().saturating_sub(before),
-                    report.environment.resources
+                assert_eq!(
+                    report.exit_code,
+                    if index == 3 { 101 } else { 0 },
+                    "{}",
+                    report.stderr
                 );
+                eprintln!(
+                    "candidate gate {index}: {:?}, {:?}",
+                    report.environment.resources, report.environment.cargo_target
+                );
+                reports.push(report);
             }
-            let mut policy = AgentTaskGateEnvironmentPolicy::default();
-            policy.shared_cargo_target = Some(true);
-            let report = run_gate_command_with_policy_and_runtime_tmpdir_and_environment(
-                &cwd,
-                index,
-                "cargo check --verbose",
-                AgentTaskGateVisibility::Visible,
-                AgentTaskGateRevealPolicy::FullEvidence,
-                None,
-                &policy,
-                &[],
-            )
-            .unwrap();
-            assert_eq!(
-                report.exit_code,
-                if index == 3 { 101 } else { 0 },
+            assert!(reports[0].stderr.contains("Checking candidate-fixture"));
+            assert!(
+                reports[1].stderr.contains("Fresh candidate-fixture"),
                 "{}",
-                report.stderr
+                reports[1].stderr
             );
-            eprintln!(
-                "candidate gate {index}: {:?}, {:?}",
-                report.environment.resources, report.environment.cargo_target
+            assert!(
+                !reports[1].stderr.contains("Running `"),
+                "{}",
+                reports[1].stderr
             );
-            reports.push(report);
-        }
-        assert!(reports[0].stderr.contains("Checking candidate-fixture"));
-        assert!(reports[1].stderr.contains("Fresh candidate-fixture"));
-        let first = reports[0].environment.cargo_target.as_ref().unwrap();
-        let second = reports[1].environment.cargo_target.as_ref().unwrap();
-        assert_eq!(first.path, second.path);
-        assert!(second.growth_bytes.unwrap() < 4096);
-        let third = reports[2].environment.cargo_target.as_ref().unwrap();
-        assert_ne!(second.path, third.path);
-        assert!(reports[2].stderr.contains("candidate B must compile"));
+            let first = reports[0].environment.cargo_target.as_ref().unwrap();
+            let second = reports[1].environment.cargo_target.as_ref().unwrap();
+            assert_eq!(first.path, second.path);
+            assert!(second.growth_bytes.unwrap() < 4096);
+            let third = reports[2].environment.cargo_target.as_ref().unwrap();
+            assert_eq!(second.path, third.path);
+            assert_eq!(first.state.as_deref(), Some("empty"));
+            assert_eq!(second.state.as_deref(), Some("reused"));
+            assert!(reports.iter().all(|report| report
+                .environment
+                .cargo_target
+                .as_ref()
+                .unwrap()
+                .seed_bytes
+                == Some(0)));
+            let spans = observations.phase_spans(&run.id).unwrap();
+            let span = spans.span("cargo_target.seed").unwrap();
+            assert!(span.duration_ms.is_some());
+            assert_eq!(span.usage.as_ref().unwrap().io_write_bytes, Some(0));
+            assert!(reports[2].stderr.contains("candidate B must compile"));
+        })
     });
 }
 
