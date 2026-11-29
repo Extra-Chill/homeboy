@@ -128,6 +128,12 @@ pub trait ControllerJobDriver: Send + Sync {
         None
     }
 
+    /// The run that owns this job's timing and the distinct run it waits for.
+    /// By default the linked run owns the job, not a separate parent timeline.
+    fn phase_run_ids(&self, request: &Value) -> (Option<String>, Option<String>) {
+        (self.linked_durable_run_id(request), None)
+    }
+
     /// Whether this request intentionally targets a linked durable run that
     /// may already be terminal (an operator recovery/regate step). Such a
     /// run's terminal state is not evidence that this job's work finished, so

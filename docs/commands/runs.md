@@ -260,6 +260,15 @@ Selection and comparison share the recent `--last` window (default 100, maximum
 1000). If no baseline qualifies, the verdict is `insufficient_samples`.
 The query is read-only and skips malformed rows with a status log.
 
+Phase percentiles remain inclusive. Self time excludes the part of a linked
+wait covered by child spans selected in the same cohort, including Cook
+attempts linked to the child mission. That interval is excluded from enclosing
+parent phases too, so it cannot reappear as controller overhead. Time before
+and after the child, or not covered by selected child spans, remains attributable
+to the parent. Omit `--kind` when using a version filter to compare workflow and
+agent-task runs together; a child excluded by the cohort filter does not reduce
+parent self time.
+
 For a quiet daily check, save this as `regression-check.json`, replace the
 transport and route with an installed transport's destination, then register
 it with `homeboy workflow run regression-check.json`:

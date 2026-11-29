@@ -153,6 +153,7 @@ fn record_seed_span(
             ..Default::default()
         }),
         blocking_reason: None,
+        child_run_id: None,
     };
     store.record_phase_spans(
         run_id,
