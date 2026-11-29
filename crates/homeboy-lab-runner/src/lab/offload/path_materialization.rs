@@ -76,7 +76,7 @@ fn setting_input_extra_workspaces(
         )
     }) {
         for rig_id in &workload.rig_ids {
-            let Some(spec) = load_primary_rig_spec(primary_source_path, rig_id)? else {
+            let Some(spec) = load_selected_rig_spec(primary_source_path, rig_id)? else {
                 continue;
             };
             if let Some(bench) = spec.bench.as_ref() {
@@ -102,24 +102,18 @@ fn setting_input_extra_workspaces(
     )
 }
 
-pub(super) fn load_primary_rig_spec(
+pub(super) fn load_selected_rig_spec(
     primary_source_path: &Path,
     rig_id: &str,
 ) -> Result<Option<homeboy_rig::RigSpec>> {
-    if !primary_source_path.join("rig.json").is_file() && !primary_source_path.join("rigs").is_dir()
-    {
+    let config_root = homeboy_core::paths::homeboy()?;
+    if homeboy_rig::install::selected_source_metadata(&config_root, rig_id)?.is_some() {
+        return homeboy_rig::load(&config_root, rig_id).map(Some);
+    }
+    if !rig_materialization::primary_source_has_rig(primary_source_path, rig_id)? {
         return Ok(None);
     }
-    let Some(discovered) = homeboy_rig::discover_rigs(primary_source_path)?
-        .into_iter()
-        .find(|candidate| candidate.id == rig_id)
-    else {
-        return Ok(None);
-    };
-    Ok(Some(homeboy_rig::load_local_source(
-        &discovered.rig_path.to_string_lossy(),
-        Some(discovered.id.as_str()),
-    )?))
+    homeboy_rig::load_local_source(&primary_source_path.to_string_lossy(), Some(rig_id)).map(Some)
 }
 
 #[cfg(test)]

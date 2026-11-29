@@ -654,6 +654,7 @@ fn install(
                     description: rig.description,
                     path: rig.path.to_string_lossy().to_string(),
                     spec_path: rig.spec_path.to_string_lossy().to_string(),
+                    spec_sha256: rig.spec_sha256,
                     source_revision: rig.source_revision,
                 })
                 .collect(),

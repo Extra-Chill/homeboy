@@ -230,12 +230,16 @@ pub(super) fn sync_lab_offload_rigs(
         return Ok(Vec::new());
     }
 
-    let primary_rig_ids = primary_source_rig_ids(primary.local_path)?;
+    let config_root = rig_registry_config_root()?;
     let mut synced_rigs = Vec::new();
     for rig_id in &rig_ids {
-        let (source, source_kind, package_source, workload_hashes, source_snapshot) =
-            if should_use_primary_rig_source(&primary_rig_ids, rig_id) {
-                (
+        let metadata = homeboy_rig::install::selected_source_metadata(&config_root, rig_id)?;
+        let mut expected_spec = None;
+        let (source, source_kind, package_source, workload_hashes, source_snapshot) = if metadata
+            .is_none()
+            && primary_source_has_rig(Path::new(primary.local_path), rig_id)?
+        {
+            (
                     primary.remote_path.to_string(),
                     LabOffloadRigSyncSource::PrimarySnapshot,
                     LabOffloadRigPackageSource {
@@ -270,8 +274,8 @@ pub(super) fn sync_lab_offload_rigs(
                     },
                     primary.source_snapshot.clone(),
                 )
-            } else {
-                let metadata = homeboy_rig::read_source_metadata(rig_id).ok_or_else(|| {
+        } else {
+            let metadata = metadata.ok_or_else(|| {
                     Error::validation_invalid_argument(
                         "rig",
                         format!(
@@ -284,87 +288,101 @@ pub(super) fn sync_lab_offload_rigs(
                         ]),
                     )
                 })?;
-                let resolved_source = resolve_installed_rig_source(
-                    rig_id,
-                    metadata.source_root.as_deref(),
-                    &metadata.package_path,
-                    primary.local_path,
-                )?;
-                validate_installed_rig_source(
-                    rig_id,
-                    &resolved_source.source_root,
-                    &resolved_source.package_path,
-                )?;
-                let synced = sync_workspace(
-                    runner_id,
-                    RunnerWorkspaceSyncOptions {
-                        path: resolved_source.snapshot_root.clone(),
-                        mode: RunnerWorkspaceSyncMode::Snapshot,
-                        controller_routed_git: false,
-                        changed_since_base: None,
-                        git_fetch_refs: Vec::new(),
-                        snapshot_includes: Vec::new(),
-                        allow_dirty_lab_workspace: false,
-                        validation_dependency_ids: None,
-                        run_isolation_token: None,
-                    },
-                    &crate::WorkspaceControl::default(),
-                )?
-                .0;
-                let install_source = remote_package_path(
-                    rig_id,
-                    &resolved_source.snapshot_root,
-                    &resolved_source.package_path,
-                    &synced.remote_path,
-                )?;
-                let source_snapshot = homeboy_core::source_snapshot::collect_local(
-                    runner_id,
-                    Path::new(&synced.local_path),
-                    Some(&synced.remote_path),
-                    "lab_rig_source",
-                );
-                let package_source = LabOffloadRigPackageSource {
-                    source: metadata.source,
-                    source_root: resolved_source.source_root,
-                    package_path: resolved_source.package_path,
-                    install_source: install_source.clone(),
-                    rig_path: Some(metadata.rig_path),
-                    discovery_path: metadata.discovery_path,
-                    source_revision: metadata.source_revision.clone(),
-                    // Only what the snapshot actually reports. Falling back to
-                    // the install-time revision here would make the freshness
-                    // comparison below compare that revision with itself and
-                    // report `verified` for a source whose current revision
-                    // could not be read at all.
-                    current_source_revision: source_snapshot.git_sha.clone(),
-                    source_ref: source_snapshot
-                        .git_branch
-                        .clone()
-                        .or_else(|| metadata.source_ref.clone()),
-                    source_dirty: if source_snapshot.git_sha.is_some() {
-                        source_snapshot.dirty
-                    } else {
-                        metadata.source_dirty
-                    },
-                    linked: metadata.linked,
-                    materialized: metadata.materialized,
-                    freshness_verified: false,
-                    freshness_status: String::new(),
-                    freshness_message: None,
-                    refresh_command: None,
-                };
-                let package_source = with_lab_package_freshness(rig_id, package_source);
-                (
-                    install_source.clone(),
-                    LabOffloadRigSyncSource::InstalledMetadata,
-                    package_source,
-                    LabOffloadRigWorkloadHashes {
-                        source_snapshot_hash: source_snapshot.snapshot_hash.clone(),
-                        workspace_snapshot_identity: synced.snapshot_identity,
-                    },
-                    source_snapshot,
-                )
+            let resolved_source = resolve_installed_rig_source(
+                rig_id,
+                metadata.source_root.as_deref(),
+                &metadata.package_path,
+                primary.local_path,
+            )?;
+            validate_installed_rig_source(
+                rig_id,
+                &resolved_source.source_root,
+                &resolved_source.package_path,
+            )?;
+            let spec_path = rig_source_install::selected_spec_path(
+                rig_id,
+                &metadata,
+                &resolved_source,
+                primary.local_path,
+            )?;
+            let spec_digest = homeboy_rig::install::verify_selected_spec(
+                &config_root,
+                rig_id,
+                Path::new(&resolved_source.package_path),
+                &spec_path,
+                metadata.spec_sha256.as_deref(),
+            )?;
+            let synced = sync_workspace(
+                runner_id,
+                RunnerWorkspaceSyncOptions {
+                    path: resolved_source.snapshot_root.clone(),
+                    mode: RunnerWorkspaceSyncMode::Snapshot,
+                    controller_routed_git: false,
+                    changed_since_base: None,
+                    git_fetch_refs: Vec::new(),
+                    snapshot_includes: Vec::new(),
+                    allow_dirty_lab_workspace: false,
+                    validation_dependency_ids: None,
+                    run_isolation_token: None,
+                },
+                &crate::WorkspaceControl::default(),
+            )?
+            .0;
+            expected_spec = Some(spec_digest);
+            let install_source = remote_package_path(
+                rig_id,
+                &resolved_source.snapshot_root,
+                &resolved_source.package_path,
+                &synced.remote_path,
+            )?;
+            let source_snapshot = homeboy_core::source_snapshot::collect_local(
+                runner_id,
+                Path::new(&synced.local_path),
+                Some(&synced.remote_path),
+                "lab_rig_source",
+            );
+            let package_source = LabOffloadRigPackageSource {
+                source: metadata.source,
+                source_root: resolved_source.source_root,
+                package_path: resolved_source.package_path,
+                install_source: install_source.clone(),
+                rig_path: Some(metadata.rig_path),
+                discovery_path: metadata.discovery_path,
+                source_revision: metadata.source_revision.clone(),
+                // Only what the snapshot actually reports. Falling back to
+                // the install-time revision here would make the freshness
+                // comparison below compare that revision with itself and
+                // report `verified` for a source whose current revision
+                // could not be read at all.
+                current_source_revision: source_snapshot.git_sha.clone(),
+                source_ref: source_snapshot
+                    .git_branch
+                    .clone()
+                    .or_else(|| metadata.source_ref.clone()),
+                source_dirty: if source_snapshot.git_sha.is_some() {
+                    source_snapshot.dirty
+                } else {
+                    metadata.source_dirty
+                },
+                linked: metadata.linked,
+                materialized: metadata.materialized,
+                freshness_verified: false,
+                freshness_status: String::new(),
+                freshness_message: None,
+                refresh_command: None,
             };
+            let package_source = with_lab_package_freshness(rig_id, package_source);
+            (
+                install_source.clone(),
+                LabOffloadRigSyncSource::InstalledMetadata,
+                package_source,
+                LabOffloadRigWorkloadHashes {
+                    source_snapshot_hash: source_snapshot.snapshot_hash.clone(),
+                    workspace_snapshot_identity: synced.snapshot_identity,
+                },
+                source_snapshot,
+            )
+        };
 
         let removed_source = remove_runner_installed_rig_source(
             runner_id,
@@ -417,7 +435,11 @@ pub(super) fn sync_lab_offload_rigs(
             ));
         }
 
-        let remote_installed_path = installed_rig_path_from_stdout(&output.stdout, rig_id);
+        let remote_installed_path = rig_source_install::installed_rig_path_from_stdout(
+            &output.stdout,
+            rig_id,
+            expected_spec.as_deref(),
+        )?;
 
         synced_rigs.push(LabOffloadRigSync {
             rig_id: rig_id.clone(),
@@ -499,21 +521,6 @@ fn with_lab_package_freshness(
         }
     }
     package_source
-}
-
-fn installed_rig_path_from_stdout(stdout: &str, rig_id: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(stdout).ok()?;
-    value
-        .get("data")
-        .unwrap_or(&value)
-        .get("installed")?
-        .as_array()?
-        .iter()
-        .find(|installed| installed.get("id").and_then(|value| value.as_str()) == Some(rig_id))
-        .and_then(|installed| installed.get("path"))
-        .and_then(|path| path.as_str())
-        .filter(|path| !path.trim().is_empty())
-        .map(str::to_string)
 }
 
 pub(super) fn remap_rig_default_component_to_primary_snapshot(
@@ -647,22 +654,13 @@ fn rig_component_selector(args: &[String]) -> Option<String> {
         .cloned()
 }
 
-fn primary_source_rig_ids(primary_local_path: &str) -> Result<HashSet<String>> {
-    let path = Path::new(primary_local_path);
+pub(super) fn primary_source_has_rig(path: &Path, rig_id: &str) -> Result<bool> {
     if !path.join("rig.json").is_file() && !path.join("rigs").is_dir() {
-        return Ok(HashSet::new());
+        return Ok(false);
     }
     Ok(homeboy_rig::discover_rigs(path)?
-        .into_iter()
-        .map(|discovered| discovered.id)
-        .collect())
-}
-
-fn should_use_primary_rig_source(primary_rig_ids: &HashSet<String>, rig_id: &str) -> bool {
-    // A command may discover its rig from the installed config file, whose
-    // parent is only one directory inside the authoritative package. Prefer
-    // installed metadata when it exists so package siblings are snapshotted.
-    primary_rig_ids.contains(rig_id) && homeboy_rig::read_source_metadata(rig_id).is_none()
+        .iter()
+        .any(|discovered| discovered.id == rig_id))
 }
 
 fn is_bench_or_fuzz_rig_component_command(args: &[String]) -> bool {
@@ -1632,9 +1630,14 @@ mod tests {
             let worktree = home.path().join("declared-worktree");
             let rig_file = worktree.join("rigs/fixture-matrix/nested/rig.json");
             std::fs::create_dir_all(rig_file.parent().expect("rig parent")).expect("rig parent");
-            // Keep this package out of the primary-source branch so the test
-            // exercises installed relative metadata.
-            std::fs::write(&rig_file, r#"{"id":"unrelated-rig"}"#).expect("rig file");
+            std::fs::write(&rig_file, r#"{"id":"fixture-matrix"}"#).expect("rig file");
+            let install = homeboy_rig::install(
+                &test_config_root(),
+                rig_file.parent().unwrap().to_str().unwrap(),
+                Some("fixture-matrix"),
+                false,
+            )
+            .expect("install rig");
             let primary_rig = worktree.join("rigs/primary/rig.json");
             std::fs::create_dir_all(primary_rig.parent().expect("primary rig parent"))
                 .expect("primary rig parent");
@@ -1648,6 +1651,7 @@ mod tests {
                 package_path: "rigs/fixture-matrix/nested".to_string(),
                 rig_path: "rigs/fixture-matrix/nested/rig.json".to_string(),
                 discovery_path: Some("rigs/fixture-matrix/nested".to_string()),
+                spec_sha256: None,
                 source_revision: None,
                 source_ref: None,
                 source_dirty: false,
@@ -1666,8 +1670,13 @@ mod tests {
 
             let install_record = home.path().join("installed-source.txt");
             let command = home.path().join("fake-homeboy");
-            homeboy_test_support::write_executable(&command, "#!/bin/sh\ncase \"$1 $2\" in\n  'rig sources') printf '%s' '{\"data\":{\"report\":{\"sources\":[]}}}' ;;\n  'rig install') printf '%s' \"$3\" > \"$HOMEBOY_TEST_INSTALL_SOURCE\"; printf '%s' '{\"data\":{\"installed\":[{\"id\":\"fixture-matrix\",\"path\":\"/runner/rigs/fixture-matrix\"}]}}' ;;\nesac\n", 0o755)
-            .expect("fake homeboy");
+            let receipt = serde_json::json!({"data":{"variant":"install","payload":{"installed":[{
+                "id":"fixture-matrix", "path":"/runner/rigs/fixture-matrix",
+                "spec_sha256": install.installed[0].spec_sha256,
+            }]}}});
+            homeboy_test_support::write_executable(&command, &format!(
+                "#!/bin/sh\ncase \"$1 $2\" in\n  'rig sources') printf '%s' '{{\"data\":{{\"report\":{{\"sources\":[]}}}}}}' ;;\n  'rig install') printf '%s' \"$3\" > \"$HOMEBOY_TEST_INSTALL_SOURCE\"; printf '%s' '{receipt}' ;;\nesac\n"
+            ), 0o755).expect("fake homeboy");
 
             let mut runner = local_runner();
             runner.id = "relative-rig-source".to_string();
@@ -1752,6 +1761,148 @@ mod tests {
         });
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn sync_lab_offload_rigs_installs_only_the_reselected_source() {
+        crate::test_support::with_isolated_home(|home| {
+            let root = home.path();
+            let config = test_config_root();
+            let a = root.join("source-a");
+            let b = root.join("source-b");
+            let rig_id = "shared-rig";
+            let spec = "rigs/shared-rig/rig.json";
+            let mut revision_b = String::new();
+            for (source, catalog) in [(&a, "catalog-a"), (&b, "catalog-b")] {
+                std::fs::create_dir_all(source.join(spec).parent().unwrap()).unwrap();
+                std::fs::write(
+                    source.join(spec),
+                    serde_json::json!({
+                        "id": rig_id,
+                        "fuzz_workloads": {"nodejs": [{"path": format!("{catalog}.mjs")}]}
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+                initialize_git_checkout(source);
+                git(source, &["add", "."]);
+                git(
+                    source,
+                    &[
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=test@example.com",
+                        "commit",
+                        "-m",
+                        catalog,
+                    ],
+                );
+                revision_b = git(source, &["rev-parse", "--short", "HEAD"])
+                    .trim()
+                    .to_owned();
+            }
+            for source in [&b, &a] {
+                homeboy_rig::install(&config, source.to_str().unwrap(), Some(rig_id), false)
+                    .unwrap();
+            }
+            let selected =
+                homeboy_rig::install(&config, b.to_str().unwrap(), Some(rig_id), false).unwrap();
+            let installed = &selected.installed[0];
+            let remote_cwd = root.join("runner-cwd");
+            std::fs::create_dir(&remote_cwd).unwrap();
+            let registry =
+                crate::lab::offload::remote_lab_rig_registry_root(remote_cwd.to_str().unwrap());
+            let installed_path = Path::new(&registry).join("rigs/shared-rig.json");
+            let receipt = serde_json::json!({"data":{"variant":"install","payload":{"installed":[{
+                "id": rig_id, "path": installed_path, "spec_sha256": installed.spec_sha256,
+            }]}}});
+            let command = root.join("fake-homeboy");
+            homeboy_test_support::write_executable(&command, &format!(
+                "#!/bin/sh\nset -eu\ncase \"$1 $2\" in\n  'rig sources') echo '{{}}' ;;\n  'rig install') mkdir -p \"$HOMEBOY_RIG_REGISTRY_ROOT/rigs\"; cp \"$3/{spec}\" \"$HOMEBOY_RIG_REGISTRY_ROOT/rigs/shared-rig.json\"; echo '{receipt}' ;;\n  *) exit 2 ;;\nesac\n"
+            ), 0o755).unwrap();
+            let mut runner = local_runner();
+            let workspaces = root.join("runner-workspaces");
+            runner.workspace_root = Some(workspaces.display().to_string());
+            runner.settings.homeboy_path = Some(command.display().to_string());
+            homeboy_core::config::save(&runner).unwrap();
+            // Even when the primary checkout contains A, the install input is B.
+            let primary_snapshot =
+                homeboy_core::source_snapshot::collect_local(&runner.id, &a, None, "primary");
+            let args = ["homeboy", "fuzz", "run", "--rig", rig_id].map(str::to_string);
+            let offload = || {
+                sync_lab_offload_rigs(
+                    &runner.id,
+                    command.to_str().unwrap(),
+                    remote_cwd.to_str().unwrap(),
+                    &registry,
+                    &args,
+                    LabOffloadPrimaryRigSource {
+                        local_path: a.to_str().unwrap(),
+                        remote_path: remote_cwd.to_str().unwrap(),
+                        source_snapshot: &primary_snapshot,
+                        workspace_snapshot_identity: "primary-snapshot",
+                    },
+                )
+            };
+            let synced = offload().expect("offload selected source");
+            let [synced] = synced.as_slice() else {
+                panic!("one selected rig")
+            };
+            assert_eq!(synced.package_source.source, b.to_str().unwrap());
+            assert_eq!(
+                synced.package_source.source_revision.as_deref(),
+                Some(revision_b.as_str())
+            );
+            assert_eq!(
+                synced.remote_installed_path.as_deref(),
+                installed_path.to_str()
+            );
+            assert_ne!(
+                std::fs::read(a.join(spec)).unwrap(),
+                std::fs::read(&installed_path).unwrap()
+            );
+            assert_eq!(
+                std::fs::read(b.join(spec)).unwrap(),
+                std::fs::read(&installed_path).unwrap()
+            );
+            assert_eq!(
+                workspaces
+                    .join("_lab_workspaces")
+                    .read_dir()
+                    .unwrap()
+                    .map(|entry| entry.unwrap())
+                    .filter(|entry| entry.path().join(spec).is_file())
+                    .map(|entry| entry.file_name())
+                    .collect::<Vec<_>>(),
+                vec![Path::new(&synced.source).file_name().unwrap().to_owned()],
+                "only the selected rig package was materialized",
+            );
+
+            git(
+                &b,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    "moved head",
+                ],
+            );
+            // A linked package updated outside Homeboy stays selected; Lab
+            // reports the moved revision as stale instead of refusing it.
+            let synced = offload().expect("offload moved linked source");
+            let [synced] = synced.as_slice() else {
+                panic!("one selected rig")
+            };
+            assert_eq!(synced.package_source.source, b.to_str().unwrap());
+            assert_eq!(synced.package_source.freshness_status, "stale");
+            assert!(synced.package_source.refresh_command.is_some());
+        });
+    }
+
     #[test]
     fn sync_lab_offload_rigs_rejects_relative_directory_sibling_package() {
         crate::test_support::with_isolated_home(|home| {
@@ -1769,6 +1920,7 @@ mod tests {
                 package_path: "rigs/b".to_string(),
                 rig_path: "rigs/b/rig.json".to_string(),
                 discovery_path: Some("rigs/b".to_string()),
+                spec_sha256: None,
                 source_revision: None,
                 source_ref: None,
                 source_dirty: false,
@@ -2682,6 +2834,7 @@ mod tests {
                     source_ref: None,
                     source_dirty: false,
                     source_content_hash: None,
+                    spec_sha256: None,
                     linked: true,
                     materialized: false,
                 },
@@ -2785,45 +2938,10 @@ mod tests {
             )
             .expect("rig spec");
 
-            let rig_ids =
-                primary_source_rig_ids(&checkout.display().to_string()).expect("primary rigs");
-
-            assert!(rig_ids.contains("studio-web-product-matrix"));
-        });
-    }
-
-    #[test]
-    fn installed_rig_metadata_beats_a_nested_primary_rig_directory() {
-        crate::test_support::with_isolated_home(|home| {
-            let rig_id = "stripe";
-            let rig_dir = home.path().join("package/rigs/stripe");
-            std::fs::create_dir_all(&rig_dir).expect("rig directory");
-            std::fs::write(rig_dir.join("rig.json"), r#"{"id":"stripe"}"#).expect("rig spec");
-            std::fs::create_dir_all(homeboy_core::paths::rig_sources_in_root(&test_config_root()))
-                .expect("rig sources");
-            homeboy_rig::install::write_source_metadata(
-                &homeboy_core::paths::homeboy().expect("config root"),
-                rig_id,
-                &homeboy_rig::install::RigSourceMetadata {
-                    source: home.path().join("package").display().to_string(),
-                    source_root: Some(home.path().join("package").display().to_string()),
-                    package_path: home.path().join("package").display().to_string(),
-                    rig_path: rig_dir.join("rig.json").display().to_string(),
-                    discovery_path: Some(home.path().join("package").display().to_string()),
-                    source_revision: None,
-                    source_ref: None,
-                    source_dirty: false,
-                    source_content_hash: None,
-                    linked: true,
-                    materialized: false,
-                },
-            )
-            .expect("source metadata");
-
-            let primary_ids =
-                primary_source_rig_ids(&rig_dir.display().to_string()).expect("primary rig ids");
-
-            assert!(!should_use_primary_rig_source(&primary_ids, rig_id));
+            assert!(
+                primary_source_has_rig(&checkout, "studio-web-product-matrix")
+                    .expect("primary rig lookup")
+            );
         });
     }
 
@@ -2934,16 +3052,30 @@ mod tests {
             "command": "rig.install",
             "installed": [
                 { "id": "other-rig", "path": "/rigs/other.json" },
-                { "id": "target-rig", "path": "/rigs/target.json" }
+                { "id": "target-rig", "path": "/rigs/target.json", "spec_sha256": "selected" }
             ]
         });
-        let enveloped = serde_json::json!({ "success": true, "data": installed.clone() });
+        let enveloped = serde_json::json!({ "success": true, "data": { "variant": "install", "payload": installed.clone() } });
 
         for stdout in [enveloped.to_string(), installed.to_string()] {
             assert_eq!(
-                installed_rig_path_from_stdout(&stdout, "target-rig").as_deref(),
+                rig_source_install::installed_rig_path_from_stdout(
+                    &stdout,
+                    "target-rig",
+                    Some("selected")
+                )
+                .expect("verify install receipt")
+                .as_deref(),
                 Some("/rigs/target.json")
             );
+            assert!(rig_source_install::installed_rig_path_from_stdout(
+                &stdout,
+                "target-rig",
+                Some("other")
+            )
+            .unwrap_err()
+            .message
+            .contains("did not verify the selected spec"));
         }
     }
 

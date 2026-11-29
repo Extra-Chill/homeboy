@@ -1,6 +1,6 @@
 //! Workspace sync / remap staging for the standard (non-resident) offload path.
 
-use super::path_materialization::load_primary_rig_spec;
+use super::path_materialization::load_selected_rig_spec;
 use super::*;
 use crate::lab::args_util::flag_values;
 use crate::lab_args::verify_cook_workspace_attestations_in_args;
@@ -1499,7 +1499,7 @@ impl RunnerCommandPlan {
                 }
             };
             for rig_id in &workload.rig_ids {
-                let Some(spec) = load_primary_rig_spec(primary_source_path, rig_id)? else {
+                let Some(spec) = load_selected_rig_spec(primary_source_path, rig_id)? else {
                     continue;
                 };
                 if matches!(command, homeboy_rig::RigWorkloadKind::Bench) {
@@ -2053,7 +2053,7 @@ mod tests {
         let checkout = tempfile::TempDir::new().expect("checkout");
         std::fs::create_dir_all(checkout.path().join("src")).expect("checkout content");
 
-        let spec = load_primary_rig_spec(checkout.path(), "fixture-matrix")
+        let spec = load_selected_rig_spec(checkout.path(), "fixture-matrix")
             .expect("lookup should not fail for a plain component checkout");
 
         assert!(spec.is_none());
@@ -2531,6 +2531,44 @@ mod tests {
                         .to_string(),
                 ]
             );
+        });
+    }
+
+    #[test]
+    fn runner_command_plan_uses_installed_fuzz_catalog_instead_of_primary_duplicate() {
+        crate::test_support::with_isolated_home(|home| {
+            let id = "same-rig";
+            let primary = home.path().join("primary");
+            let selected = home.path().join("selected");
+            for (source, extension) in [(&primary, "php"), (&selected, "nodejs")] {
+                let spec = source.join("rigs/same-rig/rig.json");
+                std::fs::create_dir_all(spec.parent().unwrap()).unwrap();
+                std::fs::write(
+                    spec,
+                    serde_json::json!({
+                        "id": id,
+                        "fuzz_workloads": { (extension): [{"path": "catalog"}] }
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+            }
+            homeboy_rig::install(
+                &test_config_root(),
+                selected.to_str().unwrap(),
+                Some(id),
+                false,
+            )
+            .expect("select installed catalog");
+            let workload = rig_workload(
+                homeboy_core::lab_contract::LabRigWorkloadKind::Fuzz,
+                id,
+                None,
+            );
+            let plan = RunnerCommandPlan::for_offload(Some(&workload), &[], &primary)
+                .expect("plan selected rig");
+            assert_eq!(plan.required_extensions, ["nodejs"]);
+            assert_eq!(plan.command_extensions, ["nodejs"]);
         });
     }
 
