@@ -4,6 +4,34 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.508.0] - 2026-11-29
+
+### Added
+- add named benchmark setting presets
+- require Lab for configured portable command classes
+
+### Changed
+- preview cascade releases before applying them
+- type campaign metadata outcome signals
+- make terminal-run retention bounded and resumable
+- Isolate Homeboy core tests that share process state
+
+### Fixed
+- rewind a destination ref the candidate advanced before promotion
+- place a co-located Lab's Auto Cook locally before admission
+- replay snapshot refresh setup failures from the original source
+- persist the Cook outcome on the root record
+- recover failed feedback attempts against the published PR
+- keep untracked files in nested changed-since scope
+- preserve Lab placement when retrying failed Cooks
+- honor checkout homeboy.json validation_dependencies in local extension runs
+- report and retry silent private upload failures
+- report promotion failures in the default result
+- register multisite E2E bundles on success and failure
+- let Cook candidates delete non-portable symlinks they inherited from the base
+- detect shared remote path ownership
+- report archive backup cleanup failures as warnings
+
 ## [0.507.3] - 2026-11-29
 
 ### Fixed

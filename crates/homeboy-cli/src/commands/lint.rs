@@ -18,7 +18,9 @@ use super::utils::args::{
     BaselineArgs, ChangedScopeArgs, ExtensionOverrideArgs, LintSniffArgs, PositionalComponentArgs,
     SettingArgs,
 };
-use super::utils::response::actionable_metadata_value_for_run_ref;
+use super::utils::response::{
+    actionable_metadata_value_for_run_ref, attach_portable_review_error_run,
+};
 use super::CmdResult;
 use crate::command_contract::{LabCommandContract, LINT_LAB_LABEL};
 use crate::core::observation::{ObservedWorkflowRunner, WorkflowObservationAdapter};
@@ -239,13 +241,22 @@ pub fn run(args: LintArgs) -> CmdResult<LintCommandOutput> {
         let scratch_succeeded = workflow
             .as_ref()
             .is_ok_and(|workflow| workflow.exit_code == 0);
-        let workflow = runner.finish_with_scratch_outcome(
-            active_observation,
-            workflow,
-            scratch_succeeded,
-            |active, workflow| finish_lint_observation(active, &observation, workflow),
-            |active, error| finish_lint_observation_error(active, &observation, error),
-        )?;
+        let workflow = runner
+            .finish_with_scratch_outcome(
+                active_observation,
+                workflow,
+                scratch_succeeded,
+                |active, workflow| finish_lint_observation(active, &observation, workflow),
+                |active, error| finish_lint_observation_error(active, &observation, error),
+            )
+            .map_err(|error| {
+                attach_portable_review_error_run(
+                    error,
+                    args.release_readiness_source.is_some(),
+                    run_id.as_deref(),
+                    "lint",
+                )
+            })?;
 
         let (mut output, exit_code) = report::from_main_workflow(workflow);
         attach_lint_actionable(&mut output, run_id);
@@ -316,13 +327,22 @@ pub fn run(args: LintArgs) -> CmdResult<LintCommandOutput> {
     let scratch_succeeded = workflow
         .as_ref()
         .is_ok_and(|workflow| workflow.exit_code == 0);
-    let workflow = runner.finish_with_scratch_outcome(
-        active_observation,
-        workflow,
-        scratch_succeeded,
-        |active, workflow| finish_lint_observation(active, &observation, workflow),
-        |active, error| finish_lint_observation_error(active, &observation, error),
-    )?;
+    let workflow = runner
+        .finish_with_scratch_outcome(
+            active_observation,
+            workflow,
+            scratch_succeeded,
+            |active, workflow| finish_lint_observation(active, &observation, workflow),
+            |active, error| finish_lint_observation_error(active, &observation, error),
+        )
+        .map_err(|error| {
+            attach_portable_review_error_run(
+                error,
+                args.release_readiness_source.is_some(),
+                run_id.as_deref(),
+                "lint",
+            )
+        })?;
 
     let (mut output, exit_code) = report::from_main_workflow_with_ci_context(
         workflow,

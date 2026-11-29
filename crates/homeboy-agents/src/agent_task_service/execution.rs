@@ -2385,8 +2385,8 @@ fn retryable_cook_attempt(
     // A failure before any provider execution holds no candidate, so the
     // durable recipe replays it as the same attempt whatever its transient
     // classification (#16441).
-    let replaces_source_attempt = source.metadata["pre_execution_failure"].is_object()
-        && source.provider_executions_consumed() == 0;
+    let replaces_source_attempt =
+        super::cook_pre_execution::can_replace_pre_execution_attempt(source);
     let retryable_pre_execution_failure =
         replaces_source_attempt || super::retryable_pre_execution_failure(source);
     agent_task_lifecycle::admit_lab_pre_execution_replay(source, &source_recipe_attempt.plan)?;
@@ -2422,11 +2422,15 @@ fn retryable_cook_attempt(
             .iter()
             .any(|recipe_attempt| recipe_attempt.attempt > attempt)
     {
+        let mut plan = source_recipe_attempt.plan.clone();
+        if operator_revision {
+            bind_operator_revision(lifecycle_store, &recipe, source, &mut plan)?;
+        }
         return Ok(Some(CookRetryAttempt {
             cook_id: cook_id.to_string(),
             attempt,
             pending_run_id: None,
-            plan: source_recipe_attempt.plan.clone(),
+            plan,
             recipe_replacement: false,
             replaces_source_attempt: true,
         }));
@@ -2595,37 +2599,7 @@ fn retryable_cook_attempt(
     }
     let mut plan = source_recipe_attempt.plan.clone();
     if operator_revision {
-        let promotion =
-            super::persisted_promotion_for_attempt_in_store(lifecycle_store, &source.run_id)?;
-        let published_pr = super::cook_recovery::published_pull_request(source);
-        let rework_url = published_pr
-            .as_deref()
-            .map(super::cook_recovery::published_feedback_pr_url)
-            .transpose()?;
-        for task in &mut plan.tasks {
-            if let Some(pr) = rework_url {
-                // The issue still supplies the Cook's source context; the
-                // attempt must enter through the published PR's rework route.
-                task.workspace.task_url = Some(pr.to_string());
-            }
-            if let Some(root) = promotion
-                .as_ref()
-                .and_then(|report| report.provenance["worktree_path"].as_str())
-            {
-                task.workspace.mode = crate::agent_task::AgentTaskWorkspaceMode::Existing;
-                task.workspace.root = Some(root.to_string());
-                task.executor.remap_workspace_root(root);
-            }
-            if !task.inputs.is_object() {
-                task.inputs = serde_json::json!({});
-            }
-            // Keep the destination binding and publication recipe.
-            task.inputs["cook_loop"] = serde_json::json!({
-                "source_run_id": source.run_id,
-                "operator_feedback": true,
-            });
-            task.policy.grant_workspace_read_tool();
-        }
+        bind_operator_revision(lifecycle_store, &recipe, source, &mut plan)?;
     }
     if acceptance_repair {
         let feedback = source.metadata["acceptance_repair"]["feedback"]
@@ -2650,6 +2624,46 @@ fn retryable_cook_attempt(
         recipe_replacement: false,
         replaces_source_attempt: false,
     }))
+}
+
+fn bind_operator_revision(
+    lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    recipe: &super::cook_recipe::AgentTaskCookRecipe,
+    source: &agent_task_lifecycle::AgentTaskRunRecord,
+    plan: &mut AgentTaskPlan,
+) -> Result<()> {
+    let publication = super::cook_recovery::latest_published_attempt(lifecycle_store, recipe)?;
+    let (pr, worktree_owner) = match &publication {
+        Some((pr, record)) => (
+            Some(super::cook_recovery::published_feedback_pr_url(pr)?),
+            record,
+        ),
+        None => (None, source),
+    };
+    let promotion = super::persisted_promotion_from_record(&worktree_owner.run_id, worktree_owner)?;
+    for task in &mut plan.tasks {
+        if let Some(pr) = pr {
+            // Keep the issue as source context, but enter via PR rework.
+            task.workspace.task_url = Some(pr.to_string());
+        }
+        if let Some(root) = promotion
+            .as_ref()
+            .and_then(|report| report.provenance["worktree_path"].as_str())
+        {
+            task.workspace.mode = crate::agent_task::AgentTaskWorkspaceMode::Existing;
+            task.workspace.root = Some(root.to_string());
+            task.executor.remap_workspace_root(root);
+        }
+        if !task.inputs.is_object() {
+            task.inputs = serde_json::json!({});
+        }
+        task.inputs["cook_loop"] = serde_json::json!({
+            "source_run_id": source.run_id,
+            "operator_feedback": true,
+        });
+        task.policy.grant_workspace_read_tool();
+    }
+    Ok(())
 }
 
 fn is_exact_retry_reservation(

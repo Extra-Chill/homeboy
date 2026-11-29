@@ -101,7 +101,7 @@ use super::super::cook_recipe::{load_recipe, persist_initial_recipe};
 use super::*;
 use crate::agent_task::{
     AgentTaskExecutor, AgentTaskLimits, AgentTaskPolicy, AgentTaskRequest, AgentTaskSourceRef,
-    AgentTaskWorkspace,
+    AgentTaskWorkspace, AgentTaskWorkspaceMode,
 };
 use crate::agent_task_finalization::{
     AgentTaskPrDurableGateProof, AgentTaskPrFinalizationBackend, AgentTaskPrRef,
@@ -1039,7 +1039,7 @@ fn verified_unchanged_attempt_ends_as_no_changes_with_the_provider_message() {
         let observed = cook_observation_in_store(&test_lifecycle_store(), cook_id)
             .expect("observe terminal Cook");
         assert_eq!(
-            agent_task_lifecycle::CookRunState::of(&observed).execution_state,
+            observed.state(),
             homeboy_lifecycle_contract::RunExecutionState::PartialFailure
         );
     });
@@ -1564,9 +1564,9 @@ fn delivery_of(run_id: &str) -> crate::agent_task_service::CookDelivery {
     .expect("cook delivery record")
 }
 
-/// Observation rows wait for verification and terminal disposition.
+/// The root waits for terminal disposition; the attempt reports its own state.
 #[test]
-fn agent_task_cook_rows_wait_for_verification_and_terminal_disposition() {
+fn cook_root_waits_for_terminal_disposition_without_masking_attempt_state() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let cook_id = "cook-observation-verification";
         let run_id = "cook-observation-verification-attempt-1";
@@ -1597,11 +1597,12 @@ fn agent_task_cook_rows_wait_for_verification_and_terminal_disposition() {
                         "verification_pending"
                     );
                     let observation = store.open_observation_initialized().unwrap();
-                    for id in [cook_id, run_id] {
-                        let row = observation.get_run(id).unwrap().unwrap();
-                        assert_eq!(row.status, "running");
-                        assert!(row.finished_at.is_none());
-                    }
+                    let root = observation.get_run(cook_id).unwrap().unwrap();
+                    assert_eq!(root.status, "running");
+                    assert!(root.finished_at.is_none());
+                    let attempt = observation.get_run(run_id).unwrap().unwrap();
+                    assert_eq!(attempt.status, "fail");
+                    assert!(attempt.finished_at.is_some());
                     assert!(observation.phase_spans(cook_id).unwrap().spans.is_empty());
                     agent_task_lifecycle::record_promotion(
                         id,
@@ -5942,6 +5943,116 @@ esac
         assert_eq!(record.metadata["retry_of"], source.as_str());
     });
     recover_published_cook_from_feedback();
+    recover_failed_published_feedback_successor();
+}
+
+fn recover_failed_published_feedback_successor() {
+    use homeboy_control_plane_contract::*;
+
+    homeboy_core::test_support::with_isolated_home(|home| {
+        let cook_id = "cook-failed-published-feedback";
+        let issue = "https://github.com/example/fixture/issues/42";
+        let pr = "https://github.com/example/fixture/pull/1";
+        let mut options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
+        options.identity.initial_plan.tasks[0].workspace.task_url = Some(issue.into());
+        options.retry_policy.max_attempts = 2;
+        persist_initial_recipe(&options).unwrap();
+        super::super::materialize_initial_cook_attempt(&options).unwrap();
+        let source = &options.identity.initial_run_id;
+        agent_task_lifecycle::rewrite_record_for_test(source, |record| {
+            record.set_state_for_test(RunExecutionState::Succeeded);
+            record.lifecycle.execution.state = record.state().into();
+        })
+        .unwrap();
+        let store = test_lifecycle_store();
+        let feedback = crate::agent_task_feedback::CookFeedbackStore::new(store.data_root());
+        feedback
+            .submit(
+                cook_id,
+                "candidate",
+                "reviewer",
+                "pr",
+                "First review",
+                "review-1",
+            )
+            .unwrap();
+        // Model a successor queued by an older build that didn't bind the PR.
+        let failed = super::super::retry(source, Default::default())
+            .unwrap()
+            .record
+            .run_id;
+        let worktree = home.path().join("published-worktree");
+        store
+            .record_promotion(
+                source,
+                serde_json::to_value(promotion_with_existing_path(source, &worktree)).unwrap(),
+            )
+            .unwrap();
+        agent_task_lifecycle::record_cook_finalization_in_store(
+            &store,
+            source,
+            serde_json::json!({"status": "draft_published", "pr_url": pr}),
+        )
+        .unwrap();
+        let stale_plan = store.read_controller_plan(&failed).unwrap();
+        assert_eq!(
+            stale_plan.tasks[0].workspace.task_url.as_deref(),
+            Some(issue)
+        );
+        agent_task_lifecycle::record_pre_execution_failure_in_store(
+            &store,
+            &failed,
+            &stale_plan,
+            "workspace_base_ancestry_preflight",
+            &homeboy_core::worktree::convergence::pr_route("candidate", Some(pr)),
+        )
+        .unwrap();
+        assert_eq!(
+            store
+                .read_record(&failed)
+                .unwrap()
+                .provider_executions_consumed(),
+            0
+        );
+        super::super::published_feedback_admission(cook_id).unwrap();
+        feedback
+            .submit(
+                cook_id,
+                "candidate",
+                "reviewer",
+                "pr",
+                "Second review",
+                "review-2",
+            )
+            .unwrap();
+        let request = ControlPlaneActionRequest {
+            schema: CONTROL_PLANE_ACTION_REQUEST_SCHEMA.into(),
+            effect_id: action_effect_id("test", cook_id, "recover", "review-2"),
+            idempotency_key: "review-2".into(),
+            action: ControlPlaneAction::Recover,
+            actor: "test".into(),
+            confirmed: true,
+            expected_updated_at: None,
+            parameters: ControlPlaneActionPayload::recover(),
+        };
+        let ack = crate::orchestration::execute_action_from_current_environment(cook_id, &request)
+            .unwrap();
+        assert_eq!(ack.outcome, ControlPlaneActionOutcome::Succeeded, "{ack:?}");
+        let report = &ack.result.data["report"];
+        assert_eq!(report["status"], "queued");
+        let replacement = report["run_id"].as_str().unwrap();
+        assert_ne!(replacement, failed);
+        let record = store.read_record(replacement).unwrap();
+        assert_eq!(record.metadata["retry_of"], failed);
+        assert_eq!(record.metadata["cook_attempt"], 2);
+        let plan = store.read_controller_plan(replacement).unwrap();
+        let task = &plan.tasks[0];
+        assert_eq!(task.workspace.task_url.as_deref(), Some(pr));
+        assert_eq!(task.workspace.mode, AgentTaskWorkspaceMode::Existing);
+        assert_eq!(task.workspace.root.as_deref(), worktree.to_str());
+        assert_eq!(task.inputs["cook_loop"]["operator_feedback"], true);
+        assert_eq!(task.inputs["cook_loop"]["source_run_id"], failed);
+    });
 }
 
 fn recover_published_cook_from_feedback() {
@@ -9698,6 +9809,12 @@ fn cook_observation_agrees_across_real_stores_without_mutation() {
             store
                 .mutate_record(run_id, |record| {
                     record.metadata["cook_id"] = serde_json::json!(options.identity.cook_id);
+                    // Readers see the outcome already persisted by the writer (#19398).
+                    record.set_state_for_test(if success {
+                        RunExecutionState::Succeeded
+                    } else {
+                        RunExecutionState::CandidateRecoverable
+                    });
                     crate::agent_task_service::set_cook_delivery_artifact_for_test(
                         &mut record.metadata,
                         "/promotion",
@@ -9781,8 +9898,7 @@ fn cook_observation_agrees_across_real_stores_without_mutation() {
                 assert_eq!(observed.run_id, *run_id);
                 assert_eq!(canonical.run.as_str(), run_id);
                 assert_eq!(
-                    agent_task_lifecycle::CookRunState::of(&observed).execution_state
-                        == homeboy_lifecycle_contract::RunExecutionState::Succeeded,
+                    observed.state() == homeboy_lifecycle_contract::RunExecutionState::Succeeded,
                     success,
                     "{name}"
                 );
@@ -10378,21 +10494,26 @@ fn post_agent_failure_recovers_existing_candidate_through_gates_and_publication(
         recipe.gate_policy["verify"] =
             serde_json::json!(["test \"$(cat tracked.txt)\" = promoted"]);
         recipes.persist_recipe(&recipe).unwrap();
-        // Simulate the old controller labelling a stop after apply as a
-        // pre-execution failure, despite retaining the harvested candidate.
+        // A transport error after provider work must preserve the candidate
+        // and persist its recoverable outcome before status reads the record.
         store
             .mutate_record(run_id, |record| {
-                record.metadata["pre_execution_failure"] = serde_json::json!({
-                    "phase": "transport_dispatch",
-                    "message": "gate launch failed after the agent ran",
-                    "retryable": true,
-                });
+                record.set_state_for_test(RunExecutionState::Failed);
                 true
             })
             .unwrap();
-        let mut legacy_record = store.read_record(run_id).unwrap();
-        legacy_record.set_state_for_test(RunExecutionState::Failed);
-        let status = crate::orchestration::project_in_store(&store, &legacy_record).unwrap();
+        agent_task_lifecycle::record_pre_execution_failure_in_store(
+            &store,
+            run_id,
+            &options.identity.initial_plan,
+            "transport_dispatch",
+            &Error::internal_unexpected("gate launch failed after the agent ran")
+                .with_retryable(true),
+        )
+        .unwrap();
+        let record = store.read_record(run_id).unwrap();
+        assert_eq!(record.state(), RunExecutionState::CandidateRecoverable);
+        let status = crate::orchestration::project_in_store(&store, &record).unwrap();
         assert_eq!(status.phase.as_deref(), Some("candidate_recoverable"));
 
         let plan = crate::agent_task_service::plan_cook_recovery(run_id).unwrap();

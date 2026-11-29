@@ -142,7 +142,7 @@ pub(super) fn install_from_url(
 
     // A successful install is ready for use. Do not report a successful install
     // if the declared setup command failed.
-    if let Err(err) = run_install_setup(&extension_id, url, revision, false) {
+    if let Err(err) = run_install_setup(&extension_id, url, revision, false, None) {
         let _ = std::fs::remove_dir_all(&extension_dir);
         return Err(err);
     }
@@ -701,6 +701,7 @@ pub(super) fn install_from_path(
     source_path: &str,
     id_override: Option<&str>,
     revision: Option<&str>,
+    setup_replay: Option<&[String]>,
 ) -> Result<InstallResult> {
     let source = local_source_directory(source_path)?;
     let extension_id = local_extension_id(source_path, &source, id_override)?;
@@ -748,7 +749,13 @@ pub(super) fn install_from_path(
         source_revision.clone(),
     );
     super::write_requested_source_ref(&extension_dir, revision);
-    if let Err(err) = run_install_setup(&extension_id, &source.to_string_lossy(), revision, false) {
+    if let Err(err) = run_install_setup(
+        &extension_id,
+        &source.to_string_lossy(),
+        revision,
+        false,
+        setup_replay,
+    ) {
         let _ = std::fs::remove_file(&extension_dir);
         return Err(err);
     }
@@ -763,12 +770,19 @@ pub(super) fn install_from_path(
     })
 }
 
+/// Run the extension's declared setup. `setup_replay` names the command an
+/// operator should re-run when setup fails; it defaults to reinstalling from
+/// `source`, which is wrong when `source` is a staged copy owned by Homeboy.
 pub(super) fn run_install_setup(
     extension_id: &str,
     source: &str,
     revision: Option<&str>,
     replace: bool,
+    setup_replay: Option<&[String]>,
 ) -> Result<()> {
+    if let Some(replay) = setup_replay {
+        return run_setup_with_retry(extension_id, replay).map(|_| ());
+    }
     let mut retry = [
         "homeboy",
         "extension",

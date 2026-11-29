@@ -362,6 +362,41 @@ fn moved_destination_is_a_typed_error_and_never_materializes() {
     });
 }
 
+/// The attempt workspace shares the destination's branches. An attempt that
+/// checks out the destination branch and commits there advances the
+/// destination ref while its checkout stays on the base: promotion rewinds
+/// that ref and lands the candidate, which carries those commits.
+#[test]
+fn a_destination_ref_the_candidate_advanced_is_rewound_and_promoted() {
+    fixture(|repo, candidate, store| {
+        let provider_commit = git_head(repo, &format!("{}^", candidate.candidate_sha));
+        git(
+            repo,
+            &["update-ref", "refs/heads/destination", &provider_commit],
+        );
+        let mut options = request(repo, Some(candidate.clone()));
+        options.source_run_id = Some("shared-ref".into());
+        let mut provider = FakePromotionWorkspaceProvider {
+            workspace_path: Some(repo.into()),
+            ..Default::default()
+        };
+        let report = promote_with_provider_and_checkpoint_in_observation_store(
+            options,
+            &mut provider,
+            &mut |_| Ok(()),
+            store,
+        )
+        .unwrap();
+        assert_eq!(report.status, AgentTaskPromotionStatus::Applied);
+        assert_eq!(
+            report.provenance["destination_head_alignment"],
+            json!({"from": provider_commit, "to": candidate.base_sha, "ref": "refs/homeboy/superseded/shared-ref"})
+        );
+        assert_eq!(git_head(repo, "HEAD"), candidate.base_sha);
+        assert_eq!(write_tree(repo), candidate.tree_sha);
+    });
+}
+
 /// A retry builds its candidate from the Cook base, while the earlier
 /// attempt's promotion committed that attempt's candidate at the destination
 /// HEAD. The newer candidate supersedes it: after an incomplete verdict the
