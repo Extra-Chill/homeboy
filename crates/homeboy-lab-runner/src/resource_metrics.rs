@@ -136,6 +136,7 @@ struct MetricsState {
     last_top_processes: Vec<RunnerProcessNameCount>,
     /// The job cgroup's latest exact usage; read before the cgroup goes.
     job_usage: Option<homeboy_engine_primitives::resource_usage::ResourceUsage>,
+    io: Option<homeboy_core::process_io::ProcessIo>,
 }
 
 pub(crate) fn measured_command_output(
@@ -341,8 +342,10 @@ fn durable_command_output_until_cancelled(
         if let Some(observer) = &stdout_line_observer {
             follower.poll(observer.as_ref());
         }
-        if let Some(status) = child.try_wait().map_err(wait_error)? {
-            break status;
+        if collector.ready_to_reap(pid) {
+            if let Some(status) = child.try_wait().map_err(wait_error)? {
+                break status;
+            }
         }
         let violated = guard_violation
             .lock()
@@ -860,6 +863,32 @@ impl ResourceMetricsCollector {
         }
     }
 
+    // The durable wrapper waits for its command. Linux rolls waited children's
+    // I/O and CPU into the parent's counters; read those before reaping it.
+    fn ready_to_reap(&self, _pid: u32) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.job_cgroup.is_none() {
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            // SAFETY: info is writable; WNOWAIT leaves the child for try_wait.
+            let observed = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    _pid,
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if observed == 0 {
+                // SAFETY: a successful waitid initialized the child identity.
+                if unsafe { info.si_pid() } == 0 {
+                    return false;
+                }
+                sample(_pid, None, &self.state, None, None);
+            }
+        }
+        true
+    }
+
     fn finish(mut self, duration: Duration) -> RunnerResourceMetrics {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
@@ -922,6 +951,8 @@ fn job_usage(
     if let Some(usage) = &state.job_usage {
         return Some(homeboy_engine_primitives::resource_usage::ResourceUsage {
             wall_ms: duration_ms,
+            peak_process_count: peak_process_count(state),
+            peak_rss_bytes: (state.sample_count > 0).then_some(state.peak_rss_bytes),
             ..usage.clone()
         });
     }
@@ -932,8 +963,16 @@ fn job_usage(
             duration_ms,
         );
         usage.memory_peak_bytes = Some(state.peak_rss_bytes);
+        usage.peak_rss_bytes = usage.memory_peak_bytes;
+        usage.peak_process_count = peak_process_count(state);
+        usage.io_read_bytes = state.io.map(|io| io.read_bytes);
+        usage.io_write_bytes = state.io.map(|io| io.write_bytes);
         usage
     })
+}
+
+fn peak_process_count(state: &MetricsState) -> Option<u64> {
+    (state.sample_count > 0).then(|| state.child_process_count_peak.saturating_add(1))
 }
 
 /// The scope of evidence read from the job's own cgroup.
@@ -1065,6 +1104,9 @@ fn sample(
             .max(snapshot.process_count.saturating_sub(1));
         state.cpu_user_ms = state.cpu_user_ms.max(snapshot.cpu_user_ms);
         state.cpu_system_ms = state.cpu_system_ms.max(snapshot.cpu_system_ms);
+        if let Some(io) = snapshot.io {
+            state.io = Some(state.io.map_or(io, |previous| previous.max(io)));
+        }
         if let Some(available) = host_available_bytes {
             state.host_available_bytes_min = Some(
                 state
@@ -1202,6 +1244,7 @@ struct ProcessSnapshot {
     rss_bytes: u64,
     cpu_user_ms: u64,
     cpu_system_ms: u64,
+    io: Option<homeboy_core::process_io::ProcessIo>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1221,12 +1264,20 @@ fn process_tree_snapshot(root_pid: u32) -> Option<ProcessSnapshot> {
     let mut rss_bytes = 0_u64;
     let mut user_ticks = 0_u64;
     let mut system_ticks = 0_u64;
+    let mut io = None;
 
     while let Some(pid) = queue.pop_front() {
         if !seen.insert(pid) {
             continue;
         }
         if let Some(stat) = stats.get(&pid) {
+            if let Some(process_io) = homeboy_core::process_io::ProcessIo::read(pid as u32) {
+                io = Some(
+                    io.map_or(process_io, |sum: homeboy_core::process_io::ProcessIo| {
+                        sum.plus(process_io)
+                    }),
+                );
+            }
             names.push(stat.name.as_str());
             rss_bytes = rss_bytes.saturating_add(stat.rss_bytes);
             user_ticks = user_ticks.saturating_add(stat.user_ticks);
@@ -1244,6 +1295,7 @@ fn process_tree_snapshot(root_pid: u32) -> Option<ProcessSnapshot> {
         rss_bytes,
         cpu_user_ms: user_ticks.saturating_mul(1000) / clock_ticks,
         cpu_system_ms: system_ticks.saturating_mul(1000) / clock_ticks,
+        io,
     })
 }
 
@@ -1261,6 +1313,7 @@ fn cgroup_process_snapshot(members: &[i32]) -> ProcessSnapshot {
         rss_bytes: stats.iter().map(|stat| stat.rss_bytes).sum(),
         cpu_user_ms: stats.iter().map(|stat| stat.user_ticks).sum::<u64>() * 1000 / clock_ticks,
         cpu_system_ms: stats.iter().map(|stat| stat.system_ticks).sum::<u64>() * 1000 / clock_ticks,
+        io: None,
     }
 }
 

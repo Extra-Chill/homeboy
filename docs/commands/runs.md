@@ -78,6 +78,13 @@ homeboy runs report failure-digest --output-dir <dir> --results <json>
 
 ### Writer contention diagnostics
 
+For Linux runner jobs with resource evidence, `runs show <run-id>` lists
+`resources.runner_jobs` in descending order of storage bytes written, including
+CPU time, peak RSS, and peak process count where available. Use
+`runs hotspots --kind runner_execution` to rank jobs across runner exec runs in
+`phase_hotspots.runner_jobs_by_bytes_written`. Process-tree peaks are sampled;
+cgroup counters are preferred when available.
+
 `runs hotspots` includes `store_write_health`: the latest 256 slow writers
 (holding a transaction for at least one second) and exhausted writer admissions.
 Records name the operation and PID, completion time, duration or waited

@@ -286,7 +286,7 @@ pub(crate) fn freshness_report_from_validation(
         runtime_paths: state.map(|state| {
             let mut paths = state.runtime_paths.clone();
             // The controller reapplies the configured runner thresholds.
-            paths.pressure = Some(crate::runner_pressure::sample(&Default::default()));
+            paths.pressure = Some(super::runner_consumers::pressure());
             if let Some(pressure) = paths.pressure.as_mut() {
                 pressure.reservation = super::reservation::status().ok().flatten();
             }

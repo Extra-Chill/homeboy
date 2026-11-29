@@ -149,6 +149,7 @@ pub mod parsed_command_preflight;
 pub mod performance_hotspots;
 pub mod plan;
 pub mod process;
+pub mod process_io;
 pub mod reaping;
 // product_identity moved to the internal `homeboy-product-identity` crate.
 // Re-exported so `crate::product_identity::*` call sites keep working.

@@ -399,6 +399,7 @@ pub(crate) fn runs_hotspots(
         }
         let exit_code = if regressed { 1 } else { 0 };
         phases.phases.truncate(limit);
+        phases.runner_jobs_by_bytes_written.truncate(limit);
         return Ok((
             RunsOutput::Hotspots(RunsHotspotsOutput {
                 store_write_health: store.write_health()?,

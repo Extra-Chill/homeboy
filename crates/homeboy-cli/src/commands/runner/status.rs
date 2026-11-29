@@ -92,6 +92,9 @@ pub(super) fn render_human_status(output: &RunnerOutput) -> String {
                     }
                 }
             }
+            if let Some(consumers) = pressure.pressured_consumers() {
+                text.push_str(&render_consumers(consumers));
+            }
             if let Some(reservation) = &pressure.reservation {
                 text.push_str(&format!("Blocking reservation: {reservation}\n"));
             }
@@ -309,6 +312,36 @@ pub(super) fn status(id: Option<&str>, full: bool) -> CmdResult<RunnerOutput> {
         },
         0,
     ))
+}
+
+pub(super) fn render_consumers(
+    consumers: &homeboy::core::runner_pressure::PressureConsumers,
+) -> String {
+    use std::fmt::Write;
+    let mut text = format!(
+        "Top I/O consumers ({} ms window{}):\n",
+        consumers.window_ms,
+        if consumers.partial {
+            ", partial visibility"
+        } else {
+            ""
+        }
+    );
+    for row in consumers.jobs.iter().chain(&consumers.outside_jobs) {
+        let identity = match row.job_id {
+            Some(id) => format!("job {id}"),
+            None => format!("outside runner jobs, PID {}", row.pid.unwrap_or_default()),
+        };
+        let _ = writeln!(
+            text,
+            "  {} ({identity}): {} bytes written, {} bytes read",
+            row.name, row.io_write_bytes, row.io_read_bytes
+        );
+    }
+    if consumers.jobs.is_empty() && consumers.outside_jobs.is_empty() {
+        text.push_str("  No process I/O was visible in this window.\n");
+    }
+    text
 }
 
 /// A controller-local query answers from local state only. Cross-runner

@@ -23,6 +23,14 @@ includes `units`: CPU, IO, and memory limits are whole percentages, and
 `load_per_cpu` is a percentage of 1.0 load per logical CPU (100 = 1.0). Runner
 settings continue to store just the numeric limits.
 
+On Linux, `runner status` and `runner doctor` can show the daemon's latest
+storage I/O consumers without submitting a job. When a pressure limit is
+exceeded, the human output ranks active jobs and processes outside Homeboy jobs
+separately. `admission_summary.pressure.top_consumers` includes the sample
+window and a `partial` flag for scans limited by permissions or scan budget.
+These are recent storage I/O deltas, not lifetime totals; short-lived or
+unreadable processes may not appear.
+
 `agent-task status --human` shows readings and limits as percentages or load
 per CPU and identifies readings over their limits when waiting on pressure.
 
