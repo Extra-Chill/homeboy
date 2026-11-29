@@ -257,62 +257,37 @@ mod timeout_tests {
     }
 
     #[test]
-    fn execution_deadline_is_propagated_to_the_executor_request() {
-        let observed = Arc::new(Mutex::new(Vec::new()));
-        let scheduler = AgentTaskScheduler::new(Arc::new(ConceptPacketExecutor {
-            observed: Arc::clone(&observed),
-            emit_concept_packet: false,
-        }));
-        let mut plan = plan_with_tasks(1);
-        let deadline = crate::agent_task_timeout::now_unix_ms().saturating_add(60_000);
-        plan.options.execution_budget.deadline_unix_ms = Some(deadline);
+    fn earliest_execution_deadline_is_propagated_to_the_executor_request() {
+        for (task_budget, expected_budget) in [(None, 60_000u64), (Some(30_000), 30_000)] {
+            let observed = Arc::new(Mutex::new(Vec::new()));
+            let scheduler = AgentTaskScheduler::new(Arc::new(ConceptPacketExecutor {
+                observed: Arc::clone(&observed),
+                emit_concept_packet: false,
+            }));
+            let mut plan = plan_with_tasks(1);
+            let now = crate::agent_task_timeout::now_unix_ms();
+            plan.options.execution_budget.deadline_unix_ms = Some(now.saturating_add(60_000));
+            plan.tasks[0].limits.execution_deadline_unix_ms =
+                task_budget.map(|budget| now.saturating_add(budget));
 
-        let aggregate = scheduler.run(plan);
+            let aggregate = scheduler.run(plan);
 
-        assert_eq!(
-            aggregate.outcomes[0].status,
-            AgentTaskOutcomeStatus::Succeeded
-        );
-        assert_eq!(
-            observed.lock().expect("observed request")[0]
-                .limits
-                .execution_deadline_unix_ms,
-            Some(deadline)
-        );
-        let timeout_ms = observed.lock().expect("observed request")[0]
-            .limits
-            .timeout_ms
-            .expect("resolved timeout");
-        assert!(
-            (59_000..=60_000).contains(&timeout_ms),
-            "providers receive the execution-deadline-bounded timeout rather than an implicit default: {timeout_ms}"
-        );
-    }
-
-    #[test]
-    fn task_execution_deadline_caps_the_plan_deadline() {
-        let observed = Arc::new(Mutex::new(Vec::new()));
-        let scheduler = AgentTaskScheduler::new(Arc::new(ConceptPacketExecutor {
-            observed: Arc::clone(&observed),
-            emit_concept_packet: false,
-        }));
-        let mut plan = plan_with_tasks(1);
-        let task_deadline = crate::agent_task_timeout::now_unix_ms().saturating_add(30_000);
-        plan.options.execution_budget.deadline_unix_ms = Some(task_deadline.saturating_add(30_000));
-        plan.tasks[0].limits.execution_deadline_unix_ms = Some(task_deadline);
-
-        let aggregate = scheduler.run(plan);
-
-        assert_eq!(
-            aggregate.outcomes[0].status,
-            AgentTaskOutcomeStatus::Succeeded
-        );
-        assert_eq!(
-            observed.lock().expect("observed request")[0]
-                .limits
-                .execution_deadline_unix_ms,
-            Some(task_deadline)
-        );
+            assert_eq!(
+                aggregate.outcomes[0].status,
+                AgentTaskOutcomeStatus::Succeeded
+            );
+            let observed = observed.lock().expect("observed request");
+            let limits = &observed[0].limits;
+            assert_eq!(
+                limits.execution_deadline_unix_ms,
+                Some(now.saturating_add(expected_budget))
+            );
+            let timeout_ms = limits.timeout_ms.expect("resolved timeout");
+            assert!(
+                (expected_budget - 1_000..=expected_budget).contains(&timeout_ms),
+                "task budget {task_budget:?}: expected deadline-bounded timeout, got {timeout_ms}"
+            );
+        }
     }
 
     #[test]
