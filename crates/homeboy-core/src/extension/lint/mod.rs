@@ -92,12 +92,9 @@ pub fn build_lint_runner(request: LintRunnerRequest<'_>) -> homeboy_core::Result
     let resolved = resolve_lint_command(request.component)?;
     let (string_settings, json_settings) = split_lint_settings(request.settings);
 
-    // Additive: hand the runner core's authoritative changed-file list, resolved
-    // via the three-dot merge-base diff in `get_files_changed_since`. Downstream
-    // lint runners can consume `HOMEBOY_LINT_CHANGED_FILES_FILE` instead of
-    // re-deriving a weaker two-dot diff. Leaves the var unset for full/glob runs,
-    // so existing `HOMEBOY_LINT_GLOB`/`HOMEBOY_LINT_FILE`/`HOMEBOY_CHANGED_SINCE`
-    // semantics are untouched.
+    // Pass the resolved file scope to the runner rather than having it derive
+    // a diff from the checkout, which need not be the commit used for scoping.
+    // Full/glob runs leave HOMEBOY_LINT_CHANGED_FILES_FILE unset.
     let changed_files_file = write_changed_files_manifest(request.run_dir, request.changed_files)?;
 
     Ok(ExtensionRunner::for_context(resolved)
@@ -130,8 +127,7 @@ pub fn build_lint_runner(request: LintRunnerRequest<'_>) -> homeboy_core::Result
 ///
 /// Returns `Ok(None)` when no changed-file list is supplied or it is empty,
 /// leaving the env var unset so full/glob lint runs are unaffected. The paths
-/// are written exactly as core resolved them (repo-relative, via the three-dot
-/// merge-base diff in `get_files_changed_since`), one per line.
+/// are written as supplied by the caller, one per line.
 fn write_changed_files_manifest(
     run_dir: &RunDir,
     changed_files: Option<&[String]>,
