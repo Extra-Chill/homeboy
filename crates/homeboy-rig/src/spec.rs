@@ -188,6 +188,10 @@ pub struct RigSpec {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub bench_profiles: HashMap<String, Vec<String>>,
 
+    /// Named bundles of string settings selected by `homeboy bench --preset`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bench_setting_presets: BTreeMap<String, BTreeMap<String, String>>,
+
     /// Named fuzz workload suites keyed by profile name.
     ///
     /// `homeboy fuzz --rig <id> --profile <name>` resolves the profile to

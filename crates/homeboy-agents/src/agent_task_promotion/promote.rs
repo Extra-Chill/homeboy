@@ -2652,7 +2652,7 @@ mod lab_gate_binding_tests {
                     &base,
                     "symlink-test",
                 );
-                run_promotion_gates(&options, repo, None, Some(&candidate), store)
+                run_promotion_gates(&options, repo, None, Some(&candidate), Some(&base), store)
             };
 
             std::fs::write(repo.join("candidate.txt"), "unrelated edit\n").unwrap();

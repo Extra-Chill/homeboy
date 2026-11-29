@@ -182,8 +182,11 @@ pub fn status_porcelain_scoped(dir: &Path) -> Option<String> {
 
 /// Get porcelain status text from a git directory.
 pub fn status_porcelain(git_root: &Path) -> Option<String> {
-    output_optional_bytes(git_root, &["status", "--porcelain=v1"])
-        .map(|output| String::from_utf8_lossy(&output).to_string())
+    output_optional_bytes(
+        git_root,
+        &["--no-optional-locks", "status", "--porcelain=v1"],
+    )
+    .map(|output| String::from_utf8_lossy(&output).to_string())
 }
 
 /// Get a remote URL from a git directory.

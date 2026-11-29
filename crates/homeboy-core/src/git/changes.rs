@@ -33,21 +33,17 @@ pub struct UncommittedChanges {
 
 /// Parse git status output into structured uncommitted changes.
 ///
-/// Refreshes the git index (`git update-index --refresh`) before reading
-/// status so stale stat info from upstream tooling — common in CI after
-/// `git pull --ff-only`, build steps, or extension setup steps that
-/// touch tracked files without changing their content — does not surface
-/// as false-positive "modified" entries. The refresh never modifies file
-/// contents; it only updates the index's mtime/size cache so `git status`
-/// reports the true content state.
+/// Disable optional index writes: status is also used by read-only planners.
 pub fn get_uncommitted_changes(path: &str) -> Result<UncommittedChanges> {
-    // Best-effort: ignore failures (returns nonzero when files have real
-    // changes, which is exactly what `git status` is about to report anyway).
-    let _ = execute_git(path, &["update-index", "--refresh"]);
-
     let output = execute_git(
         path,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=normal",
+        ],
     )
     .map_err(|e| Error::git_command_failed(e.to_string()))?;
 
@@ -118,7 +114,16 @@ fn build_untracked_hint(path: &str, untracked_count: usize) -> Option<String> {
         return None;
     }
 
-    let ignored_output = execute_git(path, &["status", "--ignored", "--porcelain=v1"]).ok()?;
+    let ignored_output = execute_git(
+        path,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--ignored",
+            "--porcelain=v1",
+        ],
+    )
+    .ok()?;
     if !ignored_output.status.success() {
         return None;
     }
@@ -353,7 +358,8 @@ fn get_working_tree_files_for_changed_since(path: &str) -> Result<Vec<String>> {
     for args in [
         vec!["diff", "--name-only", "--diff-filter=ACMR"],
         vec!["diff", "--cached", "--name-only", "--diff-filter=ACMR"],
-        vec!["ls-files", "--others", "--exclude-standard"],
+        // Match the repository-relative paths emitted by git diff.
+        vec!["ls-files", "--others", "--exclude-standard", "--full-name"],
     ] {
         let output = execute_git(path, &args)
             .map_err(|error| Error::git_command_failed(error.to_string()))?;
@@ -716,6 +722,26 @@ mod tests {
         let files = get_files_changed_since(path, "main").expect("changed files");
 
         assert_eq!(files, vec!["tests/NewTest.php", "tests/kept.php"]);
+    }
+
+    #[test]
+    fn get_files_changed_since_includes_nested_untracked_and_modified_files() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().to_str().unwrap();
+        init_repo_with_initial_commit(path);
+        let component = dir.path().join("sub");
+        fs::create_dir(&component).unwrap();
+        fs::write(component.join("tracked.php"), "<?php\n").unwrap();
+        git(path, &["add", "sub/tracked.php"]);
+        git(path, &["commit", "-qm", "base component"]);
+
+        fs::write(component.join("tracked.php"), "<?php\n// modified\n").unwrap();
+        fs::write(component.join("new.php"), "<?php\n").unwrap();
+
+        let files =
+            get_files_changed_since(component.to_str().unwrap(), "HEAD").expect("changed files");
+
+        assert_eq!(files, vec!["sub/new.php", "sub/tracked.php"]);
     }
 
     #[test]

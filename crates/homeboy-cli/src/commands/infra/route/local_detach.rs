@@ -1888,9 +1888,10 @@ mod tests {
             .expect("durable attempt publishes Cook ownership after child exit");
             let parent = agent_task_lifecycle::exact_record(cook_id)
                 .expect("read redirected handoff parent");
+            // A recorded handoff is not a successful Cook outcome (#19398).
             assert_eq!(
                 parent.state(),
-                homeboy_lifecycle_contract::RunExecutionState::Succeeded
+                homeboy_lifecycle_contract::RunExecutionState::Queued
             );
             assert_eq!(
                 parent.detached_admission(),

@@ -1,5 +1,6 @@
 mod advanced_remote;
 mod cascade;
+mod cascade_graph;
 mod checkout_guard;
 mod ci_ownership;
 // "Is my fix released yet?" — commit→release containment and the inverse
@@ -67,7 +68,7 @@ pub mod version {
 
 // Public API — every item below is reached from `homeboy-cli`. Anything the CLI
 // does not name stays `pub(crate)` so `dead_code` can see it.
-pub use cascade::{run_cascade, CascadeResult, ReleasedCoordinates};
+pub use cascade::{apply_cascade, plan_cascade, CascadePlan, CascadeResult};
 pub use ci_ownership::{
     ci_owned_release_result, CI_OWNED_REASON, CI_OWNED_STATUS, RELEASE_CALLER_ENV,
 };
@@ -97,7 +98,6 @@ pub use workflow::{run_batch, run_command_with_workspace, SKIPPED_RELEASE_EXIT_C
 // crate names them.
 pub(crate) use homeboy_version::component_tag_name;
 pub(crate) use planner::plan;
-pub(crate) use workflow::run_command;
 
 // The component tag-naming contract moved to `homeboy-version` alongside
 // `scope`. Deploy resolves release tags too (tag-gap detection, ref checkout),

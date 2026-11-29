@@ -199,7 +199,7 @@ fn sequence_counts(envelope: &FuzzResultEnvelope) -> SequenceCounts {
     collect_sequence_counts(&envelope.metadata, &mut counts);
     collect_sequence_counts(&envelope.request.metadata, &mut counts);
     if let Some(campaign) = envelope.campaign.as_ref() {
-        collect_sequence_counts(&campaign.metadata, &mut counts);
+        collect_sequence_counts(campaign.metadata.as_json(), &mut counts);
         for case in &campaign.cases {
             collect_sequence_counts(&case.metadata, &mut counts);
             collect_sequence_counts(&case.observed, &mut counts);

@@ -115,8 +115,8 @@ wait
     assert_eq!(
         replay,
         format!(
-            "homeboy extension install --id fixture-extension -- {}",
-            extension.display()
+            "homeboy extension refresh {} --id fixture-extension",
+            extension.canonicalize().unwrap().display()
         )
     );
     for stream in ["stdout", "stderr"] {

@@ -38,6 +38,16 @@ pub(crate) fn run_with_plan(
     // into one home and then record its state against another (#7505).
     let mut workspace_options = options.clone();
     let component = super::context::load_component(component_id, options)?;
+    if let Some((source, _)) = options.cascade_source.as_ref() {
+        if !super::workspace::in_place_eligible(&component, false, false)
+            || homeboy_core::git::get_head_commit(&component.local_path)? != *source
+        {
+            return Err(Error::invalid_argument(
+                "cascade",
+                "Reviewed release checkout changed before execution",
+            ));
+        }
+    }
     let mut control_plane = (!options.dry_run)
         .then(|| super::control_plane::ReleaseControlPlaneObservation::start(roots, component_id))
         .transpose()?;
@@ -57,7 +67,12 @@ pub(crate) fn run_with_plan(
     let checkout_guard =
         super::checkout_guard::ReleaseCheckoutGuard::capture(&workspace.component)?;
 
-    let staging_source_sha = workspace.source_sha();
+    let staging_source_sha = workspace.source_sha().or_else(|| {
+        options
+            .cascade_source
+            .as_ref()
+            .map(|(source, _)| source.clone())
+    });
     match run_with_plan_inner(
         roots,
         component_id,
@@ -195,6 +210,17 @@ fn run_with_plan_inner(
     let options = &effective_options;
 
     let release_plan = plan(component_id, options)?;
+    if let Some((source, version)) = options.cascade_source.as_ref() {
+        if &preflight_source.commit != source
+            || super::workflow::extract_new_version_from_plan(&release_plan).as_ref()
+                != Some(version)
+        {
+            return Err(Error::invalid_argument(
+                "cascade",
+                "Reviewed source or proposed version changed after preflight",
+            ));
+        }
+    }
     let completed_preflights: HashSet<&'static str> =
         initial_executable_preflight_ids().iter().copied().collect();
 

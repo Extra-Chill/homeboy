@@ -8,9 +8,10 @@ use homeboy_core::paths;
 use homeboy_engine_primitives::shell::shell_arg;
 
 use super::install_sources::{
-    local_extension_id, local_source_directory, resolve_local_extension,
+    install_from_path, local_extension_id, local_source_directory, resolve_local_extension,
     resolved_local_source_revision, shared_assets_for_root, ROOT_MANIFEST,
 };
+use super::repair::replace_from_path;
 use super::{
     derive_id_from_url, install_with_revision, is_git_url, is_local_source, read_source_url,
     replace_with_revision, slugify_id, write_source_metadata, InstallResult,
@@ -51,9 +52,12 @@ pub fn refresh(
         (source.to_owned(), None)
     };
     let revision = revision.or(saved_ref.as_deref());
-    let install = |source: &str, rev: Option<&str>| {
+    let install = |source: &str, rev: Option<&str>, setup_replay: Option<&[String]>| {
         if installed {
-            let replaced = replace_with_revision(source, Some(&id), rev)?;
+            let replaced = match setup_replay {
+                Some(_) => replace_from_path(source, Some(&id), false, rev, setup_replay),
+                None => replace_with_revision(source, Some(&id), rev),
+            }?;
             Ok(InstallResult {
                 extension_id: replaced.extension_id,
                 url: replaced.source,
@@ -61,6 +65,8 @@ pub fn refresh(
                 manifest_path: replaced.manifest_path,
                 source_revision: replaced.source_revision,
             })
+        } else if setup_replay.is_some() {
+            install_from_path(source, Some(&id), rev, setup_replay)
         } else {
             install_with_revision(source, Some(&id), rev)
         }
@@ -70,7 +76,7 @@ pub fn refresh(
             && extension_dir.is_symlink()
             && super::managed_snapshot_path(&extension_dir).is_none())
     {
-        install(&source, revision)
+        install(&source, revision, None)
     } else {
         local_source_directory(&source)
             .and_then(|origin| refresh_snapshot(&origin, &id, revision, install))
@@ -136,7 +142,7 @@ fn refresh_snapshot(
     origin: &Path,
     id: &str,
     revision: Option<&str>,
-    install: impl FnOnce(&str, Option<&str>) -> Result<InstallResult>,
+    install: impl FnOnce(&str, Option<&str>, Option<&[String]>) -> Result<InstallResult>,
 ) -> Result<InstallResult> {
     let source = resolve_local_extension(origin, id)?;
     if super::source::managed_snapshot_source(&source).is_some() {
@@ -221,9 +227,20 @@ fn refresh_snapshot(
     let attempt = fs::rename(&staged, &durable_root)
         .map_err(io_error)
         .and_then(|()| {
+            // The staged snapshot is rolled back when setup fails, so the
+            // replay must refresh from the original source.
+            let mut replay = ["homeboy", "extension", "refresh"]
+                .map(str::to_owned)
+                .to_vec();
+            replay.push(origin.to_string_lossy().into_owned());
+            replay.extend(["--id".to_owned(), id.to_owned()]);
+            if let Some(revision) = revision {
+                replay.extend(["--ref".to_owned(), revision.to_owned()]);
+            }
             install(
                 &durable_root.join(id).to_string_lossy(),
                 source_revision.as_deref().or(revision),
+                Some(&replay),
             )
         });
     let mut result = match attempt {

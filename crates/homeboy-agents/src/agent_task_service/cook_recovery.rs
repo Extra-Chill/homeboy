@@ -1270,7 +1270,7 @@ fn plan_cook_recovery_for_cook(id: &str, live_probes: bool) -> Result<CookRecove
             Err(error) if live_probes => return Err(error),
             Err(error) => CookRecoveryStep::none(error.message),
         }
-    } else if let Some(pr) = publication {
+    } else if let Some(pr) = publication.as_deref() {
         // A recorded publication is the Cook's delivery, whatever gate or
         // continuation status the attempt last recorded: re-running gates or
         // continuing would only redo delivered work.
@@ -1282,7 +1282,6 @@ fn plan_cook_recovery_for_cook(id: &str, live_probes: bool) -> Result<CookRecove
     } else if super::cook_recipe::abandoned_cook_continuation(&record) {
         CookRecoveryStep::Continue
     } else {
-        let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
         let recipe_store = super::cook_recipe::CookRecipeStore::for_lifecycle_store(&store);
         super::cook_promotion::cook_failure_context_with_probe_policy(
             &recipe_store,
@@ -1297,6 +1296,11 @@ fn plan_cook_recovery_for_cook(id: &str, live_probes: bool) -> Result<CookRecove
             CookRecoveryStep::none("The Cook recipe or its recovery context could not be read.")
         })
     };
+    if live_probes && pending_feedback && publication.is_none() && step == CookRecoveryStep::Retry {
+        if let Some((pr, _)) = latest_published_attempt(&store, &recipe)? {
+            check_published_pr_open(&pr)?;
+        }
+    }
     Ok(CookRecoveryPlan {
         cook_id: recipe.cook_id,
         run_id,
@@ -1347,12 +1351,25 @@ fn refuse_regate_over_live_gate(run_id: &str, cook_id: &str) -> Result<()> {
 pub fn published_feedback_admission(id: &str) -> Result<()> {
     let key = resolve_cook_key(id)?;
     let recipe = super::load_recipe(&key)?;
-    let run_id = super::resolve_cook_continuation_run_id(&key)?;
-    let record = agent_task_lifecycle::exact_record(&run_id)?;
-    let Some(pr) = published_pull_request(&record) else {
+    let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
+    let Some((pr, record)) = latest_published_attempt(&store, &recipe)? else {
         return Ok(());
     };
-    published_feedback_budget(&recipe)?;
+    let latest = recipe
+        .attempts
+        .last()
+        .expect("validated recipe has an attempt");
+    // A zero-execution failure can be replaced in place, even when the
+    // published revision used the final attempt slot.
+    if latest.run_id == record.run_id
+        || !store
+            .read_record_bounded(&latest.run_id)
+            .is_ok_and(|latest| {
+                super::cook_pre_execution::can_replace_pre_execution_attempt(&latest)
+            })
+    {
+        published_feedback_budget(&recipe)?;
+    }
     check_published_pr_open(&pr)
 }
 
@@ -1472,11 +1489,27 @@ mod published_feedback_tests {
     }
 }
 
+/// The newest delivery receipt belongs to the Cook even if a later attempt
+/// failed before dispatch. Keep these reads non-initializing for retry projections.
+pub(super) fn latest_published_attempt(
+    store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    recipe: &super::cook_recipe::AgentTaskCookRecipe,
+) -> Result<Option<(String, agent_task_lifecycle::AgentTaskRunRecord)>> {
+    for attempt in recipe.attempts.iter().rev() {
+        if !agent_task_lifecycle::run_record_exists_readonly_in_store(store, &attempt.run_id)? {
+            continue;
+        }
+        let record = agent_task_lifecycle::exact_record_bounded_in_store(store, &attempt.run_id)?;
+        if let Some(pr) = published_pull_request(&record) {
+            return Ok(Some((pr, record)));
+        }
+    }
+    Ok(None)
+}
+
 /// The pull request a publication receipt proves the attempt is published as
 /// (ready for review or as a draft).
-pub(super) fn published_pull_request(
-    record: &agent_task_lifecycle::AgentTaskRunRecord,
-) -> Option<String> {
+fn published_pull_request(record: &agent_task_lifecycle::AgentTaskRunRecord) -> Option<String> {
     let delivery = super::CookDelivery::from_run_metadata(&record.metadata)?;
     let publication = delivery.publication.as_ref().filter(|p| p.published)?;
     publication
@@ -1948,11 +1981,15 @@ fn recover_cook_once(
             CookRecoveryStep::Retry | CookRecoveryStep::ForkReplacement => {
                 // A fresh provider attempt never starts from a pre-patched
                 // destination (#16292).
-                let record = agent_task_lifecycle::exact_record(run_id)?;
-                if published_pull_request(&record).is_none() {
+                let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
+                let recipe = super::load_recipe(&report.cook_id)?;
+                let record = agent_task_lifecycle::exact_record_bounded_in_store(&store, run_id)?;
+                let published_feedback = report.step == CookRecoveryStep::Retry
+                    && crate::agent_task_feedback::has_pending(&store, &report.cook_id)
+                    && latest_published_attempt(&store, &recipe)?.is_some();
+                if !published_feedback && published_pull_request(&record).is_none() {
                     super::cook_attempt_workspace::prepare_fresh_attempt_workspace_for_cook(
-                        &report.cook_id,
-                        run_id,
+                        &recipe, run_id,
                     )?;
                 }
                 performer.retry(run_id)?

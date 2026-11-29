@@ -448,6 +448,65 @@ pub(crate) fn dependency_provider_snapshot(
     Ok(snapshot)
 }
 
+/// Dependency declarations safe to inspect without executing a provider probe.
+pub(super) fn static_dependency_snapshot(
+    component: &Component,
+    path: &Path,
+) -> Result<crate::deps::DependencyDeclarations> {
+    use crate::deps::{DependencyDeclaration, DependencyDeclarations};
+
+    let mut snapshot = DependencyDeclarations::default();
+    snapshot.identities.insert(component.id.clone());
+    snapshot
+        .identities
+        .extend(component.aliases.iter().cloned());
+    if !path.is_dir() {
+        return Ok(snapshot);
+    }
+
+    let mut adapters = AdapterDependencyProvider::load_local(path)?;
+    if adapters.is_empty() {
+        if let Some(provider) = ManifestDependencyProvider::load(path)? {
+            let status = provider.status_with_filter(None);
+            snapshot.identities.extend(status.dependency_identities);
+            snapshot
+                .packages
+                .extend(
+                    status
+                        .packages
+                        .into_iter()
+                        .map(|package| DependencyDeclaration {
+                            package,
+                            manifest: None,
+                            lockfile: None,
+                        }),
+                );
+            return Ok(snapshot);
+        }
+        adapters = AdapterDependencyProvider::load(path)?;
+    }
+    for provider in adapters {
+        let adapter = provider.adapter;
+        let Some(identity) = &adapter.package_manager().package_identity else {
+            continue;
+        };
+        snapshot.identities.extend(adapter.package_identity()?);
+        snapshot
+            .packages
+            .extend(adapter.packages()?.into_iter().map(|package| {
+                DependencyDeclaration {
+                    package,
+                    manifest: Some(adapter.project_path.join(&identity.manifest)),
+                    lockfile: identity
+                        .lockfile
+                        .as_ref()
+                        .map(|lock| adapter.project_path.join(&lock.path)),
+                }
+            }));
+    }
+    Ok(snapshot)
+}
+
 const DEPENDENCY_ADAPTER_INDEX: &str = "dependency-adapters/index.json";
 const DEPENDENCY_ADAPTER_INDEX_SCHEMA: &str = "homeboy-extension/dependency-adapter-index/v1";
 const DEPENDENCY_ADAPTER_MANIFEST_SCHEMA: &str = "homeboy-extension/dependency-adapter-manifest/v1";
