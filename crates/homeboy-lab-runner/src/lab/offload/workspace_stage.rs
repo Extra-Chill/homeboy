@@ -1,5 +1,6 @@
 //! Workspace sync / remap staging for the standard (non-resident) offload path.
 
+use super::path_materialization::load_primary_rig_spec;
 use super::*;
 use crate::lab::args_util::flag_values;
 use crate::lab_args::verify_cook_workspace_attestations_in_args;
@@ -1539,28 +1540,6 @@ impl RunnerCommandPlan {
     }
 }
 
-fn load_primary_rig_spec(
-    primary_source_path: &Path,
-    rig_id: &str,
-) -> Result<Option<homeboy_rig::RigSpec>> {
-    if !primary_source_path.join("rig.json").is_file() && !primary_source_path.join("rigs").is_dir()
-    {
-        return Ok(None);
-    }
-
-    let Some(discovered) = homeboy_rig::discover_rigs(primary_source_path)?
-        .into_iter()
-        .find(|candidate| candidate.id == rig_id)
-    else {
-        return Ok(None);
-    };
-    let spec = homeboy_rig::load_local_source(
-        &discovered.rig_path.to_string_lossy(),
-        Some(discovered.id.as_str()),
-    )?;
-    Ok(Some(spec))
-}
-
 fn extension_overrides_from_args(args: &[String]) -> Vec<String> {
     flag_values(args, 0, "--extension")
         .into_iter()
@@ -2896,24 +2875,142 @@ mod tests {
                 Some("static-site-importer"),
             );
             let workspaces =
-                rig_declared_path_input_extra_workspaces(&args, Some(&workload), &primary)
-                    .expect("declared path input workspaces");
+                PathMaterializationPlanner::plan(&args, Some(&workload), &primary, false)
+                    .expect("declared path input workspaces")
+                    .extra_workspaces;
             let paths = workspaces
                 .iter()
                 .map(|workspace| workspace.path.clone())
                 .collect::<Vec<_>>();
 
-            assert_eq!(workspaces.len(), 2);
-            assert!(workspaces
-                .iter()
-                .all(|workspace| workspace.role == "rig_path_input"));
+            assert_eq!(workspaces.len(), 3);
+            assert_eq!(
+                workspaces
+                    .iter()
+                    .filter(|workspace| workspace.role == "rig_path_input")
+                    .count(),
+                2
+            );
             assert!(paths.contains(&fixture_root.canonicalize().expect("fixture canonical")));
             assert!(paths.contains(
                 &transformer_root
                     .canonicalize()
                     .expect("transformer canonical")
             ));
-            assert!(!paths.contains(&ignored_root.canonicalize().expect("ignored canonical")));
+            assert!(workspaces.iter().any(|workspace| {
+                workspace.role == "path_setting"
+                    && workspace.path == ignored_root.canonicalize().expect("inferred path")
+            }));
+        });
+    }
+
+    #[test]
+    fn bench_stage_remaps_declared_paths_alongside_an_immutable_reference() {
+        crate::test_support::with_isolated_home(|home| {
+            let primary = home.path().join("primary");
+            let rig = primary.join("rigs/fixture-matrix");
+            let dependency = home.path().join("dependency@matrix");
+            let fixtures = dependency.join("fixtures");
+            let runner_root = home.path().join("runner");
+            std::fs::create_dir_all(&rig).unwrap();
+            std::fs::create_dir_all(&fixtures).unwrap();
+            let spec = serde_json::json!({
+                "id": "fixture-matrix",
+                "bench": { "path_inputs": ["bench_env.FIXTURE_ROOT", "bench_env.TRANSFORMER_PATH"] }
+            })
+            .to_string();
+            std::fs::write(rig.join("rig.json"), &spec).unwrap();
+            let registry = homeboy_core::paths::rigs_in_root(&test_config_root());
+            std::fs::create_dir_all(&registry).unwrap();
+            std::fs::write(registry.join("fixture-matrix.json"), spec).unwrap();
+            std::fs::write(fixtures.join("input.txt"), "fixture").unwrap();
+            git(&dependency, &["init"]);
+            git(&dependency, &["config", "user.email", "test@example.com"]);
+            git(&dependency, &["config", "user.name", "Test User"]);
+            git(&dependency, &["add", "."]);
+            git(&dependency, &["commit", "-m", "fixture source"]);
+            let reference = git_output(&dependency, &["rev-parse", "HEAD"]);
+            let runner_root = runner_root.to_str().unwrap();
+            let runner_id = "lab-bench-path-inputs";
+            crate::create(
+                &serde_json::json!({"id": runner_id, "kind": "local", "workspace_root": runner_root}).to_string(),
+                false,
+            ).unwrap();
+            let reference_setting = format!("bench_env.TRANSFORMER_REFERENCE={reference}");
+            let args = vec![
+                "homeboy".to_string(),
+                "bench".to_string(),
+                "--rig".to_string(),
+                "fixture-matrix".to_string(),
+                "--path".to_string(),
+                primary.display().to_string(),
+                "--setting".to_string(),
+                format!("bench_env.FIXTURE_ROOT={}", fixtures.display()),
+                "--setting".to_string(),
+                reference_setting.clone(),
+                format!(
+                    "--setting=bench_env.TRANSFORMER_PATH={}",
+                    dependency.display()
+                ),
+            ];
+            let contract = LabOffloadCommand {
+                workload: Some(rig_workload(
+                    homeboy_core::lab_contract::LabRigWorkloadKind::Bench,
+                    "fixture-matrix",
+                    None,
+                )),
+                ..homeboy_core::lab_routing::lab_offload_command_from_contract(
+                    homeboy_core::lab_contract::LabCommandContract::portable(
+                        "bench",
+                        None,
+                        false,
+                        &[],
+                    ),
+                    Vec::new(),
+                )
+            };
+            let stage = prepare_lab_offload_workspace_stage(
+                &LabOffloadRequest::for_test(&args),
+                contract.clone(),
+                crate::lab_plan::base_lab_plan(Some(&contract)),
+                runner_id,
+                &primary,
+                &["homeboy".to_string()],
+                Some(runner_root),
+                None,
+                &args,
+                None,
+            )
+            .expect("bench workspace stage");
+            let [extra] = stage.synced_extra_workspaces.as_slice() else {
+                panic!("expected exactly one staged dependency checkout");
+            };
+            let remote = &extra.remote_path;
+            assert!(stage
+                .workspace_mapping
+                .iter()
+                .any(|entry| entry.role() == "rig_path_input" && entry.remote_path() == remote));
+            assert!(Path::new(remote).join("fixtures/input.txt").is_file());
+            assert!(stage
+                .command
+                .contains(&format!("bench_env.FIXTURE_ROOT={remote}/fixtures")));
+            assert!(stage
+                .command
+                .contains(&format!("--setting=bench_env.TRANSFORMER_PATH={remote}")));
+            assert!(stage.command.contains(&reference_setting));
+            let mappings = path_remaps_from_materialization_plan(
+                &stage.path_materialization_plan,
+                Some((&primary, &stage.remote_cwd)),
+            );
+            preflight_lab_offload_remote_dispatch_paths(
+                runner_id,
+                &stage.command,
+                &Default::default(),
+                &primary,
+                &stage.remote_cwd,
+                &mappings,
+            )
+            .expect("staged paths pass dispatch preflight");
         });
     }
 

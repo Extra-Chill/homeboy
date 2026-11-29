@@ -38,12 +38,7 @@ impl PathMaterializationPlanner {
             &workspace_ref_resolutions,
             source_path,
         )?);
-        extra_workspaces.extend(path_values_extra_workspaces(
-            path_setting_values(&args),
-            source_path,
-            "path_setting",
-        )?);
-        extra_workspaces.extend(rig_declared_path_input_extra_workspaces(
+        extra_workspaces.extend(setting_input_extra_workspaces(
             &args,
             workload,
             source_path,
@@ -68,38 +63,46 @@ impl PathMaterializationPlanner {
     }
 }
 
-pub(crate) fn rig_declared_path_input_extra_workspaces(
+fn setting_input_extra_workspaces(
     args: &[String],
     workload: Option<&homeboy_core::lab_contract::LabRigWorkloadArguments>,
     primary_source_path: &Path,
 ) -> Result<Vec<ExtraLabWorkspace>> {
-    if !workload.is_some_and(|workload| {
+    let mut path_inputs = std::collections::BTreeSet::new();
+    if let Some(workload) = workload.filter(|workload| {
         matches!(
             workload.kind,
             homeboy_core::lab_contract::LabRigWorkloadKind::Bench
         )
     }) {
-        return Ok(Vec::new());
-    }
-
-    let mut path_inputs = std::collections::BTreeSet::new();
-    for rig_id in &workload.expect("checked above").rig_ids {
-        let Some(spec) = load_primary_rig_spec(primary_source_path, rig_id)? else {
-            continue;
-        };
-        if let Some(bench) = spec.bench.as_ref() {
-            path_inputs.extend(bench.path_inputs.iter().cloned());
+        for rig_id in &workload.rig_ids {
+            let Some(spec) = load_primary_rig_spec(primary_source_path, rig_id)? else {
+                continue;
+            };
+            if let Some(bench) = spec.bench.as_ref() {
+                path_inputs.extend(bench.path_inputs.iter().cloned());
+            }
         }
     }
 
+    // Resolve declared and inferred inputs independently, then deduplicate by
+    // containing checkout. A sibling scalar (such as a pinned Git SHA) has
+    // no bearing on whether the declared paths need to be staged.
+    let declared = declared_path_input_values(args, &path_inputs.into_iter().collect::<Vec<_>>());
     path_values_extra_workspaces(
-        declared_path_input_values(args, &path_inputs.into_iter().collect::<Vec<_>>()),
+        declared
+            .into_iter()
+            .map(|value| (value, "rig_path_input"))
+            .chain(
+                path_setting_values(args)
+                    .into_iter()
+                    .map(|value| (value, "path_setting")),
+            ),
         primary_source_path,
-        "rig_path_input",
     )
 }
 
-fn load_primary_rig_spec(
+pub(super) fn load_primary_rig_spec(
     primary_source_path: &Path,
     rig_id: &str,
 ) -> Result<Option<homeboy_rig::RigSpec>> {
