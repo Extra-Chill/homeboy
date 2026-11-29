@@ -183,10 +183,11 @@ pub(super) fn run_recover(
     // by the retag-to-HEAD and first-time create paths below, which issue the
     // identical `git tag` and differ only in the error wording.
     let create_tag = |err_label: &str| -> Result<()> {
-        let tag_result = git::tag(
+        let tag_result = git::tag_at(
             Some(&input.component_id),
             Some(&tag_name),
             Some(&format!("Release {}", tag_name)),
+            input.path_override.as_deref(),
         )?;
         if !tag_result.success {
             return Err(Error::git_command_failed(format!(
@@ -201,8 +202,9 @@ pub(super) fn run_recover(
     // by the retag and first-time push paths below, which issue the identical
     // tags-included push and differ only in the error wording.
     let push_tags = |err_label: &str| -> Result<()> {
-        let push_result = git::push(
-            Some(&input.component_id),
+        let push_result = git::push_in_checkout(
+            &input.component_id,
+            &component.local_path,
             git::PushOptions {
                 tags: true,
                 ..Default::default()
@@ -545,7 +547,7 @@ pub(super) fn run_recover(
     if uncommitted.has_changes {
         homeboy_core::log_status!("recover", "Committing uncommitted changes...");
         let msg = git::release_commit_subject(current_version, release_scope.tag_prefix());
-        let commit_result = git::commit(
+        let commit_result = git::commit_at(
             Some(&input.component_id),
             Some(msg.as_str()),
             git::CommitOptions {
@@ -554,6 +556,7 @@ pub(super) fn run_recover(
                 exclude: None,
                 amend: false,
             },
+            input.path_override.as_deref(),
         )?;
         if !commit_result.success {
             return Err(Error::git_command_failed(format!(
