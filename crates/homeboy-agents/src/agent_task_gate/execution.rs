@@ -843,8 +843,10 @@ pub(super) fn run_gate_argv_local(
     report.bench_compare = bench_compare;
     report.termination = termination;
     if let Ok(mut collector) = phase_collector.lock() {
-        let zero_tests = report.stderr.contains("[test-results] Total: 0,")
-            || report.stdout.contains("[test-results] Total: 0,");
+        let zero_tests = [&report.stderr, &report.stdout].into_iter().any(|text| {
+            super::test_evidence::adapter_test_results(text.lines())
+                .is_some_and(|counts| counts.total == 0)
+        });
         if (exit_code != 0 || zero_tests) && visibility != AgentTaskGateVisibility::Private {
             report.test_artifacts = std::mem::take(&mut collector.artifacts);
             let diagnostics = report
@@ -873,20 +875,22 @@ pub(super) fn run_gate_argv_local(
         use std::os::unix::process::ExitStatusExt;
         report.signal = output.status.signal();
     }
-    report.test_execution_outcome = declared_plan.map(|_| match termination {
-        AgentTaskGateTermination::Completed if exit_code == 0 => {
-            homeboy_engine_primitives::test_execution::TestExecutionOutcome::Passed
-        }
-        AgentTaskGateTermination::Completed => {
-            homeboy_engine_primitives::test_execution::TestExecutionOutcome::Failed
-        }
-        AgentTaskGateTermination::TimedOut | AgentTaskGateTermination::NoProgress => {
-            homeboy_engine_primitives::test_execution::TestExecutionOutcome::TimedOut
-        }
-        AgentTaskGateTermination::Cancelled => {
-            homeboy_engine_primitives::test_execution::TestExecutionOutcome::Cancelled
-        }
-    });
+    use homeboy_engine_primitives::test_execution::TestExecutionOutcome;
+    report.test_execution_outcome =
+        if termination == AgentTaskGateTermination::Completed && exit_code == 0 {
+            report
+                .test_evidence()
+                .outcome
+                .or_else(|| declared_plan.map(|_| TestExecutionOutcome::Unknown))
+        } else {
+            declared_plan.map(|_| match termination {
+                AgentTaskGateTermination::Completed => TestExecutionOutcome::Failed,
+                AgentTaskGateTermination::TimedOut | AgentTaskGateTermination::NoProgress => {
+                    TestExecutionOutcome::TimedOut
+                }
+                AgentTaskGateTermination::Cancelled => TestExecutionOutcome::Cancelled,
+            })
+        };
     report.capture = AgentTaskGateCapture {
         stdout: output.capture.stdout,
         stderr: output.capture.stderr,

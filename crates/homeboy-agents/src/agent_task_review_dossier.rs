@@ -79,6 +79,9 @@ pub struct AgentTaskReviewVerifiedCommand {
     pub elapsed_ms: Option<u128>,
     pub command: String,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_execution_outcome:
+        Option<homeboy_engine_primitives::test_execution::TestExecutionOutcome>,
     pub candidate_commit: String,
     pub candidate_tree: String,
     pub evidence_ref: String,
@@ -319,8 +322,8 @@ pub fn review_form_output_declaration(
                         "reason": { "type": "string" }
                     }
                 } },
-                "used_for": { "type": "string" },
-                "evidence": { "type": "array", "description": "Put verification evidence in these review-form fields; Homeboy renders it in the PR body. Do not commit per-task evidence notes under evidence/ or docs/evidence/ (or elsewhere in the repository). Durable documentation belongs in the relevant docs page.", "items": {
+                "used_for": { "type": "string", "description": "Describe the AI's contribution, not the expected result of controller gates." },
+                "evidence": { "type": "array", "description": "Describe observed evidence and its limits. An exit-zero command does not establish that tests ran; report skips or deferrals as such and leave controller gate results to Homeboy. Do not commit per-task evidence notes under evidence/ or docs/evidence/ (or elsewhere in the repository). Durable documentation belongs in the relevant docs page.", "items": {
                     "type": "object", "required": ["summary"], "properties": {
                         "summary": { "type": "string" }, "url": { "type": "string" }
                     }
@@ -733,20 +736,12 @@ pub(crate) fn verified_commands_from_promotion(
     promotion: &crate::agent_task_promotion::AgentTaskPromotionReport,
 ) -> Vec<AgentTaskReviewVerifiedCommand> {
     promotion
-        .deterministic_gates
-        .iter()
+        .visible_successful_candidate_gates()
         .filter_map(|gate| {
             let command = gate.invocation().ok()?.reviewer_command();
-            if !promotion.has_visible_passed_gate_for_command(&command) {
-                return None;
-            }
             let candidate = gate.candidate_checkout.as_ref()?;
-            let (total, passed, failed, ignored) = test_counts(&gate.stdout).map_or(
-                (None, None, None, None),
-                |(total, passed, failed, ignored)| {
-                    (Some(total), Some(passed), Some(failed), Some(ignored))
-                },
-            );
+            let test_evidence = gate.test_evidence();
+            let counts = test_evidence.counts;
             Some(AgentTaskReviewVerifiedCommand {
                 label: promotion
                     .gate_results
@@ -756,38 +751,19 @@ pub(crate) fn verified_commands_from_promotion(
                     .unwrap_or_default(),
                 elapsed_ms: gate.verdict.as_ref().map(|verdict| verdict.elapsed_ms),
                 command,
-                status: format!("{:?}", gate.status).to_ascii_lowercase(),
+                status: "succeeded".to_string(),
+                test_execution_outcome: test_evidence.outcome,
                 candidate_commit: candidate.commit.clone(),
                 candidate_tree: candidate.tree.clone(),
                 evidence_ref: gate.id.clone(),
                 output: published_gate_output(&gate.stdout, &gate.stderr),
-                total,
-                passed,
-                failed,
-                ignored,
+                total: counts.map(|counts| counts.total),
+                passed: counts.map(|counts| counts.passed),
+                failed: counts.map(|counts| counts.failed),
+                ignored: counts.and_then(|counts| counts.ignored),
             })
         })
         .collect()
-}
-
-fn test_counts(stdout: &str) -> Option<(u64, u64, u64, u64)> {
-    let mut found = false;
-    let (passed, failed, ignored) =
-        Regex::new(r"(?m)test result:.*?(\d+) passed; (\d+) failed; (\d+) ignored")
-            .expect("valid test-result regex")
-            .captures_iter(stdout)
-            .try_fold(
-                (0_u64, 0_u64, 0_u64),
-                |(passed, failed, ignored), captures| {
-                    found = true;
-                    Some((
-                        passed.checked_add(captures[1].parse().ok()?)?,
-                        failed.checked_add(captures[2].parse().ok()?)?,
-                        ignored.checked_add(captures[3].parse().ok()?)?,
-                    ))
-                },
-            )?;
-    found.then_some((passed + failed + ignored, passed, failed, ignored))
 }
 
 fn review_form_gap(field: &str, problem: &str) -> Error {
@@ -1153,6 +1129,11 @@ fn gate_evidence_summary(gate: &HomeboyGateResult) -> String {
     } else {
         summary
     };
+    if gate.status == homeboy_core::gate::HomeboyGateStatus::Passed
+        && gate.evidence.get("test_execution_outcome").is_some()
+    {
+        return summary;
+    }
     format!("{summary} ({:?})", gate.status)
 }
 
@@ -1220,7 +1201,7 @@ pub fn render_review_dossier(
         }
         let section = match id {
             AgentTaskReviewSectionId::Summary if !dossier.summary.is_empty() => {
-                Some(("Summary", prose(&dossier.summary)))
+                Some(("Summary", render_summary(dossier)))
             }
             AgentTaskReviewSectionId::WhatChanged if !dossier.what_changed.is_empty() => {
                 let mut changes = dossier.what_changed.clone();
@@ -1252,26 +1233,8 @@ pub fn render_review_dossier(
             ));
         }
     }
-    let steps = dossier
-        .how_to_test
-        .iter()
-        .filter(|step| reviewer_runnable_command(&step.command))
-        .filter(|step| {
-            !dossier
-                .verified_commands
-                .iter()
-                .any(|gate| gate.command.trim() == step.command.trim())
-        })
-        .map(|step| {
-            format!(
-                "- {}; expect {}.",
-                render_command(&step.command),
-                prose(&step.expected)
-            )
-        })
-        .collect::<Vec<_>>();
-    if !steps.is_empty() {
-        blocks.push(format!("## How to test\n{}", steps.join("\n")));
+    if let Some(steps) = render_manual_test_steps(dossier) {
+        blocks.push(format!("## How to test\n{steps}"));
     }
     if !dossier.out_of_scope_changes.is_empty() {
         let files = dossier
@@ -1291,9 +1254,14 @@ pub fn render_review_dossier(
         ));
     }
     let evidence = render_evidence(&dossier.evidence);
-    blocks.push(format!("## Evidence\n{}", if evidence.is_empty() {
+    let evidence = if !evidence.is_empty() {
+        evidence
+    } else if !dossier.verified_commands.is_empty() {
+        "Candidate-bound command evidence is linked under Verification.".to_string()
+    } else {
         "Evidence is missing: no measurements, before/after observations or repro results were supplied.".to_string()
-    } else { evidence }));
+    };
+    blocks.push(format!("## Evidence\n{evidence}"));
     if dossier.ai_assistance.used {
         blocks.push(render_ai_disclosure(&dossier.ai_assistance));
     }
@@ -1303,6 +1271,43 @@ pub fn render_review_dossier(
         blocks.push(render_source_relationships(&dossier.source_relationships));
     }
     blocks.join("\n\n") + "\n"
+}
+
+fn render_manual_test_steps(dossier: &AgentTaskReviewDossier) -> Option<String> {
+    let steps = dossier
+        .how_to_test
+        .iter()
+        .filter(|step| reviewer_runnable_command(&step.command))
+        .filter(|step| {
+            !dossier
+                .verified_commands
+                .iter()
+                .any(|gate| gate.command.trim() == step.command.trim())
+        })
+        .map(|step| {
+            format!(
+                "- {}; expect {}.",
+                render_command(&step.command),
+                prose(&step.expected)
+            )
+        })
+        .collect::<Vec<_>>();
+    (!steps.is_empty()).then(|| steps.join("\n"))
+}
+
+fn render_summary(dossier: &AgentTaskReviewDossier) -> String {
+    use homeboy_engine_primitives::test_execution::TestExecutionOutcome::*;
+
+    let mut summary = prose(&dossier.summary);
+    if dossier.verified_commands.iter().any(|command| {
+        matches!(
+            command.test_execution_outcome,
+            Some(Skipped | Deferred | Unknown)
+        )
+    }) {
+        summary.push_str("\n\nSome successful commands did not confirm test execution. See the recorded gate outcomes for controller verification.");
+    }
+    summary
 }
 
 fn render_delivery(items: &[homeboy_control_plane_contract::CookDeliveryItem]) -> String {
@@ -1377,7 +1382,7 @@ fn render_ai_disclosure(ai: &AgentTaskReviewAiAssistance) -> String {
         })
         .unwrap_or_default();
     format!(
-        "## AI disclosure\nTool: Homeboy Cook. Agent: {}. Model: {}.{cook_time}\n\n{contribution}, under the direction of the Cook requester. Gates were run by Homeboy. A human reviews before merge.",
+        "## AI disclosure\nTool: Homeboy Cook. Agent: {}. Model: {}.{cook_time}\n\n{contribution}, under the direction of the Cook requester. Homeboy reports controller verification separately from this account of the AI's work. A human reviews before merge.",
         prose(&homeboy_tool_disclosure(&ai.tool)),
         prose(&strip_model_tiers(&ai.model))
     )
@@ -1534,7 +1539,10 @@ fn render_verification(dossier: &AgentTaskReviewDossier) -> Option<String> {
         .enumerate()
         .map(|(position, command)| {
             let status = match command.status.as_str() {
-                "succeeded" | "passed" => "passed".to_string(),
+                "succeeded" | "passed" => {
+                    crate::agent_task_gate::command_success_label(command.test_execution_outcome)
+                        .to_string()
+                },
                 other => prose(other),
             };
             let counts = match (command.passed, command.total) {
@@ -2890,7 +2898,7 @@ mod tests {
                 "status": "succeeded",
                 "command": ["sh", "-c", command],
                 "exit_code": 0,
-                "stdout": "test result: FAILED. 175 passed; 2 failed; 0 ignored",
+                "stdout": "test result: ok. 175 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.10s",
                 "candidate_checkout": {
                     "schema": "homeboy/agent-task-gate-candidate-checkout/v2",
                     "commit": "candidate-commit",
@@ -3092,9 +3100,9 @@ mod tests {
         assert_eq!(value.verified_commands[0].evidence_ref, "gate-connection");
         let body = render_review_dossier(&value, &default_profile());
         for expected in [
-            "cargo test connection: passed (175/177) on `candidate-commit`.",
+            "cargo test connection: tests passed (175/177) on `candidate-commit`.",
             "<details><summary>Cook run</summary>",
-            "- Gate 1: tree `candidate-tree`; 2 failed, 0 ignored",
+            "- Gate 1: tree `candidate-tree`; 0 failed, 2 ignored",
         ] {
             assert!(body.contains(expected), "missing `{expected}` in {body}");
         }
@@ -3111,6 +3119,111 @@ mod tests {
             .verify_against_promotion(&promotion)
             .expect("optional claims cannot publish a gate from another candidate");
         assert!(verified.is_empty());
+    }
+
+    #[test]
+    fn exit_zero_command_and_test_execution_are_reported_separately() {
+        use crate::agent_task_gate::run_gate_command;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let templated = tempfile::tempdir().unwrap();
+        std::fs::write(
+            templated.path().join("PULL_REQUEST_TEMPLATE.md"),
+            "## Summary\n\n## How to test\n\n## AI assistance\n",
+        )
+        .unwrap();
+        let unmapped = tempfile::tempdir().unwrap();
+        std::fs::write(
+            unmapped.path().join("PULL_REQUEST_TEMPLATE.md"),
+            "## Summary\n\n## AI assistance\n",
+        )
+        .unwrap();
+        for (program, structured, expected, label, counts) in [
+            (
+                "echo 'WordPress site plan materializer smoke passed.'",
+                None,
+                None,
+                "command succeeded; test execution not confirmed",
+                (None, None),
+            ),
+            (
+                "echo 'SKIP: WordPress parser/serializer files are unavailable. Set STATIC_SITE_IMPORTER_WP_ROOT.' >&2",
+                None,
+                Some("skipped"),
+                "command succeeded; test execution reported skipped",
+                (None, None),
+            ),
+            (
+                "echo 'Runtime test execution was deferred.'",
+                None,
+                Some("deferred"),
+                "command succeeded; test execution deferred",
+                (None, None),
+            ),
+            (
+                "echo 'Unit tests passed.'",
+                Some(homeboy_engine_primitives::test_execution::TestExecutionOutcome::Unknown),
+                Some("unknown"),
+                "command succeeded; test execution not confirmed",
+                (None, None),
+            ),
+            (
+                "echo 'test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s'",
+                None,
+                Some("passed"),
+                "tests passed (3/4)",
+                (Some(3), Some(4)),
+            ),
+            (
+                "echo '[test-results] Total: 4, Passed: 0, Failed: 0, Skipped: 4' >&2",
+                None,
+                Some("skipped"),
+                "command succeeded; test execution reported skipped (0/4)",
+                (Some(0), Some(4)),
+            ),
+            (
+                "echo 'Dependencies installed'",
+                None,
+                None,
+                "command succeeded; test execution not confirmed",
+                (None, None),
+            ),
+        ] {
+            let mut promotion = promotion(program, "candidate-tree");
+            let mut report = run_gate_command(workspace.path(), 1, program).unwrap();
+            if let Some(outcome) = structured {
+                report.test_execution_outcome = Some(outcome);
+            }
+            report.candidate_checkout = promotion.deterministic_gates[0].candidate_checkout.clone();
+            let durable = serde_json::to_value(&report).unwrap();
+            assert_eq!(durable["status"], "succeeded", "{program}");
+            assert_eq!(durable["test_execution_outcome"], serde_json::json!(expected), "{program}");
+            promotion.deterministic_gates = vec![serde_json::from_value(durable).unwrap()];
+            promotion.normalize_gate_outcome();
+            let gate = &promotion.gate_results[0];
+            assert_eq!(gate.status, homeboy_core::gate::HomeboyGateStatus::Passed);
+            assert_eq!(gate.evidence["test_execution_outcome"], serde_json::json!(expected));
+            assert!(gate.summary.starts_with(label.split(" (").next().unwrap()), "{}", gate.summary);
+
+            let mut dossier = dossier();
+            dossier.verified_commands = verified_commands_from_promotion(&promotion);
+            let command = &dossier.verified_commands[0];
+            assert_eq!((command.passed, command.total), counts, "{program}");
+            dossier.how_to_test.push(AgentTaskReviewTestStep {
+                command: program.into(),
+                expected: "stale expectation".into(),
+            });
+            for worktree in [workspace.path(), templated.path(), unmapped.path()] {
+                let body = render_review_dossier_for_worktree(&dossier, &default_profile(), worktree);
+                if matches!(expected, Some("skipped" | "deferred" | "unknown")) {
+                    assert!(!promotion.has_visible_passed_gate_for_command(program));
+                    assert!(body.contains("Some successful commands did not confirm test execution."));
+                }
+                let result = format!(": {label} on `candidate-commit`.");
+                assert_eq!(body.matches(&result).count(), 1, "{body}");
+                assert!(!body.contains("stale expectation"), "{body}");
+            }
+        }
     }
 
     #[test]
@@ -3244,6 +3357,9 @@ mod tests {
             elapsed_ms: Some(1234),
             command: gate_command.into(),
             status: "succeeded".into(),
+            test_execution_outcome: Some(
+                homeboy_engine_primitives::test_execution::TestExecutionOutcome::Passed,
+            ),
             candidate_commit: "cf5ddd58adabe779d1c9d26b16d90d83be16805b".into(),
             candidate_tree: "645eaae2998d0612cd2f08c977a31b49c06fec7d".into(),
             evidence_ref: "https://github.com/Extra-Chill/homeboy/actions/runs/123".into(),
@@ -3425,19 +3541,19 @@ mod tests {
                 Some("gates/studio-gate.sh"),
                 studio_gate,
                 "studio-gate.sh",
-                "- studio-gate.sh (`npm ci; npm run test:unit`): passed on `565192a`. 1200 ms; [retained gate evidence](#cook-gate-output-1).",
+                "- studio-gate.sh (`npm ci; npm run test:unit`): command succeeded; test execution not confirmed on `565192a`. 1200 ms; [retained gate evidence](#cook-gate-output-1).",
             ),
             (
                 None,
                 studio_gate,
                 "npm ci",
-                "- npm ci (`npm ci; npm run test:unit`): passed on `565192a`. 1200 ms; [retained gate evidence](#cook-gate-output-1)." ,
+                "- npm ci (`npm ci; npm run test:unit`): command succeeded; test execution not confirmed on `565192a`. 1200 ms; [retained gate evidence](#cook-gate-output-1)." ,
             ),
             (
                 None,
                 "sh -c \"cargo test -p widget\"",
                 "cargo test -p widget",
-                "- cargo test -p widget: passed on `565192a`. 1200 ms; [retained gate evidence](#cook-gate-output-1).",
+                "- cargo test -p widget: command succeeded; test execution not confirmed on `565192a`. 1200 ms; [retained gate evidence](#cook-gate-output-1).",
             ),
         ];
         for (path, program, expected_label, expected_line) in cases {
@@ -3475,7 +3591,8 @@ mod tests {
                 label: String::new(),
                 elapsed_ms: Some(1200),
                 command: program.into(),
-                status: "passed".into(),
+                status: "succeeded".into(),
+                test_execution_outcome: verified[0].test_execution_outcome,
                 candidate_commit: "565192a0000000000000000000000000000000000".into(),
                 candidate_tree: "645eaae2998d0612cd2f08c977a31b49c06fec7d".into(),
                 evidence_ref: "gate-1".into(),

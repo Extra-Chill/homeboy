@@ -840,13 +840,13 @@ pub(super) fn cargo_test_result(
     let mut filtered = 0;
     let mut found_summary = false;
     for line in stdout.lines().chain(stderr.lines()) {
-        let Some((line_passed, line_failed, line_filtered)) = cargo_test_summary(line) else {
+        let Some(summary) = cargo_test_summary(line) else {
             continue;
         };
         found_summary = true;
-        passed += line_passed;
-        failed += line_failed;
-        filtered += line_filtered;
+        passed += summary.passed;
+        failed += summary.failed;
+        filtered += summary.filtered;
     }
     found_summary.then_some(AgentTaskGateTestResult {
         runner: "cargo".to_string(),
@@ -932,7 +932,16 @@ pub(super) fn is_cargo_test_subcommand(tokens: &[String]) -> bool {
     false
 }
 
-pub(super) fn cargo_test_summary(line: &str) -> Option<(u64, u64, u64)> {
+/// Counts from one libtest `test result:` summary line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CargoTestSummary {
+    pub passed: u64,
+    pub failed: u64,
+    pub ignored: u64,
+    pub filtered: u64,
+}
+
+pub(super) fn cargo_test_summary(line: &str) -> Option<CargoTestSummary> {
     let line = line.trim();
     // A failing run still reports how many tests the filter selected.
     let rest = line
@@ -940,7 +949,7 @@ pub(super) fn cargo_test_summary(line: &str) -> Option<(u64, u64, u64)> {
         .or_else(|| line.strip_prefix("test result: FAILED. "))?;
     let (passed, rest) = cargo_summary_count(rest, " passed; ")?;
     let (failed, rest) = cargo_summary_count(rest, " failed; ")?;
-    let (_, rest) = cargo_summary_count(rest, " ignored; ")?;
+    let (ignored, rest) = cargo_summary_count(rest, " ignored; ")?;
     let (_, rest) = cargo_summary_count(rest, " measured; ")?;
     let (filtered, duration) = cargo_summary_count(rest, " filtered out; finished in ")?;
     let duration = duration.strip_suffix('s')?;
@@ -948,7 +957,12 @@ pub(super) fn cargo_test_summary(line: &str) -> Option<(u64, u64, u64)> {
         && duration
             .chars()
             .all(|character| character.is_ascii_digit() || character == '.'))
-    .then_some((passed, failed, filtered))
+    .then_some(CargoTestSummary {
+        passed,
+        failed,
+        ignored,
+        filtered,
+    })
 }
 
 pub(super) fn cargo_summary_count<'a>(text: &'a str, suffix: &str) -> Option<(u64, &'a str)> {

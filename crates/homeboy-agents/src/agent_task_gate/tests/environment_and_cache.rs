@@ -288,7 +288,7 @@ fn successful_agent_task_gate_report_normalizes_to_passed_gate_result() {
     assert_eq!(result.evidence["exit_code"], 0);
     assert_eq!(result.evidence["stdout"], "ok");
     assert!(result.agent_feedback.is_empty());
-    assert!(result.summary.contains("deterministic gate passed"));
+    assert!(result.summary.contains("command succeeded"));
 }
 
 #[test]

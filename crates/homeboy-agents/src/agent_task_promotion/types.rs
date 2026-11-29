@@ -185,20 +185,33 @@ impl AgentTaskPromotionReport {
         }
     }
 
-    /// A reviewer-visible command needs a durable passing gate for this exact
-    /// command and immutable candidate. Status-only evidence never qualifies.
-    pub fn has_visible_passed_gate_for_command(&self, command: &str) -> bool {
-        matches!(
+    /// A reviewer-visible command needs its own durable successful receipt on
+    /// the immutable candidate, not another receipt for the same command.
+    pub(crate) fn visible_successful_candidate_gates(
+        &self,
+    ) -> impl Iterator<Item = &AgentTaskGateReport> {
+        let applied = matches!(
             self.gate_outcome().status,
             AgentTaskPromotionStatus::Applied | AgentTaskPromotionStatus::VerifiedNoChanges
-        ) && self.deterministic_gates.iter().any(|gate| {
-            gate.visibility == HomeboyGateVisibility::Visible
-                && gate
-                    .invocation()
-                    .map(|invocation| invocation.reviewer_command() == command)
-                    .unwrap_or(false)
+        );
+        self.deterministic_gates.iter().filter(move |gate| {
+            applied
+                && gate.visibility == HomeboyGateVisibility::Visible
                 && durable_gate_passed(gate)
                 && self.gate_candidate_identity_matches(gate)
+        })
+    }
+
+    /// A command that explicitly reports no passed tests cannot prove a repro.
+    pub fn has_visible_passed_gate_for_command(&self, command: &str) -> bool {
+        use homeboy_engine_primitives::test_execution::TestExecutionOutcome;
+        self.visible_successful_candidate_gates().any(|gate| {
+            gate.invocation()
+                .is_ok_and(|invocation| invocation.reviewer_command() == command)
+                && matches!(
+                    gate.test_evidence().outcome,
+                    None | Some(TestExecutionOutcome::Passed)
+                )
         })
     }
 

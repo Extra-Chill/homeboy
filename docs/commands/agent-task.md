@@ -207,6 +207,16 @@ Machine-readable `cook`, `recover`, `recover --candidate-ref`, and `status` resp
 
 ### Cook/Review
 
+The PR's Verification section distinguishes a successful gate command from tests
+that ran and passed. An exit-zero prerequisite or skipped test script can still
+satisfy a command gate. Cook reports explicit skips and deferrals, leaves
+execution unconfirmed when there is no test outcome, and only shows counts
+when the runner supplied them. Use the retained gate evidence, not the command's
+exit status, to assess runtime coverage. Repository PR templates get the same
+gate outcomes. Cook adds a Verification section when the template has no
+testing heading, and drops any manual step that repeats a gate command, so its
+expected result cannot contradict the recorded outcome.
+
 ### File-backed verification gates
 
 Use `--verify-file <path>` or `--private-verify-file <path>` for shell programs

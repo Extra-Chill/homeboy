@@ -51,7 +51,11 @@ fn heading(line: &str) -> Option<&str> {
 
 // Deliberately small vocabulary: repositories own the headings and order;
 // Homeboy only knows the kinds of review data it can supply.
-fn section_content(dossier: &AgentTaskReviewDossier, title: &str) -> Option<String> {
+fn section_content(
+    dossier: &AgentTaskReviewDossier,
+    title: &str,
+    verification_rendered: &mut bool,
+) -> Option<String> {
     let words = title.to_ascii_lowercase();
     let words = words
         .split(|c: char| !c.is_alphanumeric())
@@ -85,21 +89,24 @@ fn section_content(dossier: &AgentTaskReviewDossier, title: &str) -> Option<Stri
                 .join("\n\n"),
         )
     } else if has(&["test", "testing", "verification"]) {
-        let mut content = render_verification(dossier).unwrap_or_default();
-        for step in &dossier.how_to_test {
-            if reviewer_runnable_command(&step.command) {
-                content.push_str(&format!(
-                    "\n- {}; expect {}.",
-                    render_command(&step.command),
-                    prose(&step.expected)
-                ));
-            }
+        // Testing and Verification headings can both appear in a template;
+        // emit the results (and their evidence anchors) only once.
+        if *verification_rendered {
+            return None;
         }
-        Some(content)
+        let verification = render_verification(dossier);
+        *verification_rendered = verification.is_some();
+        Some(
+            [verification, render_manual_test_steps(dossier)]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        )
     } else if has(&["summary", "changes", "description"]) {
         Some(format!(
             "{}\n\n{}",
-            prose(&dossier.summary),
+            render_summary(dossier),
             bullets(&dossier.what_changed)
         ))
     } else {
@@ -113,6 +120,7 @@ fn render_template(dossier: &AgentTaskReviewDossier, template: &str) -> String {
     let template = unchecked.replace_all(template, "${1}[ ]");
     let lines = template.lines().collect::<Vec<_>>();
     let mut output = Vec::new();
+    let mut verification_rendered = false;
     let mut index = 0;
     while index < lines.len() {
         let line = lines[index];
@@ -122,8 +130,8 @@ fn render_template(dossier: &AgentTaskReviewDossier, template: &str) -> String {
         let end = (index..lines.len())
             .find(|&i| heading(lines[i]).is_some())
             .unwrap_or(lines.len());
-        if let Some(content) =
-            section_content(dossier, title).filter(|text| !text.trim().is_empty())
+        if let Some(content) = section_content(dossier, title, &mut verification_rendered)
+            .filter(|text| !text.trim().is_empty())
         {
             output.push(String::new());
             output.push(content);
@@ -141,13 +149,17 @@ fn render_template(dossier: &AgentTaskReviewDossier, template: &str) -> String {
         }
         index = end;
     }
-    if dossier.cook_run.is_some()
-        && !output
-            .iter()
-            .any(|line| line.contains("<a id=\"cook-run\">"))
-    {
-        output.push(String::new());
-        output.extend(render_cook_run(dossier));
+    // A template without a verification heading must still show actual gate
+    // outcomes, not just the candidate identifiers in the Cook run block.
+    if !verification_rendered {
+        if !dossier.verified_commands.is_empty() {
+            if let Some(verification) = render_verification(dossier) {
+                output.extend([String::new(), "## Verification".into(), verification]);
+            }
+        } else if dossier.cook_run.is_some() {
+            output.push(String::new());
+            output.extend(render_cook_run(dossier));
+        }
     }
     output.join("\n").trim_end().to_string() + "\n"
 }

@@ -149,7 +149,17 @@ pub(super) fn gate_result_summary(report: &AgentTaskGateReport, command: &str) -
         .as_ref()
         .map(|evidence| evidence.summary.clone())
         .unwrap_or_else(|| match report.status {
-            AgentTaskGateStatus::Succeeded => format!("deterministic gate passed: {command}"),
+            AgentTaskGateStatus::Succeeded => {
+                if report.visibility == AgentTaskGateVisibility::Private
+                    && report.reveal_policy != AgentTaskGateRevealPolicy::FullEvidence
+                {
+                    return "private deterministic command succeeded".to_string();
+                }
+                format!(
+                    "{}: {command}",
+                    command_success_label(report.test_evidence().outcome)
+                )
+            }
             _ => format!("deterministic gate failed: {command}"),
         })
 }
@@ -211,6 +221,7 @@ pub(super) fn gate_result_evidence(report: &AgentTaskGateReport) -> serde_json::
         }
     }
 
+    let test_evidence = report.test_evidence();
     json!({
         "command": report.command,
         "exit_code": report.exit_code,
@@ -220,6 +231,8 @@ pub(super) fn gate_result_evidence(report: &AgentTaskGateReport) -> serde_json::
         "capture": report.capture,
         "failure_evidence": report.failure_evidence,
         "test_result": report.test_result,
+        "test_execution_outcome": test_evidence.outcome,
+        "test_counts": test_evidence.counts,
         "cargo_selection": report.cargo_selection,
         "environment": report.environment,
     })

@@ -1765,7 +1765,7 @@ fn declared_candidate_and_baseline_replay_identical_argv_deadline_and_outcomes()
     for (exit_code, outcome) in [
         (
             0,
-            homeboy_engine_primitives::test_execution::TestExecutionOutcome::Passed,
+            homeboy_engine_primitives::test_execution::TestExecutionOutcome::Unknown,
         ),
         (
             7,

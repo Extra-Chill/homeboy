@@ -34,13 +34,15 @@ pub enum TestExecutionAdapter {
     HomeboyReviewTest,
 }
 
-/// Terminal result emitted by the executor of a declared test plan. Consumers
-/// project this value directly rather than inferring a timeout from output.
+/// Test execution evidence, distinct from the surrounding command's exit status.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TestExecutionOutcome {
     Passed,
     Failed,
+    Skipped,
+    Deferred,
+    Unknown,
     TimedOut,
     Cancelled,
 }
