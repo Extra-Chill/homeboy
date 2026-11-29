@@ -385,6 +385,18 @@ fn private_at_file_snapshot_directory() -> std::io::Result<std::path::PathBuf> {
     ))
 }
 
+/// A process may start in a subdirectory of the materialized checkout, never
+/// outside it.
+pub(crate) fn cwd_within_workspace(cwd: &str, workspace: &str) -> bool {
+    std::path::Path::new(cwd)
+        .strip_prefix(workspace)
+        .is_ok_and(|suffix| {
+            suffix
+                .components()
+                .all(|component| matches!(component, std::path::Component::Normal(_)))
+        })
+}
+
 /// A staged job's source is runner-owned durable storage, not a controller path.
 /// Verify and extract it before the normal queue executor consumes the command.
 pub(crate) fn materialize_staged_source_artifact(
@@ -409,7 +421,11 @@ pub(crate) fn materialize_staged_source_artifact(
         let dispatch = envelope.dispatch.as_mut().ok_or_else(|| {
             Error::internal_unexpected("staged runner job has no execution dispatch")
         })?;
-        if dispatch.cwd.as_deref() != Some(workspace.remote_cwd.as_str()) {
+        if !dispatch
+            .cwd
+            .as_deref()
+            .is_some_and(|cwd| cwd_within_workspace(cwd, &workspace.remote_cwd))
+        {
             return Err(Error::validation_invalid_argument(
                 "staged_workspace_materialization",
                 "staged runner workspace does not match the claimed execution target",

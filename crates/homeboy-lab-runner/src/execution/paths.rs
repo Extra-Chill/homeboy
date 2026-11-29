@@ -105,10 +105,12 @@ pub(super) fn validate_daemon_process_cwd(
 ) -> Result<()> {
     validate_runner_process_cwd(runner, cwd).map_err(|mut error| {
         if Path::new(cwd).is_absolute() && !Path::new(cwd).is_dir() {
-            let controller_path = source.and_then(|source| source.local_path.as_deref());
+            let controller_path = source.and_then(|source| controller_path_for_cwd(source, cwd));
             error.message = format!(
                 "Lab workspace admission failed at workspace_materialization.verify_cwd: controller path `{}`; expected Lab cwd `{cwd}` must exist and be a directory",
-                controller_path.unwrap_or("unknown (no source mapping submitted)")
+                controller_path
+                    .as_deref()
+                    .unwrap_or("unknown (no source mapping submitted)")
             );
             error.details["stage"] = serde_json::json!("workspace_materialization.verify_cwd");
             error.details["controller_path"] = serde_json::json!(controller_path);
@@ -119,6 +121,24 @@ pub(super) fn validate_daemon_process_cwd(
             );
         }
         error
+    })
+}
+
+/// Translate the Lab cwd back through the submitted workspace mapping, so a
+/// monorepo subdirectory names the controller subdirectory it came from.
+fn controller_path_for_cwd(
+    source: &homeboy_core::source_snapshot::SourceSnapshot,
+    cwd: &str,
+) -> Option<String> {
+    let local = source.local_path.as_deref()?;
+    let suffix = source
+        .remote_path
+        .as_deref()
+        .and_then(|remote| Path::new(cwd).strip_prefix(remote).ok())
+        .filter(|suffix| !suffix.as_os_str().is_empty());
+    Some(match suffix {
+        Some(suffix) => Path::new(local).join(suffix).display().to_string(),
+        None => local.to_string(),
     })
 }
 
@@ -249,6 +269,31 @@ mod validate_remote_cwd_tests {
             validate_daemon_process_cwd(&runner, &cwd.display().to_string(), Some(&source))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn daemon_admission_maps_monorepo_subdirectory_through_submitted_source() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("_lab_workspaces/extrachill-shop-abc");
+        let cwd = workspace.join("plugins/extrachill-shop");
+        let runner = super::super::tests::local_runner(root.path().display().to_string());
+        let mut source = homeboy_core::source_snapshot::existing_remote(
+            &runner.id,
+            &workspace.display().to_string(),
+            None,
+        );
+        source.local_path = Some("/controller/extrachill".to_string());
+
+        let error = validate_daemon_process_cwd(&runner, &cwd.display().to_string(), Some(&source))
+            .expect_err("missing subdirectory must fail at admission");
+
+        assert_eq!(
+            error.details["controller_path"],
+            "/controller/extrachill/plugins/extrachill-shop"
+        );
+        assert!(!error
+            .message
+            .contains("unknown (no source mapping submitted)"));
     }
 
     #[test]

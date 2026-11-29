@@ -535,6 +535,7 @@ pub use lab::secrets::{
     agent_task_runner_provider_secret_env_names,
     preflight_agent_task_runner_provider_secret_env_plan,
 };
+pub use lab::workspace_plan::lab_offload_workspace_root;
 pub use lab::{
     execute_lab_offload, LabJobOverrides, LabOffloadCommand, LabOffloadOutcome, LabOffloadRequest,
     LabOffloadSourcePathMode, LabOffloadWorkspaceModePolicy, LabRunnerSelectionSource,

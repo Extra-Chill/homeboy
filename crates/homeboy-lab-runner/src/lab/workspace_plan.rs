@@ -1,6 +1,6 @@
 //! Workspace sync mode selection and source-checkout preflight for Lab offload.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use homeboy_core::{Error, ErrorCode, Result};
 
@@ -12,6 +12,14 @@ use super::super::{rig_materialization, RunnerWorkspaceSyncMode};
 use super::offload::LabOffloadWorkspaceModePolicy;
 
 use super::super::lab_args::lab_offload_source_path;
+
+/// Keep the requested process directory separate from the checkout we transfer.
+/// A component can depend on siblings outside its own directory.
+pub fn lab_offload_workspace_root(source: &Path) -> PathBuf {
+    homeboy_core::git::toplevel(source)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| source.to_path_buf())
+}
 
 fn requested_lab_workspace_sync_mode(
     policy: LabOffloadWorkspaceModePolicy,
