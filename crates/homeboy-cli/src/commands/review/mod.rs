@@ -565,9 +565,10 @@ pub fn run(mut args: ReviewArgs) -> CmdResult<Value> {
             let requested_source = lint_args.release_readiness_source.clone();
             let component = load_component_with_deadline(&lint_args.comp, deadline)?;
             reject_manual_release_owned_edits_for_lint(&component, &lint_args)?;
-            prepare_local_review_dependencies(&component, &None, deadline)?;
+            let result = prepare_local_review_dependencies(&component, &None, deadline)
+                .and_then(|()| lint::run(review_lint_args(lint_args)));
             to_value_with_readiness_provenance(
-                lint::run(review_lint_args(lint_args)),
+                result,
                 &component,
                 requested_source.as_deref(),
                 "lint",
@@ -577,9 +578,10 @@ pub fn run(mut args: ReviewArgs) -> CmdResult<Value> {
             let deadline = ReviewPreflightDeadline::start();
             let requested_source = test_args.release_readiness_source.clone();
             let component = load_component_with_deadline(&test_args.comp, deadline)?;
-            prepare_local_review_dependencies(&component, &None, deadline)?;
+            let result = prepare_local_review_dependencies(&component, &None, deadline)
+                .and_then(|()| test::run(test_args));
             to_value_with_readiness_provenance(
-                test::run(test_args),
+                result,
                 &component,
                 requested_source.as_deref(),
                 "test",
@@ -692,40 +694,57 @@ fn to_value_with_readiness_provenance<T: Serialize>(
     requested_source: Option<&str>,
     gate: &str,
 ) -> CmdResult<Value> {
-    let (output, exit_code) = result?;
-    let mut value = serde_json::to_value(output).map_err(|error| {
-        homeboy::core::Error::internal_unexpected(format!(
-            "failed to serialize review command output: {error}"
-        ))
-    })?;
+    let Some(requested_source) = requested_source else {
+        return to_value(result);
+    };
+    let (mut value, exit_code) = match result {
+        Ok(result) => to_value(Ok(result))?,
+        Err(error) => (
+            serde_json::json!({"failure": {
+                "code": error.code.as_str(),
+                "message": error.attributed_message(),
+                "details": error.details,
+                "retryable": error.retryable,
+            }}),
+            super::utils::response::exit_code_for_error(error.code),
+        ),
+    };
     let object = value.as_object_mut().ok_or_else(|| {
         homeboy::core::Error::internal_unexpected("review command output was not an object")
     })?;
-    if let Some(requested_source) = requested_source {
-        let provenance = homeboy_release::release::readiness_provenance(component)?;
-        let source_commit = homeboy::core::git::get_head_commit(&component.local_path)?;
-        let execution_provenance = crate::commands::utils::execution_provenance::captured();
-        let runner_id = release_readiness_runner_id(
+    match collect_review_readiness(component, requested_source, gate) {
+        Ok(readiness) => object.insert("release_readiness".to_string(), readiness),
+        // Provenance collection must not replace the original gate failure.
+        Err(error) if exit_code != 0 => object.insert(
+            "release_readiness_error".to_string(),
+            Value::String(error.attributed_message()),
+        ),
+        Err(error) => return Err(error),
+    };
+    Ok((value, exit_code))
+}
+
+fn collect_review_readiness(
+    component: &homeboy::core::component::Component,
+    requested_source: &str,
+    gate: &str,
+) -> homeboy::core::Result<Value> {
+    let execution_provenance = crate::commands::utils::execution_provenance::captured();
+    serde_json::to_value(ReviewChildReadinessEvidence {
+        gate: gate.to_string(),
+        requested_source_commit: requested_source.to_string(),
+        source_commit: homeboy::core::git::get_head_commit(&component.local_path)?,
+        runner_id: release_readiness_runner_id(
             execution_provenance.as_ref(),
             homeboy::core::resource_policy_context::lab_execution_runner_id(),
-        );
-        object.insert(
-            "release_readiness".to_string(),
-            serde_json::to_value(ReviewChildReadinessEvidence {
-                gate: gate.to_string(),
-                requested_source_commit: requested_source.to_string(),
-                source_commit,
-                runner_id,
-                provenance,
-            })
-            .map_err(|error| {
-                homeboy::core::Error::internal_unexpected(format!(
-                    "failed to serialize review readiness evidence: {error}"
-                ))
-            })?,
-        );
-    }
-    Ok((value, exit_code))
+        ),
+        provenance: homeboy_release::release::readiness_provenance(component)?,
+    })
+    .map_err(|error| {
+        homeboy::core::Error::internal_unexpected(format!(
+            "failed to serialize review readiness evidence: {error}"
+        ))
+    })
 }
 
 fn release_readiness_runner_id(
@@ -2178,6 +2197,51 @@ mod tests {
                 .finish_running_run(&run.id, RunStatus::Skipped, None)
                 .expect("cancel review");
             assert!(review_dependency_hydration_is_cancelled(Some(&run.id)));
+        });
+    }
+
+    #[test]
+    fn portable_review_gate_error_emits_typed_readiness_and_original_diagnostic() {
+        homeboy::core::test_support::with_isolated_home(|_| {
+            let (_temp, repo) =
+                homeboy::core::test_support::shared_committed_git_repo_fixture("portable-review");
+            let component = homeboy::core::component::Component {
+                id: "portable-review".to_string(),
+                local_path: repo.display().to_string(),
+                ..Default::default()
+            };
+            let source = homeboy::core::git::get_head_commit(&component.local_path).unwrap();
+            let error = crate::commands::utils::response::attach_portable_review_error_run(
+                homeboy::core::Error::internal_unexpected("test workflow could not start"),
+                true,
+                Some("portable-error-run"),
+                "test",
+            );
+            let (data, code) = to_value_with_readiness_provenance::<Value>(
+                Err(error),
+                &component,
+                Some(&source),
+                "test",
+            )
+            .expect("structured gate failure");
+            let envelope =
+                crate::commands::utils::response::cli_response_for_json_result_for_identity(
+                    &Ok(data),
+                    code,
+                    &crate::commands::utils::response::CommandIdentity::with_operation(
+                        "review", "test",
+                    ),
+                    None,
+                );
+            let envelope = serde_json::to_value(envelope).unwrap();
+            assert_eq!(envelope["success"], false);
+            assert_eq!(envelope["summary"], "test workflow could not start");
+            assert_eq!(envelope["run"]["id"], "portable-error-run");
+            assert_eq!(
+                envelope["data"]["release_readiness"]["source_commit"],
+                source
+            );
+            assert_eq!(envelope["data"]["release_readiness"]["gate"], "test");
         });
     }
 

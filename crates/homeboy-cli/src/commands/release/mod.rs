@@ -765,7 +765,8 @@ struct PortableStageChildResult {
     passed: bool,
     runner_id: Option<String>,
     evidence_refs: Vec<String>,
-    provenance: ReleaseReadinessProvenance,
+    provenance: Option<ReleaseReadinessProvenance>,
+    failure: Option<String>,
 }
 
 trait PortableStageDispatcher {
@@ -826,9 +827,37 @@ impl PortableStageDispatcher for CliPortableStageDispatcher {
                 Some(request.path.to_string()),
             )
         })?;
-        let envelope =
-            read_portable_review_child_envelope(&output_path, request.gate, &output.stderr)?;
-        envelope.project(output.status.success(), request.source_commit, request.gate)
+        let process_passed = output.status.success();
+        let mut child =
+            match read_portable_review_child_envelope(&output_path, request.gate, &output.stderr) {
+                Ok(envelope) => {
+                    envelope.project(process_passed, request.source_commit, request.gate)?
+                }
+                Err(error) if !process_passed => {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    let reason = if stderr.trim().is_empty() {
+                        format!("{} ({})", error.message, output.status)
+                    } else {
+                        homeboy_engine_primitives::text::truncate_tail_chars(
+                            stderr.trim(),
+                            4096,
+                            "[child stderr truncated]\n",
+                        )
+                    };
+                    PortableStageChildResult {
+                        passed: false,
+                        runner_id: None,
+                        evidence_refs: Vec::new(),
+                        provenance: None,
+                        failure: Some(reason),
+                    }
+                }
+                Err(error) => return Err(error),
+            };
+        if !child.passed && child.runner_id.is_none() {
+            child.runner_id = request.requested_runner_id.map(str::to_string);
+        }
+        Ok(child)
     }
 }
 
@@ -873,7 +902,24 @@ struct PortableReviewChildEnvelope {
     #[serde(default)]
     evidence: Vec<PortableChildArtifactRef>,
     #[serde(default)]
-    data: Option<PortableReviewChildData>,
+    data: serde_json::Value,
+    summary: Option<String>,
+    exit_code: Option<i32>,
+    diagnostics: Option<PortableChildDiagnostics>,
+    error: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct PortableChildDiagnostics {
+    message: String,
+    failure_digest: Option<PortableChildFailureDigest>,
+}
+
+#[derive(Deserialize)]
+struct PortableChildFailureDigest {
+    summary: String,
+    #[serde(default)]
+    artifact_refs: Vec<PortableChildArtifactRef>,
 }
 
 #[derive(Default, Deserialize)]
@@ -890,11 +936,6 @@ struct PortableChildRunRef {
 struct PortableChildArtifactRef {
     uri: String,
 }
-#[derive(Deserialize)]
-struct PortableReviewChildData {
-    release_readiness: PortableChildReadinessEvidence,
-}
-
 #[derive(Deserialize)]
 struct PortableChildReadinessEvidence {
     gate: String,
@@ -925,30 +966,76 @@ impl PortableReviewChildEnvelope {
                 .into_iter()
                 .map(|run| format!("run://{}", run.id)),
         );
+        let digest = self
+            .diagnostics
+            .as_ref()
+            .and_then(|diagnostics| diagnostics.failure_digest.as_ref());
+        if let Some(digest) = digest {
+            evidence_refs.extend(
+                digest
+                    .artifact_refs
+                    .iter()
+                    .map(|reference| reference.uri.clone()),
+            );
+        }
         evidence_refs.sort();
         evidence_refs.dedup();
-        let child = self.data.ok_or_else(|| {
-            homeboy::core::Error::validation_invalid_argument(
-                "release.preflight",
-                "portable child omitted typed readiness evidence",
-                None,
-                None,
-            )
-        })?;
-        let readiness = child.release_readiness;
-        if process_passed && self.success {
+        let passed = process_passed
+            && self.success
+            && self.exit_code.unwrap_or(0) == 0
+            && self.error.is_none();
+        // Decode readiness independently so an absent or malformed payload never
+        // masks the diagnostics or references of a failed child.
+        let readiness = self
+            .data
+            .get("release_readiness")
+            .and_then(|value| PortableChildReadinessEvidence::deserialize(value).ok());
+        let failure = if passed {
+            let readiness = readiness.as_ref().ok_or_else(|| {
+                homeboy::core::Error::validation_invalid_argument(
+                    "release.preflight",
+                    "portable child claimed success without valid typed readiness evidence",
+                    None,
+                    None,
+                )
+            })?;
             validate_portable_child_success(
-                &readiness,
+                readiness,
                 requested_source_commit,
                 expected_gate,
                 &evidence_refs,
             )?;
-        }
+            None
+        } else {
+            Some(
+                digest
+                    .map(|digest| digest.summary.as_str())
+                    .or(self.summary.as_deref())
+                    .or(self
+                        .diagnostics
+                        .as_ref()
+                        .map(|diagnostics| diagnostics.message.as_str()))
+                    .or(self.error.as_ref().and_then(|error| {
+                        error
+                            .as_str()
+                            .or_else(|| error.get("message").and_then(serde_json::Value::as_str))
+                    }))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        format!(
+                            "portable {expected_gate} preflight failed without reporting a cause"
+                        )
+                    }),
+            )
+        };
         Ok(PortableStageChildResult {
-            passed: process_passed && self.success,
-            runner_id: readiness.runner_id,
+            passed,
+            runner_id: readiness
+                .as_ref()
+                .and_then(|readiness| readiness.runner_id.clone()),
             evidence_refs,
-            provenance: readiness.provenance,
+            provenance: readiness.map(|readiness| readiness.provenance),
+            failure,
         })
     }
 }
@@ -1069,11 +1156,11 @@ fn run_portable_preflight_with(
                 gate_results.push(ReleaseReadinessGateResult {
                     gate: gate.to_string(),
                     status: if child.passed { "passed" } else { "failed" }.to_string(),
-                    reason: None,
+                    reason: child.failure,
                     source_sha: Some(commit.clone()),
                     runner_id: child.runner_id,
                     evidence_refs: child.evidence_refs,
-                    provenance: Some(child.provenance),
+                    provenance: child.provenance,
                     local_only: None,
                 });
             }
@@ -2355,12 +2442,13 @@ jobs:
 
         assert!(projected.passed);
         assert_eq!(projected.runner_id.as_deref(), Some("lab-runner-7"));
+        let provenance = projected.provenance.expect("child provenance");
         assert_eq!(
-            projected.provenance.dependencies["fixture-dependency"],
+            provenance.dependencies["fixture-dependency"],
             "child-locked-sha"
         );
         assert_eq!(
-            projected.provenance.extensions["fixture-extension"],
+            provenance.extensions["fixture-extension"],
             "sha256:child-manifest"
         );
         assert_eq!(
@@ -2502,13 +2590,14 @@ jobs:
                 passed: true,
                 runner_id: Some("test-runner".to_string()),
                 evidence_refs: vec![format!("evidence://{}", request.gate)],
-                provenance: ReleaseReadinessProvenance {
+                provenance: Some(ReleaseReadinessProvenance {
                     dependencies: std::collections::BTreeMap::from([(
                         "fixture".to_string(),
                         "locked".to_string(),
                     )]),
                     extensions: Default::default(),
-                },
+                }),
+                failure: None,
             })
         }
     }
@@ -2656,7 +2745,8 @@ jobs:
                     passed: true,
                     runner_id: Some("lab".to_string()),
                     evidence_refs: Vec::new(),
-                    provenance: self.0.clone(),
+                    provenance: Some(self.0.clone()),
+                    failure: None,
                 })
             }
         }
@@ -2689,39 +2779,183 @@ jobs:
     }
 
     #[test]
-    fn portable_preflight_reads_only_the_structured_output_file() {
-        let output = tempfile::NamedTempFile::new().expect("output file");
-        std::fs::write(
-            output.path(),
-            serde_json::to_vec(&serde_json::json!({
-                "success": true,
-                "evidence": [{ "uri": "run://portable-test" }],
-                "data": {
-                    "release_readiness": {
+    fn portable_preflight_accepts_routed_child_output() {
+        use homeboy::core::{lab_offload, lab_routing, plan};
+
+        const FIXTURE: &str = "HOMEBOY_TEST_PORTABLE_REVIEW_ROUTE";
+        if std::env::var_os(FIXTURE).is_none() {
+            // The Lab provider registry is global; install the fixture only in
+            // a process dedicated to this test.
+            let test = concat!(
+                module_path!(),
+                "::portable_preflight_accepts_routed_child_output"
+            );
+            let test = test.split_once("::").unwrap().1;
+            let result = homeboy::core::test_support::run_child_test(
+                Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", test])
+                    .env(FIXTURE, "1"),
+                test,
+            );
+            assert!(result.status.success(), "{result:?}");
+            return;
+        }
+
+        struct RunnerFixture;
+        impl lab_offload::LabOffloadProvider for RunnerFixture {
+            fn execute_lab_offload(
+                &self,
+                request: lab_routing::LabRoutingRequest<'_>,
+            ) -> homeboy::core::Result<lab_offload::LabOffloadOutcome> {
+                assert!(request.output_file_requested);
+                assert!(!request.detach_after_handoff);
+                let stdout = serde_json::json!({
+                    "schema": "homeboy/command-result/v3",
+                    "command": "review",
+                    "operation": "test",
+                    "success": true,
+                    "exit_code": 0,
+                    "run": {"id": "portable-test"},
+                    "data": {"release_readiness": {
                         "gate": "test",
                         "requested_source_commit": "source",
                         "source_commit": "source",
                         "runner_id": "homeboy-lab",
-                        "provenance": { "dependencies": { "fixture": "locked" } }
-                    }
-                }
-            }))
-            .expect("serialize envelope"),
-        )
-        .expect("write envelope");
+                        "provenance": {"dependencies": {"fixture": "locked"}}
+                    }}
+                })
+                .to_string();
+                Ok(lab_offload::LabOffloadOutcome::Offloaded {
+                    plan: plan::HomeboyPlan::for_description(
+                        plan::PlanKind::LabOffload,
+                        "review test fixture",
+                    ),
+                    stdout,
+                    stderr: String::new(),
+                    exit_code: 0,
+                    output_file_content: None,
+                })
+            }
+        }
 
-        let envelope = read_portable_review_child_envelope(
-            output.path(),
-            "test",
-            b"ordinary child progress remains outside the structured result",
+        let output = tempfile::NamedTempFile::new().expect("output file");
+        let path = output.path().to_str().unwrap();
+        let placement = crate::cli_surface::Placement::Lab;
+        let runner = Some("homeboy-lab");
+        lab_offload::register_lab_offload_provider(std::sync::Arc::new(RunnerFixture));
+        let outcome = lab_routing::dispatch_lab_offload(
+            lab_routing::LabRoutingRequest {
+                placement_decision: lab_routing::compatibility_placement_decision(
+                    placement, runner, false,
+                ),
+                command: None,
+                normalized_args: &[],
+                explicit_runner: runner,
+                placement,
+                allow_local_fallback: false,
+                allow_dirty_lab_workspace: false,
+                skip_deps_hydration: false,
+                delete_workspace_on_failure: false,
+                capture_patch: false,
+                mutation_flag: None,
+                timeout: None,
+                placement_outcome_target: None,
+                detach_after_handoff: false,
+                output_file_requested: true,
+                read_only_polling: false,
+                local_output_file: Some(path),
+                durable_agent_task_plan: None,
+                durable_run_id: None,
+                source_path: None,
+                expected_source_snapshot_identity: None,
+                verified_cook_baseline: None,
+                require_controller_git_bundle: false,
+                job_overrides: Default::default(),
+            },
+            runner,
+            Box::new(lab_routing::NoopLabDispatchObserver),
         )
-        .expect("structured output is authoritative");
+        .expect("route review test");
+        let lab_routing::LabRouteOutcome::Offloaded(routed) = outcome else {
+            panic!("expected terminal Lab output");
+        };
+        assert!(!routed.stdout.contains("release_readiness"));
+        homeboy::core::io::output_file::write_output_file(
+            path,
+            routed
+                .output_file_content
+                .as_deref()
+                .unwrap_or(&routed.stdout),
+        )
+        .unwrap();
+        let envelope = read_portable_review_child_envelope(output.path(), "test", b"").unwrap();
         let projected = envelope
-            .project(true, "source", "test")
-            .expect("valid evidence");
-
+            .project(routed.exit_code == 0, "source", "test")
+            .unwrap();
         assert!(projected.passed);
-        assert_eq!(projected.runner_id.as_deref(), Some("homeboy-lab"));
+        assert_eq!(projected.runner_id.as_deref(), runner);
+        assert_eq!(projected.evidence_refs, ["run://portable-test"]);
+    }
+
+    #[test]
+    fn portable_preflight_projects_child_failure_without_readiness() {
+        for (process_passed, success, exit_code, data) in [
+            (
+                false,
+                true,
+                0,
+                serde_json::json!({"test_counts": {"failed": 1}}),
+            ),
+            (true, false, 0, serde_json::Value::Null),
+            (
+                true,
+                true,
+                1,
+                serde_json::json!({"release_readiness": {"gate": "test"}}),
+            ),
+        ] {
+            let envelope: PortableReviewChildEnvelope = serde_json::from_value(serde_json::json!({
+                "schema": "homeboy/command-result/v3",
+                "success": success,
+                "exit_code": exit_code,
+                "summary": "PHPUnit could not start: wp-codebox not found",
+                "run": {"id": "failed-review"},
+                "artifacts": [{"uri": "runner-artifact://homeboy-lab/test.log"}],
+                "data": data,
+            }))
+            .expect("read failed child envelope");
+            let child = envelope
+                .project(process_passed, "source", "test")
+                .expect("project failed child");
+            assert!(!child.passed);
+            assert_eq!(
+                child.failure.as_deref(),
+                Some("PHPUnit could not start: wp-codebox not found")
+            );
+            assert_eq!(
+                child.evidence_refs,
+                [
+                    "run://failed-review",
+                    "runner-artifact://homeboy-lab/test.log"
+                ]
+            );
+            assert!(child.provenance.is_none());
+        }
+    }
+
+    #[test]
+    fn portable_preflight_rejects_success_without_readiness() {
+        let envelope: PortableReviewChildEnvelope = serde_json::from_value(serde_json::json!({
+            "success": true,
+            "data": {"test_counts": {"failed": 0}},
+        }))
+        .expect("read child envelope");
+        let error = envelope
+            .project(true, "source", "test")
+            .expect_err("success must prove readiness");
+        assert!(error
+            .message
+            .contains("without valid typed readiness evidence"));
     }
 
     #[test]
