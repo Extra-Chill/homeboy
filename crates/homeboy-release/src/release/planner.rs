@@ -45,7 +45,10 @@ pub(crate) fn plan(component_id: &str, options: &ReleaseOptions) -> Result<Relea
     let mut v = ValidationCollector::new();
     let mut warnings = Vec::new();
 
-    let release_scope = ReleaseScope::resolve(&component, component_id)?;
+    let mut release_scope = ReleaseScope::resolve(&component, component_id)?;
+    if options.cascade_preview {
+        release_scope = release_scope.with_local_history();
+    }
     let version_info = v.capture(version::read_component_version(&component), "version");
     if options.pipeline.protected_branch_resume {
         v.finish()?;
@@ -69,7 +72,7 @@ pub(crate) fn plan(component_id: &str, options: &ReleaseOptions) -> Result<Relea
         ));
     }
     if !options.pipeline.head {
-        if let Some(info) = version_info.as_ref() {
+        if let Some(info) = version_info.as_ref().filter(|_| !options.cascade_preview) {
             if let Some(tag) = authoritative_descendant_release_tag(&release_scope, &info.version)?
             {
                 return Ok(super::planning_policy::superseded_release_plan(
@@ -171,7 +174,9 @@ pub(crate) fn plan(component_id: &str, options: &ReleaseOptions) -> Result<Relea
             component_id,
             options,
             semver_recommendation.clone(),
-            release_already_at_head.as_deref().filter(|_| !has_refresh),
+            release_already_at_head
+                .as_deref()
+                .filter(|_| !has_refresh && !options.pending_cascade_pin),
         ) {
             skip_plan.plan.warnings.extend(warnings);
             return Ok(skip_plan);

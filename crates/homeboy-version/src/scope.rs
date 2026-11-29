@@ -10,6 +10,7 @@ pub struct ReleaseScope {
     pub path_prefix: String,
     pub tag_prefix: Option<String>,
     pub path_prefixes: Vec<String>,
+    local_history_only: bool,
 }
 
 impl ReleaseScope {
@@ -48,7 +49,14 @@ impl ReleaseScope {
             path_prefix,
             tag_prefix,
             path_prefixes,
+            local_history_only: false,
         })
+    }
+
+    /// Use locally materialized history without fetching tags or objects.
+    pub fn with_local_history(mut self) -> Self {
+        self.local_history_only = true;
+        self
     }
 
     pub fn tag_name(&self, version: &str) -> String {
@@ -75,7 +83,9 @@ impl ReleaseScope {
     }
 
     pub fn commits_since_latest_tag(&self) -> Result<(Option<String>, Vec<git::CommitInfo>)> {
-        git::fetch_tags(&self.git_root)?;
+        if !self.local_history_only {
+            git::fetch_tags(&self.git_root)?;
+        }
         let latest_tag = self.latest_tag()?;
         let commits = git::get_component_changes_since_tag(&self.component, latest_tag.as_deref())?;
         Ok((latest_tag, commits))

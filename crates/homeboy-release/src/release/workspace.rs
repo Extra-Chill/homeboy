@@ -568,7 +568,7 @@ fn release_finalization_receipt_matches_record(record: &OperationRecord) -> bool
             )
 }
 
-fn in_place_eligible(
+pub(super) fn in_place_eligible(
     component: &Component,
     head_release: bool,
     prepared_release_pr_resume: bool,

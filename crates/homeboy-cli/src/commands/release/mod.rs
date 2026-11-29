@@ -318,8 +318,12 @@ pub struct ReleaseExecuteArgs {
     /// dependency on it: update the dependent's declared dependency pin and
     /// release it with an automatic patch bump, transitively. Single-component
     /// releases only.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["project", "recover", "head", "protected_branch", "package_only", "deploy", "from_artifacts", "owner_run_ref", "preflight_runner"])]
     cascade: bool,
+
+    /// Verify this reviewed --cascade --dry-run plan ID before changing any repository.
+    #[arg(long, requires_all = ["cascade", "apply"], conflicts_with = "dry_run")]
+    cascade_plan: Option<String>,
 }
 
 impl ReleaseArgs {
@@ -342,10 +346,6 @@ pub struct ReleaseOutput {
     pub result: ReleaseCommandResult,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<release::ReleaseWorkspaceOutput>,
-    /// Dependency-aware cascade result, present when `--cascade` released
-    /// dependents after this component.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cascade: Option<release::CascadeResult>,
     #[serde(
         rename = "_homeboy_actionable",
         skip_serializing_if = "Option::is_none"
@@ -406,6 +406,11 @@ pub struct ResolveOutput {
 pub enum ReleaseCommandOutput {
     Candidate(candidate::CandidatePublication),
     Single(Box<ReleaseOutput>),
+    Cascade {
+        command: &'static str,
+        #[serde(flatten)]
+        output: CascadeOutput,
+    },
     Batch(BatchReleaseOutput),
     Package(Box<ReleasePackageOutput>),
     ArtifactSourceAuthority(ArtifactSourceAuthorityOutput),
@@ -417,6 +422,15 @@ pub enum ReleaseCommandOutput {
     Resolve(ResolveOutput),
     ReadinessShow(ReleaseReadinessShowOutput),
     ReadinessList(ReleaseReadinessListOutput),
+}
+
+#[derive(Serialize)]
+#[serde(tag = "variant", rename_all = "kebab-case")]
+pub enum CascadeOutput {
+    #[serde(rename = "cascade-preview")]
+    Preview { cascade_plan: release::CascadePlan },
+    #[serde(rename = "cascade-applied")]
+    Applied { cascade: release::CascadeResult },
 }
 
 fn map_nested<T>(
@@ -1149,6 +1163,9 @@ fn run_execute(args: ReleaseExecuteArgs) -> CmdResult<ReleaseCommandOutput> {
     }
     let component_ids = resolve_component_ids(&args, &args.components)?;
     validate_positional_component_ids(&args, &component_ids)?;
+    if args.cascade {
+        return run_cascade(args, &component_ids, skip_checks, skip_checks_granular);
+    }
     if args.package_only {
         validate_package_only_intent(&args, &component_ids)?;
     }
@@ -1181,7 +1198,6 @@ fn run_execute(args: ReleaseExecuteArgs) -> CmdResult<ReleaseCommandOutput> {
                     actionable: release_actionable_metadata(&result),
                     result,
                     workspace: None,
-                    cascade: None,
                 })),
                 0,
             ));
@@ -1253,26 +1269,14 @@ fn run_execute(args: ReleaseExecuteArgs) -> CmdResult<ReleaseCommandOutput> {
             release::run_command_with_workspace(input.clone(), args.owner_run_ref.as_deref())?;
         let result = workspace_result.result;
 
-        let cascade = run_cascade_if_requested(&args, component_id, &result, &input)?;
-
         return Ok((
             ReleaseCommandOutput::Single(Box::new(ReleaseOutput {
                 variant: "single",
                 actionable: release_actionable_metadata(&result),
                 result,
                 workspace: workspace_result.workspace,
-                cascade,
             })),
             exit_code,
-        ));
-    }
-
-    if args.cascade {
-        return Err(homeboy::core::Error::validation_invalid_argument(
-            "cascade",
-            "--cascade releases dependents of a single component; run one component at a time",
-            None,
-            None,
         ));
     }
 
@@ -1398,43 +1402,65 @@ fn release_actionable_metadata(result: &ReleaseCommandResult) -> Option<CommandA
     (!metadata.is_empty()).then_some(metadata)
 }
 
-/// Run the dependency-aware cascade after a single-component release, when
-/// `--cascade` was requested and the component actually released.
-fn run_cascade_if_requested(
-    args: &ReleaseExecuteArgs,
-    component_id: &str,
-    result: &ReleaseCommandResult,
-    input: &ReleaseCommandInput,
-) -> Result<Option<release::CascadeResult>, homeboy::core::Error> {
-    if !args.cascade {
-        return Ok(None);
-    }
-
-    if args.dry_run_args.dry_run {
-        return Err(homeboy::core::Error::validation_invalid_argument(
+fn run_cascade(
+    args: ReleaseExecuteArgs,
+    component_ids: &[String],
+    skip_checks: bool,
+    skip_checks_granular: Vec<String>,
+) -> CmdResult<ReleaseCommandOutput> {
+    let [component_id] = component_ids else {
+        return Err(homeboy::core::Error::invalid_argument(
             "cascade",
-            "--cascade mutates and releases dependents; it cannot be combined with --dry-run",
-            None,
-            None,
+            "Cascade requires one root component",
+        ));
+    };
+    if matches!(args.preflight_placement, ReleasePreflightPlacementArg::Lab) {
+        return Err(homeboy::core::Error::invalid_argument(
+            "cascade",
+            "Lab-preflight releases require separate authorization per component",
         ));
     }
-
-    // Only cascade when the upstream actually produced a release; a skipped or
-    // failed upstream has no new coordinates to propagate.
-    if result.status != "released" {
-        return Ok(None);
+    let dry_run = args.dry_run_args.dry_run;
+    if !dry_run && (!args.apply || args.cascade_plan.is_none()) {
+        return Err(homeboy::core::Error::invalid_argument(
+            "cascade",
+            "Run --cascade --dry-run first, then pass --cascade --apply --cascade-plan <ID>",
+        ));
     }
-
-    let component = component::resolve_effective(Some(component_id), args.path.as_deref(), None)?;
-    let sha = homeboy::core::git::get_head_commit(&component.local_path).unwrap_or_default();
-    let root = release::ReleasedCoordinates {
-        component_id: component_id.to_string(),
-        version: result.new_version.clone().unwrap_or_default(),
-        tag: result.tag.clone().unwrap_or_default(),
-        sha,
+    if args.no_github_release && !args.i_know_this_is_a_manual_tag_only_release {
+        return Err(homeboy::core::Error::invalid_argument("cascade", "Cascade tag-only releases require --i-know-this-is-a-manual-tag-only-release for every node"));
+    }
+    let input = ReleaseCommandInput {
+        pipeline: args.pipeline_options(),
+        component_id: component_id.clone(),
+        path_override: args.path,
+        dry_run,
+        skip_checks,
+        skip_checks_granular,
+        skip_build_validation: args.skip_build_validation,
+        skip_deps_hydration: crate::commands::skip_deps_hydration(),
+        bump_override: args.bump,
+        force_lower_bump: args.force_lower_bump,
+        skip_github_release: args.no_github_release,
+        git_identity: args.git_identity,
+        ..Default::default()
     };
-
-    Ok(Some(release::run_cascade(&root, input)?))
+    let output = if let Some(id) = args.cascade_plan {
+        CascadeOutput::Applied {
+            cascade: release::apply_cascade(&input, &id)?,
+        }
+    } else {
+        CascadeOutput::Preview {
+            cascade_plan: release::plan_cascade(&input)?,
+        }
+    };
+    Ok((
+        ReleaseCommandOutput::Cascade {
+            command: "release",
+            output,
+        },
+        0,
+    ))
 }
 
 fn run_package_only(
@@ -1922,6 +1948,7 @@ mod tests {
             i_know_this_is_a_manual_tag_only_release: false,
             git_identity: None,
             cascade: false,
+            cascade_plan: None,
         }
     }
 
@@ -2285,7 +2312,6 @@ jobs:
             actionable: release_actionable_metadata(&result),
             result,
             workspace: None,
-            cascade: None,
         };
         let data = serde_json::to_value(output).expect("serialize release result");
         let response = crate::commands::utils::response::cli_response_for_json_result_for_command(

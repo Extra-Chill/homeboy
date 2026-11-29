@@ -1,415 +1,672 @@
-//! Generic, dependency-aware release cascade.
-//!
-//! After an upstream component is released, the cascade releases every dependent
-//! that declares a dependency on it: it updates the dependent's declared
-//! dependency pin through a generic extension action ([`UPDATE_DEPENDENCY_ACTION`])
-//! and then releases the dependent with an automatic patch bump.
-//!
-//! The cascade is framework-agnostic. Core carries only generic dependency
-//! coordinates — the released component id, the package name that links the two
-//! components, and the released version/tag/sha. Package-manager specifics (e.g.
-//! rewriting a Composer custom-package's `dist.url`/`source.reference` or
-//! regenerating a lockfile) live entirely in extensions, behind the
-//! `release.update_dependency` action. No package-manager strings appear here.
+//! Preview and apply share one frozen, dependency-aware release schedule.
 
-use std::collections::BTreeMap;
-
-use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::time::Duration;
 
 use homeboy_core::component::{self, Component};
-use homeboy_core::deps::{self, DependencyStackPlanStep};
 use homeboy_core::error::{Error, Result};
-use homeboy_core::extension;
-use homeboy_core::git;
+use homeboy_core::{extension, git, plan::PlanStepStatus};
+use homeboy_engine_primitives::{content_hash::sha256_hex, shell::shell_arg};
+use serde::Serialize;
+use serde_json::json;
 
+use super::cascade_graph::{self, CascadeEdge};
+use super::scope::ReleaseScope;
 use super::types::ReleaseCommandInput;
+use super::workflow::{
+    command_bump, command_options, extract_new_version_from_plan, skipped_reason_from_plan,
+};
 
-/// Generic extension action a dependent's extension implements to update its
-/// declared pin on a just-released upstream. Receives the released coordinates
-/// in the action payload's `dependency` block (see
-/// [`build_update_dependency_payload`]).
-pub(crate) const UPDATE_DEPENDENCY_ACTION: &str = "release.update_dependency";
+const UPDATE_ACTION: &str = "release.update_dependency";
+const PATCH: &str = "patch";
 
-/// Bump type used for a dependent released purely because an upstream changed.
-/// Passing this as the release bump override also permits a release with no new
-/// commits since the last tag (a pure dependency bump), instead of skipping
-/// with "no releasable commits".
-pub(crate) const DEPENDENCY_BUMP: &str = "patch";
-
-/// Released coordinates for one component in the cascade.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ReleasedCoordinates {
-    pub component_id: String,
-    pub version: String,
-    pub tag: String,
-    pub sha: String,
+#[derive(Debug, Serialize)]
+pub struct CascadePlan {
+    pub id: String,
+    pub applicable: bool,
+    nodes: Vec<CascadeNode>,
 }
 
-/// One incoming dependency edge into a downstream dependent.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct CascadeEdge {
-    /// The upstream (released) component this edge depends on.
-    pub(crate) upstream: String,
-    /// The package name that links upstream → downstream.
-    pub(crate) package: String,
+#[derive(Debug, Default, Serialize)]
+struct CascadeNode {
+    component: String,
+    repository: Option<String>,
+    path: Option<String>,
+    source_revision: Option<String>,
+    current_version: Option<String>,
+    proposed_version: Option<String>,
+    tag: Option<String>,
+    required_gates: Vec<String>,
+    status: NodeStatus,
+    reason: Option<String>,
+    dependency_updates: Vec<PinUpdate>,
+    update_extension: Option<String>,
+    preview_command: Option<String>,
+    release_command: Option<String>,
+    #[serde(skip)]
+    fingerprint: String,
+    #[serde(skip)]
+    remote_refs: String,
+    #[serde(skip)]
+    configuration: String,
 }
 
-/// A downstream dependent to update and release, with every incoming dependency
-/// edge collapsed so the dependent is released at most once per cascade.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct CascadeTarget {
-    pub(crate) downstream: String,
-    pub(crate) downstream_path: String,
-    pub(crate) incoming: Vec<CascadeEdge>,
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum NodeStatus {
+    Ready,
+    AlreadySatisfied,
+    Unregistered,
+    Ambiguous,
+    RequiresAuthorization,
+    #[default]
+    Blocked,
 }
 
-/// Per-dependent outcome of a cascade run.
-#[derive(Debug, Clone, Serialize)]
-pub struct CascadeStepResult {
-    pub(crate) downstream: String,
-    /// Packages whose pin was updated on this dependent.
-    pub(crate) updated_packages: Vec<String>,
-    pub(crate) status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) new_version: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) tag: Option<String>,
+#[derive(Debug, Serialize)]
+struct PinUpdate {
+    #[serde(flatten)]
+    edge: CascadeEdge,
+    proposed_version: Option<String>,
+    proposed_tag: Option<String>,
+    already_satisfied: bool,
+    upstream_unchanged: bool,
 }
 
-/// Aggregate result of a cascade run.
-#[derive(Debug, Clone, Serialize)]
-pub struct CascadeResult {
-    pub(crate) upstream: String,
-    pub(crate) released: Vec<CascadeStepResult>,
-}
-
-/// Collapse an ordered (BFS / topological) dependency stack plan into a
-/// deduplicated, first-seen-ordered list of downstream targets.
-///
-/// Each downstream appears once, with all of its incoming edges grouped, so a
-/// dependent that consumes two cascaded upstreams is released a single time
-/// rather than once per edge. Pure — performs no IO — so the dedupe/order
-/// contract is unit-testable without a live dependency graph.
-pub(crate) fn cascade_targets(steps: &[DependencyStackPlanStep]) -> Vec<CascadeTarget> {
-    let mut order: Vec<String> = Vec::new();
-    let mut by_downstream: BTreeMap<String, CascadeTarget> = BTreeMap::new();
-
-    for step in steps {
-        let target = by_downstream
-            .entry(step.downstream.clone())
-            .or_insert_with(|| {
-                order.push(step.downstream.clone());
-                CascadeTarget {
-                    downstream: step.downstream.clone(),
-                    downstream_path: step.downstream_path.clone(),
-                    incoming: Vec::new(),
-                }
-            });
-        let edge = CascadeEdge {
-            upstream: step.upstream.clone(),
-            package: step.package.clone(),
-        };
-        if !target.incoming.contains(&edge) {
-            target.incoming.push(edge);
-        }
+impl PinUpdate {
+    fn requires_update(&self) -> bool {
+        !self.already_satisfied && !self.upstream_unchanged
     }
-
-    order
-        .into_iter()
-        .filter_map(|id| by_downstream.remove(&id))
-        .collect()
 }
 
-/// Build the generic payload handed to a dependent's
-/// [`UPDATE_DEPENDENCY_ACTION`].
-///
-/// `release.{component_id,local_path}` target the *dependent* (so the action
-/// runs against the dependent's checkout via `HOMEBOY_COMPONENT_PATH`), while
-/// the `dependency` block carries the *upstream* release coordinates the
-/// extension needs to repin: released component id, package name, version, tag,
-/// and commit sha. The field names are package-manager-agnostic on purpose.
-pub(crate) fn build_update_dependency_payload(
-    downstream_id: &str,
-    downstream_path: &str,
-    package: &str,
-    upstream: &ReleasedCoordinates,
-) -> serde_json::Value {
-    serde_json::json!({
-        "release": {
-            "component_id": downstream_id,
-            "local_path": downstream_path,
-            "version": upstream.version,
-            "tag": upstream.tag,
-        },
-        "dependency": {
-            "released_id": upstream.component_id,
-            "package": package,
-            "version": upstream.version,
-            "tag": upstream.tag,
-            "sha": upstream.sha,
-        }
-    })
+#[derive(Debug, Serialize)]
+pub struct CascadeResult {
+    pub plan_id: String,
+    released: Vec<ReleasedCoordinates>,
 }
 
-/// Run the dependency-aware cascade for a just-released `root` component.
-///
-/// Enumerates dependents through the existing dependency stack graph, and for
-/// each dependent (in topological order): updates every in-cascade upstream pin
-/// via the generic extension action, then releases the dependent with an
-/// automatic patch bump. The freshly released dependent's coordinates feed
-/// transitive dependents deeper in the graph.
-///
-/// `base_input` supplies the shared release flags (apply, skip-checks,
-/// git-identity, …) captured from the originating `homeboy release` invocation;
-/// per-dependent fields (`component_id`, `bump_override`, `path_override`) are
-/// overridden here.
-pub fn run_cascade(
-    root: &ReleasedCoordinates,
-    base_input: &ReleaseCommandInput,
-) -> Result<CascadeResult> {
-    let components = component::list()?;
-    let plan = deps::stack_plan_from_components(&root.component_id, &components)?;
-    let targets = cascade_targets(&plan.planned_steps());
+#[derive(Debug, Serialize)]
+struct ReleasedCoordinates {
+    component_id: String,
+    version: String,
+    tag: String,
+    sha: String,
+}
 
-    let components_by_id: BTreeMap<String, Component> = components
-        .into_iter()
-        .map(|component| (component.id.clone(), component))
-        .collect();
-
-    let mut released: BTreeMap<String, ReleasedCoordinates> = BTreeMap::new();
-    released.insert(root.component_id.clone(), root.clone());
-
-    let mut steps = Vec::new();
-    for target in targets {
-        let mut updated_packages = Vec::new();
-        for edge in &target.incoming {
-            let Some(upstream) = released.get(&edge.upstream) else {
-                // The upstream was not (yet) released in this cascade — skip the
-                // edge rather than pin to a stale coordinate.
-                continue;
-            };
-            update_dependency(&components_by_id, &target, &edge.package, upstream)?;
-            updated_packages.push(edge.package.clone());
-        }
-
-        if updated_packages.is_empty() {
-            continue;
-        }
-
-        let mut input = base_input.clone();
-        input.component_id = target.downstream.clone();
-        input.path_override = None;
-        // A dependency-only release has no new commits; the patch override both
-        // selects the bump and permits the otherwise-empty release.
-        input.bump_override = Some(DEPENDENCY_BUMP.to_string());
-
-        let (result, _exit) = super::run_command(input)?;
-
-        if result.status == "released" {
-            if let Some(version) = result.new_version.clone() {
-                let sha = git::get_head_commit(&target.downstream_path).unwrap_or_default();
-                released.insert(
-                    target.downstream.clone(),
-                    ReleasedCoordinates {
-                        component_id: target.downstream.clone(),
-                        version,
-                        tag: result.tag.clone().unwrap_or_default(),
-                        sha,
-                    },
+pub fn plan_cascade(input: &ReleaseCommandInput) -> Result<CascadePlan> {
+    if input.recover
+        || input.retag
+        || input.pipeline.head
+        || input.pipeline.deploy
+        || input.pipeline.protected_branch
+        || input.pipeline.protected_branch_resume
+        || input.pipeline.from_artifacts.is_some()
+        || input.readiness.is_some()
+    {
+        return Err(cascade_error(
+            "Cascade only supports ordinary releases with local preflight",
+        ));
+    }
+    let root = component::resolve_effective(
+        Some(&input.component_id),
+        input.path_override.as_deref(),
+        None,
+    )?;
+    let graph = cascade_graph::discover(root)?;
+    let mut nodes: Vec<CascadeNode> = Vec::new();
+    let mut repositories = BTreeSet::new();
+    for (id, edges) in graph.nodes {
+        let updates = edges
+            .into_iter()
+            .map(|edge| {
+                let upstream = nodes
+                    .iter()
+                    .find(|node| node.component == edge.declaration.upstream);
+                let proposed_version = upstream.and_then(|node| node.proposed_version.clone());
+                let proposed_tag = upstream.and_then(|node| node.tag.clone());
+                let already_satisfied = proposed_version.as_deref().is_some_and(|version| {
+                    !edge.pins.is_empty()
+                        && edge.pins.iter().all(|pin| {
+                            // A revision-bound pin cannot be verified until the release commit exists.
+                            pin.package.locked_reference.is_none()
+                                && pin.package.constraint.as_deref().and_then(parse_version)
+                                    == parse_version(version)
+                                && pin
+                                    .package
+                                    .locked_version
+                                    .as_deref()
+                                    .and_then(parse_version)
+                                    == parse_version(version)
+                        })
+                });
+                PinUpdate {
+                    edge,
+                    proposed_version,
+                    proposed_tag,
+                    already_satisfied,
+                    upstream_unchanged: upstream
+                        .is_some_and(|node| node.status == NodeStatus::AlreadySatisfied),
+                }
+            })
+            .collect();
+        let mut node = CascadeNode {
+            component: id.clone(),
+            dependency_updates: updates,
+            ..Default::default()
+        };
+        if let Some(component) = graph.components.get(&id) {
+            let mut release_input = input.clone();
+            release_input.component_id = id;
+            release_input.path_override = Some(component.local_path.clone());
+            release_input.dry_run = true;
+            if !node.dependency_updates.is_empty() {
+                release_input.bump_override = Some(PATCH.to_string());
+            }
+            if let Err(error) = plan_node(&mut node, component, &release_input) {
+                node.reason = Some(error.to_string());
+            }
+            if node.status == NodeStatus::Ready && !repositories.insert(node.repository.clone()) {
+                node.status = NodeStatus::RequiresAuthorization;
+                node.reason = Some(
+                    "An earlier node releases this repository; replan this node after that release"
+                        .into(),
                 );
             }
+        } else {
+            node.status = NodeStatus::Unregistered;
+            node.reason = Some("Register the downstream component and rerun the preview".into());
         }
-
-        steps.push(CascadeStepResult {
-            downstream: target.downstream.clone(),
-            updated_packages,
-            status: result.status,
-            new_version: result.new_version,
-            tag: result.tag,
-        });
+        nodes.push(node);
     }
-
-    Ok(CascadeResult {
-        upstream: root.component_id.clone(),
-        released: steps,
+    let applicable = nodes
+        .first()
+        .is_some_and(|node| node.status == NodeStatus::Ready)
+        && nodes.iter().all(|node| {
+            matches!(
+                node.status,
+                NodeStatus::Ready | NodeStatus::AlreadySatisfied
+            )
+        });
+    let fingerprints: Vec<_> = nodes.iter().map(|node| &node.fingerprint).collect();
+    let identity = encode(&json!({
+        "schema": "homeboy/cascade-plan/v1",
+        "nodes": nodes,
+        "inputs": fingerprints,
+    }))?;
+    Ok(CascadePlan {
+        id: format!("sha256:{}", sha256_hex(&identity)),
+        applicable,
+        nodes,
     })
 }
 
-/// Update one dependent's pin on a released upstream via the dependent's
-/// extension that implements [`UPDATE_DEPENDENCY_ACTION`].
-fn update_dependency(
-    components_by_id: &BTreeMap<String, Component>,
-    target: &CascadeTarget,
-    package: &str,
-    upstream: &ReleasedCoordinates,
-) -> Result<serde_json::Value> {
-    let downstream = components_by_id.get(&target.downstream).ok_or_else(|| {
-        Error::validation_invalid_argument(
-            "cascade.downstream",
-            format!(
-                "Dependent '{}' is not a known component; cannot update its dependency on '{}'",
-                target.downstream, upstream.component_id
-            ),
-            Some(target.downstream.clone()),
-            None,
+fn plan_node(
+    node: &mut CascadeNode,
+    component: &Component,
+    input: &ReleaseCommandInput,
+) -> Result<()> {
+    let path = Path::new(&component.local_path);
+    node.path = Some(component.local_path.clone());
+    node.repository = git::remote_url(path, &git::resolve_default_remote(path))
+        .map(|url| git::redact_push_url(&url))
+        .or_else(|| git::toplevel(path));
+    node.preview_command = Some(release_command(input, input.bump_override.as_deref(), true));
+    node.current_version = super::version::read_component_version(component)
+        .ok()
+        .map(|version| version.version);
+    node.source_revision = git::head_sha(path);
+    let scope = ReleaseScope::resolve(component, &input.component_id)?.with_local_history();
+    if git::output_optional(path, &["rev-parse", "--is-shallow-repository"]).as_deref()
+        != Some("false")
+        || git::output_optional(
+            path,
+            &[
+                "config",
+                "--get-regexp",
+                "^(extensions\\.partialclone|remote\\..*\\.promisor)$",
+            ],
         )
-    })?;
-
-    let extension_id = find_update_dependency_extension(downstream)?;
-    let payload = build_update_dependency_payload(
-        &target.downstream,
-        &target.downstream_path,
-        package,
-        upstream,
-    );
-
-    extension::invoke::action_api::invoke_action(
-        &extension_id,
-        UPDATE_DEPENDENCY_ACTION,
-        None,
-        &[],
-        Some(&payload),
-    )
-}
-
-/// Find the dependent's extension that declares [`UPDATE_DEPENDENCY_ACTION`].
-fn find_update_dependency_extension(downstream: &Component) -> Result<String> {
-    let extensions = super::context::resolve_extensions(downstream)?;
-    extensions
-        .into_iter()
-        .find(|extension| extension.provides_action(UPDATE_DEPENDENCY_ACTION))
-        .map(|extension| extension.id)
-        .ok_or_else(|| {
-            Error::validation_invalid_argument(
-                "cascade.update_dependency",
-                format!(
-                    "Dependent '{}' has no extension providing the '{}' action; cannot auto-update its dependency pin",
-                    downstream.id, UPDATE_DEPENDENCY_ACTION
-                ),
-                Some(downstream.id.clone()),
-                Some(vec![format!(
-                    "Add an extension that implements the '{}' action to the dependent's homeboy.json",
-                    UPDATE_DEPENDENCY_ACTION
-                )]),
-            )
-        })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn step(
-        sequence: usize,
-        upstream: &str,
-        downstream: &str,
-        package: &str,
-    ) -> DependencyStackPlanStep {
-        DependencyStackPlanStep {
-            sequence,
-            declaring_component_id: downstream.to_string(),
-            upstream: upstream.to_string(),
-            downstream: downstream.to_string(),
-            downstream_path: format!("/work/{downstream}"),
-            package: package.to_string(),
-            update_command: String::new(),
-            rebuild: false,
-            post_update: Vec::new(),
-            test: Vec::new(),
+        .is_some()
+    {
+        return Err(cascade_error(
+            "Cascade needs complete local Git history; sync this checkout before previewing",
+        ));
+    }
+    let (bump, _) = command_bump(input, component, &scope)?;
+    let mut options = command_options(input, bump);
+    options.cascade_preview = true;
+    options.pending_cascade_pin = node
+        .dependency_updates
+        .iter()
+        .any(PinUpdate::requires_update);
+    if let Some(owner) = super::ci_owned_release_result(input)? {
+        node.status = NodeStatus::RequiresAuthorization;
+        node.reason = owner.release_summary.first().cloned();
+        return Ok(());
+    }
+    if component.release.refresh_dependencies {
+        node.status = NodeStatus::RequiresAuthorization;
+        node.reason = Some("Release-time dependency refresh needs a separate release".into());
+        return Ok(());
+    }
+    let plan = super::plan(&input.component_id, &options)?;
+    node.proposed_version = extract_new_version_from_plan(&plan);
+    node.tag = node
+        .proposed_version
+        .as_deref()
+        .map(|version| scope.tag_name(version));
+    node.required_gates = plan
+        .plan
+        .steps
+        .iter()
+        .filter(|step| step.status == PlanStepStatus::Ready && step.id.starts_with("preflight."))
+        .map(|step| step.id.clone())
+        .collect();
+    if let Some(reason) = skipped_reason_from_plan(&plan) {
+        node.status = match reason.as_str() {
+            "release-already-at-head" => NodeStatus::AlreadySatisfied,
+            "major-requires-flag" => NodeStatus::RequiresAuthorization,
+            _ => NodeStatus::Blocked,
+        };
+        node.reason = Some(reason);
+        return Ok(());
+    }
+    let version = node
+        .proposed_version
+        .as_deref()
+        .ok_or_else(|| cascade_error("No version was planned"))?;
+    node.release_command = Some(release_command(input, Some(version), false));
+    if plan
+        .semver_recommendation()
+        .is_some_and(|rec| rec.is_underbump)
+        && !input.force_lower_bump
+    {
+        node.status = NodeStatus::RequiresAuthorization;
+        node.reason = Some("Requested bump is below the release recommendation".into());
+        return Ok(());
+    }
+    if !super::workspace::in_place_eligible(component, false, false) {
+        return Err(cascade_error("Cascade needs a clean checkout on the default branch; use a separate release for staging or protected-branch workflows"));
+    }
+    let mut authorities = BTreeSet::new();
+    for ext in super::context::resolve_extensions(component)? {
+        if ext.provides_action(UPDATE_ACTION) {
+            authorities.insert(ext.id);
         }
     }
-
-    #[test]
-    fn cascade_targets_preserve_topological_order() {
-        let steps = vec![
-            step(
-                1,
-                "php-transformer",
-                "static-site-importer",
-                "chubes/php-transformer",
-            ),
-            step(
-                2,
-                "static-site-importer",
-                "site-builder",
-                "chubes/static-site-importer",
-            ),
-        ];
-
-        let targets = cascade_targets(&steps);
-
-        let ids: Vec<_> = targets.iter().map(|t| t.downstream.as_str()).collect();
-        assert_eq!(ids, vec!["static-site-importer", "site-builder"]);
-        assert_eq!(targets[0].downstream_path, "/work/static-site-importer");
-        assert_eq!(targets[0].incoming[0].upstream, "php-transformer");
-        assert_eq!(targets[0].incoming[0].package, "chubes/php-transformer");
+    if node
+        .dependency_updates
+        .iter()
+        .any(|pin| pin.edge.conflicting_declarations || pin.edge.upstream_candidates.len() > 1)
+        || (options.pending_cascade_pin && authorities.len() > 1)
+    {
+        node.status = NodeStatus::Ambiguous;
+        node.reason = Some(
+            "Resolve competing dependency declarations, package owners or update extensions".into(),
+        );
+        return Ok(());
     }
+    for pin in node
+        .dependency_updates
+        .iter()
+        .filter(|pin| pin.requires_update())
+    {
+        validate_pin(pin)?;
+    }
+    if !node.dependency_updates.is_empty() && !options.pending_cascade_pin {
+        node.status = NodeStatus::AlreadySatisfied;
+        node.reason = Some("All incoming pins already match the proposed releases".into());
+        node.proposed_version = None;
+        node.tag = None;
+        node.release_command = None;
+        return Ok(());
+    }
+    if options.pending_cascade_pin {
+        node.update_extension = Some(authorities.into_iter().next().ok_or_else(|| cascade_error("No extension provides release.update_dependency; update the pin separately before releasing"))?);
+    }
+    node.remote_refs = remote_snapshot(component, &scope, node.tag.as_deref())?;
+    // HomeboyPlan includes volatile metadata. Bind only the executable steps and policy.
+    node.configuration = configuration_identity(component)?;
+    node.fingerprint = sha256_hex(&encode(&json!({
+        "configuration": node.configuration, "steps": plan.plan.steps,
+        "policy": plan.plan.policy, "remote_refs": node.remote_refs,
+    }))?);
+    node.status = NodeStatus::Ready;
+    Ok(())
+}
 
-    #[test]
-    fn cascade_targets_collapse_a_diamond_into_one_release_per_dependent() {
-        // a -> b, a -> c, b -> d, c -> d: `d` depends on both `b` and `c`;
-        // the repeated c -> d edge must not produce a second incoming entry.
-        let steps = vec![
-            step(1, "a", "b", "pkg/a"),
-            step(2, "a", "c", "pkg/a"),
-            step(3, "b", "d", "pkg/b"),
-            step(4, "c", "d", "pkg/c"),
-            step(5, "c", "d", "pkg/c"),
-        ];
+fn configuration_identity(component: &Component) -> Result<String> {
+    let path = Path::new(&component.local_path);
+    let remote = git::resolve_default_remote(path);
+    // Include the actual push destination, not just the fetch URL displayed in the preview.
+    let push_url = git::run_git(
+        path,
+        &["remote", "get-url", "--push", &remote],
+        "resolve cascade push destination",
+    )?;
+    Ok(sha256_hex(&encode(&json!({
+        "component": component,
+        "extensions": super::context::extension_manifest_provenance(component)?,
+        "push_url": push_url,
+    }))?))
+}
 
-        let targets = cascade_targets(&steps);
+fn validate_pin(pin: &PinUpdate) -> Result<()> {
+    let edge = &pin.edge.declaration;
+    let Some(version) = pin.proposed_version.as_deref().and_then(parse_version) else {
+        return Err(cascade_error(format!(
+            "Upstream '{}' has no proposed release for {}",
+            edge.upstream, edge.package
+        )));
+    };
+    if edge
+        .policy
+        .as_ref()
+        .is_some_and(|policy| policy.breaking.is_some())
+        || edge.lock.is_some()
+        || edge.source.is_some()
+        || edge.update.is_some()
+        || edge.rebuild
+        || !edge.post_update.is_empty()
+        || !edge.test.is_empty()
+    {
+        return Err(cascade_error(format!(
+            "{} has stack-specific pin or update policy; run the dependency update separately",
+            edge.package
+        )));
+    }
+    if pin.edge.pins.is_empty() || pin.edge.pins.iter().any(|pin| pin.manifest.is_none()) {
+        return Err(cascade_error(format!(
+            "No declared pin location found for {}; update it separately",
+            edge.package
+        )));
+    }
+    let locked = pin.edge.pins.iter().find_map(|pin| {
+        pin.package
+            .locked_version
+            .as_deref()
+            .and_then(parse_version)
+    });
+    if locked.as_ref().is_some_and(|locked| *locked > version) {
+        return Err(cascade_error(format!(
+            "{} would be downgraded from {} to {version}",
+            edge.package,
+            locked.unwrap()
+        )));
+    }
+    if edge
+        .policy
+        .as_ref()
+        .is_some_and(|policy| policy.max.is_some())
+        && !locked.is_some_and(|locked| locked.major == version.major)
+    {
+        return Err(cascade_error(format!(
+            "{} cannot establish a same-major update",
+            edge.package
+        )));
+    }
+    Ok(())
+}
 
-        let ids: Vec<_> = targets.iter().map(|t| t.downstream.as_str()).collect();
-        assert_eq!(ids, vec!["b", "c", "d"], "each dependent released once");
+fn remote_snapshot(
+    component: &Component,
+    scope: &ReleaseScope,
+    proposed_tag: Option<&str>,
+) -> Result<String> {
+    let path = Path::new(&component.local_path);
+    let remote = git::resolve_default_remote(path);
+    let branch = format!(
+        "refs/heads/{}",
+        super::planning_git::default_branch(component)
+    );
+    let pattern = scope.tag_prefix().map_or_else(
+        || "refs/tags/v*".to_string(),
+        |prefix| format!("refs/tags/{prefix}-v*"),
+    );
+    let refs = git::run_git_with_env_timeout(
+        path,
+        &["ls-remote", "--refs", "--", &remote, &branch, &pattern],
+        "inspect cascade release refs",
+        &[],
+        Duration::from_secs(30),
+    )?;
+    let mut lines: Vec<_> = refs.lines().collect();
+    lines.sort_unstable();
+    let mut has_branch = false;
+    for (sha, reference) in lines.iter().filter_map(|line| line.split_once('\t')) {
+        if reference == branch {
+            has_branch = true;
+            if !git::is_ancestor(&scope.git_root, sha, "HEAD")? {
+                return Err(cascade_error("Remote release branch is not contained in HEAD; sync the checkout and preview again"));
+            }
+        } else {
+            if proposed_tag.is_some_and(|tag| reference.strip_prefix("refs/tags/") == Some(tag)) {
+                return Err(cascade_error(format!(
+                    "Proposed release tag already exists: {reference}"
+                )));
+            }
+            if git::output_optional(path, &["rev-parse", "--verify", reference]).as_deref()
+                != Some(sha)
+            {
+                return Err(cascade_error(format!("Local release tag differs from remote: {reference}; sync tags and preview again")));
+            }
+        }
+    }
+    if !has_branch {
+        return Err(cascade_error("Remote default branch is missing"));
+    }
+    if proposed_tag.is_some_and(|tag| git::tag_exists_locally(&scope.git_root, tag).unwrap_or(true))
+    {
+        return Err(cascade_error("Proposed release tag already exists locally"));
+    }
+    Ok(lines.join("\n"))
+}
 
-        let d = targets
+/// Verify the reviewed identity before any mutation, then execute exactly its nodes.
+pub fn apply_cascade(input: &ReleaseCommandInput, expected_id: &str) -> Result<CascadeResult> {
+    if input.dry_run {
+        return Err(cascade_error("A preview cannot apply a cascade plan"));
+    }
+    let plan = plan_cascade(input)?;
+    if plan.id != expected_id {
+        return Err(cascade_error(
+            "Cascade plan identity changed; review a fresh --cascade --dry-run preview",
+        ));
+    }
+    if !plan.applicable {
+        return Err(cascade_error(
+            "Cascade plan is not applicable; inspect its node statuses and commands",
+        ));
+    }
+    let mut released = BTreeMap::new();
+    let mut order = Vec::new();
+    for node in plan
+        .nodes
+        .iter()
+        .filter(|node| node.status == NodeStatus::Ready)
+    {
+        let coordinates = apply_node(input, node, &released)?;
+        order.push(coordinates.component_id.clone());
+        released.insert(coordinates.component_id.clone(), coordinates);
+    }
+    Ok(CascadeResult {
+        plan_id: plan.id,
+        released: order
+            .into_iter()
+            .filter_map(|id| released.remove(&id))
+            .collect(),
+    })
+}
+
+fn apply_node(
+    input: &ReleaseCommandInput,
+    node: &CascadeNode,
+    released: &BTreeMap<String, ReleasedCoordinates>,
+) -> Result<ReleasedCoordinates> {
+    let path = node
+        .path
+        .as_deref()
+        .ok_or_else(|| cascade_error("Missing checkout"))?;
+    let version = node
+        .proposed_version
+        .as_deref()
+        .ok_or_else(|| cascade_error("Missing proposed version"))?;
+    let tag = node
+        .tag
+        .as_deref()
+        .ok_or_else(|| cascade_error("Missing proposed tag"))?;
+    let component = component::resolve_effective(Some(&node.component), Some(path), None)?;
+    let scope = ReleaseScope::resolve(&component, &node.component)?;
+    if git::head_sha(Path::new(path)) != node.source_revision
+        || !super::workspace::in_place_eligible(&component, false, false)
+        || configuration_identity(&component)? != node.configuration
+        || remote_snapshot(&component, &scope, Some(tag))? != node.remote_refs
+    {
+        return Err(cascade_error(format!(
+            "Source or refs changed for {}; stop and replan",
+            node.component
+        )));
+    }
+    if let Some(extension_id) = &node.update_extension {
+        for pin in node
+            .dependency_updates
             .iter()
-            .find(|t| t.downstream == "d")
-            .expect("d target");
-        assert_eq!(
-            d.incoming,
-            vec![
-                CascadeEdge {
-                    upstream: "b".to_string(),
-                    package: "pkg/b".to_string()
-                },
-                CascadeEdge {
-                    upstream: "c".to_string(),
-                    package: "pkg/c".to_string()
-                },
-            ],
-            "distinct incoming edges are grouped onto the single dependent; duplicates collapse",
-        );
+            .filter(|pin| pin.requires_update())
+        {
+            let upstream = released
+                .get(&pin.edge.declaration.upstream)
+                .ok_or_else(|| cascade_error("Required upstream release did not complete"))?;
+            let result = extension::invoke::action_api::invoke_action(
+                extension_id,
+                UPDATE_ACTION,
+                None,
+                &[],
+                Some(&json!({
+                    "release": {"component_id": node.component, "local_path": path, "version": upstream.version, "tag": upstream.tag},
+                    "dependency": {"released_id": upstream.component_id, "package": pin.edge.declaration.package, "version": upstream.version, "tag": upstream.tag, "sha": upstream.sha},
+                })),
+            )?;
+            if result.get("success").and_then(serde_json::Value::as_bool) == Some(false) {
+                return Err(cascade_error(format!(
+                    "Dependency update failed for {}",
+                    node.component
+                )));
+            }
+        }
+        let changes = git::get_uncommitted_changes(path)?;
+        let allowed: BTreeSet<_> = node
+            .dependency_updates
+            .iter()
+            .filter(|pin| pin.requires_update())
+            .flat_map(|pin| &pin.edge.pins)
+            .flat_map(|pin| [pin.manifest.as_ref(), pin.lockfile.as_ref()])
+            .flatten()
+            .collect();
+        let files: BTreeSet<_> = changes
+            .staged
+            .iter()
+            .chain(&changes.unstaged)
+            .chain(&changes.untracked)
+            .collect();
+        if git::head_sha(Path::new(path)) != node.source_revision
+            || files.iter().any(|file| {
+                let changed = Path::new(&scope.git_root).join(file);
+                !allowed.iter().any(|pin_path| **pin_path == changed)
+            })
+        {
+            return Err(cascade_error(format!("Dependency updater changed source or files outside the reviewed pin locations for {}", node.component)));
+        }
+        if changes.has_changes {
+            if let Some(identity) = &input.git_identity {
+                git::configure_identity(path, &git::parse_git_identity(Some(identity)))?;
+            }
+            let mut args = vec!["--literal-pathspecs", "add", "--"];
+            args.extend(files.into_iter().map(String::as_str));
+            git::run_git(
+                Path::new(&scope.git_root),
+                &args,
+                "stage reviewed dependency pin updates",
+            )?;
+            git::run_git(
+                Path::new(path),
+                &["commit", "-m", "chore: update cascade dependency pins"],
+                "commit reviewed dependency pin updates",
+            )?;
+        } else {
+            return Err(cascade_error(format!(
+                "Expected dependency changes for {}; none were made",
+                node.component
+            )));
+        }
     }
-
-    #[test]
-    fn update_dependency_payload_carries_generic_upstream_coordinates() {
-        let upstream = ReleasedCoordinates {
-            component_id: "php-transformer".to_string(),
-            version: "1.4.0".to_string(),
-            tag: "v1.4.0".to_string(),
-            sha: "abc123def456".to_string(),
-        };
-
-        let payload = build_update_dependency_payload(
-            "static-site-importer",
-            "/work/static-site-importer",
-            "chubes/php-transformer",
-            &upstream,
-        );
-
-        // The action runs against the dependent's checkout.
-        assert_eq!(payload["release"]["component_id"], "static-site-importer");
-        assert_eq!(
-            payload["release"]["local_path"],
-            "/work/static-site-importer"
-        );
-
-        // The dependency block carries everything an extension needs to repin.
-        assert_eq!(payload["dependency"]["released_id"], "php-transformer");
-        assert_eq!(payload["dependency"]["package"], "chubes/php-transformer");
-        assert_eq!(payload["dependency"]["version"], "1.4.0");
-        assert_eq!(payload["dependency"]["tag"], "v1.4.0");
-        assert_eq!(payload["dependency"]["sha"], "abc123def456");
+    let mut input = input.clone();
+    input.component_id = node.component.clone();
+    input.path_override = Some(path.to_string());
+    input.bump_override = Some(version.to_string());
+    let source = git::get_head_commit(path)?;
+    let (result, exit) = super::workflow::run_cascade_release(input, source, version.to_string())?;
+    if exit != 0
+        || result.status != "released"
+        || result.tag.as_deref() != Some(tag)
+        || result.new_version.as_deref() != Some(version)
+    {
+        return Err(cascade_error(format!("{} did not complete the reviewed release; inspect its checkout and tags before retrying", node.component)));
     }
+    Ok(ReleasedCoordinates {
+        component_id: node.component.clone(),
+        version: version.to_string(),
+        tag: tag.to_string(),
+        sha: git::get_tag_commit(path, tag)?,
+    })
+}
+
+fn parse_version(value: &str) -> Option<semver::Version> {
+    semver::Version::parse(value.trim_start_matches(['v', 'V'])).ok()
+}
+
+fn cascade_error(message: impl Into<String>) -> Error {
+    Error::invalid_argument("cascade", message)
+}
+
+fn encode(value: &serde_json::Value) -> Result<Vec<u8>> {
+    serde_json::to_vec(value)
+        .map_err(|error| Error::internal_json(error.to_string(), Some("cascade plan".into())))
+}
+
+fn release_command(input: &ReleaseCommandInput, version: Option<&str>, preview: bool) -> String {
+    let mut cmd = format!(
+        "homeboy release {} --path {}",
+        shell_arg(&input.component_id),
+        shell_arg(input.path_override.as_deref().unwrap_or("."))
+    );
+    if let Some(version) = version {
+        cmd.push_str(&format!(" --bump {}", shell_arg(version)));
+    }
+    cmd.push_str(if preview { " --dry-run" } else { " --apply" });
+    if input.skip_checks {
+        cmd.push_str(" --skip-checks");
+    }
+    for gate in &input.skip_checks_granular {
+        cmd.push_str(&format!(" --skip-checks={}", shell_arg(gate)));
+    }
+    if input.skip_build_validation {
+        cmd.push_str(" --skip-build-validation");
+    }
+    if input.skip_deps_hydration {
+        cmd.push_str(" --skip-deps-hydration");
+    }
+    if input.pipeline.skip_publish {
+        cmd.push_str(" --skip-publish");
+    }
+    if input.skip_github_release {
+        cmd.push_str(" --no-github-release --i-know-this-is-a-manual-tag-only-release");
+    }
+    if input.force_lower_bump {
+        cmd.push_str(" --force-lower-bump");
+    }
+    if let Some(identity) = &input.git_identity {
+        cmd.push_str(&format!(" --git-identity {}", shell_arg(identity)));
+    }
+    cmd
 }
