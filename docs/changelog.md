@@ -4,6 +4,15 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.509.0] - 2026-11-29
+
+### Added
+- attribute resource usage and show top I/O consumers
+
+### Fixed
+- show public environment defaults with provenance
+- use one version cohort across hotspot sections
+
 ## [0.508.5] - 2026-11-29
 
 ### Fixed
