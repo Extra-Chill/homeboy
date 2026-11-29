@@ -305,8 +305,9 @@ fn update_group(config_root: &Path, source: RigSourceGroup) -> Result<RigSourceU
             })?;
         }
         let materialized =
-            write_rig_config_from_source(&rig_path, &config_path, Path::new(&source.source_root))?;
+            write_rig_config_from_source(&rig_path, &config_path, Path::new(&source.package_path))?;
 
+        let spec_sha256 = super::install::installed_spec_sha256(&config_path)?;
         let metadata = RigSourceMetadata {
             source: source.source.clone(),
             source_root: Some(source.source_root.clone()),
@@ -318,6 +319,7 @@ fn update_group(config_root: &Path, source: RigSourceGroup) -> Result<RigSourceU
             source_revision: source_revision.clone(),
             source_ref: source_ref.clone(),
             source_dirty,
+            spec_sha256: Some(spec_sha256),
             source_content_hash: Some(super::install::package_content_hash(Path::new(
                 &source.package_path,
             ))?),

@@ -612,8 +612,12 @@ impl RigSourceContext {
 
     /// Load a rig for a command invocation, preferring an enclosing local rig
     /// package checkout that contains the requested rig ID over the globally
-    /// installed rig registry.
+    /// installed rig registry. An explicitly scoped registry (such as a Lab
+    /// job's registry) is authoritative instead.
     pub fn load_for_invocation(config_root: &Path, id: &str) -> Result<Self> {
+        if paths::rig_registry_root_in_root(config_root) != config_root {
+            return Self::load(config_root, id);
+        }
         if let Some(package_root) = enclosing_local_package_for_rig(id)? {
             return Ok(Self::from_spec(
                 config_root,

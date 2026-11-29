@@ -54,6 +54,7 @@ pub struct InstalledRig {
     pub description: String,
     pub path: PathBuf,
     pub spec_path: PathBuf,
+    pub spec_sha256: String,
     pub source_revision: Option<String>,
 }
 
@@ -77,6 +78,8 @@ pub struct RigSourceMetadata {
     pub source_dirty: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_content_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_sha256: Option<String>,
 }
 
 pub fn install(
@@ -136,6 +139,7 @@ pub fn install_with_local_source_copy(
         let materialized =
             write_rig_config_from_source(&rig.rig_path, &target, &prepared.package_path)?;
 
+        let spec_sha256 = installed_spec_sha256(&target)?;
         let metadata = RigSourceMetadata {
             source: prepared.source.clone(),
             source_root: Some(prepared.source_root.to_string_lossy().to_string()),
@@ -148,12 +152,14 @@ pub fn install_with_local_source_copy(
             source_ref: prepared.source_ref.clone(),
             source_dirty: prepared.source_dirty,
             source_content_hash: Some(prepared.source_content_hash.clone()),
+            spec_sha256: Some(spec_sha256.clone()),
         };
         write_source_metadata(config_root, &rig.id, &metadata)?;
 
         installed.push(InstalledRig {
             id: rig.id,
             description: rig.description,
+            spec_sha256,
             path: target,
             spec_path: rig.rig_path,
             source_revision: prepared.source_revision.clone(),
@@ -761,9 +767,71 @@ fn remove_existing_config(target: &Path, context: &'static str) -> Result<()> {
 }
 
 pub fn read_source_metadata_in_root(config_root: &Path, id: &str) -> Option<RigSourceMetadata> {
+    selected_source_metadata(config_root, id).ok().flatten()
+}
+
+/// Read the authoritative per-ID selection, distinguishing missing metadata
+/// from a broken selection that must not fall back to a different package.
+pub fn selected_source_metadata(config_root: &Path, id: &str) -> Result<Option<RigSourceMetadata>> {
     let path = paths::rig_source_metadata_in_root(config_root, id);
-    let content = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&content).ok()
+    match fs::read_to_string(&path) {
+        Ok(content) => serde_json::from_str(&content).map(Some).map_err(|error| {
+            Error::validation_invalid_json(error, Some(format!("read {}", path.display())), None)
+                .with_hint(format!("Reinstall rig `{id}` from the intended package."))
+        }),
+        Err(error) if error.kind() == ErrorKind::NotFound && !path.is_symlink() => Ok(None),
+        Err(error) => Err(Error::internal_io(
+            error.to_string(),
+            Some(format!("read {}", path.display())),
+        )),
+    }
+}
+
+/// Confirm that package discovery and the installed config still agree with
+/// the recorded spec, including inheritance-resolved specs stored as JSON.
+pub fn verify_selected_spec(
+    config_root: &Path,
+    id: &str,
+    package_path: &Path,
+    spec_path: &Path,
+    recorded_digest: Option<&str>,
+) -> Result<String> {
+    let discovered = discover_rigs_for_install(package_path, Some(id), false)?;
+    let config_path = paths::rig_config_in_root(config_root, id);
+    let spec = read_json_value(&config_path)?;
+    if discovered
+        .iter()
+        .any(|rig| rig.id == id && rig.rig_path.canonicalize().ok().as_deref() == Some(spec_path))
+        && (!config_path.is_symlink()
+            || config_path.canonicalize().ok().as_deref() == Some(spec_path))
+        && spec == materialize_rig_spec(spec_path, package_path)?
+    {
+        let digest = spec_sha256(&spec)?;
+        if recorded_digest.is_none_or(|recorded| recorded == digest) {
+            return Ok(digest);
+        }
+    }
+    Err(Error::validation_invalid_argument(
+        "rig",
+        format!("Installed rig `{id}` does not match its selected package spec"),
+        Some(spec_path.display().to_string()),
+        None,
+    )
+    .with_hint(format!("Reinstall rig `{id}` from the intended package.")))
+}
+
+pub(crate) fn installed_spec_sha256(path: &Path) -> Result<String> {
+    spec_sha256(&read_json_value(path)?)
+}
+
+fn spec_sha256(spec: &serde_json::Value) -> Result<String> {
+    let canonical =
+        homeboy_engine_primitives::canonical_json::canonical_json_bytes(spec).map_err(|error| {
+            Error::internal_json(error.to_string(), Some("hash installed rig spec".into()))
+        })?;
+    Ok(homeboy_engine_primitives::content_hash::sha256_hex(
+        &canonical,
+    ))
 }
 
 /// Ambient wrapper retained deliberately.
@@ -815,7 +883,6 @@ fn prepare_git_source(config_root: &Path, source: &str) -> Result<PreparedSource
     let source_ref = git::current_branch(&package_path).filter(|branch| !branch.is_empty());
     let source_dirty =
         git::status_porcelain_bytes(&package_path).is_some_and(|status| !status.is_empty());
-    let source_content_hash = package_content_hash(&package_path)?;
     let discovery_path = match subpath {
         Some(subpath) => package_path.join(subpath),
         None => package_path.clone(),
@@ -835,6 +902,7 @@ fn prepare_git_source(config_root: &Path, source: &str) -> Result<PreparedSource
             ]),
         ));
     }
+    let source_content_hash = package_content_hash(&discovery_path)?;
     Ok(PreparedSource {
         source: root_source.to_string(),
         source_root: package_path.clone(),
@@ -883,6 +951,7 @@ fn prepare_local_source(source: &str) -> Result<PreparedSource> {
             None,
         ));
     }
+    let package_path = canonical_package_path(&package_path, "local source")?;
     let source_revision = git::short_head_revision_at(&package_path);
     let source_ref = git::current_branch(&package_path).filter(|branch| !branch.is_empty());
     let source_dirty =
@@ -936,7 +1005,7 @@ fn prepare_copied_local_source(config_root: &Path, source: &str) -> Result<Prepa
     let source_ref = git::current_branch(&source_root).filter(|branch| !branch.is_empty());
     let source_dirty =
         git::status_porcelain_bytes(&source_root).is_some_and(|status| !status.is_empty());
-    let source_content_hash = package_content_hash(&durable_root)?;
+    let source_content_hash = package_content_hash(&durable_package_path)?;
 
     Ok(PreparedSource {
         source: durable_root.to_string_lossy().to_string(),

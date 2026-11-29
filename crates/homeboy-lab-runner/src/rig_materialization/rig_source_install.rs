@@ -10,6 +10,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::shell_quote::shell_arg;
 use homeboy_core::{Error, Result};
+use homeboy_rig::install::RigSourceMetadata;
 
 use super::super::{
     exec, RunnerCapabilityPreflight, RunnerExecOptions, RunnerExecOutput, RunnerRequiredTool,
@@ -162,6 +163,78 @@ pub(super) fn resolve_installed_rig_source(
         source_root: source_root.display().to_string(),
         package_path: package_path.display().to_string(),
     })
+}
+
+pub(super) fn selected_spec_path(
+    rig_id: &str,
+    metadata: &RigSourceMetadata,
+    source: &ResolvedInstalledRigSource,
+    primary_path: &str,
+) -> Result<PathBuf> {
+    let declared_root = if Path::new(&metadata.rig_path).is_relative() {
+        Some(resolve_declared_source_root(rig_id, primary_path)?)
+    } else {
+        None
+    };
+    let spec = canonical_source_path(
+        rig_id,
+        "spec path",
+        &metadata.rig_path,
+        declared_root.as_deref(),
+    )?;
+    if !spec.is_file() || !spec.starts_with(&source.package_path) {
+        return Err(selection_error(
+            rig_id,
+            metadata,
+            "recorded spec is outside the selected package or missing",
+        ));
+    }
+    Ok(spec)
+}
+
+fn selection_error(rig_id: &str, metadata: &RigSourceMetadata, reason: &str) -> Error {
+    Error::validation_invalid_argument(
+        "rig",
+        format!("Cannot materialize installed rig `{rig_id}`: {reason}"),
+        Some(metadata.package_path.clone()),
+        Some(vec![format!(
+            "Reinstall the selected source before offloading: homeboy rig install {} --id {} --reinstall",
+            shell_arg(&metadata.package_path), shell_arg(rig_id)
+        )]),
+    )
+}
+
+pub(super) fn installed_rig_path_from_stdout(
+    stdout: &str,
+    rig_id: &str,
+    expected_spec: Option<&str>,
+) -> Result<Option<String>> {
+    let value = serde_json::from_str::<serde_json::Value>(stdout).ok();
+    let receipt = value.as_ref().and_then(|value| {
+        let data = value.get("data").unwrap_or(value);
+        data.get("payload")
+            .unwrap_or(data)
+            .get("installed")?
+            .as_array()?
+            .iter()
+            .find(|installed| installed["id"].as_str() == Some(rig_id))
+    });
+    let path = receipt
+        .and_then(|installed| installed["path"].as_str())
+        .filter(|path| !path.trim().is_empty());
+    if let Some(expected) = expected_spec {
+        if path.is_none()
+            || receipt.and_then(|installed| installed["spec_sha256"].as_str()) != Some(expected)
+        {
+            return Err(Error::validation_invalid_argument(
+                "rig",
+                format!("Runner install did not verify the selected spec for rig `{rig_id}`"),
+                Some(rig_id.to_string()),
+                Some(vec!["Refresh the runner Homeboy binary and check the selected package before retrying.".to_string()]),
+            ));
+        }
+    }
+    Ok(path.map(str::to_string))
 }
 
 fn source_directory(path: PathBuf) -> PathBuf {

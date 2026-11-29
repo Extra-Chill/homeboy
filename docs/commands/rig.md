@@ -283,7 +283,9 @@ Installs rigs from a local directory or git-backed package. Package discovery ac
 
 Use `--reinstall` when the intent is to explicitly refresh an existing matching rig install from the same package source. `rig install` still refuses user-owned conflicts, such as an existing rig config that declares a different ID. `--placement local` remains a separate global resource-policy choice and does not control install replacement behavior.
 
-Git sources may include a Terraform-style `repo.git//subpath` selector. Homeboy clones the package root, records source metadata, and discovers rigs from the selected subpath. Local package sources are linked in place and are updated outside Homeboy.
+Git sources may include a Terraform-style `repo.git//subpath` selector. Homeboy clones the repository, records the selected package and spec paths, and discovers rigs from the selected subpath. Local package sources are linked in place and are updated outside Homeboy.
+
+If multiple packages declare the same rig ID, the last successful install for that ID selects the package for Lab offload, even when the primary checkout declares the same ID. Lab verifies that the selected package still produces the recorded installed spec, and that the runner installed that same spec, before launching the workload. A linked package whose checkout moved outside Homeboy stays selected and is reported as stale package freshness; if its spec no longer matches the recorded install, reinstall it with `homeboy rig install <package-path> --id <rig-id> --reinstall` before offloading. Update the runner's Homeboy binary if it cannot report the installed spec digest.
 
 ### `update`
 

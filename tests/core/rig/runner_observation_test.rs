@@ -493,6 +493,7 @@ fn write_rig_source_metadata(rig_id: &str) {
             source_ref: Some("main".to_string()),
             source_dirty: false,
             source_content_hash: None,
+            spec_sha256: None,
         })
         .expect("serialize source metadata"),
     )
