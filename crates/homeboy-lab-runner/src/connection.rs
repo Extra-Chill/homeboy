@@ -933,6 +933,14 @@ fn connect_with_live_lease(
         .build_identity
         .clone()
         .unwrap_or(configured_build_identity.clone());
+    // An automatic adoption carries the same compare-and-swap coordinates an
+    // operator would have passed to `--adopt-live-lease` (#19458).
+    let adopted_replaced_lease = daemon.adopted_replaced_lease.clone();
+    let adopted_lease_id = daemon.lease_id.clone();
+    let adopted_coordinates = adopted_replaced_lease
+        .as_ref()
+        .and(adopted_lease_id.as_deref().zip(daemon.pid));
+    let live_lease_expectation = live_lease_expectation.or(adopted_coordinates);
     let connection = connect_remote_daemon(connection_daemon::RemoteDaemonConnectRequest {
         owner_bound: false,
         server: &server,
@@ -942,8 +950,8 @@ fn connect_with_live_lease(
         expected_identity: &expected_identity,
         runner_id,
         session_path: &session_path,
-        // An explicit live-lease adoption names the exact daemon to attach, so
-        // it never replaces it.
+        // A live-lease adoption, explicit or automatic, names the exact daemon
+        // to attach, so it never replaces it.
         unresponsive_recovery: live_lease_expectation.is_none().then_some(
             connection_daemon::UnresponsiveDaemonRecovery {
                 client: &client,
@@ -988,9 +996,12 @@ fn connect_with_live_lease(
     if live_lease_expectation.is_some() {
         replacement_journal::terminalize_ensure_running_replay_for_live_lease_adoption(runner_id)?;
     }
-    let connection_warning = match replaced_unresponsive {
-        Some(replaced) => Some(replaced.report_warning(&daemon)),
-        None => daemon
+    let connection_warning = match (replaced_unresponsive, adopted_replaced_lease.as_deref()) {
+        (Some(replaced), _) => Some(replaced.report_warning(&daemon)),
+        (None, Some(previous_lease)) => {
+            Some(adopted_replaced_lease_warning(previous_lease, &daemon))
+        }
+        (None, None) => daemon
             .inspected_freshness
             .as_ref()
             .and_then(|report| stale_reattach_warning_for_report(&runner.id, report)),
@@ -1085,6 +1096,7 @@ fn remote_daemon_from_recovery(
         version: None,
         build_identity: Some(configured_build_identity.to_string()),
         inspected_freshness: None,
+        adopted_replaced_lease: None,
     }
 }
 
@@ -1120,6 +1132,7 @@ fn remote_daemon_from_session(session: &RunnerSession) -> Result<RemoteDaemon> {
         version: None,
         build_identity: session.homeboy_build_identity.clone(),
         inspected_freshness: None,
+        adopted_replaced_lease: None,
     })
 }
 
@@ -2714,6 +2727,17 @@ fn unverifiable_configured_identity_message(homeboy: &str) -> String {
     format!(
         "configured runner executable `{homeboy}` did not report an immutable build identity; run `{} self identity` on the runner and ensure it reports `git_commit` or an exact `display`, then retry. If the binary is stale, run `homeboy runner refresh-homeboy <runner-id>`",
         posix_quote_arg(homeboy),
+    )
+}
+
+fn adopted_replaced_lease_warning(previous_lease: &str, daemon: &RemoteDaemon) -> String {
+    format!(
+        "Adopted live remote daemon lease `{}` (PID {}, build `{}`), which replaced persisted session lease `{previous_lease}`; the daemon was reattached, not restarted, and its jobs were preserved.",
+        daemon.lease_id.as_deref().unwrap_or("unavailable"),
+        daemon
+            .pid
+            .map_or_else(|| "unavailable".to_string(), |pid| pid.to_string()),
+        daemon.build_identity.as_deref().unwrap_or("unavailable"),
     )
 }
 

@@ -722,6 +722,9 @@ pub(super) struct RemoteDaemon {
     pub(super) version: Option<String>,
     pub(super) build_identity: Option<String>,
     pub(super) inspected_freshness: Option<DaemonFreshnessReport>,
+    /// Set only when connect automatically adopted this daemon's lease over a
+    /// different persisted session lease; carries that superseded lease.
+    pub(super) adopted_replaced_lease: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1002,6 +1005,12 @@ pub(super) fn observation_unavailable_freshness(error: impl Into<String>) -> Dae
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum RemoteDaemonConnectAction {
     Reattach,
+    /// Reattach a healthy daemon whose lease replaced the one this controller
+    /// persisted (another controller upgraded or restarted the shared runner).
+    /// Like [`Self::Reattach`] it never stops, starts, or replaces a daemon;
+    /// the observed lease/PID/build are revalidated before the session is
+    /// persisted, exactly as explicit `--adopt-live-lease` does (#19458).
+    AdoptReplacedLease,
     Start,
     ReplaceIdleStale,
     ReplaceUnhealthyExactOwner,
@@ -1076,6 +1085,18 @@ fn ensure_remote_daemon_inner(
                 "remote daemon reattach selected without a daemon lease".to_string()
             })?;
             daemon.inspected_freshness = Some(inspected_freshness);
+            Ok(daemon)
+        }
+        RemoteDaemonConnectAction::AdoptReplacedLease => {
+            let mut daemon = status.daemon.ok_or_else(|| {
+                "remote daemon lease adoption selected without a daemon lease".to_string()
+            })?;
+            daemon.inspected_freshness = Some(inspected_freshness);
+            daemon.adopted_replaced_lease = Some(
+                previous_session
+                    .and_then(|session| session.remote_daemon_lease_id.clone())
+                    .unwrap_or_else(|| "unavailable".to_string()),
+            );
             Ok(daemon)
         }
         RemoteDaemonConnectAction::Start => {
@@ -1175,7 +1196,10 @@ pub(super) fn fence_daemon_admission(
     let Some(fence) = fence else {
         return Ok(action);
     };
-    if action == RemoteDaemonConnectAction::Reattach {
+    if matches!(
+        action,
+        RemoteDaemonConnectAction::Reattach | RemoteDaemonConnectAction::AdoptReplacedLease
+    ) {
         return Ok(action);
     }
     Err(format!(
@@ -1381,6 +1405,16 @@ pub(super) fn remote_daemon_connect_action_for_runner(
                     && status.endpoint_probe_error.is_none()
                 {
                     return Ok(RemoteDaemonConnectAction::Reattach);
+                }
+                // A fresh, reachable daemon with a verified endpoint, a lease,
+                // a PID, and a build identity replaced the generation this
+                // controller recorded. Reattaching it changes no remote state,
+                // so adopt it instead of making every controller paste the
+                // printed `--adopt-live-lease` command after each upgrade of
+                // a shared runner (#19458). An explicit expectation that does
+                // not match stays a failed compare-and-swap.
+                if live_lease_expectation.is_none() && status.endpoint_probe_error.is_none() {
+                    return Ok(RemoteDaemonConnectAction::AdoptReplacedLease);
                 }
                 return Err(lease_reconciliation_failure(
                     expected_lease,
@@ -2027,6 +2061,7 @@ fn remote_daemon_from_status(state: &Value) -> RemoteDaemon {
             })
             .map(str::to_string),
         inspected_freshness: None,
+        adopted_replaced_lease: None,
     }
 }
 
@@ -2132,6 +2167,7 @@ fn remote_daemon_ensure_running(
         version: None,
         build_identity: None,
         inspected_freshness: None,
+        adopted_replaced_lease: None,
     })
 }
 
