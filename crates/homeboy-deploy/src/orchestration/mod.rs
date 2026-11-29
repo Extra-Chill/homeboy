@@ -20,6 +20,7 @@ use super::orchestration_tag_checkout::{
     checkout_resolved_deploy_tags, partition_shared_root_conflicts, resolve_deploy_tags,
     restore_branches,
 };
+use super::ownership;
 use super::path_roots::{project_with_detected_path_roots, resolve_effective_remote_path};
 use super::phase_clock;
 use super::planning::{
@@ -120,7 +121,10 @@ pub(super) fn prepare_components(
     if !config.check && config.has_requested_refs() {
         let snapshot = homeboy_core::project::StandaloneComponentConfigSnapshot::load();
         for attachment in &project.components {
-            if !config.component_ids.is_empty() && !config.component_ids.contains(&attachment.id) {
+            if project.remote_path_owner(&attachment.id) != attachment.id
+                || (!config.component_ids.is_empty()
+                    && !config.component_ids.contains(&attachment.id))
+            {
                 continue;
             }
             let component = super::planning::resolve_project_component(
@@ -143,12 +147,22 @@ pub(super) fn prepare_components(
             }
         }
     }
-    let loaded = load_project_components_with_projection(
+    let mut loaded = load_project_components_with_projection(
         project,
         &config.component_ids,
         config.check || config.outdated,
         config.prepared_projection.as_ref(),
     )?;
+    let project = project_with_detected_path_roots(
+        project,
+        &loaded.path_claimants,
+        base_path,
+        &ctx.client,
+        "deploy",
+    );
+    let conflicts =
+        ownership::validate_selection(&project, base_path, &mut effective_config, &mut loaded)?;
+    let config = &effective_config;
     validate_preflighted_component_identities(&loaded.deployable, config)?;
     validate_supported_build_configs(&loaded.deployable)?;
 
@@ -156,10 +170,13 @@ pub(super) fn prepare_components(
     // (not hard-failed) so the read-only diff still reports everything else.
     // If nothing is deployable but components were extension-skipped, surface those
     // as skipped check results instead of erroring with "no deployable components".
-    if config.check && loaded.deployable.is_empty() && !loaded.extension_skipped.is_empty() {
-        let results = extension_skipped_results(&loaded.extension_skipped, project, base_path);
+    if config.check
+        && loaded.deployable.is_empty()
+        && (!loaded.extension_skipped.is_empty() || !conflicts.is_empty())
+    {
+        let results = extension_skipped_results(&loaded.extension_skipped, &project, base_path);
         let skipped = results.len() as u32;
-        return Ok(PreparedDeployment::Complete(DeployOrchestrationResult {
+        let mut result = DeployOrchestrationResult {
             results,
             summary: DeploySummary {
                 total: skipped,
@@ -168,7 +185,9 @@ pub(super) fn prepare_components(
                 skipped,
             },
             deploy_run_id: None,
-        }));
+        };
+        ownership::append_conflicts(&mut result, conflicts);
+        return Ok(PreparedDeployment::Complete(result));
     }
 
     // `--outdated` compares each resolvable component's local vs. remote
@@ -225,14 +244,6 @@ pub(super) fn prepare_components(
             ]),
         ));
     }
-
-    let project = project_with_detected_path_roots(
-        project,
-        &loaded.deployable,
-        base_path,
-        &ctx.client,
-        "deploy",
-    );
 
     // Exact-ref selection must inspect the requested tree, not the caller's
     // checkout. Defer outdated filtering until its payloads have been built.
@@ -354,6 +365,19 @@ pub(super) fn prepare_components(
         .iter()
         .map(|checkout| (checkout.component.id.clone(), checkout.identity.clone()))
         .collect();
+    if !exact_ref_checkouts.is_empty() {
+        let materialized: Vec<_> = exact_ref_checkouts
+            .iter()
+            .map(|checkout| checkout.component.clone())
+            .collect();
+        ownership::validate_materialized_paths(
+            &project,
+            base_path,
+            config,
+            &loaded.path_claimants,
+            &materialized,
+        )?;
+    }
     for checkout in &exact_ref_checkouts {
         if checkout
             .component
@@ -445,6 +469,7 @@ pub(super) fn prepare_components(
             unavailable_canonical_packages: &unavailable_canonical_packages,
         });
         attach_version_sources(&mut result, &components);
+        ownership::append_conflicts(&mut result, conflicts);
         return Ok(PreparedDeployment::Complete(result));
     }
     if config.dry_run && !(config.outdated && config.has_requested_refs()) {
@@ -539,6 +564,19 @@ pub(super) fn prepare_components(
         let materialized =
             ExactRefCheckout::materialize_all(&requests, Some(&project), InPlace::Never)?;
         record_materialize(&mut timers, &materialized, started);
+        if !materialized.is_empty() {
+            let rebound: Vec<_> = materialized
+                .iter()
+                .map(|checkout| checkout.component.clone())
+                .collect();
+            ownership::validate_materialized_paths(
+                &project,
+                base_path,
+                config,
+                &loaded.path_claimants,
+                &rebound,
+            )?;
+        }
         for checkout in &materialized {
             prepare_materialized_source(
                 timers.entry(checkout.component.id.clone()).or_default(),

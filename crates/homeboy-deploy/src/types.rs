@@ -601,6 +601,8 @@ pub struct ComponentDeployResult {
     pub(crate) error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) remote_path_conflict: Option<homeboy_core::project::RemotePathConflict>,
     pub(crate) artifact_path: Option<String>,
     /// Build cache key, or the package digest for a non-cacheable preview payload.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -735,6 +737,7 @@ impl ComponentDeployResult {
             warnings: Vec::new(),
             error: None,
             error_code: None,
+            remote_path_conflict: None,
             artifact_path: component.build_artifact.clone(),
             content_key: None,
             artifact_source: None,
