@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [3.57.9] - 2026-11-29
+
+### Fixed
+- register multisite E2E bundles on success and failure
+
 ## [3.57.8] - 2026-11-29
 
 ### Changed
