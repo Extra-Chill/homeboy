@@ -1302,7 +1302,13 @@ pub(crate) fn with_detached_base_checkout<T>(
     // A gate baseline is a full checkout plus hydrated dependencies. It
     // belongs on the artifact volume beside the candidate baseline, not in the
     // process temp dir, which is often a small tmpfs (#11128, #17737).
-    let baseline_parent = homeboy_core::artifacts::root()?.join("cook-baseline");
+    // Under test isolation the ambient artifact root is off limits; use the
+    // isolation's runtime root, as engine temp does.
+    let baseline_parent = match homeboy_core::paths::hermetic_runtime_root() {
+        Some(root) => root,
+        None => homeboy_core::artifacts::root()?,
+    }
+    .join("cook-baseline");
     std::fs::create_dir_all(&baseline_parent).map_err(|error| {
         Error::internal_io(
             error.to_string(),
