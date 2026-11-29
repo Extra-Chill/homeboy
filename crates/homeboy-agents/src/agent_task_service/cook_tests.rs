@@ -6750,13 +6750,20 @@ fn retryable_pre_provider_retry_concurrently_claims_one_successor() {
 }
 
 #[test]
-fn retryable_pre_provider_retry_returns_terminal_successor_without_reexecution() {
+fn failed_provider_retry_returns_terminal_successor_without_reexecution() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let options = retryable_pre_provider_cook("cook-retry-terminal-success", 2);
         let successor_run_id =
             agent_task_lifecycle::cook_attempt_run_id(&options.identity.cook_id, 2);
         agent_task_lifecycle::rewrite_record_for_test(&options.identity.initial_run_id, |record| {
-            record.metadata["provider_executions"] = serde_json::json!([{ "state": "succeeded" }]);
+            // An executed attempt without a candidate is eligible for a new
+            // attempt, not a replay of the same pre-execution failure.
+            let metadata = record.metadata.as_object_mut().unwrap();
+            metadata.remove("pre_execution_failure");
+            metadata.insert(
+                "provider_executions".to_string(),
+                serde_json::json!([{ "state": "failed" }]),
+            );
         })
         .unwrap();
         crate::agent_task_service::retry(
@@ -10477,6 +10484,54 @@ fn recover_selects_regate_only_for_unjudged_complete_candidates() {
             }
         });
     }
+}
+
+#[test]
+fn post_agent_failure_recovers_existing_candidate_through_gates_and_publication() {
+    use crate::agent_task_service::{CookRecoveryRequest, CookRecoveryStep};
+
+    with_corrected_gate_failure(false, |options, _| {
+        let run_id = &options.identity.initial_run_id;
+        let store = test_lifecycle_store();
+        let recipes = CookRecipeStore::from_current_data_root().unwrap();
+        let mut recipe = recipes.load_recipe(&options.identity.cook_id).unwrap();
+        recipe.gate_policy["verify"] =
+            serde_json::json!(["test \"$(cat tracked.txt)\" = promoted"]);
+        recipes.persist_recipe(&recipe).unwrap();
+        // Simulate the old controller labelling a stop after apply as a
+        // pre-execution failure, despite retaining the harvested candidate.
+        store
+            .mutate_record(run_id, |record| {
+                record.metadata["pre_execution_failure"] = serde_json::json!({
+                    "phase": "transport_dispatch",
+                    "message": "gate launch failed after the agent ran",
+                    "retryable": true,
+                });
+                true
+            })
+            .unwrap();
+        let mut legacy_record = store.read_record(run_id).unwrap();
+        legacy_record.set_state_for_test(RunExecutionState::Failed);
+        let status = crate::orchestration::project_in_store(&store, &legacy_record).unwrap();
+        assert_eq!(status.phase.as_deref(), Some("candidate_recoverable"));
+
+        let plan = crate::agent_task_service::plan_cook_recovery(run_id).unwrap();
+        assert_ne!(plan.status, "pre_execution_failure");
+        assert_eq!(plan.step, CookRecoveryStep::Regate);
+
+        let (report, exit) = crate::agent_task_service::recover_cook(
+            run_id,
+            CookRecoveryRequest::default(),
+            &ReplacementOnlyRecoveryPerformer,
+        )
+        .unwrap();
+        assert_eq!(exit, 0, "{report:#?}");
+        assert_eq!(report.step, CookRecoveryStep::Regate);
+        assert_eq!(report.result.unwrap()["published_run"], run_id.as_str());
+        let promotion = persisted_promotion_for_attempt(run_id).unwrap().unwrap();
+        assert!(promotion.finalization_eligible());
+        assert!(promotion.provenance["replacement_gate_proof"].is_object());
+    });
 }
 
 #[test]
