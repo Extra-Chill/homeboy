@@ -192,6 +192,63 @@ pub fn is_transient_refusal(code: &str, details: &serde_json::Value) -> bool {
         || details["transient"] == true
 }
 
+/// A bounded telemetry label from a structured refusal; never use error prose.
+pub fn admission_blocking_reason(error: &Error) -> &'static str {
+    let details = &error.details;
+    if error.code == ErrorCode::RuntimePromotionContended {
+        return "lease";
+    }
+    for reason in details["admission_reason"].as_str().into_iter().chain(
+        details["runner_availability"]["reasons"]
+            .as_array()
+            .into_iter()
+            .chain(details["readiness_reasons"].as_array())
+            .flatten()
+            .filter_map(serde_json::Value::as_str),
+    ) {
+        match reason {
+            "capacity" | "capacity_reached" | "capacity_unknown" => return "capacity",
+            "pressure" => {
+                let sample = &details["pressure"];
+                let thresholds = &sample["pressure_thresholds"];
+                let above = |metric: &str, limit: &str| {
+                    sample[metric]
+                        .as_u64()
+                        .zip(thresholds[limit].as_u64())
+                        .is_some_and(|(measured, threshold)| {
+                            measured > threshold.saturating_mul(100)
+                        })
+                };
+                return if above("io", "io") {
+                    "pressure:io"
+                } else if above("memory", "memory") {
+                    "pressure:memory"
+                } else if sample["load_fallback"] == true && above("cpu", "load_per_cpu") {
+                    "pressure:load"
+                } else {
+                    "pressure"
+                };
+            }
+            "lease" | "daemon_draining" => return "lease",
+            _ => {}
+        }
+    }
+    match details["substrate_wait"].as_str() {
+        Some("runner_connect") => "runner_connect",
+        Some("runner_restarting") => "lease",
+        _ => "runner_admission",
+    }
+}
+
+/// Measure only backoff, not probes or the eventually successful operation.
+pub fn admission_wait_guard(
+    error: &Error,
+) -> homeboy_engine_primitives::phase_timing::PhaseGuard<'static> {
+    homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+        .into_guard("admit.runner.wait")
+        .with_blocking_reason(admission_blocking_reason(error))
+}
+
 pub fn is_transient_error(error: &Error) -> bool {
     is_transient_refusal(error.code.as_str(), &error.details)
 }
@@ -240,6 +297,7 @@ pub fn wait_through<T>(
             backoff.min(remaining).as_secs(),
             started.elapsed().as_secs()
         );
+        let _wait = admission_wait_guard(&error);
         let wake = Instant::now() + backoff.min(remaining);
         while Instant::now() < wake && !cancelled() {
             std::thread::sleep(
@@ -334,6 +392,44 @@ mod tests {
             }
         });
         assert_eq!(claimed.into_inner(), 1);
+    }
+
+    #[test]
+    fn admission_wait_records_structured_reason_on_the_run_timeline() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            crate::observation::ObservationStore::open_initialized_at(dir.path().join("wait.db"))
+                .unwrap();
+        let run = store
+            .start_run(crate::observation::NewRunRecord::builder("agent-task").build())
+            .unwrap();
+        let _scope = crate::observation::phase_context::for_run(&store, &run.id);
+        let refused = Cell::new(false);
+        wait_through(
+            "fixture",
+            Duration::from_secs(1),
+            || false,
+            |_, _| {},
+            || {
+                if refused.replace(true) {
+                    return Ok(());
+                }
+                Err(refusal(
+                    ErrorCode::RunnerCapacityBusy,
+                    serde_json::json!({
+                        "execution_step_disposition": "runner_ineligible",
+                        "admission_reason": "pressure",
+                        "pressure": { "io": 2100, "pressure_thresholds": { "io": 20 } }
+                    }),
+                ))
+            },
+        )
+        .unwrap();
+        let report = store.phase_spans(&run.id).unwrap();
+        assert_eq!(report.spans.len(), 1);
+        let span = report.span("admit.runner.wait").unwrap();
+        assert_eq!(span.blocking_reason.as_deref(), Some("pressure:io"));
+        assert!(span.duration_ms.unwrap() > 0.0);
     }
 
     #[test]

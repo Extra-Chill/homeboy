@@ -1145,6 +1145,8 @@ fn submit_deferred_runner_staging(
             };
             Ok(materialized)
         })?;
+    let _dispatch = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+        .into_guard("stage.lab.deferred_dispatch");
     // Seal only after the workspace is resolved: a materialized workspace
     // rewrites the recipe argv to its runner-local paths above.
     // The portable recipe is the sealed staging authority. It deliberately
@@ -2603,6 +2605,7 @@ impl SubstrateWait {
             backoff.as_secs(),
             started.elapsed().as_secs()
         );
+        let _wait = homeboy_core::substrate_wait::admission_wait_guard(error);
         let wake = std::time::Instant::now() + backoff;
         while std::time::Instant::now() < wake && !cancellation.is_cancelled() {
             std::thread::sleep(
@@ -3771,6 +3774,8 @@ impl LabStagingStageOperations for ProductionLabStagingOperations {
             &secret_handoff.secret_env_plan,
         )?;
         Self::check_cancelled(cancellation)?;
+        let dispatch_timing = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+            .into_guard("stage.lab.provider_submission");
         let submitted = crate::exec_with_status_snapshot(
             &request.recipe.runner_id,
             crate::RunnerExecOptions {
@@ -3817,6 +3822,7 @@ impl LabStagingStageOperations for ProductionLabStagingOperations {
                 .map(|runner_job_id| (runner_job_id, None))
                 .ok_or(error)?,
         };
+        drop(dispatch_timing);
         // The admission reservation only authorizes submission. Once `/exec`
         // has accepted a runner job, that job is the authority: a renewal gap
         // while `/exec` was in flight is not a reason to cancel live work, so
@@ -3905,15 +3911,16 @@ impl LabStagingStageOperations for ProductionLabStagingOperations {
             receipt.payload.validate(request, checkpoint)?;
         } else {
             Self::check_cancelled(cancellation)?;
-            let observed = Self::observe_runner_job_until_terminal(
-                request,
-                runner_job_id,
-                Some(cancellation),
-            )?;
-            homeboy_agents::agent_task_lifecycle::project_terminal_runner_result(
-                &request.recipe.run_id,
-                &observed,
-            )?;
+            let mut timer = homeboy_engine_primitives::phase_timing::PhaseTimer::current();
+            let observed = timer.time("stage.lab.wait_for_runner_job", || {
+                Self::observe_runner_job_until_terminal(request, runner_job_id, Some(cancellation))
+            })?;
+            timer.time("stage.lab.sync_runner_result", || {
+                homeboy_agents::agent_task_lifecycle::project_terminal_runner_result(
+                    &request.recipe.run_id,
+                    &observed,
+                )
+            })?;
             let receipt = DurableLabTerminalReceipt {
                 schema: "homeboy/durable-lab-terminal-receipt/v1".to_string(),
                 run_id: request.recipe.run_id.clone(),
@@ -3928,8 +3935,13 @@ impl LabStagingStageOperations for ProductionLabStagingOperations {
                 &receipt,
             )?;
         }
-        homeboy_agents::agent_task_lifecycle::reconcile_terminal_cook_provider_result(
-            &request.recipe.run_id,
+        homeboy_engine_primitives::phase_timing::PhaseTimer::current().time(
+            "stage.lab.reconcile_cook",
+            || {
+                homeboy_agents::agent_task_lifecycle::reconcile_terminal_cook_provider_result(
+                    &request.recipe.run_id,
+                )
+            },
         )?;
         Ok(())
     }
@@ -4269,7 +4281,12 @@ impl StageExecutionAdapter {
                 persist(&checkpoint)?;
             }
             let recovered = match recovering
-                .then(|| self.operations.recover_stage(request, &checkpoint, &intent))
+                .then(|| {
+                    homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+                        .time("stage.lab.recover_checkpoint", || {
+                            self.operations.recover_stage(request, &checkpoint, &intent)
+                        })
+                })
                 .transpose()
             {
                 Ok(recovered) => recovered.flatten(),
@@ -4435,7 +4452,8 @@ impl StageExecutionAdapter {
             checkpoint = LabStagingCheckpoint::validated_transition(&prior, checkpoint)?;
             // Persist before beginning another effect, so recovery cannot repeat
             // an already admitted remote operation.
-            persist(&checkpoint)?;
+            homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+                .time("stage.lab.persist_checkpoint", || persist(&checkpoint))?;
         }
     }
 }
@@ -6985,6 +7003,17 @@ mod tests {
                     .collect::<Vec<_>>();
                 assert_eq!(matching.len(), 1, "{id}");
                 assert!(matching[0].duration_ms.is_some());
+            }
+            for phase in [
+                "stage.lab.recover_checkpoint",
+                "stage.lab.persist_checkpoint",
+            ] {
+                assert!(
+                    spans
+                        .iter()
+                        .any(|span| span.id == phase && span.duration_ms.is_some()),
+                    "{phase}"
+                );
             }
             let hotspots = homeboy_core::performance_hotspots::phase_hotspots(
                 &store,

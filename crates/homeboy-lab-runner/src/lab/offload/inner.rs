@@ -1990,20 +1990,25 @@ pub(crate) fn run_lab_offload_inner(
         cleanup_policy,
     );
 
-    let runtime = materialize_lab_runtime(
-        &runner,
-        &homeboy_path,
-        &remote_cwd,
-        &changed_since_preflight.args,
-        &synced.local_path,
-        &source_snapshot,
-        &synced.snapshot_identity,
-        &runner_required_extensions,
-        plan,
-        remapped_args,
-        command,
-        remote_command,
-        || Ok(()),
+    let runtime = homeboy_engine_primitives::phase_timing::PhaseTimer::current().time(
+        "stage.lab.runtime_materialization",
+        || {
+            materialize_lab_runtime(
+                &runner,
+                &homeboy_path,
+                &remote_cwd,
+                &changed_since_preflight.args,
+                &synced.local_path,
+                &source_snapshot,
+                &synced.snapshot_identity,
+                &runner_required_extensions,
+                plan,
+                remapped_args,
+                command,
+                remote_command,
+                || Ok(()),
+            )
+        },
     )?;
     plan = runtime.plan;
     let synced_rigs = runtime.synced_rigs;
