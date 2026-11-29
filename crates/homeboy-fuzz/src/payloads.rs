@@ -59,7 +59,9 @@ pub fn externalize_fuzz_campaign_payloads(
         refused_bytes: 0,
         aggregate_bytes: 0,
     };
-    externalize_value(&mut campaign.metadata, &mut state)?;
+    campaign
+        .metadata
+        .update_json(|metadata| externalize_value(metadata, &mut state))?;
     externalize_map(&mut campaign.extra, &mut state)?;
     for case in &mut campaign.cases {
         externalize_value(&mut case.input, &mut state)?;
@@ -295,7 +297,10 @@ mod tests {
         assert_eq!(result.payloads.len(), 1);
         assert_eq!(result.refused_payloads, 2);
         assert_eq!(
-            many.metadata.pointer("/1/status").and_then(Value::as_str),
+            many.metadata
+                .as_json()
+                .pointer("/1/status")
+                .and_then(Value::as_str),
             Some("refused")
         );
 
@@ -314,6 +319,7 @@ mod tests {
         assert_eq!(
             per_payload
                 .metadata
+                .as_json()
                 .pointer("/stdout/reason")
                 .and_then(Value::as_str),
             Some("per_payload_bytes")
@@ -335,6 +341,7 @@ mod tests {
         assert_eq!(
             aggregate
                 .metadata
+                .as_json()
                 .pointer("/two/reason")
                 .and_then(Value::as_str),
             Some("aggregate_bytes")

@@ -79,7 +79,8 @@ fn fuzz_gates_accept_each_case_evidence_channel_with_zero_declared_coverage() {
             "path": "case-evidence/report.json",
             "role": "fuzz_report"
         }]
-    });
+    })
+    .into();
 
     for (label, campaign) in [
         ("case log", case_log),

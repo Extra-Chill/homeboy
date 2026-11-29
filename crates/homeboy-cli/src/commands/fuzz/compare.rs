@@ -1350,7 +1350,7 @@ mod tests {
             provenance: None,
             replay: None,
             lifecycle: None,
-            metadata: serde_json::Value::Null,
+            metadata: Default::default(),
             extra: BTreeMap::new(),
         };
 
