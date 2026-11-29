@@ -107,6 +107,15 @@ git clone -q --depth=1 --branch checkout-tip "file://${test_dir}/repo" "${test_d
   [ "$(git rev-parse HEAD)" = "${base_tip}" ]
 )
 
+# A failed PR-head fetch keeps the existing scope instead of aborting.
+git clone -q --depth=1 --branch checkout-tip "file://${test_dir}/repo" "${test_dir}/unfetchable"
+(
+  cd "${test_dir}/unfetchable"
+  missing_head="$(printf '%040d' 1)"
+  env_file="$(run_resolve env GITHUB_EVENT_NAME=pull_request BASE_SHA="${base_sha}" PR_HEAD_SHA="${missing_head}")"
+  assert_env_contains "${env_file}" "SCOPE_MODE=changed" "failed PR head fetch keeps changed scope"
+)
+
 # Explicit changed scope on pushes retains its existing base-tip behavior.
 env_file="$(run_resolve env GITHUB_EVENT_NAME=push SCOPE_INPUT=changed BASE_SHA="${base_tip}")"
 assert_env_contains "${env_file}" "SCOPE_BASE_REF=${base_tip}" "changed push preserves supplied base"
