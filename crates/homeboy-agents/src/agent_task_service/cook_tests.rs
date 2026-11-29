@@ -9486,6 +9486,12 @@ fn cook_observation_agrees_across_real_stores_without_mutation() {
             store
                 .mutate_record(run_id, |record| {
                     record.metadata["cook_id"] = serde_json::json!(options.identity.cook_id);
+                    // Readers see the outcome already persisted by the writer (#19398).
+                    record.set_state_for_test(if success {
+                        RunExecutionState::Succeeded
+                    } else {
+                        RunExecutionState::CandidateRecoverable
+                    });
                     crate::agent_task_service::set_cook_delivery_artifact_for_test(
                         &mut record.metadata,
                         "/promotion",
@@ -10165,21 +10171,26 @@ fn post_agent_failure_recovers_existing_candidate_through_gates_and_publication(
         recipe.gate_policy["verify"] =
             serde_json::json!(["test \"$(cat tracked.txt)\" = promoted"]);
         recipes.persist_recipe(&recipe).unwrap();
-        // Simulate the old controller labelling a stop after apply as a
-        // pre-execution failure, despite retaining the harvested candidate.
+        // A transport error after provider work must preserve the candidate
+        // and persist its recoverable outcome before status reads the record.
         store
             .mutate_record(run_id, |record| {
-                record.metadata["pre_execution_failure"] = serde_json::json!({
-                    "phase": "transport_dispatch",
-                    "message": "gate launch failed after the agent ran",
-                    "retryable": true,
-                });
+                record.set_state_for_test(RunExecutionState::Failed);
                 true
             })
             .unwrap();
-        let mut legacy_record = store.read_record(run_id).unwrap();
-        legacy_record.set_state_for_test(RunExecutionState::Failed);
-        let status = crate::orchestration::project_in_store(&store, &legacy_record).unwrap();
+        agent_task_lifecycle::record_pre_execution_failure_in_store(
+            &store,
+            run_id,
+            &options.identity.initial_plan,
+            "transport_dispatch",
+            &Error::internal_unexpected("gate launch failed after the agent ran")
+                .with_retryable(true),
+        )
+        .unwrap();
+        let record = store.read_record(run_id).unwrap();
+        assert_eq!(record.state(), RunExecutionState::CandidateRecoverable);
+        let status = crate::orchestration::project_in_store(&store, &record).unwrap();
         assert_eq!(status.phase.as_deref(), Some("candidate_recoverable"));
 
         let plan = crate::agent_task_service::plan_cook_recovery(run_id).unwrap();

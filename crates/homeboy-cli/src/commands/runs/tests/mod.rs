@@ -2149,12 +2149,15 @@ fn runs_show_cook_id_follows_latest_attempt_not_admission_pass() {
             "admission bookkeeping must not report pass"
         );
 
-        lifecycle
-            .mutate_record(attempt_id, |record| {
-                record.set_state_for_test(homeboy_lifecycle_contract::RunExecutionState::Failed);
-                true
-            })
-            .expect("fail attempt");
+        // Persist the refusal through the writer so the Cook root settles too (#19398).
+        agent_task_lifecycle::record_pre_execution_failure_in_store(
+            &lifecycle,
+            attempt_id,
+            &plan,
+            "lab_admission",
+            &homeboy::core::Error::internal_unexpected("admission failed"),
+        )
+        .expect("fail attempt before provider dispatch");
 
         let (output, _) = show_run_in_store(&store, cook_id).expect("show failed cook");
         let RunsOutput::Show(show) = output else {

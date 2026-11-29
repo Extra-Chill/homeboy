@@ -2501,7 +2501,12 @@ where
     {
         crate::agent_task_service::prepare_execution_intent(lifecycle_store, &mut record, None)?;
     }
-    lifecycle_store.advance_record(&mut record, AgentTaskAdvance::Submit)?;
+    // Leave the terminal evidence intact until runtime admission succeeds.
+    // The rearm below validates it again and atomically replaces it with the
+    // queued submission, clearing its synthetic failure aggregate.
+    if !pre_execution_recovery || admit_runtime.is_none() {
+        lifecycle_store.advance_record(&mut record, AgentTaskAdvance::Submit)?;
+    }
 
     // The queue is durable independently of this foreground controller. Status
     // and cancellation can therefore resolve a waiter after a restart.
@@ -3515,11 +3520,50 @@ pub fn record_cook_terminal_result_in_store(
     status: CookStatus,
     exit_code: i32,
 ) -> Result<AgentTaskRunRecord> {
-    let record = record_cook_exit_in_store(lifecycle_store, run_id, status, exit_code)?;
-    let cook_id = record.metadata["cook_id"]
-        .as_str()
-        .unwrap_or(&record.run_id);
-    settle_cook_root_in_store(lifecycle_store, cook_id, &record.run_id)?;
+    let run_id = sanitize_run_id(run_id);
+    let record = lifecycle_store.with_store_lock(|| {
+        let mut outcome = RunExecutionState::Unknown;
+        let mut cook_id = run_id.clone();
+        let committed = lifecycle_store.mutate_record_locked_without_terminal_projection(
+            &run_id,
+            |record| {
+                cook_id = record.metadata["cook_id"]
+                    .as_str()
+                    .unwrap_or(&run_id)
+                    .to_owned();
+                outcome = cook_terminal_state(record, status, exit_code);
+                let changed = crate::agent_task_service::CookOutcome::write(
+                    &mut record.metadata,
+                    Some(crate::agent_task_service::CookOutcome {
+                        status: Some(status),
+                        exit_code,
+                    }),
+                );
+                // A controller error after a completed provider is a Cook failure,
+                // not a failed provider execution. Preserve the separate attempt so
+                // an exact retry can return the completed successor without replay.
+                let completed_provider = status == CookStatus::DurableFailure
+                    && record.state() == RunExecutionState::Succeeded
+                    && outcome == RunExecutionState::Failed
+                    && cook_id != run_id;
+                if outcome != record.state() && !completed_provider {
+                    record.updated_at = Some(now_timestamp());
+                    set_run_state(record, outcome);
+                    true
+                } else {
+                    changed
+                }
+            },
+        )?;
+        let record = match committed {
+            Some(record) => record,
+            None => lifecycle_store.read_record(&run_id)?,
+        };
+        let outcome = settle_cook_root_locked(lifecycle_store, &cook_id, &record, outcome)?;
+        record_cook_outcome_span(lifecycle_store, &cook_id, outcome)?;
+        Ok::<_, Error>(record)
+    })?;
+    lifecycle_store.project_terminal_record_after_unlock(&run_id)?;
     Ok(record)
 }
 
@@ -3551,35 +3595,17 @@ fn cook_terminal_state(
     }
 }
 
-/// Commit an exit even if the driver exited before reporting terminal progress.
-fn record_cook_exit_in_store(
+fn record_cook_outcome_span(
     lifecycle_store: &AgentTaskLifecycleStore,
-    run_id: &str,
-    status: CookStatus,
-    exit_code: i32,
-) -> Result<AgentTaskRunRecord> {
-    let run_id = sanitize_run_id(run_id);
-    let record = lifecycle_store.mutate_record(&run_id, |record| {
-        let state = cook_terminal_state(record, status, exit_code);
-        let changed = crate::agent_task_service::CookOutcome::write(
-            &mut record.metadata,
-            Some(crate::agent_task_service::CookOutcome {
-                status: Some(status),
-                exit_code,
-            }),
-        );
-        if state != record.state() {
-            record.updated_at = Some(now_timestamp());
-            set_run_state(record, state);
-            true
-        } else {
-            changed
-        }
-    })?;
-    match record {
-        Some(record) => Ok(record),
-        None => lifecycle_store.read_record(&run_id),
+    cook_id: &str,
+    state: RunExecutionState,
+) -> Result<()> {
+    if super::lifecycle_store::has_outcome(state) {
+        lifecycle_store
+            .open_observation_initialized()?
+            .record_run_phase(cook_id, "cook", state != RunExecutionState::Succeeded)?;
     }
+    Ok(())
 }
 
 /// Transfer the latest attempt's settled state to the mission root. A late
@@ -3590,39 +3616,41 @@ pub(crate) fn settle_cook_root_in_store(
     run_id: &str,
 ) -> Result<()> {
     lifecycle_store.with_store_lock(|| {
-        if lifecycle_store
-            .read_cook_index(cook_id)
-            .is_ok_and(|index| index.latest_run_id != run_id)
-        {
-            return Ok(());
-        }
         let attempt = lifecycle_store.read_record(run_id)?;
-        let state = attempt.state();
-        if !super::lifecycle_store::has_outcome(state) {
-            return Ok(());
-        }
-        let mut settled_state = state;
-        if cook_id != run_id && lifecycle_store.record_exists(cook_id)? {
-            lifecycle_store.mutate_record_locked_without_terminal_projection(cook_id, |root| {
-                if root.state() == RunExecutionState::Cancelled {
-                    settled_state = root.state();
-                }
-                if root.state() == settled_state || !root.state().can_transition_to(settled_state) {
-                    return false;
-                }
-                root.updated_at = attempt.updated_at.clone();
-                set_run_state(root, settled_state);
-                true
-            })?;
-        }
-        lifecycle_store
-            .open_observation_initialized()?
-            .record_run_phase(
-                cook_id,
-                "cook",
-                settled_state != RunExecutionState::Succeeded,
-            )
+        let state = settle_cook_root_locked(lifecycle_store, cook_id, &attempt, attempt.state())?;
+        record_cook_outcome_span(lifecycle_store, cook_id, state)
     })
+}
+
+fn settle_cook_root_locked(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    cook_id: &str,
+    attempt: &AgentTaskRunRecord,
+    mut outcome: RunExecutionState,
+) -> Result<RunExecutionState> {
+    if lifecycle_store
+        .read_cook_index(cook_id)
+        .is_ok_and(|index| index.latest_run_id != attempt.run_id)
+    {
+        return Ok(RunExecutionState::Unknown);
+    }
+    if super::lifecycle_store::has_outcome(outcome)
+        && cook_id != attempt.run_id
+        && lifecycle_store.record_exists(cook_id)?
+    {
+        lifecycle_store.mutate_record_locked_without_terminal_projection(cook_id, |root| {
+            if !root.state().can_transition_to(outcome) {
+                outcome = root.state();
+            }
+            if root.state() == outcome {
+                return false;
+            }
+            root.updated_at = attempt.updated_at.clone();
+            set_run_state(root, outcome);
+            true
+        })?;
+    }
+    Ok(outcome)
 }
 
 pub fn record_provider_execution_terminal_in_store(
@@ -6889,6 +6917,11 @@ pub fn reconcile_scope_run_ids_in_store(
             .and_then(|handoff| handoff.attempt_run_id.as_deref())
         {
             let attempt_run_id = sanitize_run_id(attempt_run_id);
+            // A recipe or handoff pointer is not a lifecycle record. Reconcile
+            // the root itself when there is no child to include in the scope.
+            if !lifecycle_store.record_exists(&attempt_run_id)? {
+                return Ok(run_ids);
+            }
             let attempt = lifecycle_store.read_record(&attempt_run_id)?;
             let attempt_cook_id = attempt.metadata.get("cook_id").and_then(Value::as_str);
             if attempt_cook_id != Some(requested.as_str()) {

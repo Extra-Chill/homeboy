@@ -2302,9 +2302,9 @@ pub(super) fn write_record_guarded(
     intents.extend(execution_intent);
     let applied = store.upsert_imported_run_with_events_intents_and_revision(
         &projected,
+        // A rearm resets both the stored record and its observation status.
         preserve_terminal
-            && !(guard.is_some()
-                && record.state() == RunExecutionState::Queued
+            && !(record.state() == RunExecutionState::Queued
                 && stored_state.is_some_and(RunExecutionState::is_terminal)),
         mission.as_ref().map(|mission| mission.as_str()),
         Some(&resource_projection),

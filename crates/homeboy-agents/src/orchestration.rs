@@ -4771,6 +4771,12 @@ fn phase(record: &AgentTaskRunRecord) -> Option<String> {
             .to_string(),
         );
     }
+    if record.state() == RunExecutionState::CandidateRecoverable
+        && record.metadata["transport_follow_up_failure"].is_object()
+        && crate::agent_task_lifecycle::CookRunState::of(record).recoverable
+    {
+        return Some("candidate_recoverable".to_string());
+    }
     if record.is_controller_pre_provider_phase()
         && record.metadata["phase"] == "source_materialization"
     {
@@ -8290,6 +8296,8 @@ mod tests {
             let store = AgentTaskLifecycleStore::from_environment().expect("store");
             let mut persisted = record(AGENT_TASK_RUN);
             persisted.metadata["cook_id"] = json!("unverified-cook");
+            // The stored outcome is authoritative even without an aggregate (#19398).
+            persisted.set_state_for_test(RunExecutionState::CandidateRecoverable);
             store.write_record(&persisted).expect("record");
             let service = OrchestrationService::new(LifecycleStoreLookup::new(store));
 
@@ -8308,7 +8316,7 @@ mod tests {
                 review.resource.state,
                 ControlPlaneState::CandidateRecoverable
             );
-            assert_eq!(review.evidence["record"]["state"], "succeeded");
+            assert_eq!(review.evidence["record"]["state"], "candidate_recoverable");
 
             assert!(review.evidence["aggregate"].is_null());
             assert_eq!(
@@ -10545,12 +10553,11 @@ mod tests {
     #[test]
     fn execution_step_owner_does_not_override_the_cook_classifier() {
         let mut record = record(AGENT_TASK_RUN);
-        record.set_state_for_test(RunExecutionState::Succeeded);
+        record.set_state_for_test(RunExecutionState::CandidateRecoverable);
         crate::agent_task_lifecycle::record_execution_step_fixture(&mut record, "cook");
 
         let resource = project_record(&record, None, None).expect("project active supervisor");
-        // A provider-succeeded Cook without verified, finalized evidence is a
-        // recoverable candidate to the classifier, owner or not.
+        // The execution-step owner does not replace the stored Cook outcome (#19398).
         assert_eq!(resource.state, run_state(&record));
         assert_eq!(resource.state, ControlPlaneState::CandidateRecoverable);
         assert_eq!(resource.phase.as_deref(), Some("promotion_gates"));

@@ -879,7 +879,21 @@ fn record_transport_follow_up_failure_in_store(
     // must not be reaped as a clean success when its follow-up failed.
     metadata.insert("candidate_preserved".to_string(), json!(true));
     metadata.insert(METADATA_KEY_RETRYABLE.to_string(), json!(true));
-    lifecycle_store.commit_record_locked_without_terminal_projection(&record)
+    if record.state() == RunExecutionState::Failed && record.has_harvested_candidate() {
+        set_run_state(&mut record, RunExecutionState::CandidateRecoverable);
+        record.updated_at = Some(now_timestamp());
+        lifecycle_store
+            .transition_locked_without_terminal_projection(
+                &record.run_id.clone(),
+                record.revision,
+                AgentTaskTransition::CommitRecord {
+                    prepared: Box::new(record),
+                },
+            )?
+            .map_err(|conflict| AgentTaskTransitionError::Conflict(conflict).into())
+    } else {
+        lifecycle_store.commit_record_locked_without_terminal_projection(&record)
+    }
 }
 
 pub(crate) fn build_pre_execution_failure_outcome(

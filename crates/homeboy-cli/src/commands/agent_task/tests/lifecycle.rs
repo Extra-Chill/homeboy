@@ -3127,7 +3127,8 @@ fn abandoned_recipe_only_cook_is_reconciled_rather_than_recovered() {
             .unwrap();
         agent_task_lifecycle::submit_plan(&test_plan(), Some(cook_id)).expect("Cook root");
         agent_task_lifecycle::rewrite_record_for_test(cook_id, |record| {
-            record.set_state_for_test(RunExecutionState::Succeeded);
+            // Handoff bookkeeping does not make a Cook successful (#19398).
+            record.set_state_for_test(RunExecutionState::Queued);
             record.detached_handoff_for_test().admission =
                 agent_task_lifecycle::DetachedAdmission::Materialized;
             record.detached_handoff_for_test().attempt_run_id = Some(attempt_id.to_string());
@@ -3163,7 +3164,7 @@ fn abandoned_recipe_only_cook_is_reconciled_rather_than_recovered() {
         })
         .expect("fleet reconcile")
         .0;
-        assert_eq!(applied["failed"], 0);
+        assert_eq!(applied["failed"], 0, "{applied:#}");
         assert!(applied.get("unsettled_rows").is_none());
     });
 }
