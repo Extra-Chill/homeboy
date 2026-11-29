@@ -8,12 +8,16 @@
 //! workspace whose key matches restores that copy instead of reinstalling.
 use super::provider::DependencyProviderHydrationPlan;
 use super::DependencyInstallOutputKind;
+use fs4::fs_std::FileExt;
+use std::fs::{self, File, OpenOptions};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 const CACHE_SCHEMA: &str = "homeboy/dependency-output-cache/v1";
-/// Entries kept after a publish, newest use first. Each entry is a full
-/// dependency tree, so the bound is a count, not an age.
+/// Keep an idle tree for a week. Retain the existing count bound as well,
+/// since each entry contains a full dependency tree.
+const IDLE_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const MAX_ENTRIES: usize = 8;
 const LAST_USED: &str = ".last-used";
 
@@ -63,6 +67,11 @@ impl OutputCache {
             std::env::consts::OS,
             std::env::consts::ARCH,
             tool_version(plan, environment)?,
+            match plan.provider_id.as_str() {
+                "npm" | "pnpm" | "yarn" => version("node", &plan.install.cwd, environment),
+                "composer" => version("php", &plan.install.cwd, environment),
+                _ => None,
+            },
             key_files,
         ))
         .ok()?;
@@ -78,10 +87,48 @@ impl OutputCache {
         })
     }
 
+    /// Serialize restore, install and publish across gate processes. Use a
+    /// bounded set of stable lock inodes, independent of entry eviction.
+    pub(super) fn lock(&self, should_stop: impl Fn() -> bool) -> Option<File> {
+        let file = self.open_lock(&self.entry).ok()?;
+        while !should_stop() {
+            if file.try_lock_exclusive().ok()? {
+                return Some(file);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        None
+    }
+
+    fn open_lock(&self, entry: &Path) -> std::io::Result<File> {
+        let name = entry
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        // Interrupted publishers use the same lease as their destination.
+        let digest = name.rsplit('-').next().unwrap_or_default();
+        let bucket = digest
+            .get(..2)
+            .filter(|part| part.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or(std::io::ErrorKind::InvalidData)?;
+        let locks = self.root.join(".locks");
+        super::ensure_safe_download_cache_root(&self.root).map_err(std::io::Error::other)?;
+        super::ensure_safe_download_cache_root(&locks).map_err(std::io::Error::other)?;
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(locks.join(bucket))
+    }
+
     /// Copy a saved install into `install_root`. Only a workspace that has
     /// none of the outputs yet is restored, so a partial install is never
     /// merged with a cached one.
     pub(super) fn restore(&self, install_root: &Path) -> bool {
+        if is_expired(last_used(&self.entry)) {
+            let _ = remove_path(&self.entry);
+        }
         if !self.entry.is_dir()
             || self
                 .outputs
@@ -136,28 +183,44 @@ impl OutputCache {
         if !saved {
             let _ = remove_path(&staging);
         }
-        self.evict();
     }
 
-    fn evict(&self) {
+    /// Opportunistic sweep, after dropping the current install's lease.
+    pub(super) fn evict(&self) {
         let Ok(entries) = std::fs::read_dir(&self.root) else {
             return;
         };
         let mut entries = entries
             .filter_map(|entry| entry.ok())
-            .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
-            .map(|entry| {
-                let used = std::fs::metadata(entry.path().join(LAST_USED))
-                    .and_then(|metadata| metadata.modified())
-                    .ok();
-                (used, entry.path())
+            .filter(|entry| {
+                entry.file_type().is_ok_and(|kind| kind.is_dir()) && entry.file_name() != ".locks"
             })
+            .map(|entry| (last_used(&entry.path()), entry.path()))
             .collect::<Vec<_>>();
         entries.sort_by(|left, right| right.0.cmp(&left.0));
-        for (_, path) in entries.into_iter().skip(MAX_ENTRIES) {
-            let _ = remove_path(&path);
+        for (index, (used, path)) in entries.into_iter().enumerate() {
+            if index < MAX_ENTRIES && !is_expired(used) {
+                continue;
+            }
+            if let Ok(lock) = self.open_lock(&path) {
+                if matches!(lock.try_lock_exclusive(), Ok(true)) && used == last_used(&path) {
+                    let _ = remove_path(&path);
+                }
+            }
         }
     }
+}
+
+fn last_used(path: &Path) -> Option<std::time::SystemTime> {
+    fs::metadata(path.join(LAST_USED))
+        .or_else(|_| fs::metadata(path))
+        .and_then(|meta| meta.modified())
+        .ok()
+}
+
+fn is_expired(used: Option<std::time::SystemTime>) -> bool {
+    used.and_then(|time| time.elapsed().ok())
+        .is_some_and(|age| age >= IDLE_TTL)
 }
 
 fn output_kind(kind: DependencyInstallOutputKind) -> &'static str {
@@ -180,9 +243,13 @@ fn tool_version(
         [flag, script, ..] if flag == "-c" => script.split_whitespace().next()?.to_string(),
         _ => install.program.clone(),
     };
-    let output = Command::new(&tool)
+    version(&tool, &install.cwd, environment)
+}
+
+fn version(tool: &str, cwd: &Path, environment: &[(String, String)]) -> Option<String> {
+    let output = Command::new(tool)
         .arg("--version")
-        .current_dir(&install.cwd)
+        .current_dir(cwd)
         .envs(environment.iter().map(|(key, value)| (key, value)))
         .stdin(Stdio::null())
         .output()
@@ -196,7 +263,10 @@ fn tool_version(
 /// Copy a tree keeping symlinks, modes, and timestamps (`node_modules/.bin`
 /// and pnpm's layout are symlinks).
 fn copy_preserving(source: &Path, target: &Path) -> bool {
-    Command::new("cp")
+    let mut command = Command::new("cp");
+    #[cfg(target_os = "linux")]
+    command.arg("--reflink=auto");
+    command
         .arg("-a")
         .arg(source)
         .arg(target)

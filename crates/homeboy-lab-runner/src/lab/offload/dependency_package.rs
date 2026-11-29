@@ -433,6 +433,8 @@ mod tests {
                 argv: vec!["test".to_string()],
             },
             workspace_relative_root: String::new(),
+            cache_key_files: Vec::new(),
+            download_cache_env: None,
             outputs: vec![DependencyInstallOutput {
                 path: "deps".to_string(),
                 kind: DependencyInstallOutputKind::Directory,
@@ -604,6 +606,8 @@ mod tests {
                 argv: vec!["test".to_string()],
             },
             workspace_relative_root: String::new(),
+            cache_key_files: Vec::new(),
+            download_cache_env: None,
             outputs: Vec::new(),
         };
         for scenario in ["missing", "partial", "wrong kind"] {
