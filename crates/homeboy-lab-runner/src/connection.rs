@@ -1778,11 +1778,25 @@ pub(crate) fn daemon_lab_handoff_capabilities(
 }
 
 /// One `/version` body from the daemon currently serving this session.
+///
+/// The daemon wraps every response in a `{"success", "data"}` envelope; this
+/// returns the `data` payload so callers read capability keys directly
+/// (#19474). A bare body (older daemons, test doubles) is returned unchanged.
 pub(crate) fn daemon_version_body(local_url: &str) -> std::result::Result<Value, String> {
     connection_daemon::daemon_http_version_body_with_timeout(
         local_url,
         crate::readonly_probe::DEFAULT_READONLY_PROBE_TIMEOUT,
     )
+    .map(unwrap_daemon_envelope)
+}
+
+fn unwrap_daemon_envelope(body: Value) -> Value {
+    match body {
+        Value::Object(mut map) if map.get("data").is_some_and(Value::is_object) => {
+            map.remove("data").expect("checked data payload")
+        }
+        body => body,
+    }
 }
 
 fn status_for_admission_with<Status, Reconnect>(
