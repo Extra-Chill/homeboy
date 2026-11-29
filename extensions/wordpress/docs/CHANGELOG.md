@@ -2,6 +2,15 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [3.57.8] - 2026-11-29
+
+### Changed
+- cover Requires Plugins header through the generated PHPUnit recipe
+
+### Fixed
+- honor explicit WP Codebox source roots in fuzz runs
+- restore a clean JavaScript lint baseline
+
 ## [3.57.7] - 2026-11-29
 
 ### Fixed
