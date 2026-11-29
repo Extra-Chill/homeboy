@@ -518,15 +518,9 @@ fn run_fix(
     component_label: String,
     settings: Vec<(String, serde_json::Value)>,
 ) -> CmdResult<LintCommandOutput> {
-    let selected_files = if args.changed.changed_only {
-        let changes = git::get_uncommitted_changes(&ctx.component.local_path)?;
-        let mut files = Vec::new();
-        files.extend(changes.staged);
-        files.extend(changes.unstaged);
-        files.extend(changes.untracked);
-        Some(files)
-    } else {
-        None
+    let selected_files = match args.changed.resolve()? {
+        None if args.changed.changed_only => Some(git::get_dirty_files(&ctx.component.local_path)?),
+        resolved => resolved,
     };
 
     let run = run_lint_fix(LintFixRequest {

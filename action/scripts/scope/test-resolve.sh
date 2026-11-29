@@ -93,6 +93,20 @@ for event in pull_request pull_request_target; do
   done
 done
 
+# A shallow checkout may not contain the PR head. Make it available for lint
+# without changing the checked-out commit that the quality commands will run on.
+git branch checkout-tip "${base_tip}"
+git branch pr-head "${candidate_sha}"
+git clone -q --depth=1 --branch checkout-tip "file://${test_dir}/repo" "${test_dir}/shallow"
+(
+  cd "${test_dir}/shallow"
+  ! git cat-file -e "${candidate_sha}^{commit}" 2>/dev/null
+  env_file="$(run_resolve env GITHUB_EVENT_NAME=pull_request BASE_SHA="${base_sha}" PR_HEAD_SHA="${candidate_sha}")"
+  assert_env_contains "${env_file}" "SCOPE_MODE=changed" "shallow PR stays scoped"
+  [ "$(git merge-base "${base_sha}" "${candidate_sha}")" = "${base_sha}" ]
+  [ "$(git rev-parse HEAD)" = "${base_tip}" ]
+)
+
 # Explicit changed scope on pushes retains its existing base-tip behavior.
 env_file="$(run_resolve env GITHUB_EVENT_NAME=push SCOPE_INPUT=changed BASE_SHA="${base_tip}")"
 assert_env_contains "${env_file}" "SCOPE_BASE_REF=${base_tip}" "changed push preserves supplied base"
