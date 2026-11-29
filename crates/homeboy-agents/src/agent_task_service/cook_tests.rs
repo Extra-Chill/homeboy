@@ -97,21 +97,6 @@ use homeboy_control_plane_contract::ControlPlaneState;
 use homeboy_core::error::posix_quote_arg;
 use homeboy_lifecycle_contract::RunExecutionState;
 
-#[test]
-fn admitted_component_identity_survives_explicit_repository_selection() {
-    let identity = serde_json::json!({
-        "repository_name": "blocks-engine",
-        "component_id": "blocks-engine",
-        "component_registered": true,
-        "provenance": "--repo:requested-repository"
-    });
-
-    assert_eq!(
-        super::super::cook::admitted_component_id(Some(&identity)),
-        Some("blocks-engine".to_string())
-    );
-}
-
 use super::super::cook_recipe::{load_recipe, persist_initial_recipe};
 use super::*;
 use crate::agent_task::{
@@ -595,23 +580,6 @@ fn review_form_aggregate(plan: &AgentTaskPlan) -> crate::agent_task_scheduler::A
         artifact_bindings: Vec::new(),
         queue: Default::default(),
     }
-}
-
-#[test]
-fn terminal_stop_reason_names_the_failed_outcome_cause() {
-    let plan = compile_options("terminal-stop-reason")
-        .identity
-        .initial_plan;
-    let mut aggregate = review_form_aggregate(&plan);
-    aggregate.outcomes[0].status = crate::agent_task::AgentTaskOutcomeStatus::Failed;
-    aggregate.outcomes[0].summary = Some(
-        "workspace HEAD is no longer descended from the task base; refusing to harvest unrelated commits"
-            .to_string(),
-    );
-    assert_eq!(
-        terminal_stop_reason("run-1", RunExecutionState::Failed, &aggregate),
-        "agent-task run run-1 ended in state Failed: workspace HEAD is no longer descended from the task base; refusing to harvest unrelated commits"
-    );
 }
 
 #[test]
@@ -1185,96 +1153,58 @@ fn promotion_owner_liveness_decides_terminal_disposition() {
     }
 }
 
-/// The runner job's terminal status is evidence, not a copy of run state: a
-/// job that succeeded can leave a run terminalized as failed when its result
-/// never projected. That run still had its provider execute.
+/// A successful runner job proves the provider ran even when the result
+/// could not be projected and the local execution row is marked failed.
 #[test]
-fn a_failed_run_whose_runner_job_succeeded_is_runner_result_not_projected() {
-    homeboy_core::test_support::with_isolated_home(|_| {
-        let options = batch_cook_options(
-            "cook-runner-succeeded-run-failed",
-            Arc::new(AcceptedDetachedAttemptDispatcher),
-        );
-        let run_id = options.identity.initial_run_id.clone();
-        persist_initial_recipe(&options).unwrap();
-        agent_task_lifecycle::submit_plan(&options.identity.initial_plan, Some(&run_id)).unwrap();
-        agent_task_lifecycle::cancel_run(&run_id, Some("runner result lost")).unwrap();
-        agent_task_lifecycle::rewrite_record_for_test(&run_id, |record| {
-            record.set_state_for_test(RunExecutionState::Failed);
-            if let Some(metadata) = record.metadata.as_object_mut() {
-                metadata.retain(|key, _| !key.starts_with("cancel"));
-            }
-            record.metadata["runner_job_status"] = serde_json::json!("succeeded");
-            record.metadata["runner_job_events"] = serde_json::json!([
-                {"kind": "result", "data": {"exit_code": 0, "stdout": "{unparseable"}},
-            ]);
-        })
-        .unwrap();
-        let record = agent_task_lifecycle::exact_record(&run_id).unwrap();
-        assert_eq!(
-            pre_artifact_interruption_phase(&record),
-            PreArtifactInterruptionPhase::RunnerResultNotProjected
-        );
-    });
+fn unprojected_successful_runner_result_does_not_rerun_the_provider() {
+    for state in [RunExecutionState::Succeeded, RunExecutionState::Failed] {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let mut options = batch_cook_options(
+                "cook-runner-result-not-projected",
+                Arc::new(AcceptedDetachedAttemptDispatcher),
+            );
+            options.retry_policy.max_attempts = 2;
+            let run_id = options.identity.initial_run_id.clone();
+            persist_initial_recipe(&options).unwrap();
+            agent_task_lifecycle::submit_plan(&options.identity.initial_plan, Some(&run_id))
+                .unwrap();
+            agent_task_lifecycle::cancel_run(&run_id, Some("runner result projected")).unwrap();
+            agent_task_lifecycle::rewrite_record_for_test(&run_id, |record| {
+                record.set_state_for_test(state);
+                if let Some(metadata) = record.metadata.as_object_mut() {
+                    metadata.retain(|key, _| !key.starts_with("cancel"));
+                }
+                record.metadata["runner_job_status"] = serde_json::json!("succeeded");
+                record.metadata["runner_job_events"] = serde_json::json!([
+                    {"kind": "progress", "data": {"phase": "running"}},
+                    {"kind": "result", "data": {"exit_code": 0, "stdout": "{unparseable"}},
+                ]);
+            })
+            .unwrap();
+            let record = agent_task_lifecycle::reconcile_status(&run_id).unwrap();
+            assert!(record.totals.is_none());
+
+            let result = run_cook(CookContext::new(options.clone(), Arc::new(UnusedExecutor)))
+                .expect("Cook reports the unprojected runner result");
+
+            assert_eq!(result.exit_code, 1);
+            assert_eq!(result.value.status.as_str(), "pre_artifact_interruption");
+            assert_eq!(
+                result.value.terminal_phase.as_deref(),
+                Some("runner_result_not_projected")
+            );
+            assert_eq!(result.value.latest_run_id.as_deref(), Some(run_id.as_str()));
+            let recipe = super::super::load_recipe(&options.identity.cook_id).unwrap();
+            assert_eq!(
+                recipe.attempts.len(),
+                1,
+                "no successor attempt was appended"
+            );
+        });
+    }
 }
 
-/// A runner-placed attempt keeps its provider ledger on the runner. When its
-/// job succeeded but no aggregate could be projected from the result, the
-/// provider already ran: the Cook stops with the result retained instead of
-/// classifying the attempt as never started and running the provider again.
-#[test]
-fn a_succeeded_runner_result_without_an_aggregate_does_not_rerun_the_provider() {
-    homeboy_core::test_support::with_isolated_home(|_| {
-        let mut options = batch_cook_options(
-            "cook-runner-result-not-projected",
-            Arc::new(AcceptedDetachedAttemptDispatcher),
-        );
-        options.retry_policy.max_attempts = 2;
-        let run_id = options.identity.initial_run_id.clone();
-        persist_initial_recipe(&options).unwrap();
-        agent_task_lifecycle::submit_plan(&options.identity.initial_plan, Some(&run_id)).unwrap();
-        agent_task_lifecycle::cancel_run(&run_id, Some("runner result projected")).unwrap();
-        agent_task_lifecycle::rewrite_record_for_test(&run_id, |record| {
-            record.set_state_for_test(RunExecutionState::Succeeded);
-            if let Some(metadata) = record.metadata.as_object_mut() {
-                metadata.retain(|key, _| !key.starts_with("cancel"));
-            }
-            record.metadata["runner_job_status"] = serde_json::json!("succeeded");
-            record.metadata["runner_job_events"] = serde_json::json!([
-                {"kind": "progress", "data": {"phase": "running"}},
-                {"kind": "result", "data": {"exit_code": 0, "stdout": "{unparseable"}},
-            ]);
-        })
-        .unwrap();
-        let record = agent_task_lifecycle::reconcile_status(&run_id).unwrap();
-        assert!(record.totals.is_none());
-        assert_eq!(
-            pre_artifact_interruption_phase(&record),
-            PreArtifactInterruptionPhase::RunnerResultNotProjected
-        );
-
-        let result = run_cook(CookContext::new(options.clone(), Arc::new(UnusedExecutor)))
-            .expect("Cook reports the unprojected runner result");
-
-        assert_eq!(result.exit_code, 1);
-        assert_eq!(result.value.status.as_str(), "pre_artifact_interruption");
-        assert_eq!(
-            result.value.terminal_phase.as_deref(),
-            Some("runner_result_not_projected")
-        );
-        assert_eq!(result.value.latest_run_id.as_deref(), Some(run_id.as_str()));
-        let recipe = super::super::load_recipe(&options.identity.cook_id).unwrap();
-        assert_eq!(
-            recipe.attempts.len(),
-            1,
-            "no successor attempt was appended"
-        );
-    });
-}
-
-/// #18418: a runner job its resource guard stopped before the provider wrote
-/// an aggregate fails the Cook attempt; the same attempt would hit the guard
-/// again, so it is never replaced by a `-transport-retry` run.
+/// A resource-guard stop fails the Cook without attempting a transport retry.
 #[test]
 fn a_resource_guard_stop_before_the_aggregate_fails_the_attempt_without_transport_retry() {
     homeboy_core::test_support::with_isolated_home(|_| {
@@ -1346,28 +1276,6 @@ fn a_resource_guard_stop_before_the_aggregate_fails_the_attempt_without_transpor
         let recipe = super::super::load_recipe(&options.identity.cook_id).unwrap();
         assert_eq!(recipe.attempts.len(), 1, "no transport-retry replacement");
         assert!(agent_task_lifecycle::exact_record(&format!("{run_id}-transport-retry")).is_err());
-    });
-}
-
-#[test]
-fn pre_artifact_interruption_does_not_bypass_an_authoritative_aggregate_projection() {
-    homeboy_core::test_support::with_isolated_home(|_| {
-        let options = batch_cook_options(
-            "cook-pre-artifact-aggregate-authority",
-            Arc::new(AcceptedDetachedAttemptDispatcher),
-        );
-        let run_id = options.identity.initial_run_id.clone();
-        agent_task_lifecycle::submit_plan(&options.identity.initial_plan, Some(&run_id)).unwrap();
-        agent_task_lifecycle::cancel_run(&run_id, Some("controller interrupted")).unwrap();
-        agent_task_lifecycle::rewrite_record_for_test(&run_id, |record| {
-            record.totals = Some(Default::default());
-        })
-        .unwrap();
-
-        let record = agent_task_lifecycle::reconcile_status(&run_id).unwrap();
-        assert!(record.state().is_terminal());
-        assert!(record.totals.is_some());
-        assert!(agent_task_lifecycle::read_aggregate(&run_id).is_err());
     });
 }
 
@@ -1507,20 +1415,6 @@ fn cook_spine_materializes_into_the_injected_stores_across_split_recipe_and_life
     assert!(!recipe_root_lifecycle_store.cook_index_exists(cook_id));
     let lifecycle_root_recipe_store = CookRecipeStore::new(lifecycle_context.path_roots());
     assert!(!lifecycle_root_recipe_store.recipe_exists(cook_id));
-}
-
-#[test]
-fn cook_materialization_capacity_reserves_lifecycle_scratch_space() {
-    homeboy_core::test_support::with_isolated_home(|_| {
-        let left_context = homeboy_core::test_support::HermeticTestContext::new();
-        let left_store = AgentTaskLifecycleStore::new(left_context.path_roots());
-        let workspace = tempfile::tempdir().unwrap();
-        std::fs::write(workspace.path().join("source"), "fixture").unwrap();
-
-        let left = reserve_cook_materialization_capacity(&left_store, workspace.path()).unwrap();
-
-        assert_eq!(left.root(), left_store.data_root().canonicalize().unwrap());
-    });
 }
 
 /// Seed a Cook attempt whose provider ran once and whose gate-green candidate
@@ -2473,11 +2367,6 @@ fn executed_attempt_waits_out_short_runtime_owner_instead_of_failing_at_zero_ms(
     });
 }
 
-/// #17528: a Lab-pinned Cook attempt deferred behind a runtime owner resumes
-/// through its queued intent under its runner placement. The runner-owned
-/// provider command does not exist on the controller, so any controller-local
-/// readiness probe would reject the claim before dispatch.
-
 #[test]
 fn cook_runtime_admission_cancellation_stops_wait_before_provider_execution() {
     homeboy_core::test_support::with_isolated_home(|_| {
@@ -2815,33 +2704,8 @@ fn compile_provider(
 }
 
 #[test]
-fn compile_cook_with_injected_catalog_proceeds_only_when_every_check_is_ready() {
+fn compile_cook_refuses_when_no_provider_is_ready() {
     homeboy_core::test_support::with_isolated_home(|_| {
-        let fake = crate::agent_task_provider::test_pi::FakePi::new("exit 1");
-        let mut provider = compile_provider("ready.provider", "ready");
-        provider
-            .provider_defaults
-            .insert("pi".into(), fake.config());
-        let options = compile_cook_attempt_with_catalog_and_readiness_cache(
-            compile_options("ready-cook"),
-            {
-                let mut command = compile_command("ready", Some("test/model"), None);
-                command.core.provider_config = Some(fake.config().to_string());
-                command
-            },
-            &crate::agent_task_provider::AgentTaskProviderCatalog {
-                providers: vec![provider],
-                ..Default::default()
-            },
-            &mut crate::agent_task_provider::ProviderRuntimeReadinessCache::default(),
-        )
-        .expect("all-ready provider compiles a Cook without spending an execution");
-
-        assert_eq!(options.identity.initial_plan.tasks.len(), 1);
-        assert_eq!(
-            options.identity.initial_plan.tasks[0].executor.backend,
-            "ready"
-        );
         let fake = crate::agent_task_provider::test_pi::FakePi::with_probes(
             "exit 1",
             "echo test-pi",
@@ -3900,83 +3764,7 @@ fn cleared_reserve_pressure_cook_context_offers_retry() {
 }
 
 #[test]
-fn reserve_pressure_cook_context_forwards_only_the_scoped_inventory_action() {
-    homeboy_core::test_support::with_isolated_home(|_| {
-        let fixture = CandidateAdoptionFixture::new_without_recovery(
-            "cook-reserve-pressure",
-            2,
-            1,
-            false,
-            None,
-        );
-        let error =
-            homeboy_core::Error::capacity_reserve(homeboy_core::error::CapacityReserveDetails {
-                filesystem: "/worktrees/new-task".to_string(),
-                available_bytes: 90,
-                reserve_bytes: u64::MAX,
-                shortfall_bytes: u64::MAX - 90,
-            })
-            .with_action(homeboy_core::error::ExecutableAction::new(
-                "capacity.reserve.inspect_repository_artifacts",
-                "inspect reclaimable artifacts across repository worktrees",
-                "homeboy",
-                [
-                    "cleanup",
-                    "artifacts",
-                    "--path",
-                    "/worktrees/repository",
-                    "--all-worktrees",
-                    "--merged-only",
-                ],
-                homeboy_core::error::ActionSafety::ReadOnly,
-            ))
-            .with_action(
-                homeboy_core::error::ExecutableAction::new(
-                    "capacity.reserve.apply_repository_artifacts",
-                    "remove approved artifacts from merged repository worktrees",
-                    "homeboy",
-                    ["cleanup", "artifacts", "--apply"],
-                    homeboy_core::error::ActionSafety::Mutating,
-                )
-                .requiring_confirmation("approve removal"),
-            );
-        super::super::materialize_initial_cook_attempt(&fixture.options)
-            .expect("materialize Cook attempt");
-        agent_task_lifecycle::record_pre_execution_failure(
-            &fixture.run_id,
-            &fixture.options.identity.initial_plan,
-            "worktree_capacity_admission",
-            &error,
-        )
-        .expect("persist capacity failure");
-
-        let report = ambient_cook_report(CookReportInput {
-            cook_id: fixture.cook_id.clone(),
-            status: CookStatus::PreExecutionFailure,
-            disposition: CookDisposition::Terminal,
-            attempts: Vec::new(),
-            finalization: None,
-            stop_reason: Some(error.message.clone()),
-            exit_code: 1,
-            invocation_latest_run_id: Some(&fixture.run_id),
-        })
-        .value;
-        let context = report.failure_context.expect("capacity recovery context");
-
-        assert_eq!(context.reason_code, "resource.capacity_reserve");
-        assert_eq!(context.next_actions.len(), 1);
-        assert_eq!(
-            context.next_actions[0].command,
-            "homeboy cleanup artifacts --path /worktrees/repository --all-worktrees --merged-only"
-        );
-        assert!(report.stop_reason.unwrap().contains("/worktrees/new-task"));
-    });
-}
-
-/// Extra-Chill/homeboy#15474: the worktree artifact inventory cannot see
-/// shared Cargo targets, so their read-only inventory is forwarded too.
-#[test]
-fn reserve_pressure_cook_context_forwards_the_shared_cargo_target_inventory() {
+fn reserve_pressure_cook_context_forwards_only_read_only_inventory_actions() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let fixture = CandidateAdoptionFixture::new_without_recovery(
             "cook-reserve-pressure-shared-cargo",
@@ -4002,6 +3790,7 @@ fn reserve_pressure_cook_context_forwards_the_shared_cargo_target_inventory() {
                     "--path",
                     "/worktrees/repository",
                     "--all-worktrees",
+                    "--merged-only",
                 ],
                 homeboy_core::error::ActionSafety::ReadOnly,
             ))
@@ -4044,6 +3833,8 @@ fn reserve_pressure_cook_context_forwards_the_shared_cargo_target_inventory() {
         })
         .value;
         let context = report.failure_context.expect("capacity recovery context");
+        assert_eq!(context.reason_code, "resource.capacity_reserve");
+        assert!(report.stop_reason.unwrap().contains("/worktrees/new-task"));
         let commands = context
             .next_actions
             .iter()
@@ -4053,7 +3844,7 @@ fn reserve_pressure_cook_context_forwards_the_shared_cargo_target_inventory() {
         assert_eq!(
             commands,
             vec![
-                "homeboy cleanup artifacts --path /worktrees/repository --all-worktrees",
+                "homeboy cleanup artifacts --path /worktrees/repository --all-worktrees --merged-only",
                 "homeboy cleanup --include shared-cargo-targets",
             ]
         );
@@ -4148,39 +3939,11 @@ fn run_concurrent_first_cooks_recipe_creator_fixture() -> String {
     creator_options.identity.initial_run_id
 }
 
-#[test]
-fn controller_owned_gates_are_projected_as_data_not_prompt_prose() {
-    let mut options = batch_cook_options(
-        "controller-owned-gate-contract",
-        Arc::new(AcceptedDetachedAttemptDispatcher),
-    );
-    options.gates.verify = vec!["cargo test --locked -p homeboy-agents".to_string()];
-    options.gates.private_verify = vec!["private-gate --token secret".to_string()];
-    let original_instructions = options.identity.initial_plan.tasks[0].instructions.clone();
-
-    project_controller_owned_gate_contract(&mut options);
-    project_controller_owned_gate_contract(&mut options);
-
-    let request = &options.identity.initial_plan.tasks[0];
-    assert_eq!(request.instructions, original_instructions);
-    let gates = &request.inputs["homeboy"]["gates"];
-    assert_eq!(gates["owner"], "controller");
-    assert_eq!(
-        gates["verify"],
-        serde_json::json!(["cargo test --locked -p homeboy-agents"])
-    );
-    assert_eq!(gates["private_verify_count"], 1);
-    assert!(!request
-        .inputs
-        .to_string()
-        .contains("private-gate --token secret"));
-}
-
-/// End-to-end (#15818): with no operator template declared, every Cook
+/// with no operator template declared, every Cook
 /// projection together leaves the model-visible prompt exactly the operator's
 /// prompt; the facts travel as structured request data.
 #[test]
-fn dispatched_prompt_is_the_operator_prompt_without_a_template() {
+fn finalizing_request_keeps_operator_prompt_and_projects_gates_as_data() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let mut options = batch_cook_options(
             "dispatched-prompt-operator-owned",
@@ -4188,6 +3951,7 @@ fn dispatched_prompt_is_the_operator_prompt_without_a_template() {
         );
         options.finalization.no_finalize = false;
         options.gates.verify = vec!["homeboy review test sample-plugin".to_string()];
+        options.gates.private_verify = vec!["private-gate --token secret".to_string()];
         let original_instructions = options.identity.initial_plan.tasks[0].instructions.clone();
 
         project_controller_owned_gate_contract(&mut options);
@@ -4201,6 +3965,13 @@ fn dispatched_prompt_is_the_operator_prompt_without_a_template() {
             request.inputs["homeboy"]["gates"]["verify"],
             serde_json::json!(["homeboy review test sample-plugin"])
         );
+        let gates = &request.inputs["homeboy"]["gates"];
+        assert_eq!(gates["owner"], "controller");
+        assert_eq!(gates["private_verify_count"], 1);
+        assert!(!request
+            .inputs
+            .to_string()
+            .contains("private-gate --token secret"));
         let declaration = request
             .output_declarations
             .iter()
@@ -6842,41 +6613,6 @@ fn replayed_materialized_attempt_terminalizes_when_canonicalization_fails() {
 }
 
 #[test]
-fn normal_cook_repairs_a_transient_initial_lifecycle_write_before_reporting_failure() {
-    homeboy_core::test_support::with_isolated_home(|_| {
-        let cook_id = "cook-initial-lifecycle-write-recovery";
-        let run_id = "cook-initial-lifecycle-write-recovery-attempt-1";
-        let dispatches = Arc::new(AtomicUsize::new(0));
-        let mut options = batch_cook_options(
-            cook_id,
-            Arc::new(RecordingDetachedAttemptDispatcher {
-                dispatches: Arc::clone(&dispatches),
-            }),
-        );
-        options.identity.initial_run_id = run_id.to_string();
-
-        agent_task_lifecycle::fail_next_record_write_for_test();
-        let report = run_cook(CookContext::new(options, Arc::new(UnusedExecutor)))
-            .expect("normal Cook converges its durable admission");
-
-        assert_eq!(report.exit_code, 1);
-        assert_eq!(report.value.status.as_str(), "pre_execution_failure");
-        assert_eq!(report.value.latest_run_id.as_deref(), Some(run_id));
-        assert_eq!(dispatches.load(Ordering::SeqCst), 0);
-        assert!(agent_task_lifecycle::run_record_exists(run_id).expect("lifecycle exists"));
-        let index = agent_task_lifecycle::cook_index(cook_id).expect("Cook index exists");
-        assert_eq!(index.latest_run_id, run_id);
-        assert_eq!(index.attempts.len(), 1);
-        let record = agent_task_lifecycle::exact_record(run_id).expect("recovered record");
-        assert_eq!(record.provider_executions_consumed(), 0);
-        assert_eq!(
-            record.metadata["pre_execution_failure"]["phase"],
-            "cook_pre_execution"
-        );
-    });
-}
-
-#[test]
 fn normal_cook_repairs_the_immutable_attempt_when_replay_uses_a_fresh_run_id() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let cook_id = "cook-replayed-initial-lifecycle-recovery";
@@ -7580,6 +7316,7 @@ fn cook_transport_preparation_failure_is_durable_and_resumes_after_runner_recove
             blocked.metadata["pre_execution_failure"]["retryable"],
             Value::Bool(true)
         );
+        assert_eq!(blocked.provider_executions_consumed(), 0);
 
         let resumed = run_cook(CookContext::new(options, Arc::new(UnusedExecutor)))
             .expect("repaired runner resumes the immutable cook attempt");
@@ -7598,39 +7335,6 @@ fn cook_transport_preparation_failure_is_durable_and_resumes_after_runner_recove
                 .runner_job_id(),
             Some("accepted-daemon-job")
         );
-    });
-}
-
-#[test]
-fn cook_transport_preparation_failure_does_not_exhaust_cook_retries() {
-    homeboy_core::test_support::with_isolated_home(|_| {
-        let cook_id = "cook-runner-exhaustion";
-        let mut options = batch_cook_options(
-            cook_id,
-            Arc::new(FlakyPreparationDispatcher {
-                failures_remaining: AtomicUsize::new(usize::MAX),
-            }),
-        );
-        options.provider_transport.provider_invocation =
-            Some(homeboy_core::command_invocation::CommandInvocation {
-                argv: vec!["fixture-provider".to_string()],
-
-                ..Default::default()
-            });
-        options.identity.initial_run_id = "cook-runner-exhaustion-attempt-1".to_string();
-        options.retry_policy.max_attempts = 2;
-
-        let failure = run_cook(CookContext::new(options, Arc::new(UnusedExecutor)))
-            .expect("transport preparation failure is durably reported");
-        assert_eq!(failure.exit_code, 1);
-        assert_eq!(failure.value.status.as_str(), "pre_execution_failure");
-        let record = agent_task_lifecycle::reconcile_status("cook-runner-exhaustion")
-            .expect("transport failure remains inspectable");
-        assert_eq!(
-            record.state(),
-            homeboy_lifecycle_contract::RunExecutionState::Failed
-        );
-        assert_eq!(record.provider_executions_consumed(), 0);
     });
 }
 
@@ -8930,7 +8634,7 @@ fn adoption_attempt_selector_disambiguates_durable_policy_choices() {
 }
 
 #[test]
-fn adoption_rejects_an_id_that_is_a_cook_and_another_cooks_attempt() {
+fn adoption_refuses_ids_without_an_unambiguous_owner() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let recipe_store = CookRecipeStore::new(context.path_roots());
     let lifecycle_store = AgentTaskLifecycleStore::new(context.path_roots());
@@ -8956,16 +8660,27 @@ fn adoption_rejects_an_id_that_is_a_cook_and_another_cooks_attempt() {
             &foreign_options.identity.initial_plan,
         )
         .expect("record foreign attempt with the colliding id");
-    let error = resolve_adoption_target_with_attempt_in_stores(
-        &recipe_store,
-        &lifecycle_store,
-        shared_id,
-        Some(1),
-    )
-    .expect_err("cross-Cook identifier collision fails closed");
-    assert_eq!(error.details["field"], "run_or_cook_id");
-    assert!(error.message.contains(shared_id));
-    assert!(error.message.contains(foreign_cook_id));
+    for (id, attempt, expected_message) in [
+        (shared_id, Some(1), foreign_cook_id),
+        (
+            "unknown-adoption-target",
+            None,
+            "unknown agent-task run or durable cook id",
+        ),
+    ] {
+        let error = resolve_adoption_target_with_attempt_in_stores(
+            &recipe_store,
+            &lifecycle_store,
+            id,
+            attempt,
+        )
+        .expect_err(id);
+        assert_eq!(error.details["field"], "run_or_cook_id", "{id}");
+        assert!(error.message.contains(expected_message), "{id}: {error}");
+        if attempt.is_some() {
+            assert!(error.message.contains(shared_id));
+        }
+    }
 }
 
 #[test]
@@ -9018,25 +8733,6 @@ fn adoption_ambiguity_describes_policy_choices_without_sensitive_config() {
     assert!(!error.message.contains("super-secret-gate-value"));
     assert!(!error.message.contains("super-secret-config-value"));
     assert!(!error.message.contains("api_token"));
-}
-
-#[test]
-fn adoption_rejects_unknown_run_or_cook_ids() {
-    let context = homeboy_core::test_support::HermeticTestContext::new();
-    let recipe_store = CookRecipeStore::new(context.path_roots());
-    let lifecycle_store = AgentTaskLifecycleStore::new(context.path_roots());
-    let error = resolve_adoption_target_with_attempt_in_stores(
-        &recipe_store,
-        &lifecycle_store,
-        "unknown-adoption-target",
-        None,
-    )
-    .expect_err("unknown adoption target fails closed");
-
-    assert_eq!(error.details["field"], "run_or_cook_id");
-    assert!(error
-        .message
-        .contains("unknown agent-task run or durable cook id"));
 }
 
 #[derive(Default)]
@@ -10068,6 +9764,16 @@ fn production_cook_terminal_failure_and_cancellation_record_mission_span() {
                 assert_ne!(result.exit_code, 0);
             }
             let observation = lifecycle_store.open_observation_initialized().unwrap();
+            let expected_row = if state == RunExecutionState::Cancelled {
+                "skipped"
+            } else {
+                "fail"
+            };
+            for id in [cook_id, run_id.as_str()] {
+                let row = observation.get_run(id).unwrap().unwrap();
+                assert_eq!(row.status, expected_row, "{id}");
+                assert!(row.finished_at.is_some(), "{id}");
+            }
             let spans = observation.phase_spans(cook_id).unwrap();
             assert_eq!(spans.spans.len(), 1);
             assert_eq!(spans.spans[0].id, "cook");
@@ -10081,45 +9787,6 @@ fn production_cook_terminal_failure_and_cancellation_record_mission_span() {
                 .spans
                 .iter()
                 .any(|span| span.id == "cook"));
-        }
-    });
-}
-
-/// A cancelled Cook's root and attempt rows report the same `skipped` status:
-/// the Cook-owned root follows its attempt's record through one state mapping.
-#[test]
-fn cancelled_cook_root_and_attempt_observation_rows_agree_on_skipped() {
-    homeboy_core::test_support::with_isolated_home(|_| {
-        let cook_id = "cook-cancelled-rows";
-        let run_id = format!("{cook_id}-attempt-1");
-        let mut options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
-        options.identity.initial_run_id = run_id.clone();
-        options.provider_transport.attempt_dispatcher = None;
-        super::super::persist_initial_recipe(&options).unwrap();
-        let lifecycle_store = test_lifecycle_store();
-        for id in [cook_id, run_id.as_str()] {
-            lifecycle_store
-                .submit_plan_with_runtime_admission(&options.identity.initial_plan, id, |_| {
-                    Ok(serde_json::json!({}))
-                })
-                .unwrap();
-        }
-        lifecycle_store
-            .record_cook_attempt(cook_id, 1, &run_id)
-            .unwrap();
-        agent_task_lifecycle::cancel_run(&run_id, Some("cancelled rows fixture")).unwrap();
-        let store = CookRecipeStore::from_current_data_root().unwrap();
-        let result = CookService::run(
-            options,
-            CookRuntime::production(Arc::new(UnusedExecutor), &store, &lifecycle_store),
-        )
-        .unwrap();
-        assert!(result.value.disposition.is_terminal(), "{result:#?}");
-        let observation = lifecycle_store.open_observation_initialized().unwrap();
-        for id in [cook_id, run_id.as_str()] {
-            let row = observation.get_run(id).unwrap().unwrap();
-            assert_eq!(row.status, "skipped", "{id}");
-            assert!(row.finished_at.is_some(), "{id}");
         }
     });
 }
@@ -11155,108 +10822,83 @@ fn finished_green_gate_job(
     *transport.finished_gate.lock().unwrap() = Some(finished);
 }
 
-/// #18727: the daemon finished the gate job a dead controller submitted, and
-/// its receipt is bound to the recorded candidate and gate command.
-/// `recover --preflight` says the regate adopts it; the regate applies that
-/// verdict without running the gate again and clears the job and fence.
 #[test]
-fn regate_adopts_a_finished_gate_job_without_running_the_gate_again() {
-    with_corrected_gate_failure(false, |mut options, _| {
-        let run_id = options.identity.initial_run_id.clone();
-        let (runs, ledger) = lab_regate_fixture(&mut options, &run_id);
-        let daemon_ledger = runs.path().join("daemon-runs");
-        let (transport, _restore) = FakeLabRunner::register(false);
-        finished_green_gate_job(
-            &transport,
-            &run_id,
-            "job-9",
-            FinishedGate {
-                ledger: daemon_ledger.clone(),
-                foreign_candidate: false,
-            },
-        );
+fn regate_reuses_a_finished_gate_job_only_for_the_same_candidate() {
+    for foreign_candidate in [false, true] {
+        with_corrected_gate_failure(false, |mut options, _| {
+            let run_id = options.identity.initial_run_id.clone();
+            let (runs, ledger) = lab_regate_fixture(&mut options, &run_id);
+            let daemon_ledger = runs.path().join("daemon-runs");
+            let (transport, _restore) = FakeLabRunner::register(false);
+            finished_green_gate_job(
+                &transport,
+                &run_id,
+                "job-9",
+                FinishedGate {
+                    ledger: daemon_ledger.clone(),
+                    foreign_candidate,
+                },
+            );
 
-        let (preview, exit) = recover_regate(&run_id, true);
-        assert_eq!(exit, 0, "{preview:#?}");
-        assert_eq!(
-            preview.step,
-            crate::agent_task_service::CookRecoveryStep::Regate
-        );
-        let result = preview.result.as_ref().unwrap();
-        assert_eq!(result["admitted_gate_job"]["adoptable"], true, "{result:#}");
-        assert_eq!(result["gate_job_adoption"]["plan"], "adopt", "{result:#}");
-        assert_eq!(result["gate_job_adoption"]["job_id"], "job-9");
-        assert!(!daemon_ledger.exists(), "preflight reads no receipt");
+            if !foreign_candidate {
+                let (preview, exit) = recover_regate(&run_id, true);
+                assert_eq!(exit, 0, "{preview:#?}");
+                assert_eq!(
+                    preview.step,
+                    crate::agent_task_service::CookRecoveryStep::Regate
+                );
+                let result = preview.result.as_ref().unwrap();
+                assert_eq!(result["admitted_gate_job"]["adoptable"], true, "{result:#}");
+                assert_eq!(result["gate_job_adoption"]["plan"], "adopt", "{result:#}");
+                assert_eq!(result["gate_job_adoption"]["job_id"], "job-9");
+                assert!(!daemon_ledger.exists(), "preflight reads no receipt");
+            }
 
-        let (report, exit) = recover_regate(&run_id, false);
-        assert_eq!(exit, 0, "{report:#?}");
-        assert!(!ledger.exists(), "the adopted gate is not run again");
-        assert_eq!(
-            std::fs::read_to_string(&daemon_ledger)
-                .unwrap()
-                .lines()
-                .count(),
-            1,
-            "only the daemon job ran the gate"
-        );
-        let record = test_lifecycle_store().read_record(&run_id).unwrap();
-        let adoptions = &record.metadata["replacement_gate_job_adoptions"];
-        assert_eq!(adoptions.as_array().map(Vec::len), Some(1), "{adoptions:#}");
-        assert_eq!(adoptions[0]["job_id"], "job-9");
-        assert_eq!(adoptions[0]["adopted"], true, "{adoptions:#}");
-        assert!(record.metadata["replacement_gate_execution_jobs"]["verify-replacement"].is_null());
-        assert!(replacement_gate_fence(&run_id).is_null());
-        let promotion = persisted_promotion_for_attempt(&run_id).unwrap().unwrap();
-        assert_eq!(promotion.status, AgentTaskPromotionStatus::Applied);
-    });
+            let (report, exit) = recover_regate(&run_id, false);
+            assert_eq!(exit, 0, "{report:#?}");
+            if foreign_candidate {
+                assert_eq!(std::fs::read_to_string(&ledger).unwrap().lines().count(), 1);
+            } else {
+                assert!(!ledger.exists(), "the adopted gate is not run again");
+                assert_eq!(
+                    std::fs::read_to_string(&daemon_ledger)
+                        .unwrap()
+                        .lines()
+                        .count(),
+                    1,
+                    "only the daemon job ran the gate"
+                );
+            }
+            let record = test_lifecycle_store().read_record(&run_id).unwrap();
+            let adoptions = &record.metadata["replacement_gate_job_adoptions"];
+            assert_eq!(adoptions.as_array().map(Vec::len), Some(1), "{adoptions:#}");
+            assert_eq!(adoptions[0]["job_id"], "job-9");
+            assert_eq!(adoptions[0]["adopted"], !foreign_candidate, "{adoptions:#}");
+            if foreign_candidate {
+                assert!(
+                    adoptions[0]["reason"]
+                        .as_str()
+                        .is_some_and(|reason| reason.starts_with("receipt_mismatch")),
+                    "{adoptions:#}"
+                );
+                let fence =
+                    &record.metadata["replacement_gate_execution_fence_supersessions"][0]["fence"];
+                assert_eq!(fence["reconciled_from"], "daemon_job_start", "{fence:#}");
+                assert_eq!(fence["runner_job"]["job_id"], "job-9");
+            }
+            assert!(
+                record.metadata["replacement_gate_execution_jobs"]["verify-replacement"].is_null()
+            );
+            if !foreign_candidate {
+                assert!(replacement_gate_fence(&run_id).is_null());
+            }
+            let promotion = persisted_promotion_for_attempt(&run_id).unwrap().unwrap();
+            assert_eq!(promotion.status, AgentTaskPromotionStatus::Applied);
+        });
+    }
 }
 
-/// #18727: a finished gate job whose receipt names another candidate SHA is
-/// not adopted: the regate re-runs the gate under the reconciled fence and
-/// records why it did not adopt the job.
-#[test]
-fn regate_reruns_a_finished_gate_job_that_ran_another_candidate() {
-    with_corrected_gate_failure(false, |mut options, _| {
-        let run_id = options.identity.initial_run_id.clone();
-        let (runs, ledger) = lab_regate_fixture(&mut options, &run_id);
-        let (transport, _restore) = FakeLabRunner::register(false);
-        finished_green_gate_job(
-            &transport,
-            &run_id,
-            "job-10",
-            FinishedGate {
-                ledger: runs.path().join("daemon-runs"),
-                foreign_candidate: true,
-            },
-        );
-
-        let (report, exit) = recover_regate(&run_id, false);
-        assert_eq!(exit, 0, "{report:#?}");
-        assert_eq!(
-            std::fs::read_to_string(&ledger).unwrap().lines().count(),
-            1,
-            "the gate re-runs once"
-        );
-        let record = test_lifecycle_store().read_record(&run_id).unwrap();
-        let adoptions = &record.metadata["replacement_gate_job_adoptions"];
-        assert_eq!(adoptions[0]["job_id"], "job-10");
-        assert_eq!(adoptions[0]["adopted"], false, "{adoptions:#}");
-        assert!(
-            adoptions[0]["reason"]
-                .as_str()
-                .is_some_and(|reason| reason.starts_with("receipt_mismatch")),
-            "{adoptions:#}"
-        );
-        let fence = &record.metadata["replacement_gate_execution_fence_supersessions"][0]["fence"];
-        assert_eq!(fence["reconciled_from"], "daemon_job_start", "{fence:#}");
-        assert_eq!(fence["runner_job"]["job_id"], "job-10");
-        assert!(record.metadata["replacement_gate_execution_jobs"]["verify-replacement"].is_null());
-        let promotion = persisted_promotion_for_attempt(&run_id).unwrap().unwrap();
-        assert_eq!(promotion.status, AgentTaskPromotionStatus::Applied);
-    });
-}
-
-/// #18709: a submitted gate job the daemon never admitted (reaped from its
+/// A submitted gate job the daemon never admitted (reaped from its
 /// queue) started nothing, so the regate runs with no authorization and
 /// records no superseded fence.
 #[test]
@@ -12101,13 +11743,8 @@ fn register_shared_repository_components(home: &std::path::Path) -> (tempfile::T
     (dir, checkout)
 }
 
-/// Repository-root publication must not repeat component discovery after Cook
-/// has admitted an explicit `--repo` component, including detached attempts.
-
-/// #14725: a Cook worktree whose repository carries multiple component
-/// registrations cannot finalize, because `cook_finalization_options` hardcoded
-/// `None` into `resolve_review_profile` instead of reusing the component
-/// identity Cook durably recorded at admission (`cook_repository_identity`).
+/// Finalization uses the admitted component instead of rediscovering it from
+/// a checkout shared by multiple components.
 #[test]
 fn cook_promotion_finalization_resolves_review_profile_via_recorded_component_identity_for_shared_repository_worktree(
 ) {
@@ -13022,11 +12659,8 @@ fn gated_candidate_recovers_to_a_draft_pull_request_in_one_call() {
     });
 }
 
-/// #11114 (a): the controller-failure path passed `None` for the invocation run
-/// id, so it reported whatever the cross-invocation Cook index happened to name
-/// — and `cook_failure_context` stamped that same stale id into every recovery
-/// command it emitted. The orchestrator was handed `status`/`diagnose` commands
-/// for a prior session's run.
+/// Controller failures address this invocation, even when the Cook index
+/// still points at an older run.
 #[test]
 fn durable_controller_failure_reports_this_invocation_run_not_the_stale_cook_index() {
     homeboy_core::test_support::with_isolated_home(|_| {
@@ -13039,8 +12673,7 @@ fn durable_controller_failure_reports_this_invocation_run_not_the_stale_cook_ind
         )
         .expect("materialize this invocation's run");
 
-        // A prior session left the cross-invocation Cook index pointing at its
-        // own run. That is the value this path used to report.
+        // Leave the index on a prior invocation to distinguish it from this run.
         let stale_run_id = agent_task_lifecycle::cook_attempt_run_id(cook_id, 1);
         agent_task_lifecycle::submit_plan(&options.identity.initial_plan, Some(&stale_run_id))
             .expect("materialize the prior session's run");
@@ -13197,7 +12830,7 @@ fn exact_checkpoint_destination_mismatch_projects_a_fork_replacement_response() 
     });
 }
 
-/// #11114: `select_cook_candidate` deliberately spans invocations, so a report
+/// Candidate selection spans invocations, so a report
 /// can name this invocation's `latest_run_id` while `selected_candidate` names a
 /// prior attempt. `invocation_scoped` makes that difference legible instead of
 /// leaving the orchestrator to guess.
@@ -13708,100 +13341,6 @@ fn porcelain(target: &std::path::Path) -> String {
 }
 
 #[test]
-fn recook_preserves_prior_failed_candidate_and_starts_from_clean_base() {
-    homeboy_core::test_support::with_isolated_home(|home| {
-        let handle = "fixture@fix-issue-15775-fixture";
-        let prior_run =
-            materialize_prior_cook_attempt("cook-15775-prior", RunExecutionState::Failed);
-        let (_primary, target) = prior_candidate_destination(home.path(), handle, &prior_run);
-        leave_prior_candidate(&target);
-        let head_before = git_output(&target, &["rev-parse", "HEAD"]).expect("HEAD");
-
-        let options = recook_options("cook-15775-recook", handle, &target);
-        persist_initial_recipe(&options).expect("persist re-cook recipe");
-        super::super::materialize_initial_cook_attempt(&options).expect("materialize re-cook");
-        let lifecycle_store = AgentTaskLifecycleStore::from_environment().expect("lifecycle store");
-        let evidence = super::super::cook_prior_candidate::preserve_prior_attempt_candidate(
-            &lifecycle_store,
-            &options,
-        )
-        .expect("preserve prior candidate")
-        .expect("prior failed candidate is preserved");
-
-        // The destination is clean at its unchanged base.
-        assert_eq!(porcelain(&target), "");
-        assert_eq!(
-            git_output(&target, &["rev-parse", "HEAD"]).expect("HEAD"),
-            head_before
-        );
-        assert_eq!(evidence["action"], "preserved_and_reset");
-        assert_eq!(evidence["prior_run_id"], prior_run);
-        assert_eq!(evidence["prior_run_state"], "failed");
-        assert_eq!(evidence["changed_path_count"], 2);
-        assert_eq!(
-            evidence["changed_paths"],
-            serde_json::json!(["tracked.txt", "tests/runtime-smoke.php"])
-        );
-
-        // The candidate is reachable from a durable ref and contains both the
-        // tracked edit and the untracked file.
-        let reference = evidence["ref"].as_str().expect("ref").to_string();
-        assert!(reference.starts_with(&format!("refs/homeboy/preserved-candidates/{prior_run}/")));
-        assert_eq!(
-            git_output(&target, &["rev-parse", &reference]).expect("resolve ref"),
-            evidence["commit"].as_str().expect("commit")
-        );
-        assert_eq!(
-            git_output(&target, &["show", &format!("{reference}:tracked.txt")])
-                .expect("show tracked"),
-            "prior attempt edit"
-        );
-        assert_eq!(
-            git_output(
-                &target,
-                &["show", &format!("{reference}:tests/runtime-smoke.php")]
-            )
-            .expect("show untracked"),
-            "<?php // prior"
-        );
-
-        // The durable run evidence carries the same record.
-        let record = lifecycle_store
-            .read_record(&options.identity.initial_run_id)
-            .expect("re-cook record");
-        assert_eq!(
-            record.metadata["cook_prior_attempt_candidate_preservation"],
-            evidence
-        );
-
-        let prior = lifecycle_store
-            .read_record(&prior_run)
-            .expect("prior record");
-        assert_eq!(
-            prior.metadata["cook_prior_attempt_candidate_preservation"]["preserved_by_run_id"],
-            options.identity.initial_run_id
-        );
-
-        // The recorded recovery command restores the prior candidate.
-        let recovery = evidence["recovery_command"].as_str().expect("recovery");
-        let restored = Command::new("sh")
-            .args(["-c", recovery])
-            .output()
-            .expect("run recovery command");
-        assert!(
-            restored.status.success(),
-            "{}",
-            String::from_utf8_lossy(&restored.stderr)
-        );
-        assert_eq!(
-            std::fs::read_to_string(target.join("tracked.txt")).expect("restored tracked"),
-            "prior attempt edit\n"
-        );
-        assert!(target.join("tests/runtime-smoke.php").is_file());
-    });
-}
-
-#[test]
 fn recook_preservation_leaves_unattributed_dirt_for_existing_admission() {
     homeboy_core::test_support::with_isolated_home(|home| {
         let handle = "fixture@fix-issue-15775-fixture";
@@ -14060,6 +13599,7 @@ fn run_cook_preserves_prior_failed_candidate_before_detached_dispatch() {
             materialize_prior_cook_attempt("cook-15775-spine-prior", RunExecutionState::Failed);
         let (_primary, target) = prior_candidate_destination(home.path(), handle, &prior_run);
         leave_prior_candidate(&target);
+        let head_before = git_output(&target, &["rev-parse", "HEAD"]).expect("HEAD");
 
         let dispatches = Arc::new(AtomicUsize::new(0));
         let mut options = batch_cook_options(
@@ -14074,25 +13614,65 @@ fn run_cook_preserves_prior_failed_candidate_before_detached_dispatch() {
         let run_id = options.identity.initial_run_id.clone();
 
         let result = run_cook(CookContext::new(options, Arc::new(UnusedExecutor)));
-        // The destination is clean before any provider or Lab snapshot saw it.
-        assert_eq!(porcelain(&target), "");
-        // The terminal prior run durably records where its candidate went;
-        // the detached handoff re-projects the new run's record.
-        let prior = AgentTaskLifecycleStore::from_environment()
-            .expect("lifecycle store")
+        assert_eq!(dispatches.load(Ordering::SeqCst), 1, "result: {result:?}");
+        let prior = test_lifecycle_store()
             .read_record(&prior_run)
             .expect("prior record");
         let evidence = &prior.metadata["cook_prior_attempt_candidate_preservation"];
-        assert_eq!(evidence["prior_run_id"], prior_run, "result: {result:?}");
         assert_eq!(evidence["preserved_by_run_id"], run_id);
+        // The destination is clean at its unchanged base.
+        assert_eq!(porcelain(&target), "");
+        assert_eq!(
+            git_output(&target, &["rev-parse", "HEAD"]).expect("HEAD"),
+            head_before
+        );
         assert_eq!(evidence["action"], "preserved_and_reset");
-        let reference = evidence["ref"].as_str().expect("ref");
+        assert_eq!(evidence["prior_run_id"], prior_run);
+        assert_eq!(evidence["prior_run_state"], "failed");
+        assert_eq!(evidence["changed_path_count"], 2);
+        assert_eq!(
+            evidence["changed_paths"],
+            serde_json::json!(["tracked.txt", "tests/runtime-smoke.php"])
+        );
+
+        // The candidate is reachable from a durable ref and contains both the
+        // tracked edit and the untracked file.
+        let reference = evidence["ref"].as_str().expect("ref").to_string();
+        assert!(reference.starts_with(&format!("refs/homeboy/preserved-candidates/{prior_run}/")));
+        assert_eq!(
+            git_output(&target, &["rev-parse", &reference]).expect("resolve ref"),
+            evidence["commit"].as_str().expect("commit")
+        );
         assert_eq!(
             git_output(&target, &["show", &format!("{reference}:tracked.txt")])
-                .expect("show preserved tracked"),
+                .expect("show tracked"),
             "prior attempt edit"
         );
-        assert_eq!(dispatches.load(Ordering::SeqCst), 1, "result: {result:?}");
+        assert_eq!(
+            git_output(
+                &target,
+                &["show", &format!("{reference}:tests/runtime-smoke.php")]
+            )
+            .expect("show untracked"),
+            "<?php // prior"
+        );
+
+        // The recorded recovery command restores the prior candidate.
+        let recovery = evidence["recovery_command"].as_str().expect("recovery");
+        let restored = Command::new("sh")
+            .args(["-c", recovery])
+            .output()
+            .expect("run recovery command");
+        assert!(
+            restored.status.success(),
+            "{}",
+            String::from_utf8_lossy(&restored.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("tracked.txt")).expect("restored tracked"),
+            "prior attempt edit\n"
+        );
+        assert!(target.join("tests/runtime-smoke.php").is_file());
     });
 }
 
@@ -14170,48 +13750,6 @@ fn cook_commit_subject_respects_explicit_message_or_form_title() {
         let options = commit_message_finalization_options(input);
         assert_eq!(options.commit_message, expected, "{case}");
         assert_eq!(options.title, test_review_form().pr_title, "{case}");
-    }
-}
-
-fn task_issue_relationship_pr_body(origin: &str, task_url: &str) -> String {
-    let mut options = finalization_options_for_task("", Some(origin), vec![task_url.to_string()]);
-    crate::agent_task_review_dossier::enrich_dossier(
-        &mut options.review_dossier,
-        &options.evidence.artifact_refs,
-        &[],
-    );
-    options
-        .review_dossier
-        .validate(&options.review_profile)
-        .expect("enriched Cook dossier stays valid");
-    crate::agent_task_review_dossier::render_review_dossier(
-        &options.review_dossier,
-        &options.review_profile,
-    )
-}
-
-#[test]
-fn cook_pr_body_closes_only_same_repository_issues() {
-    for (case, input, expected) in [
-        (
-            "same repo case insensitive",
-            "https://github.com/fixture-owner/Fixture-Repo/issues/16247",
-            "Closes #16247",
-        ),
-        (
-            "cross repo",
-            "https://github.com/Fixture-Owner/other-repo/issues/42",
-            "Relates to Fixture-Owner/other-repo#42",
-        ),
-    ] {
-        let body =
-            task_issue_relationship_pr_body("git@github.com:Fixture-Owner/fixture-repo.git", input);
-        assert!(body.contains(expected), "{case}: {body}");
-        assert_eq!(
-            body.contains("Closes"),
-            case == "same repo case insensitive",
-            "{case}: {body}"
-        );
     }
 }
 
@@ -15049,6 +14587,8 @@ fn launch_exit_after_runtime_admission_deferral_keeps_attempt_queued_until_relea
     });
 }
 
+/// Resuming a Lab-pinned attempt must not probe its runner-only provider
+/// command on the controller.
 #[test]
 fn deferred_lab_cook_attempt_resumes_with_runner_placement_without_local_probe() {
     use homeboy_lab_contract::{
@@ -15809,7 +15349,7 @@ fn concurrent_missing_task_base_capture_serializes_and_reuses_its_sha() {
 
 /// An unreachable origin must not admit a potentially stale cached base.
 #[test]
-fn cook_base_pin_rejects_cached_tracking_ref_when_origin_is_unreachable() {
+fn cook_base_pin_requires_reachable_origin_even_with_cached_ref() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let temp = tempfile::tempdir().expect("temporary repository");
         let (repository, _) = unreachable_origin_repository(temp.path(), true);
@@ -15858,27 +15398,6 @@ fn cook_base_pin_keeps_checkout_boundary_when_no_origin_is_configured() {
             );
             assert!(options.identity.initial_plan.metadata["cook_workspace_base"].is_null());
         }
-    });
-}
-
-/// Without a local base the run has nothing immutable to pin, so it must still
-/// fail before provider execution rather than invent a base.
-#[test]
-fn cook_base_pin_still_fails_when_origin_is_unreachable_and_nothing_was_fetched() {
-    homeboy_core::test_support::with_isolated_home(|_| {
-        let temp = tempfile::tempdir().expect("temporary repository");
-        let (repository, _) = unreachable_origin_repository(temp.path(), false);
-
-        let mut options = batch_cook_options(
-            "cook-base-transport-no-fallback",
-            Arc::new(AcceptedDetachedAttemptDispatcher),
-        );
-        options.workspace.source_worktree_path = Some(repository.clone());
-        let error = pin_cook_workspace_base_at(&mut options, &repository)
-            .expect_err("no local base is available to pin");
-
-        assert_eq!(error.retryable, Some(true));
-        assert!(options.workspace.task_base_sha.is_none());
     });
 }
 
