@@ -2,7 +2,7 @@
 //! from the durable run store rather than tracker comments (#18451).
 
 use super::{
-    decode_page_cursor, discovery_identity, discovery_outcome, encode_page_cursor,
+    decode_page_cursor, discovery_identity, discovery_task_source, encode_page_cursor,
     is_fixture_runner_record, AgentTaskDiscoveryPageScope, AgentTaskDiscoverySearchStatus,
     FILTERED_DISCOVERY_PHYSICAL_LIMIT, MAX_AGENT_TASK_DISCOVERY_PAGE_LIMIT,
 };
@@ -106,7 +106,7 @@ pub fn task_history(options: AgentTaskHistoryOptions) -> Result<AgentTaskHistory
             || (is_github_pull_request_url(&task_url)
                 && is_detached_root(&record)
                 && matches_task_url(
-                    published_pr_url(&discovery_outcome(&record)).as_deref(),
+                    published_pr_url(&discovery_task_source(&record)).as_deref(),
                     &task_url,
                 ));
         if !is_match || is_fixture_runner_record(&record) {
@@ -213,7 +213,7 @@ fn history_task_url(record: &AgentTaskRunRecord, recipes: &CookRecipeStore) -> O
         // A detached Cook's own plan is a placeholder with no tasks. Follow
         // its indexed attempt for older Cooks without a retained recipe.
         if is_detached_root(record) {
-            let attempt = discovery_outcome(record);
+            let attempt = discovery_task_source(record);
             if attempt.run_id != record.run_id {
                 if let Some(source) = discovery_identity(&attempt).task_url {
                     return Some(source);
@@ -244,7 +244,7 @@ fn published_pr_url(record: &AgentTaskRunRecord) -> Option<String> {
 
 /// Project one durable record using its current execution and delivery facts.
 fn history_entry(record: AgentTaskRunRecord, task_url: Option<String>) -> AgentTaskHistoryEntry {
-    let projected = discovery_outcome(&record);
+    let projected = discovery_task_source(&record);
     let state = projected.state();
     // A Cook mission record can stay non-terminal while its projected attempt
     // is terminal, so the projection answers when the record does not.

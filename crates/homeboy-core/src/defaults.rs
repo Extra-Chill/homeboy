@@ -19,7 +19,8 @@ pub use policy::{
 };
 pub use policy::{
     resolve_release_gate_local_hot_policy, BenchConfig, BenchLocalExecutionPolicy,
-    ReleaseGateConfig, ReleaseGateLocalHotPolicy, RELEASE_GATE_LOCAL_HOT_ENV,
+    LabLocalExecutionPolicy, ReleaseGateConfig, ReleaseGateLocalHotPolicy,
+    RELEASE_GATE_LOCAL_HOT_ENV,
 };
 
 #[cfg(any(test, feature = "test-support"))]
@@ -447,6 +448,8 @@ pub struct AutomationConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LabConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_execution: Option<LabLocalExecutionPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_runner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

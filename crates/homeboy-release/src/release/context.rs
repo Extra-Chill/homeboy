@@ -146,6 +146,14 @@ pub fn readiness_provenance(component: &Component) -> Result<ReleaseReadinessPro
             provenance.dependencies.insert(dependency.name, revision);
         }
     }
+    provenance.extensions = extension_manifest_provenance(component)?;
+    Ok(provenance)
+}
+
+pub(super) fn extension_manifest_provenance(
+    component: &Component,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let mut extensions = std::collections::BTreeMap::new();
     for extension in resolve_extensions(component)? {
         // Installation paths remain private to provenance hashing.
         let manifest = homeboy_core::extension::catalog::load_extension(&extension.id)?;
@@ -160,11 +168,9 @@ pub fn readiness_provenance(component: &Component) -> Result<ReleaseReadinessPro
             .map_err(|error| {
                 Error::internal_io(error.to_string(), Some(manifest_path.display().to_string()))
             })?;
-        provenance
-            .extensions
-            .insert(extension.id, format!("sha256:{revision}"));
+        extensions.insert(extension.id, format!("sha256:{revision}"));
     }
-    Ok(provenance)
+    Ok(extensions)
 }
 
 #[cfg(test)]

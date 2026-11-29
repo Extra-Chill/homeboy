@@ -3,11 +3,11 @@
 `homeboy cleanup --include terminal-runs` is the lifecycle owner for terminal
 observation records, and since #10316 it is the only surface for them: the
 `homeboy runs retention` specialist carried no argument the aggregate could not
-express and was deleted. Its dry-run output includes each candidate run, its
-registered persisted-artifact cleanup plan, and any agent-task lifecycle
-directory. Apply revalidates local artifact paths, removes eligible artifact
-bytes and lifecycle directories, then removes the terminal database records.
-Unsafe existing local artifact paths keep the run and its lifecycle directory.
+express and was deleted. Its dry-run output lists candidate runs and reports one
+aggregate artifact plan with counts, estimated bytes, and a bounded sample of
+unsafe paths. Apply revalidates local paths, removes eligible artifact bytes
+and lifecycle directories, then deletes the terminal database records. Unsafe
+local paths and active task worktree ownership keep the run.
 
 The existing cleanup inventory remains the only planner. This change does not
 add a second cleanup engine.
@@ -37,12 +37,30 @@ controller job retains the full category evidence; normal submission and status
 responses deliberately report only totals and retrieval commands. The
 `runner-downloads` category remains explicit opt-in in durable applies.
 
-Retention resolves the observation store and the artifact root once per sweep.
-Both used to be re-derived inside every per-run artifact plan, so a default
-`--limit 1000` sweep opened thousands of SQLite connections and re-ran the
-migration ladder for each one. The apply pass still re-plans each run
-immediately before deleting its bytes: the planning loop walks every candidate
-before any deletion happens, so the earliest plans are already stale by then.
+## Terminal-run pages and recovery
+
+Each page selects at most 1,000 terminal runs and fetches their dependent
+artifact records in one query. If the artifact budget is reached, the page
+stops before a run with an incomplete artifact plan. A run too large to fit
+on its own is reported and kept; clean up its artifacts separately before
+retrying it in a fresh sweep.
+
+The page emits phase and item progress on stderr. Before deleting bytes, apply
+saves the current cursor in `terminal-run-retention.json` under the controller
+data root. The file is updated after a completed page with its results and the
+new cursor. After interruption, `homeboy --placement local cleanup --include
+terminal-runs --apply --cursor @latest` replays the latest checkpoint on that
+controller. This is the latest apply checkpoint, so use it before starting a
+new terminal-run apply. Existing paths are checked again; missing bytes are not
+counted as newly reclaimed. Status and cleanup job inspection do not run the
+artifact planner or take its apply lock.
+
+When more candidates remain, follow the returned `continuation_command`. Its
+cursor carries the original cutoff, age policy, page size, and last processed
+run, so it advances even across pages containing only blockers. A fresh sweep
+reconsiders blocked runs. `removed_run_count` measures record compaction;
+`estimated_bytes` and `reclaimed_bytes` measure logical artifact and lifecycle
+bytes, not space released by SQLite or physical filesystem blocks.
 
 ## Orphaned Artifact Bytes
 

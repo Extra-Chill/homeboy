@@ -52,7 +52,7 @@ pub struct CleanupArgs {
     #[arg(long, visible_alias = "verbose")]
     pub full: bool,
 
-    /// Continue a bounded shared-store or controller-scratch inventory from its cursor.
+    /// Continue a bounded inventory using the cursor returned by that category.
     #[arg(long, value_name = "CURSOR")]
     pub cursor: Option<String>,
 

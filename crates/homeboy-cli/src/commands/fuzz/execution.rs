@@ -12,7 +12,7 @@ use homeboy::fuzz::{
     fuzz_campaign_case_totals, fuzz_campaign_finding_totals, fuzz_gate_profile_contract,
     parse_fuzz_results_file, FuzzArtifact, FuzzCampaign, FuzzEvidenceContract,
     FuzzEvidenceViolation, FuzzEvidenceViolationCode, FuzzExecutionRequest, FuzzFindingStatus,
-    FuzzGateProfile, FuzzSamplingRequest, FuzzTargetInventory,
+    FuzzGateProfile, FuzzNonProofStatus, FuzzSamplingRequest, FuzzTargetInventory,
     FUZZ_ARTIFACT_ROOT_PRODUCER_CONTRACT, FUZZ_CONTRACT_VERSION, FUZZ_EXECUTION_REQUEST_SCHEMA,
     FUZZ_RESULTS_FILE_PRODUCER_CONTRACT,
 };
@@ -471,7 +471,7 @@ fn campaign_has_artifact(campaign: &FuzzCampaign, aliases: &[&str]) -> bool {
         .artifacts
         .iter()
         .any(|artifact| fuzz_artifact_matches(artifact, aliases))
-        || campaign_metadata_has_artifact_ref(&campaign.metadata, aliases)
+        || campaign_metadata_has_artifact_ref(campaign.metadata.as_json(), aliases)
 }
 
 fn fuzz_artifact_matches(artifact: &FuzzArtifact, aliases: &[&str]) -> bool {
@@ -674,7 +674,7 @@ pub(super) fn fuzz_run_outcome(
         };
     }
 
-    if results.is_none() {
+    let Some(campaign) = results else {
         return FuzzRunOutcome {
             status: "failed",
             success: false,
@@ -684,11 +684,20 @@ pub(super) fn fuzz_run_outcome(
                 runner_exit_code
             },
         };
-    }
+    };
 
-    if let Some(non_proof_status) = results.and_then(fuzz_campaign_non_proof_status) {
+    let metadata_outcome = campaign.metadata.outcome();
+    if let Some(non_proof_status) = metadata_outcome.non_proof_status.or_else(|| {
+        campaign.lifecycle.as_ref().and_then(|lifecycle| {
+            lifecycle
+                .phases
+                .iter()
+                .any(|phase| phase.status == LifecyclePhaseStatus::Skipped)
+                .then_some(FuzzNonProofStatus::Skipped)
+        })
+    }) {
         return FuzzRunOutcome {
-            status: non_proof_status,
+            status: non_proof_status.as_str(),
             success: false,
             exit_code: if runner_exit_code == 0 {
                 1
@@ -699,10 +708,10 @@ pub(super) fn fuzz_run_outcome(
     }
 
     let campaign_failed = gate_profile != FuzzGateProfile::Measurement
-        && results.is_some_and(fuzz_campaign_reports_failure);
-    let campaign_passed = results.is_some_and(fuzz_campaign_reports_success);
-    let success =
-        (runner_success || campaign_passed) && !campaign_failed && results_error.is_none();
+        && (metadata_outcome.reports_failure || campaign_has_failure_evidence(campaign));
+    let success = (runner_success || metadata_outcome.reports_success)
+        && !campaign_failed
+        && results_error.is_none();
     FuzzRunOutcome {
         status: if success { "passed" } else { "failed" },
         success,
@@ -716,118 +725,18 @@ pub(super) fn fuzz_run_outcome(
     }
 }
 
-fn fuzz_campaign_reports_success(campaign: &FuzzCampaign) -> bool {
-    fuzz_metadata_reports_success(&campaign.metadata)
-}
-
-fn fuzz_metadata_reports_success(value: &serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::Object(object) => {
-            object.get("success").and_then(|success| success.as_bool()) == Some(true)
-                || object
-                    .get("status")
-                    .and_then(|status| status.as_str())
-                    .is_some_and(|status| matches!(status, "pass" | "passed" | "success"))
-        }
-        _ => false,
-    }
-}
-
-fn fuzz_campaign_non_proof_status(campaign: &FuzzCampaign) -> Option<&'static str> {
-    if let Some(status) = fuzz_metadata_non_proof_status(&campaign.metadata) {
-        return Some(status);
-    }
-
-    if campaign.lifecycle.as_ref().is_some_and(|lifecycle| {
+fn campaign_has_failure_evidence(campaign: &FuzzCampaign) -> bool {
+    campaign.findings.iter().any(|finding| {
+        matches!(
+            finding.status,
+            FuzzFindingStatus::Open | FuzzFindingStatus::Confirmed
+        )
+    }) || campaign.lifecycle.as_ref().is_some_and(|lifecycle| {
         lifecycle
             .phases
             .iter()
-            .any(|phase| phase.status == LifecyclePhaseStatus::Skipped)
-    }) {
-        return Some("skipped");
-    }
-
-    None
-}
-
-fn fuzz_metadata_non_proof_status(value: &serde_json::Value) -> Option<&'static str> {
-    match value {
-        serde_json::Value::Object(object) => {
-            if let Some(status) = object.get("status").and_then(|status| status.as_str()) {
-                let normalized = status.trim().to_ascii_lowercase();
-                if matches!(
-                    normalized.as_str(),
-                    "skipped" | "skip" | "unsupported" | "not_executed" | "not-executed"
-                ) {
-                    return Some(match normalized.as_str() {
-                        "unsupported" => "unsupported",
-                        "not_executed" | "not-executed" => "not_executed",
-                        _ => "skipped",
-                    });
-                }
-            }
-            object.values().find_map(fuzz_metadata_non_proof_status)
-        }
-        serde_json::Value::Array(values) => values.iter().find_map(fuzz_metadata_non_proof_status),
-        _ => None,
-    }
-}
-
-fn fuzz_campaign_reports_failure(campaign: &FuzzCampaign) -> bool {
-    fuzz_metadata_reports_failure(&campaign.metadata)
-        || campaign.findings.iter().any(|finding| {
-            matches!(
-                finding.status,
-                FuzzFindingStatus::Open | FuzzFindingStatus::Confirmed
-            )
-        })
-        || campaign.lifecycle.as_ref().is_some_and(|lifecycle| {
-            lifecycle
-                .phases
-                .iter()
-                .any(|phase| phase.status == LifecyclePhaseStatus::Failed)
-        })
-}
-
-fn fuzz_metadata_reports_failure(value: &serde_json::Value) -> bool {
-    let status_failed = value
-        .get("status")
-        .and_then(|status| status.as_str())
-        .is_some_and(|status| matches!(status, "failed" | "errored" | "error"));
-    let success_failed = value.get("success").and_then(|success| success.as_bool()) == Some(false);
-    let case_failed = value
-        .get("case_counts")
-        .is_some_and(|counts| json_u64(counts, "failed") > 0 || json_u64(counts, "errored") > 0);
-
-    status_failed || success_failed || case_failed || metadata_failure_count_reports_failure(value)
-}
-
-fn metadata_failure_count_reports_failure(value: &serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::Object(object) => object.iter().any(|(key, value)| {
-            (is_failure_count_key(key)
-                && json_numeric_value(value).is_some_and(|count| count > 0.0))
-                || metadata_failure_count_reports_failure(value)
-        }),
-        serde_json::Value::Array(values) => {
-            values.iter().any(metadata_failure_count_reports_failure)
-        }
-        _ => false,
-    }
-}
-
-fn is_failure_count_key(key: &str) -> bool {
-    key == "failure_count" || key.ends_with("_failure_count")
-}
-
-fn json_numeric_value(value: &serde_json::Value) -> Option<f64> {
-    value
-        .as_f64()
-        .or_else(|| value.as_str().and_then(|value| value.parse::<f64>().ok()))
-}
-
-fn json_u64(value: &serde_json::Value, key: &str) -> u64 {
-    value.get(key).and_then(|entry| entry.as_u64()).unwrap_or(0)
+            .any(|phase| phase.status == LifecyclePhaseStatus::Failed)
+    })
 }
 
 pub(super) fn fuzz_campaign_contract(
@@ -1078,7 +987,7 @@ pub(super) fn fuzz_artifact_ref_validation(
         }
     }
     collect_artifact_ref_violations_from_metadata(
-        &campaign.metadata,
+        campaign.metadata.as_json(),
         artifacts_dir,
         &mut violations,
     );

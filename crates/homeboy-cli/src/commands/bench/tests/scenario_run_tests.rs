@@ -1,6 +1,93 @@
 use super::*;
 
 #[test]
+fn bench_preset_plans_and_runs_with_expanded_settings() {
+    #[derive(Parser)]
+    struct Invocation {
+        #[command(flatten)]
+        bench: BenchArgs,
+    }
+
+    with_isolated_home(|home| {
+        let component = TempDir::new().expect("component checkout");
+        write_bench_extension(home);
+        let _suffix =
+            homeboy_core::test_support::EnvVarGuard::set("FIXTURE_PRESET_SUFFIX", "fixtures");
+        let fixture_path = component.path().join("fixtures");
+        let rig_dir = home.path().join(".config/homeboy/rigs");
+        fs::create_dir_all(&rig_dir).expect("rig registry");
+        let marker = component.path().join("prepared");
+        fs::write(
+            rig_dir.join("fixture.json"),
+            serde_json::json!({
+                "components": {"fixture": {
+                    "path": component.path(),
+                    "extensions": {"fixture-bench": {"settings": {
+                        "bench_env": {"BENCH_ENV_PROJECTION": "default"}
+                    }}}
+                }},
+                "bench": {"default_component": "fixture", "accepted_settings": ["bench_env", "fixture_path"]},
+                "bench_setting_presets": {"smoke": {
+                    "bench_env.BENCH_ENV_PROJECTION": "preset",
+                    "fixture_path": "${components.fixture.path}/${env.FIXTURE_PRESET_SUFFIX}"
+                }},
+                "pipeline": {"bench_prepare": [{
+                    "kind": "command", "label": "record fixture path",
+                    "command": "printf '%s' \"$HOMEBOY_SETTINGS_FIXTURE_PATH\" > '${components.fixture.path}/prepared'"
+                }]}
+            }).to_string(),
+        ).expect("rig config");
+
+        let argv = [
+            "bench",
+            "--rig",
+            "fixture",
+            "--preset",
+            "smoke",
+            "--setting",
+            "bench_env.BENCH_ENV_PROJECTION=present",
+            "--iterations",
+            "1",
+        ];
+        let plan =
+            Invocation::try_parse_from(argv.into_iter().chain(["--dry-run"])).expect("plan CLI");
+        let (plan, exit) = run(plan.bench).expect("preset plan");
+        assert_eq!(exit, 0);
+        let plan = serde_json::to_value(plan).expect("serialize plan");
+        assert_eq!(plan["variant"], "plan");
+        let settings = &plan["payload"]["rigs"][0]["settings"];
+        assert_eq!(settings["bench_env"]["BENCH_ENV_PROJECTION"], "present");
+        assert_eq!(settings["fixture_path"], fixture_path.to_str().unwrap());
+        assert!(!marker.exists(), "dry-run must not prepare the rig");
+
+        let (output, exit) =
+            run(Invocation::try_parse_from(argv).expect("run CLI").bench).expect("preset bench");
+        assert_eq!(exit, 0);
+        let BenchOutput::Single(output) = output else {
+            panic!("expected bench result")
+        };
+        assert_eq!(
+            output.results.unwrap().scenarios[0]
+                .metrics
+                .get("bench_env_projected"),
+            Some(1.0)
+        );
+        assert_eq!(
+            fs::read_to_string(marker).unwrap(),
+            fixture_path.to_str().unwrap()
+        );
+
+        let unknown = Invocation::try_parse_from(["bench", "--rig", "fixture", "--preset", "bad"])
+            .expect("unknown name is checked after parsing");
+        let Err(error) = run(unknown.bench) else {
+            panic!("unknown preset must fail")
+        };
+        assert!(error.message.contains("available presets: smoke"));
+        assert!(Invocation::try_parse_from(["bench", "--preset", "smoke"]).is_err());
+    });
+}
+
+#[test]
 fn local_rig_workloads_receive_dotted_and_typed_bench_env_settings() {
     with_isolated_home(|home| {
         write_bench_extension(home);

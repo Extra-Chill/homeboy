@@ -354,7 +354,9 @@ _homeboy_local_workspace_dep_cache_dir() {
 homeboy_local_workspace_lock_acquire() {
     local dir="$1" handle_var="$2" root key timeout waited=0 holder fd
     dir="$(cd "$dir" 2>/dev/null && pwd -P)" || return 1
-    root="${TMPDIR:-/tmp}/homeboy-local-workspace-deps-locks"
+    # Every build worker gets a private TMPDIR, so the lock root must not
+    # derive from it or concurrent workers never meet (homeboy#19528).
+    root="/tmp/homeboy-local-workspace-deps-locks-$(id -u)"
     mkdir -p "$root" || return 1
     key="$(printf '%s' "$dir" | _homeboy_local_workspace_dep_sha256)"
     timeout="${HOMEBOY_LOCAL_WORKSPACE_DEP_LOCK_TIMEOUT:-1800}"

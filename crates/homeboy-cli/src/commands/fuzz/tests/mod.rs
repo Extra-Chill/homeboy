@@ -335,7 +335,7 @@ fn empty_fuzz_campaign() -> FuzzCampaign {
         lifecycle: None,
         provenance: None,
         replay: None,
-        metadata: serde_json::Value::Null,
+        metadata: Default::default(),
         extra: std::collections::BTreeMap::new(),
     }
 }

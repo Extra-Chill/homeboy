@@ -15,6 +15,42 @@ pub(crate) enum CookFollowUpBudgetScope {
     CandidateAdoptionReview,
 }
 
+/// The genuine intent a replayed follow-up must share with its persisted,
+/// bound attempt: the source candidate it remediates and the provider route it
+/// dispatches to. Budget scope and lineage are checked by the caller.
+/// Everything else in the request (instructions, derived `cook_loop` inputs
+/// such as `remediation_scope` or `gate_guided_candidate`, metadata) is
+/// re-derived by whichever binary replays it, so the frozen request stays the
+/// authority and drift there is never a conflict (#19430).
+pub(super) fn bound_follow_up_intent_conflict(
+    frozen: &crate::agent_task::AgentTaskRequest,
+    incoming: &crate::agent_task::AgentTaskRequest,
+) -> Option<&'static str> {
+    let provenance = |request: &crate::agent_task::AgentTaskRequest| {
+        let provenance = &request.inputs["cook_loop"]["artifact_provenance"];
+        (
+            provenance["source_run_id"].clone(),
+            provenance["source_candidate_tree_sha"].clone(),
+        )
+    };
+    if provenance(frozen) != provenance(incoming) {
+        return Some("source candidate differs");
+    }
+    let route = |request: &crate::agent_task::AgentTaskRequest| {
+        let executor = &request.executor;
+        (
+            executor.backend.clone(),
+            executor.selector.clone(),
+            executor.model.clone(),
+            executor.config.get("provider").cloned(),
+        )
+    };
+    if route(frozen) != route(incoming) {
+        return Some("provider route differs");
+    }
+    None
+}
+
 pub(super) fn remediation_tool_policy_error(
     request: &crate::agent_task::AgentTaskRequest,
 ) -> Option<String> {
@@ -404,27 +440,18 @@ pub(crate) fn dispatch_cook_follow_up(
             ));
         }
         let mut incoming = follow_up_request.clone();
-        incoming.task_id = bound.plan.tasks[0].task_id.clone();
         incoming.inputs["cook_loop"]["artifact_provenance"] = serde_json::json!({
             "source_run_id": source_run_id,
             "source_task_id": promotion.source.task_id,
             "source_candidate_tree_sha": promotion.candidate.as_ref().map(|candidate| &candidate.tree_sha),
         });
-        let mut frozen = bound.plan.tasks[0].clone();
-        for request in [&mut incoming, &mut frozen] {
-            if let Some(inputs) = request.inputs["cook_loop"].as_object_mut() {
-                inputs.remove("execution_budget_authority");
-                // Derived reviewer scope (#17651); attempts persisted before
-                // it existed must still replay.
-                inputs.remove("remediation_scope");
-                // Derived gate-guided start (#18916), likewise.
-                inputs.remove("gate_guided_candidate");
-            }
-        }
-        if incoming != frozen {
+        // The persisted plan is the authority (#19430): a binary that derives
+        // different `cook_loop` inputs, instructions or metadata adopts the
+        // frozen attempt. Only a genuine intent change conflicts.
+        if let Some(conflict) = bound_follow_up_intent_conflict(&bound.plan.tasks[0], &incoming) {
             return Err(Error::validation_invalid_argument(
                 "cook_recipe.attempts",
-                "persisted follow-up intent conflicts with replay inputs",
+                format!("persisted follow-up intent conflicts with replay inputs: {conflict}"),
                 Some(bound.run_id.clone()),
                 None,
             ));
@@ -901,4 +928,77 @@ pub(super) fn adopted_attempt_is_ready_for_cook_continuation(
         return Ok(Some(adoption.ai_model.clone()));
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod replay_intent_tests {
+    use super::bound_follow_up_intent_conflict;
+    use crate::agent_task::AgentTaskRequest;
+    use serde_json::json;
+
+    fn bound_request(cook_loop: serde_json::Value) -> AgentTaskRequest {
+        let mut request: AgentTaskRequest = serde_json::from_value(json!({
+            "schema": "homeboy/agent-task-request/v1",
+            "task_id": "cook-x-gate-fix-2",
+            "executor": { "backend": "pi", "selector": "claude", "model": "opus" },
+            "instructions": "fix the failing gate",
+        }))
+        .unwrap();
+        request.inputs = json!({ "cook_loop": cook_loop });
+        request
+    }
+
+    fn provenance() -> serde_json::Value {
+        json!({
+            "source_run_id": "cook-x-attempt-1",
+            "source_task_id": "task-1",
+            "source_candidate_tree_sha": "abc123",
+        })
+    }
+
+    /// #19430: an attempt bound by an older binary replays under a newer one
+    /// that derives extra, missing or different `cook_loop` inputs.
+    #[test]
+    fn derived_input_drift_adopts_the_persisted_attempt() {
+        let frozen = bound_request(json!({
+            "artifact_provenance": provenance(),
+            "remediation_scope": ["lib.rs"],
+        }));
+        let mut incoming = bound_request(json!({
+            "artifact_provenance": provenance(),
+            "gate_guided_candidate": { "tree_sha": "abc123" },
+            "some_future_derived_key": true,
+        }));
+        incoming.task_id = "cook-x-gate-fix-replayed".to_string();
+        incoming.instructions = "fix the failing gate (reworded by a newer binary)".to_string();
+        incoming.metadata = json!({ "derived": "metadata" });
+        assert_eq!(bound_follow_up_intent_conflict(&frozen, &incoming), None);
+    }
+
+    #[test]
+    fn a_different_source_candidate_or_provider_route_conflicts() {
+        let frozen = bound_request(json!({ "artifact_provenance": provenance() }));
+
+        let mut other_candidate = frozen.clone();
+        other_candidate.inputs["cook_loop"]["artifact_provenance"]["source_candidate_tree_sha"] =
+            json!("def456");
+        assert_eq!(
+            bound_follow_up_intent_conflict(&frozen, &other_candidate),
+            Some("source candidate differs")
+        );
+
+        let mut other_route = frozen.clone();
+        other_route.executor.selector = Some("codex".to_string());
+        assert_eq!(
+            bound_follow_up_intent_conflict(&frozen, &other_route),
+            Some("provider route differs")
+        );
+
+        let mut other_provider = frozen.clone();
+        other_provider.executor.config = json!({ "provider": "openrouter" });
+        assert_eq!(
+            bound_follow_up_intent_conflict(&frozen, &other_provider),
+            Some("provider route differs")
+        );
+    }
 }

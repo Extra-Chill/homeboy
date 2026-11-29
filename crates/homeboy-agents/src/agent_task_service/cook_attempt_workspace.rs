@@ -432,17 +432,16 @@ fn owned_attempt_workspace(recipe: &super::AgentTaskCookRecipe) -> Option<PathBu
 /// reset its owned destination to the Cook base (snapshotting first) and
 /// assert the attempt starts clean. Cooks without an owned local destination
 /// or a recorded base are left to the attempt's own workspace admission.
-pub(crate) fn prepare_fresh_attempt_workspace_for_cook(cook_id: &str, run_id: &str) -> Result<()> {
-    let Ok(recipe) = super::load_recipe(cook_id) else {
+pub(crate) fn prepare_fresh_attempt_workspace_for_cook(
+    recipe: &super::AgentTaskCookRecipe,
+    run_id: &str,
+) -> Result<()> {
+    let (Some(workspace), Some(base)) =
+        (owned_attempt_workspace(recipe), recorded_cook_base(recipe))
+    else {
         return Ok(());
     };
-    let (Some(workspace), Some(base)) = (
-        owned_attempt_workspace(&recipe),
-        recorded_cook_base(&recipe),
-    ) else {
-        return Ok(());
-    };
-    crate::agent_task_promotion::destination::check(&workspace, Some(cook_id))?;
+    crate::agent_task_promotion::destination::check(&workspace, Some(&recipe.cook_id))?;
     let label = run_id.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "-");
     if let Some(evidence) = reset_attempt_workspace_to_base(&workspace, &base, &label)? {
         if let Ok(store) = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment() {
