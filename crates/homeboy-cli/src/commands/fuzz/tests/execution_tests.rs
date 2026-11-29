@@ -934,7 +934,7 @@ fn fuzz_run_outcome_classifies_campaign_signals_per_profile() {
 
     let with_metadata = |metadata: serde_json::Value| {
         let mut campaign = empty_fuzz_campaign();
-        campaign.metadata = metadata;
+        campaign.metadata = metadata.into();
         campaign
     };
     let failed_campaign = with_metadata(serde_json::json!({
@@ -971,7 +971,7 @@ fn fuzz_run_outcome_classifies_campaign_signals_per_profile() {
         LifecyclePhaseKind::Snapshot,
         LifecyclePhaseStatus::Failed,
     ));
-    let passed_campaign = with_metadata(serde_json::json!({ "status": "passed", "success": true }));
+    let passed_campaign = with_metadata(serde_json::json!({ "status": "passed" }));
     let mut skipped_lifecycle = empty_fuzz_campaign();
     skipped_lifecycle.lifecycle = Some(lifecycle_with_phase(
         LifecyclePhaseKind::Snapshot,
@@ -1106,6 +1106,75 @@ fn fuzz_run_outcome_classifies_campaign_signals_per_profile() {
 }
 
 #[test]
+fn fuzz_run_outcome_preserves_legacy_metadata_wire_signals() {
+    use homeboy::fuzz::FuzzGateProfile::{Measurement, Strict};
+    use serde_json::json;
+
+    for (metadata, profile, expected) in [
+        // The WordPress projection supplies both root signals and nested runner evidence.
+        (
+            json!({
+                "status": "unsupported",
+                "success": false,
+                "wordpress_fuzz_result": { "cases": [{ "status": "skipped" }] },
+                "fuzz_result_envelope": { "status": "unsupported" }
+            }),
+            Strict,
+            "unsupported",
+        ),
+        (
+            json!({"z": {"status": "unsupported"}, "a": [{"status": " NOT-EXECUTED "}, {"status": "skip"}]}),
+            Measurement,
+            "not_executed",
+        ),
+        (
+            json!([{"status": " SKIP "}, {"status": "unsupported"}]),
+            Strict,
+            "skipped",
+        ),
+        (json!({"status": "error"}), Strict, "failed"),
+        (json!({"success": false}), Strict, "failed"),
+        (json!({"case_counts": {"errored": 1}}), Strict, "failed"),
+        (
+            json!({"nested": [{"failure_count": "1.5"}]}),
+            Strict,
+            "failed",
+        ),
+        (
+            json!({"nested": [{"failure_count": "1.5"}]}),
+            Measurement,
+            "passed",
+        ),
+        (
+            json!({
+                "status": " ERROR ",
+                "success": "false",
+                "case_counts": {"failed": "2", "errored": 0.5},
+                "nested": {"status": "failed", "success": false, "failure_count": -1}
+            }),
+            Strict,
+            "passed",
+        ),
+        (json!("skipped"), Strict, "passed"),
+    ] {
+        let campaign = serde_json::from_value(json!({
+            "id": "wire-signals",
+            "safety_class": "read_only",
+            "metadata": metadata
+        }))
+        .expect("parse runner campaign");
+        let outcome = fuzz_run_outcome(0, true, false, Some(&campaign), None, profile);
+        assert_eq!(outcome.status, expected, "{metadata}");
+        assert_eq!(outcome.success, expected == "passed", "{metadata}");
+        assert_eq!(
+            outcome.exit_code,
+            i32::from(expected != "passed"),
+            "{metadata}"
+        );
+    }
+}
+
+#[test]
 fn fuzz_run_expected_metric_gate_fails_when_observed_metric_differs() {
     let mut campaign = empty_fuzz_campaign();
     campaign.metadata = serde_json::json!({
@@ -1115,7 +1184,8 @@ fn fuzz_run_expected_metric_gate_fails_when_observed_metric_differs() {
             "grouped_created": 25,
             "variation_created": 25
         }
-    });
+    })
+    .into();
     let expectations = vec![(
         "side_effect_grouped_created_count".to_string(),
         "2".to_string(),
@@ -1204,7 +1274,8 @@ fn strict_fuzz_run_artifact_validation_accepts_campaign_artifacts_or_metadata_re
             { "name": "coverage-summary", "role": "coverage_summary", "path": "files/coverage-summary.json" },
             { "name": "result-envelope", "role": "result_envelope", "path": "files/result-envelope.json" }
         ]
-    });
+    })
+    .into();
 
     for campaign in [with_artifacts, with_refs] {
         assert!(fuzz_run_artifact_validation_error(&args, Some(&campaign)).is_none());
@@ -1321,7 +1392,7 @@ fn fuzz_artifact_ref_validation_reports_missing_local_refs() {
         });
         campaign.metadata = serde_json::json!({
             "artifact_refs": ["present.json", "also-missing.json", "https://example.test/remote.json"]
-        });
+        }).into();
 
         let validation = fuzz_artifact_ref_validation(Some(&campaign), &artifacts_dir);
 
@@ -1664,7 +1735,7 @@ fn passing_campaign_with_declared_artifact(declared_ref: &str) -> FuzzCampaign {
             case
         })
         .collect();
-    campaign.metadata = serde_json::json!({ "artifact_refs": [declared_ref] });
+    campaign.metadata = serde_json::json!({ "artifact_refs": [declared_ref] }).into();
     campaign
 }
 
