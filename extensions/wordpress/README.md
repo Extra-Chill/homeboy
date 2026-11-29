@@ -468,7 +468,7 @@ homeboy review build <component>
     ├─ Build frontend assets     (@wordpress/scripts when present)
     ├─ Install production deps   (composer --no-dev)
     ├─ Stage into a private temp dir (the component tree is never written)
-    ├─ Copy files                (rsync, or an exact package profile)
+    ├─ Copy files                (tracked source and build outputs, or an exact package profile)
     ├─ Validate build structure  (php -l, PSR-4)
     ├─ ZIP → build/<component-id>.zip
     └─ Restore dev dependencies  (skipped for disposable sources)
@@ -483,7 +483,18 @@ the build then restores dev dependencies exactly once, on success or failure.
 When `HOMEBOY_BUILD_SOURCE_DISPOSABLE=1` marks the source as a throwaway
 checkout, the restore is skipped.
 
-Production builds exclude arbitrary nested `*.zip` files by default to avoid
+In a Git checkout, the default package starts with the working copies of
+Git-tracked files. Untracked files are not picked up, whether ignored or not.
+The build also includes the production `vendor/` install and files written by
+successful frontend builds to `build/` or `dist/` in their package directory,
+subject to the usual packaging exclusions. The defaults still exclude root
+`/dist/`. For custom output locations, declare `package_artifacts` or a
+`package_profile`. Git is required to detect checkouts; a standalone source
+export without Git metadata still uses exclude-only staging.
+
+`.buildignore` replaces the default rsync exclusions and can remove tracked
+files that are only needed for development. Production builds exclude arbitrary
+nested `*.zip` files by default to avoid
 shipping stale release artifacts. Components that intentionally need ZIP package
 artifacts inside the deployed plugin or theme can declare explicit include globs:
 
@@ -510,7 +521,7 @@ after the default rsync excludes, and reported with SHA-256 values in the build
 output.
 
 `package_excludes` adds rsync exclusions without replacing `.buildignore`, the
-defaults, or mandatory Homeboy safety exclusions. Use component-root rsync
+defaults, or the Git-tracked source selection. Use component-root rsync
 patterns such as `/playground-runtime/` to exclude a root directory. Exclude
 patterns are strings and cannot traverse outside the component.
 
@@ -538,8 +549,8 @@ names an entry under `profiles`. Each profile provides `selectors` with
 generated `vendor/` files are eligible. When the setting is present, staging
 copies exactly the selected regular files under the existing package root. Invalid manifest or profile names,
 absolute paths, traversal, malformed selectors, unmatched explicit files, and
-missing required files fail closed. Components without this setting keep the
-current rsync behavior. The build writes a deterministic selected-file
+missing required files fail closed. Components without this setting use the
+default staging rules above. The build writes a deterministic selected-file
 inventory plus the manifest and profile identity as
 `wordpress.package_profile` evidence.
 
