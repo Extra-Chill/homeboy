@@ -16,7 +16,8 @@
 # - Extracts version for validation and logging
 # - Builds Gutenberg blocks (@wordpress/scripts support)
 # - Installs production dependencies (composer --no-dev)
-# - Copies files using rsync with .buildignore exclusions, or exact files from a declared package profile
+# - Stages tracked source and build outputs with .buildignore exclusions,
+#   or exact files from a declared package profile
 # - Validates build structure before packaging
 # - Restores dev dependencies after build, unless the source is disposable
 #   (HOMEBOY_BUILD_SOURCE_DISPOSABLE=1, e.g. an exact-ref deploy checkout)
@@ -278,6 +279,10 @@ check_dependencies() {
         missing_tools+=("zip")
     fi
 
+    if ! command -v git &> /dev/null; then
+        missing_tools+=("git")
+    fi
+
     if [ ${#missing_tools[@]} -ne 0 ]; then
         print_error "Missing required tools: ${missing_tools[*]}"
         print_error "Please install the missing tools and try again."
@@ -422,7 +427,7 @@ remove_stale_dir() {
 install_production_deps() {
     print_status "Installing production dependencies..."
 
-    if [ -f "composer.json" ]; then
+    if [ -f "composer.json" ] && package_source_path composer.json; then
         # Drop any carried-in vendor/ so the install can never trip over a
         # source/git package whose .git was stripped during the build copy.
         rm -rf vendor
@@ -433,6 +438,7 @@ install_production_deps() {
         # the package a function of its content.
         COMPOSER_ROOT_VERSION="${COMPOSER_ROOT_VERSION:-$PROJECT_VERSION}" \
             composer install --no-dev --optimize-autoloader --prefer-dist --no-interaction --quiet 2>&1
+        PRODUCTION_DEPS_INSTALLED=1
         print_success "Production dependencies installed"
     else
         print_warning "No composer.json found, skipping Composer dependencies"
@@ -572,6 +578,31 @@ apply_local_workspace_overrides() {
         _ "$LOCAL_WORKSPACE_DEPS_HELPER" "$(pwd)"
 }
 
+# Run a frontend build and record files it produced in the conventional output
+# directories. Use change time so that copies preserving mtime are still seen.
+# The manifest is relative to the component even for nested package builds.
+run_frontend_build() {
+    local prefix="$1"
+    shift
+    local marker="${STAGING_ROOT}/frontend-start"
+    if [ "$PACKAGE_FROM_GIT" = "1" ]; then
+        touch "$marker" || exit 1
+    fi
+    npm run build "$@" 2>&1 || return 1
+
+    if [ "$PACKAGE_FROM_GIT" = "1" ]; then
+        local output path
+        for output in build dist; do
+            [ -d "$output" ] && [ ! -L "$output" ] || continue
+            find "$output" -newercm "$marker" \( -type f -o -type l \) -print0 > "${STAGING_ROOT}/frontend-paths" || exit 1
+            while IFS= read -r -d '' path; do
+                printf '%s\0' "${prefix}${path}"
+            done < "${STAGING_ROOT}/frontend-paths" >> "$PACKAGE_FILES" || exit 1
+        done
+    fi
+    return 0
+}
+
 # Build frontend assets (Gutenberg blocks via @wordpress/scripts, Vite, or generic npm build)
 #
 # Frontend builds are non-fatal for PHP-primary plugins. If node/npm is
@@ -585,8 +616,8 @@ build_frontend_assets() {
     REQUIRE_FRONTEND="${HOMEBOY_REQUIRE_FRONTEND:-0}"
 
     # Check if package.json exists
-    if [ ! -f "package.json" ]; then
-        print_status "No package.json found, skipping frontend build"
+    if [ ! -f "package.json" ] || ! package_source_path package.json; then
+        print_status "No source package.json found, skipping frontend build"
         return 0
     fi
 
@@ -654,7 +685,7 @@ build_frontend_assets() {
 
     # Run the build command
     print_status "Building frontend assets..."
-    if npm run build --quiet 2>&1; then
+    if run_frontend_build '' --quiet; then
         print_success "Frontend assets built successfully ($build_tool)"
     else
         if [ "$REQUIRE_FRONTEND" = "1" ]; then
@@ -681,6 +712,7 @@ build_nested_packages() {
     while IFS= read -r -d '' pkg_json; do
         [ "$pkg_json" = "./package.json" ] && continue
         pkg_json="${pkg_json#./}"
+        package_source_path "$pkg_json" || continue
         nested_packages+=("${pkg_json%/package.json}")
     done < <(find . \( -type d \( -name node_modules -o -name vendor \
             -o -name vendor_prefixed -o -name vendor-prefixed \
@@ -720,7 +752,7 @@ build_nested_packages() {
 
             # Run build
             print_status "  Running build for $pkg_dir..."
-            if npm run build --silent 2>&1; then
+            if run_frontend_build "$pkg_dir/" --silent; then
                 print_success "  Built $pkg_dir successfully"
             else
                 if [ "$REQUIRE_FRONTEND" = "1" ]; then
@@ -1242,6 +1274,51 @@ echo json_encode( $evidence, JSON_UNESCAPED_SLASHES ) . "\n";
 PHP
 }
 
+# A Git checkout packages the working copies of indexed paths. For standalone
+# source exports (no Git work tree), keep the exclude-only copy.
+initialize_package_files() {
+    PACKAGE_FROM_GIT=0
+    PACKAGE_FILES="${STAGING_ROOT}/package-files"
+    local git_context
+    if git_context="$(LC_ALL=C git rev-parse --is-inside-work-tree 2>&1)"; then
+        if [ "$git_context" = "true" ]; then
+            PACKAGE_FROM_GIT=1
+            git ls-files -z --cached -- . > "$PACKAGE_FILES"
+        fi
+    elif [[ "$git_context" != 'fatal: not a git repository'* ]]; then
+        print_error "Could not inspect the Git checkout: $git_context"
+        exit 1
+    fi
+}
+
+package_source_path() {
+    [ "$PACKAGE_FROM_GIT" = "0" ] || git --literal-pathspecs ls-files --error-unmatch -- "$1" >/dev/null 2>&1
+}
+
+# Turn literal candidate paths into rooted rsync include rules, including just
+# the parent directories rsync needs to traverse. Keep the list NUL-delimited.
+create_rsync_includes() {
+    # shellcheck disable=SC2016
+    "$WORDPRESS_TOOLING_PHP_BIN" -r '
+        $rules = [];
+        foreach ( explode( "\0", stream_get_contents( STDIN ) ) as $path ) {
+            if ( ! is_file( $path ) && ! is_link( $path ) ) {
+                continue;
+            }
+            $rules[ "/" . $path ] = true;
+            while ( "." !== ( $path = dirname( $path ) ) ) {
+                $rules[ "/" . $path . "/" ] = true;
+            }
+        }
+        foreach ( array_keys( $rules ) as $rule ) {
+            if ( false !== strpbrk( $rule, "*?[" ) ) {
+                $rule = strtr( $rule, [ "\\" => "\\\\", "*" => "[*]", "?" => "[?]", "[" => "[[]" ] );
+            }
+            echo $rule, "\0";
+        }
+    ' < "$PACKAGE_FILES"
+}
+
 # Copy files to staging directory
 copy_project_files() {
     print_status "Copying project files to staging directory..."
@@ -1259,17 +1336,27 @@ copy_project_files() {
         exit "$profile_status"
     fi
 
-    # Create rsync excludes file
-    local exclude_file="/tmp/.rsync-excludes-$$"
+    local exclude_file="${STAGING_ROOT}/rsync-excludes"
     create_rsync_excludes "$exclude_file"
 
-    # Copy files using rsync with excludes
-    rsync -av --exclude-from="$exclude_file" ./ "$staging_dir/" --quiet
+    if [ "$PACKAGE_FROM_GIT" = "1" ]; then
+        # Composer replaced vendor/ from scratch during this build. A local
+        # vendor/ without a production install is not an implicit input.
+        if [ "$PRODUCTION_DEPS_INSTALLED" = "1" ] && [ -d vendor ] && [ ! -L vendor ]; then
+            find vendor -name .git -prune -o \( -type f -o -type l \) -print0 >> "$PACKAGE_FILES"
+        fi
+        local include_file="${STAGING_ROOT}/rsync-includes"
+        create_rsync_includes > "$include_file"
+        tr '\n' '\0' < "$exclude_file" > "${exclude_file}.nul"
+        # Treat exclusion lines as patterns only, so a leading '+ ' cannot
+        # act as an include rule ahead of the Git-derived allowlist.
+        rsync -am --quiet --from0 --filter="merge,- ${exclude_file}.nul" \
+            --include-from="$include_file" --exclude='*' ./ "$staging_dir/"
+    else
+        rsync -a --quiet --exclude-from="$exclude_file" ./ "$staging_dir/"
+    fi
 
     include_package_artifacts "$staging_dir"
-
-    # Clean up exclude file
-    rm -f "$exclude_file"
 
     print_success "Project files copied successfully"
 }
@@ -1338,7 +1425,7 @@ validate_build() {
 
 # Run tests (before production deps are installed)
 run_tests() {
-    if [ -f "composer.json" ] && grep -q '"test"' composer.json; then
+    if [ -f "composer.json" ] && package_source_path composer.json && grep -q '"test"' composer.json; then
         # Check for test override settings
         # Default: skip tests during builds. Use HOMEBOY_SKIP_TESTS=0 to force tests.
         # Tests should run via `homeboy review test`, not during builds/deploys.
@@ -1422,7 +1509,8 @@ create_production_zip() {
     fi
 
     # Create ZIP from staging directory (must be in staging root for correct paths)
-    (cd "$STAGING_ROOT" && zip -r "$zip_file" "$PROJECT_NAME/" -q)
+    # Store links as links: dereferencing one could bypass staging selection.
+    (cd "$STAGING_ROOT" && zip -ry "$zip_file" "$PROJECT_NAME/" -q)
 
     local file_size
     file_size=$(ls -lh "$zip_file" | awk '{print $5}')
@@ -1435,6 +1523,8 @@ create_production_zip() {
 build_project() {
     print_status "Starting build process for $PROJECT_NAME v$PROJECT_VERSION"
     print_status "============================================="
+
+    initialize_package_files
 
     # Run tests FIRST while dev dependencies are still available
     if ! run_tests; then
@@ -1490,6 +1580,7 @@ main() {
     echo ""
 
     FRONTEND_BUILD_FAILED=0
+    PRODUCTION_DEPS_INSTALLED=0
 
     if is_core_dev_project; then
         build_core_dev_project

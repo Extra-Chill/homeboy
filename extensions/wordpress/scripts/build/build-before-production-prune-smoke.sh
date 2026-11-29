@@ -17,7 +17,8 @@ fail() {
 fake_bin="${TMP_DIR}/bin"
 component_dir="${TMP_DIR}/fixture-plugin"
 phase_log="${TMP_DIR}/phases.log"
-mkdir -p "$fake_bin" "${component_dir}/includes"
+mkdir -p "$fake_bin" "${component_dir}/includes" "${component_dir}/artifacts" \
+    "${component_dir}/build" "${component_dir}/local-package" "${component_dir}/nested/node_modules"
 
 cat > "${fake_bin}/npm" <<'SH'
 #!/usr/bin/env bash
@@ -26,6 +27,12 @@ if [ "${1:-}" = "ls" ]; then
 fi
 
 if [ "${1:-}" = "run" ] && [ "${2:-}" = "build" ]; then
+    if [ "${PWD##*/}" = nested ]; then
+        printf '%s\n' nested-build >> "$PHASE_LOG"
+        mkdir -p dist
+        printf '%s\n' 'compiled nested asset' > dist/index.js
+        exit 0
+    fi
     printf '%s\n' frontend-build >> "$PHASE_LOG"
     [ "${NPM_FAIL_BUILD:-0}" != "1" ] || {
         echo "required frontend build failed" >&2
@@ -65,6 +72,16 @@ cat > "${component_dir}/fixture-plugin.php" <<'PHP'
  */
 PHP
 printf '%s\n' '<?php' > "${component_dir}/includes/bootstrap.php"
+printf '%s\n' '/artifacts/' '/build/' '/node_modules/' '/vendor/' > "${component_dir}/.gitignore"
+printf '%s\n' 'tracked exception under an ignored path' > "${component_dir}/artifacts/reference.json"
+printf '%s\n' 'local runtime output' > "${component_dir}/artifacts/runtime-evidence.json"
+printf '%s\n' 'stale build output' > "${component_dir}/build/stale.js"
+printf '%s\n' 'local scratch file' > "${component_dir}/includes/scratch.txt"
+ln -s scratch.txt "${component_dir}/includes/scratch-link"
+printf '%s\n' 'literal tracked filename' > "${component_dir}/includes/config[1].txt"
+printf '%s\n' 'similar untracked filename' > "${component_dir}/includes/config1.txt"
+printf '%s\n' '{"scripts":{"build":"local-build"}}' > "${component_dir}/local-package/package.json"
+printf '%s\n' '{"scripts":{"build":"nested-build"}}' > "${component_dir}/nested/package.json"
 
 cat > "${component_dir}/composer.json" <<'JSON'
 {
@@ -100,6 +117,10 @@ printf '%s\n' 'module.exports = true;' \
 
 (
     cd "$component_dir"
+    git init -q
+    git --literal-pathspecs add .gitignore fixture-plugin.php includes/bootstrap.php 'includes/config[1].txt' \
+        includes/scratch-link composer.json package.json package-lock.json nested/package.json
+    git add -f artifacts/reference.json
     PATH="${fake_bin}:$PATH" \
     PHASE_LOG="$phase_log" \
     HOMEBOY_EXTENSION_PATH="$EXTENSION_DIR" \
@@ -113,7 +134,7 @@ printf '%s\n' 'module.exports = true;' \
     fail "package build failed"
 }
 
-expected_phases="$(printf 'frontend-build\nproduction-prune')"
+expected_phases="$(printf 'frontend-build\nnested-build\nproduction-prune')"
 [ "$(cat "$phase_log")" = "$expected_phases" ] \
     || fail "frontend build did not run before production pruning"
 
@@ -123,9 +144,19 @@ unzip -Z1 "$zip_file" | grep -Fq 'fixture-plugin/build/index.js' \
     || fail "compiled frontend asset is missing from production ZIP"
 unzip -Z1 "$zip_file" | grep -Fq 'fixture-plugin/vendor/autoload.php' \
     || fail "production runtime dependency is missing from ZIP"
-if unzip -Z1 "$zip_file" | grep -Fq 'node_modules'; then
-    fail "development dependencies leaked into production ZIP"
-fi
+[ "$(unzip -p "$zip_file" fixture-plugin/includes/scratch-link)" = 'scratch.txt' ] \
+    || fail "ZIP dereferenced a tracked symlink to local data"
+zip_paths="$(unzip -Z1 "$zip_file")"
+for expected in artifacts/reference.json 'includes/config[1].txt' nested/dist/index.js; do
+    grep -Fxq "fixture-plugin/$expected" <<< "$zip_paths" \
+        || fail "tracked path missing from ZIP: $expected"
+done
+for unexpected in artifacts/runtime-evidence.json build/stale.js includes/scratch.txt \
+    includes/config1.txt local-package/ node_modules/; do
+    if grep -Fq "fixture-plugin/$unexpected" <<< "$zip_paths"; then
+        fail "local path leaked into ZIP: $unexpected"
+    fi
+done
 
 rm -f "$zip_file"
 : > "$phase_log"
