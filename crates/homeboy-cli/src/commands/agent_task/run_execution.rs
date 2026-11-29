@@ -320,6 +320,7 @@ pub(crate) fn run_cook(
     args.gates.snapshot_file_inputs()?;
     args.repro.snapshot_file_inputs()?;
     let repository = prepare_cook_request(&mut args, provenance)?;
+    refuse_concurrent_task_cook(&args)?;
     confirm_model_override(&mut args)?;
     if !args.no_progress {
         if let Some(progress) = progress {
@@ -405,8 +406,24 @@ pub(crate) fn preflight_cook_execution_request(
     args.gates.snapshot_file_inputs()?;
     args.repro.snapshot_file_inputs()?;
     validate_cook_request_with_provenance(args, provenance)?;
+    refuse_concurrent_task_cook(args)?;
     confirm_model_override(args)?;
     Ok(())
+}
+
+/// Refuse a second Cook for a `--task-url` that already has a Cook in flight
+/// (#19372). `--allow-concurrent-task` admits it intentionally, and a workflow
+/// Cook step (fanout) owns its per-item identity. The Cook's own identity never
+/// blocks itself, so a detached or replayed admission re-entering here passes.
+pub(crate) fn refuse_concurrent_task_cook(args: &AgentTaskCookArgs) -> homeboy::core::Result<()> {
+    if args.allow_concurrent_task || args.workflow_instance.is_some() {
+        return Ok(());
+    }
+    let Some(task_url) = args.dispatch.task_url.as_deref() else {
+        return Ok(());
+    };
+    let own_cook_id = args.dispatch.run_id.as_deref().or(args.cook_id.as_deref());
+    agent_task_service::refuse_concurrent_task_cook(task_url, own_cook_id)
 }
 
 /// Non-interactive form of the model-override check every Cook admission path

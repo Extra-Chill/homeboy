@@ -94,7 +94,7 @@ pub(super) fn acquire(
 
 /// The identity and status of `cook_id` while it is in flight. A Cook whose
 /// admission never became durable, or that is terminal, frees the key.
-fn in_flight_cook(
+pub(super) fn in_flight_cook(
     store: &CookRecipeStore,
     lifecycle: &AgentTaskLifecycleStore,
     cook_id: &str,
@@ -110,5 +110,10 @@ fn in_flight_cook(
     } else {
         CookRunStatus::Cook(CookStatus::InFlight)
     };
-    Some(json!({ "cook_id": cook_id, "run_id": record.run_id, "status": status }))
+    Some(json!({
+        "cook_id": cook_id,
+        "run_id": record.run_id,
+        "status": status,
+        "phase": state.phase,
+    }))
 }
