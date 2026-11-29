@@ -6033,7 +6033,19 @@ fn control_plane_recover_retries_pre_execution_failure() {
     if std::env::var_os(CHILD).is_none() {
         // A deadlocked action cannot be joined in-process. Bound the test in
         // a child so a regression cannot hold up the rest of the suite.
+        let bin = tempfile::tempdir().unwrap();
+        homeboy_test_support::write_executable(
+            &bin.path().join("gh"),
+            "#!/bin/sh\nprintf '%s\\n' '{\"state\":\"OPEN\"}'\n",
+            0o755,
+        )
+        .unwrap();
+        let paths = std::env::join_paths(std::iter::once(bin.path().to_path_buf()).chain(
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+        ))
+        .unwrap();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("PATH", paths)
             .args([
                 "--exact",
                 "agent_task_service::cook::tests::control_plane_recover_retries_pre_execution_failure",
@@ -6085,6 +6097,63 @@ fn control_plane_recover_retries_pre_execution_failure() {
         assert_eq!(report["status"], "queued");
         let record = test_lifecycle_store().read_record(successor).unwrap();
         assert_eq!(record.metadata["retry_of"], source.as_str());
+    });
+
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let cook_id = "cook-published-recover";
+        let pr = "https://github.com/example/fixture/pull/1";
+        let mut options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
+        let source = format!("{cook_id}-attempt-1");
+        options.identity.initial_run_id = source.clone();
+        options.retry_policy.max_attempts = 2;
+        persist_initial_recipe(&options).unwrap();
+        super::super::materialize_initial_cook_attempt(&options).unwrap();
+        agent_task_lifecycle::rewrite_record_for_test(&source, |record| {
+            record.set_state_for_test(homeboy_lifecycle_contract::RunExecutionState::Succeeded);
+            record.lifecycle.execution.state = record.state().into();
+        })
+        .unwrap();
+        agent_task_lifecycle::record_cook_finalization_in_store(
+            &test_lifecycle_store(),
+            &source,
+            serde_json::json!({"status": "review_ready", "pr_url": pr}),
+        )
+        .unwrap();
+        crate::agent_task_feedback::CookFeedbackStore::from_current_data_root()
+            .unwrap()
+            .submit(
+                cook_id,
+                "candidate",
+                "reviewer",
+                "pr",
+                "Address findings",
+                "review-1",
+            )
+            .unwrap();
+        let request = ControlPlaneActionRequest {
+            schema: CONTROL_PLANE_ACTION_REQUEST_SCHEMA.into(),
+            effect_id: action_effect_id("test", cook_id, "recover", "published"),
+            idempotency_key: "published".into(),
+            action: ControlPlaneAction::Recover,
+            actor: "test".into(),
+            confirmed: true,
+            expected_updated_at: None,
+            parameters: ControlPlaneActionPayload::recover(),
+        };
+        let ack = crate::orchestration::execute_action_from_current_environment(cook_id, &request)
+            .unwrap();
+        assert_eq!(ack.outcome, ControlPlaneActionOutcome::Succeeded, "{ack:?}");
+        let report = &ack.result.data["report"];
+        assert_eq!(report["cook_id"], cook_id);
+        assert_eq!(report["step"]["kind"], "retry");
+        let successor = report["run_id"].as_str().expect("retry successor ID");
+        assert_ne!(successor, source);
+        let recipe = super::super::load_recipe(cook_id).unwrap();
+        assert_eq!(recipe.attempts[1].run_id, successor);
+        assert_eq!(
+            recipe.attempts[1].plan.tasks[0].inputs["cook_loop"]["operator_feedback"],
+            true
+        );
     });
 }
 
@@ -12542,6 +12611,20 @@ fn operator_verified_incomplete_cook_publishes_complete() {
             )
         };
         // Unrenderable evidence is refused before the immutable receipt is written.
+        // Even valid operator evidence must not reserve the route if the
+        // finalization engine refuses the durable candidate.
+        let mut mismatched = promotion.clone();
+        mismatched.changed_files.push("unexpected.rs".into());
+        backend.synthetic_gate_proof = Some(mismatched);
+        assert!(publish(false, &mut backend).is_err());
+        assert!(!backend.pushed);
+        assert!(test_lifecycle_store()
+            .read_record(run_id)
+            .unwrap()
+            .metadata
+            .get("operator_acceptance")
+            .is_none());
+        backend.synthetic_gate_proof = Some(promotion);
         let markup = crate::agent_task_service::CookPublishRequest {
             evidence: Some("passed </details>".into()),
             ..Default::default()
@@ -12645,6 +12728,33 @@ fn green_incomplete_cook_publishes_partial_and_tracks_remaining_scope() {
             synthetic_gate_proof: Some(promotion),
             ..Default::default()
         };
+        let mut invalid_tracker = |args: &[&str]| -> Result<String> {
+            match args[1] {
+                "list" => Ok("[]".into()),
+                "create" => Ok("not a reviewer URL".into()),
+                operation => panic!("unexpected tracker operation {operation}"),
+            }
+        };
+        let partial = crate::agent_task_service::CookPublishRequest {
+            partial: true,
+            ..Default::default()
+        };
+        let error = super::super::cook_promotion::publish_partial_cook_with(
+            run_id,
+            &partial,
+            false,
+            &mut backend,
+            &mut invalid_tracker,
+        )
+        .unwrap_err();
+        assert!(error.attributed_message().contains("evidence"), "{error:?}");
+        assert!(!backend.pushed);
+        assert!(test_lifecycle_store()
+            .read_record(run_id)
+            .unwrap()
+            .metadata
+            .get("partial_delivery")
+            .is_none());
         let mut calls = Vec::new();
         let mut tracker = |args: &[&str]| -> Result<String> {
             calls.push(args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>());

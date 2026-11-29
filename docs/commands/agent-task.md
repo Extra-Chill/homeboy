@@ -87,7 +87,9 @@ opts out.
 
 When the operator has verified the acceptance that an agent could not reach, use `homeboy agent-task recover <attempt> --publish --evidence 'Live acceptance passed with this candidate build: …'` (or `--evidence @evidence.txt`). This requires a valid recorded incomplete form and passing candidate gates. Homeboy retains the original form, binds the operator attestation to the candidate and gate proof, and includes it under `## Evidence` as operator-verified. It publishes as complete without filing a follow-up; the lifecycle state is `succeeded` and the publication summary is `review_ready`. `--preflight` validates without recording an attestation or publishing. This cannot be combined with partial publication, form replacements, or regating.
 
-For a green candidate whose agent explicitly declares `completion: incomplete`, use `homeboy agent-task recover <attempt> --publish-partial`. This preserves the recorded form, quotes its remaining scope in a draft PR, files a follow-up on the source task's GitHub tracker, and links the PR and both tracker entries. Status and batch summaries report `succeeded_partial`; the source task is not closed. `--preflight` validates without publishing or filing issues.
+For a green candidate whose agent explicitly declares `completion: incomplete`, use `homeboy agent-task recover <attempt> --publish-partial`. This preserves the recorded form, quotes its remaining scope in a draft PR, files a follow-up on the source task's GitHub tracker, and links the PR and both tracker entries. Status and batch summaries report `succeeded_partial`; the source task is not closed. `--preflight` validates without publishing or filing issues. Both publication
+routes record their receipts only after the candidate and PR dossier pass
+validation and the body has rendered.
 
 Once deterministic gates pass, a missing or failed review form never blocks publication: Cook publishes the gated candidate SHA as a draft, with deterministic task, diff-stat and gate evidence plus the review failure reason. `--publish-incomplete-draft` remains opt-in preservation for candidates that failed their gates.
 
@@ -659,7 +661,10 @@ is ignored. With no qualifying PR, it
 chooses a fresh issue-derived branch (adding `-2`, `-3`, … when an earlier
 attempt occupied the default name), rather than adopting closed or merged work.
 Several open linked PRs are refused with their URLs; select one with
-`--task-url <PR URL>`.
+`--task-url <PR URL>`. If the PR already has a publishing Cook in this
+installation, `cook` refuses before admission and prints the command to submit
+feedback to that Cook. Use that command instead of creating a second Cook on
+the same branch.
 
 `--repo` accepts a registered component slug (`blocks-engine`), a local
 checkout path (`~/Developer/blocks-engine`, or any clone whose remote matches a
@@ -1388,8 +1393,10 @@ findings and invokes recovery when a revision is admissible. For a terminal,
 published Cook with an open PR, this reserves another attempt in the same Cook,
 keeps its destination and publication recipe, and returns the recovery receipt.
 The provider receives pending feedback at dispatch; normal gates and publication
-still apply. Exhausted attempt budgets and closed or merged PRs refuse feedback
-with a replacement Cook command rather than silently storing unactionable work.
+still apply. If feedback is already pending, `homeboy agent-task recover <cook>`
+returns the queued successor's run ID, or a refusal if it cannot reserve one.
+Exhausted budgets, closed or merged PRs, and GitHub state checks that fail or
+time out refuse feedback rather than silently storing unactionable work.
 
 When a promotion's gates fail, Cook converts the promotion report and the
 original `AgentTaskRequest` into a provider-neutral feedback decision

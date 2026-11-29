@@ -1239,14 +1239,22 @@ fn plan_cook_recovery_for_cook(id: &str, live_probes: bool) -> Result<CookRecove
         .to_string();
     let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
     let pending_feedback = crate::agent_task_feedback::has_pending(&store, &recipe.cook_id);
-    let step = if pending_feedback && published_pull_request(&record).is_some() {
-        match published_feedback_admission(&recipe.cook_id)
-            .and_then(|()| super::retry_admission(&run_id))
-        {
+    let publication = published_pull_request(&record);
+    let step = if let Some(pr) = publication.as_deref().filter(|_| pending_feedback) {
+        let admission = published_feedback_budget(&recipe).and_then(|()| {
+            if live_probes {
+                check_published_pr_open(pr)?;
+                super::retry_admission(&run_id)
+            } else {
+                super::execution::retry_admission_for_projection(&store, &run_id).map(|_| ())
+            }
+        });
+        match admission {
             Ok(()) => CookRecoveryStep::Retry,
+            Err(error) if live_probes => return Err(error),
             Err(error) => CookRecoveryStep::none(error.message),
         }
-    } else if let Some(pr) = published_pull_request(&record) {
+    } else if let Some(pr) = publication {
         // A recorded publication is the Cook's delivery, whatever gate or
         // continuation status the attempt last recorded: re-running gates or
         // continuing would only redo delivered work.
@@ -1328,19 +1336,11 @@ pub fn published_feedback_admission(id: &str) -> Result<()> {
     let Some(pr) = published_pull_request(&record) else {
         return Ok(());
     };
-    let destination = recipe.finalization["to_worktree"].as_str().unwrap_or("");
-    let replacement = format!(
-        "homeboy agent-task cook --to-worktree {} --prompt @feedback.md",
-        homeboy_core::error::posix_quote_arg(destination)
-    );
-    let refuse = |reason: String| {
-        Error::validation_invalid_argument(
-            "cook_feedback",
-            format!("{reason}. Start a new Cook instead: {replacement}"),
-            Some(id.to_string()),
-            Some(vec![replacement.clone()]),
-        )
-    };
+    published_feedback_budget(&recipe)?;
+    check_published_pr_open(&pr)
+}
+
+fn published_feedback_budget(recipe: &super::cook_recipe::AgentTaskCookRecipe) -> Result<()> {
     let maximum = recipe.retry_budget["max_attempts"].as_u64().unwrap_or(0);
     if recipe
         .attempts
@@ -1350,12 +1350,57 @@ pub fn published_feedback_admission(id: &str) -> Result<()> {
         .unwrap_or(0)
         >= maximum
     {
-        return Err(refuse("The Cook attempt budget is exhausted".to_string()));
+        return Err(Error::validation_invalid_argument(
+            "cook_feedback",
+            "The Cook attempt budget is exhausted. Start a new Cook on a fresh destination if further work is needed.",
+            Some(recipe.cook_id.clone()),
+            None,
+        ));
     }
-    let output = std::process::Command::new("gh")
-        .args(["pr", "view", &pr, "--json", "state"])
-        .output()
+    Ok(())
+}
+
+fn check_published_pr_open(pr: &str) -> Result<()> {
+    use homeboy_core::engine::command::{
+        wait_with_bounded_output_supervised, SupervisedCommandTermination,
+    };
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    let refuse = |reason: String| {
+        Error::validation_invalid_argument("cook_feedback", reason, Some(pr.to_string()), None)
+    };
+    let mut command = Command::new("gh");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command
+        .args(["pr", "view", pr, "--json", "state"])
+        .env("GH_PROMPT_DISABLED", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|error| refuse(format!("Could not inspect published PR: {error}")))?;
+    let timeout = Duration::from_secs(5);
+    let result = wait_with_bounded_output_supervised(
+        &mut child,
+        16 * 1024,
+        timeout,
+        timeout,
+        || false,
+        |_, _| Ok(()),
+    )
+    .map_err(|error| refuse(format!("Could not inspect published PR: {error}")))?;
+    if result.termination != SupervisedCommandTermination::Completed {
+        return Err(refuse(
+            "Timed out inspecting the published PR; check GitHub connectivity and retry"
+                .to_string(),
+        ));
+    }
+    let output = result.output;
     if !output.status.success() {
         return Err(refuse(format!(
             "Could not inspect published PR: {}",

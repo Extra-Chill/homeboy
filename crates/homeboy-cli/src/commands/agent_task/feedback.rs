@@ -105,14 +105,31 @@ pub(crate) fn feedback(args: CookFeedbackArgs) -> CmdResult<Value> {
         })
     };
     let (recovery, exit_code) = if remediation_queued {
-        homeboy::agents::recovery_action::execute(
-            &args.cook_id,
-            serde_json::from_value(serde_json::json!({}))
-                .map_err(|error| homeboy::core::Error::internal_json(error.to_string(), None))?,
-        )?
+        let parameters = serde_json::from_value(serde_json::json!({}))
+            .map_err(|error| homeboy::core::Error::internal_json(error.to_string(), None))?;
+        match homeboy::agents::recovery_action::execute(&args.cook_id, parameters) {
+            Ok(result) => result,
+            Err(error) => {
+                let failure = serde_json::json!({
+                    "code": error.code.as_str(),
+                    "message": error.attributed_message(),
+                    "details": error.details,
+                });
+                (serde_json::json!({"failure": failure}), 1)
+            }
+        }
     } else {
         (Value::Null, i32::from(remediation_blocker.is_some()))
     };
+    let remediation_blocker = remediation_blocker.or_else(|| {
+        (exit_code != 0).then(|| {
+            recovery["failure"]["message"]
+                .as_str()
+                .unwrap_or("Recovery did not queue a revision")
+                .to_string()
+        })
+    });
+    let remediation_queued = remediation_queued && exit_code == 0;
     Ok((
         serde_json::json!({
             "schema": "homeboy/agent-task-cook-feedback-result/v1",

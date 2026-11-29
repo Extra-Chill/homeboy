@@ -343,7 +343,10 @@ fn retry_availability(
             "runner resource guard stopped this attempt; retry would hit the same guard",
         );
     }
-    if !state.retryable {
+    // A terminal Cook can also reserve a revision for operator feedback.
+    // Let durable Cook admission decide that case, not generic run eligibility.
+    let terminal_cook = state.terminal && record.metadata["cook_id"].is_string();
+    if !state.retryable && !terminal_cook {
         return unavailable("retry requires a failed, cancelled, or partial-failure run");
     }
     if record.acceptance.as_ref().is_some_and(|acceptance| {
@@ -370,6 +373,9 @@ fn retry_availability(
                 return available(
                 "durable Cook retry is admitted; runtime admission will be revalidated before execution",
             )
+            }
+            Ok(crate::agent_task_service::RetryProjectionAdmission::GenericLifecycle) if !state.retryable => {
+                return unavailable("generic retry requires a failed, cancelled, or partial-failure run");
             }
             Ok(crate::agent_task_service::RetryProjectionAdmission::GenericLifecycle) => {
                 return available(
