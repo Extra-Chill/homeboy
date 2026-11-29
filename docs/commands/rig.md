@@ -318,14 +318,21 @@ Installs, updates, or removes the rig's desktop app launcher.
 
 Registers local command-step evidence with the enclosing rig run.
 
+### `sources`
+
 ```sh
 homeboy rig sources list
+homeboy rig sources list --stale
+homeboy rig sources list --rig studio --json
+homeboy rig sources list --source /path/to/package --output ./rig-sources.json
 homeboy rig sources refresh
 homeboy rig sources refresh example-org-homeboy-rigs
 homeboy rig sources remove example-org-homeboy-rigs
 ```
 
-`sources list` groups managed rigs by package source, package path, revision, content identity, and ownership. Managed groups carry `source_status: "managed"` and a `package_present` availability observation. Invalid source metadata files are reported separately under `invalid`.
+`sources list` defaults to a compact inventory of up to eight sources, with present sources first and a stale example when available. It reports active and stale source and rig counts for the selection, including rows not displayed. A source is stale if its package path is missing or any installed rig record is stale. Stale rows show a shell-ready cleanup command for the source package; removing a source affects **all** rigs installed from it, even when the listing is filtered to one rig.
+
+Combine `--stale` with `--rig <id>` or `--source <id-or-path>` to narrow the listing. Use `--json` for the full structured selection on stdout or `--output <file>` to save it. The structured result retains package and rig details, including `source_status: "managed"`, `package_present`, and the paths and reasons behind stale records. Invalid source metadata is reported separately under `invalid`; it is excluded from the active/stale counts.
 
 `sources refresh` pulls recorded git-backed package paths, refreshes Homeboy-owned installed rig specs, and reports source, before/after revisions, installed config path, and source spec path. `sources remove` removes Homeboy-owned config links and metadata for one source package; it also removes cloned git packages, while linked local package directories are left in place.
 

@@ -6,6 +6,7 @@ pub(super) fn run_rig_source_management_on_runner(
     runner_id: &str,
     normalized_args: &[String],
     output_file: Option<&str>,
+    source_list_json: Option<bool>,
 ) -> homeboy::core::Result<(String, String, i32)> {
     let runner = runners::load(runner_id)?;
     let homeboy_path = runner.settings.homeboy_path.as_deref().unwrap_or("homeboy");
@@ -57,6 +58,14 @@ pub(super) fn run_rig_source_management_on_runner(
     }
 
     command = strip_rig_source_management_local_wrapper_flags(&command);
+    // The controller writes the runner's stdout as the output artifact. Request
+    // structured stdout explicitly rather than saving the compact listing.
+    if output_file.is_some() && source_list_json == Some(false) {
+        if command.last().is_some_and(|arg| arg == "sources") {
+            command.push("list".to_string());
+        }
+        command.push("--json".to_string());
+    }
     if let Some(source_root) = rig_install_source_root.as_deref() {
         runners::preflight_remote_argv_path_translation(
             "Rig source management",

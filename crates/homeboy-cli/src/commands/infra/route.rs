@@ -180,8 +180,12 @@ pub(crate) fn route_after_parse_with_provenance(
                 let roots = homeboy::core::paths::PathRoots::from_environment()?;
                 homeboy::rig::install(roots.config(), source, id, all)?;
             }
-            let (stdout, stderr, exit_code) =
-                run_rig_source_management_on_runner(runner_id, normalized_args, output_file)?;
+            let (stdout, stderr, exit_code) = run_rig_source_management_on_runner(
+                runner_id,
+                normalized_args,
+                output_file,
+                args.source_list_json(),
+            )?;
             if !stderr.is_empty() {
                 eprint!("{stderr}");
             }

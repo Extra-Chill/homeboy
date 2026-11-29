@@ -92,7 +92,7 @@ pub use runner::{RepairResourceReport, RigComponentStatusReport, SymlinkStatusRe
 pub(crate) use service::ServiceStatus;
 pub use source::{
     list_sources, remove_source, update_all_sources, update_source, update_source_for_rig,
-    RigSourceListResult, RigSourceRemoveResult, RigSourceUpdateResult,
+    RigSourceCounts, RigSourceListResult, RigSourceRemoveResult, RigSourceUpdateResult,
 };
 pub use source::{
     InvalidRigSourceMetadata, RemovedRigSourceRig, RigSourceGroup, RigSourceRig,

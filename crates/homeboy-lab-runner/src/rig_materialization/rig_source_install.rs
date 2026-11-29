@@ -333,7 +333,7 @@ pub(super) fn remove_runner_installed_rig_source(
         command_path,
         remote_cwd,
         registry_root,
-        &["list"],
+        &["list", "--json"],
     )?;
     if list_exit_code != 0 {
         return Err(Error::validation_invalid_argument(
@@ -378,11 +378,9 @@ fn installed_source_selector_for_rig(stdout: &str, rig_id: &str) -> Result<Optio
         )
     })?;
     let sources = value
-        .get("data")
-        .and_then(|data| data.get("report"))
-        .and_then(|report| report.get("sources"))
-        .and_then(|sources| sources.as_array())
-        .cloned()
+        .pointer("/data/payload/payload/sources")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
         .unwrap_or_default();
 
     for source in sources {
@@ -399,7 +397,7 @@ fn installed_source_selector_for_rig(stdout: &str, rig_id: &str) -> Result<Optio
         if !has_rig {
             continue;
         }
-        for key in ["package_id", "package_path", "source"] {
+        for key in ["package_path", "package_id", "source"] {
             if let Some(selector) = source.get(key).and_then(|value| value.as_str()) {
                 if !selector.trim().is_empty() {
                     return Ok(Some(selector.to_string()));
@@ -449,8 +447,8 @@ mod tests {
     fn runner_rig_commands_and_env_share_the_admitted_registry_root() {
         let root = "/runner/app-homeboy-artifacts/rig-registry";
         assert_eq!(
-            runner_rig_sources_command("homeboy", &["list"]),
-            vec!["homeboy", "rig", "sources", "list"]
+            runner_rig_sources_command("homeboy", &["list", "--json"]),
+            vec!["homeboy", "rig", "sources", "list", "--json"]
         );
         assert_eq!(
             runner_rig_sources_command("homeboy", &["remove", "old-source"]),
@@ -475,20 +473,22 @@ mod tests {
     }
 
     #[test]
-    fn installed_source_selector_returns_package_id_only_for_a_matching_rig() {
+    fn installed_source_selector_returns_package_path_only_for_a_matching_rig() {
         let stdout = serde_json::json!({
             "success": true,
             "data": {
-                "command": "rig.sources.list",
-                "report": {
-                    "sources": [
-                        {
+                "variant": "sources",
+                "payload": {
+                    "command": "rig.sources.list",
+                    "variant": "list",
+                    "payload": {
+                        "sources": [{
                             "source": "/runner/old-source",
                             "package_id": "old-source",
                             "package_path": "/runner/old-source",
                             "rigs": [{ "id": "target-rig" }]
-                        }
-                    ]
+                        }]
+                    }
                 }
             }
         })
@@ -496,7 +496,7 @@ mod tests {
 
         assert_eq!(
             installed_source_selector_for_rig(&stdout, "target-rig").unwrap(),
-            Some("old-source".to_string())
+            Some("/runner/old-source".to_string())
         );
         assert_eq!(
             installed_source_selector_for_rig(&stdout, "other-rig").unwrap(),
