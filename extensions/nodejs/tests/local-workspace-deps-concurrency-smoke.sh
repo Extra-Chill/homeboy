@@ -105,7 +105,9 @@ run_parallel() {
     export HOMEBOY_LOCAL_WORKSPACE_DEP_LOCK="${HOMEBOY_LOCAL_WORKSPACE_DEP_LOCK:-}"
     settings="$(node -e 'process.stdout.write(JSON.stringify({local_workspace_dependencies:[{name:"@scope/shared",path:process.argv[1],package_dir:"packages/shared"}]}))' "$source")"
     for i in $(seq 1 "$CONSUMERS"); do
-        HOMEBOY_SETTINGS_JSON="$settings" \
+        # Like Homeboy build workers, each consumer has a private TMPDIR.
+        mkdir -p "${prefix}-${i}.tmp"
+        TMPDIR="${prefix}-${i}.tmp" HOMEBOY_SETTINGS_JSON="$settings" \
             bash -c 'source "$1"; homeboy_apply_local_workspace_dependencies "$2"' \
             _ "$HELPER" "${prefix}-${i}" > "${prefix}-${i}.out" 2>&1 &
         pids+=("$!")

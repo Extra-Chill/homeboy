@@ -225,6 +225,11 @@ fn crash_case(fault: Fault) {
     std::fs::write(checkout.join("docs/agent-task-smoke.md"), "before\n").unwrap();
     homeboy_core::test_support::run_git_fixture_command(&checkout, &["add", "."]);
     homeboy_core::test_support::run_git_fixture_command(&checkout, &["commit", "-m", "seed patch"]);
+    // Promotion captures its declared base from origin, even with --no-finalize.
+    homeboy_core::test_support::run_git_fixture_command(
+        &checkout,
+        &["remote", "add", "origin", checkout.to_str().unwrap()],
+    );
     run(
         &context,
         &[
@@ -276,7 +281,6 @@ fn crash_case(fault: Fault) {
             COOK,
             "--repo",
             "execution-chaos",
-            // The fixture checkout has no remote, so Cook cannot infer a base.
             "--base",
             "main",
             "--backend",
@@ -417,14 +421,17 @@ fn crash_case(fault: Fault) {
             let Ok(record) = store.read_record(&index.latest_run_id) else {
                 return false;
             };
+            // A stale or recovered delivery can have a receipt while the
+            // active step is still committing the Cook's end-to-end outcome.
+            let deliveries = deliveries(&context);
             record.state().is_terminal()
-                && intents(&context)
-                    .iter()
-                    .all(|row| row["state"] == "submitted")
-                && !deliveries(&context).is_empty()
-                && deliveries(&context)
-                    .iter()
-                    .all(|row| row["receipt"].is_object())
+                && intents(&context).iter().all(|intent| {
+                    intent["state"] == "submitted"
+                        && deliveries.iter().any(|delivery| {
+                            delivery["job_id"] == intent["receipt"]["job_id"]
+                                && delivery["receipt"].is_object()
+                        })
+                })
         },
     );
     let index = store.read_cook_index(COOK).unwrap();

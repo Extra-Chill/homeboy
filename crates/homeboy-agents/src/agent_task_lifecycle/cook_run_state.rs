@@ -17,7 +17,7 @@
 
 use std::collections::BTreeSet;
 
-use homeboy_core::cook_status::{CookStatus, GateVerdict};
+use homeboy_core::cook_status::CookStatus;
 use homeboy_lifecycle_contract::RunExecutionState;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -470,63 +470,6 @@ impl CookRunPhase {
     }
 }
 
-/// End-to-end outcome from durable Cook evidence, without recipe reads: the
-/// stored `RunExecutionState` plus the refinements its `cook_delivery` record
-/// (delivery facts and the Cook's recorded [`CookOutcome`]) defines. Live
-/// `cook_progress` is never read as a verdict (#18920).
-///
-/// [`CookOutcome`]: crate::agent_task_service::CookOutcome
-fn observed_execution_state(record: &AgentTaskRunRecord) -> RunExecutionState {
-    let stored = record.state();
-    let delivery = crate::agent_task_service::CookDelivery::from_run_metadata(&record.metadata);
-    // Publication is the end-to-end receipt, not a second verdict derived
-    // from a possibly older promotion snapshot.
-    if delivery.as_ref().is_some_and(|d| d.published()) {
-        return RunExecutionState::Succeeded;
-    }
-    let outcome = crate::agent_task_service::CookOutcome::from_run_metadata(&record.metadata);
-    if stored == RunExecutionState::Failed
-        && record.has_harvested_candidate()
-        && (record.metadata["pre_execution_failure"].is_object()
-            || record.metadata["transport_follow_up_failure"].is_object()
-            || outcome.and_then(|outcome| outcome.status) == Some(CookStatus::PreExecutionFailure))
-    {
-        return RunExecutionState::CandidateRecoverable;
-    }
-    if stored != RunExecutionState::Succeeded || record.metadata["cook_id"].as_str().is_none() {
-        return stored;
-    }
-    let status = outcome.and_then(|outcome| outcome.status);
-    if status == Some(CookStatus::IntentionalNoChange)
-        && outcome.is_some_and(|outcome| outcome.exit_code == 0)
-    {
-        return stored;
-    }
-    // Delivery finished without a change: there is no candidate to recover,
-    // so it must not read as `candidate_recoverable` (#15294).
-    if outcome.is_none() && delivery.as_ref().is_some_and(|d| d.is_no_change()) {
-        return RunExecutionState::PartialFailure;
-    }
-    let verified =
-        crate::agent_task_service::persisted_promotion_from_record(&record.run_id, record)
-            .ok()
-            .flatten()
-            .is_some_and(|promotion| {
-                matches!(
-                    promotion.status,
-                    crate::agent_task_promotion::AgentTaskPromotionStatus::Applied
-                        | crate::agent_task_promotion::AgentTaskPromotionStatus::Gate(
-                            GateVerdict::GateFailed
-                        )
-                        | crate::agent_task_promotion::AgentTaskPromotionStatus::VerifiedNoChanges
-                ) && promotion.finalization_eligible()
-            });
-    if !(verified && status == Some(CookStatus::GreenNoFinalize)) {
-        return RunExecutionState::CandidateRecoverable;
-    }
-    stored
-}
-
 /// The status label a [`CookRunState`] reports: a Cook status when the run's
 /// evidence settles one, otherwise the bare phase. Serialized as the label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -578,8 +521,6 @@ pub struct CookRunState {
     #[serde(skip)]
     pub(crate) liveness: AgentTaskLiveness,
     pub phase: CookRunPhase,
-    /// End-to-end execution outcome, distinct from the stored provider outcome.
-    pub execution_state: RunExecutionState,
     /// The record's execution ended. A [`CookRunPhase::Continuing`] run is
     /// terminal but still in flight: its continuation owner carries it.
     pub terminal: bool,
@@ -622,8 +563,7 @@ impl CookRunState {
         now: chrono::DateTime<chrono::Utc>,
         jobs: &SupervisorJobs,
     ) -> Self {
-        let execution_state = observed_execution_state(record);
-        let execution_phase = CookRunPhase::of_execution(execution_state);
+        let execution_phase = CookRunPhase::of_execution(record.state());
         // Delivery, fences and live owners refine the execution phase; they
         // are observations, not durable phase-transition facts.
         let liveness = classify_liveness(record, now, jobs);
@@ -647,7 +587,6 @@ impl CookRunState {
         Self {
             liveness,
             phase,
-            execution_state,
             terminal,
             retryable: matches!(
                 phase,
@@ -672,17 +611,6 @@ impl CookRunState {
                 })?;
         let mut next = self.clone();
         next.phase = phase;
-        next.execution_state = match phase {
-            CookRunPhase::Continuing => self.execution_state,
-            CookRunPhase::Queued => RunExecutionState::Queued,
-            CookRunPhase::Running => RunExecutionState::Running,
-            CookRunPhase::CandidateRecoverable => RunExecutionState::CandidateRecoverable,
-            CookRunPhase::Succeeded => RunExecutionState::Succeeded,
-            CookRunPhase::PartialFailure => RunExecutionState::PartialFailure,
-            CookRunPhase::Failed => RunExecutionState::Failed,
-            CookRunPhase::Cancelled => RunExecutionState::Cancelled,
-            CookRunPhase::Unknown => RunExecutionState::Unknown,
-        };
         next.terminal = !matches!(phase, CookRunPhase::Queued | CookRunPhase::Running);
         next.retryable = matches!(
             phase,
@@ -874,7 +802,6 @@ mod tests {
 
     fn state(phase: CookRunPhase, fenced: bool, live_owner: bool) -> CookRunState {
         CookRunState {
-            execution_state: RunExecutionState::Unknown,
             liveness: AgentTaskLiveness::Stale,
             phase,
             terminal: !matches!(phase, P::Queued | P::Running),
@@ -1306,123 +1233,6 @@ mod tests {
             transition_record(&next, Some(&stored)).unwrap();
             assert_eq!(CookRunState::of(&next).phase, phase);
             transition_record(&next, Some(&next)).unwrap();
-        }
-    }
-
-    /// Status, diagnose, recover and notifications all read one
-    /// classification. The phase comes from the record's execution state and
-    /// the outcome detail from its `cook_delivery` record; a `cook_progress`
-    /// label is never a verdict (#18920).
-    #[test]
-    fn cook_outcomes_classify_from_phase_and_delivery_only() {
-        use crate::agent_task_service::{set_cook_delivery_artifact_for_test, CookOutcome};
-        let outcome = |metadata: &mut Value, status: CookStatus, exit_code: i32| {
-            CookOutcome::write(
-                metadata,
-                Some(CookOutcome {
-                    status: Some(status),
-                    exit_code,
-                }),
-            );
-        };
-        let cook =
-            || serde_json::json!({ "cook_id": "cook", "cook_progress": { "phase": "terminal" } });
-        let mut no_changes = cook();
-        outcome(&mut no_changes, CookStatus::Gate(GateVerdict::NoChanges), 2);
-        let mut intentional = cook();
-        outcome(&mut intentional, CookStatus::IntentionalNoChange, 0);
-        let mut gate_failed = cook();
-        set_cook_delivery_artifact_for_test(
-            &mut gate_failed,
-            "/promotion",
-            serde_json::json!({ "status": "gate_failed" }),
-        );
-        outcome(
-            &mut gate_failed,
-            CookStatus::Gate(GateVerdict::GateFailed),
-            1,
-        );
-        let mut published = cook();
-        set_cook_delivery_artifact_for_test(
-            &mut published,
-            "/promotion",
-            serde_json::json!({ "status": "applied" }),
-        );
-        set_cook_delivery_artifact_for_test(
-            &mut published,
-            "/finalization",
-            serde_json::json!({ "status": "review_ready", "pr_url": "https://example.test/pull/1" }),
-        );
-        outcome(&mut published, CookStatus::ReviewReady, 0);
-        // A record written before #18920 keeps its verdict label in
-        // `cook_progress`; it reads from its phase instead.
-        let legacy_label = serde_json::json!({
-            "cook_id": "cook",
-            "cook_progress": { "phase": "terminal", "terminal_status": "gate_failed", "exit_code": 1 },
-        });
-        let legacy_in_flight = serde_json::json!({
-            "cook_id": "cook",
-            "cook_progress": { "phase": "terminal", "terminal_status": "in_flight" },
-        });
-
-        for (name, stored, metadata, phase, status, recoverable) in [
-            (
-                "no_changes",
-                RunExecutionState::PartialFailure,
-                no_changes,
-                P::PartialFailure,
-                CookStatus::Gate(GateVerdict::NoChanges),
-                false,
-            ),
-            (
-                "intentional_no_change",
-                RunExecutionState::Succeeded,
-                intentional,
-                P::Succeeded,
-                CookStatus::IntentionalNoChange,
-                false,
-            ),
-            (
-                "gate_failed",
-                RunExecutionState::CandidateRecoverable,
-                gate_failed,
-                P::CandidateRecoverable,
-                CookStatus::Gate(GateVerdict::GateFailed),
-                true,
-            ),
-            (
-                "published",
-                RunExecutionState::Running,
-                published,
-                P::Succeeded,
-                CookStatus::ReviewReady,
-                false,
-            ),
-            (
-                "legacy_label",
-                RunExecutionState::PartialFailure,
-                legacy_label,
-                P::PartialFailure,
-                CookStatus::Failed,
-                false,
-            ),
-            (
-                "legacy_in_flight",
-                RunExecutionState::CandidateRecoverable,
-                legacy_in_flight,
-                P::CandidateRecoverable,
-                CookStatus::CandidateRecoverable,
-                true,
-            ),
-        ] {
-            let classified = CookRunState::of(&record(stored, metadata));
-            assert_eq!(classified.phase, phase, "{name}");
-            assert!(classified.terminal, "{name}");
-            assert_eq!(classified.status, CookRunStatus::Cook(status), "{name}");
-            assert_eq!(classified.recoverable, recoverable, "{name}");
-            assert_eq!(classified.retryable, phase == P::PartialFailure, "{name}");
-            assert!(classified.allows(A::Recover), "{name}");
-            assert!(classified.allows_regate(), "{name}");
         }
     }
 
