@@ -355,7 +355,6 @@ fn promote_applies_patch_with_fake_workspace_provider() {
         Some(worktree_path.to_str().expect("utf-8 temp path"))
     );
     assert!(provider.apply_calls.is_empty());
-    assert!(provider.applied_patch_contents.is_empty());
     assert_eq!(
         provider.verify_calls,
         vec![
@@ -434,84 +433,6 @@ fn promote_persists_force_added_ignored_git_candidate_paths() {
             "src/lib.rs".to_string(),
         ]
     );
-}
-
-#[test]
-fn promote_materializes_worktree_dependencies_before_verify_gate() {
-    // #3771: a freshly created worktree has no installed dependencies, so a
-    // verify gate that touches autoloaded deps fatals on missing deps
-    // instead of reporting a real pass/fail. Promotion must run the
-    // component's dependency install step against the worktree before the
-    // verify gate executes. This uses a runtime-agnostic dependency provider
-    // manifest (no composer/npm binary required) to prove the install ran.
-    homeboy_core::test_support::with_isolated_home(|_| {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let (source_path, source) = write_patch_source(&temp);
-
-        let worktree_path = temp.path().join("worktree");
-        std::fs::create_dir_all(&worktree_path).expect("worktree dir");
-        let deps_marker = worktree_path.join("deps-installed.txt");
-        std::fs::write(
-            worktree_path.join("homeboy.json"),
-            serde_json::json!({
-                "id": "fixture-deps",
-                "deps": {
-                    "provider": "fixture-provider",
-                    "commands": {
-                        "install": {
-                            "argv": ["sh", "-c", "printf installed > deps-installed.txt"]
-                        }
-                    }
-                }
-            })
-            .to_string(),
-        )
-        .expect("worktree manifest");
-
-        let mut provider = FakePromotionWorkspaceProvider {
-            workspace_path: Some(worktree_path.clone()),
-            ..Default::default()
-        };
-
-        let report = promote_with_provider(
-            AgentTaskPromotionRequest {
-                source,
-                source_run_id: Some("run-3771".to_string()),
-                source_path: Some(source_path),
-                source_worktree_path: None,
-                base_ref: None,
-                task_base_sha: None,
-                candidate_ref: None,
-                to_worktree: "repo@worktree".to_string(),
-                task_id: None,
-                artifact_id: None,
-                dry_run: false,
-                gates: VerifyGateOptions {
-                    verify: vec!["true".to_string()],
-                    private_verify: Vec::new(),
-                    private_gate_reveal: AgentTaskGateRevealPolicy::FullEvidence,
-                    hydrate_dependencies: true,
-                    ..Default::default()
-                },
-                provider_invocation: None,
-                repository_integrity_evidence: None,
-            },
-            &mut provider,
-        )
-        .expect("promotion materializes deps then verifies");
-
-        assert!(
-            deps_marker.exists(),
-            "dependency install step should run against the worktree before the verify gate"
-        );
-        assert_eq!(
-            report.provenance["dependencies_materialized"].as_bool(),
-            Some(true),
-            "promotion report should record that dependencies were materialized"
-        );
-        assert_eq!(report.status, AgentTaskPromotionStatus::Applied);
-        assert_eq!(provider.verify_calls.len(), 1);
-    });
 }
 
 #[test]

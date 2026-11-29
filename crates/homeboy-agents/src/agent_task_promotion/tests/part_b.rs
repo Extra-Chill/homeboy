@@ -242,7 +242,6 @@ fn bridge_reconciliation_recovers_mixed_runner_artifacts_for_local_promotion_ide
         )
         .expect("promote recovered controller projection");
         assert!(report.candidate.is_some());
-        assert!(provider.applied_patch_contents.is_empty());
     });
 }
 

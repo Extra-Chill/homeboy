@@ -283,8 +283,7 @@ mod tests {
     }
     #[test]
     fn a_silent_git_failure_still_names_its_command_and_exit() {
-        // `git diff --quiet` exits 1 on a dirty tree with no output at all, the
-        // shape that used to surface as an empty pre-execution failure (#15226).
+        // A dirty tree makes `git diff --quiet` exit 1 without printing anything.
         let dir = repo();
         commit(&dir, "a");
         std::fs::write(dir.path().join("a"), "two").unwrap();
@@ -476,23 +475,21 @@ mod tests {
     }
 
     #[test]
-    fn deletion_changes_fingerprint() {
-        let dir = repo();
-        commit(&dir, "base");
-        let clean = fingerprint(&dir);
-        std::fs::remove_file(dir.path().join("base")).unwrap();
-        assert_ne!(clean.tree, fingerprint(&dir).tree);
-    }
-
-    #[test]
-    fn rename_changes_paths_and_fingerprint() {
-        let dir = repo();
-        commit(&dir, "old");
-        let clean = fingerprint(&dir);
-        std::fs::rename(dir.path().join("old"), dir.path().join("new")).unwrap();
-        let renamed = fingerprint(&dir);
-        assert_ne!(clean.tree, renamed.tree);
-        assert_eq!(renamed.changed_files, vec!["new", "old"]);
+    fn removing_or_renaming_paths_changes_the_fingerprint() {
+        for (replacement, changed_files) in [(None, vec!["old"]), (Some("new"), vec!["new", "old"])]
+        {
+            let dir = repo();
+            commit(&dir, "old");
+            let clean = fingerprint(&dir);
+            let old = dir.path().join("old");
+            match replacement {
+                Some(name) => std::fs::rename(old, dir.path().join(name)).unwrap(),
+                None => std::fs::remove_file(old).unwrap(),
+            }
+            let edited = fingerprint(&dir);
+            assert_ne!(clean.tree, edited.tree, "{changed_files:?}");
+            assert_eq!(edited.changed_files, changed_files);
+        }
     }
 
     #[test]
