@@ -125,6 +125,8 @@ fn cargo_failure_fingerprint_ignores_workspace_but_not_an_extra_failing_test() {
     };
     let baseline = failure_fingerprint(101, &base_out, &base_err, &[]);
 
+    // Exercise normalization through the fingerprint comparison, not the internal
+    // spelling of placeholders for thread IDs, workspace paths, and hashes.
     let (same_out, same_err) = candidate(FOUR_FAILURES);
     assert_eq!(
         baseline,
@@ -159,19 +161,6 @@ fn same_clippy_error_from_different_workspaces_has_equal_fingerprints() {
         failure_fingerprint(101, "", &base, &[]),
         failure_fingerprint(101, "", &moved, &[])
     );
-}
-
-#[test]
-fn normalization_masks_volatile_tokens() {
-    let line = super::normalize_failure_record(
-            "thread 'x' (1175443) panicked at /home/a/_lab_workspaces/id/src/lib.rs:3:1 in 2m 03s (target/debug/deps/foo-0f3a9b2c4d5e6f70)",
-        )
-        .expect("kept");
-    assert_eq!(
-        line,
-        "thread 'x' panicked at src/lib.rs:3:1 in <duration> (target/debug/deps/foo-<hash>)"
-    );
-    assert!(super::normalize_failure_record("   Compiling foo v1.2.3").is_none());
 }
 
 #[cfg(unix)]

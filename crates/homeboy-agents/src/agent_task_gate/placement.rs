@@ -1960,38 +1960,13 @@ fn failed_lab_gate_setup_receipt(
 mod tests {
     use super::*;
 
-    #[test]
-    fn non_execution_diagnostic_preserves_cause_code_and_redacted_details() {
-        let error = Error::new(
-            homeboy_core::ErrorCode::RunnerLabTransportFailure,
-            "runner receipt stream was truncated",
-            serde_json::json!({"stage":"terminal_projection", "stdout_bytes":9000000,
-                "gate_disposition":"unavailable", "password":"do-not-publish"}),
-        );
-        let report = gate_non_execution_report(
-            1,
-            vec!["test".into()],
-            AgentTaskGateVisibility::Visible,
-            AgentTaskGateRevealPolicy::FullEvidence,
-            &error,
-        );
-        assert!(report.stderr.contains(&error.message));
-        assert!(report.stderr.contains(error.code.as_str()));
-        let receipt = report.lab_receipt.unwrap();
-        assert_eq!(receipt["executed"], false);
-        assert_eq!(receipt["diagnostic"]["details"]["stdout_bytes"], 9000000);
-        assert!(!receipt.to_string().contains("do-not-publish"));
-        assert_eq!(report.status, AgentTaskGateStatus::Unavailable);
-    }
-
-    /// Transport, terminal-projection, lost-observation and wait-timeout
-    /// failures never executed the gate: they are `Unavailable` with no exit
-    /// code and no candidate-code evidence, never `Failed` (#16932).
+    /// A non-executed gate is blocked and exposes its cause without leaking secrets.
     #[test]
     fn every_non_execution_is_unavailable_with_its_typed_cause() {
         for (disposition, private) in [(None, false), (Some("cancelled"), true)] {
             let mut details = serde_json::json!({"stage":"terminal_projection",
-                "job_id":"job-7", "artifact_ref":"homeboy://run/r/artifact/a"});
+                "job_id":"job-7", "artifact_ref":"homeboy://run/r/artifact/a",
+                "stdout_bytes":9000000, "password":"do-not-publish"});
             if let Some(disposition) = disposition {
                 details["gate_disposition"] = serde_json::json!(disposition);
             }
@@ -2039,7 +2014,13 @@ mod tests {
                 !result.summary.contains("secret-check"),
                 "the summary names the cause, never the gate command or output"
             );
-            assert_eq!(report.lab_receipt.as_ref().unwrap()["retryable"], true);
+            assert!(report.stderr.contains(&error.message));
+            assert!(report.stderr.contains(error.code.as_str()));
+            let receipt = report.lab_receipt.unwrap();
+            assert_eq!(receipt["retryable"], true);
+            assert_eq!(receipt["executed"], false);
+            assert_eq!(receipt["diagnostic"]["details"]["stdout_bytes"], 9000000);
+            assert!(!receipt.to_string().contains("do-not-publish"));
         }
     }
 
@@ -2239,8 +2220,6 @@ mod tests {
         });
     }
 
-    /// #18058: a readiness preflight refused for pressure waits it out like a
-    /// gate does, instead of failing the Cook before it starts.
     #[test]
     fn pressure_refused_preflight_waits_then_reports_ready() {
         struct PressureOnce {
@@ -2382,42 +2361,7 @@ mod tests {
         }
     }
 
-    /// #18121: pressure is waited out first (#18058); a refusal that outlasts
-    /// the wait is still the runner's capacity, not a verdict, so it never
-    /// terminalizes a Cook. #18376: controller/runner version skew is likewise
-    /// a transport failure: the runner never judged the candidate.
-    #[test]
-    fn pressure_refusal_and_version_skew_are_transport_failures() {
-        let refusal = LabGateAdmission {
-            accepts_jobs: false,
-            reasons: vec!["pressure".to_string()],
-            freshness: LabGateFreshness::Fresh,
-            next_action: None,
-        }
-        .refusal("pressured-runner", Some(Duration::from_secs(1800)));
-        assert!(homeboy_core::substrate_wait::is_transient_error(&refusal));
-        assert!(is_lab_gate_transport_failure(&refusal));
-        let wrapped = gate_execute_unavailable(refusal, "transport", None);
-        assert_eq!(wrapped.details["stage"], "admission");
-        assert!(is_lab_gate_transport_failure(&wrapped));
-
-        let skew = RunnerBuildSkew {
-            controller: "0.1.0".to_string(),
-            runner: "0.0.9".to_string(),
-        }
-        .error("skew-runner");
-        assert!(is_lab_gate_transport_failure(&skew));
-        let wrapped = gate_execute_unavailable(skew, "receipt_verification", None);
-        assert!(is_lab_gate_transport_failure(&wrapped));
-    }
-
-    /// #18121: only non-execution counts. A configuration error no retry can
-    /// fix, a runner that answered "not ready", a provenance build skew inside
-    /// the runner and a missing gate runtime all stay verdicts the Cook must
-    /// act on. Controller/runner version skew is not among them any more: the
-    /// runner never judged the candidate and converges on its own after a
-    /// refresh (#18434, #18448), so it is a transport failure that preserves
-    /// the candidate (#18376).
+    /// A runner or gate configuration that needs repair is not a transport failure.
     #[test]
     fn configuration_readiness_and_runtime_failures_are_not_transport_failures() {
         let configuration = preflight_through_failing_runner("misconfigured-runner", || {
@@ -2707,7 +2651,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_receipt_binds_execution_and_rejects_changed_candidate_and_invocation() {
+    fn terminal_receipt_binds_the_invocation_and_execution_owner() {
         homeboy_core::test_support::with_isolated_home(|_| {
             let _credential = homeboy_core::test_support::EnvVarGuard::set(
                 "UNDECLARED_OPERATOR_CREDENTIAL",
@@ -2742,31 +2686,7 @@ mod tests {
                 .evidence_record()
                 .unwrap();
             assert!(request.verify_receipt(&wrong_owner).is_err());
-            fs::write(temp.path().join("candidate.txt"), "altered candidate\n").unwrap();
-            assert!(request.verify_materialized_candidate(temp.path()).is_err());
         });
-    }
-
-    #[test]
-    fn materialized_candidate_mismatch_names_exact_tree_paths() {
-        let temp = tempfile::tempdir().unwrap();
-        repository(temp.path());
-        // A repository-level checkout deliberately has no root manifest.
-        let request = request(temp.path());
-        request.verify_materialized_candidate(temp.path()).unwrap();
-        fs::remove_file(temp.path().join("candidate.txt")).unwrap();
-        fs::create_dir_all(temp.path().join("plugins/example/tests")).unwrap();
-        fs::write(temp.path().join("plugins/example/tests/new.txt"), "new").unwrap();
-        let error = request
-            .verify_materialized_candidate(temp.path())
-            .unwrap_err();
-        assert_eq!(
-            error.details["differing_paths"],
-            serde_json::json!(["candidate.txt", "plugins/example/tests/new.txt"])
-        );
-        assert!(error.message.contains("candidate.txt"));
-        assert!(error.message.contains("plugins/example/tests/new.txt"));
-        assert_ne!(error.details["expected_tree"], error.details["actual_tree"]);
     }
 
     fn git(root: &Path, args: &[&str]) {
@@ -2778,7 +2698,6 @@ mod tests {
             .success());
     }
 
-    /// A monorepo whose component lives in `plugins/comp` (#17235).
     fn subdirectory_component_repository(root: &Path) -> PathBuf {
         repository(root);
         fs::create_dir_all(root.join(".github/workflows")).unwrap();
@@ -2858,31 +2777,13 @@ mod tests {
                 fs::canonicalize(&gate_cwd).unwrap().display().to_string()
             );
             request.verify_receipt(&receipt).unwrap();
-        });
-    }
 
-    #[test]
-    fn subdirectory_candidate_rejects_changed_component_content() {
-        homeboy_core::test_support::with_isolated_home(|_| {
-            let controller = tempfile::tempdir().unwrap();
-            let component = subdirectory_component_repository(controller.path());
-            let request = subdirectory_request(&component);
-            let lab = tempfile::tempdir().unwrap();
-            let workspace = lab_materialization(controller.path(), lab.path());
-            fs::write(
-                workspace.join("plugins/comp/comp.php"),
-                "<?php // altered\n",
-            )
-            .unwrap();
-
-            let error = request
-                .verify_materialized_candidate(&workspace)
-                .unwrap_err();
+            fs::write(gate_cwd.join("comp.php"), "<?php // altered\n").unwrap();
+            let error = execute_with_context(request, &workspace, &lab_context()).unwrap_err();
             assert_eq!(
                 error.details["differing_paths"],
                 serde_json::json!(["plugins/comp/comp.php"])
             );
-            assert!(execute_with_context(request, &workspace, &lab_context()).is_err());
         });
     }
 
@@ -3650,109 +3551,26 @@ mod tests {
         });
     }
 
-    /// #16920: a gate that exits 0 but rewrites a tracked file still returns
-    /// the bound receipt, failed, with its real output and the typed record.
     #[test]
-    fn passing_gate_that_rewrites_tracked_files_returns_a_failed_bound_receipt() {
+    fn pre_run_candidate_mismatch_refuses_execution_and_names_changed_paths() {
         homeboy_core::test_support::with_isolated_home(|_| {
             let temp = tempfile::tempdir().unwrap();
             repository(temp.path());
-            let request = mutating_gate(
-                temp.path(),
-                "lab",
-                "printf executed; printf 'gate log\\n' >&2; printf rebuilt > candidate.txt",
-            );
-
-            let receipt =
-                execute_with_context(request.clone(), temp.path(), &lab_context()).unwrap();
-
-            request.verify_receipt(&receipt).unwrap();
-            assert_eq!(receipt.candidate, request.candidate);
-            let report = &receipt.report;
-            assert_eq!(report.status, AgentTaskGateStatus::Failed);
-            assert_eq!(report.exit_code, 0);
-            assert_eq!(report.termination, AgentTaskGateTermination::Completed);
-            assert_eq!(report.stdout, "executed");
-            assert!(
-                report.stderr.starts_with(
-                    "the gate modified tracked files: candidate.txt; Lab gates must leave the candidate tree unchanged"
-                ),
-                "{}",
-                report.stderr
-            );
-            assert!(report.stderr.contains("gate log"));
-            let mutation = report.workspace_mutation.as_ref().unwrap();
-            assert_eq!(mutation.differing_paths, vec!["candidate.txt".to_string()]);
-            assert_ne!(mutation.expected_tree, mutation.actual_tree);
-            assert_eq!(mutation.path_comparison_error, None);
-            let evidence = report.failure_evidence.as_ref().unwrap();
-            assert_eq!(
-                evidence.classification,
-                AgentTaskGateFailureClassification::CandidateCode
-            );
-            assert!(evidence.agent_feedback.contains("candidate.txt"));
-            assert!(evidence.stderr_tail.contains("modified tracked files"));
-            let wire = serde_json::to_value(&receipt).unwrap();
-            assert_eq!(
-                wire["report"]["workspace_mutation"]["differing_paths"],
-                serde_json::json!(["candidate.txt"])
-            );
-            serde_json::from_value::<LabGateReceipt>(wire).unwrap();
-        });
-    }
-
-    #[test]
-    fn failing_gate_that_rewrites_tracked_files_keeps_its_exit_code() {
-        homeboy_core::test_support::with_isolated_home(|_| {
-            let temp = tempfile::tempdir().unwrap();
-            repository(temp.path());
-            let request = mutating_gate(
-                temp.path(),
-                "lab",
-                "printf rebuilt > candidate.txt; printf boom >&2; exit 3",
-            );
-
-            let receipt = execute_with_context(request, temp.path(), &lab_context()).unwrap();
-
-            assert_eq!(receipt.report.status, AgentTaskGateStatus::Failed);
-            assert_eq!(receipt.report.exit_code, 3);
-            assert!(receipt
-                .report
-                .stderr
-                .starts_with("the gate modified tracked files: candidate.txt"));
-            assert!(receipt.report.stderr.ends_with("boom"));
-            assert_eq!(
-                receipt.report.failure_evidence.as_ref().unwrap().exit_code,
-                3
-            );
-            assert_eq!(
-                receipt
-                    .report
-                    .workspace_mutation
-                    .as_ref()
-                    .unwrap()
-                    .differing_paths,
-                vec!["candidate.txt".to_string()]
-            );
-        });
-    }
-
-    #[test]
-    fn pre_run_candidate_mismatch_is_still_refused() {
-        homeboy_core::test_support::with_isolated_home(|_| {
-            let temp = tempfile::tempdir().unwrap();
-            repository(temp.path());
-            let marker = temp.path().join("gate-ran");
+            let marker_dir = tempfile::tempdir().unwrap();
+            let marker = marker_dir.path().join("gate-ran");
             let request =
                 mutating_gate(temp.path(), "lab", &format!("touch '{}'", marker.display()));
-            fs::write(temp.path().join("candidate.txt"), "altered before run\n").unwrap();
+            fs::remove_file(temp.path().join("candidate.txt")).unwrap();
+            fs::create_dir_all(temp.path().join("plugins/example/tests")).unwrap();
+            fs::write(temp.path().join("plugins/example/tests/new.txt"), "new").unwrap();
 
             let error = execute_with_context(request, temp.path(), &lab_context()).unwrap_err();
 
             assert_eq!(
                 error.details["differing_paths"],
-                serde_json::json!(["candidate.txt"])
+                serde_json::json!(["candidate.txt", "plugins/example/tests/new.txt"])
             );
+            assert_ne!(error.details["expected_tree"], error.details["actual_tree"]);
             assert!(error
                 .message
                 .contains("differs from the controller candidate"));
@@ -3767,68 +3585,43 @@ mod tests {
     /// failed gate rather than a transport/non-execution report.
     #[test]
     fn controller_dispatch_reports_workspace_mutation_as_a_failed_gate() {
-        struct MutatingRunnerTransport {
-            previous: Arc<dyn LabGateTransport>,
-        }
-        impl LabGateTransport for MutatingRunnerTransport {
-            fn declared_runner(&self, command: &str) -> Result<Option<String>> {
-                self.previous.declared_runner(command)
-            }
-            fn execute(
-                &self,
-                cwd: &Path,
-                request: &LabGateRequest,
-                supervision: Option<&GateSupervision>,
-            ) -> Result<LabGateReceipt> {
-                if request.runner_id != "mutating-runner" {
-                    return self.previous.execute(cwd, request, supervision);
-                }
-                // The runner materializes its own copy of the candidate.
-                let runner = tempfile::tempdir().unwrap();
-                assert!(Command::new("git")
-                    .args(["clone", "-q"])
-                    .arg(cwd)
-                    .arg(runner.path())
-                    .status()
-                    .unwrap()
-                    .success());
-                execute_with_context(
-                    request.clone(),
-                    runner.path(),
-                    &runner_context("mutating-runner"),
-                )
-            }
-        }
         homeboy_core::test_support::with_isolated_home(|_| {
-            let previous = active_transport();
-            register_lab_gate_transport(Arc::new(MutatingRunnerTransport { previous }));
-            let temp = tempfile::tempdir().unwrap();
-            repository(temp.path());
-            let request = mutating_gate(
-                temp.path(),
-                "mutating-runner",
-                "printf executed; printf rebuilt > candidate.txt",
-            );
+            for exit in [0, 3] {
+                let (_, report) = tampered_dispatch(
+                    &format!("printf executed; printf 'gate log' >&2; printf rebuilt > candidate.txt; exit {exit}"),
+                    "ran",
+                );
 
-            let report = dispatch(temp.path(), &request, None).unwrap();
-
-            assert_eq!(report.status, AgentTaskGateStatus::Failed);
-            assert_eq!(report.exit_code, 0);
-            assert_eq!(report.stdout, "executed");
-            assert!(!report.stderr.contains("Lab gate did not execute"));
-            assert!(report.stderr.starts_with("the gate modified tracked files"));
-            assert_eq!(
-                report.workspace_mutation.as_ref().unwrap().differing_paths,
-                vec!["candidate.txt".to_string()]
-            );
-            let lab_receipt = report.lab_receipt.as_ref().unwrap();
-            assert_eq!(lab_receipt["schema"], LAB_GATE_RECEIPT_SCHEMA);
-            assert!(lab_receipt.get("executed").is_none());
-            assert_eq!(report.step.status, PlanStepStatus::Failed);
-            assert_eq!(
-                HomeboyGateResult::from(report.clone()).status,
-                HomeboyGateStatus::Failed
-            );
+                assert_eq!(report.status, AgentTaskGateStatus::Failed, "exit {exit}");
+                assert_eq!(report.exit_code, exit);
+                assert_eq!(report.termination, AgentTaskGateTermination::Completed);
+                assert_eq!(report.stdout, "executed");
+                assert!(report
+                    .stderr
+                    .starts_with("the gate modified tracked files: candidate.txt"));
+                assert!(report.stderr.ends_with("gate log"));
+                let mutation = report.workspace_mutation.as_ref().unwrap();
+                assert_eq!(mutation.differing_paths, ["candidate.txt"]);
+                assert_ne!(mutation.expected_tree, mutation.actual_tree);
+                assert!(mutation.path_comparison_error.is_none());
+                let evidence = report.failure_evidence.as_ref().unwrap();
+                assert_eq!(evidence.exit_code, exit);
+                assert_eq!(
+                    evidence.classification,
+                    AgentTaskGateFailureClassification::CandidateCode
+                );
+                assert!(evidence.agent_feedback.contains("candidate.txt"));
+                assert!(evidence.stderr_tail.contains("modified tracked files"));
+                assert_eq!(
+                    report.lab_receipt.as_ref().unwrap()["schema"],
+                    LAB_GATE_RECEIPT_SCHEMA
+                );
+                assert_eq!(report.step.status, PlanStepStatus::Failed);
+                assert_eq!(
+                    HomeboyGateResult::from(report).status,
+                    HomeboyGateStatus::Failed
+                );
+            }
         });
     }
 

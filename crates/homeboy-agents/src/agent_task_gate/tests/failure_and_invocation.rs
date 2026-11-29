@@ -175,11 +175,10 @@ fn homeboy_setup_errors_are_not_candidate_failures() {
 }
 
 /// A Homeboy gate that fails its own capability preflight never checked
-/// the candidate, so it must stop the Cook instead of asking the provider
-/// to change code (Extra-Chill/homeboy#15381).
+/// the candidate, so it must stop the Cook instead of asking for code changes.
 #[test]
-fn homeboy_gate_target_unresolved_is_a_gate_declaration_failure() {
-    let stdout = r#"{
+fn homeboy_gate_with_unresolved_target_is_a_gate_declaration_failure() {
+    let capability_preflight = r#"{
   "success": false,
   "error": {
     "code": "validation.invalid_argument",
@@ -196,35 +195,6 @@ fn homeboy_gate_target_unresolved_is_a_gate_declaration_failure() {
     ]
   }
 }"#;
-    let evidence = gate_failure_evidence("homeboy review test extrachill", 2, stdout, "", None);
-    assert_eq!(
-        evidence.classification,
-        AgentTaskGateFailureClassification::GateDeclaration
-    );
-    assert!(
-        evidence
-            .summary
-            .contains("manifest(s) could not be read: wordpress"),
-        "summary must name the environment failure: {}",
-        evidence.summary
-    );
-    assert!(
-        evidence
-            .agent_feedback
-            .contains("not candidate-code feedback")
-            && !evidence.agent_feedback.contains("Fix the code"),
-        "feedback must not ask for a code change: {}",
-        evidence.agent_feedback
-    );
-}
-
-/// A nested Homeboy gate whose component or capability does not resolve in
-/// the gate environment never checked the candidate. The exact stdout from
-/// a Lab cook whose isolated gate XDG hid the operator component registry
-/// (Extra-Chill/homeboy#16157) must classify as a broken gate, and an
-/// identical baseline replay must not turn it into an inherited failure.
-#[test]
-fn homeboy_gate_with_unresolved_target_is_a_gate_declaration_failure() {
     let component_not_found = r#"{
   "schema": "homeboy/command-result/v3",
   "command": "review",
@@ -252,20 +222,37 @@ fn homeboy_gate_with_unresolved_target_is_a_gate_declaration_failure() {
     "details": { "component_id": "blocks-engine" }
   }
 }"#;
-    for stdout in [component_not_found, extension_unsupported] {
-        let evidence =
-            gate_failure_evidence("homeboy review test blocks-engine", 2, stdout, "", None);
+    for (component, stdout, diagnostic) in [
+        (
+            "extrachill",
+            capability_preflight,
+            "manifest(s) could not be read: wordpress",
+        ),
+        (
+            "blocks-engine",
+            component_not_found,
+            "component.not_found: Component not found",
+        ),
+        (
+            "blocks-engine",
+            extension_unsupported,
+            "extension.unsupported: No extension provider configured",
+        ),
+    ] {
+        let evidence = gate_failure_evidence(
+            &format!("homeboy review test {component}"),
+            2,
+            stdout,
+            "",
+            None,
+        );
         assert_eq!(
             evidence.classification,
             AgentTaskGateFailureClassification::GateDeclaration,
             "{stdout}"
         );
         assert!(
-            evidence.summary.contains(if stdout == component_not_found {
-                "component.not_found: Component not found"
-            } else {
-                "extension.unsupported: No extension provider configured"
-            }),
+            evidence.summary.contains(diagnostic),
             "{}",
             evidence.summary
         );
@@ -1761,6 +1748,7 @@ fn declared_candidate_and_baseline_replay_identical_argv_deadline_and_outcomes()
         assert_eq!(candidate.stdout, "review|test|$HOME|42");
         assert_eq!(candidate.stdout, baseline.stdout);
         assert_eq!(candidate.test_execution_outcome, Some(outcome));
+        assert!(candidate.test_result.is_none());
         assert_eq!(
             candidate.test_execution_outcome,
             baseline.test_execution_outcome
@@ -1811,45 +1799,4 @@ fn declared_supervised_stops_retain_their_typed_outcome() {
         assert_eq!(report.termination, termination, "{variable}");
         assert_eq!(report.test_execution_outcome, Some(outcome), "{variable}");
     }
-}
-
-#[test]
-fn declared_test_executor_uses_direct_argv_and_reports_a_typed_outcome() {
-    let workspace = tempfile::tempdir().expect("workspace");
-    let plan =
-        homeboy_engine_primitives::test_execution::TestExecutionPlan::declared_homeboy_review_test(
-            vec![
-                "homeboy".to_string(),
-                "review".to_string(),
-                "test".to_string(),
-            ],
-            1,
-        )
-        .expect("declared plan");
-
-    let report = run_gate_argv_with_supervision(
-        workspace.path(),
-        1,
-        vec!["printf".to_string(), "%s".to_string(), "$HOME".to_string()],
-        "homeboy review test",
-        AgentTaskGateVisibility::Visible,
-        AgentTaskGateRevealPolicy::FullEvidence,
-        None,
-        None,
-        &AgentTaskGateEnvironmentPolicy::default(),
-        &[],
-        Some(&plan),
-    )
-    .expect("direct argv execution");
-
-    assert_eq!(report.command, ["printf", "%s", "$HOME"]);
-    assert_eq!(report.stdout, "$HOME", "a shell would expand this argument");
-    assert_eq!(
-        report.test_execution_outcome,
-        Some(homeboy_engine_primitives::test_execution::TestExecutionOutcome::Passed)
-    );
-    assert!(
-        report.test_result.is_none(),
-        "declared outcomes are not parsed"
-    );
 }

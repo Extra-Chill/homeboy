@@ -495,8 +495,17 @@ fn toolchain_preflight_runs_in_the_invocation_tmpdir() {
 
 #[cfg(unix)]
 #[test]
-fn toolchain_preflight_times_out_and_reaps_descendants() {
+fn toolchain_preflight_honors_its_deadline_reaps_descendants_and_records_failure() {
     let workspace = tempfile::tempdir().expect("workspace");
+    let store = homeboy_core::observation::ObservationStore::open_initialized_at(
+        workspace.path().join("observe.db"),
+    )
+    .unwrap();
+    let run_id = store
+        .start_run(homeboy_core::observation::NewRunRecord::builder("agent-task").build())
+        .unwrap()
+        .id;
+    let _timing = homeboy_core::observation::phase_context::for_run(&store, &run_id);
     let bin = tempfile::tempdir().expect("bin");
     let pid_file = workspace.path().join("descendant.pid");
     let tool = bin.path().join("hung-tool");
@@ -521,18 +530,18 @@ fn toolchain_preflight_times_out_and_reaps_descendants() {
         }],
         &[],
         None,
-        Duration::from_secs(10),
+        Duration::from_millis(500),
     )
     .expect_err("hung toolchain probe must time out");
 
-    assert!(started.elapsed() < Duration::from_secs(20));
+    assert!(started.elapsed() < Duration::from_secs(10));
     assert_eq!(error.retryable, Some(true));
     assert_eq!(
         error.details["toolchain_preflight"]["timed_out"], true,
         "{:#}",
         error.details
     );
-    assert_eq!(error.details["toolchain_preflight"]["timeout_ms"], 10_000);
+    assert_eq!(error.details["toolchain_preflight"]["timeout_ms"], 500);
     let descendant_pid = fs::read_to_string(pid_file)
         .expect("descendant pid")
         .trim()
@@ -542,50 +551,13 @@ fn toolchain_preflight_times_out_and_reaps_descendants() {
         !homeboy_engine_primitives::command::process_is_running(descendant_pid as u32),
         "toolchain preflight left descendant {descendant_pid} runnable"
     );
-}
-
-#[cfg(unix)]
-#[test]
-fn toolchain_preflight_honors_a_100ms_limit() {
-    let workspace = tempfile::tempdir().expect("workspace");
-    let store = homeboy_core::observation::ObservationStore::open_initialized_at(
-        workspace.path().join("observe.db"),
-    )
-    .unwrap();
-    let run_id = store
-        .start_run(homeboy_core::observation::NewRunRecord::builder("agent-task").build())
-        .unwrap()
-        .id;
-    let _timing = homeboy_core::observation::phase_context::for_run(&store, &run_id);
-    let tool = workspace.path().join("hung-tool");
-    homeboy_test_support::write_executable(&tool, "#!/bin/sh\n/bin/sleep 30\n", 0o755)
-        .expect("tool");
-
-    let started = std::time::Instant::now();
-    let error = preflight_gate_toolchains(
-        workspace.path(),
-        &AgentTaskGateEnvironmentPolicy::default(),
-        &[AgentTaskGateToolchainRequirement {
-            resolve_only: false,
-            command: tool.display().to_string(),
-            probe_arguments: Vec::new(),
-        }],
-        &[],
-        None,
-        Duration::from_millis(100),
-    )
-    .expect_err("hung toolchain probe must time out");
-
-    assert!(started.elapsed() < Duration::from_secs(10));
-    assert_eq!(error.details["toolchain_preflight"]["timed_out"], true);
-    assert_eq!(error.details["toolchain_preflight"]["timeout_ms"], 100);
     let spans = store.phase_spans(&run_id).unwrap();
     assert_eq!(spans.spans[0].id, "admit.gate_toolchains");
     assert_eq!(
         spans.spans[0].status,
         homeboy_engine_primitives::phase_timing::PhaseStatus::Failed
     );
-    assert!(spans.spans[0].duration_ms.unwrap() >= 100.0);
+    assert!(spans.spans[0].duration_ms.unwrap() >= 500.0);
 }
 
 #[cfg(unix)]
