@@ -99,6 +99,7 @@ where
                 "lab_contract_version": homeboy_lab_contract::LAB_CONTRACT_VERSION,
                 "lab_handoff_capabilities": homeboy_lab_contract::required_lab_handoff_capabilities(),
                 "runner_optional_capabilities": homeboy_lab_contract::runner_optional_capabilities(),
+                (homeboy_lab_contract::LAB_HOST_TELEMETRY_VERSION_KEY): super::runner_exec_telemetry::capability_version(),
                 "runtime_paths": daemon_runtime_paths_body(),
                 "lease": heartbeat_lease().ok(),
             }),

@@ -105,6 +105,10 @@ pub(super) fn exec_via_daemon(
     let submission_key = run_id
         .clone()
         .unwrap_or_else(|| format!("direct-daemon:v1:{}:{}", runner.id, uuid::Uuid::new_v4()));
+    let telemetry = lab_telemetry_request(runner, accepted_session.as_ref(), &env);
+    if telemetry.is_some() {
+        require_lab_telemetry(local_url, &runner.id)?;
+    }
     let secret_env_names = secret_env_plan.secret_env_names();
     let envelope = runner_api_execution_envelope(RunnerApiExecutionInput {
         runner_id: runner.id.clone(),
@@ -124,6 +128,9 @@ pub(super) fn exec_via_daemon(
         metadata: {
             let mut metadata =
                 runner_exec_request_metadata(run_id.as_deref(), "daemon", &runner.id);
+            if let Some(telemetry) = &telemetry {
+                metadata[homeboy_lab_contract::LAB_HOST_TELEMETRY_KEY] = json!(telemetry);
+            }
             metadata["admission_no_wait"] = json!(super::queue_wait::no_wait());
             metadata["attached_exec"] = json!(run_id_owns_generic_exec && !detach_after_handoff);
             metadata["guard_duplicate_exec"] = json!(run_id_owns_generic_exec && !allow_concurrent);
@@ -183,9 +190,21 @@ pub(super) fn exec_via_daemon(
                 },
             )
         },
-        |accepted| recovered_daemon_submission_endpoint(&runner.id, accepted),
+        |accepted| {
+            let endpoint = recovered_daemon_submission_endpoint(&runner.id, accepted)?;
+            if telemetry.is_some() {
+                require_lab_telemetry(&endpoint, &runner.id)?;
+            }
+            Ok(endpoint)
+        },
     )
-    .map_err(|err| daemon_exec_loopback_transport_error(&runner.id, err))?;
+    .map_err(|err| {
+        if err.code == ErrorCode::RunnerCapabilityMissing {
+            err
+        } else {
+            daemon_exec_loopback_transport_error(&runner.id, err)
+        }
+    })?;
     let status_code = response.status_code;
     let response_body = response.body;
     let envelope: DaemonEnvelope = serde_json::from_str(&response_body).map_err(|err| {
@@ -630,6 +649,111 @@ fn require_daemon_workspace_owner_lease_v2(client: &Client, local_url: &str) -> 
             None,
         )
     })
+}
+
+fn lab_telemetry_request(
+    runner: &Runner,
+    session: Option<&RunnerSession>,
+    env: &HashMap<String, String>,
+) -> Option<homeboy_lab_contract::LabHostTelemetryRequest> {
+    let lab: Value =
+        serde_json::from_str(env.get(homeboy_core::observation::LAB_OFFLOAD_METADATA_ENV)?).ok()?;
+    if lab["dispatch_schema"] != crate::offload_metadata::LAB_OFFLOAD_METADATA_SCHEMA
+        || lab["status"] != "offloaded"
+        || lab["runner_id"] != runner.id.as_str()
+    {
+        return None;
+    }
+    Some(homeboy_lab_contract::LabHostTelemetryRequest {
+        controller: homeboy_product_identity::build_identity().display,
+        command_build: lab
+            .pointer("/execution_bundle/binary/build_identity")
+            .and_then(Value::as_str)
+            .or_else(|| lab["runner_command_build"].as_str())
+            .map(str::to_owned),
+        transport: session.map(|session| session.mode.clone()),
+        has_workspace_artifacts: lab["execution_bundle"].is_object(),
+        controller_setup_ms: lab["controller_setup_ms"].as_u64(),
+    })
+}
+
+fn require_lab_telemetry(endpoint: &str, runner_id: &str) -> Result<()> {
+    let version = crate::connection::daemon_version_body(endpoint);
+    use homeboy_lab_contract::LAB_HOST_TELEMETRY_VERSION_KEY;
+    if version
+        .as_ref()
+        .is_ok_and(|body| body[LAB_HOST_TELEMETRY_VERSION_KEY] == 1)
+    {
+        return Ok(());
+    }
+    let reason = match version {
+        Ok(body) if body[LAB_HOST_TELEMETRY_VERSION_KEY] == 0 => {
+            "Lab host telemetry requires a Linux runner with readable /proc".to_string()
+        }
+        Ok(_) => "the active daemon does not advertise Lab host telemetry v1".to_string(),
+        Err(error) => format!("could not verify Lab host telemetry on the active daemon: {error}"),
+    };
+    Err(Error::new(
+        ErrorCode::RunnerCapabilityMissing,
+        format!("Lab offload refused runner `{runner_id}`: {reason}."),
+        json!({"runner_id": runner_id, "capability": homeboy_lab_contract::LAB_HOST_TELEMETRY_CAPABILITY, "reason": reason}),
+    ).with_hint("Use a Linux runner with readable /proc and reconnect it with a Homeboy build that supports Lab host telemetry v1."))
+}
+
+#[cfg(test)]
+mod lab_telemetry_tests {
+    use super::*;
+
+    #[test]
+    fn lab_telemetry_request_preserves_command_identity_across_tunnel_modes() {
+        let runner = crate::test_support::ssh_runner();
+        let env = crate::lab_env::build_lab_offload_env(&json!({
+            "schema": crate::offload_metadata::LAB_OFFLOAD_METADATA_SCHEMA,
+            "status": "offloaded",
+            "runner_id": runner.id,
+            "execution_bundle": {"binary": {"build_identity": "homeboy 1.1+command"}},
+            "controller_setup_ms": 42,
+        }));
+        let mut session = crate::test_support::direct_ssh_session("lease");
+        for mode in [
+            crate::RunnerTunnelMode::DirectSsh,
+            crate::RunnerTunnelMode::Loopback,
+        ] {
+            session.mode = mode.clone();
+            let request = lab_telemetry_request(&runner, Some(&session), &env).unwrap();
+            assert_eq!(request.transport, Some(mode));
+            assert_eq!(
+                request.command_build.as_deref(),
+                Some("homeboy 1.1+command")
+            );
+            assert_eq!(request.controller_setup_ms, Some(42));
+        }
+    }
+
+    #[test]
+    fn lab_telemetry_requires_an_advertising_daemon() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0; 1024];
+            let received = socket.read(&mut request).unwrap();
+            assert!(request[..received].starts_with(b"GET /version "));
+            let body = r#"{"version":"older-daemon"}"#;
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let error = require_lab_telemetry(&endpoint, "lab").unwrap_err();
+        server.join().unwrap();
+        assert_eq!(error.code, ErrorCode::RunnerCapabilityMissing);
+        assert_eq!(error.details["capability"], "lab-host-telemetry");
+        assert!(error.message.contains("does not advertise"));
+    }
 }
 
 type WorkspaceOwnerRegistration = (WorkspaceIdentity, String);

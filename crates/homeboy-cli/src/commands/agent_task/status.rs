@@ -324,6 +324,14 @@ fn status_without_feedback(args: StatusArgs) -> CmdResult<Value> {
         // Provider response identity, distinct from the requested routing tier.
         value["served_models"] = json!(record.served_models);
         attach_gate_cleanup_warnings(&mut value, outcome);
+        let telemetry_key = homeboy_lab_contract::LAB_HOST_TELEMETRY_KEY;
+        if let Some(telemetry) = outcome
+            .metadata
+            .get(telemetry_key)
+            .or_else(|| record.metadata.get(telemetry_key))
+        {
+            value[telemetry_key] = telemetry.clone();
+        }
         attach_lab_snapshot_failure_projection(&mut value, &record);
         let admission = agent_task_service::queued_admission(&record);
         attach_lab_admission_wait(&mut value, admission.as_ref());

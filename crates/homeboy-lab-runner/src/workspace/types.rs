@@ -265,7 +265,7 @@ impl RunnerWorkspaceOutputPaths {
     }
 
     pub fn artifact_dir_for_workspace(remote_path: &str) -> String {
-        format!("{}-homeboy-artifacts", remote_path.trim_end_matches('/'))
+        homeboy_lab_contract::lab_workspace_artifact_dir(remote_path)
     }
 }
 

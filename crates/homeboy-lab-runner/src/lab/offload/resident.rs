@@ -160,7 +160,6 @@ pub(crate) fn run_runner_resident_lab_offload(
         }),
         materialized_workspace: None,
         remote_output_file,
-        host_telemetry: None,
         admission: None,
         plan,
         messages,
