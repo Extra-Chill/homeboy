@@ -18,7 +18,7 @@ use super::cli::RunnerKindArg;
 use super::types::{
     RunnerConnectionOutput, RunnerDisconnectStatus, RunnerExtra, RunnerInventoryConcurrency,
     RunnerInventoryEvidence, RunnerInventorySummary, RunnerListOutput, RunnerListRows,
-    RunnerListTruncation, RunnerOutput, REDACTED_ENV_VALUE,
+    RunnerListTruncation, RunnerOutput, RunnerShowEntity, RunnerShowOutput, REDACTED_ENV_VALUE,
 };
 
 pub(super) struct RunnerAddInput {
@@ -391,14 +391,23 @@ pub(super) fn enable(
     ))
 }
 
-pub(super) fn show(id: &str) -> CmdResult<RunnerOutput> {
+pub(super) fn show(id: &str) -> CmdResult<RunnerShowOutput> {
     let runner = runner::load(id)?;
     Ok((
-        RunnerOutput {
-            command: "runner.show".to_string(),
-            id: Some(runner.id.clone()),
-            entity: Some(runner),
-            ..Default::default()
+        RunnerShowOutput {
+            variant: "show",
+            command: "runner.show",
+            id: runner.id.clone(),
+            environment_command: format!("homeboy runner env {}", shell_arg(&runner.id)),
+            entity: RunnerShowEntity {
+                id: runner.id,
+                kind: runner.kind,
+                server_id: runner.server_id,
+                workspace_root: runner.workspace_root,
+                settings: runner.settings,
+                resources: runner.resources,
+                policy: runner.policy,
+            },
         },
         0,
     ))

@@ -78,6 +78,13 @@ homeboy runs report failure-digest --output-dir <dir> --results <json>
 
 ### Writer contention diagnostics
 
+For Linux runner jobs with resource evidence, `runs show <run-id>` lists
+`resources.runner_jobs` in descending order of storage bytes written, including
+CPU time, peak RSS, and peak process count where available. Use
+`runs hotspots --kind runner_execution` to rank jobs across runner exec runs in
+`phase_hotspots.runner_jobs_by_bytes_written`. Process-tree peaks are sampled;
+cgroup counters are preferred when available.
+
 `runs hotspots` includes `store_write_health`: the latest 256 slow writers
 (holding a transaction for at least one second) and exhausted writer admissions.
 Records name the operation and PID, completion time, duration or waited
@@ -238,8 +245,23 @@ With `--from-run <baseline-run-id> --to-run <candidate-run-id>`, `runs compare` 
 ### Version regression checks
 
 ```bash
-homeboy runs hotspots --kind agent-task --baseline-version previous --candidate-version current
+homeboy runs hotspots --kind agent-task --baseline-version previous --candidate-version current --coverage
 ```
+
+`--homeboy-version VERSION` selects one version; `--baseline-version` and
+`--candidate-version` select two for comparison. All sections use the same
+selected runs. Versions come from the stored run, not from individual span
+recorders. `section_cohorts` reports each included section's `run_count` and
+`versions` (run counts keyed by version). Metric sample counts can be lower:
+for example, only published Cooks have submission-to-PR timing, and reliability
+counts one selected attempt per mission.
+
+With `--coverage`, the same cohort also supplies timeline coverage and largest
+gaps. A version-scoped run can use timeline evidence from linked runs of its
+own version, not from other versions. In a comparison, coverage totals and
+per-gate resources include `baseline`, `candidate`, and `delta` where there is
+matching evidence. Deltas are candidate minus baseline; coverage percentage
+deltas are percentage points.
 
 Phase cohorts include `comparison.verdict` (`regressed`, `clean`, or
 `insufficient_samples`) and `regressions[]` with metric names, both values and
@@ -259,6 +281,15 @@ and component; non-semantic versions fall back to most recently observed.
 Selection and comparison share the recent `--last` window (default 100, maximum
 1000). If no baseline qualifies, the verdict is `insufficient_samples`.
 The query is read-only and skips malformed rows with a status log.
+
+Phase percentiles remain inclusive. Self time excludes the part of a linked
+wait covered by child spans selected in the same cohort, including Cook
+attempts linked to the child mission. That interval is excluded from enclosing
+parent phases too, so it cannot reappear as controller overhead. Time before
+and after the child, or not covered by selected child spans, remains attributable
+to the parent. Omit `--kind` when using a version filter to compare workflow and
+agent-task runs together; a child excluded by the cohort filter does not reduce
+parent self time.
 
 For a quiet daily check, save this as `regression-check.json`, replace the
 transport and route with an installed transport's destination, then register

@@ -15,7 +15,7 @@ fn main() {
         .expect("product identity must be nested below the workspace root");
     let manifest = root.join("Cargo.toml");
 
-    println!("cargo:rerun-if-changed={}", manifest.display());
+    println!("cargo:rerun-if-changed=../../Cargo.toml");
     println!("cargo:rerun-if-changed=src/git_watch_paths.rs");
     println!(
         "cargo:rustc-env=HOMEBOY_PRODUCT_VERSION={}",
@@ -53,9 +53,17 @@ fn root_package_version(manifest: &Path) -> String {
 /// Git paths are conditional by nature (`packed-refs` exists only after a
 /// repack, a notes ref exists only once notes are fetched), so every git path
 /// below must go through this helper rather than `println!` directly.
-fn rerun_if_changed_when_present(path: &Path) {
+fn rerun_if_changed_when_present(root: &Path, path: &Path) {
     if path.exists() {
-        println!("cargo:rerun-if-changed={}", path.display());
+        // Metadata inside a standalone checkout must be watched in the
+        // current checkout, not at the previous gate's absolute path.
+        let relative = path
+            .strip_prefix(root)
+            .map(|path| Path::new("../..").join(path));
+        println!(
+            "cargo:rerun-if-changed={}",
+            relative.as_deref().unwrap_or(path).display()
+        );
     }
 }
 
@@ -69,7 +77,7 @@ fn emit_git_identity(root: &Path) {
         head.as_deref(),
         "refs/notes/homeboy-snapshot",
     ) {
-        rerun_if_changed_when_present(&path);
+        rerun_if_changed_when_present(root, &path);
     }
 
     // `.git/index` is deliberately NOT declared. This build script runs

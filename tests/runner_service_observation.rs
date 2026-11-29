@@ -589,6 +589,8 @@ esac
             .expect("service startup token");
 
         let marker = root.join("service-exec-effect");
+        let writer = root.join("synthetic-io-writer");
+        homeboy_test_support::write_executable(&writer, "#!/bin/sh\nset -e\ni=0\nwhile [ ! -e \"$1\" ] && [ \"$i\" -lt 120 ]; do\n  dd if=/dev/zero of=\"$3\" bs=1M count=4 conv=fdatasync status=none\n  sleep 0.25\n  i=$((i+1))\ndone\nprintf 'ran\\n' >> \"$2\"\n", 0o755).expect("write synthetic I/O job");
         // The job blocks on a release file instead of sleeping a fixed 3s.
         // This exec is already waiting when the lease is published, so it
         // submits at once, while `service install` and this test's own
@@ -606,14 +608,15 @@ esac
                 "runner",
                 "exec",
                 runner_id,
+                "--run-id",
+                "synthetic-io-run",
+                "--env",
+                "HOMEBOY_RUNNER_ADMISSION_CLASS=convergence",
                 "--",
-                "/bin/sh",
-                "-c",
-                &format!(
-                    "i=0; while [ ! -e '{}' ] && [ $i -lt 6000 ]; do sleep 0.05; i=$((i+1)); done; printf 'ran\\n' >> '{}';",
-                    release_job.display(),
-                    marker.display()
-                ),
+                writer.to_str().unwrap(),
+                release_job.to_str().unwrap(),
+                marker.to_str().unwrap(),
+                root.join("writer.data").to_str().unwrap(),
             ])
             .env_clear()
             .env("HOME", root)
@@ -652,7 +655,7 @@ esac
             .env("HOME", root)
             .env(homeboy_core::paths::DAEMON_STATE_DIR_ENV, &state_dir)
             .env(homeboy_core::paths::DAEMON_STARTUP_TOKEN_ENV, startup_token)
-            .env(homeboy_core::runner_pressure::SAMPLE_ENV, "{}")
+            .env(homeboy_core::runner_pressure::SAMPLE_ENV, r#"{"io":2500}"#)
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
             .env("HOMEBOY_NO_UPDATE_CHECK", "1")
             .stdout(std::process::Stdio::null())
@@ -751,6 +754,31 @@ esac
             in_flight_service["daemon_lease_id"],
             service_lease["lease_id"]
         );
+        #[cfg(target_os = "linux")]
+        {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let status = cli(&["runner", "status", runner_id]);
+                let pressure = &status["admission_summary"]["pressure"];
+                assert_eq!(pressure["admission_reason"], "pressure", "{status:#}");
+                let top = &pressure["top_consumers"]["jobs"][0];
+                if top["job_id"] == service_job_id
+                    && top["io_write_bytes"].as_u64().unwrap_or(0) > 0
+                {
+                    assert_eq!(top["name"], "synthetic-io-writer");
+                    println!(
+                        "runner status after: {}",
+                        json!({"io": pressure["io"], "threshold": pressure["pressure_thresholds"]["io"], "top_job": top})
+                    );
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "no top writer in status: {pressure:#}"
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
         std::fs::write(&release_job, b"release\n").expect("release the service job");
         let terminal_deadline =
             Instant::now() + Duration::from_secs(SERVICE_PROGRESS_DEADLINE_SECS);
@@ -790,6 +818,22 @@ esac
             std::fs::read_to_string(&marker).expect("single exec effect"),
             "ran\n"
         );
+
+        #[cfg(target_os = "linux")]
+        {
+            let run = cli(&["runs", "show", "synthetic-io-run"]);
+            let usage = &run["payload"]["run"]["resources"]["runner_jobs"][0];
+            assert_eq!(usage["runner_job_id"], service_job_id, "{run:#}");
+            assert!(
+                usage["io_write_bytes"].as_u64().unwrap_or(0) >= 4 * 1024 * 1024,
+                "{usage:#}"
+            );
+            let hotspots = cli(&["runs", "hotspots", "--kind", "runner_execution"]);
+            let top = &hotspots["payload"]["phase_hotspots"]["runner_jobs_by_bytes_written"][0];
+            assert_eq!(top["job_id"], service_job_id, "{hotspots:#}");
+            assert_eq!(top["bytes_written"], usage["io_write_bytes"]);
+            println!("runs show after: {usage}");
+        }
 
         let lease = installed["daemon_lease_id"]
             .as_str()

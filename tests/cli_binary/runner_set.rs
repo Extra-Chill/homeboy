@@ -118,8 +118,23 @@ fn runner_command(context: &HermeticTestContext, args: &[&str]) -> String {
     String::from_utf8(output.stdout).expect("UTF-8 output")
 }
 
+/// The runner's configured env, read through `runner env`. Derived defaults
+/// (such as a local runner's tool PATH) are excluded so assertions see exactly
+/// what `runner set` wrote.
 fn runner_env(context: &HermeticTestContext, id: &str) -> Value {
-    let output = runner_command(context, &["show", id]);
-    let envelope: Value = serde_json::from_str(&output).expect("runner show JSON");
-    envelope["data"]["entity"]["env"].clone()
+    let output = runner_command(context, &["env", id]);
+    let envelope: Value = serde_json::from_str(&output).expect("runner env JSON");
+    let data = &envelope["data"];
+    let configured = data["env"]
+        .as_object()
+        .expect("runner env map")
+        .iter()
+        .filter(|(key, _)| {
+            data["env_sources"][key.as_str()]
+                .as_array()
+                .is_some_and(|sources| sources.iter().any(|source| source == "runner.env"))
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    Value::Object(configured)
 }

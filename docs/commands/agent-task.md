@@ -1410,9 +1410,11 @@ evidence to the agent.
 `homeboy agent-task cook-feedback <cook> --file feedback.md` records operator
 findings and invokes recovery when a revision is admissible. For a terminal,
 published Cook with an open PR, this reserves another attempt in the same Cook
-and returns the recovery receipt. The successor uses the PR URL from the
-publication receipt to rework the existing head, not the original issue's
+and returns the recovery receipt. The successor uses the Cook's latest
+publication receipt to rework the existing PR head, not the original issue's
 workspace route. It keeps the issue context, destination and publication recipe.
+If a feedback attempt fails before any provider execution, new feedback can
+replace that attempt in the same budget slot and still target the published PR.
 The provider receives pending feedback at dispatch; normal gates and publication
 still apply. If feedback is already pending, `homeboy agent-task recover <cook>`
 returns the queued successor's run ID, or a refusal if it cannot reserve one.
@@ -1677,15 +1679,20 @@ The deterministic smoke and existing provider path expose these failure classes:
 failure classification, and the declared artifacts that were not produced. It
 projects that diagnosis into the shared `_homeboy_actionable` envelope (`run`,
 `refs`, `next_actions`, `artifacts`, `evidence`) instead of returning only
-prose. The existing `next_commands` field is unchanged.
+prose. `next_commands` remains the command-only projection.
 
-Diagnosis reads recorded gate reports and artifacts; it never reruns gate
-commands or contacts the runner. `gate_failure_outputs` retains the failed
-command, exit code, and bounded output tail even when the runner is unavailable.
-Recovery projections use recorded evidence rather than live capacity or
-worktree inspection. Replay admission has an independent 500 ms budget; an
-unavailable observation is listed in `probe_timed_out` without suppressing the
-rest of the diagnosis. Generic Lab workspace preflight is deferred to retry.
+Diagnosis classifies failures from recorded evidence and never reruns gates.
+`gate_failure_outputs` retains the failed command, exit code, and bounded
+output tail even when the runner is unavailable. Replay admission has an
+independent 500 ms budget; a timeout does not suppress the rest of the diagnosis.
+
+After a failed Lab Cook handoff, `recovery_placement` shows the recorded
+placement decision and runner, plus bounded observations of runner readiness
+and controller load. An admitted retry on a connected runner includes a
+runner-pinned command; if the connection cannot be confirmed, diagnose points
+at runner inspection and repair without proposing local execution. Each
+structured next action reports its `placement_delta`. Neither a failed handoff
+nor a hot controller authorizes an implicit local retry.
 
 The default diagnosis keeps bounded causal excerpts and artifact refs. Use
 `--full`, `runs evidence --kind <kind> --full`, or their `--output` forms

@@ -337,6 +337,40 @@ fn unconverged_readiness_produces_an_actionable_named_failure() {
 }
 
 #[test]
+fn upgrade_does_not_count_a_refresh_with_a_failure_as_installed() {
+    let (plan, execution) = unconverged_refresh_fixture();
+    let identity = homeboy_product_identity::build_identity();
+    let result = install_controller_release_with(&plan.runner_id, &identity, |_| {
+        let mut output = new_refresh_output(&plan, false);
+        output.daemon_refreshed = true;
+        let mut failure = refresh_failure(&plan, execution, 1);
+        failure.verification = Some("reconnect failed after service restart".to_string());
+        output.failure = Some(failure);
+        Ok((output, 0))
+    });
+    let ControllerReleaseInstall::Failed(detail) = result else {
+        panic!("a refresh that reports failure must not count as installed");
+    };
+    assert_eq!(detail, "reconnect failed after service restart");
+}
+
+#[test]
+fn zero_exit_without_daemon_evidence_does_not_install_the_release() {
+    let (plan, _) = unconverged_refresh_fixture();
+    let identity = homeboy_product_identity::build_identity();
+    let result = install_controller_release_with(&plan.runner_id, &identity, |_| {
+        Ok((new_refresh_output(&plan, false), 0))
+    });
+    let ControllerReleaseInstall::Failed(detail) = result else {
+        panic!("a zero exit without daemon evidence must not count as installed");
+    };
+    assert!(
+        detail.contains("did not verify a daemon refresh"),
+        "{detail}"
+    );
+}
+
+#[test]
 fn refresh_converges_when_only_host_pressure_pauses_admission() {
     let paused = |fresh, reason: Option<DaemonStaleReasonCode>| {
         let mut freshness = freshness(fresh, reason);

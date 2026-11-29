@@ -32,17 +32,16 @@ Cook wall time (submission-to-PR ms): count=1 p50=1500 p95=1500 mean=1500
   gate.cargo-test: samples=1 CPU total=48ms p50=48.0ms peak RSS=4096B growth=50B (samples=1)
 ```
 
-Before deploying #18339, record a telemetry-enabled Cook cohort with:
+To compare two telemetry-enabled Cook cohorts:
 
 ```sh
-homeboy runs hotspots --kind agent-task --component homeboy --homeboy-version BEFORE --last 100 --json > before.json
+homeboy runs hotspots --kind agent-task --component homeboy --baseline-version BEFORE --candidate-version AFTER --last 100
 ```
 
-After deploying #18339, run comparable Cooks (same gates, candidate workload and
-host capacity), substituting `AFTER` and `after.json`. Compare `gate_resources`
-rows by `phase`: CPU total divided by count and p50, peak RSS, and growth total
-divided by growth sample count. Match cohort sizes and inspect host pressure and
-seed/acquire evidence before attributing differences to compile-once behavior.
-Use the existing `--baseline-version BEFORE --candidate-version AFTER` phase
-comparison for wall-time context; its regression verdict remains wall-time based,
-not a CPU/growth threshold. No workspace or target-sharing behavior changes here.
+Use comparable Cooks (same gates, candidate workload and host capacity). Each
+`gate_resources` row includes baseline and candidate measurements for that
+phase and candidate-minus-baseline deltas when both sides have evidence.
+Compare p50 CPU and peak RSS directly; use each side's sample counts to interpret
+CPU and growth totals. Inspect host pressure and seed/acquire evidence before
+attributing a difference to compile-once behavior. Gate resources do not affect
+the phase and reliability regression verdict.

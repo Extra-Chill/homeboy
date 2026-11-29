@@ -4,8 +4,10 @@ use super::*;
 /// Only literal bare command names resolved through PATH are inferred. Quoted
 /// separators are arguments, while pipelines, lists and newlines start another
 /// simple command. Path-style commands (`./scripts/check.sh`) are left to the
-/// gate itself: the candidate may create them.
+/// gate itself: the candidate may create them. Heredoc bodies are stdin data
+/// for their command, never commands of this shell (#18515).
 pub(super) fn executables(program: &str) -> Vec<String> {
+    let (program, _) = crate::shell_heredoc::split_heredocs(program);
     let mut commands = Vec::new();
     let mut word = String::new();
     let mut words = Vec::new();
@@ -281,6 +283,7 @@ mod tests {
             ("x=$(git rev-parse HEAD); grep -q y \"$(pwd)/f\"", vec!["grep"]),
             ("echo $(( (1+2) * 3 )) && composer -V", vec!["composer"]),
             ("(cd src && make)", vec!["make"]),
+            ("php <<'PHP'\n<?php\nrequire $f;\nPHP\nnode x", vec!["php", "node"]),
         ] {
             assert_eq!(executables(program), expected, "{program}");
         }

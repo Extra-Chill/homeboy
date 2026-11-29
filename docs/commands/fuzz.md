@@ -100,11 +100,31 @@ Runner scripts also receive `HOMEBOY_FUZZ_ARTIFACTS_DIR`, a generic directory in
 the command run directory for raw artifacts that are too specific to normalize in
 core during execution. Runners can place case logs, coverage reports, replay
 data, minimized reproducers, hotspot sets, and engine-native traces there, then
-reference those files from the campaign `artifacts` list or `metadata.artifact_refs`.
-`homeboy fuzz run` persists this directory as a `fuzz_artifacts` run artifact and
-validates local refs that point inside it when possible. Homeboy core owns the
-path contract; extensions own artifact meaning and any runner/offload upload
-implementation beyond the persisted fuzz result envelope.
+reference those files with root-relative paths. `HOMEBOY_FUZZ_ARTIFACTS_DIR`
+(the campaign artifact root) is the base for `artifacts[].artifact.path`,
+`seeds[].artifact.path`, and `artifact_refs` in campaign metadata, case metadata
+or observations, and replay metadata. Cases and replay records can also carry
+`artifact_refs` directly.
+Case-log entry `artifact_refs[].path` also refers to this root, not to the
+log file's directory. Run validation checks the references in the campaign JSON,
+not references inside the files that JSON points to.
+
+An `artifact_refs` value can be a path string, an object with `path` (or
+`artifact` or `ref`) and an optional `artifact_type` of `file` or `directory`, or
+an array of entries.
+For example, declare `cases/case-1/trace-result.json` and `cases/case-1/artifacts`
+for case evidence, and `case-log.jsonl`, `replay.json`, and `results.json` for
+campaign evidence. These paths use the same base, not the current directory,
+the case directory, or the directory containing `HOMEBOY_FUZZ_RESULTS_FILE`.
+That separate variable is the destination for the primary campaign JSON, not a
+relative artifact reference.
+
+Validation runs where the campaign artifacts are materialized, before Homeboy
+attaches them. Local paths cannot traverse `..` or follow symlinks. URI refs and
+legacy absolute runner paths outside the root are opaque, not controller file
+lookups. Homeboy retains the directory as `fuzz_artifacts` without rewriting
+relative paths in the campaign or replay envelope. When transferred to another
+workspace, use the retained directory as the new base.
 
 `homeboy runs export --run <run-id> --output <bundle-dir>` includes file artifact
 bytes and directory artifact zip archives in `artifact_bytes.json`, with SHA-256
@@ -167,9 +187,10 @@ persists its normalized `fuzz_result_envelope` run artifact. In strict mode,
 `coverage_summary` or a `coverage-summary` / `coverage_summary` artifact; and
 `--require-result-envelope` requires the runner campaign to declare a
 `result-envelope` / `result_envelope` artifact when the runner itself owns that
-reviewer-facing envelope. Missing strict artifacts fail the run after extension
-execution, so the runner stdout/stderr and raw results path remain available for
-diagnosis.
+reviewer-facing envelope. A campaign can declare these artifacts in `artifacts`
+or in metadata `artifact_refs` using `kind`, `role`, `id`, `name`, or
+`semantic_key`. Missing strict artifacts fail the run after extension execution,
+so the runner stdout/stderr and raw results path remain available for diagnosis.
 
 Campaign `metadata` keeps its existing JSON shape. Homeboy projects run outcome
 signals from the top-level `status`, boolean `success`, and integer
@@ -605,8 +626,8 @@ are deliberately kept separate:
 
 An `evidence_contract_failure` is a campaign-level event, so no case id is
 assigned to it, and its root-cause chain leads with the declared artifact
-reference, the base it was resolved against, and the producer contract that
-owed it — not with runner output.
+reference, the resolution base, the candidate resolved path, and the producer
+contract that owed it — not with runner output.
 
 The classified verdict is persisted on the run as `metadata.evidence_contract`
 (`homeboy/fuzz-evidence-contract/v1`) with these violation codes:
@@ -614,7 +635,7 @@ The classified verdict is persisted on the run as `metadata.evidence_contract`
 | Code | Meaning |
 | --- | --- |
 | `artifact_ref_missing` | A declared path resolved inside `HOMEBOY_FUZZ_ARTIFACTS_DIR` but nothing is there. |
-| `artifact_ref_unresolvable` | A relative declared path escapes the artifact root. |
+| `artifact_ref_unresolvable` | A declared local path is unsafe (for example, it traverses `..` or crosses a symlink). |
 | `artifact_ref_wrong_kind` | The path exists but contradicts the declared `artifact_type`. |
 | `artifact_ref_unreadable` | The path exists and is the right kind but cannot be read. |
 | `required_artifact_absent` | A `--require-*` artifact the campaign never declared. |

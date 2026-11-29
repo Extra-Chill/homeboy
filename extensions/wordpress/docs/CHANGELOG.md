@@ -2,6 +2,16 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [3.58.1] - 2026-11-29
+
+### Fixed
+- remove synthetic fuzz artifact shim so required-artifact gates use real evidence
+
+## [3.58.0] - 2026-11-29
+
+### Added
+- add baseline comparison report to fixture workload matrix
+
 ## [3.57.9] - 2026-11-29
 
 ### Fixed

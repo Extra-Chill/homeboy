@@ -55,6 +55,7 @@ pub use homeboy_runner_contract::{
 pub(crate) use homeboy_runner_contract::is_internal_control_env;
 
 mod artifact_promotion;
+mod artifact_transfer;
 mod daemon;
 mod daemon_api;
 mod extension_parity;
@@ -134,7 +135,7 @@ pub(crate) use process::{
 };
 #[cfg(test)]
 pub(crate) use secrets::runner_exec_secret_env_names;
-pub(crate) use secrets::runner_exec_secret_env_plan;
+pub(crate) use secrets::{declared_runtime_provider_secret_env, runner_exec_secret_env_plan};
 
 mod queue_wait;
 mod request;

@@ -53,6 +53,7 @@ mod remote_runner;
 mod restart_safe_jobs_tests;
 mod router;
 use controller_supervisor::dispatch_claimed_controller_job;
+mod runner_consumers;
 pub mod runner_exec_driver;
 pub mod runner_exec_job;
 mod runner_exec_telemetry;

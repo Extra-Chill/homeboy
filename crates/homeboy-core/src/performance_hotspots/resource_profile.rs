@@ -55,6 +55,8 @@ pub struct RunResources {
     pub cooks: Vec<CookUsage>,
     pub overhead: CpuOverhead,
     pub phases: Vec<PhaseUsageRow>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub runner_jobs: Vec<homeboy_engine_primitives::resource_usage::ResourceUsage>,
     #[serde(skip_serializing_if = "is_zero_count")]
     pub omitted_phases: usize,
 }
@@ -217,10 +219,14 @@ pub fn run_resources(store: &ObservationStore, run_id: &str) -> Result<Option<Ru
     let mut overhead = CpuOverhead::default();
     let spans = store.phase_spans(run_id)?.spans;
     let cooks = cook_usage(store, run_id, &spans)?;
+    let mut runner_jobs = BTreeMap::new();
     for span in &spans {
         let Some(usage) = measured(&span) else {
             continue;
         };
+        if let Some(id) = &usage.runner_job_id {
+            runner_jobs.entry(id).or_insert_with(|| usage.clone());
+        }
         let phase = phase_name(&span.id).to_string();
         let row = rows.entry(phase.clone()).or_insert_with(|| PhaseUsageRow {
             phase,
@@ -268,7 +274,15 @@ pub fn run_resources(store: &ObservationStore, run_id: &str) -> Result<Option<Ru
     phases.sort_by(|a, b| by_cpu_then_name((a.cpu_seconds, &a.phase), (b.cpu_seconds, &b.phase)));
     let omitted_phases = phases.len().saturating_sub(MAX_ROWS);
     phases.truncate(MAX_ROWS);
+    let mut runner_jobs: Vec<_> = runner_jobs.into_values().collect();
+    runner_jobs.sort_by(|a, b| {
+        b.io_write_bytes
+            .cmp(&a.io_write_bytes)
+            .then(a.runner_job_id.cmp(&b.runner_job_id))
+    });
+    runner_jobs.truncate(MAX_ROWS);
     Ok(Some(RunResources {
+        runner_jobs,
         cooks,
         cpu_seconds: phases.iter().map(|row| row.cpu_seconds).sum(),
         overhead,

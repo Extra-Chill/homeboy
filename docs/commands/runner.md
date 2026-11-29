@@ -23,6 +23,14 @@ includes `units`: CPU, IO, and memory limits are whole percentages, and
 `load_per_cpu` is a percentage of 1.0 load per logical CPU (100 = 1.0). Runner
 settings continue to store just the numeric limits.
 
+On Linux, `runner status` and `runner doctor` can show the daemon's latest
+storage I/O consumers without submitting a job. When a pressure limit is
+exceeded, the human output ranks active jobs and processes outside Homeboy jobs
+separately. `admission_summary.pressure.top_consumers` includes the sample
+window and a `partial` flag for scans limited by permissions or scan budget.
+These are recent storage I/O deltas, not lifetime totals; short-lived or
+unreadable processes may not appear.
+
 `agent-task status --human` shows readings and limits as percentages or load
 per CPU and identifies readings over their limits when waiting on pressure.
 
@@ -148,8 +156,19 @@ summary evidence produced by the runner command. JSON summary files are echoed i
 the structured `runner.exec` response under `structured_summaries`, with the run
 id, runner id, command, declared path, and promoted artifact id/path so LLM
 workflows can consume the compact result without spelunking remote stdout or
-artifact directories. See
-[Artifact loop for runner and matrix workflows](../operations/artifact-loop-runner-matrix.md)
+artifact directories.
+
+For SSH-backed runners, these declarations (and `--artifact-dir`) copy directories
+recursively. Select only the output you need, not the workspace root. Each
+path is checked on the runner before copying: at most 256 MiB of apparent file
+data and 10,000 entries (including directories). The preflight uses the read-only probe deadline
+(15 seconds by default); the copy has its own 120-second deadline and stops on
+SIGINT or SIGTERM. SSH-backed promotion requires `python3` and `tar` on the
+runner and accepts regular files and directories, not symlinks, repeated hard
+links, or special files. Transfer scratch is discarded after promotion; only
+recorded artifacts are retained.
+
+See [Artifact loop for runner and matrix workflows](../operations/artifact-loop-runner-matrix.md)
 for static HTML and matrix examples, plus proposed attach/promote command shapes
 for successful runner jobs that produced files but registered zero artifacts.
 
@@ -410,7 +429,7 @@ through inherited `PATH` state.
 
 The command records dev provenance under the runner `resources.dev_sync` block:
 binary SHA-256, content hash, runner-side path, source revision, dirty flag, and
-deferred extension specs. `runner show` exposes the full runner record and
+deferred extension specs. `runner show` includes this resource metadata and
 `runner status` surfaces the same block under
 `selected_lab_runner.runner_homeboy.dev_sync` so operators can see dev mode at a
 glance.
@@ -937,6 +956,9 @@ complete redacted runner records plus `sessions`. The former
 homeboy runner show <id>
 ```
 
+Shows runner configuration without the `env` and `secret_env` maps. Follow the
+returned `environment_command` to inspect the runner's effective job defaults.
+
 ### `set`
 
 ```sh
@@ -1009,7 +1031,6 @@ homeboy runner exec --sync-workspace /local/project@patch --require-path /runner
 homeboy runner exec --ssh --cwd /runner/workspace/project <runner-id> -- <command...>
 homeboy runner exec --run-id ssi-fixture-matrix-summary <runner-id> -- <command...>
 homeboy runner exec --cwd /runner/workspace/project --require-path /runner/workspace/project <runner-id> -- <command...>
-homeboy runner env <runner-id>
 ```
 
 `exec` submits the command to the connected runner daemon when `homeboy runner connect <runner-id>` has established a live loopback tunnel. If no daemon session is connected, local runners execute directly and SSH runners require explicit diagnostic `--ssh`. SSH runner raw exec is policy-denied by default until `policy.allow_raw_exec` is explicitly true.
@@ -1094,13 +1115,31 @@ homeboy runner exec --sync-workspace /local/project@patch \
 
 This is the generic one-command form for “run my local patch on the runner”: Homeboy snapshots the local source, runs the command from the materialized runner copy, preflights any runner-owned resource paths the caller declares, and attaches source snapshot metadata to patch capture output. The resource path meaning remains caller-owned; Homeboy only checks that the path exists on the runner.
 
-Runner job environment:
+Runner jobs carry the OS user-session runtime env: `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` when the runner daemon itself has them, plus a Linux derivation from `/run/user/<uid>` when the daemon does not. The derivation accepts only a directory the job uid owns with mode `0700`, and the session bus address is added only when `<XDG_RUNTIME_DIR>/bus` exists. Use `homeboy runner exec <runner-id> -- printenv XDG_RUNTIME_DIR` for proof on the runner.
 
-- `homeboy runner env <runner-id>` shows configured public runner env plus `secret_env` keys/references for runner jobs. It does not resolve or print secret values.
-- Public `env` values are redacted because legacy configs may still contain tokens; `secret_env` remains references-only.
-- `homeboy ssh <server> -- printenv NAME` inspects the server login shell environment. It does not include runner job env unless the variable is also configured on the server shell.
-- Use `homeboy runner exec <runner-id> -- printenv NAME` for final execution-time proof when debugging resolved runner job environment.
-- Runner jobs carry the OS user-session runtime env: `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` when the runner daemon itself has them, plus a Linux derivation from `/run/user/<uid>` when the daemon does not. The derivation accepts only a directory the job uid owns with mode `0700`, and the session bus address is added only when `<XDG_RUNTIME_DIR>/bus` exists. Use `homeboy runner exec <runner-id> -- printenv XDG_RUNTIME_DIR` for proof on the runner.
+### `env`
+
+```sh
+homeboy runner env <runner-id>
+homeboy runner env <runner-id> --key PATH --key HOMEBOY_COMMAND
+```
+
+Shows the effective runner-wide job defaults, not a specific job's environment.
+Repeat `--key` to select exact names from both `env` and `secret_env`. Public
+values are visible; secret-shaped legacy entries, explicitly declared secrets,
+and recognizable credentials embedded in values are redacted. `secret_env`
+shows references only, without reading their backing environment, files, or keychain.
+
+`env_sources` lists the contributing layers for each displayed `env` key, lowest
+precedence first. Explicit `PATH` replaces the local tool-path default. An
+absolute `runner.homeboy_path` adds its directory to local `PATH` if absent and
+supplies `HOMEBOY_COMMAND` only when unset. Per-job values can override runner
+configuration; a required secret reference supplies the value if not already
+provided. Remote path defaults and daemon binary selection are determined at dispatch.
+
+Use `homeboy ssh <server> -- printenv NAME` to inspect the server login shell, or
+`homeboy runner exec <runner-id> -- printenv NAME` to verify a **public** value
+at execution time.
 
 ### Long-running detached workloads
 

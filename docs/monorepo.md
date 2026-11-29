@@ -42,7 +42,7 @@ quality gates; it does not prepare a new release.
 finds the extension under `extensions/` and clones only that path. The old
 `Extra-Chill/homeboy-extensions` URL keeps working for existing installs.
 Repeat `--id` (`--id wordpress --id rust`) to install several extensions from
-one fetch of the repository; `homeboy upgrade` does this on runners.
+one fetch of the repository; `homeboy upgrade --upgrade-runner <runner-id>` does this on selected runners.
 
 ## Reusable workflows
 

@@ -917,6 +917,111 @@ fn recorded_transcripts_reach_workflow_hotspots_idempotently() {
 }
 
 #[test]
+fn cook_batch_hotspots_attribute_child_time_once() {
+    use crate::observation::{NewRunRecord, ObservationStore};
+    use crate::performance_hotspots::{phase_hotspots, PhaseHotspotQuery};
+    use homeboy_engine_primitives::phase_timing::{PhaseStatus, PhaseTimingReport};
+
+    let scenario = fan_out_scenario();
+    let state = drive(&scenario, None).checkpoint.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = ObservationStore::open_initialized_at(dir.path().join("runs.db")).unwrap();
+    let wait = state
+        .timing
+        .completed
+        .span("workflow.step.cook.item.1")
+        .unwrap();
+    let cook_id = wait.child_run_id.as_deref().unwrap();
+    assert!(
+        cook_id.ends_with("-a1"),
+        "the retried wait must still point at its first Cook"
+    );
+    let wait_ms = wait.duration_ms.unwrap();
+    let start = chrono::DateTime::parse_from_rfc3339(&wait.started_at).unwrap();
+    let at = |ms| (start + chrono::Duration::milliseconds(ms)).to_rfc3339();
+    let cook_ms = wait_ms - 200.0;
+    let mut child = store
+        .start_run_in_mission(NewRunRecord::builder("agent-task").build(), cook_id)
+        .unwrap();
+    child.started_at = at(100);
+    child.finished_at = Some(at(wait_ms as i64 - 100));
+    store.upsert_imported_run(&child).unwrap();
+    let span = |id: &str, child_run_id: Option<&str>, start: String, duration_ms| {
+        let mut span = wait.clone();
+        span.id = id.into();
+        span.started_at = start;
+        span.duration_ms = Some(duration_ms);
+        span.child_run_id = child_run_id.map(str::to_owned);
+        span.status = PhaseStatus::Ok;
+        span
+    };
+    store.record_workflow_timing("batch", &state).unwrap();
+    store
+        .record_phase_spans(
+            &child.id,
+            "cook",
+            &PhaseTimingReport {
+                spans: vec![span("cook", None, at(100), cook_ms)],
+            },
+        )
+        .unwrap();
+    store
+        .record_phase_spans(
+            &state.instance,
+            "controller",
+            &PhaseTimingReport {
+                spans: vec![
+                    span("controller.job.driver", Some(cook_id), at(0), wait_ms),
+                    span(
+                        "controller.step.wait_for_child",
+                        Some(cook_id),
+                        at(50),
+                        wait_ms - 100.0,
+                    ),
+                ],
+            },
+        )
+        .unwrap();
+
+    let report = |kind: Option<&str>| {
+        phase_hotspots(
+            &store,
+            &PhaseHotspotQuery {
+                kind: kind.map(str::to_owned),
+                last: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let mixed = report(None);
+    let parent = report(Some("workflow"));
+    let total = |report: &crate::performance_hotspots::PhaseHotspots| -> f64 {
+        report.phases.iter().map(|phase| phase.self_ms_total).sum()
+    };
+    let wait_row = |report: &crate::performance_hotspots::PhaseHotspots| {
+        let row = report
+            .phases
+            .iter()
+            .find(|row| row.phase == "controller.step.wait_for_child")
+            .unwrap();
+        (row.self_ms_total, row.timing.p50_ms)
+    };
+    assert_eq!(wait_row(&parent), (wait_ms - 100.0, wait_ms - 100.0));
+    assert_eq!(wait_row(&mixed), (100.0, wait_ms - 100.0));
+    assert_eq!(
+        mixed
+            .phases
+            .iter()
+            .find(|row| row.phase == "cook")
+            .unwrap()
+            .self_ms_total,
+        cook_ms
+    );
+    assert_eq!(total(&mixed), total(&parent));
+}
+
+#[test]
 fn cook_flag_repeats_for_literal_and_templated_arrays() {
     let definition = parse_definition(&json!({
         "schema": "homeboy/workflow/v1",

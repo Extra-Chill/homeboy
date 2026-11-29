@@ -1049,7 +1049,9 @@ fn promote_candidate(
 /// local head PR resolution ignored, or an earlier attempt's recorded Homeboy
 /// candidate on the same base. A retry builds its candidate from the base, so
 /// the earlier candidate a prior promotion left at HEAD is not unrelated work.
-/// Any other movement stays refused by `validate_destination`.
+/// A head the candidate itself advanced is rewound the same way (see
+/// [`candidate_advanced_destination_ref`]). Any other movement stays refused
+/// by `validate_destination`.
 ///
 /// When gate feedback names the superseded head as its baseline, the head
 /// moves back to the base with that candidate's tree kept staged: the shape
@@ -1069,18 +1071,40 @@ fn align_superseded_head(
     let ignored_pr_head = resolution["local_head_ignored"].as_bool() == Some(true)
         && resolution["remote_head"].as_str() == Some(candidate.base_sha.as_str())
         && resolution["local_head"].as_str() == Some(head.as_str());
-    if !ignored_pr_head && !is_superseded_candidate(path, &head, &candidate.base_sha)? {
-        return Ok(None);
-    }
-    validate_candidate_commit(path, candidate)?;
     let run_id = options.source_run_id.as_deref().unwrap_or(&outcome.task_id);
-    // Never discard edits: residue is snapshotted first, and only state that
-    // is exactly a recorded Homeboy candidate is released.
-    let residue = super::residue::release_homeboy_residue(path, run_id, options.dry_run)?;
     let reference = format!(
         "refs/homeboy/superseded/{}",
         homeboy_core::paths::sanitize_path_segment(run_id)
     );
+    if feedback.is_none() && candidate_advanced_destination_ref(path, &head, candidate)? {
+        validate_candidate_commit(path, candidate)?;
+        let mut alignment = json!({"from": head, "to": candidate.base_sha, "ref": reference});
+        if options.dry_run {
+            alignment["dry_run"] = json!(true);
+            return Ok(Some(alignment));
+        }
+        git_output(path, &["update-ref", &reference, &head, ""])?;
+        // Ref-only: the index and working tree already hold the base.
+        git_output(
+            path,
+            &[
+                "update-ref",
+                "-m",
+                "homeboy: rewind destination to candidate base",
+                "HEAD",
+                &candidate.base_sha,
+                &head,
+            ],
+        )?;
+        return Ok(Some(alignment));
+    }
+    if !ignored_pr_head && !is_superseded_candidate(path, &head, &candidate.base_sha)? {
+        return Ok(None);
+    }
+    validate_candidate_commit(path, candidate)?;
+    // Never discard edits: residue is snapshotted first, and only state that
+    // is exactly a recorded Homeboy candidate is released.
+    let residue = super::residue::release_homeboy_residue(path, run_id, options.dry_run)?;
     if options.dry_run {
         let mut alignment =
             json!({"from": head, "to": candidate.base_sha, "ref": reference, "dry_run": true});
@@ -1134,6 +1158,44 @@ fn release_base_residue(
     }
     let run_id = options.source_run_id.as_deref().unwrap_or(&outcome.task_id);
     super::residue::release_homeboy_residue(path, run_id, options.dry_run)
+}
+
+/// The attempt workspace is a linked worktree of the destination repository,
+/// so it shares the destination's branches: an attempt that checks out the
+/// destination branch and commits there (for example merging the default
+/// branch in) advances the destination ref, not just its own workspace. The
+/// destination checkout still holds the base tree, and HEAD names a commit on
+/// the candidate's own history. That movement is the candidate, not
+/// concurrent work; every commit it added stays reachable through the
+/// candidate once the base is restored.
+fn candidate_advanced_destination_ref(
+    path: &Path,
+    head: &str,
+    candidate: &crate::agent_task::AgentTaskCandidate,
+) -> Result<bool> {
+    let on_candidate_history = git_output(
+        path,
+        &["merge-base", "--is-ancestor", &candidate.base_sha, head],
+    )
+    .is_ok()
+        && git_output(
+            path,
+            &[
+                "merge-base",
+                "--is-ancestor",
+                head,
+                &candidate.candidate_sha,
+            ],
+        )
+        .is_ok();
+    Ok(on_candidate_history
+        && git_output(path, &["write-tree"])?
+            == git_output(
+                path,
+                &["rev-parse", &format!("{}^{{tree}}", candidate.base_sha)],
+            )?
+        && git_output(path, &["diff", "--name-only"])?.is_empty()
+        && git_output(path, &["ls-files", "--others", "--exclude-standard"])?.is_empty())
 }
 
 /// An earlier Homeboy candidate on `base`: a recorded candidate ref points at

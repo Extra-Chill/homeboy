@@ -243,6 +243,20 @@ impl RunnerExecWork {
             }
             progress_job.progress(data).map(|_| ())
         });
+        let resource_registration = Arc::new(runner_consumers::JobRegistration(job.job_id()));
+        let started_registration = Arc::clone(&resource_registration);
+        let command_name = plan
+            .command
+            .first()
+            .and_then(|command| Path::new(command).file_name())
+            .map(|name| {
+                name.to_string_lossy()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(96)
+                    .collect::<String>()
+            })
+            .unwrap_or_else(|| "runner job".to_string());
         let started_job = job.clone();
         let started_liveness = Arc::clone(&liveness);
         let child_identity = Arc::new(Mutex::new(None));
@@ -275,6 +289,7 @@ impl RunnerExecWork {
                 .expect("runner exec liveness lock")
                 .record_child(pid, process_group_id, format!("{discriminator:?}"));
             started_job.start_with_reserved_child_identity(pid, process_group_id, discriminator)?;
+            started_registration.started(identity, command_name.clone());
             Ok(())
         });
         let cancel_job = job.clone();
@@ -348,7 +363,17 @@ impl RunnerExecWork {
         } else {
             timer.record_failed("stage.lab.observe.runner.execute", command_elapsed);
         }
-        if let Err(error) = job.progress(json!({ "phase_spans": timer.into_report() })) {
+        let mut report = timer.into_report();
+        report.spans[0].usage = process_output
+            .as_ref()
+            .ok()
+            .and_then(|output| output.metrics.as_ref())
+            .and_then(|metrics| metrics.get("usage"))
+            .and_then(|usage| serde_json::from_value(usage.clone()).ok());
+        if let Some(usage) = &mut report.spans[0].usage {
+            usage.runner_job_id = Some(job.job_id().to_string());
+        }
+        if let Err(error) = job.progress(json!({ "phase_spans": report })) {
             crate::log_status!("observe", "runner timing publication failed: {}", error);
         }
         let _ = watchdog_stop.send(());

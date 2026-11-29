@@ -141,11 +141,11 @@ impl ManagedCargoTarget {
         self.resolution
     }
 
-    /// Commit reusable source timestamps only after a passing gate verified
-    /// that it did not modify the candidate. Interrupted gates leave no stamp.
-    pub fn confirm_gate_tree(&self) -> Result<()> {
+    /// Publish reusable timestamps only if the passing gate left its source
+    /// inputs intact. Interrupted gates leave no confirmed source stamps.
+    pub fn confirm_gate_sources(&self, workspace: &Path) -> Result<()> {
         if let Some(lease) = self._lease.as_ref().filter(|_| self.resolution == "pooled") {
-            gate_pool::confirm_stamp(lease.target_dir())?;
+            gate_pool::confirm(workspace, lease.target_dir())?;
         }
         Ok(())
     }

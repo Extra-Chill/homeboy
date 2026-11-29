@@ -90,6 +90,11 @@ also written *before* their row is inserted by design, so row absence is the
 normal state of a publication that is currently succeeding. Row absence
 therefore proves nothing, and the database is not consulted.
 
+New `runner exec` transfers discard their scratch on completion, timeout, or
+handled cancellation. Old copies under `runner-exec-attach/` are not removed
+by this reaper; inspect and prune them manually when no transfer or promotion
+is using them.
+
 Ownership is instead proven by name shape — both families come from a single
 private constructor whose format no other writer emits — plus a fixed 24-hour
 age floor covering the in-flight window. The floor is not operator-overridable.

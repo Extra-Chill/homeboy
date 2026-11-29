@@ -23,12 +23,19 @@ prologue) skips managed target setup. Mixed and unrecognized commands keep
 managed target handling.
 
 Compiling gates lease reusable targets by repository and Cargo compatibility.
-Each slot has one writer; when both slots are busy, a gate starts with a cold
-private target rather than waiting. Switching candidate trees invalidates
-workspace fingerprints while leaving dependency artifacts available to Cargo.
-Cargo can still invalidate units when build scripts watch absolute paths in an
-older checkout. The pool is subject to the usual shared Cargo target retention
-policy. Provider and other managed builds retain their separate cache policy.
+Each slot has one writer, and a worktree lock prevents two gates from
+normalizing the same source timestamps concurrently. The slot remembers the
+content and mtime of each tracked or non-ignored source file from its last
+confirmed gate. Identical files recover their saved mtimes; edits and reverts
+get a new mtime even if the checkout arrived with older timestamps. Failed,
+interrupted, and source-mutating gates do not confirm their timestamps.
+
+Gates use a cold private target if no slot is safe to reuse, for example when
+its previous checkout still exists and Cargo could read an absolute input path
+from that checkout. Cargo still invalidates units when a watched absolute path
+from a removed checkout no longer resolves, or when build provenance changes.
+The pool follows the usual shared Cargo target retention policy. Provider and
+other managed builds retain their separate cache policy.
 
 `cargo_target.seed` records target preparation on the Cook timeline, including
 for gates dispatched to Lab. Its write-byte field counts artifact bytes copied

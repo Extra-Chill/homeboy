@@ -116,6 +116,7 @@ fn delivery_run_state(
     }
     let state = next.lifecycle().run_state?;
     (state != RunExecutionState::Succeeded
+        || next.published()
         || (CookRunState::of(run).recoverable
             && previous.is_some_and(CookDelivery::is_unverified)
             && run.candidate_adoption.is_none()))

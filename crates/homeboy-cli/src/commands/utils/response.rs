@@ -177,6 +177,24 @@ pub(crate) fn actionable_metadata_value_for_run_ref(
         .unwrap_or(serde_json::Value::Null)
 }
 
+/// Retain the observation reference when a portable review workflow returns an
+/// error instead of its usual report. The review payload lifts this metadata.
+pub(crate) fn attach_portable_review_error_run(
+    mut error: Error,
+    readiness_requested: bool,
+    run_id: Option<&str>,
+    gate: &str,
+) -> Error {
+    if let Some(run_id) = run_id.filter(|_| readiness_requested) {
+        if !error.details.is_object() {
+            error.details = serde_json::json!({"details": error.details});
+        }
+        error.details[ACTIONABLE_METADATA_KEY] =
+            actionable_metadata_value_for_run_ref(run_id, gate, format!("homeboy-{gate}"));
+    }
+    error
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CommandResultRefs {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -203,6 +221,8 @@ pub struct CommandNextAction {
     /// human-facing rendering for existing consumers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub action: Option<ExecutableAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement_delta: Option<serde_json::Value>,
 }
 
 impl CommandNextAction {
@@ -212,6 +232,7 @@ impl CommandNextAction {
             command: command.into(),
             kind: None,
             action: None,
+            placement_delta: None,
         }
     }
 
@@ -226,6 +247,7 @@ impl CommandNextAction {
             command: action.render_command(),
             kind: Some(CommandNextActionKind::Repair),
             action: Some(action),
+            placement_delta: None,
         }
     }
 }

@@ -196,6 +196,19 @@ the other capabilities.
 Arguments after `--` are passed verbatim to the extension's bench runner
 script.
 
+## Rig setting presets
+
+Use `homeboy bench --rig <id> --preset <name>` to apply a named bundle from the
+rig's [`bench_setting_presets`](rig-spec.md#bench-setting-presets). Use `--profile`
+independently to select scenarios. Explicit `--setting` or `--setting-json`
+overrides take precedence over the bundle.
+
+Add `--dry-run` to print the expanded invocation settings as JSON for each
+selected rig, without running rig preparation, checks, or benchmarks. The plan
+includes values expanded from environment variables, so avoid sharing it if
+those values are sensitive. For comparisons, each rig must define the named
+preset and can supply different values.
+
 ## Matrix Fan-Out
 
 For local benchmark scale sweeps, `homeboy bench matrix` is the narrow reusable
