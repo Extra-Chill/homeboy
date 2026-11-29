@@ -30,6 +30,24 @@ pub use dependency_graph::{
     DependencyStackEdgeOutdatedStatus, DependencyStackEdgeStatus, DependencyStackOutdatedStatus,
     DependencyStackPlan, DependencyStackPlanStep, DependencyStackStatus,
 };
+/// Dependency metadata read without invoking package managers or provider scripts.
+#[derive(Debug, Default)]
+pub struct DependencyDeclarations {
+    pub identities: std::collections::BTreeSet<String>,
+    pub packages: Vec<DependencyDeclaration>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DependencyDeclaration {
+    pub package: DependencyPackage,
+    pub manifest: Option<PathBuf>,
+    pub lockfile: Option<PathBuf>,
+}
+
+pub fn dependency_declarations(component: &Component) -> Result<DependencyDeclarations> {
+    provider::static_dependency_snapshot(component, Path::new(&component.local_path))
+}
+
 pub use stack_refresh::{
     release_range_breaking_verdict, stack_refresh, stack_refresh_for_component,
     stack_refresh_nonbreaking_for_component, DependencyStackBreakingVerdict,
