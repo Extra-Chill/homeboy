@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 struct LintRunEvidence {
-    findings: Vec<HomeboyFinding>,
+    findings: Option<Vec<HomeboyFinding>>,
     declared_producers: Vec<homeboy_core::finding::FindingProducerSummary>,
     findings_file: PathBuf,
     producers_file: PathBuf,
@@ -154,8 +154,11 @@ pub fn run_main_lint_workflow(
         progress.start(0)?;
         let output = runner
             .env_if(
-                args.changed_since.is_some(),
-                "HOMEBOY_STRICT_VALIDATION_DEPENDENCIES",
+                args.changed_since.is_some()
+                    || (args.baseline_flags.ratchet
+                        && !args.baseline_flags.baseline
+                        && !args.baseline_flags.ignore_baseline),
+                extension::invoke::STRICT_VALIDATION_DEPENDENCIES_ENV,
                 "1",
             )
             .run()?;
@@ -170,7 +173,7 @@ pub fn run_main_lint_workflow(
         }
         let lint_producers_file = run_dir.step_file(run_dir::files::LINT_PRODUCERS);
         let evidence = vec![LintRunEvidence {
-            findings: lint_baseline::parse_findings_file(&lint_findings_file)?,
+            findings: lint_baseline::read_findings_evidence(&lint_findings_file)?,
             declared_producers: parse_lint_producer_summaries_file(&lint_producers_file)?,
             findings_file: lint_findings_file,
             producers_file: lint_producers_file,
@@ -189,9 +192,15 @@ pub fn run_main_lint_workflow(
         crate::component::ScopeCommand::Lint,
         source_path,
     );
-    for mut evidence in evidence {
-        let had_findings = !evidence.findings.is_empty();
-        scope.filter_findings(source_path, &mut evidence.findings);
+    let mut complete_evidence = !output.timed_out && !evidence.is_empty();
+    for evidence in evidence {
+        let mut findings = evidence.findings.unwrap_or_else(|| {
+            complete_evidence = false;
+            Vec::new()
+        });
+        let had_findings = !findings.is_empty();
+        complete_evidence &= evidence.success || (evidence.exit_code == 1 && had_findings);
+        scope.filter_findings(source_path, &mut findings);
         let declared_producers_empty = evidence.declared_producers.is_empty();
         let scoped_run = evidence
             .changed_files
@@ -202,7 +211,7 @@ pub fn run_main_lint_workflow(
                 changed_files: changed_files.clone(),
             });
         let route_findings = filter_findings_to_scoped_files(
-            evidence.findings,
+            findings,
             scoped_run.as_ref().map(std::slice::from_ref),
         );
         let route_findings = filter_lint_findings(route_findings, &args);
@@ -255,6 +264,8 @@ pub fn run_main_lint_workflow(
             None,
         )?;
         checks_run_dir.finish(checks.success);
+        // Self-check suites stop at the first failure; later commands were not measured.
+        complete_evidence &= checks.success;
         let count = usize::from(!checks.success);
         if let Some(command) = checks.failed_command {
             lint_findings.push(
@@ -307,6 +318,9 @@ pub fn run_main_lint_workflow(
         && !args.baseline_flags.baseline
         && !args.baseline_flags.ignore_baseline
     {
+        if args.baseline_flags.ratchet {
+            eprintln!("[lint] --changed-since compares against the Git base and does not ratchet the stored baseline");
+        }
         match process_changed_since_baseline(
             component,
             source_path,
@@ -324,7 +338,17 @@ pub fn run_main_lint_workflow(
             }
         }
     } else {
-        process_baseline(source_path, &args, &lint_findings, baseline_context)?
+        complete_evidence &= producer_summaries.iter().all(|producer| {
+            producer.status == "passed"
+                || (producer.status == "failed" && producer.finding_count > 0)
+        });
+        process_baseline(
+            source_path,
+            &args,
+            &lint_findings,
+            baseline_context,
+            complete_evidence,
+        )?
     };
 
     let invalid_baseline = baseline_exit_override == Some(2);
@@ -522,7 +546,7 @@ fn run_scoped_lint_runs(
             return Err(missing_findings_evidence_error(&findings_file));
         }
         let producers_file = active_run_dir.step_file(run_dir::files::LINT_PRODUCERS);
-        let parsed_findings = lint_baseline::parse_findings_file(&findings_file);
+        let parsed_findings = lint_baseline::read_findings_evidence(&findings_file);
         let declared_producers = parse_lint_producer_summaries_file(&producers_file);
         let (parsed_findings, declared_producers) = match (parsed_findings, declared_producers) {
             (Ok(findings), Ok(producers)) => (findings, producers),
@@ -709,6 +733,7 @@ fn process_baseline(
     args: &LintRunWorkflowArgs,
     lint_findings: &[HomeboyFinding],
     mut provenance: lint_baseline::LintBaselineProvenance,
+    complete_evidence: bool,
 ) -> homeboy_core::Result<(
     Option<lint_baseline::BaselineComparison>,
     Option<i32>,
@@ -748,6 +773,20 @@ fn process_baseline(
                     "[lint] Drift reduced: {} finding(s) resolved since baseline",
                     comparison.resolved_fingerprints.len()
                 );
+                if args.baseline_flags.ratchet {
+                    if provenance.supports_ratchet() && args.ci_env.is_empty() && complete_evidence
+                    {
+                        let saved = lint_baseline::save_baseline_for_scope(
+                            source_path,
+                            &args.component_id,
+                            lint_findings,
+                            &provenance,
+                        )?;
+                        eprintln!("[lint] Baseline ratcheted at {}", saved.display());
+                    } else {
+                        eprintln!("[lint] Baseline unchanged: ratcheting requires a complete, unfiltered full-scope lint run");
+                    }
+                }
                 baseline_exit_override = Some(0);
             } else {
                 eprintln!("[lint] No change from baseline");

@@ -64,8 +64,7 @@ pub trait Fingerprintable {
 /// Semantics:
 /// - `baseline`: persist current state as the new baseline.
 /// - `ignore_baseline`: skip baseline comparison for this run.
-/// - `ratchet`: auto-update the baseline when the current run improves on it.
-///   Lint has no ratchet semantics today and simply leaves this `false`.
+/// - `ratchet`: auto-update the baseline when the current run safely improves on it.
 ///
 /// All default to `false`. Commands enforce mutual exclusivity at the CLI
 /// layer when it matters (`--baseline` vs `--ignore-baseline`).

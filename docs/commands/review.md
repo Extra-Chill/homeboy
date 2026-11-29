@@ -140,6 +140,23 @@ Runs the lint workflow. Common flags: `--summary`, `--file`, `--glob`,
 `--changed-only`, `--changed-since`, `--ci-job`, `--category`, `--fix`,
 `--force`, `--json-summary`, and baseline flags.
 
+Use `homeboy review lint <component> --baseline` to record the current lint
+findings. A complete `homeboy review lint <component> --ratchet` run can then
+shrink the matching saved baseline in `homeboy.json`, but only if at least one
+known fingerprint disappears and no new fingerprint is found. A matching
+baseline must already exist for the same lint population, including its producer
+set. Incomplete measurements (for example, missing structured findings or a
+skipped producer) do not write a baseline. Ratchet invocations run locally so
+any update lands in the source checkout.
+
+File, glob, changed-file, and finding-filtered runs do not write with
+`--ratchet`. CI-job and ad hoc settings or extension overrides are also
+comparison-only in ratchet mode. In particular, `--changed-since` compares
+against the Git base, not against the full saved population; it never removes
+out-of-scope fingerprints. To persist an improvement found by a scoped run,
+rerun without the scope or overrides. `--ignore-baseline` disables comparison
+and ratcheting; `--baseline` explicitly records the current run instead.
+
 ### `review test`
 
 Runs the test workflow. Common flags: `--skip-lint`, `--coverage`,

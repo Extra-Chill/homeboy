@@ -886,6 +886,23 @@ fn cook_dispatch_stages_runner_identity_without_starting_handoff_lease() {
 }
 
 #[test]
+fn review_lint_ratchet_is_controller_local() {
+    for args in [
+        vec!["homeboy", "review", "lint", "--ratchet"],
+        vec!["homeboy", "review", "--ratchet", "lint"],
+        vec!["homeboy", "review", "--ratchet"],
+    ] {
+        let mut cli = Cli::parse_from(&args);
+        let Commands::Review(review) = &mut cli.command else {
+            unreachable!("expected review command");
+        };
+        review.project_effective_child_args().unwrap();
+        let command = lab_offload_command(&cli.command).unwrap().unwrap();
+        assert!(!command.is_portable(), "{args:?}");
+    }
+}
+
+#[test]
 fn review_quality_subcommands_resolve_specific_lab_labels_and_portability() {
     for (args, expected_label, portable_with_parity) in [
         (vec!["homeboy", "review", "lint"], "review lint", true),
@@ -908,11 +925,6 @@ fn review_quality_subcommands_resolve_specific_lab_labels_and_portability() {
         // Mutation flags stay portable so the runner can capture a patch.
         (
             vec!["homeboy", "review", "lint", "--fix"],
-            "review lint",
-            true,
-        ),
-        (
-            vec!["homeboy", "review", "lint", "--ratchet"],
             "review lint",
             true,
         ),
