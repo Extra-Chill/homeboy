@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.508.5] - 2026-11-29
+
+### Fixed
+- read heredoc bodies in Cook gates as data, not shell words
+
 ## [0.508.4] - 2026-11-29
 
 ### Fixed
