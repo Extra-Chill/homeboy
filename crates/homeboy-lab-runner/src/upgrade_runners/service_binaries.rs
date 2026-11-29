@@ -115,8 +115,8 @@ fn attach_recovery(runner_id: &str, homeboy_path: &str, entry: &mut RunnerServic
 /// Host units on this runner host that do not run `target_version`, as
 /// pending service restarts. The unit belongs to the controller's runner
 /// convergence (see the module docs), so the command that converges it is
-/// the controller's `homeboy upgrade`, which repoints it and re-adopts
-/// running jobs (#18550).
+/// an explicit `homeboy upgrade --upgrade-runner` on a controller, which
+/// repoints it and re-adopts running jobs (#18550).
 pub(crate) fn host_service_pending_restart(
     observations: &[ServiceUnitObservation],
     target_version: &str,
@@ -126,7 +126,7 @@ pub(crate) fn host_service_pending_restart(
         .filter(RunnerServiceBinaryEntry::blocks_convergence)
         .map(|entry| homeboy_upgrade::upgrade::ServiceRestartEntry {
             service_id: entry.unit,
-            restart_command: "homeboy upgrade".to_string(),
+            restart_command: "homeboy upgrade --upgrade-runner <runner-id>".to_string(),
             restarted: false,
             detail: Some(format!(
                 "{}; this runner service is owned by its controller: run the command on the controller",
@@ -140,22 +140,50 @@ fn shell_arg(value: &str) -> String {
     homeboy_core::error::posix_quote_arg(value)
 }
 
-fn host_unit<'a>(
-    entries: &'a mut [RunnerServiceBinaryEntry],
-) -> Option<&'a mut RunnerServiceBinaryEntry> {
-    entries.first_mut()
+/// A dormant unit can be normal before a refresh, but afterwards we need
+/// evidence that the same unit is active and running the target.
+fn verify_refreshed_unit(
+    previous: &RunnerServiceBinaryEntry,
+    refreshed: &mut Vec<RunnerServiceBinaryEntry>,
+    note: Option<String>,
+) {
+    let Some(unit) = refreshed.iter_mut().find(|unit| unit.unit == previous.unit) else {
+        let mut missing = previous.clone();
+        missing.binary_version = None;
+        missing.running_version = None;
+        missing.active_state = None;
+        missing.status = "unknown".to_string();
+        missing.reason = Some("unit was not found after refresh-homeboy".to_string());
+        refreshed.insert(0, missing);
+        return;
+    };
+    if unit.status == "current"
+        && unit.active_state.as_deref() == Some("active")
+        && unit.running_version.as_deref() == Some(unit.target_version.as_str())
+    {
+        unit.status = "refreshed".to_string();
+        unit.reason = note;
+    } else {
+        let reason = unit.reason.take().unwrap_or_else(|| {
+            "unit did not report an active daemon running the target version".to_string()
+        });
+        if !unit.blocks_convergence() {
+            unit.status = "pending".to_string();
+        }
+        unit.reason = Some(format!("refresh-homeboy completed but {reason}"));
+    }
 }
 
-/// Observe the runner's service units after convergence, refresh the
-/// stale host unit through the idle-gated handoff when the runner is
-/// service-managed, and fold a stale host unit into the entry so it is never
-/// reported converged.
+/// Observe the runner's service units after convergence and refresh a stale
+/// service-managed host unit through the handoff.
 pub(crate) fn converge_runner_service_binaries(
     runner: &Runner,
     mut entry: RunnerUpgradeEntry,
     observe: &mut impl FnMut(&str) -> Result<Vec<ServiceUnitObservation>>,
     refresh: &mut impl FnMut(&Runner, &str) -> ServiceRefreshOutcome,
 ) -> RunnerUpgradeEntry {
+    // Failed binary convergence has no verified target. Do not select an
+    // old binary or rotate a daemon as a fallback for that failure.
     let Some(target) = entry.new_version.clone() else {
         return entry;
     };
@@ -191,7 +219,7 @@ pub(crate) fn converge_runner_service_binaries(
             return entry;
         }
     };
-    if service_managed && host_unit(&mut services).is_none() {
+    if service_managed && services.is_empty() {
         services.push(RunnerServiceBinaryEntry {
             unit: crate::connection::runner_service_unit_name(),
             binary: String::new(),
@@ -205,41 +233,27 @@ pub(crate) fn converge_runner_service_binaries(
         });
     }
 
-    let host_stale = host_unit(&mut services)
-        .is_some_and(|unit| unit.status == "stale" && !unit.binary.is_empty());
-    if service_managed && host_stale {
+    if let Some(unit) = services
+        .first_mut()
+        .filter(|unit| service_managed && unit.status == "stale" && !unit.binary.is_empty())
+    {
         match refresh(runner, &entry.homeboy_path) {
             ServiceRefreshOutcome::Refreshed(note) => match observe_and_classify(&mut *observe) {
                 Ok(mut refreshed) => {
-                    if let Some(unit) = host_unit(&mut refreshed) {
-                        if unit.status == "current" {
-                            unit.status = "refreshed".to_string();
-                            unit.reason = note;
-                        } else {
-                            let reason = unit.reason.take().unwrap_or_default();
-                            unit.reason = Some(format!(
-                                "refresh-homeboy completed but the unit is still {}: {reason}",
-                                unit.status
-                            ));
-                        }
-                    }
+                    verify_refreshed_unit(unit, &mut refreshed, note);
                     services = refreshed;
                 }
                 Err(error) => {
-                    if let Some(unit) = host_unit(&mut services) {
-                        unit.status = "unknown".to_string();
-                        unit.reason = Some(format!(
-                            "unit was refreshed but could not be re-observed: {}",
-                            error.message
-                        ));
-                    }
+                    unit.status = "unknown".to_string();
+                    unit.reason = Some(format!(
+                        "unit was refreshed but could not be re-observed: {}",
+                        error.message
+                    ));
                 }
             },
             ServiceRefreshOutcome::Failed(reason) => {
-                if let Some(unit) = host_unit(&mut services) {
-                    let stale = unit.reason.take().unwrap_or_default();
-                    unit.reason = Some(format!("{stale}; refresh failed: {reason}"));
-                }
+                let stale = unit.reason.take().unwrap_or_default();
+                unit.reason = Some(format!("{stale}; refresh failed: {reason}"));
             }
         }
     }
@@ -304,19 +318,17 @@ pub(crate) fn refresh_runner_service(runner: &Runner, homeboy_path: &str) -> Ser
         dry_run: false,
     };
     match crate::refresh_homeboy_binary(options) {
-        Ok((output, 0)) if output.failure.is_none() => ServiceRefreshOutcome::Refreshed(
-            output
-                .readiness
-                .and_then(|readiness| readiness.admission_paused),
-        ),
-        Ok((output, exit_code)) => ServiceRefreshOutcome::Failed(format!(
-            "refresh-homeboy exited {exit_code}: {}",
-            output
-                .failure
-                .map(|failure| format!("{failure:?}"))
-                .unwrap_or_else(|| "no failure detail".to_string())
-        )),
-        Err(error) => ServiceRefreshOutcome::Failed(error.message),
+        Ok((output, exit_code)) => {
+            match crate::homeboy_refresh::verify_daemon_refresh(&output, exit_code) {
+                Ok(()) => ServiceRefreshOutcome::Refreshed(
+                    output
+                        .readiness
+                        .and_then(|readiness| readiness.admission_paused),
+                ),
+                Err(detail) => ServiceRefreshOutcome::Failed(detail),
+            }
+        }
+        Err(error) => ServiceRefreshOutcome::Failed(error.attributed_message()),
     }
 }
 
@@ -461,7 +473,10 @@ mod tests {
         let pending = host_service_pending_restart(&[unit(HOST_UNIT, "0.481.0")], "0.482.7");
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].service_id, HOST_UNIT);
-        assert_eq!(pending[0].restart_command, "homeboy upgrade");
+        assert_eq!(
+            pending[0].restart_command,
+            "homeboy upgrade --upgrade-runner <runner-id>"
+        );
         let detail = pending[0].detail.as_deref().unwrap();
         assert!(
             detail.contains("0.481.0") && detail.contains("controller"),
@@ -577,6 +592,43 @@ mod tests {
     }
 
     #[test]
+    fn handoff_requires_the_same_unit_to_be_active_and_running_the_target() {
+        let mut inactive = unit(HOST_UNIT, "0.417.15");
+        inactive.active_state = Some("inactive".to_string());
+        inactive.running_version = None;
+        let mut link_only = unit(HOST_UNIT, "0.417.15");
+        link_only.running_version = None;
+        for (after, expected) in [
+            (vec![], "unit was not found"),
+            (
+                vec![unit("other.service", "0.417.15")],
+                "unit was not found",
+            ),
+            (vec![inactive], "unit is inactive"),
+            (vec![link_only], "did not report an active daemon"),
+        ] {
+            let mut observations = [vec![unit(HOST_UNIT, "0.417.14")], after].into_iter();
+            let (updated, skipped) = converge_service_binaries_for_entries_with(
+                &[runner(true)],
+                vec![converged_entry("homeboy-lab", "0.417.15")],
+                Vec::new(),
+                &mut |_| Ok(observations.next().expect("observed at most twice")),
+                &mut |_, _| ServiceRefreshOutcome::Refreshed(None),
+            );
+            assert!(updated.is_empty(), "{updated:?}");
+            let [entry] = skipped.as_slice() else {
+                panic!("expected one failed runner: {skipped:?}");
+            };
+            assert!(!entry.success);
+            assert_eq!(entry.exit_code, 1);
+            assert!(entry.detail.contains(expected), "{entry:?}");
+            assert_eq!(entry.service_binaries[0].unit, HOST_UNIT);
+            assert!(entry.service_binaries[0].blocks_convergence());
+            assert!(!entry.recovery_commands.is_empty());
+        }
+    }
+
+    #[test]
     fn service_managed_runner_without_its_unit_is_not_converged() {
         let entry = converge_runner_service_binaries(
             &runner(true),
@@ -614,6 +666,32 @@ mod tests {
         assert!(updated.is_empty());
         assert_eq!(skipped.len(), 1);
         assert!(!skipped[0].success);
+    }
+
+    #[test]
+    fn failed_binary_convergence_does_not_touch_the_shared_service() {
+        let runner = runner(true);
+        let failure = runner_upgrade_failure_entry(
+            &runner.id,
+            "/old/homeboy".to_string(),
+            Some("0.417.14".to_string()),
+            1,
+            "Could not detect installation method".to_string(),
+        );
+        let (updated, skipped) = converge_service_binaries_for_entries_with(
+            &[runner],
+            Vec::new(),
+            vec![failure],
+            &mut |_| panic!("failed binary convergence must bypass service inventory"),
+            &mut never_refresh,
+        );
+        assert!(updated.is_empty());
+        let [entry] = skipped.as_slice() else {
+            panic!("expected one failed runner: {skipped:?}");
+        };
+        assert!(!entry.success);
+        assert_eq!(entry.exit_code, 1);
+        assert_eq!(entry.detail, "Could not detect installation method");
     }
 
     /// #15733 defect 3: `--check` with runner selection reports the selected

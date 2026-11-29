@@ -440,26 +440,42 @@ pub(crate) fn install_controller_release_with(
         Ok(refreshed) => refreshed,
         Err(error) => return ControllerReleaseInstall::Failed(error.attributed_message()),
     };
-    if exit_code == 0 && output.daemon_refreshed {
-        return ControllerReleaseInstall::Installed {
-            path_binaries: output.path_binaries.clone(),
-            identity: output
-                .identity
-                .as_ref()
-                .and_then(|identity| identity.get("data").unwrap_or(identity).get("display"))
-                .and_then(Value::as_str)
-                .map(str::to_string),
-        };
+    if let Err(detail) = verify_daemon_refresh(&output, exit_code) {
+        return ControllerReleaseInstall::Failed(detail);
     }
-    let detail = output
-        .failure
-        .and_then(|failure| {
-            failure.verification.or_else(|| {
-                Some(failure.stderr.trim().to_string()).filter(|stderr| !stderr.is_empty())
+    ControllerReleaseInstall::Installed {
+        path_binaries: output.path_binaries,
+        identity: output
+            .identity
+            .as_ref()
+            .and_then(|identity| identity.get("data").unwrap_or(identity).get("display"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    }
+}
+
+/// A refresh command completing is not evidence that its daemon refreshed.
+pub(crate) fn verify_daemon_refresh(
+    output: &HomeboyBinaryRefreshOutput,
+    exit_code: i32,
+) -> std::result::Result<(), String> {
+    if let Some(failure) = &output.failure {
+        return Err(failure
+            .verification
+            .clone()
+            .or_else(|| {
+                let stderr = failure.stderr.trim();
+                (!stderr.is_empty()).then(|| stderr.to_string())
             })
-        })
-        .unwrap_or_else(|| format!("runner refresh-homeboy exited {exit_code}"));
-    ControllerReleaseInstall::Failed(detail)
+            .unwrap_or_else(|| format!("runner refresh-homeboy reported failure: {failure:?}")));
+    }
+    if exit_code != 0 {
+        return Err(format!("runner refresh-homeboy exited {exit_code}"));
+    }
+    if !output.daemon_refreshed {
+        return Err("runner refresh-homeboy did not verify a daemon refresh".to_string());
+    }
+    Ok(())
 }
 
 fn new_refresh_output(
@@ -887,8 +903,9 @@ fn refresh_homeboy_binary_inner_in_roots(
         })
         .transpose()
         .map_err(|error| error.message);
-    let daemon_refreshed = daemon_identity_verification.is_ok();
-    if !daemon_refreshed {
+    // A non-zero transport exit skips the identity probe (`Ok(None)`),
+    // which is not evidence that the daemon refreshed.
+    if !matches!(daemon_identity_verification, Ok(Some(()))) {
         let reconnect_exit_code = if connect_exit_code == 0 {
             1
         } else {
@@ -946,8 +963,6 @@ fn refresh_homeboy_binary_inner_in_roots(
             // The readiness probe can discover that the newly connected
             // transport vanished. Never certify a transient connect as a
             // successful reconnect when its postcondition is disconnected.
-            // This arm returns `daemon_refreshed: false` directly, so it
-            // does not reassign the local first.
             let transport_exit_code = reconnect_transport_exit_code(
                 super::connection::status(&plan.runner_id)
                     .map(|status| status.is_connected())
@@ -996,9 +1011,7 @@ fn refresh_homeboy_binary_inner_in_roots(
     let converged = readiness
         .as_ref()
         .is_none_or(|readiness| readiness.state == HomeboyRefreshReadinessState::Ready);
-    if daemon_refreshed {
-        clear_refresh_partial_state(&plan.runner_id)?;
-    }
+    clear_refresh_partial_state(&plan.runner_id)?;
     let followup_commands = readiness
         .as_ref()
         .and_then(|readiness| readiness.continuation.clone())
@@ -1019,7 +1032,7 @@ fn refresh_homeboy_binary_inner_in_roots(
     Ok((
         HomeboyBinaryRefreshOutput {
             phase_summary,
-            daemon_refreshed,
+            daemon_refreshed: true,
             reconnect_required: readiness
                 .as_ref()
                 .is_some_and(|readiness| refresh_requires_reconnect(&plan.runner_id, readiness)),
