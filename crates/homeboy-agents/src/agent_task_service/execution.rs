@@ -3544,21 +3544,25 @@ mod tests {
     }
 
     #[test]
-    fn validate_plan_rejects_unsupported_plan_schema_with_structured_failure() {
+    fn validate_plan_reports_structured_input_failures() {
         let workspace = tempfile::tempdir().expect("workspace");
-        let mut plan = one_task_plan("schema-plan", workspace.path());
-        plan.schema = "homeboy/agent-task-plan/v999".to_string();
+        let plan = one_task_plan("invalid-plan", workspace.path());
+        let mut unknown_schema = plan.clone();
+        unknown_schema.schema = "homeboy/agent-task-plan/v999".to_string();
+        let mut duplicate_task = plan;
+        duplicate_task.tasks.push(duplicate_task.tasks[0].clone());
 
-        let report = validate_plan_spec(&serde_json::to_string(&plan).expect("plan JSON"));
-
-        assert!(!report.valid);
-        assert_eq!(report.plan_id.as_deref(), Some("schema-plan"));
-        assert_eq!(report.failures.len(), 1);
-        assert_eq!(
-            report.failures[0].kind,
-            AgentTaskPlanValidationKind::InvalidInput
-        );
-        assert_eq!(report.failures[0].code, "validation.invalid_argument");
+        for (plan, message) in [(unknown_schema, "schema"), (duplicate_task, "unique")] {
+            let report = validate_plan_spec(&serde_json::to_string(&plan).expect("plan JSON"));
+            assert!(!report.valid, "{message}");
+            assert_eq!(report.plan_id.as_deref(), Some("invalid-plan"));
+            let [failure] = report.failures.as_slice() else {
+                panic!("expected one validation failure for {message}");
+            };
+            assert_eq!(failure.kind, AgentTaskPlanValidationKind::InvalidInput);
+            assert_eq!(failure.code, "validation.invalid_argument");
+            assert!(failure.reason.contains(message), "{}", failure.reason);
+        }
     }
 
     #[test]
@@ -3612,17 +3616,6 @@ mod tests {
             plan.clone().canonicalize().homeboy_plan,
             "the portable plan projection is rebuilt with the override"
         );
-    }
-
-    #[test]
-    fn validate_plan_structure_rejects_duplicate_tasks() {
-        let workspace = tempfile::tempdir().expect("workspace");
-        let mut duplicate = one_task_plan("duplicate-plan", workspace.path());
-        duplicate.tasks.push(duplicate.tasks[0].clone());
-        assert!(validate_plan_structure(&duplicate)
-            .expect_err("duplicate task")
-            .message
-            .contains("unique"));
     }
 
     #[test]
