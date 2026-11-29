@@ -115,8 +115,8 @@ fn attach_recovery(runner_id: &str, homeboy_path: &str, entry: &mut RunnerServic
 /// Host units on this runner host that do not run `target_version`, as
 /// pending service restarts. The unit belongs to the controller's runner
 /// convergence (see the module docs), so the command that converges it is
-/// the controller's `homeboy upgrade`, which repoints it and re-adopts
-/// running jobs (#18550).
+/// an explicit `homeboy upgrade --upgrade-runner` on a controller, which
+/// repoints it and re-adopts running jobs (#18550).
 pub(crate) fn host_service_pending_restart(
     observations: &[ServiceUnitObservation],
     target_version: &str,
@@ -126,7 +126,7 @@ pub(crate) fn host_service_pending_restart(
         .filter(RunnerServiceBinaryEntry::blocks_convergence)
         .map(|entry| homeboy_upgrade::upgrade::ServiceRestartEntry {
             service_id: entry.unit,
-            restart_command: "homeboy upgrade".to_string(),
+            restart_command: "homeboy upgrade --upgrade-runner <runner-id>".to_string(),
             restarted: false,
             detail: Some(format!(
                 "{}; this runner service is owned by its controller: run the command on the controller",
@@ -156,6 +156,8 @@ pub(crate) fn converge_runner_service_binaries(
     observe: &mut impl FnMut(&str) -> Result<Vec<ServiceUnitObservation>>,
     refresh: &mut impl FnMut(&Runner, &str) -> ServiceRefreshOutcome,
 ) -> RunnerUpgradeEntry {
+    // Failed binary convergence has no verified target. Do not select an
+    // old binary or rotate a daemon as a fallback for that failure.
     let Some(target) = entry.new_version.clone() else {
         return entry;
     };
@@ -461,7 +463,10 @@ mod tests {
         let pending = host_service_pending_restart(&[unit(HOST_UNIT, "0.481.0")], "0.482.7");
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].service_id, HOST_UNIT);
-        assert_eq!(pending[0].restart_command, "homeboy upgrade");
+        assert_eq!(
+            pending[0].restart_command,
+            "homeboy upgrade --upgrade-runner <runner-id>"
+        );
         let detail = pending[0].detail.as_deref().unwrap();
         assert!(
             detail.contains("0.481.0") && detail.contains("controller"),
@@ -614,6 +619,32 @@ mod tests {
         assert!(updated.is_empty());
         assert_eq!(skipped.len(), 1);
         assert!(!skipped[0].success);
+    }
+
+    #[test]
+    fn failed_binary_convergence_does_not_touch_the_shared_service() {
+        let runner = runner(true);
+        let failure = runner_upgrade_failure_entry(
+            &runner.id,
+            "/old/homeboy".to_string(),
+            Some("0.417.14".to_string()),
+            1,
+            "Could not detect installation method".to_string(),
+        );
+        let (updated, skipped) = converge_service_binaries_for_entries_with(
+            &[runner],
+            Vec::new(),
+            vec![failure],
+            &mut |_| panic!("failed binary convergence must bypass service inventory"),
+            &mut never_refresh,
+        );
+        assert!(updated.is_empty());
+        let [entry] = skipped.as_slice() else {
+            panic!("expected one failed runner: {skipped:?}");
+        };
+        assert!(!entry.success);
+        assert_eq!(entry.exit_code, 1);
+        assert_eq!(entry.detail, "Could not detect installation method");
     }
 
     /// #15733 defect 3: `--check` with runner selection reports the selected

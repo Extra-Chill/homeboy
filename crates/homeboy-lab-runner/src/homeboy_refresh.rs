@@ -440,7 +440,7 @@ pub(crate) fn install_controller_release_with(
         Ok(refreshed) => refreshed,
         Err(error) => return ControllerReleaseInstall::Failed(error.attributed_message()),
     };
-    if exit_code == 0 && output.daemon_refreshed {
+    if exit_code == 0 && output.daemon_refreshed && output.failure.is_none() {
         return ControllerReleaseInstall::Installed {
             path_binaries: output.path_binaries.clone(),
             identity: output
@@ -887,8 +887,9 @@ fn refresh_homeboy_binary_inner_in_roots(
         })
         .transpose()
         .map_err(|error| error.message);
-    let daemon_refreshed = daemon_identity_verification.is_ok();
-    if !daemon_refreshed {
+    // A non-zero transport exit skips the identity probe (`Ok(None)`),
+    // which is not evidence that the daemon refreshed.
+    if !matches!(daemon_identity_verification, Ok(Some(()))) {
         let reconnect_exit_code = if connect_exit_code == 0 {
             1
         } else {
@@ -946,8 +947,6 @@ fn refresh_homeboy_binary_inner_in_roots(
             // The readiness probe can discover that the newly connected
             // transport vanished. Never certify a transient connect as a
             // successful reconnect when its postcondition is disconnected.
-            // This arm returns `daemon_refreshed: false` directly, so it
-            // does not reassign the local first.
             let transport_exit_code = reconnect_transport_exit_code(
                 super::connection::status(&plan.runner_id)
                     .map(|status| status.is_connected())
@@ -996,9 +995,7 @@ fn refresh_homeboy_binary_inner_in_roots(
     let converged = readiness
         .as_ref()
         .is_none_or(|readiness| readiness.state == HomeboyRefreshReadinessState::Ready);
-    if daemon_refreshed {
-        clear_refresh_partial_state(&plan.runner_id)?;
-    }
+    clear_refresh_partial_state(&plan.runner_id)?;
     let followup_commands = readiness
         .as_ref()
         .and_then(|readiness| readiness.continuation.clone())
@@ -1019,7 +1016,7 @@ fn refresh_homeboy_binary_inner_in_roots(
     Ok((
         HomeboyBinaryRefreshOutput {
             phase_summary,
-            daemon_refreshed,
+            daemon_refreshed: true,
             reconnect_required: readiness
                 .as_ref()
                 .is_some_and(|readiness| refresh_requires_reconnect(&plan.runner_id, readiness)),

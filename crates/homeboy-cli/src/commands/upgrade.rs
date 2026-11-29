@@ -19,7 +19,7 @@ pub struct UpgradeArgs {
     #[arg(long)]
     pub skip_extensions: bool,
 
-    /// Skip configured runner upgrades after the local upgrade
+    /// Upgrade only the controller (the default unless --upgrade-runner is supplied)
     #[arg(long)]
     pub skip_runners: bool,
 
@@ -107,7 +107,6 @@ pub fn run(args: UpgradeArgs) -> CmdResult<Value> {
         args.force,
         method_override,
         args.skip_extensions,
-        args.skip_runners,
         args.no_restart_services,
         args.runner_only,
         &args.runners,

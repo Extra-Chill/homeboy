@@ -12,7 +12,7 @@ Upgrades Homeboy to the latest version. The command auto-detects the installatio
 
 When a controller upgrade finds multiple distinct executable `homeboy` binaries on `PATH`, it warns on stderr and names the first match and the paths it shadows. The warning does not change which controller is selected for upgrade or the exit status. Use the intended binary's full path or adjust `PATH` order.
 
-By default, after a successful local upgrade, Homeboy also converges configured SSH runners on the installed controller release. This keeps lab runners from drifting behind the local CLI.
+By default, `homeboy upgrade` upgrades the controller and refreshes its extensions without preflighting, downloading releases for, or restarting configured runners. Use `--upgrade-runner <runner-id>` to opt in for each runner. A service-managed runner can share its daemon with other controllers; an explicitly targeted upgrade can restart that shared service.
 
 ### GitHub authentication
 
@@ -47,7 +47,9 @@ Only a `converged` or `already_current` binary continues to:
 
 - sync every parent extension that has portable source metadata (`source_url` plus `source_revision`) to the runner, isolating failures per extension;
 - report a stale connected runner daemon (`stale_daemon`) whose session version does not match the target;
-- reconcile the runner-service unit binaries (`service_binaries`), restarting this controller's stale unit through the in-place `refresh-homeboy` handoff.
+- reconcile the runner-service unit binaries (`service_binaries`), restarting a stale runner service through the in-place `refresh-homeboy` handoff.
+
+If runner binary convergence fails, there is no follow-up service restart. A failure after a restart (for example, if reconnect fails) is still reported as failed convergence. A selected runner that does not converge makes the command exit nonzero even if `upgraded: true` records a successful controller replacement.
 
 Controller upgrades install the verified binary, stop the resident daemon by
 its exact lease, and start the installed binary in the same state directory.
@@ -62,7 +64,7 @@ binaries unchanged.
 - `--check`: Check for updates without installing. Returns version information without making changes.
 - `--force`: Force upgrade even if already at the latest version; does not cancel active work.
 - `--skip-extensions`: Skip automatic extension updates.
-- `--skip-runners`: Upgrade the controller only; cannot be combined with `--upgrade-runner`.
+- `--skip-runners`: Explicitly request the default controller-only scope; cannot be combined with `--upgrade-runner`.
 - `--upgrade-runner`: Select configured runners to converge with the controller upgrade. Repeat to target multiple runners.
 - `--runner-only`: With `--upgrade-runner`, preserve the controller and refresh only the selected runners. The response explicitly reports this partial scope and the exact controller-plus-runner convergence command.
 - `--method`: Override install method detection (`homebrew|source|binary`).
@@ -133,16 +135,10 @@ Pin a specific published release (infers a binary install):
 homeboy upgrade --version v0.332.0
 ```
 
-Upgrade only a specific runner after the local upgrade:
+Upgrade the controller and converge an explicitly selected runner:
 
 ```sh
 homeboy upgrade --upgrade-runner lab
-```
-
-Upgrade locally without touching configured runners:
-
-```sh
-homeboy upgrade --skip-runners
 ```
 
 ## JSON output
@@ -191,7 +187,8 @@ restarted daemon. No separate refresh command is needed.
 - `install_method`: Installation method used for upgrade
 - `previous_version`: Version before upgrade
 - `new_version`: Version after upgrade (may be null)
-- `upgraded`: Boolean indicating if upgrade was performed
+- `upgraded`: Whether the controller binary was upgraded, independent of runner success
+- `runner_convergence`: `skipped` when no runner convergence was requested; otherwise reports the convergence disposition
 - `partial`: Present and true when a selected runner did not converge with the controller
 - `message`: Human-readable status message
 - `restart_required`: Boolean indicating if a restart is needed (true only for source installs)
@@ -205,7 +202,7 @@ Runner upgrade entries include the configured `homeboy_path`, observed configure
 
 ## Exit code
 
-- `0`: Completed upgrade with selected targets converged and runner admission restored.
+- `0`: Completed upgrade; any selected runners converged and restored admission.
 - Non-zero: Schema-change refusal, preflight failure, partial upgrade, failed component, interrupted operation, pending service restart, or admission-readiness failure.
 
 ## Notes

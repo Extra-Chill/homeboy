@@ -58,8 +58,8 @@ impl InstallMethod {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunnerConvergenceDisposition {
-    /// Runner convergence was explicitly skipped (e.g. `--skip-runners`); no
-    /// runner state was collected or claimed.
+    /// Runner convergence was not requested or could not run. No selected
+    /// runner was reported converged.
     Skipped,
     /// No runners are configured, so there was nothing to converge.
     NoRunnersConfigured,
@@ -193,6 +193,7 @@ pub struct UpgradeResult {
     /// is a Git worktree.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_revision: Option<String>,
+    /// Whether the controller binary was upgraded, not the overall outcome.
     pub upgraded: bool,
     /// Machine-readable outcome for controller and runner ordering semantics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
