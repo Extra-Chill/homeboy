@@ -69,6 +69,10 @@ pub struct ControlPlaneError {
     pub class: ControlPlaneErrorClass,
     pub retryable: bool,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<serde_json::Value>,
 }
 
 impl ControlPlaneError {
@@ -77,6 +81,8 @@ impl ControlPlaneError {
             class: ControlPlaneErrorClass::NotFound,
             retryable: false,
             message: message.into(),
+            code: None,
+            details: None,
         }
     }
 
@@ -85,6 +91,8 @@ impl ControlPlaneError {
             class: ControlPlaneErrorClass::InvalidArgument,
             retryable: false,
             message: message.into(),
+            code: None,
+            details: None,
         }
     }
 
@@ -93,6 +101,8 @@ impl ControlPlaneError {
             class: ControlPlaneErrorClass::Unavailable,
             retryable: true,
             message: message.into(),
+            code: None,
+            details: None,
         }
     }
 
@@ -101,6 +111,8 @@ impl ControlPlaneError {
             class: ControlPlaneErrorClass::CursorExpired,
             retryable: false,
             message: message.into(),
+            code: None,
+            details: None,
         }
     }
 

@@ -2056,6 +2056,7 @@ fn finish_performed_step(
                 "code": code,
                 "message": error.message,
                 "details": error.details,
+                "retryable": error.retryable,
             }));
             (report, 1)
         }
@@ -2341,7 +2342,9 @@ fn record_recovery_progress(
     // nor is a client that was signalled or outlived its admission bound
     // before its gates ran (#18042).
     if report.failure.as_ref().is_some_and(|failure| {
-        failure["code"] == STORE_BUSY_CODE || failure["details"]["foreground_wait"].is_object()
+        failure["code"] == STORE_BUSY_CODE
+            || failure["retryable"] == true
+            || failure["details"]["foreground_wait"].is_object()
     }) {
         return;
     }

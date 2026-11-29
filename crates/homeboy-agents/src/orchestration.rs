@@ -661,13 +661,24 @@ fn run_boundary_error_to_homeboy(
     field: &'static str,
     subject: Option<&str>,
 ) -> homeboy_core::Error {
+    if let Some(code) = error
+        .code
+        .as_deref()
+        .and_then(homeboy_core::ErrorCode::from_str)
+    {
+        return homeboy_core::Error::new(code, error.message, error.details.unwrap_or(Value::Null))
+            .with_retryable(error.retryable);
+    }
     match error.class {
         ControlPlaneErrorClass::NotFound
         | ControlPlaneErrorClass::InvalidArgument
         | ControlPlaneErrorClass::CursorExpired => {
             homeboy_core::Error::validation_invalid_argument(
                 field,
-                error.message,
+                error
+                    .message
+                    .strip_prefix(&format!("Invalid argument '{field}': "))
+                    .unwrap_or(&error.message),
                 subject.map(str::to_string),
                 None,
             )
@@ -1992,9 +2003,7 @@ impl OrchestrationService<LifecycleStoreLookup> {
             action_name(request.action),
             request.idempotency_key
         );
-        if request.action == ControlPlaneAction::Cancel
-            && action_unavailability(&record, request.action, false).is_none()
-        {
+        if request.action == ControlPlaneAction::Cancel {
             // When the caller targets the Cook ID, the mission fence stops its
             // loop from admitting another attempt. Write it before the terminal check:
             // a candidate-recoverable attempt is terminal, yet its Cook loop is
@@ -2012,7 +2021,7 @@ impl OrchestrationService<LifecycleStoreLookup> {
             .map_err(map_lifecycle_error)?;
         }
         let (outcome, resource, result, message) = if let Some(reason) =
-            action_unavailability(&record, request.action, fenced)
+            action_unavailability(&record, request.action, fenced).map_err(map_lifecycle_error)?
         {
             (
                 ControlPlaneActionOutcome::Failed,
@@ -2351,7 +2360,15 @@ impl OrchestrationService<LifecycleStoreLookup> {
                         Err(error) => (
                             ControlPlaneActionOutcome::Failed,
                             project_in_store(&self.lookup.store, &record)?,
-                            ControlPlaneActionPayload::empty(),
+                            ControlPlaneActionPayload {
+                                schema: CONTROL_PLANE_RETRY_RESULT_SCHEMA.to_string(),
+                                data: serde_json::json!({"failure": {
+                                    "code": error.code.as_str(),
+                                    "message": redacted_bounded(&error.attributed_message(), MESSAGE_BOUND),
+                                    "details": homeboy_core::redaction::redact_json(&error.details),
+                                    "retryable": error.retryable,
+                                }}),
+                            },
                             Some(redacted_bounded(&error.attributed_message(), MESSAGE_BOUND)),
                         ),
                     }
@@ -2630,7 +2647,7 @@ fn agent_task_admission_fence(
             &crate::agent_task_lifecycle::snapshot_from_run(run)?,
             action,
             fenced,
-        ),
+        )?,
         None => Some("canonical control-plane resource not found".to_string()),
     };
     Ok(ControlPlaneActionFence {
@@ -2675,15 +2692,18 @@ fn action_unavailability(
     record: &AgentTaskRunRecord,
     action: ControlPlaneAction,
     fenced: bool,
-) -> Option<String> {
+) -> homeboy_core::Result<Option<String>> {
     // These actions have explicit idempotent terminal dispositions below.
     if matches!(
         action,
         ControlPlaneAction::Recover | ControlPlaneAction::Cancel | ControlPlaneAction::Reconcile
     ) {
-        return None;
+        return Ok(None);
     }
-    eligibility_unavailability(record, action, fenced)
+    if action == ControlPlaneAction::Retry && !fenced {
+        return crate::agent_task_lifecycle::retry_action_unavailability(record);
+    }
+    Ok(eligibility_unavailability(record, action, fenced))
 }
 
 /// The lifecycle eligibility verdict for `action`: fenced missions refuse every
@@ -3659,6 +3679,12 @@ const fn action_name(action: ControlPlaneAction) -> &'static str {
 }
 
 fn map_lifecycle_error(error: homeboy_core::Error) -> ControlPlaneError {
+    if error.retryable == Some(true) {
+        let mut mapped = ControlPlaneError::unavailable(error.attributed_message());
+        mapped.code = Some(error.code.as_str().to_string());
+        mapped.details = Some(homeboy_core::redaction::redact_json(&error.details));
+        return mapped;
+    }
     if error.code == homeboy_core::ErrorCode::ValidationInvalidArgument {
         ControlPlaneError::invalid_argument(error.attributed_message())
     } else {

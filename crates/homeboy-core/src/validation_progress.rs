@@ -448,7 +448,10 @@ mod tests {
 
     #[test]
     fn command_artifacts_retain_a_bounded_tail() {
-        let run_dir = RunDir::create().expect("run dir");
+        // A fixed directory keeps this test independent of the process-wide
+        // HOME that concurrently running isolated-home tests swap.
+        let dir = tempfile::tempdir().expect("test directory");
+        let run_dir = RunDir::from_existing(dir.path().to_path_buf()).expect("run dir");
         let marker = "failing::test_name";
         let contents = format!("{}\n{marker}", "x".repeat(COMMAND_ARTIFACT_MAX_BYTES));
 
@@ -466,7 +469,8 @@ mod tests {
 
     #[test]
     fn command_artifacts_redact_secret_values_before_persistence() {
-        let run_dir = RunDir::create().expect("run dir");
+        let dir = tempfile::tempdir().expect("test directory");
+        let run_dir = RunDir::from_existing(dir.path().to_path_buf()).expect("run dir");
         let secrets = "TOKEN=top-secret\nAuthorization: Bearer bearer-secret\nconnecting to postgres://app:database-secret@db.example.test/app";
 
         let artifact = write_command_artifact(&run_dir, 0, "stderr", secrets)
