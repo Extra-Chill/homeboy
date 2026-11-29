@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use homeboy_core::component::Component;
 use homeboy_core::error::Error;
 use homeboy_core::project::Project;
-use homeboy_engine_primitives::phase_timing::PhaseTimer;
+use homeboy_engine_primitives::phase_timing::PhaseTimingReport;
 
 use super::super::binding::bind_project_payloads;
 use super::super::execution::{prepare_component_deploy, PreparedComponentDeploy};
@@ -115,10 +115,9 @@ pub(super) fn prepare_component_deployments_with_payloads(
             component.local_path = source_path;
         }
         let effective_config = config.clone();
-        let mut timer = PhaseTimer::new();
         let is_artifact_deploy =
             !component.deploy_config().is_git_deploy() && !component.is_file_component();
-        let effective_config = if is_artifact_deploy
+        let (effective_config, build_timing, build_ran) = if is_artifact_deploy
             && !config.skip_build
             && config.prepared_artifact.is_none()
             && !release_artifacts.contains_key(&component.id)
@@ -131,20 +130,20 @@ pub(super) fn prepare_component_deployments_with_payloads(
                 ComponentPayloadPreparationRequest::new(&component, &preparation_config);
             request.config.exact_ref_materialized =
                 config.requested_ref_for(&component.id).is_some();
-            let subject = phase_clock::component_subject(&component.id);
-            match phase_clock::time(&mut timer, &subject, "build", || {
-                artifacts
-                    .payloads
-                    .prepare(request, &mut artifacts.release_artifacts)
-            }) {
+            match artifacts
+                .payloads
+                .prepare(request, &mut artifacts.release_artifacts)
+            {
                 Ok(payload) => {
                     binding_payloads.insert(component.id.clone(), payload.artifact.clone());
-                    let payload_build_ran = payload.build_ran;
+                    if let Some(span) = &payload.build_timing {
+                        phase_clock::log_span(&phase_clock::component_subject(&component.id), span);
+                    }
                     let mut prepared = effective_config;
                     prepared.prepared_artifact = Some(payload.artifact.clone());
                     prepared.skip_build = true;
                     prepared.requested_ref = None;
-                    (prepared, payload_build_ran)
+                    (prepared, payload.build_timing.clone(), payload.build_ran)
                 }
                 Err(error) => {
                     let mut failure = ComponentDeployResult::failed(
@@ -162,12 +161,12 @@ pub(super) fn prepare_component_deployments_with_payloads(
                 }
             }
         } else {
-            (effective_config, false)
+            (effective_config, None, false)
         };
 
         match prepare_component_deploy(
             &component,
-            &effective_config.0,
+            &effective_config,
             base_path,
             project,
             local_versions.get(&component.id).cloned(),
@@ -175,16 +174,17 @@ pub(super) fn prepare_component_deployments_with_payloads(
             release_artifacts.get(&component.id).cloned(),
         ) {
             Ok(mut prepared) => {
-                if effective_config.1 {
+                if build_ran {
                     record_payload_preparation_build(&mut prepared.build_provenance);
                 }
-                prepared
-                    .phase_timings
-                    .spans
-                    .splice(0..0, timer.into_report().spans);
+                if let Some(span) = build_timing {
+                    prepared.phase_timings.spans.insert(0, span);
+                }
                 prepared_deployments.push(prepared);
             }
-            Err(result) => failures.push(result),
+            Err(result) => failures.push(result.with_phase_timings(PhaseTimingReport {
+                spans: build_timing.into_iter().collect(),
+            })),
         }
     }
 
