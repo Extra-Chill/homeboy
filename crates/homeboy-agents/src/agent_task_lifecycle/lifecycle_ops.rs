@@ -891,8 +891,10 @@ pub fn require_detached_cook_handoff_fence_open_in_store(
 ) -> Result<()> {
     let cook_id = sanitize_run_id(cook_id);
     match lifecycle_store.read_record(&cook_id) {
+        // After materialization the Cook index's mission fence governs.
         Ok(record)
             if record.detached_handoff().is_some()
+                && record.detached_admission() != Some(&DetachedAdmission::Materialized)
                 && record.state() == RunExecutionState::Cancelled =>
         {
             Err(Error::validation_invalid_argument(
