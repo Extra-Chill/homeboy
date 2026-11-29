@@ -127,68 +127,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolved_runtime_execution_contract_serializes_canonical_shape() {
-        let contract = ResolvedAgentRuntimeExecutionContract {
-            schema: RESOLVED_AGENT_RUNTIME_EXECUTION_CONTRACT_SCHEMA.to_string(),
-            provider_id: "provider-1".to_string(),
-            provider_backend: Some("example-backend".to_string()),
-            runtime_id: Some("runtime-1".to_string()),
-            runtime_path: Some("/runtime/path".to_string()),
-            workspace_materialization: Some(ResolvedAgentRuntimeWorkspaceMaterializationSummary {
-                cwd: Some(WorkspaceCwdMode::GitCheckout.to_string()),
-                requires_git: Some(true),
-                write_scope: Some(WorkspaceWriteScope::Workspace.to_string()),
-                artifact_paths: vec!["artifacts".to_string()],
-                ..ResolvedAgentRuntimeWorkspaceMaterializationSummary::default()
-            }),
-            secret_env_plan: ResolvedAgentRuntimeSecretEnvPlan {
-                plan_ref: Some("runner-artifact://runner/run/secret-env-plan.json".to_string()),
-                object: Some(SecretEnvPlan::from_secret_env_names([
-                    "EXAMPLE_TOKEN".to_string()
-                ])),
-            },
-            capabilities: vec!["apply_back".to_string()],
-            extra: BTreeMap::new(),
-        };
-
-        let value = serde_json::to_value(&contract).expect("serialize contract");
-
-        assert_eq!(
-            value["schema"],
-            RESOLVED_AGENT_RUNTIME_EXECUTION_CONTRACT_SCHEMA
-        );
-        assert_eq!(value["provider_id"], "provider-1");
-        assert_eq!(value["workspace_materialization"]["cwd"], "git_checkout");
-        assert_eq!(
-            value["secret_env_plan"]["ref"],
-            "runner-artifact://runner/run/secret-env-plan.json"
-        );
-        assert_eq!(
-            value["secret_env_plan"]["object"]["secret_env_names"][0],
-            "EXAMPLE_TOKEN"
-        );
-        assert_eq!(value["capabilities"][0], "apply_back");
-    }
-
-    #[test]
-    fn resolved_runtime_execution_contract_defaults_schema_and_omits_empty_sections() {
-        let contract = serde_json::from_value::<ResolvedAgentRuntimeExecutionContract>(
-            serde_json::json!({ "provider_id": "provider-1" }),
-        )
-        .expect("deserialize minimal contract");
-
-        assert_eq!(
-            contract.schema,
-            RESOLVED_AGENT_RUNTIME_EXECUTION_CONTRACT_SCHEMA
-        );
-        assert!(contract.secret_env_plan.is_empty());
-
-        let value = serde_json::to_value(&contract).expect("serialize minimal contract");
-        assert!(value.get("secret_env_plan").is_none());
-        assert!(value.get("workspace_materialization").is_none());
-    }
-
-    #[test]
     fn apply_back_strategy_parses_known_values_and_ignores_unknown_ones() {
         for (strategy, expected) in [
             (

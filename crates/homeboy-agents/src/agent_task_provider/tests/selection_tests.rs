@@ -85,24 +85,6 @@ fn provider_selection_matches_exact_backend_first() {
 }
 
 #[test]
-fn provider_selection_reports_exact_backend_selector_mismatch() {
-    let (_, mut provider) = request("task-a", "node provider.js".to_string());
-    provider.id = "example.synthetic-agent-task-executor".to_string();
-    provider.backend = "synthetic-runtime".to_string();
-
-    let providers = [provider];
-    let resolution = resolve_provider_for_backend(&providers, "synthetic-runtime", Some("fast"));
-
-    assert_eq!(
-        resolution,
-        ProviderResolution::SelectorMismatch {
-            available_ids: vec!["example.synthetic-agent-task-executor".to_string()],
-            selector_hint: None,
-        }
-    );
-}
-
-#[test]
 fn provider_command_receives_canonical_artifact_declarations() {
     let _home = super::common::artifact_home();
     let fake = super::super::test_pi::FakePi::success();

@@ -38,33 +38,16 @@ mod retry_failure_tests {
     }
 
     #[test]
-    fn retries_failed_tasks_until_success() {
-        let executor = RetryOnceExecutor::default();
-        let attempts = Arc::clone(&executor.attempts);
-        let scheduler = AgentTaskScheduler::new(Arc::new(executor));
-        let mut plan = plan_with_tasks(1);
-        plan.options.execution_budget.max_provider_executions = 2;
-        plan.options.execution_budget.max_same_provider_retries = 1;
-
-        let aggregate = scheduler.run(plan);
-
-        assert_eq!(aggregate.status(), RunExecutionState::Succeeded);
-        assert_eq!(aggregate.totals.succeeded, 1);
-        assert_eq!(attempts.load(Ordering::SeqCst), 2);
-        assert!(aggregate.events.iter().any(|event| {
-            event.task_id == "task-1"
-                && event.state == ControlPlaneState::Queued
-                && event.attempt == 2
-        }));
-    }
-
-    /// The default unbounded execution budget never retries on its own; an
-    /// explicit retry policy does.
-    #[test]
-    fn default_unbounded_budget_retries_only_under_a_retry_policy() {
-        for (max_attempts, expected_status, expected_attempts) in [
-            (None, RunExecutionState::Failed, 1),
-            (Some(2), RunExecutionState::Succeeded, 2),
+    fn retry_policy_or_budget_can_enable_retry_after_failure() {
+        for (max_attempts, budget, expected_status, expected_attempts) in [
+            (None, None, RunExecutionState::Failed, 1),
+            (Some(2), None, RunExecutionState::Succeeded, 2),
+            (
+                None,
+                Some(AgentTaskExecutionBudget::new(2, 1, 0)),
+                RunExecutionState::Succeeded,
+                2,
+            ),
         ] {
             let executor = RetryOnceExecutor::default();
             let attempts = Arc::clone(&executor.attempts);
@@ -74,13 +57,21 @@ mod retry_failure_tests {
                 plan.options.retry.max_attempts = max_attempts;
             }
 
+            if let Some(budget) = budget {
+                plan.options.execution_budget = budget;
+            }
+
             let aggregate = scheduler.run(plan);
 
             assert_eq!(aggregate.status(), expected_status, "{max_attempts:?}");
+            assert_eq!(attempts.load(Ordering::SeqCst), expected_attempts);
             assert_eq!(
-                attempts.load(Ordering::SeqCst),
-                expected_attempts,
-                "{max_attempts:?}"
+                aggregate.events.iter().any(|event| {
+                    event.task_id == "task-1"
+                        && event.state == ControlPlaneState::Queued
+                        && event.attempt == 2
+                }),
+                expected_attempts == 2
             );
         }
     }

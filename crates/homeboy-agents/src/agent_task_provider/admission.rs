@@ -177,18 +177,22 @@ mod tests {
     }
 
     #[test]
-    fn plan_serializes_hashes_and_revalidates_catalog_drift() {
+    fn revalidating_a_durable_plan_tracks_catalog_changes() {
         let request = AgentTaskProviderAdmissionRequest {
             backend: "alpha".to_string(),
             selector: Some("alpha.a".to_string()),
             model: Some("model".to_string()),
         };
-        let plan =
-            AgentTaskProviderAdmissionPlan::compile(request, &[provider("alpha.a", "alpha")]);
-        let encoded = serde_json::to_string(&plan).expect("serialize");
+        let planned = AgentTaskProviderAdmissionPlan::compile_unobserved(request);
+        let catalog = [provider("alpha.a", "alpha")];
+        let ready = planned.revalidate(&catalog);
+        assert!(ready.is_ready());
+        assert_ne!(planned.hash, ready.hash);
+
+        let encoded = serde_json::to_string(&ready).expect("serialize");
         let decoded: AgentTaskProviderAdmissionPlan =
             serde_json::from_str(&encoded).expect("deserialize");
-        assert_eq!(plan.hash, decoded.hash);
+        assert_eq!(decoded, ready.revalidate(&catalog));
         let drifted = decoded.revalidate(&[provider("alpha.b", "alpha")]);
         assert_ne!(decoded.hash, drifted.hash);
         assert!(!drifted.is_ready());
@@ -218,20 +222,6 @@ mod tests {
             &[provider("alpha.a", "alpha")],
         );
         assert!(!mismatch.is_ready());
-    }
-
-    #[test]
-    fn ready_catalog_is_deterministically_revalidated() {
-        let request = AgentTaskProviderAdmissionRequest {
-            backend: "alpha".to_string(),
-            selector: Some("alpha.a".to_string()),
-            model: Some("model-a".to_string()),
-        };
-        let planned = AgentTaskProviderAdmissionPlan::compile_unobserved(request);
-        let ready = planned.revalidate(&[provider("alpha.a", "alpha")]);
-        assert!(ready.is_ready());
-        assert_eq!(ready, ready.revalidate(&[provider("alpha.a", "alpha")]));
-        assert_ne!(planned.hash, ready.hash);
     }
 
     #[test]
