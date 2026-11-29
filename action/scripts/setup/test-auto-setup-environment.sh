@@ -29,6 +29,10 @@ git -C "${tmp}/seed" push -q origin main
 cat > "${tmp}/bin/homeboy" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
+printf '%s\n' "$*" >> "${HOMEBOY_CALL_LOG}"
+if [ "$1 $2" = 'component setup' ]; then
+  exit 0
+fi
 [ "$*" = 'extension setup wordpress' ]
 git clone -q "${WP_CODEBOX_TEST_SOURCE}" "${WP_CODEBOX_TEST_CHECKOUT}"
 git -C "${WP_CODEBOX_TEST_CHECKOUT}" checkout -q "${HOMEBOY_WP_CODEBOX_REF:-main}"
@@ -39,7 +43,20 @@ printf 'ref=%s\nhead=%s\nprovenance=%s\n' \
 STUB
 chmod +x "${tmp}/bin/homeboy"
 
+mkdir -p "${tmp}/component"
+# Package-manager binaries that must never be invoked by the action itself:
+# dependency policy belongs to core and the extensions.
+for tool in composer npm pnpm yarn; do
+  printf '#!/usr/bin/env bash\necho "FAIL: action invoked %s directly" >&2\nexit 99\n' "${tool}" > "${tmp}/bin/${tool}"
+  chmod +x "${tmp}/bin/${tool}"
+done
+printf '{"name":"demo"}\n' > "${tmp}/component/package.json"
+printf '{"name":"demo/demo"}\n' > "${tmp}/component/composer.json"
+
 PATH="${tmp}/bin:${PATH}" \
+  HOMEBOY_CALL_LOG="${tmp}/calls.log" \
+  COMPONENT_DIR="${tmp}/component" \
+  PORTABLE_NODE=24 \
   PORTABLE_EXTENSION=wordpress \
   WP_CODEBOX_SOURCE_SHA="${pinned_sha}" \
   WP_CODEBOX_TEST_SOURCE="${tmp}/remote" \
@@ -52,6 +69,13 @@ grep -Fxq "head=${pinned_sha}" "${tmp}/setup.log"
 grep -Fxq "provenance=${pinned_sha}" "${tmp}/setup.log"
 if grep -Fq "${moving_sha}" "${tmp}/setup.log"; then
   echo 'FAIL: setup retry checked out the advanced moving ref' >&2
+  exit 1
+fi
+
+expected_calls="$(printf 'extension setup wordpress\ncomponent setup --path %s' "${tmp}/component")"
+if [ "$(cat "${tmp}/calls.log")" != "${expected_calls}" ]; then
+  printf 'FAIL: auto-setup must delegate dependency setup to core\nexpected:\n%s\nactual:\n%s\n' \
+    "${expected_calls}" "$(cat "${tmp}/calls.log")" >&2
   exit 1
 fi
 

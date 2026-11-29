@@ -46,7 +46,7 @@ provisioning_key() {
   fi
 
   # The action path distinguishes action revisions; homeboy.json decides
-  # which extensions install-for-component installs.
+  # which extensions get installed.
   printf '%s\naction=%s\nconfig=%s\nrunner=%s-%s\n' \
     "${PROVISIONING_INPUTS:-}" "${GITHUB_ACTION_PATH:-}" "${config_digest}" \
     "$(uname -s)" "$(uname -m)" | sha256sum | cut -d' ' -f1
