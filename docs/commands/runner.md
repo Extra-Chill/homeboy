@@ -448,10 +448,11 @@ For each declared dependency, `homeboy runner workspace sync`:
 - resolves a sibling checkout, registered component, or deterministic clone;
 - rejects dirty, stale, divergent, missing-upstream, or ambiguous Git state;
 - runs the dependency install/build lifecycle in a prepared copy;
-- materializes the prepared dependency beside the primary runner workspace; and
-The JSON output includes `validation_dependencies`, with each dependency's
-`id`, `role`, controller `local_path`, runner `remote_path`, and
-`evidence_path`. The `evidence_path` points into the dependency's sibling
+- materializes the prepared dependency beside the primary runner workspace.
+
+The `--full` JSON output includes `validation_dependencies`, with each
+dependency's `id`, `role`, controller `local_path`, and runner `remote_path`.
+Source evidence is stored in the dependency's sibling
 `<remote_path>-homeboy-state/lab-source-evidence.json`; dependency lifecycle
 records land in the artifact store under
 `<artifact-root>/dependency-lifecycle/<run-id>/`. Bench, trace, eval, and provider layers can consume that
@@ -1136,13 +1137,27 @@ homeboy runner workspace sync <runner-id> --path <local-worktree> --mode git
 
 `workspace sync` materializes a controller-side worktree under the runner's configured `workspace_root` so runner execution can run against an explicit remote path while Git operations and canonical edits stay local.
 
+The default response reports the runner, sync mode, source identity and dirty
+state, transfer counts, remote path, and opaque workspace and prepared-lease
+references. Run the emitted `next_command` to confirm the remote working
+directory, or replace its `pwd` with your workload. `workspace_ref` also works
+with `runner exec --workspace-ref`.
+
+Use `--full` to get the previous complete JSON payload, including the exclude
+inventory, materialization plan, transfer details, lifecycle record, and
+validation dependencies. In the default view, `files_transferred` and
+`bytes_transferred` report the snapshot transfer for the whole sync, including
+validation dependencies and excluding reused content. The file count counts
+unique missing blobs, not all files in the assembled tree. Counts are `null`
+when the sync does not measure them (for example, a runner-side Git fetch).
+
 Modes:
 
 - `snapshot` installs the current local tree, including dirty edits, from a content manifest and missing SHA-256 blobs streamed directly from the controller. Use this for private or proxy-dependent sources because the runner does not need repository access.
 - `snapshot-git` uses the same content transfer and installs Git metadata without a throwaway checkout. Sources without Git receive a synthetic baseline.
 - `git` requires a clean local tree, then clones or refreshes `remote.origin.url` on the runner and checks out local `HEAD` detached. Use this only when the runner is allowed to fetch the remote directly.
 
-Snapshot stages use two runner calls: `plan` checks identity/capacity and reports missing blobs; `commit` verifies blobs and assembled trees before atomic installation. `snapshot_identity` is the portable content digest. Transfer stats report stage-wide, cross-root deduplicated `missing_blobs`, `missing_bytes`, `total_blobs`, and `total_bytes` on each root's output. No controller source staging tree is created; changed bytes or file metadata during streaming refuse the snapshot.
+Snapshot stages use two runner calls: `plan` checks identity/capacity and reports missing blobs; `commit` verifies blobs and assembled trees before atomic installation. `snapshot_identity` is the portable content digest. The full transfer stats report stage-wide, cross-root deduplicated `missing_blobs`, `missing_bytes`, `total_blobs`, and `total_bytes` on each root's output. No controller source staging tree is created; changed bytes or file metadata during streaming refuse the snapshot.
 
 The runner keeps verified blobs in `workspace_root/.homeboy-blobs`, independent of mutable execution views. Corrupt blobs are requested again by the next plan. Workspace prune applies blob retention too: seven days since last use and a 10 GiB cap, evicting oldest mtimes first. Interrupted commits can be replayed with the same lease.
 
@@ -1159,7 +1174,6 @@ Safety rules:
 - Snapshot sync excludes dependency directories, build outputs, caches, `.git`, and common secret file patterns such as `.env*`, `*.pem`, and `*.key`.
 - Runner policy can add project-specific generated-state patterns with `snapshot_excludes`; configured patterns are merged with the default snapshot safety excludes and affect snapshot hashing, stats, and materialization.
 - Git sync refuses to overwrite an existing dirty runner-side checkout by default. Use `--allow-dirty-lab-workspace` only for noisy investigation where discarding runner-side changes is intentional; Lab metadata records that override.
-- Output includes `local_path`, `remote_path`, `sync_mode`, `snapshot_identity`, and snapshot `files` / `bytes` when available.
 - The runner workspace is execution-only; this command does not push branches, commit, or make the runner authoritative for source changes.
 
 ### `workspace prune`

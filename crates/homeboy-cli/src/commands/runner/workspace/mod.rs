@@ -12,13 +12,19 @@ use homeboy::runner::runners::{
 
 use super::CmdResult;
 
+mod sync_output;
+
+use sync_output::WorkspaceSyncSummary;
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum RunnerWorkspaceOutput {
     Materialization(serde_json::Value),
     List(Box<RunnerWorkspaceListOutput>),
     Snapshots(Box<RunnerWorkspaceSnapshotsOutput>),
-    Sync(Box<RunnerWorkspaceSyncOutput>),
+    Sync(Box<WorkspaceSyncSummary>),
+    #[serde(rename = "sync")]
+    SyncFull(Box<RunnerWorkspaceSyncOutput>),
     Update(Box<RunnerWorkspaceUpdateOutput>),
     Pull(Box<RunnerWorkspacePullOutput>),
     Apply(Box<RunnerWorkspaceApplyOutput>),
@@ -93,6 +99,10 @@ pub(super) enum RunnerWorkspaceCommand {
         /// Permit git sync to overwrite a dirty runner-side workspace.
         #[arg(long)]
         allow_dirty_lab_workspace: bool,
+
+        /// Return the complete materialization details instead of the compact result.
+        #[arg(long)]
+        full: bool,
     },
     /// Apply a source delta to a prepared workspace selected by its snapshot lease
     Update {
@@ -250,8 +260,9 @@ pub(super) fn run(command: RunnerWorkspaceCommand) -> CmdResult<RunnerWorkspaceO
             path,
             mode,
             allow_dirty_lab_workspace,
+            full,
         } => sync(&runner_id, path, mode, allow_dirty_lab_workspace)
-            .map(|(output, exit_code)| (RunnerWorkspaceOutput::Sync(Box::new(output)), exit_code)),
+            .map(|(output, exit_code)| (sync_output::project(output, full), exit_code)),
         RunnerWorkspaceCommand::Update {
             runner_id,
             path,
