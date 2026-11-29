@@ -17,13 +17,10 @@ set -euo pipefail
 #
 #     Access to an undefined property WP_Agent_Execution_Principal::$acting_user_id.
 #
-# Scoped lint reports only the requested file, but discovery still covers the
-# whole tree, so the bogus findings surface on any PR that touches the file.
-# See Extra-Chill/data-machine#3474 and #3452.
-#
-# The fixture below mirrors that: a Composer-autoloaded class with a real
-# property, a smoke harness declaring an empty stand-in of the same class, and
-# production code reading the property. It must analyse clean.
+# Scoped lint reports only requested files, but symbol discovery can still
+# cover the whole tree. A support fixture under a nested tests directory can
+# similarly shadow a WordPress function in a mixed release range (#11255).
+# The fixture exercises both kinds of shadowing.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PHPSTAN_RUNNER="${ROOT_DIR}/scripts/lint/phpstan-runner.sh"
@@ -38,7 +35,8 @@ SIDECAR_WRITER_HELPER="${TMP_ROOT}/sidecar-writer.sh"
 
 mkdir -p \
     "${COMPONENT_DIR}/inc" \
-    "${COMPONENT_DIR}/tests" \
+    "${COMPONENT_DIR}/tests/Support" \
+    "${COMPONENT_DIR}/inc/tests/Support" \
     "${COMPONENT_DIR}/vendor/acme/principal/src" \
     "${COMPONENT_DIR}/vendor/composer" \
     "$CONFIG_TMPDIR"
@@ -95,6 +93,7 @@ JSON
 # Production code using the real members.
 cat > "${COMPONENT_DIR}/inc/actor.php" <<'PHP'
 <?php
+namespace Fixture;
 
 function fixture_actor_user_id( \Acme\Principal\Fixture_Principal $principal ): int {
     return $principal->acting_user_id;
@@ -102,6 +101,11 @@ function fixture_actor_user_id( \Acme\Principal\Fixture_Principal $principal ): 
 
 function fixture_actor_label( \Acme\Principal\Fixture_Principal $principal ): string {
     return $principal->describe();
+}
+
+function fixture_register_hook( mixed $value ): void {
+    add_action( 'init', static function (): void {} );
+    is_wp_error( $value );
 }
 PHP
 
@@ -116,6 +120,20 @@ namespace Acme\Principal {
 namespace {
     echo "smoke\n";
 }
+PHP
+
+# Booking-style test helpers are not necessarily named *Test.php or *-smoke.php.
+cat > "${COMPONENT_DIR}/tests/Support/BookingTestHarness.php" <<'PHP'
+<?php
+namespace Fixture;
+
+function add_action(): void {}
+PHP
+cat > "${COMPONENT_DIR}/inc/tests/Support/Fixture.php" <<'PHP'
+<?php
+namespace Fixture;
+
+function is_wp_error(): bool { return false; }
 PHP
 
 ( cd "$COMPONENT_DIR" && composer dump-autoload --no-interaction --quiet ) || {
@@ -149,8 +167,8 @@ assert_clean() {
     local label="$1"
     local exit_code="$2"
 
-    if grep -Eq 'Fixture_Principal::\$acting_user_id|Fixture_Principal::describe\(\)|Fixture_Principal does not have a constructor' "$OUTPUT_FILE"; then
-        echo "FAIL (${label}): a smoke-harness stand-in shadowed the autoloaded class" >&2
+    if grep -Eq 'Fixture_Principal::\$acting_user_id|Fixture_Principal::describe\(\)|Fixture_Principal does not have a constructor|(add_action|is_wp_error) invoked with' "$OUTPUT_FILE"; then
+        echo "FAIL (${label}): a test stand-in shadowed a runtime declaration" >&2
         cat "$OUTPUT_FILE" >&2
         exit 1
     fi
@@ -162,15 +180,22 @@ assert_clean() {
     fi
 }
 
-# Full-component analysis.
+# A component may configure its whole tree for symbol discovery (e.g. for
+# WordPress classes loaded via require_once rather than Composer).
+printf '%s\n' 'parameters:' '    scanDirectories:' '        - .' > "${COMPONENT_DIR}/phpstan.neon"
+
+# Release ranges can include both production code and the updated test helper.
+exit_code=0
+run_runner env HOMEBOY_PHP_VERSION=8.3 HOMEBOY_LINT_GLOB='{inc/actor.php,tests/Support/BookingTestHarness.php,inc/tests/Support/Fixture.php}' || exit_code=$?
+assert_clean "release range" "$exit_code"
+grep -Fq 'analyzing 1 PHP file(s) from requested scope' "$OUTPUT_FILE"
+
+exit_code=0
+run_runner env HOMEBOY_LINT_FILE="inc/actor.php" || exit_code=$?
+assert_clean "single file" "$exit_code"
+
 exit_code=0
 run_runner env || exit_code=$?
 assert_clean "full" "$exit_code"
 
-# Changed-file scoped analysis: only the production file is reported, but
-# discovery must still exclude the harness declaration.
-exit_code=0
-run_runner env HOMEBOY_LINT_FILE="inc/actor.php" || exit_code=$?
-assert_clean "scoped" "$exit_code"
-
-echo "PASS: smoke-harness class stand-ins do not shadow autoloaded classes"
+echo "PASS: test harnesses do not shadow production declarations"

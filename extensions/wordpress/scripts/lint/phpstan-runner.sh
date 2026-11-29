@@ -36,27 +36,7 @@ if [ "${HOMEBOY_DEBUG:-}" = "1" ]; then
     echo "HOMEBOY_PHPSTAN_LEVEL=${HOMEBOY_PHPSTAN_LEVEL:-NOT_SET}"
 fi
 
-wordpress_lint_role_for_path() {
-    local rel_path="$1"
-
-    case "$rel_path" in
-        scoper.inc.php|scoper.php|*.scoper.inc.php)
-            printf '%s\n' 'scoper_config'
-            ;;
-        tools/*|bin/*)
-            printf '%s\n' 'tooling'
-            ;;
-        tests/*-smoke.php|tests/smoke-*.php|*/smoke-*.php|*/*-smoke.php)
-            printf '%s\n' 'smoke_harness'
-            ;;
-        tests/*Test.php|tests/*TestCase.php|*/tests/*Test.php|*/tests/*TestCase.php)
-            printf '%s\n' 'phpunit_test'
-            ;;
-        *)
-            printf '%s\n' 'production'
-            ;;
-    esac
-}
+source "${SCRIPT_DIR}/lint-roles.sh"
 
 run_scoped_syntax_check() {
     local rel_path="$1"
@@ -117,18 +97,14 @@ fi
 
 WORDPRESS_LINT_ROLE="${HOMEBOY_WORDPRESS_LINT_ROLE:-production}"
 if [ "$WORDPRESS_LINT_ROLE" = "production" ] && [ -n "${HOMEBOY_LINT_FILE:-}" ]; then
-    WORDPRESS_LINT_ROLE=$(wordpress_lint_role_for_path "$HOMEBOY_LINT_FILE")
+    WORDPRESS_LINT_ROLE=$(wordpress_lint_role_for_path "$(wordpress_lint_relpath "$HOMEBOY_LINT_FILE")")
 fi
 export HOMEBOY_WORDPRESS_LINT_ROLE="$WORDPRESS_LINT_ROLE"
 
-case "$WORDPRESS_LINT_ROLE" in
-    scoper_config|smoke_harness|phpunit_test)
-        if [ -n "${HOMEBOY_LINT_FILE:-}" ]; then
-            run_scoped_syntax_check "$HOMEBOY_LINT_FILE"
-            exit $?
-        fi
-        ;;
-esac
+if [ -n "${HOMEBOY_LINT_FILE:-}" ] && wordpress_lint_syntax_only_role "$WORDPRESS_LINT_ROLE"; then
+    run_scoped_syntax_check "$(wordpress_lint_relpath "$HOMEBOY_LINT_FILE")"
+    exit $?
+fi
 
 # PHPStan's executable uses /usr/bin/env php. Check that interpreter, not
 # HOMEBOY_PHP_VERSION (the analysis/PHPCS compatibility target). Never require
@@ -149,7 +125,6 @@ PHPSTAN_COMPONENT_CONFIG_HAS_RULESET=0
 PHPSTAN_COMPONENT_CONFIG_STANDALONE=0
 PHPSTAN_COMPONENT_CONFIG_SUPPLIES_WORDPRESS=0
 PHPSTAN_COMPONENT_CONFIG_INCLUDES_BASELINE=0
-PHPSTAN_BASE_CONFIG="$PHPSTAN_DEFAULT_CONFIG"
 PHPSTAN_LEVEL_SOURCE="extension-default"
 COMPONENT_BASELINE="${PLUGIN_PATH}/phpstan-baseline.neon"
 COMPOSITE_AUTOLOAD=""
@@ -267,7 +242,6 @@ resolve_component_phpstan_config() {
 PHPSTAN_COMPONENT_CONFIG=$(resolve_component_phpstan_config || true)
 if [ -n "$PHPSTAN_COMPONENT_CONFIG" ]; then
     PHPSTAN_COMPONENT_CONFIG_SOURCE="component-local"
-    PHPSTAN_BASE_CONFIG="$PHPSTAN_COMPONENT_CONFIG"
     if grep -Eq '^[[:space:]]*(level|customRulesetUsed):' "$PHPSTAN_COMPONENT_CONFIG"; then
         PHPSTAN_COMPONENT_CONFIG_HAS_RULESET=1
     fi
@@ -313,11 +287,6 @@ source "${SCRIPT_DIR}/scope-excludes.sh"
 
 generate_dependency_config() {
     local tmpfile
-    local has_dependencies=0
-    local has_baseline=0
-    local has_component_config=0
-    local has_component_context=0
-    local context_path
     local scan_file_count=0
     local wordpress_api_overrides="${EXTENSION_PATH}/stubs/wordpress-api-overrides.stub.php"
 
@@ -343,7 +312,6 @@ generate_dependency_config() {
         fi
         if [ -n "$PHPSTAN_COMPONENT_CONFIG" ]; then
             printf '    - %s\n' "$PHPSTAN_COMPONENT_CONFIG"
-            has_component_config=1
         else
             printf '    - %s\n' "$PHPSTAN_DEFAULT_CONFIG"
         fi
@@ -354,21 +322,21 @@ generate_dependency_config() {
         # config include chain.
         if [ -f "$COMPONENT_BASELINE" ] && [ "$PHPSTAN_COMPONENT_CONFIG_INCLUDES_BASELINE" -ne 1 ]; then
             printf '    - %s\n' "$COMPONENT_BASELINE"
-            has_baseline=1
         fi
         printf '%s\n' ''
         printf '%s\n' 'parameters:'
         if [ -z "$PHPSTAN_COMPONENT_CONFIG" ]; then
             printf '%s\n' '    customRulesetUsed: false'
         fi
-        local scope_path escaped_scope has_scope_excludes=0
+        # Filtering CLI targets is not enough: scanDirectories and paths can
+        # still introduce test declarations into PHPStan's symbol graph.
+        printf '%s\n' '    excludePaths:' '        analyseAndScan:'
+        local pattern scope_path escaped_scope="${PLUGIN_PATH//\'/\'\'}"
+        for pattern in "${WORDPRESS_TEST_DIR_PATTERNS[@]}" "${WORDPRESS_SMOKE_PATH_PATTERNS[@]}"; do
+            printf "            - '%s/%s'\n" "$escaped_scope" "$pattern"
+        done
         while IFS= read -r scope_path; do
             [ -n "$scope_path" ] || continue
-            if [ "$has_scope_excludes" -eq 0 ]; then
-                printf '%s\n' '    excludePaths:' '        analyseAndScan:'
-                has_scope_excludes=1
-                has_component_context=1
-            fi
             escaped_scope="${scope_path//\'/\'\'}"
             printf "            - '%s'\n" "$escaped_scope"
             printf "            - '%s/*'\n" "$escaped_scope"
@@ -378,28 +346,9 @@ generate_dependency_config() {
         local dependency_paths=""
         while IFS= read -r dependency_path; do
             [ -z "$dependency_path" ] && continue
-            has_dependencies=1
             dependency_paths+="${dependency_path}"$'\n'
             printf '        - %s\n' "$dependency_path"
         done < <(homeboy_resolve_validation_dependency_paths "$PLUGIN_PATH")
-
-        if [ -n "${HOMEBOY_LINT_FILE:-}" ] || [ -n "${HOMEBOY_LINT_GLOB:-}" ]; then
-            while IFS= read -r context_path; do
-                [ -z "$context_path" ] && continue
-                has_component_context=1
-                printf '        - %s\n' "$context_path"
-            done < <(homeboy_resolve_phpstan_context_directories "$PLUGIN_PATH")
-
-            while IFS= read -r context_path; do
-                [ -z "$context_path" ] && continue
-                if [ "$scan_file_count" -eq 0 ]; then
-                    printf '%s\n' '    scanFiles:'
-                fi
-                scan_file_count=$((scan_file_count + 1))
-                has_component_context=1
-                printf '        - %s\n' "$context_path"
-            done < <(homeboy_resolve_phpstan_context_files "$PLUGIN_PATH")
-        fi
 
         # Pin dependency function signatures so test scaffolding in the
         # component cannot shadow them. See
@@ -424,7 +373,6 @@ generate_dependency_config() {
                 printf '%s\n' '    scanFiles:'
             fi
             scan_file_count=$((scan_file_count + 1))
-            has_component_context=1
             printf '        - %s\n' "$plugin_function_file"
         done < <(homeboy_resolve_phpstan_composer_plugin_function_files "$PLUGIN_PATH")
 
@@ -437,40 +385,7 @@ generate_dependency_config() {
         fi
     } > "$tmpfile"
 
-    if [ "$has_dependencies" -eq 1 ] || [ "$has_baseline" -eq 1 ] || [ "$has_component_context" -eq 1 ] || [ "${has_component_config:-0}" -eq 1 ]; then
-        printf '%s\n' "$tmpfile"
-    else
-        rm -f "$tmpfile"
-        printf '%s\n' ''
-    fi
-}
-
-homeboy_resolve_phpstan_context_directories() {
-    local component_path="$1"
-    local candidate
-
-    find "$component_path" -mindepth 1 -maxdepth 1 -type d \
-        -not -name 'vendor' \
-        -not -name 'vendor_prefixed' \
-        -not -name 'node_modules' \
-        -not -name 'build' \
-        -not -name 'dist' \
-        -not -name 'tests' \
-        -print 2>/dev/null | while IFS= read -r candidate; do
-            if find "$candidate" -type f -name '*.php' -print -quit 2>/dev/null | grep -q .; then
-                printf '%s\n' "$candidate"
-            fi
-        done
-
-    if [ -d "${component_path}/vendor_prefixed" ]; then
-        printf '%s\n' "${component_path}/vendor_prefixed"
-    fi
-}
-
-homeboy_resolve_phpstan_context_files() {
-    local component_path="$1"
-
-    find "$component_path" -mindepth 1 -maxdepth 1 -type f -name '*.php' -print 2>/dev/null
+    printf '%s\n' "$tmpfile"
 }
 
 # Dependency PHP sources registered as `scanFiles:` rather than only through
@@ -599,15 +514,7 @@ generate_scoped_context_config() {
                 has_context_files=1
             fi
             printf '        - %s\n' "$(printf '%s' "$context_file" | jq -Rsa .)"
-        done < <(find "$PLUGIN_PATH" -type f -name '*.php' \
-            -not -path "*/vendor/*" \
-            -not -path "*/vendor_prefixed/*" \
-            -not -path "*/node_modules/*" \
-            -not -path "*/build/*" \
-            -not -path "*/dist/*" \
-            -not -path "*/tests/*" \
-            -not -path "*/tools/*" \
-            -print0)
+        done < <(resolve_phpstan_directory_targets "$PLUGIN_PATH")
 
         if [ -d "${PLUGIN_PATH}/vendor_prefixed" ]; then
             printf '%s\n' '    scanDirectories:'
@@ -629,20 +536,8 @@ cleanup_scoped_context_config() {
     SCOPED_CONTEXT_CONFIG=""
 }
 
-DEPENDENCY_CONFIG=$(generate_dependency_config)
-if [ -n "$DEPENDENCY_CONFIG" ] && [ -f "$DEPENDENCY_CONFIG" ]; then
-    PHPSTAN_BASE_CONFIG="$DEPENDENCY_CONFIG"
-fi
-
 PHPSTAN_TARGETS=()
 PHPSTAN_SCOPED=0
-
-homeboy_phpstan_relpath() {
-    local path="$1"
-    path="${path#$PLUGIN_PATH/}"
-    path="${path#./}"
-    printf '%s\n' "$path"
-}
 
 homeboy_phpstan_abspath() {
     local path="$1"
@@ -661,12 +556,10 @@ homeboy_phpstan_runtime_file() {
     local rel_path="$1"
 
     case "$rel_path" in
-        scoper.inc.php|tools/*|tests/*|vendor_prefixed/*|vendor/*)
-            return 1
-            ;;
+        */scoper.inc.php|tools/*|*/tools/*|vendor_prefixed/*|vendor/*) return 1 ;;
     esac
 
-    return 0
+    ! wordpress_lint_syntax_only_role "$(wordpress_lint_role_for_path "$rel_path")"
 }
 
 resolve_phpstan_targets() {
@@ -677,7 +570,7 @@ resolve_phpstan_targets() {
 
     if [ -n "${HOMEBOY_LINT_FILE:-}" ]; then
         target_path=$(homeboy_phpstan_abspath "$HOMEBOY_LINT_FILE")
-        target_rel=$(homeboy_phpstan_relpath "$target_path")
+        target_rel=$(wordpress_lint_relpath "$target_path")
         if [ -f "$target_path" ] && [[ "$target_path" == *.php ]] && homeboy_phpstan_runtime_file "$target_rel"; then
             matched+=("$target_path")
         fi
@@ -687,20 +580,11 @@ resolve_phpstan_targets() {
             eval 'for f in '"${HOMEBOY_LINT_GLOB}"'; do [ -e "$f" ] && printf "%s\0" "$f"; done'
         ) | while IFS= read -r -d '' target; do
             target_path=$(homeboy_phpstan_abspath "$target")
-            target_rel=$(homeboy_phpstan_relpath "$target_path")
+            target_rel=$(wordpress_lint_relpath "$target_path")
             if [ -f "$target_path" ] && [[ "$target_path" == *.php ]] && homeboy_phpstan_runtime_file "$target_rel"; then
                 printf '%s\0' "$target_path"
             elif [ -d "$target_path" ]; then
-                find "$target_path" -type f -name '*.php' \
-                    -not -path "*/vendor/*" \
-                    -not -path "*/vendor_prefixed/*" \
-                    -not -path "*/node_modules/*" \
-                    -not -path "*/build/*" \
-                    -not -path "*/dist/*" \
-                    -not -path "*/tools/*" \
-                    -not -path "*/tests/*" \
-                    -not -name "scoper.inc.php" \
-                    -print0
+                resolve_phpstan_directory_targets "$target_path"
             fi
         done
         return
@@ -711,16 +595,15 @@ resolve_phpstan_targets() {
     fi
 }
 
-resolve_phpstan_full_targets() {
-    local target_path
-    local target_rel
+resolve_phpstan_directory_targets() {
+    local directory="$1" target_path target_rel
 
     while IFS= read -r -d '' target_path; do
-        target_rel=$(homeboy_phpstan_relpath "$target_path")
+        target_rel=$(wordpress_lint_relpath "$target_path")
         if homeboy_phpstan_runtime_file "$target_rel"; then
             printf '%s\0' "$target_path"
         fi
-    done < <(find "$PLUGIN_PATH" -type f -name '*.php' \
+    done < <(find "$directory" -type f -name '*.php' \
         -not -path "*/vendor/*" \
         -not -path "*/vendor_prefixed/*" \
         -not -path "*/node_modules/*" \
@@ -731,7 +614,6 @@ resolve_phpstan_full_targets() {
 
 if [ -n "${HOMEBOY_LINT_FILE:-}" ] || [ -n "${HOMEBOY_LINT_GLOB:-}" ]; then
     PHPSTAN_SCOPED=1
-    PHPSTAN_TARGETS=()
     while IFS= read -r -d '' phpstan_target; do
         PHPSTAN_TARGETS+=("$phpstan_target")
     done < <(resolve_phpstan_targets)
@@ -740,15 +622,10 @@ if [ -n "${HOMEBOY_LINT_FILE:-}" ] || [ -n "${HOMEBOY_LINT_GLOB:-}" ]; then
         echo "PHPStan scoped lint: no PHP files in requested scope, skipping static analysis"
         exit 0
     fi
-
-    SCOPED_CONTEXT_CONFIG=$(generate_scoped_context_config)
-    if [ -n "$SCOPED_CONTEXT_CONFIG" ] && [ -f "$SCOPED_CONTEXT_CONFIG" ]; then
-        PHPSTAN_BASE_CONFIG="$SCOPED_CONTEXT_CONFIG"
-    fi
 else
     while IFS= read -r -d '' phpstan_target; do
         PHPSTAN_TARGETS+=("$phpstan_target")
-    done < <(resolve_phpstan_full_targets)
+    done < <(resolve_phpstan_directory_targets "$PLUGIN_PATH")
 fi
 
 # Check if the selected PHPStan target set has PHP files.
@@ -759,6 +636,15 @@ if [ "$php_file_count" -eq 0 ]; then
         echo "DEBUG: No PHP files found, skipping PHPStan"
     fi
     exit 0
+fi
+
+DEPENDENCY_CONFIG=$(generate_dependency_config)
+PHPSTAN_BASE_CONFIG="$DEPENDENCY_CONFIG"
+if [ "$PHPSTAN_SCOPED" -eq 1 ]; then
+    SCOPED_CONTEXT_CONFIG=$(generate_scoped_context_config)
+    if [ -n "$SCOPED_CONTEXT_CONFIG" ]; then
+        PHPSTAN_BASE_CONFIG="$SCOPED_CONTEXT_CONFIG"
+    fi
 fi
 
 echo "Running PHPStan static analysis..."
