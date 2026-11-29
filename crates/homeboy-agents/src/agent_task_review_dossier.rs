@@ -1888,7 +1888,9 @@ pub fn reviewer_safe_command(value: &str) -> Option<String> {
         return None;
     }
     let command = redact_inline_environment_paths(value);
-    (!contains_operator_only_reference(&command)).then_some(command)
+    command_unsafe_tokens(&command)
+        .is_empty()
+        .then_some(command)
 }
 
 /// A token that keeps a gate from producing a reviewer-safe command, and the
@@ -1905,15 +1907,40 @@ pub struct ReviewerUnsafeToken {
 pub fn reviewer_unsafe_tokens(value: &str) -> Vec<ReviewerUnsafeToken> {
     let command = redact_inline_environment_paths(value);
     let mut tokens: Vec<ReviewerUnsafeToken> = Vec::new();
-    for (token, rule) in operator_only_tokens(&command) {
+    for (token, rule) in command_unsafe_tokens(&command) {
         if !tokens.iter().any(|known| known.token == token) {
-            tokens.push(ReviewerUnsafeToken {
-                token: token.to_string(),
-                rule,
-            });
+            tokens.push(ReviewerUnsafeToken { token, rule });
         }
     }
     tokens
+}
+
+/// Operator-only tokens of a shell command. Heredoc bodies are stdin data in
+/// another program's syntax (#18515): a `//` comment, a `/regex/` literal or a
+/// root-relative fixture href there is not a path the reviewer's shell opens.
+/// Bodies are still published, so they keep the rules that protect operator
+/// secrets and identity: credentials and home-directory paths.
+fn command_unsafe_tokens(command: &str) -> Vec<(String, &'static str)> {
+    let (shell, bodies) = crate::shell_heredoc::split_heredocs(command);
+    let mut tokens: Vec<(String, &'static str)> = operator_only_tokens(&shell)
+        .map(|(token, rule)| (token.to_string(), rule))
+        .collect();
+    for body in bodies {
+        tokens.extend(
+            operator_only_tokens(body)
+                .filter(|(token, rule)| {
+                    *rule == RULE_CREDENTIAL
+                        || (*rule == RULE_LOCAL_PATH && home_directory_path(token))
+                })
+                .map(|(token, rule)| (token.to_string(), rule)),
+        );
+    }
+    tokens
+}
+
+fn home_directory_path(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    lower.contains("/users/") || lower.contains("/home/") || lower.contains("~/")
 }
 
 /// Inline `NAME=/absolute/path` assignments become `NAME="${NAME}"`, which a
@@ -3847,6 +3874,28 @@ mod tests {
                 !reviewer_unsafe_tokens(value).is_empty(),
                 "predicate and report disagree for {value}"
             );
+        }
+    }
+
+    /// #18515: a heredoc body is another program's stdin, so its comments,
+    /// regex literals and root-relative strings are not reviewer paths; the
+    /// shell line feeding it and home paths or credentials in the body are.
+    #[test]
+    fn reviewer_scan_reads_heredoc_bodies_as_data() {
+        let php = "set -e\nphp <<'PHP'\n<?php\n// fixture\n$re = '/\\.ssi-(?:form|node)-[a-f0-9]{12}/';\nrequire $root . '/tests/fixtures/core-html-api.php';\necho '<a href=\"/events/\">Events</a>';\nPHP";
+        assert_eq!(reviewer_safe_command(php).as_deref(), Some(php));
+        for (gate, token) in [
+            ("php /tmp/x.php <<'PHP'\n<?php\nPHP", "/tmp/x.php"),
+            (
+                "php <<'PHP'\nrequire '/Users/chris/wp/load.php';\nPHP",
+                "'/Users/chris/wp/load.php';",
+            ),
+            ("php <<'PHP'\n$k = 'token=abc';\nPHP", "'token=abc';"),
+        ] {
+            let tokens = reviewer_unsafe_tokens(gate);
+            assert_eq!(tokens.len(), 1, "{gate}: {tokens:?}");
+            assert_eq!(tokens[0].token, token, "{gate}");
+            assert!(reviewer_safe_command(gate).is_none(), "{gate}");
         }
     }
 
