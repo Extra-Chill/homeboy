@@ -4,7 +4,7 @@
 //! can rely on it without re-deriving guarantees from the command tests.
 
 use super::*;
-use crate::observation::NewRunRecord;
+use crate::observation::{NewRunRecord, TerminalRunAgePolicy};
 use crate::test_support::with_isolated_home;
 use serde_json::Value;
 use std::sync::{mpsc, Mutex};
@@ -80,26 +80,39 @@ fn terminal_retention_is_dry_run_by_default_and_deletes_owned_lifecycle_on_apply
         )
         .expect("age terminal run");
 
-        let dry = retain_terminal_runs(TerminalRunRetentionOptions {
-            apply: false,
-            age_policy: TerminalRunAgePolicy::resolve(30, Some(1)),
-            limit: 10,
-        })
+        let dry = retain_terminal_runs(
+            TerminalRunRetentionOptions {
+                apply: false,
+                age_policy: TerminalRunAgePolicy::resolve(30, Some(1)),
+                limit: 10,
+                cursor: None,
+                deadline: None,
+            },
+            |_| {},
+        )
         .expect("dry run");
         assert_eq!(dry.candidate_run_ids, vec![terminal.id.clone()]);
-        assert_eq!(dry.artifact_cleanup.len(), 1);
+        assert_eq!(dry.artifact_cleanup.inspected_count, 2);
+        assert_eq!(dry.estimated_bytes, 4);
+        assert_eq!(dry.reclaimed_bytes, 0);
         assert_eq!(dry.lifecycle_directories.len(), 1);
         assert!(dry.lifecycle_directories[0].exists);
         assert!(lifecycle_dir.exists());
         assert!(recorded_artifact_path.exists());
 
-        let applied = retain_terminal_runs(TerminalRunRetentionOptions {
-            apply: true,
-            age_policy: TerminalRunAgePolicy::resolve(30, Some(1)),
-            limit: 10,
-        })
+        let applied = retain_terminal_runs(
+            TerminalRunRetentionOptions {
+                apply: true,
+                age_policy: TerminalRunAgePolicy::resolve(30, Some(1)),
+                limit: 10,
+                cursor: None,
+                deadline: None,
+            },
+            |_| {},
+        )
         .expect("apply");
         assert_eq!(applied.removed_run_count, 1);
+        assert_eq!(applied.reclaimed_bytes, 4);
         let store = ObservationStore::open_initialized().expect("reopen");
         assert!(store
             .get_run(&terminal.id)
@@ -163,11 +176,16 @@ fn terminal_retention_counts_only_the_runs_it_actually_deleted() {
         }
         drop(db);
 
-        let applied = retain_terminal_runs(TerminalRunRetentionOptions {
-            apply: true,
-            age_policy: TerminalRunAgePolicy::resolve(30, Some(1)),
-            limit: 10,
-        })
+        let applied = retain_terminal_runs(
+            TerminalRunRetentionOptions {
+                apply: true,
+                age_policy: TerminalRunAgePolicy::resolve(30, Some(1)),
+                limit: 10,
+                cursor: None,
+                deadline: None,
+            },
+            |_| {},
+        )
         .expect("apply");
 
         assert_eq!(applied.candidate_run_ids.len(), 2);
@@ -222,11 +240,16 @@ fn terminal_retention_keeps_runs_that_own_an_active_task_worktree() {
         }
         drop(db);
 
-        let applied = retain_terminal_runs(TerminalRunRetentionOptions {
-            apply: true,
-            age_policy: TerminalRunAgePolicy::resolve(30, Some(1)),
-            limit: 10,
-        })
+        let applied = retain_terminal_runs(
+            TerminalRunRetentionOptions {
+                apply: true,
+                age_policy: TerminalRunAgePolicy::resolve(30, Some(1)),
+                limit: 10,
+                cursor: None,
+                deadline: None,
+            },
+            |_| {},
+        )
         .expect("apply");
 
         assert_eq!(applied.skipped_run_ids, vec![owner.id.clone()]);
@@ -338,18 +361,36 @@ fn terminal_retention_batches_deletes_and_applies_per_kind_age_floors() {
         assert_eq!(removed.len(), 2_800);
 
         let mut total_removed = 0;
+        let mut cursor = None;
         loop {
-            let pass = retain_terminal_runs(TerminalRunRetentionOptions {
-                apply: true,
-                age_policy: TerminalRunAgePolicy::configured(30),
-                limit: 1000,
-            })
+            let pass = retain_terminal_runs(
+                TerminalRunRetentionOptions {
+                    apply: true,
+                    age_policy: TerminalRunAgePolicy::configured(30),
+                    limit: 1000,
+                    cursor,
+                    deadline: None,
+                },
+                |_| {},
+            )
             .expect("apply retention");
             assert!(pass.skipped_run_ids.is_empty());
-            if pass.removed_run_count == 0 {
+            assert_eq!(
+                pass.removed_run_count,
+                (removed.len() - total_removed).min(1000)
+            );
+            assert_eq!(
+                pass.artifact_cleanup.inspected_count,
+                pass.removed_run_count
+            );
+            assert!(pass.artifact_cleanup.blockers.is_empty());
+            assert_eq!(pass.reclaimed_bytes, 0);
+            total_removed += pass.removed_run_count;
+            cursor = pass.next_cursor;
+            assert_eq!(pass.continuation_command.is_some(), cursor.is_some());
+            if cursor.is_none() {
                 break;
             }
-            total_removed += pass.removed_run_count;
         }
         assert_eq!(total_removed, removed.len());
 
@@ -370,6 +411,81 @@ fn terminal_retention_batches_deletes_and_applies_per_kind_age_floors() {
             run_child_count(&db, &retained),
             (retained.len() * crate::observation::store::RUN_OWNED_CHILD_TABLES.len()) as i64
         );
+    });
+}
+
+#[test]
+fn terminal_retention_replays_an_interrupted_page_and_advances_past_a_blocker() {
+    with_isolated_home(|_| {
+        let _xdg = homeboy_core::test_support::EnvVarGuard::unset("XDG_DATA_HOME");
+        let store = ObservationStore::open_initialized().expect("store");
+        let path = store.status().expect("status").path;
+        let db = rusqlite::Connection::open(&path).expect("raw db");
+        for id in ["blocked", "removable"] {
+            db.execute(
+                "INSERT INTO runs(id, kind, started_at, finished_at, status) VALUES (?1, 'agent-task', '2000-01-01', '2000-01-01', 'fail')",
+                [id],
+            ).expect("seed terminal run");
+        }
+        crate::worktree::record_for_run_for_test(
+            "fixture@blocked",
+            "blocked",
+            crate::worktree::TaskWorktreeState::Active,
+        );
+        let options = TerminalRunRetentionOptions {
+            apply: true,
+            age_policy: TerminalRunAgePolicy::configured(30),
+            limit: 1,
+            cursor: None,
+            deadline: None,
+        };
+        let first = retain_terminal_runs(options.clone(), |_| {}).expect("blocked page");
+        assert_eq!(first.skipped_run_ids, ["blocked"]);
+        assert_eq!(first.removed_run_count, 0);
+        let next = first.next_cursor.expect("continuation past blocker");
+
+        let directory = crate::paths::homeboy_data()
+            .unwrap()
+            .join("agent-task-runs/removable");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("plan.json"), "{}").unwrap();
+        let mut saw_checkpoint = false;
+        let mut saw_compaction = false;
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = retain_terminal_runs(
+                TerminalRunRetentionOptions {
+                    cursor: Some(next),
+                    ..options.clone()
+                },
+                |event| {
+                    if event["phase"] == "plan_terminal_artifacts" {
+                        let path = event["checkpoint_path"].as_str().expect("checkpoint path");
+                        saw_checkpoint = Path::new(path).is_file() && directory.exists();
+                    }
+                    if event["phase"] == "compact_terminal_records" {
+                        // Status reads while the apply still owns its checkpoint lock.
+                        let reader =
+                            ObservationStore::open_readonly().expect("read-only status store");
+                        saw_compaction = !directory.exists()
+                            && reader.get_run("removable").expect("run lookup").is_some();
+                        panic!("simulate interruption between path removal and record compaction");
+                    }
+                },
+            );
+        }));
+        assert!(interrupted.is_err() && saw_checkpoint && saw_compaction);
+        let resumed = retain_terminal_runs(
+            TerminalRunRetentionOptions {
+                cursor: Some("@latest".to_owned()),
+                ..options
+            },
+            |_| {},
+        )
+        .expect("resume the interrupted page");
+        assert_eq!(resumed.candidate_run_ids, ["removable"]);
+        assert_eq!(resumed.removed_run_count, 1);
+        assert_eq!(resumed.reclaimed_bytes, 0);
+        assert!(resumed.next_cursor.is_none());
     });
 }
 

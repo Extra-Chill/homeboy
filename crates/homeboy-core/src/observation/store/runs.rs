@@ -2026,16 +2026,22 @@ impl ObservationStore {
     /// Kinds listed in `cutoffs.per_kind` use their own cutoff; every other
     /// kind uses `cutoffs.default_before`. Unknown statuses are deliberately
     /// retained rather than guessed terminal.
-    pub fn terminal_run_ids_before(
+    pub(crate) fn terminal_run_page(
         &self,
         cutoffs: &crate::observation::TerminalRunCutoffs,
+        after: Option<&crate::observation::run_retention_policy::TerminalRunPosition>,
         limit: i64,
-    ) -> Result<Vec<String>> {
-        let mut values: Vec<&str> = Vec::new();
+    ) -> Result<
+        Vec<(
+            crate::observation::run_retention_policy::TerminalRunPosition,
+            String,
+        )>,
+    > {
+        let mut values: Vec<Option<&str>> = Vec::new();
         let mut clauses = Vec::new();
         for (kind, before) in &cutoffs.per_kind {
-            values.push(kind);
-            values.push(before);
+            values.push(Some(kind));
+            values.push(Some(before));
             clauses.push(format!(
                 "(kind = ?{} AND finished_at < ?{})",
                 values.len() - 1,
@@ -2050,22 +2056,49 @@ impl ObservationStore {
                 .join(", ");
             default_clause.push_str(&format!("kind NOT IN ({kinds}) AND "));
         }
-        values.push(&cutoffs.default_before);
+        values.push(Some(&cutoffs.default_before));
         default_clause.push_str(&format!("finished_at < ?{})", values.len()));
         clauses.push(default_clause);
+        values.push(after.map(|key| key.finished_at.as_str()));
+        values.push(after.map(|key| key.id.as_str()));
+        let time = values.len() - 1;
+        let id = values.len();
         let sql = format!(
-            "SELECT id FROM runs WHERE {TERMINAL_RUN_STATUS_PREDICATE} AND ({}) ORDER BY finished_at ASC, rowid ASC LIMIT {}",
+            "SELECT finished_at, id, kind FROM runs WHERE {TERMINAL_RUN_STATUS_PREDICATE} AND ({}) \
+             AND (?{time} IS NULL OR (finished_at, id) > (?{time}, ?{id})) \
+             ORDER BY finished_at, id LIMIT {}",
             clauses.join(" OR "),
-            limit.clamp(1, 1000)
+            limit.clamp(1, MAX_RUN_PAGE_LIMIT) + 1
         );
         let mut statement = self
             .connection
             .prepare(&sql)
             .map_err(sqlite_error("prepare terminal run retention candidates"))?;
         let rows = statement
-            .query_map(params_from_iter(values), |row| row.get(0))
+            .query_map(params_from_iter(values), |row| {
+                Ok((
+                    crate::observation::run_retention_policy::TerminalRunPosition {
+                        finished_at: row.get(0)?,
+                        id: row.get(1)?,
+                    },
+                    row.get(2)?,
+                ))
+            })
             .map_err(sqlite_error("list terminal run retention candidates"))?;
         collect_rows(rows, "collect terminal run retention candidates")
+    }
+
+    pub(crate) fn is_terminal_retention_candidate(
+        &self,
+        position: &crate::observation::run_retention_policy::TerminalRunPosition,
+    ) -> Result<bool> {
+        self.connection
+            .query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM runs WHERE id = ?1 AND finished_at = ?2 AND {TERMINAL_RUN_STATUS_PREDICATE})"),
+                params![position.id, position.finished_at],
+                |row| row.get(0),
+            )
+            .map_err(sqlite_error("revalidate terminal run retention candidate"))
     }
 
     /// Delete terminal runs and every run-owned child row, set-based.
@@ -2075,7 +2108,8 @@ impl ObservationStore {
     /// explicitly so older databases that did not enable SQLite foreign keys
     /// keep referential integrity, and every statement repeats the terminal
     /// status predicate so a run that is still active is never touched.
-    pub fn delete_terminal_runs(&mut self, ids: &[String]) -> Result<()> {
+    pub fn delete_terminal_runs(&mut self, ids: &[String]) -> Result<usize> {
+        let mut removed = 0;
         for batch in ids.chunks(TERMINAL_RUN_DELETE_BATCH) {
             let placeholders = (1..=batch.len())
                 .map(|index| format!("?{index}"))
@@ -2092,7 +2126,7 @@ impl ObservationStore {
                 )
                 .map_err(sqlite_error(format!("delete terminal run {table}")))?;
             }
-            tx.execute(
+            removed += tx.execute(
                 &format!(
                     "DELETE FROM runs WHERE id IN ({placeholders}) AND {TERMINAL_RUN_STATUS_PREDICATE}"
                 ),
@@ -2103,7 +2137,8 @@ impl ObservationStore {
                 .map_err(sqlite_error("commit terminal run retention batch"))?;
         }
         self.compact_run_metadata()?;
-        self.reclaim_retention_pages()
+        self.reclaim_retention_pages()?;
+        Ok(removed)
     }
 
     /// Reclaim only a small page budget, not the entire multi-GB freelist.

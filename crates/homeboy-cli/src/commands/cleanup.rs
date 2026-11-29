@@ -2617,26 +2617,32 @@ fn run_cleanup_category(
                                 args.older_than_days,
                             ),
                             limit,
+                            cursor: args.cursor.clone(),
+                            deadline: cleanup_category_action_deadline(deadline),
+                        },
+                        |progress| {
+                            eprintln!("HOMEBOY_PROGRESS {progress}");
+                            report_cleanup_progress(progress);
                         },
                     )?;
-                    let lifecycle_bytes = output
-                        .lifecycle_directories
-                        .iter()
-                        .map(|directory| directory.size_bytes)
-                        .sum();
-                    category_from_output(
+                    let continuation = output.continuation_command.clone();
+                    let mut category = category_from_output(
                         TERMINAL_RUNS_METADATA,
                         apply,
                         CleanupCategoryMetrics {
                             candidate_count: output.candidate_run_ids.len(),
                             applied_count: output.removed_run_count,
                             skipped_count: output.skipped_run_ids.len(),
-                            estimated_bytes: lifecycle_bytes,
-                            reclaimed_bytes: if apply { lifecycle_bytes } else { 0 },
+                            estimated_bytes: output.estimated_bytes,
+                            reclaimed_bytes: output.reclaimed_bytes,
                         },
                         output,
-                    )
-                    .map(|category| vec![category])
+                    )?;
+                    if let Some(command) = continuation {
+                        category.inventory_completeness = "partial".to_string();
+                        category.continuation_command = command;
+                    }
+                    Ok(vec![category])
                 },
             );
         }
@@ -3330,6 +3336,9 @@ fn isolate_cleanup_category_bounded(
         return;
     }
 
+    if metadata.category == TERMINAL_RUNS_METADATA.category {
+        eprintln!("[cleanup category=terminal_runs phase=starting]");
+    }
     report_cleanup_progress(serde_json::json!({
         "phase": "category_running",
         "category": metadata.category,
@@ -3341,8 +3350,10 @@ fn isolate_cleanup_category_bounded(
             report_cleanup_progress(serde_json::json!({
                 "phase": if failed { "category_failed" } else { "category_completed" },
                 "category": metadata.category,
-                "outcome": if failed { "failed" } else { "completed" },
-                "continuation_command": metadata.canonical_cleanup_command(apply),
+                "outcome": if failed { "failed" } else if completed.iter().any(is_bounded_continuation) { "partial" } else { "completed" },
+                "continuation_command": completed.iter().find(|category| is_bounded_continuation(category))
+                    .map(|category| category.continuation_command.clone())
+                    .unwrap_or_else(|| metadata.canonical_cleanup_command(apply)),
             }));
             categories.append(&mut completed)
         }
@@ -3439,16 +3450,28 @@ fn run_cleanup_category_process(
         &mut child,
         CLEANUP_CATEGORY_OUTPUT_LIMIT,
         timeout,
-        cleanup_category_heartbeat(),
+        if metadata.category == TERMINAL_RUNS_METADATA.category {
+            cleanup_category_heartbeat().min(Duration::from_secs(1))
+        } else {
+            cleanup_category_heartbeat()
+        },
         || false,
         |elapsed, tail| {
             let progress = tail
                 .lines()
-                .last()
+                .rev()
+                .find(|line| line.starts_with("HOMEBOY_PROGRESS "))
+                .or_else(|| tail.lines().last())
                 .map(str::trim)
                 .filter(|line| !line.is_empty());
             if let Some(progress) = progress {
                 last_progress = Some(progress.to_string());
+                if metadata.category == TERMINAL_RUNS_METADATA.category {
+                    if let Some(mut event) = terminal_retention_progress(progress) {
+                        event["category"] = serde_json::json!(metadata.category);
+                        report_cleanup_progress(event);
+                    }
+                }
             }
             eprintln!(
                 "[cleanup category={} phase=running remaining_ms={}] {}",
@@ -3473,12 +3496,18 @@ fn run_cleanup_category_process(
     if supervised.termination
         != homeboy::core::engine::command::SupervisedCommandTermination::Completed
     {
+        let continuation = last_progress
+            .as_deref()
+            .filter(|_| metadata.category == TERMINAL_RUNS_METADATA.category)
+            .and_then(terminal_retention_progress)
+            .and_then(|progress| progress["resume_command"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| cleanup_category_replay_command(metadata, args));
         return Err(Box::new(cleanup_category_timeout_failure(
             metadata,
             args.apply,
             timeout,
             last_progress,
-            cleanup_category_replay_command(metadata, args),
+            continuation,
         )));
     }
 
@@ -3544,6 +3573,12 @@ fn run_cleanup_category_process(
         categories.push(category);
     }
     Ok(categories)
+}
+
+fn terminal_retention_progress(line: &str) -> Option<Value> {
+    serde_json::from_str::<Value>(line.strip_prefix("HOMEBOY_PROGRESS ")?)
+        .ok()
+        .filter(Value::is_object)
 }
 
 // Explicit evidence exports can exceed the supervisor's bounded pipe capture.
@@ -5620,6 +5655,51 @@ mod tests {
                 "continuation must resume the runtime-tmp cursor: {category}"
             );
             assert_eq!(result.output["continuation_required"], true);
+        });
+    }
+
+    #[test]
+    fn terminal_run_cleanup_projects_a_page_continuation() {
+        with_isolated_home(|_| {
+            let store = homeboy::core::observation::ObservationStore::open_initialized().unwrap();
+            for _ in 0..2 {
+                let run = store
+                    .start_run(homeboy::core::observation::NewRunRecord::builder("fixture").build())
+                    .unwrap();
+                store
+                    .finish_run(&run.id, homeboy::core::observation::RunStatus::Fail, None)
+                    .unwrap();
+            }
+            let args = |cursor| CleanupArgs {
+                apply: true,
+                include: vec![CleanupCategoryArg::TerminalRuns],
+                exclude: Vec::new(),
+                include_untagged: false,
+                older_than_days: Some(0),
+                runtime_tmp_managed_older_than_days: None,
+                limit: Some(1),
+                full: false,
+                cursor,
+                command: None,
+            };
+            let result = cleanup_inventory_with_deadline(args(None), None).unwrap();
+            let category = &result.output["categories"][0];
+            assert_eq!(result.output["continuation_required"], true);
+            assert_eq!(category["inventory_completeness"], "partial");
+            assert_eq!(category["applied_count"], 1);
+            assert_eq!(category["reclaimed_bytes"], 0);
+            let cursor = category["output"]["next_cursor"].as_str().unwrap();
+            assert_eq!(
+                category["continuation_command"],
+                format!(
+                    "homeboy --placement local cleanup --include terminal-runs --apply --cursor {}",
+                    posix_quote_arg(cursor)
+                )
+            );
+            let next =
+                cleanup_inventory_with_deadline(args(Some(cursor.to_owned())), None).unwrap();
+            assert_eq!(next.output["continuation_required"], false);
+            assert_eq!(next.output["categories"][0]["applied_count"], 1);
         });
     }
 

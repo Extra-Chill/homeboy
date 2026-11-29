@@ -7,7 +7,7 @@
 //! name these kinds for retention purposes.
 
 use chrono::{DateTime, Duration, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Age floor, in days, for the high-volume internal run kinds.
 pub const INTERNAL_RUN_KIND_AGE_DAYS: i64 = 2;
@@ -23,7 +23,7 @@ pub const TERMINAL_RUN_KIND_AGE_FLOORS: &[(&str, i64)] = &[
 ];
 
 /// The effective age window per run kind for one retention pass.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalRunAgePolicy {
     /// Window for every kind without its own floor (configured
     /// `retention.terminal_run_days`, or the operator override).
@@ -40,6 +40,13 @@ pub struct TerminalRunCutoffs {
     pub default_before: String,
     /// Kinds with their own cutoff.
     pub per_kind: Vec<(String, String)>,
+}
+
+/// Stable keyset position, independent of whether the run still exists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalRunPosition {
+    pub finished_at: String,
+    pub id: String,
 }
 
 impl TerminalRunAgePolicy {

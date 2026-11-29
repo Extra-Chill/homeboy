@@ -2,14 +2,6 @@ use super::*;
 
 /// Plan (and optionally apply) persisted-artifact cleanup against a freshly
 /// opened store.
-///
-/// Callers that already hold an open store — notably terminal-run retention,
-/// which plans once per candidate run — must use
-/// [`cleanup_persisted_artifacts_with_store`] instead. Every
-/// `ObservationStore::open_initialized` is a `create_dir_all`, two
-/// `pragma_update` calls, the globally-locked migration ladder, and an
-/// unfinished-publication reconciliation pass, so opening per run turns a
-/// bounded retention sweep into thousands of redundant connection opens.
 pub fn cleanup_persisted_artifacts(
     options: PersistedArtifactCleanupOptions,
 ) -> Result<PersistedArtifactCleanupOutcome> {
@@ -122,7 +114,7 @@ fn validate_persisted_cleanup_options(options: &PersistedArtifactCleanupOptions)
     Ok(())
 }
 
-fn classify_persisted_artifact(
+pub(super) fn classify_persisted_artifact(
     candidate: &ArtifactCleanupCandidateRecord,
     artifact_root: &Path,
     terminal_only: bool,
@@ -181,23 +173,16 @@ fn apply_persisted_artifact_cleanup(
     artifact: &ArtifactRecord,
     artifact_root: &Path,
 ) -> Result<()> {
-    remove_persisted_artifact_record_bytes(artifact, artifact_root)?;
+    let path = persisted_artifact_path_from_record(artifact_root, &artifact.path);
+    remove_persisted_artifact_bytes(&path, artifact_root)?;
     store.delete_artifact_record(&artifact.id)?;
     Ok(())
-}
-
-pub fn remove_persisted_artifact_record_bytes(
-    artifact: &ArtifactRecord,
-    artifact_root: &Path,
-) -> Result<()> {
-    let path = persisted_artifact_path_from_record(artifact_root, &artifact.path);
-    remove_persisted_artifact_bytes(&path, artifact_root)
 }
 
 /// Remove one local persisted artifact after the caller has selected it from a
 /// validated cleanup plan. This deliberately leaves its database record for a
 /// higher-level lifecycle transaction to remove with its owning run.
-pub fn remove_persisted_artifact_bytes(path: &Path, artifact_root: &Path) -> Result<()> {
+pub(super) fn remove_persisted_artifact_bytes(path: &Path, artifact_root: &Path) -> Result<bool> {
     if let Some(metadata) = symlink_metadata_if_exists(path)? {
         if metadata.file_type().is_symlink() || !path_is_within_root(path, artifact_root) {
             return Err(Error::validation_invalid_argument(
@@ -212,11 +197,12 @@ pub fn remove_persisted_artifact_bytes(path: &Path, artifact_root: &Path) -> Res
         } else {
             fs::remove_file(path).map_err(|err| persisted_artifact_remove_error(path, err))?;
         }
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
-fn persisted_artifact_path_from_record(artifact_root: &Path, raw: &str) -> PathBuf {
+pub(super) fn persisted_artifact_path_from_record(artifact_root: &Path, raw: &str) -> PathBuf {
     let path = PathBuf::from(raw);
     if path.is_absolute() {
         path
@@ -243,9 +229,10 @@ pub(crate) fn path_is_within_root(path: &Path, artifact_root: &Path) -> bool {
     {
         return false;
     }
-    let root = fs::canonicalize(artifact_root).unwrap_or_else(|_| artifact_root.to_path_buf());
-    let candidate = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    candidate.starts_with(root)
+    match (fs::canonicalize(artifact_root), fs::canonicalize(path)) {
+        (Ok(root), Ok(candidate)) => candidate != root && candidate.starts_with(root),
+        _ => false,
+    }
 }
 
 fn path_size_bytes(path: &Path, _metadata: &fs::Metadata) -> Result<u64> {
