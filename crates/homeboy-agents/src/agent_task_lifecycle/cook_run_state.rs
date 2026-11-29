@@ -201,8 +201,8 @@ pub(crate) fn classify_liveness(
     if record.owner_process_is_running()
         || crate::agent_task_service::live_cook_continuation(record).is_some()
         || record.has_live_execution_step_owner()
-        || live_local_cook_retry_supervisor(record, live)
-        || live_local_cook_retry_child(record)
+        || RunOwner::execution_supervisor(record, live)
+            .is_some_and(|owner| run_owner_liveness(&owner) == OwnerLiveness::Live)
     {
         return AgentTaskLiveness::Active;
     }
@@ -271,25 +271,6 @@ fn durable_queued_retry_is_live(record: &AgentTaskRunRecord) -> bool {
         && record.metadata["retry_of"]
             .as_str()
             .is_some_and(|run_id| !run_id.is_empty())
-}
-
-fn live_local_cook_retry_supervisor(record: &AgentTaskRunRecord, live: &SupervisorJobs) -> bool {
-    let supervisor = &record.metadata["local_cook_supervisor"];
-    if supervisor["job_type"].as_str() != Some(homeboy_core::daemon::step_job::STEP_JOB_TYPE) {
-        return false;
-    }
-    RunOwner::daemon_job(&supervisor["job_id"], live)
-        .is_some_and(|owner| run_owner_liveness(&owner) == OwnerLiveness::Live)
-}
-
-fn live_local_cook_retry_child(record: &AgentTaskRunRecord) -> bool {
-    let supervisor = &record.metadata["local_cook_supervisor"];
-    if supervisor["state"].as_str() != Some("supervising")
-        || supervisor["pinned_run_id"].as_str() != Some(record.run_id.as_str())
-    {
-        return false;
-    }
-    super::run_owner::detached_process_liveness(RunOwner::detached_child(supervisor)) == Some(true)
 }
 
 /// Where one Cook run is in its lifecycle.
@@ -503,10 +484,18 @@ fn observed_execution_state(record: &AgentTaskRunRecord) -> RunExecutionState {
     if delivery.as_ref().is_some_and(|d| d.published()) {
         return RunExecutionState::Succeeded;
     }
+    let outcome = crate::agent_task_service::CookOutcome::from_run_metadata(&record.metadata);
+    if stored == RunExecutionState::Failed
+        && record.has_harvested_candidate()
+        && (record.metadata["pre_execution_failure"].is_object()
+            || record.metadata["transport_follow_up_failure"].is_object()
+            || outcome.and_then(|outcome| outcome.status) == Some(CookStatus::PreExecutionFailure))
+    {
+        return RunExecutionState::CandidateRecoverable;
+    }
     if stored != RunExecutionState::Succeeded || record.metadata["cook_id"].as_str().is_none() {
         return stored;
     }
-    let outcome = crate::agent_task_service::CookOutcome::from_run_metadata(&record.metadata);
     let status = outcome.and_then(|outcome| outcome.status);
     if status == Some(CookStatus::IntentionalNoChange)
         && outcome.is_some_and(|outcome| outcome.exit_code == 0)
@@ -808,18 +797,26 @@ fn settled_status(record: &AgentTaskRunRecord, phase: CookRunPhase) -> CookRunSt
     if let Some(status) = delivery {
         return CookRunStatus::Cook(status);
     }
-    if record
-        .metadata
-        .get("pre_execution_failure")
-        .is_some_and(|failure| !failure.is_null())
-    {
-        return CookRunStatus::Cook(CookStatus::PreExecutionFailure);
+    let outcome = crate::agent_task_service::CookOutcome::from_run_metadata(&record.metadata)
+        .and_then(|outcome| outcome.status)
+        .and_then(settled);
+    let pre_execution_failure = record.metadata["pre_execution_failure"].is_object();
+    if pre_execution_failure || outcome == Some(CookStatus::PreExecutionFailure) {
+        if !record.has_cook_agent_progress() {
+            return CookRunStatus::Cook(CookStatus::PreExecutionFailure);
+        }
+        // Old Cook exits can carry a pre-execution label next to the very
+        // candidate or provider evidence that disproves it.
+        if let Some(status) = outcome.filter(|status| *status != CookStatus::PreExecutionFailure) {
+            return CookRunStatus::Cook(status);
+        }
+        return CookRunStatus::Cook(if phase == CookRunPhase::CandidateRecoverable {
+            CookStatus::CandidateRecoverable
+        } else {
+            CookStatus::Failed
+        });
     }
-    if let Some(status) =
-        crate::agent_task_service::CookOutcome::from_run_metadata(&record.metadata)
-            .and_then(|outcome| outcome.status)
-            .and_then(settled)
-    {
+    if let Some(status) = outcome {
         return CookRunStatus::Cook(status);
     }
     match phase {

@@ -51,7 +51,6 @@ impl GateVerdict {
         process: &Command,
         policy: &AgentTaskGateEnvironmentPolicy,
         environment: &AgentTaskGateEnvironment,
-        runtime_tmpdir: Option<&Path>,
         plan: Option<&homeboy_engine_primitives::test_execution::TestExecutionPlan>,
     ) -> Option<Self> {
         // Linked ambient directories have no recorded content identity. Never
@@ -89,11 +88,6 @@ impl GateVerdict {
                 );
             }
         }
-        if runtime_tmpdir.is_some() {
-            for name in TMPDIR_ENV_VARS {
-                env.insert((*name).to_string(), "<gate-temp>".to_string());
-            }
-        }
         // Input policy, not setup output, defines the environment identity.
         // Unknown external closures deliberately miss before touching setup.
         if !policy.extension_inputs.is_empty() {
@@ -106,8 +100,9 @@ impl GateVerdict {
         // This locates storage, not a gate input; agent processes carry it
         // through their isolated per-attempt environment.
         env.remove("HOMEBOY_GATE_VERDICT_DATA_ROOT");
+        // Older verdicts may have run from a component directory.
         let payload = serde_json::to_vec(&(
-            2,
+            3,
             &tree,
             argv,
             env,

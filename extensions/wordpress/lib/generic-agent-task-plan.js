@@ -1,5 +1,8 @@
 'use strict';
 
+/**
+ * Internal dependencies
+ */
 const {
   agentTaskRequestFromRunnerSpec,
   agentTaskRunnerSpec,
@@ -92,7 +95,7 @@ function normalizeRuntimeExecutionDescriptor(descriptor, runtimeProfile = {}) {
   if (Object.keys(descriptor).length === 0) {
     return null;
   }
-  const kind = descriptor.kind || descriptor.type || (descriptor.workflow ? 'workflow' : descriptor.bundle || descriptor.source || descriptor.path ? 'bundle' : 'ability');
+  const kind = descriptor.kind || descriptor.type || inferRuntimeExecutionKind(descriptor);
   const ability = descriptor.ability || abilityForRuntimeExecutionKind(kind, runtimeProfile);
   const input = runtimeExecutionInput(descriptor, kind);
   return stripUndefined({
@@ -103,6 +106,13 @@ function normalizeRuntimeExecutionDescriptor(descriptor, runtimeProfile = {}) {
     outputs: descriptor.outputs,
     metadata: descriptor.metadata,
   });
+}
+
+function inferRuntimeExecutionKind(descriptor) {
+  if (descriptor.workflow) {
+    return 'workflow';
+  }
+  return descriptor.bundle || descriptor.source || descriptor.path ? 'bundle' : 'ability';
 }
 
 function abilityForRuntimeExecutionKind(kind, runtimeProfile = {}) {

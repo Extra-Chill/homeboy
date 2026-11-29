@@ -687,7 +687,7 @@ verify_wordpress_runtime_helpers() {
     fi
 
     for dependency in \
-        "scripts/lib/test-result-adapters.sh"; do
+        "scripts/lib/wp-codebox-test-result-adapters.sh"; do
         if ! node "${resolver}" "${dependency}" >/dev/null; then
             missing=1
         fi

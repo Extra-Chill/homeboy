@@ -37,6 +37,9 @@ touch "${EXTENSION_DIR}/rulesets/homeboy-wordpress-project.xml"
 # the real scripts tree there so its unconditional shared-lib source resolves.
 ln -s "${ROOT_DIR}/scripts" "${TMPDIR}/scripts"
 ln -s "${SCRIPT_DIR}/phpstan-runner.sh" "${EXTENSION_DIR}/scripts/lint/phpstan-runner.sh"
+ln -s "${SCRIPT_DIR}/lint-roles.sh" "${EXTENSION_DIR}/scripts/lint/lint-roles.sh"
+ln -s "${SCRIPT_DIR}/scope-excludes.sh" "${EXTENSION_DIR}/scripts/lint/scope-excludes.sh"
+ln -s "${SCRIPT_DIR}/../lib" "${EXTENSION_DIR}/scripts/lib"
 
 cat > "${COMPONENT_DIR}/scoper.inc.php" <<'PHP'
 <?php

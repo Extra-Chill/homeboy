@@ -4,9 +4,9 @@
 use super::*;
 use crate::agent_task::AgentTaskArtifact;
 use crate::agent_task_scheduler::{
-    AgentTaskAggregate, AgentTaskAggregateTotals, AGENT_TASK_AGGREGATE_SCHEMA,
+    AgentTaskAggregate, AgentTaskAggregateTotals, AgentTaskExecutionBudget,
+    AGENT_TASK_AGGREGATE_SCHEMA,
 };
-use homeboy_core::api_jobs::{JobEvent, JobEventKind};
 use homeboy_core::test_support::with_isolated_home;
 use sha2::{Digest, Sha256};
 #[cfg(unix)]
@@ -22,17 +22,6 @@ fn test_lifecycle_store() -> AgentTaskLifecycleStore {
     AgentTaskLifecycleStore::from_environment().expect("lifecycle store")
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). Cook alias projection is a decision made *across* records — which
-/// indexed attempt is latest, and which attempt owns the active adoption — so
-/// the index, all three runs and the alias read have to come from one home. An
-/// alias resolved against another installation's index would name attempts this
-/// store has never heard of.
-///
-/// `start_candidate_adoption(a, b, c, d)` is exactly
-/// `start_candidate_adoption_with_policy_in_store(store, a, b, c, d, false,
-/// false)`: the ambient entry point delegates through
-/// `start_candidate_adoption_with_rerun_policy` with both policy flags `false`.
 #[test]
 fn cook_alias_status_projects_active_adoption_from_earlier_attempt() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -97,9 +86,6 @@ fn cook_alias_status_projects_active_adoption_from_earlier_attempt() {
     );
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). The assertion is an absence — no adoption was projected — which is
-/// only meaningful if the index consulted is the one this test wrote.
 #[test]
 fn cook_alias_status_has_no_adoption_projection_without_indexed_adoption() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -130,16 +116,6 @@ fn cook_alias_status_has_no_adoption_projection_without_indexed_adoption() {
     assert!(projected.candidate_adoption.is_none());
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). The alias projection is a *selection* across three indexed
-/// attempts, decided by adoption timestamps this test plants by hand. The
-/// index, all three records and the alias read have to come out of one
-/// installation or the tie-break being asserted is not the tie-break that ran.
-///
-/// `start_candidate_adoption(a, b, c, d)` is exactly
-/// `start_candidate_adoption_with_policy_in_store(store, a, b, c, d, false,
-/// false)`: the ambient entry point delegates through
-/// `start_candidate_adoption_with_rerun_policy` with both policy flags `false`.
 #[test]
 fn cook_alias_status_selects_latest_terminal_adoption_then_index_order() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -219,11 +195,6 @@ fn cook_alias_status_selects_latest_terminal_adoption_then_index_order() {
     assert_eq!(adoption.candidate_sha, format!("{:040}", 3));
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). Both reads still go through the alias-resolving `reconcile_status_in_store`
-/// (`exact: false`), exactly as the ambient `status` did — what this test
-/// asserts is that naming a run id directly declines the alias projection, not
-/// that a different entry point was used.
 #[test]
 fn exact_run_id_status_keeps_its_own_adoption_without_alias_projection() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -282,19 +253,6 @@ fn exact_run_id_status_keeps_its_own_adoption_without_alias_projection() {
     assert!(exact_latest.candidate_adoption.is_none());
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). This is one adoption walked through claim, duplicate rejection,
-/// staleness, resume, checkpoint and completion. Every step reads the state the
-/// previous step committed — `resume_count == 1` at the end is a claim about
-/// that whole sequence — so a single record in a single installation is the
-/// only arrangement that makes the walk coherent.
-///
-/// `start_candidate_adoption(a, b, c, d)` is
-/// `start_candidate_adoption_with_policy_in_store(store, a, b, c, d, false,
-/// false)`, and `start_candidate_adoption_with_rerun_policy(a, b, c, d, rerun)`
-/// is the same with `rerun_completed_gates = rerun, replace_interrupted =
-/// false`: both ambient entry points delegate straight through
-/// `start_candidate_adoption_with_policy`.
 #[test]
 fn candidate_adoption_status_persists_running_stale_resume_and_completion() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -517,12 +475,6 @@ fn candidate_adoption_start_reconciles_dead_owner_without_status_poll() {
     assert!(adoption.terminal_error.is_none());
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). The audit history asserted at the end is the *original* adoption
-/// preserved alongside its replacement, so the record that gets replaced and
-/// the record the history is read from have to be the same one. The
-/// intervening `reconcile_status_in_store` is what reconciles the falsified owner pid
-/// into `interrupted`, and it must see the rewrite that preceded it.
 #[test]
 fn interrupted_candidate_adoption_can_be_explicitly_replaced_with_audit_history() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -603,11 +555,6 @@ fn interrupted_candidate_adoption_can_be_explicitly_replaced_with_audit_history(
     );
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). Durability is the claim: the gate identity and the heartbeat are
-/// written through siblings handed `lifecycle_store` and read back out of the
-/// same home, so the supervision evidence asserted below survived a real
-/// round-trip rather than being answered from another installation.
 #[test]
 fn public_candidate_adoption_gate_progress_is_durable() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -679,11 +626,6 @@ fn public_candidate_adoption_gate_progress_is_durable() {
     );
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). This test asserts that secrets are *absent* from what was
-/// persisted, so the record it serializes has to be the one the redacting
-/// heartbeat actually wrote — reading an ambient home could report an absence
-/// that proves nothing.
 #[test]
 fn private_candidate_adoption_gate_progress_is_redacted_before_persistence() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -753,11 +695,6 @@ fn private_candidate_adoption_gate_progress_is_redacted_before_persistence() {
     assert!(!persisted.contains("private output secret"));
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). The alias resolves across two indexed attempts to project the
-/// adoption owned by the *earlier* one, so the Cook index, both runs and the
-/// alias read all have to name one installation. An alias resolved against
-/// another home's index would name attempts this store has never heard of.
 #[test]
 fn cook_alias_status_projects_active_adoption_remediation() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -817,15 +754,6 @@ fn cook_alias_status_projects_active_adoption_remediation() {
     );
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). The gate process group is persisted on this record and the
-/// cancellation reaps whatever group that record names, so planting the gate
-/// identity in one home and cancelling from another would either reap nothing
-/// or reap a group this test never spawned. The run is controller-local — no
-/// runner id and no runner job id — so `cancel_run_in_store` never reaches
-/// `classify_live_cancellation`'s runner-backed branch and the process-global
-/// runner-continuation registry stays untouched. Same argument as
-/// `candidate_adoption_cancellation_persists_request_before_group_termination`.
 #[cfg(unix)]
 #[test]
 fn candidate_adoption_reconciles_and_cancels_an_orphaned_gate_group() {
@@ -914,11 +842,6 @@ fn candidate_adoption_reconciles_and_cancels_an_orphaned_gate_group() {
     reaper.join().expect("join gate reaper").expect("reap gate");
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). The run is controller-local — no runner id and no runner job id —
-/// so `cancel_run_in_store` never reaches `classify_live_cancellation`'s
-/// runner-backed branch and the process-global runner-continuation registry
-/// stays untouched. The spawned gate group is reaped exactly as before.
 #[cfg(unix)]
 #[test]
 fn candidate_adoption_cancellation_persists_request_before_group_termination() {
@@ -965,13 +888,8 @@ fn candidate_adoption_cancellation_persists_request_before_group_termination() {
         .expect("reap isolated gate");
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). The closing assertion is that the plan file was *not* rewritten, so
-/// the execution read has to address the same `plan.json` this test replaced —
-/// a rejection resolved from another home would leave the byte comparison
-/// passing for the wrong reason.
 #[test]
-fn execution_budget_unsupported_versions_fail_closed_without_rewrite() {
+fn execution_budget_reads_default_omission_and_reject_unsupported_versions_without_rewrite() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let lifecycle_store =
         crate::agent_task_lifecycle::AgentTaskLifecycleStore::new(context.path_roots());
@@ -981,6 +899,30 @@ fn execution_budget_unsupported_versions_fail_closed_without_rewrite() {
     let mut raw: Value =
         serde_json::from_str(&std::fs::read_to_string(&record.plan_path).expect("persisted plan"))
             .expect("plan json");
+    let mut omitted = raw.clone();
+    omitted["options"]
+        .as_object_mut()
+        .expect("schedule options")
+        .remove("execution_budget");
+    std::fs::write(
+        &record.plan_path,
+        serde_json::to_vec(&omitted).expect("serialize authored defaults"),
+    )
+    .expect("replace plan");
+
+    let preview = load_plan_in_store(&lifecycle_store, &record.run_id).expect("read-only preview");
+    assert_eq!(
+        preview.options.execution_budget,
+        AgentTaskExecutionBudget::default()
+    );
+    let before = std::fs::read_to_string(&record.plan_path).expect("unmodified preview file");
+    assert!(!before.contains("execution_budget"));
+
+    let executed = load_plan_for_execution_in_store(&lifecycle_store, &record.run_id)
+        .expect("canonical execution read");
+    assert_eq!(executed, preview);
+    assert_eq!(std::fs::read_to_string(&record.plan_path).unwrap(), before);
+
     for version in [0, 99] {
         raw["options"]["execution_budget"]["version"] = json!(version);
         let unsupported = serde_json::to_string_pretty(&raw).expect("serialize unsupported plan");
@@ -1071,13 +1013,6 @@ fn detached_lab_handoff_persists_inspectable_running_record() {
     });
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). The retry runs through `retry_with_runtime_admission_in_store` with
-/// `force = false` and `enforce_lineage_reservation = false` — the exact
-/// arguments `retry_in_store` passes — and a stub admission, because controller
-/// admission is machine-global by design and would otherwise reach the real
-/// operator runtime store once the home is no longer mutated. That is the same
-/// shape `submit_and_persist.rs:1490` already uses.
 #[test]
 fn retry_uses_controller_plan_when_runner_projection_replaces_plan_path() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -1190,81 +1125,6 @@ fn terminal_lab_record_persists_from_inside_a_config_lock_section() {
     });
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). The mirrored transport event is written onto this record and the
-/// log projection is read back off it, so the events the log exposes are the
-/// event this test persisted. The canonical event keeps the bounded transport
-/// payload under `data.transport` rather than exposing a second raw stream.
-#[test]
-fn logs_expose_mirrored_live_runner_events_before_terminal_aggregate() {
-    let context = homeboy_core::test_support::HermeticTestContext::new();
-    let lifecycle_store =
-        crate::agent_task_lifecycle::AgentTaskLifecycleStore::new(context.path_roots());
-    let command = vec!["homeboy".to_string(), "agent-task".to_string()];
-    let mut record = record_detached_lab_run_in_store(
-        &lifecycle_store,
-        DetachedLabRunRecord {
-            run_id: "live-runner-events",
-            runner_id: "homeboy-lab",
-            runner_job_id: "job-live",
-            remote_workspace: "/runner/workspace/homeboy",
-            remote_command: &command,
-        },
-    )
-    .expect("running proxy");
-    record.metadata["runner_job_events"] = json!([JobEvent {
-        sequence: 1,
-        job_id: uuid::Uuid::new_v4(),
-        kind: JobEventKind::Progress,
-        timestamp_ms: 42,
-        message: Some("provider started".to_string()),
-        data: Some(json!({
-            "provider": "openai/gpt-5.6-terra",
-            "phase": "implementing",
-            "activity": "editing lifecycle projection"
-        })),
-    }]);
-    lifecycle_store
-        .write_record(&record)
-        .expect("persist mirrored event");
-
-    let log = logs_in_store(&lifecycle_store, "live-runner-events").expect("live logs resolve");
-    let event = log
-        .events
-        .iter()
-        .find(|event| event.kind == "runner.progress")
-        .expect("runner progress");
-
-    assert!(event.data["message"]
-        .as_str()
-        .is_some_and(|message| message.contains("provider started")));
-    assert_eq!(
-        event.data["provider"].as_str(),
-        Some("openai/gpt-5.6-terra")
-    );
-    assert_eq!(event.data["phase"], "implementing");
-    assert_eq!(
-        event.data["activity"].as_str(),
-        Some("editing lifecycle projection")
-    );
-    assert_eq!(event.data["heartbeat_at_ms"], 42);
-    assert_eq!(event.data["transport"]["provider"], "openai/gpt-5.6-terra");
-    assert_eq!(
-        event.data["transport"]["activity"],
-        "editing lifecycle projection"
-    );
-}
-
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). Acceptance validates the runner identity a *previously persisted*
-/// record already holds, so the rejection only proves anything if the second
-/// acceptance is validated against the record the first one wrote. Reading a
-/// different home there would either reject for the wrong reason or find no
-/// record to conflict with at all.
-///
-/// The runner-continuation registry `reconcile_status_in_store` consults stays
-/// process-global by design: it is configured trust material and a subprocess
-/// contract, not a lifecycle root (#12618).
 #[test]
 fn terminal_lab_artifact_attachment_refuses_runner_provenance_mismatch() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -1314,11 +1174,6 @@ fn terminal_lab_artifact_attachment_refuses_runner_provenance_mismatch() {
     assert_eq!(error.details["field"], "lab_handoff");
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). Both handoffs and both reconciliations are made through siblings
-/// handed `lifecycle_store`; the terminal snapshot is supplied as a parameter,
-/// so no runner subsystem is consulted and the process-global
-/// runner-continuation registry stays untouched.
 #[test]
 fn accepted_handoff_waits_for_authoritative_aggregate_after_terminal_daemon_status() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -1390,13 +1245,6 @@ fn terminal_projection_keeps_prior_commit_when_interrupted_before_commit() {
     });
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). The fixture deliberately points `plan_path` at a *runner-local*
-/// path that does not exist here, and the claim is that hydration succeeds
-/// without reading it. Both writes, both reconciliations, the status, the
-/// artifact reports and the aggregate read all have to name one installation —
-/// and the closing idempotence assertion (still exactly one artifact after a
-/// replay) is a population count over that one home.
 #[test]
 fn terminal_proxy_reconciliation_hydrates_persisted_nested_result_idempotently() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -1499,19 +1347,6 @@ fn terminal_proxy_reconciliation_hydrates_persisted_nested_result_idempotently()
     );
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). Reconciliation is not a pure function of the in-memory record it
-/// mutates: it binds the pending handoff, reads the aggregate to decide
-/// idempotence and commits the terminal projection, all durably. Those writes
-/// and that read have to name the installation the planned proxy was persisted
-/// into, or the terminal record asserted below would be reconciled from one
-/// home's aggregate and committed into another's (#7505).
-///
-/// The proxy is created through the `*_with_submission_in_store` form because
-/// the default Lab-offload submission admits through the machine-global
-/// controller-runtime store; see `stub_lab_offload_submission`. Nothing here
-/// asserts on controller-runtime provenance, so the stub pin is invisible to
-/// this test.
 #[test]
 fn transport_proxy_snapshot_reconciliation_advances_queued_lifecycle() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -1563,15 +1398,6 @@ fn transport_proxy_snapshot_reconciliation_advances_queued_lifecycle() {
     );
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). Artifact projection writes bytes into an artifact root and an index
-/// row into an observation database, and this test then resolves the logical id
-/// back out of both. `ObservationStore::open_initialized_in_roots` is the rooted
-/// counterpart of the ambient `open_initialized()` — same maintenance mode, both
-/// the database and the artifact root bound from the same `PathRoots` the
-/// lifecycle store projected into. Opening the ambient store here would index an
-/// injected artifact root against another home's database, which is the exact
-/// split #7505 exists to stop.
 #[test]
 fn terminal_executor_artifacts_are_projected_under_logical_ids() {
     with_isolated_home(|_| {
@@ -1758,11 +1584,6 @@ fn terminal_executor_artifacts_are_projected_under_logical_ids() {
     });
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). The closing assertion is that the tampered artifact was *not*
-/// indexed, so the observation store queried has to be the one the rejected
-/// projection would have written into — the rooted opener binds both it and the
-/// artifact root from the same `PathRoots` the lifecycle store used.
 #[test]
 fn terminal_executor_artifact_projection_rejects_mismatched_bytes() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -1964,10 +1785,6 @@ fn duplicate_runner_artifact_ids_fail_closed_before_projection() {
     });
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). Both promotion writes and the record they are read back from are
-/// the injected store's, so `latest_promotion` and the promotion history length
-/// asserted below describe one home rather than a mixture of two.
 #[test]
 fn corrected_promotion_replaces_gate_failed_latest_proof() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -2129,64 +1946,6 @@ fn sparse_aggregate_only_remote_dispatch_failure_adds_remote_evidence_refs() {
     });
 }
 
-/// Existing terminal provider evidence survives status reconciliation.
-#[test]
-fn status_preserves_existing_terminal_runtime_evidence() {
-    with_isolated_home(|_| {
-        let lifecycle_store = test_lifecycle_store();
-        let mut plan = test_plan();
-        plan.tasks[0].executor.backend = "pi".to_string();
-        let aggregate = succeeded_aggregate(&plan);
-        let record = record_completed_run(&plan, &aggregate, Some("existing-runtime"))
-            .expect("terminal record");
-        {
-            let _config = homeboy_core::test_support::EnvVarGuard::set(
-                homeboy_core::paths::HOMEBOY_CONFIG_ROOT_ENV,
-                lifecycle_store.roots().config(),
-            );
-            let _data = homeboy_core::test_support::EnvVarGuard::set(
-                homeboy_core::paths::HOMEBOY_DATA_DIR_ENV,
-                lifecycle_store.roots().data(),
-            );
-            rewrite_record_for_test(&record.run_id, |record| {
-                record.lifecycle.provider_runtime[0].metadata = json!({
-                    "evidence_source": "native_provider",
-                    "manual": true,
-                });
-            })
-        }
-        .expect("native evidence persisted");
-        let before = lifecycle_store
-            .read_record(&record.run_id)
-            .expect("record before status");
-
-        let loaded = reconcile_status_in_store(
-            &lifecycle_store,
-            &record.run_id,
-            AgentTaskStatusOptions::default(),
-            false,
-        )
-        .expect("status preserves runtime evidence")
-        .record;
-        let after = lifecycle_store
-            .read_record(&record.run_id)
-            .expect("record after status");
-
-        assert_eq!(
-            loaded.lifecycle.provider_runtime,
-            before.lifecycle.provider_runtime
-        );
-        assert_eq!(
-            after.lifecycle.provider_runtime,
-            before.lifecycle.provider_runtime
-        );
-        assert_eq!(
-            loaded.lifecycle.provider_runtime[0].metadata["manual"],
-            true
-        );
-    });
-}
-
 /// Status, logs, artifacts and existence describe the same sanitized run identity.
 #[test]
 fn lifecycle_store_round_trips_record_log_artifacts_and_lifecycle_contract() {
@@ -2257,11 +2016,6 @@ fn lifecycle_store_round_trips_record_log_artifacts_and_lifecycle_contract() {
     });
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). The successor identity, the inherited notification route, and the
-/// plan read back for it all follow the injected root, so the retry lineage
-/// asserted below is the one this store recorded. The admission is stubbed for
-/// the same reason as `retry_uses_controller_plan_when_runner_projection_replaces_plan_path`.
 #[test]
 fn retry_submits_new_run_from_existing_plan() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -2302,10 +2056,6 @@ fn retry_submits_new_run_from_existing_plan() {
     assert_eq!(loaded_plan.plan_id, "plan-a");
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). The stale record is seeded and reclaimed through the same injected
-/// store, so the reclaim evidence asserted below cannot have been produced by
-/// another home holding this run id.
 #[test]
 fn mark_running_reclaims_stale_running_record() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -2332,12 +2082,6 @@ fn mark_running_reclaims_stale_running_record() {
     assert_eq!(running.metadata["runner_pid"], json!(std::process::id()));
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). The owned process identity is planted through the same store the
-/// cancellation reads, so the pids it signals are the ones this test spawned.
-/// The run carries no runner id or runner job id, so `cancel_run_in_store`
-/// never enters `classify_live_cancellation`'s runner-backed branch and the
-/// process-global runner-continuation registry is not consulted.
 #[cfg(unix)]
 #[test]
 fn cancel_run_signals_live_running_record() {
@@ -2456,50 +2200,6 @@ fn record_health_reports_unsupported_and_malformed_records_as_malformed() {
     });
 }
 
-/// Log events preserve the completed aggregate's per-event envelope.
-#[test]
-fn logs_return_the_canonical_control_plane_event_page() {
-    with_isolated_home(|_| {
-        let lifecycle_store = test_lifecycle_store();
-        let plan = test_plan();
-        let mut aggregate = succeeded_aggregate(&plan);
-        aggregate.events = vec![
-            AgentTaskProgressEvent {
-                task_id: "task-a".to_string(),
-                state: ControlPlaneState::Running,
-                attempt: 1,
-                message: Some("started".to_string()),
-            },
-            AgentTaskProgressEvent {
-                task_id: "task-a".to_string(),
-                state: ControlPlaneState::Succeeded,
-                attempt: 1,
-                message: Some("ok".to_string()),
-            },
-        ];
-        record_completed_run(&plan, &aggregate, Some("run-event-envelope")).expect("recorded");
-
-        let log = logs_in_store(&lifecycle_store, "run-event-envelope").expect("logs");
-
-        assert_eq!(
-            log.schema,
-            homeboy_control_plane_contract::CONTROL_PLANE_EVENT_PAGE_SCHEMA
-        );
-        let running = log
-            .events
-            .iter()
-            .find(|event| event.data["state"] == "running")
-            .expect("running progress");
-        assert!(log.events.iter().any(|event| event.data["message"] == "ok"));
-        assert_eq!(
-            running.schema,
-            homeboy_control_plane_contract::CONTROL_PLANE_EVENT_SCHEMA
-        );
-        assert_eq!(running.run.as_str(), "run-event-envelope");
-        assert_eq!(running.task.as_ref().map(|id| id.as_str()), Some("task-a"));
-    });
-}
-
 /// A run that finished with a recoverable candidate is terminal, so
 /// `set_run_state` stamps `finished_at` exactly as for the other terminal
 /// states; a non-terminal state does not. Guards the drift where the setter's
@@ -2612,77 +2312,45 @@ fn controller_local_status_answers_without_any_runner_interaction() {
 }
 
 #[test]
-fn a_runner_backed_status_still_reconciles_against_the_runner() {
+fn runner_backed_status_probes_unless_the_caller_opts_out() {
     super::ensure_runner_continuation_provider_reset_hook();
     with_isolated_home(|_| {
         let interactions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let _provider = RunnerContinuationTestGuard::install(Box::new(CountingRunnerProvider {
             interactions: interactions.clone(),
         }));
-
-        let command = vec!["homeboy".to_string(), "agent-task".to_string()];
-        record_detached_lab_run(DetachedLabRunRecord {
-            run_id: "runner-backed-status",
-            runner_id: "homeboy-lab",
-            runner_job_id: "job-10418",
-            remote_workspace: "/runner/workspace/repo",
-            remote_command: &command,
-        })
-        .expect("detached handoff recorded");
-
-        let outcome = reconcile_status_with_options(
-            "runner-backed-status",
-            AgentTaskStatusOptions::default(),
-        )
-        .expect("runner-backed status resolves");
-
-        assert!(
-            interactions.load(std::sync::atomic::Ordering::SeqCst) > 0,
-            "a runner-backed running record must still reconcile against its runner"
-        );
-        assert!(!outcome.runner_probe.controller_local);
-        assert!(outcome.runner_probe.performed);
-        assert_eq!(outcome.runner_probe.skipped_reason, None);
-    });
-}
-
-#[test]
-fn a_caller_can_opt_a_runner_backed_status_out_of_every_runner_probe() {
-    super::ensure_runner_continuation_provider_reset_hook();
-    with_isolated_home(|_| {
-        let interactions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let _provider = RunnerContinuationTestGuard::install(Box::new(CountingRunnerProvider {
-            interactions: interactions.clone(),
-        }));
-
-        let command = vec!["homeboy".to_string(), "agent-task".to_string()];
-        record_detached_lab_run(DetachedLabRunRecord {
-            run_id: "runner-backed-local-only",
-            runner_id: "homeboy-lab",
-            runner_job_id: "job-10418-local",
-            remote_workspace: "/runner/workspace/repo",
-            remote_command: &command,
-        })
-        .expect("detached handoff recorded");
-
-        let outcome = reconcile_status_with_options(
-            "runner-backed-local-only",
-            AgentTaskStatusOptions {
-                runner_probe: AgentTaskRunnerProbe::Never,
-            },
-        )
-        .expect("local-only status resolves");
-
-        assert_eq!(
-            interactions.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "--no-runner-probe must not reach the runner"
-        );
-        assert!(!outcome.runner_probe.performed);
-        assert_eq!(
-            outcome.runner_probe.skipped_reason,
-            Some(RUNNER_PROBE_SKIPPED_CALLER_OPTED_OUT)
-        );
+        for (suffix, options, expected_skip) in [
+            ("auto", AgentTaskStatusOptions::default(), None),
+            (
+                "local",
+                AgentTaskStatusOptions {
+                    runner_probe: AgentTaskRunnerProbe::Never,
+                },
+                Some(RUNNER_PROBE_SKIPPED_CALLER_OPTED_OUT),
+            ),
+        ] {
+            let run_id = format!("runner-backed-status-{suffix}");
+            let command = vec!["homeboy".to_string(), "agent-task".to_string()];
+            record_detached_lab_run(DetachedLabRunRecord {
+                run_id: &run_id,
+                runner_id: "homeboy-lab",
+                runner_job_id: &format!("job-{suffix}"),
+                remote_workspace: "/runner/workspace/repo",
+                remote_command: &command,
+            })
+            .expect("detached handoff recorded");
+            interactions.store(0, std::sync::atomic::Ordering::SeqCst);
+            let outcome = reconcile_status_with_options(&run_id, options).expect("status resolves");
+            let probed = expected_skip.is_none();
+            assert_eq!(
+                interactions.load(std::sync::atomic::Ordering::SeqCst) > 0,
+                probed,
+                "{suffix}"
+            );
+            assert!(!outcome.runner_probe.controller_local);
+            assert_eq!(outcome.runner_probe.performed, probed);
+            assert_eq!(outcome.runner_probe.skipped_reason, expected_skip);
+        }
     });
 }
 
@@ -2745,7 +2413,7 @@ fn durable_aggregate_read_returns_within_the_readonly_sqlite_contention_budget()
         // The contract is "one read-only busy budget, then a classified busy
         // refusal", not a wall-clock number: SQLite's busy timeout sums its
         // requested sleeps, which overshoot by a host-dependent amount
-        // (macOS timer slack), so an absolute bound measured the host. Each
+        // (macOS timer coalescing), so an absolute bound measured the host. Each
         // contended read-only step waits exactly one budget and then fails,
         // so the bound holds iff the first contended step — the Cook-alias
         // lookup in front of the record — reports busy and the read stops

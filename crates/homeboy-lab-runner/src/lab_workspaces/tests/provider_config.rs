@@ -749,9 +749,13 @@ fn path_setting_local_file_syncs_containing_checkout() {
         format!("tool_bin={}", tool_bin.display()),
     ];
 
-    let workspaces =
-        path_values_extra_workspaces(path_setting_values(&args), &source, "path_setting")
-            .expect("workspaces");
+    let workspaces = path_values_extra_workspaces(
+        path_setting_values(&args)
+            .into_iter()
+            .map(|value| (value, "path_setting")),
+        &source,
+    )
+    .expect("workspaces");
 
     assert_eq!(workspaces.len(), 1);
     assert_eq!(workspaces[0].role, "path_setting");
@@ -797,9 +801,19 @@ fn path_setting_bench_env_directory_values_sync_extra_workspaces() {
         ),
     ];
 
-    let workspaces =
-        path_values_extra_workspaces(path_setting_values(&args), &source, "path_setting")
-            .expect("workspaces");
+    let paths = path_setting_values(&args);
+    let mut with_reference = args;
+    with_reference.push(format!(
+        "--setting=bench_env.TRANSFORMER_REFERENCE={}",
+        "a".repeat(40)
+    ));
+    assert_eq!(path_setting_values(&with_reference), paths);
+
+    let workspaces = path_values_extra_workspaces(
+        paths.into_iter().map(|value| (value, "path_setting")),
+        &source,
+    )
+    .expect("workspaces");
 
     assert_eq!(workspaces.len(), 1);
     assert_eq!(workspaces[0].role, "path_setting");

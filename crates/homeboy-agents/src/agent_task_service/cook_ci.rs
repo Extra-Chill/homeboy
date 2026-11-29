@@ -181,7 +181,11 @@ pub(crate) fn settle_awaiting_ci(
     if report.status != CookStatus::AwaitingCi {
         return Ok(());
     }
-    let Some(receipt) = await_cook_ci(store, &report.cook_id, source, cadence, sleep)? else {
+    let Some(receipt) = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+        .time("cook.wait_for_ci", || {
+            await_cook_ci(store, &report.cook_id, source, cadence, sleep)
+        })?
+    else {
         return Ok(());
     };
     if let Some((status, disposition, code, stop_reason)) = ci_outcome(&receipt) {

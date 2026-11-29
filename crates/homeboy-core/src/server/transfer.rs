@@ -1,4 +1,4 @@
-use super::SshClient;
+use super::{CommandObservation, SshClient};
 use crate::engine::command::{
     wait_with_bounded_output_supervised_with_progress_owned, ExecutionOwner,
     SupervisedCommandHeartbeat, DEFAULT_CAPTURE_LIMIT_BYTES,
@@ -54,6 +54,26 @@ pub struct TransferOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub dry_run: bool,
+    /// Backend command status, distinct from the CLI's normalized exit code.
+    #[serde(skip)]
+    pub command_status: Option<TransferCommandStatus>,
+}
+
+#[derive(Debug)]
+pub struct TransferCommandStatus {
+    pub exit_code: i32,
+    pub timed_out: bool,
+    pub observation: CommandObservation,
+}
+
+impl From<&std::process::ExitStatus> for TransferCommandStatus {
+    fn from(status: &std::process::ExitStatus) -> Self {
+        Self {
+            exit_code: status.code().unwrap_or(-1),
+            timed_out: false, // The transfer backend does not impose a deadline.
+            observation: CommandObservation::Complete,
+        }
+    }
 }
 
 fn transfer_output(
@@ -79,6 +99,7 @@ fn transfer_output(
         success,
         error,
         dry_run,
+        command_status: None,
     }
 }
 
@@ -549,7 +570,7 @@ fn execute_plan_with(
                     plan.method,
                     plan.direction,
                     plan.effective_recursive,
-                    &String::from_utf8_lossy(&output.stderr),
+                    &output,
                 );
             }
             Err(error) => {
@@ -559,7 +580,7 @@ fn execute_plan_with(
                     plan.direction,
                     plan.effective_recursive,
                     "ssh preparation",
-                    &error,
+                    error,
                 );
             }
         }
@@ -614,70 +635,36 @@ fn execute_plan_with(
             scope
         );
     }) {
-        Ok(out) => {
-            let success = out.status.success();
-            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-
-            if !success {
-                let detail = bounded_detail(stderr.trim());
-                eprintln!(
-                    "[transfer] phase=failed source={} destination={} scope={} detail={}; destination may be partial; retry: {}",
-                    source,
-                    destination,
-                    scope,
-                    detail,
-                    retry_command(config),
-                );
-            } else {
-                log_status!("transfer", "Complete");
-            }
-
-            let error = (!success).then(|| {
-                format!(
-                    "{}; destination may be partial; retry: {}",
-                    bounded_detail(stderr.trim()),
-                    retry_command(config)
-                )
-            });
-
+        Ok(out) if out.status.success() => {
+            log_status!("transfer", "Complete");
             Ok((
                 transfer_output(
                     config,
                     plan.method,
                     plan.direction,
                     plan.effective_recursive,
-                    success,
-                    error,
+                    true,
+                    None,
                     false,
                 ),
-                if success { 0 } else { 1 },
+                0,
             ))
         }
-        Err(e) => {
-            let error = format!(
-                "Failed to execute {backend_label}: {e}; destination may be partial; retry: {}",
-                retry_command(config)
-            );
-            eprintln!(
-                "[transfer] phase=failed source={} destination={} scope={}; destination may be partial; retry: {}",
-                source,
-                destination,
-                scope,
-                retry_command(config),
-            );
-            Ok((
-                transfer_output(
-                    config,
-                    plan.method,
-                    plan.direction,
-                    plan.effective_recursive,
-                    false,
-                    Some(error),
-                    false,
-                ),
-                1,
-            ))
-        }
+        Ok(out) => transfer_backend_failure(
+            config,
+            plan.method,
+            plan.direction,
+            plan.effective_recursive,
+            &out,
+        ),
+        Err(error) => transfer_execution_failure(
+            config,
+            plan.method,
+            plan.direction,
+            plan.effective_recursive,
+            backend_label,
+            error,
+        ),
     }
 }
 
@@ -686,12 +673,12 @@ fn transfer_backend_failure(
     method: String,
     direction: String,
     effective_recursive: bool,
-    stderr: &str,
+    command_output: &crate::engine::command::BoundedCommandOutput,
 ) -> crate::Result<(TransferOutput, i32)> {
     let source = bounded_identity(&effective_source(config));
     let destination = bounded_identity(&effective_destination(config));
     let scope = transfer_scope(config, effective_recursive);
-    let detail = bounded_detail(stderr.trim());
+    let detail = transfer_stderr_detail(&String::from_utf8_lossy(&command_output.stderr));
     eprintln!(
         "[transfer] phase=failed source={} destination={} scope={} detail={}; destination may be partial; retry: {}",
         source,
@@ -700,22 +687,21 @@ fn transfer_backend_failure(
         detail,
         retry_command(config),
     );
-    Ok((
-        transfer_output(
-            config,
-            method,
-            direction,
-            effective_recursive,
-            false,
-            Some(format!(
-                "{}; destination may be partial; retry: {}",
-                detail,
-                retry_command(config)
-            )),
-            false,
-        ),
-        1,
-    ))
+    let mut output = transfer_output(
+        config,
+        method,
+        direction,
+        effective_recursive,
+        false,
+        Some(format!(
+            "{}; destination may be partial; retry: {}",
+            detail,
+            retry_command(config)
+        )),
+        false,
+    );
+    output.command_status = Some((&command_output.status).into());
+    Ok((output, 1))
 }
 
 fn transfer_execution_failure(
@@ -724,7 +710,7 @@ fn transfer_execution_failure(
     direction: String,
     effective_recursive: bool,
     backend_label: &str,
-    error: &std::io::Error,
+    (error, observation): (std::io::Error, CommandObservation),
 ) -> crate::Result<(TransferOutput, i32)> {
     let source = bounded_identity(&effective_source(config));
     let destination = bounded_identity(&effective_destination(config));
@@ -736,21 +722,24 @@ fn transfer_execution_failure(
         scope,
         retry_command(config),
     );
-    Ok((
-        transfer_output(
-            config,
-            method,
-            direction,
-            effective_recursive,
-            false,
-            Some(format!(
-                "Failed to execute {backend_label}: {error}; destination may be partial; retry: {}",
-                retry_command(config)
-            )),
-            false,
-        ),
-        1,
-    ))
+    let mut output = transfer_output(
+        config,
+        method,
+        direction,
+        effective_recursive,
+        false,
+        Some(format!(
+            "Failed to execute {backend_label}: {error}; destination may be partial; retry: {}",
+            retry_command(config)
+        )),
+        false,
+    );
+    output.command_status = Some(TransferCommandStatus {
+        exit_code: -1,
+        timed_out: false,
+        observation,
+    });
+    Ok((output, 1))
 }
 
 fn effective_destination(config: &TransferConfig) -> String {
@@ -761,8 +750,13 @@ fn bounded_identity(value: &str) -> String {
     bounded_text(value, 160)
 }
 
-fn bounded_detail(value: &str) -> String {
-    bounded_text(value, 1024)
+fn transfer_stderr_detail(stderr: &str) -> String {
+    let stderr = stderr.trim();
+    if stderr.is_empty() {
+        "no stderr".to_string()
+    } else {
+        bounded_text(stderr, 1024)
+    }
 }
 
 fn bounded_text(value: &str, limit: usize) -> String {
@@ -778,10 +772,13 @@ fn bounded_text(value: &str, limit: usize) -> String {
     value
 }
 
+type TransferCommandResult =
+    Result<crate::engine::command::BoundedCommandOutput, (std::io::Error, CommandObservation)>;
+
 fn run_transfer_command(
     command: &mut Command,
     heartbeat: impl FnMut(Duration),
-) -> std::io::Result<crate::engine::command::BoundedCommandOutput> {
+) -> TransferCommandResult {
     run_transfer_command_with_policy(
         command,
         TRANSFER_HEARTBEAT_QUIET_AFTER,
@@ -797,12 +794,13 @@ fn run_transfer_command_with_policy(
     interval: Duration,
     poll_interval: Duration,
     mut heartbeat: impl FnMut(Duration),
-) -> std::io::Result<crate::engine::command::BoundedCommandOutput> {
+) -> TransferCommandResult {
     command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
-    let mut owner = ExecutionOwner::spawn(command)?;
+    let mut owner =
+        ExecutionOwner::spawn(command).map_err(|error| (error, CommandObservation::SpawnFailed))?;
     let mut schedule = TransferHeartbeatSchedule::new(quiet_after);
     let output = wait_with_bounded_output_supervised_with_progress_owned(
         &mut owner,
@@ -818,7 +816,8 @@ fn run_transfer_command_with_policy(
             }
             Ok(())
         },
-    )?;
+    )
+    .map_err(|error| (error, CommandObservation::TransportObservationFailed))?;
     Ok(output.output)
 }
 
@@ -907,9 +906,10 @@ mod tests {
     use crate::test_support::with_isolated_home;
 
     use super::{
-        bounded_detail, bounded_identity, execute_plan, execute_plan_with, parse_target, plan_push,
-        retry_command, run_transfer_command_with_policy, scp_args, transfer, transfer_scope,
-        TransferBackend, TransferConfig, TransferOutput, TransferPlan, TransferTarget,
+        bounded_identity, execute_plan, execute_plan_with, parse_target, plan_push, retry_command,
+        run_transfer_command_with_policy, scp_args, transfer, transfer_scope,
+        transfer_stderr_detail, TransferBackend, TransferConfig, TransferOutput, TransferPlan,
+        TransferTarget,
     };
     use crate::server::{ManagedSshSession, SshClient};
 
@@ -1049,6 +1049,7 @@ mod tests {
             success: true,
             error: None,
             dry_run: true,
+            command_status: None,
         };
 
         assert_eq!(
@@ -1218,14 +1219,14 @@ mod tests {
         assert!(identity.ends_with("..."));
         assert!(identity.len() <= 160);
 
-        let detail = bounded_detail(&format!("failed\r\n{}", "x".repeat(2000)));
+        let detail = transfer_stderr_detail(&format!("failed\r\n{}", "x".repeat(2000)));
         assert!(!detail.contains(['\r', '\n']));
         assert!(detail.ends_with("..."));
         assert!(detail.len() <= 1024);
 
         // Truncation lands inside a multi-byte character without panicking.
         let identity = bounded_identity(&format!("{}ézzz", "a".repeat(156)));
-        let detail = bounded_detail(&format!("{}ézzz", "a".repeat(1020)));
+        let detail = transfer_stderr_detail(&format!("{}ézzz", "a".repeat(1020)));
         assert!(identity.ends_with("..."));
         assert!(identity.len() <= 160);
         assert!(detail.ends_with("..."));
@@ -1284,6 +1285,10 @@ mod tests {
         assert_eq!(code, 1);
         assert!(!output.success);
         assert!(!output.effective_recursive);
+        let status = output.command_status.expect("backend command status");
+        assert_eq!(status.exit_code, 7);
+        assert!(!status.timed_out);
+        assert_eq!(status.observation, super::CommandObservation::Complete);
         let error = output.error.expect("failure diagnostic");
         assert!(error.contains('\u{fffd}'));
         assert!(error.contains("backend failure"));

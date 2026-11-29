@@ -226,7 +226,7 @@ timeout_diagnostic_line="${timeout_diagnostic_line%%$'\n'*}"
 [ "${#timeout_diagnostic_line}" -le 482 ] || { printf 'FAIL: timeout diagnostic exceeds the visible bound\n'; exit 1; }
 printf 'PASS: timeout bounds huge diagnostics\n'
 
-import_command="$(timeout_import_command)"
+import_command="$(artifact_import_command)"
 read -r -a import_args <<< "${import_command}"
 [ "${#import_args[@]}" -eq 12 ] || { printf 'FAIL: timeout import command did not parse into required arguments\n'; exit 1; }
 [ "${import_args[3]}" = '--from-gh-actions' ] && [ "${import_args[4]}" = '--component' ] && [ "${import_args[6]}" = '--repo' ] && [ "${import_args[8]}" = '--artifact-glob' ] && [ "${import_args[10]}" = '--run-id' ] || { printf 'FAIL: timeout import command is missing required CLI flags\n'; exit 1; }

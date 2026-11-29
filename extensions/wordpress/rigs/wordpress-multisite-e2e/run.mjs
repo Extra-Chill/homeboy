@@ -2,7 +2,7 @@
 /**
  * External dependencies
  */
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -10,6 +10,8 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 const WP_CODEBOX_MAX_BUFFER_BYTES = 50 * 1024 * 1024;
+const WP_CODEBOX_BUNDLE_KIND = 'wp_codebox_bundle';
+const WP_CODEBOX_BUNDLE_SCHEMA = 'wp-codebox/recipe-run-artifact-pointer/v1';
 
 const packageRoot = path.dirname(fileURLToPath(import.meta.url));
 const requireFromHere = createRequire(import.meta.url);
@@ -371,9 +373,20 @@ async function main() {
   const temporary = await mkdtemp(path.join(os.tmpdir(), 'wordpress-multisite-e2e-'));
   const recipePath = path.join(temporary, 'recipe.json');
   const resultPath = process.env.HOMEBOY_NETWORK_E2E_RESULT_FILE || path.join(temporary, 'result.json');
-  await writeFile(recipePath, `${JSON.stringify(recipe, null, 2)}\n`);
+  const observed = !dryRun && Boolean(process.env.HOMEBOY_RIG_ARTIFACT_MANIFEST);
+  let bundle;
+  let succeeded = false;
 
   try {
+    if (observed) {
+      // The caller's root can also be Homeboy's persistence root. Register
+      // only this invocation's files, not the parent into which Homeboy copies.
+      const artifactRoot = path.resolve(recipe.artifacts.directory);
+      await mkdir(artifactRoot, { recursive: true });
+      bundle = await mkdtemp(path.join(artifactRoot, 'wp-codebox-'));
+      recipe.artifacts.directory = bundle;
+    }
+    await writeFile(recipePath, `${JSON.stringify(recipe, null, 2)}\n`);
     runCodebox(['recipe', 'validate', '--recipe', recipePath, '--json']);
     const args = ['recipe-run', '--recipe', recipePath, '--artifacts', recipe.artifacts.directory, '--json'];
     if (dryRun) {
@@ -386,9 +399,37 @@ async function main() {
     if (!dryRun && envelope.success !== true) {
       throw new Error('WP Codebox multisite recipe did not succeed.');
     }
+    succeeded = true;
+    if (bundle) {
+      await registerCodeboxBundle(bundle);
+    }
     process.stdout.write(result.stdout);
+  } catch (error) {
+    if (bundle && !succeeded) {
+      try {
+        await registerCodeboxBundle(bundle);
+      } catch (registrationError) {
+        console.error(registrationError.message);
+      }
+    }
+    throw error;
   } finally {
     await rm(temporary, { recursive: true, force: true });
+  }
+}
+
+async function registerCodeboxBundle(bundle) {
+  if ((await readdir(bundle)).length === 0) {
+    await rm(bundle, { recursive: true });
+    return;
+  }
+  const homeboy = process.env.HOMEBOY_BIN || process.env.HOMEBOY_RUNTIME_EXECUTABLE || 'homeboy';
+  const result = spawnSync(homeboy, [
+    'rig', 'artifact', 'register', '--kind', WP_CODEBOX_BUNDLE_KIND,
+    '--schema', WP_CODEBOX_BUNDLE_SCHEMA, '--path', bundle,
+  ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  if (result.status !== 0) {
+    throw new Error(`Could not register WP Codebox bundle at ${bundle}: ${result.error?.message || result.stderr?.trim() || result.stdout?.trim() || result.signal || result.status}`);
   }
 }
 
@@ -443,5 +484,13 @@ function parseSettings(raw) {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  await main();
+  try {
+    await main();
+  } catch (error) {
+    if (!Number.isInteger(error.status) || error.status === 0) {
+      throw error;
+    }
+    console.error(error.message);
+    process.exitCode = error.status;
+  }
 }

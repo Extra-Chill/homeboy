@@ -34,6 +34,23 @@ pub fn before_command_start() -> Result<()> {
     Ok(())
 }
 
+/// Differential probes are not candidate verification jobs. In an ordered
+/// round they must not start or update a replacement gate's recovery fence.
+pub(crate) fn without_candidate_tracking<T>(operation: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Start>, Option<Submitted>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BEFORE_COMMAND.with(|slot| *slot.borrow_mut() = self.0.take());
+            ON_JOB_SUBMITTED.with(|slot| *slot.borrow_mut() = self.1.take());
+        }
+    }
+    let _restore = Restore(
+        BEFORE_COMMAND.with(|slot| slot.take()),
+        ON_JOB_SUBMITTED.with(|slot| slot.take()),
+    );
+    operation()
+}
+
 /// Run `operation` with `submitted` recording each runner job a gate hands
 /// to a remote daemon, so recovery can find the job after a controller that
 /// died before it saw the job start (#18709).

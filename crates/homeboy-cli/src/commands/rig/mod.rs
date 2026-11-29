@@ -51,6 +51,16 @@ impl RigArgs {
         )
     }
 
+    pub(crate) fn source_list_json(&self) -> Option<bool> {
+        match &self.command {
+            RigCommand::Sources { command: None } => Some(false),
+            RigCommand::Sources {
+                command: Some(sources::RigSourcesCommand::List(args)),
+            } => Some(args.json),
+            _ => None,
+        }
+    }
+
     pub(crate) fn runner_install_request(&self) -> Option<(&str, Option<&str>, bool)> {
         match &self.command {
             RigCommand::Install {
@@ -312,6 +322,9 @@ enum RigArtifactCommand {
         /// Existing local file or directory to retain.
         #[arg(long)]
         path: std::path::PathBuf,
+        /// Versioned format identifier for the retained artifact.
+        #[arg(long)]
+        schema: Option<String>,
     },
 }
 
@@ -410,6 +423,27 @@ struct RigRunArgs {
     args: Vec<String>,
 }
 
+pub(crate) fn source_list_command_run(args: RigArgs) -> super::output_runtime::CommandRun {
+    use super::output_runtime::CommandRun;
+    use super::utils::response::map_cmd_result_to_json;
+
+    let result = run(args);
+    let summary = match &result {
+        Ok((RigCommandOutput::Sources(output), _)) => match &output.report {
+            output::RigSourcesReport::List(report) => Some(sources::render_list(report)),
+            _ => None,
+        },
+        _ => None,
+    };
+    let (payload, exit_code) = map_cmd_result_to_json(result);
+    match summary {
+        Some(summary) if payload.is_ok() => {
+            CommandRun::from_raw_stdout("rig", Ok(summary), exit_code, Some(payload))
+        }
+        _ => CommandRun::from_stdout_result(payload, exit_code),
+    }
+}
+
 pub fn run(args: RigArgs) -> CmdResult<RigCommandOutput> {
     // Boundary: one `homeboy rig` invocation is one unit of work, so the config
     // root is resolved exactly once here and handed to the handlers that read
@@ -471,10 +505,14 @@ pub fn run(args: RigArgs) -> CmdResult<RigCommandOutput> {
 
 fn artifact(command: RigArtifactCommand) -> CmdResult<RigCommandOutput> {
     match command {
-        RigArtifactCommand::Register { kind, path } => Ok((
+        RigArtifactCommand::Register { kind, path, schema } => Ok((
             RigCommandOutput::ArtifactRegister(RigArtifactRegisterOutput {
                 command: "rig.artifact.register",
-                registration: rig::register_current_run_artifact(&kind, path)?,
+                registration: rig::register_current_run_artifact_with_schema(
+                    &kind,
+                    path,
+                    schema.as_deref(),
+                )?,
             }),
             0,
         )),

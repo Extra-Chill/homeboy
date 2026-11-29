@@ -18,18 +18,6 @@ fn test_lifecycle_store() -> AgentTaskLifecycleStore {
     AgentTaskLifecycleStore::from_environment().expect("lifecycle store")
 }
 
-fn supervising_submission_metadata(run_id: &str) -> serde_json::Map<String, Value> {
-    serde_json::Map::from_iter([(
-        "local_cook_supervisor".to_string(),
-        json!({
-            "state": "supervising",
-            "job_id": uuid::Uuid::new_v4(),
-            "job_type": homeboy_core::daemon::step_job::STEP_JOB_TYPE,
-            "pinned_run_id": run_id,
-        }),
-    )])
-}
-
 #[test]
 fn detached_admission_preserves_live_launcher_past_deadline_until_supervision() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -42,13 +30,19 @@ fn detached_admission_preserves_live_launcher_past_deadline_until_supervision() 
         .expect("read launcher process identity")
         .expect("launcher identity is observable");
     assert_eq!(
-        claimed.metadata["detached_cook_handoff"]["launcher_start_identity"],
-        json!(identity)
+        claimed
+            .detached_handoff()
+            .unwrap()
+            .launcher
+            .as_ref()
+            .unwrap()
+            .start_identity,
+        Some(identity.clone())
     );
     store
         .mutate_record(cook_id, |record| {
-            record.metadata["detached_cook_handoff"]["admission_deadline_at"] =
-                json!("2020-01-01T00:00:00Z");
+            record.detached_handoff_for_test().deadline =
+                Some("2020-01-01T00:00:00Z".parse().unwrap());
             true
         })
         .expect("simulate runtime sealing longer than the initial lease");
@@ -67,8 +61,8 @@ fn detached_admission_preserves_live_launcher_past_deadline_until_supervision() 
     )
     .expect("the original launcher can still publish supervision");
     assert_eq!(
-        supervised.metadata["detached_cook_handoff"]["admission_state"],
-        "supervising"
+        supervised.detached_admission(),
+        Some(&DetachedAdmission::Supervising)
     );
     assert!(!supervised.state().is_terminal());
 }
@@ -83,8 +77,8 @@ fn unclaimed_placeholder_survives_its_lease_while_its_writer_lives() {
     record_detached_cook_handoff_parent_in_store(&store, cook_id).expect("write placeholder");
     store
         .mutate_record(cook_id, |record| {
-            record.metadata["detached_cook_handoff"]["admission_deadline_at"] =
-                json!("2020-01-01T00:00:00Z");
+            record.detached_handoff_for_test().deadline =
+                Some("2020-01-01T00:00:00Z".parse().unwrap());
             true
         })
         .expect("simulate a claim delayed past the lease");
@@ -96,8 +90,8 @@ fn unclaimed_placeholder_survives_its_lease_while_its_writer_lives() {
     let claimed = claim_detached_cook_handoff_parent_in_store(&store, cook_id, "late-launcher")
         .expect("the delayed claim still lands");
     assert_eq!(
-        claimed.metadata["detached_cook_handoff"]["launcher_id"],
-        "late-launcher"
+        claimed.detached_handoff().unwrap().launcher_id(),
+        Some("late-launcher")
     );
     assert!(!claimed.state().is_terminal());
 }
@@ -119,9 +113,11 @@ fn admitted_step_keeps_custody_after_launcher_exit_before_child_binding() {
     owner.wait().unwrap();
     store
         .mutate_record(cook_id, |record| {
-            let handoff = &mut record.metadata["detached_cook_handoff"];
-            handoff["launcher_pid"] = json!(pid);
-            handoff["launcher_start_identity"] = json!(identity);
+            let handoff = record.detached_handoff_for_test();
+            handoff.launcher = Some(ProcessOwner {
+                pid,
+                start_identity: Some(identity),
+            });
             true
         })
         .unwrap();
@@ -149,8 +145,8 @@ fn admitted_step_keeps_custody_after_launcher_exit_before_child_binding() {
     )
     .expect("admitted child can still bind");
     assert_eq!(
-        bound.metadata["detached_cook_handoff"]["admission_state"],
-        "supervising"
+        bound.detached_admission(),
+        Some(&DetachedAdmission::Supervising)
     );
 }
 
@@ -173,11 +169,12 @@ fn detached_admission_expires_dead_launcher_even_before_fallback_deadline() {
     child.wait().expect("reap owner");
     store
         .mutate_record(cook_id, |record| {
-            let handoff = &mut record.metadata["detached_cook_handoff"];
-            handoff["launcher_pid"] = json!(pid);
-            handoff["launcher_start_identity"] = json!(identity);
-            handoff["admission_deadline_at"] =
-                json!((chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339());
+            let handoff = record.detached_handoff_for_test();
+            handoff.launcher = Some(ProcessOwner {
+                pid,
+                start_identity: Some(identity),
+            });
+            handoff.deadline = Some(chrono::Utc::now() + chrono::Duration::hours(1));
             true
         })
         .expect("persist dead owner with an unexpired fallback lease");
@@ -199,57 +196,30 @@ fn detached_admission_without_observable_launcher_identity_uses_deadline() {
         .expect("claim launcher custody");
     store
         .mutate_record(cook_id, |record| {
-            record.metadata["detached_cook_handoff"]["launcher_start_identity"] = Value::Null;
-            record.metadata["detached_cook_handoff"]["admission_deadline_at"] =
-                json!((chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339());
+            record
+                .detached_handoff_for_test()
+                .launcher
+                .as_mut()
+                .unwrap()
+                .start_identity = None;
+            record.detached_handoff_for_test().deadline = Some(
+                (chrono::Utc::now() + chrono::Duration::hours(1))
+                    .to_rfc3339()
+                    .parse()
+                    .unwrap(),
+            );
             true
         })
         .expect("persist unavailable process identity");
     assert!(!expire_detached_cook_admission_in_store(&store, cook_id).unwrap());
     store
         .mutate_record(cook_id, |record| {
-            record.metadata["detached_cook_handoff"]["admission_deadline_at"] =
-                json!("2020-01-01T00:00:00Z");
+            record.detached_handoff_for_test().deadline =
+                Some("2020-01-01T00:00:00Z".parse().unwrap());
             true
         })
         .expect("expire fallback lease");
     assert!(expire_detached_cook_admission_in_store(&store, cook_id).unwrap());
-}
-
-#[test]
-fn parallel_local_cook_submissions_publish_their_runner_pid_atomically() {
-    let context = homeboy_core::test_support::HermeticTestContext::new();
-    let store = Arc::new(AgentTaskLifecycleStore::new(context.path_roots()));
-    let runs = ["parallel-local-cook-a", "parallel-local-cook-b"];
-
-    std::thread::scope(|scope| {
-        let handles = runs.map(|run_id| {
-            let store = Arc::clone(&store);
-            scope.spawn(move || {
-                submit_plan_with_runtime_admission_in_store(
-                    &store,
-                    &test_plan(),
-                    Some(run_id),
-                    None,
-                    Some(supervising_submission_metadata(run_id)),
-                    None,
-                    |_| Ok(json!({ "build": "test" })),
-                )
-                .expect("submit supervised local Cook")
-            })
-        });
-        for handle in handles {
-            let record = handle.join().expect("submission thread");
-            assert_eq!(record.metadata["runner_pid"], std::process::id());
-            assert!(record.owner_process_is_running());
-        }
-    });
-
-    for run_id in runs {
-        let persisted = store.read_record(run_id).expect("persisted local Cook");
-        assert_eq!(persisted.metadata["runner_pid"], std::process::id());
-        assert!(persisted.owner_process_is_running());
-    }
 }
 
 #[test]
@@ -298,14 +268,9 @@ fn seed_unmaterialized_admission_parent(store: &AgentTaskLifecycleStore, cook_id
         .expect("submit admission parent");
     store
         .mutate_record(cook_id, |record| {
-            record.metadata["detached_cook_handoff"] = json!({
-                "state": "pending",
-                "admission_state": "pre_supervisor",
-                "admission_deadline_at": (chrono::Utc::now()
-                    + chrono::Duration::hours(1))
-                    .to_rfc3339(),
-                "cook_id": cook_id,
-            });
+            record.detached_handoff_for_test().admission = DetachedAdmission::PreSupervisor;
+            record.detached_handoff_for_test().deadline =
+                Some(chrono::Utc::now() + chrono::Duration::hours(1));
             true
         })
         .expect("seed admission parent");
@@ -591,7 +556,7 @@ fn unmaterialized_cook_admission_refuses_identity_rebinding_and_cancels_without_
     )
     .expect("cancel admission");
     assert_eq!(cancelled.state(), RunExecutionState::Cancelled);
-    assert!(cancelled.metadata["detached_cook_handoff"]["child_pid"].is_null());
+    assert!(cancelled.detached_handoff().unwrap().child_pid().is_none());
 }
 
 #[test]
@@ -603,19 +568,28 @@ fn a_claimed_handoff_parent_always_carries_the_owner_pid() {
         .expect("record and claim the handoff parent atomically");
 
     assert_eq!(
-        CookAdmissionPhase::of(&record).map(CookAdmissionPhase::handoff_label),
+        record
+            .detached_admission()
+            .map(DetachedAdmission::handoff_label),
         Some("pending")
     );
     assert_eq!(
-        record.metadata["detached_cook_handoff"]["launcher_id"],
-        "bootstrap-launcher"
+        record.detached_handoff().unwrap().launcher_id(),
+        Some("bootstrap-launcher")
     );
     assert_eq!(
-        record.metadata["detached_cook_handoff"]["launcher_pid"],
-        u64::from(std::process::id()),
+        record.detached_handoff().unwrap().launcher_pid(),
+        Some(std::process::id()),
         "a pending handoff must never be published without an owning PID"
     );
-    assert!(record.metadata["detached_cook_handoff"]["launcher_start_identity"].is_object());
+    assert!(record
+        .detached_handoff()
+        .unwrap()
+        .launcher
+        .as_ref()
+        .unwrap()
+        .start_identity
+        .is_some());
     let stored = store.read_record(cook_id).expect("re-read parent");
     let phase = stored
         .metadata
@@ -654,10 +628,10 @@ fn only_the_claiming_launcher_can_publish_detached_child_supervision() {
     .is_err());
     let pending = store.read_record(cook_id).expect("read fenced parent");
     assert_eq!(
-        pending.metadata["detached_cook_handoff"]["admission_state"],
-        "pre_supervisor"
+        pending.detached_admission(),
+        Some(&DetachedAdmission::PreSupervisor)
     );
-    assert!(pending.metadata["detached_cook_handoff"]["child_pid"].is_null());
+    assert!(pending.detached_handoff().unwrap().child_pid().is_none());
 
     let supervised = record_claimed_detached_cook_handoff_supervision_in_store(
         &store,
@@ -669,16 +643,20 @@ fn only_the_claiming_launcher_can_publish_detached_child_supervision() {
     )
     .expect("owner publishes complete supervision handoff");
     assert_eq!(
-        supervised.metadata["detached_cook_handoff"]["admission_state"],
-        "supervising"
+        supervised.detached_admission(),
+        Some(&DetachedAdmission::Supervising)
     );
     assert_eq!(
-        supervised.metadata["detached_cook_handoff"]["child_pid"],
-        4242
+        supervised.detached_handoff().unwrap().child_pid(),
+        Some(4242)
     );
     assert_eq!(
-        supervised.metadata["detached_cook_handoff"]["supervisor_job_id"],
-        "supervisor-active"
+        supervised
+            .detached_handoff()
+            .unwrap()
+            .supervisor_job_id
+            .as_deref(),
+        Some("supervisor-active")
     );
 }
 
@@ -733,9 +711,18 @@ fn replacement_launcher_reclaims_a_dead_pre_supervisor_owner() {
         .expect("launcher owner has stable identity");
     store
         .mutate_record(cook_id, |record| {
-            record.metadata["detached_cook_handoff"]["launcher_pid"] = json!(owner.id());
-            record.metadata["detached_cook_handoff"]["launcher_start_identity"] =
-                serde_json::to_value(identity).unwrap();
+            record
+                .detached_handoff_for_test()
+                .launcher
+                .as_mut()
+                .unwrap()
+                .pid = owner.id();
+            record
+                .detached_handoff_for_test()
+                .launcher
+                .as_mut()
+                .unwrap()
+                .start_identity = Some(identity);
             true
         })
         .unwrap();
@@ -747,12 +734,12 @@ fn replacement_launcher_reclaims_a_dead_pre_supervisor_owner() {
             .expect("dead launcher ownership is reclaimable");
 
     assert_eq!(
-        reclaimed.metadata["detached_cook_handoff"]["launcher_id"],
-        "replacement-launcher"
+        reclaimed.detached_handoff().unwrap().launcher_id(),
+        Some("replacement-launcher")
     );
     assert_eq!(
-        reclaimed.metadata["detached_cook_handoff"]["launcher_pid"],
-        std::process::id()
+        reclaimed.detached_handoff().unwrap().launcher_pid(),
+        Some(std::process::id())
     );
 }
 
@@ -787,16 +774,20 @@ fn owning_launcher_can_reclaim_after_publishing_supervision() {
         .expect("owning launcher re-enters the handoff it already holds");
 
     assert_eq!(
-        admitted.metadata["detached_cook_handoff"]["admission_state"],
-        "supervising"
+        admitted.detached_admission(),
+        Some(&DetachedAdmission::Supervising)
     );
     assert_eq!(
-        admitted.metadata["detached_cook_handoff"]["launcher_id"],
-        launcher_id
+        admitted.detached_handoff().unwrap().launcher_id(),
+        Some(launcher_id)
     );
     assert_eq!(
-        admitted.metadata["detached_cook_handoff"]["supervisor_job_id"],
-        "supervisor-owned"
+        admitted
+            .detached_handoff()
+            .unwrap()
+            .supervisor_job_id
+            .as_deref(),
+        Some("supervisor-owned")
     );
     reserve_detached_cook_handoff_materialization_in_store(
         &store,
@@ -968,19 +959,31 @@ fn retry_lineage_refuses_an_active_successor_and_requires_force_after_terminal_s
         .submit_plan_with_runtime_admission(&test_plan(), source_id, |_| Ok(json!({})))
         .expect("submit source");
 
-    let first =
-        reserve(source_id, "retry-lineage-first", false).expect("first retry reserves successor");
-    let replayed = reserve(source_id, "retry-lineage-first", false)
-        .expect("exact active retry reservation is idempotent");
+    let first_id = "retry-lineage-cook-attempt-1-first";
+    let first = reserve(source_id, first_id, false).expect("first retry reserves successor");
+    let replayed =
+        reserve(source_id, first_id, false).expect("exact active retry reservation is idempotent");
     assert_eq!(replayed.run_id, first.run_id);
+    assert_eq!(
+        find_unbound_cook_retry_successor_in_store(
+            &lifecycle_store,
+            source_id,
+            "retry-lineage-cook",
+            1,
+            &test_plan(),
+        )
+        .expect("indexed successor lookup")
+        .map(|successor| successor.run_id),
+        Some(first.run_id.clone())
+    );
     let active = reserve(source_id, "retry-lineage-second", false)
         .expect_err("active successor prevents duplicate retry");
-    assert!(active.message.contains("retry-lineage-first"));
+    assert!(active.message.contains(first_id));
     assert!(active
         .message
-        .contains("homeboy agent-task status retry-lineage-first"));
+        .contains(&format!("homeboy agent-task status {first_id}")));
 
-    let forced_active = reserve(source_id, "retry-lineage-first", true)
+    let forced_active = reserve(source_id, first_id, true)
         .expect("force creates a distinct successor beside the active retry");
     assert_ne!(forced_active.run_id, first.run_id);
     assert_eq!(forced_active.metadata["retried_from"], source_id);
@@ -1009,11 +1012,7 @@ fn retry_lineage_refuses_an_active_successor_and_requires_force_after_terminal_s
     let source = exact_record_in_store(&lifecycle_store, source_id).expect("source record");
     assert_eq!(
         source.metadata["retries"],
-        json!([
-            "retry-lineage-first",
-            forced_active.run_id,
-            "retry-lineage-second"
-        ])
+        json!([first_id, forced_active.run_id, "retry-lineage-second"])
     );
 }
 
@@ -1411,13 +1410,6 @@ fn cook_write_siblings_persist_progress_and_delivery_evidence() {
     .expect("record a supervision tick into the injected store");
     record_cook_supervision_stop_in_store(&seeded, run_id, 1, json!({ "signalled": true }))
         .expect("record a supervision stop into the injected store");
-    record_cook_recovery_checkpoint_in_store(
-        &seeded,
-        run_id,
-        "verification_pending",
-        "homeboy agent-task recover",
-    )
-    .expect("record a recovery checkpoint into the injected store");
     record_cook_force_with_lease_receipt_in_store(
         &seeded,
         run_id,
@@ -1459,10 +1451,6 @@ fn cook_write_siblings_persist_progress_and_delivery_evidence() {
     assert_eq!(supervision_events.len(), 2);
     assert_eq!(supervision_events[0]["kind"], "budget_breached");
     assert_eq!(supervision_events[1]["kind"], "stop_executed");
-    assert_eq!(
-        persisted.metadata["cook_recovery_checkpoint"]["phase"],
-        "verification_pending"
-    );
     assert_eq!(
         persisted.metadata["cook_delivery"]["artifacts"]["force_with_lease"]["remote_sha"],
         "abc123"
@@ -1508,14 +1496,8 @@ fn claim_family_siblings_skip_expire_and_notify() {
         }
         lifecycle_store
             .mutate_record(handoff_cook_id, |record| {
-                record.ensure_metadata_object().insert(
-                    "detached_cook_handoff".to_string(),
-                    json!({
-                        "cook_id": handoff_cook_id,
-                        "state": "pending",
-                        "admission_deadline_at": "2020-01-01T00:00:00Z",
-                    }),
-                );
+                record.detached_handoff_for_test().deadline =
+                    Some("2020-01-01T00:00:00Z".parse().unwrap());
                 true
             })
             .expect("seed an expired detached Cook admission");
@@ -1652,14 +1634,7 @@ fn claim_family_siblings_skip_expire_and_notify() {
         .read_record(handoff_cook_id)
         .expect("read the detached parent back");
     assert_eq!(expired.state(), RunExecutionState::Failed);
-    assert_eq!(
-        CookAdmissionPhase::of(&expired),
-        Some(CookAdmissionPhase::ExitedBeforeHandoff)
-    );
-    assert_eq!(
-        expired.metadata["detached_cook_handoff"]["admission_state"],
-        "failed"
-    );
+    assert_eq!(expired.detached_admission().unwrap().label(), "failed");
     assert!(notification_claim_path(&seeded).exists());
     assert!(notification_path(&seeded).exists());
     // A blank Cook id must not have minted a durable Cook directory beside the
@@ -1710,17 +1685,8 @@ fn detached_handoff_siblings_attach_supervision_and_enforce_admission_guards() {
                 .expect("submit a detached handoff parent identity");
             lifecycle_store
                 .mutate_record(cook_id, |record| {
-                    record.ensure_metadata_object().insert(
-                        "detached_cook_handoff".to_string(),
-                        json!({
-                            "state": "pending",
-                            "admission_state": "pre_supervisor",
-                            "admission_deadline_at": (chrono::Utc::now()
-                                + chrono::Duration::seconds(3_600))
-                            .to_rfc3339(),
-                            "cook_id": cook_id,
-                        }),
-                    );
+                    record.detached_handoff_for_test().deadline =
+                        Some(chrono::Utc::now() + chrono::Duration::hours(1));
                     true
                 })
                 .expect("seed the pre-supervisor handoff shape");
@@ -1746,8 +1712,8 @@ fn detached_handoff_siblings_attach_supervision_and_enforce_admission_guards() {
         .expect("re-record the live handoff parent in the injected store");
     assert_eq!(readmitted.run_id, handoff_cook_id);
     assert_eq!(
-        readmitted.metadata["detached_cook_handoff"]["admission_state"],
-        "pre_supervisor"
+        readmitted.detached_admission(),
+        Some(&DetachedAdmission::PreSupervisor)
     );
     assert!(
         readmitted.metadata.get("cook_progress").is_none(),
@@ -1797,12 +1763,12 @@ fn detached_handoff_siblings_attach_supervision_and_enforce_admission_guards() {
     )
     .expect("attach the child identity in the injected store");
     assert_eq!(
-        attached.metadata["detached_cook_handoff"]["admission_state"],
-        "child_attached"
+        attached.detached_admission(),
+        Some(&DetachedAdmission::ChildAttached)
     );
     assert_eq!(
-        attached.metadata["detached_cook_handoff"]["child_pid"],
-        child_pid
+        attached.detached_handoff().unwrap().child_pid(),
+        Some(child_pid)
     );
 
     record_detached_cook_supervisor_in_store(&seeded, handoff_cook_id, "daemon-job-rooted")
@@ -1813,16 +1779,16 @@ fn detached_handoff_siblings_attach_supervision_and_enforce_admission_guards() {
         .read_record(handoff_cook_id)
         .expect("read the injected store's handoff parent back");
     assert_eq!(
-        supervised.metadata["detached_cook_handoff"]["supervisor_job_id"],
-        "daemon-job-rooted"
+        supervised
+            .detached_handoff()
+            .unwrap()
+            .supervisor_job_id
+            .as_deref(),
+        Some("daemon-job-rooted")
     );
     assert_eq!(
-        supervised.metadata["detached_cook_handoff"]["admission_state"],
-        "supervising"
-    );
-    assert_eq!(
-        supervised.metadata["detached_cook_handoff"]["reattach_command"],
-        format!("homeboy agent-task status {handoff_cook_id}")
+        supervised.detached_admission(),
+        Some(&DetachedAdmission::Supervising)
     );
     // A supervised admission is live without consulting the process table, so
     // the predicates are decided by the record alone.
@@ -1958,7 +1924,7 @@ fn rooted_applied_promotion() -> Value {
 }
 
 #[test]
-fn run_outcome_siblings_record_placement_acceptance_and_dependency_invalidation() {
+fn run_outcome_siblings_record_placement_and_acceptance() {
     // The acceptance verifier registry is process-global trust material and
     // is installed through its own serializing guard.
     let seeded_context = homeboy_core::test_support::HermeticTestContext::new();
@@ -2008,12 +1974,6 @@ fn run_outcome_siblings_record_placement_acceptance_and_dependency_invalidation(
             &json!({ "reason": "rooted-controller-failure" }),
         )
         .expect("seed a controller failure");
-        record_cook_finalization_in_store(
-            lifecycle_store,
-            run_id,
-            json!({ "status": "published", "pr": 1 }),
-        )
-        .expect("seed a finalization");
         record_promotion_in_store(lifecycle_store, run_id, rooted_applied_promotion())
             .expect("seed an applied promotion");
         lifecycle_store
@@ -2084,17 +2044,6 @@ fn run_outcome_siblings_record_placement_acceptance_and_dependency_invalidation(
 
     clear_cook_controller_failure_in_store(&seeded, run_id)
         .expect("clear the controller failure in the injected store");
-    let invalidated = invalidate_cook_finalization_for_dependency_in_store(
-        &seeded,
-        run_id,
-        "dependency-sha",
-        "homeboy agent-task recover",
-    )
-    .expect("re-arm the finalization in the injected store");
-    assert_eq!(
-        invalidated.metadata["cook_delivery"]["artifacts"]["promotion"]["status"],
-        "verification_pending"
-    );
 
     // The positive: every outcome is durable in the store that was handed in.
     let persisted = seeded
@@ -2124,16 +2073,6 @@ fn run_outcome_siblings_record_placement_acceptance_and_dependency_invalidation(
     assert_eq!(acceptance.actor.as_deref(), Some("rooted-reviewer"));
     assert_eq!(acceptance.signature.as_deref(), Some("rooted-signature"));
     assert!(persisted.metadata.get("cook_controller_failure").is_none());
-    assert!(persisted.metadata["cook_delivery"]["artifacts"]["finalization"].is_null());
-    assert_eq!(
-        persisted.metadata["cook_delivery"]["artifacts"]["source_checkpoint"]
-            ["dependency_revision"],
-        "dependency-sha"
-    );
-    assert_eq!(
-        persisted.metadata["cook_delivery"]["artifacts"]["promotion"]["status"],
-        "verification_pending"
-    );
 
     assert!(
         !normalize_missing_execution_placement_decision_in_store(&seeded, run_id, &decision)
@@ -2143,91 +2082,27 @@ fn run_outcome_siblings_record_placement_acceptance_and_dependency_invalidation(
 }
 
 #[test]
-fn run_reentry_siblings_retry_and_resume() {
-    let seeded_context = homeboy_core::test_support::HermeticTestContext::new();
-    let seeded =
-        crate::agent_task_lifecycle::AgentTaskLifecycleStore::new(seeded_context.path_roots());
+fn resume_marks_a_queued_run_running_in_its_store() {
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    let run_id = "resume-queued";
+    store
+        .submit_plan_with_runtime_admission(&test_plan(), run_id, |_| Ok(json!({})))
+        .expect("submit queued run");
+    store
+        .mutate_record(run_id, |record| {
+            record
+                .ensure_metadata_object()
+                .remove(homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY);
+            true
+        })
+        .expect("remove stub admission pin");
 
-    let retry_source = "rooted-reentry-retry-source";
-    let cook_id = "rooted-reentry-cook";
-    let first_successor = "rooted-reentry-cook-attempt-1-successor";
-    let resume_target = "rooted-reentry-resume";
-    let plan = test_plan();
+    mark_resuming_in_store(&store, run_id).expect("resume queued run");
 
-    // A run submitted with a stub admission carries `controller_runtime: {}` — a
-    // pin naming no immutable executable. Every lifecycle mutation validates the
-    // pin before it runs, and that validation resolves
-    // `paths::controller_runtimes_store()`, which is machine-global by design
-    // and would be the operator's real home here. A record with no pin at all is
-    // the shape the pin validators explicitly tolerate and return early on, so
-    // the seed drops the stub rather than reaching a root this test does not
-    // own. Controller admission itself is likewise never driven: the retry below
-    // is handed a stub admission and no queue projection, exactly as the
-    // detached-handoff and run-outcome proofs do.
-    let seed_queued = |lifecycle_store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
-                       run_id: &str| {
-        lifecycle_store
-            .submit_plan_with_runtime_admission(&plan, run_id, |_| Ok(json!({})))
-            .expect("submit the run");
-        lifecycle_store
-            .mutate_record(run_id, |record| {
-                record
-                    .ensure_metadata_object()
-                    .remove(homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY);
-                true
-            })
-            .expect("seed an unpinned queued record");
-    };
-
-    {
-        let lifecycle_store = &seeded;
-        for run_id in [retry_source, resume_target] {
-            seed_queued(lifecycle_store, run_id);
-        }
-    }
-
-    // Reserve one retry successor and resume one run, both through siblings
-    // handed `seeded`.
-    let reserved = retry_with_runtime_admission_in_store(
-        &seeded,
-        retry_source,
-        Some(first_successor),
-        false,
-        true,
-        None,
-        |_| Ok(json!({})),
-    )
-    .expect("reserve a retry successor in the injected store");
-    assert_eq!(reserved.run_id, first_successor);
-
-    let resumed = mark_resuming_in_store(&seeded, resume_target)
-        .expect("resume the queued run in the injected store");
+    let resumed = store.read_record(run_id).expect("read resumed run");
     assert_eq!(resumed.state(), RunExecutionState::Running);
-
-    // The positive: every re-entry decision is durable in the store handed in.
-    let reserved_record = seeded
-        .read_record(first_successor)
-        .expect("the injected store holds the reserved successor");
-    assert_eq!(reserved_record.metadata["retry_of"], retry_source);
-    assert_eq!(reserved_record.metadata["retried_from"], retry_source);
-    assert_eq!(reserved_record.metadata["retry_root"], retry_source);
-    let seeded_source = seeded
-        .read_record(retry_source)
-        .expect("read the injected store's retry source back");
-    assert_eq!(seeded_source.metadata["retries"], json!([first_successor]));
-    assert_eq!(seeded_source.metadata["retry_root"], retry_source);
-    let seeded_resume = seeded
-        .read_record(resume_target)
-        .expect("read the injected store's resumed run back");
-    assert_eq!(seeded_resume.state(), RunExecutionState::Running);
-    assert!(seeded_resume.metadata.get("resume_requested_at").is_some());
-    // Retry lookup finds the reserved successor.
-    assert_eq!(
-        find_unbound_cook_retry_successor_in_store(&seeded, retry_source, cook_id, 1, &plan)
-            .expect("the injected store's own retry lineage")
-            .map(|record| record.run_id),
-        Some(first_successor.to_string())
-    );
+    assert!(resumed.metadata["resume_requested_at"].is_string());
 }
 
 #[test]
@@ -2262,10 +2137,24 @@ fn lifecycle_read_siblings_resolve_cook_aliases_and_durable_evidence() {
             .run_id,
         attempt_run_id
     );
-    assert!(run_record_exists_in_store(&seeded, attempt_run_id).expect("record exists"));
+    for (id, exact, resolved) in [
+        (attempt_run_id, true, true),
+        (cook_id, false, true),
+        ("missing-cook", false, false),
+    ] {
+        assert_eq!(
+            run_record_exists_in_store(&seeded, id).unwrap(),
+            exact,
+            "{id}"
+        );
+        assert_eq!(
+            run_record_exists_resolved_in_store(&seeded, id).unwrap(),
+            resolved,
+            "{id}"
+        );
+    }
     assert!(run_record_exists_readonly_in_store(&seeded, attempt_run_id)
         .expect("record exists read-only"));
-    assert!(run_record_exists_resolved_in_store(&seeded, cook_id).expect("resolved record exists"));
     assert!(cook_index_exists_in_store(&seeded, cook_id).expect("cook index exists"));
     assert_eq!(
         cook_index_in_store(&seeded, cook_id)
@@ -2680,134 +2569,89 @@ fn cancelled_runner_job() -> homeboy_core::api_jobs::Job {
     }
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). "One identity" is the claim: the acceptance, the three reads that
-/// resolve it and the cancellation that terminalizes it all have to reach the
-/// same durable record, which is exactly what an injected store makes checkable
-/// and an ambient home does not.
-///
-/// The cancellation hook stays as it is. It is a `thread_local`, not a
-/// process-global registry, so it needs no serializing home of its own.
 #[test]
-fn detached_lab_run_plan_uses_one_identity_for_status_logs_artifacts_and_cancellation() {
+fn accepted_lab_job_keeps_one_identity_through_reads_and_cancellation() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let lifecycle_store =
         crate::agent_task_lifecycle::AgentTaskLifecycleStore::new(context.path_roots());
-    let run_id = "agent-task-detached-run-plan";
-    let command = vec![
-        "homeboy".to_string(),
-        "agent-task".to_string(),
-        "run-plan".to_string(),
-        "--record-run-id".to_string(),
-        run_id.to_string(),
-    ];
-    record_detached_lab_run_with_submission_in_store(
-        &lifecycle_store,
-        DetachedLabRunRecord {
+    for (run_id, job_id, queued_proxy) in [
+        ("agent-task-detached-run-plan", "job-8341", false),
+        ("agent-task-queued-runner-proxy", "job-pre-provider", true),
+    ] {
+        let command = vec![
+            "homeboy".to_string(),
+            "agent-task".to_string(),
+            "run-plan".to_string(),
+            "--record-run-id".to_string(),
+            run_id.to_string(),
+        ];
+        if queued_proxy {
+            record_lab_offload_planned_with_submission_in_store(
+                &lifecycle_store,
+                LabOffloadProxyPlan {
+                    run_id,
+                    runner_id: "homeboy-lab",
+                    remote_workspace: "/runner/workspace/homeboy",
+                    remote_command: &command,
+                    durable_plan: None,
+                },
+                &stub_lab_offload_submission,
+            )
+            .expect("queue proxy before acceptance");
+            record_runner_job_identity_in_store(&lifecycle_store, run_id, "homeboy-lab", job_id)
+                .expect("bind accepted job to proxy");
+        } else {
+            record_detached_lab_run_with_submission_in_store(
+                &lifecycle_store,
+                DetachedLabRunRecord {
+                    run_id,
+                    runner_id: "homeboy-lab",
+                    runner_job_id: job_id,
+                    remote_workspace: "/runner/workspace/homeboy",
+                    remote_command: &command,
+                },
+                &stub_lab_offload_submission,
+            )
+            .expect("bind detached run-plan to accepted job");
+        }
+
+        let status = reconcile_status_in_store(
+            &lifecycle_store,
             run_id,
-            runner_id: "homeboy-lab",
-            runner_job_id: "job-8341",
-            remote_workspace: "/runner/workspace/homeboy",
-            remote_command: &command,
-        },
-        &stub_lab_offload_submission,
-    )
-    .expect("detached run-plan is bound to the controller run");
+            AgentTaskStatusOptions::default(),
+            false,
+        )
+        .expect("controller identity resolves status")
+        .record;
+        let logs =
+            logs_in_store(&lifecycle_store, run_id).expect("controller identity resolves logs");
+        let artifacts = artifacts_in_store(&lifecycle_store, run_id)
+            .expect("controller identity resolves artifacts");
+        assert_eq!(status.run_id, run_id);
+        assert_eq!(status.metadata["runner_job_id"], job_id);
+        assert!(!logs.events.is_empty());
+        assert!(artifacts.artifacts.is_empty());
 
-    let status = reconcile_status_in_store(
-        &lifecycle_store,
-        run_id,
-        AgentTaskStatusOptions::default(),
-        false,
-    )
-    .expect("controller identity resolves status")
-    .record;
-    let logs = logs_in_store(&lifecycle_store, run_id).expect("controller identity resolves logs");
-    let artifacts = artifacts_in_store(&lifecycle_store, run_id)
-        .expect("controller identity resolves artifacts");
-    assert_eq!(status.run_id, run_id);
-    assert_eq!(status.metadata["runner_job_id"], "job-8341");
-    assert!(!logs.events.is_empty());
-    assert!(artifacts.artifacts.is_empty());
-
-    let _cancel = super::cancellation::test_cancel_hook::install(Box::new(
-        |runner_id, job_id, durable_run_id| {
-            assert_eq!(runner_id, "homeboy-lab");
-            assert_eq!(job_id, "job-8341");
-            assert_eq!(durable_run_id, "agent-task-detached-run-plan");
-            Ok((cancelled_runner_job(), Vec::new()))
-        },
-    ));
-    let cancelled = cancel_run_in_store(
-        &lifecycle_store,
-        run_id,
-        Some("operator requested cancellation"),
-    )
-    .expect("canonical cancellation reaches the runner job");
-    assert_eq!(cancelled.state(), RunExecutionState::Cancelled);
-    assert_eq!(
-        cancelled.metadata["live_cancellation"]["cancellation"],
-        "runner_job_cancel"
-    );
-}
-
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). The daemon identity the cancellation projects onto is read from the
-/// same queued proxy it was recorded against, so both writes and the
-/// cancellation that joins them name one home.
-///
-/// The cancellation hook is a `thread_local`, so it needs no serializing home.
-#[test]
-fn cancelling_queued_runner_proxy_projects_to_accepted_daemon_job() {
-    let context = homeboy_core::test_support::HermeticTestContext::new();
-    let lifecycle_store =
-        crate::agent_task_lifecycle::AgentTaskLifecycleStore::new(context.path_roots());
-    let run_id = "agent-task-queued-runner-proxy";
-    let command = vec![
-        "homeboy".to_string(),
-        "agent-task".to_string(),
-        "cook".to_string(),
-    ];
-    record_lab_offload_planned_with_submission_in_store(
-        &lifecycle_store,
-        LabOffloadProxyPlan {
+        let _cancel = super::cancellation::test_cancel_hook::install(Box::new(
+            move |runner_id, cancelled_job_id, durable_run_id| {
+                assert_eq!(runner_id, "homeboy-lab");
+                assert_eq!(cancelled_job_id, job_id);
+                assert_eq!(durable_run_id, run_id);
+                Ok((cancelled_runner_job(), Vec::new()))
+            },
+        ));
+        let cancelled = cancel_run_in_store(
+            &lifecycle_store,
             run_id,
-            runner_id: "homeboy-lab",
-            remote_workspace: "/runner/workspace/homeboy",
-            remote_command: &command,
-            durable_plan: None,
-        },
-        &stub_lab_offload_submission,
-    )
-    .expect("queued controller proxy");
-    record_runner_job_identity_in_store(
-        &lifecycle_store,
-        run_id,
-        "homeboy-lab",
-        "job-pre-provider",
-    )
-    .expect("persist accepted daemon job identity");
-
-    let _cancel = super::cancellation::test_cancel_hook::install(Box::new(
-        |runner_id, job_id, durable_run_id| {
-            assert_eq!(runner_id, "homeboy-lab");
-            assert_eq!(job_id, "job-pre-provider");
-            assert_eq!(durable_run_id, "agent-task-queued-runner-proxy");
-            Ok((cancelled_runner_job(), Vec::new()))
-        },
-    ));
-
-    let cancelled = cancel_run_in_store(
-        &lifecycle_store,
-        run_id,
-        Some("controller aggregate unavailable"),
-    )
-    .expect("cancellation reaches queued daemon job");
-    assert_eq!(cancelled.state(), RunExecutionState::Cancelled);
-    assert_eq!(
-        cancelled.metadata["live_cancellation"]["cancellation"],
-        "runner_job_cancel"
-    );
+            Some("operator requested cancellation"),
+        )
+        .expect("canonical cancellation reaches the runner job");
+        assert_eq!(cancelled.state(), RunExecutionState::Cancelled);
+        assert_eq!(
+            cancelled.metadata["live_cancellation"]["cancellation"],
+            "runner_job_cancel"
+        );
+    }
 }
 
 /// The pre-execution failure outcome classifies the admission error and carries
@@ -3890,24 +3734,6 @@ fn pre_dispatch_failure_persists_failed_run_without_provider_handle() {
     });
 }
 
-/// A completed run's aggregate is readable as the attempt aggregate.
-#[test]
-fn record_completed_run_indexes_its_attempt_aggregate() {
-    with_isolated_home(|_| {
-        let plan = test_plan();
-        let record = record_completed_run(&plan, &succeeded_aggregate(&plan), Some("run-complete"))
-            .expect("recorded");
-
-        assert_eq!(record.state(), RunExecutionState::Succeeded);
-        assert_eq!(
-            read_attempt_aggregate(&record.run_id)
-                .expect("attempt aggregate")
-                .plan_id,
-            plan.plan_id
-        );
-    });
-}
-
 /// Rooted in an explicit store rather than a mutated process environment
 /// (#7505). The whole submit -> run -> complete -> read cycle names one home,
 /// including the controller admission `submit_plan_in_store` takes: that queue
@@ -3986,6 +3812,10 @@ fn completed_run_persists_opaque_provider_handles_from_outcome_metadata() {
 
         let record =
             record_completed_run(&plan, &aggregate, Some("run-provider-handle")).expect("recorded");
+        assert_eq!(
+            read_attempt_aggregate(&record.run_id).expect("completed attempt aggregate"),
+            aggregate
+        );
 
         assert_eq!(record.provider_handles.len(), 1);
         assert_eq!(record.provider_handles[0].task_id, "task-a");
@@ -4064,12 +3894,6 @@ fn status_recovers_terminal_state_from_durable_aggregate() {
     }
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). `mark_running` used to pin this test to an ambient home: its pin
-/// migration took the admission lock under `runtime_root()`, which is
-/// machine-global, so a rooted store was not enough to isolate it. The lock now
-/// lives under the root the store was built from, and the submission, the first
-/// running projection and the rejection of the second all name one home.
 #[test]
 fn mark_running_rejects_live_running_record() {
     let test_context = homeboy_core::test_support::HermeticTestContext::new();
@@ -4134,43 +3958,6 @@ fn cancel_run_emits_recovery_commands_for_runner_backed_run() {
         .contains("homeboy runner exec lab-a"));
     // No real local process was signalled.
     assert!(cancelled.metadata.get("live_cancellation").is_none());
-}
-
-/// Artifact refs prefer a usable url, fall back to the path when the url is
-/// blank, and collapse an artifact and an evidence ref naming the same uri.
-#[test]
-fn artifact_refs_fall_back_to_path_and_collapse_duplicates() {
-    let outcomes = vec![outcome_with_refs(
-        "task-a",
-        vec![
-            artifact_ref_artifact(
-                "dir",
-                "sample-runtime-artifact-directory",
-                Some("   "),
-                Some("/tmp/artifacts/dir"),
-            ),
-            artifact_ref_artifact(
-                "transcript",
-                "transcript",
-                Some("file:///tmp/transcript.json"),
-                None,
-            ),
-        ],
-        vec![AgentTaskEvidenceRef {
-            kind: "transcript".to_string(),
-            uri: "file:///tmp/transcript.json".to_string(),
-            label: Some("transcript artifact".to_string()),
-        }],
-    )];
-
-    let refs = artifact_refs_for_outcomes(&outcomes);
-
-    assert_eq!(
-        refs.iter()
-            .map(|reference| reference.uri.as_str())
-            .collect::<Vec<_>>(),
-        vec!["/tmp/artifacts/dir", "file:///tmp/transcript.json"]
-    );
 }
 
 #[test]

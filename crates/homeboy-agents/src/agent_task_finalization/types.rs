@@ -146,6 +146,9 @@ pub struct AgentTaskPublicationProof {
     pub run_id: String,
     pub status: String,
     pub intent_schema: String,
+    /// Actual remote commit verified after push, not the pre-publication candidate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication_sha: Option<String>,
     pub target: AgentTaskPublicationTarget,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter_action: Option<String>,

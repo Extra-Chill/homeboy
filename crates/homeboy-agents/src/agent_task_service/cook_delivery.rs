@@ -1101,7 +1101,8 @@ pub(super) fn ensure_verified(
         Err(error) => {
             ctx.push_attempt(record, None);
             let selection_required = error.details["selection_required"] == Value::Bool(true);
-            let recovery = if selection_required {
+            let diagnostic = bounded_error_diagnostic(&error);
+            let stop_reason = if selection_required {
                 lifecycle_store.record_metadata_value(
                     run_id,
                     "cook_selection_required",
@@ -1109,19 +1110,29 @@ pub(super) fn ensure_verified(
                 )?;
                 "Cook found distinct canonical patch candidates. Select one of the exact commands in failure_context before promotion.".to_string()
             } else {
-                "promotion provider response was rejected. The successful candidate remains durable; use failure_context to inspect or continue the Cook.".to_string()
+                let cause = diagnostic["deepest_cause"]["message"]
+                    .as_str()
+                    .or_else(|| diagnostic["message"].as_str())
+                    .unwrap_or("no diagnostic available");
+                let preflight = cook_recovery_command_with_prefix(
+                    &cook_recovery_command_prefix_for_record(record),
+                    &["recover", run_id, "--preflight"],
+                );
+                format!(
+                    "Promotion failed: {cause}. Cook retained this attempt and its artifacts. See failure_context for recovery, or check admission with `{preflight}`."
+                )
             };
             agent_task_lifecycle::record_cook_controller_failure_in_store(
                 lifecycle_store,
                 run_id,
-                &bounded_error_diagnostic(&error),
+                &diagnostic,
             )?;
             let status = if selection_required {
                 CookStatus::SelectionRequired
             } else {
                 CookStatus::DurableFailure
             };
-            let report = ctx.report(status, None, Some(&recovery), 1);
+            let report = ctx.report(status, None, Some(&stop_reason), 1);
             return Ok(ControlFlow::Break(report));
         }
     };
@@ -1185,7 +1196,6 @@ fn compare_failed_gates_to_verified_base(
                 promotion,
                 &options.gates.repro,
                 std::path::Path::new(&repository_root),
-                std::path::Path::new(&repository_root),
                 &base_sha,
                 options.gates.gate_timeout(),
                 options
@@ -1222,40 +1232,43 @@ pub(super) fn ensure_published(
         ));
     }
     ctx.progress("finalization", None)?;
-    let finalization =
-        match (ctx.side_effects).finalize(lifecycle_store, options, run_id, &promotion) {
-            Ok(finalization) => finalization,
-            Err(error) if error.message.contains("awaiting_acceptance") => {
-                return Ok(ctx.report(
-                    CookStatus::AwaitingAcceptance,
-                    Some(serde_json::json!({
-                        "status": "awaiting_acceptance",
-                        "reason": error.message,
-                        "run_id": run_id,
-                        "status_command": cook_recovery_command_in_store(
-                            lifecycle_store,
-                            run_id,
-                            &["status", run_id, "--full"],
-                        ),
-                    })),
-                    Some(
-                        "deterministic gates passed; an independent acceptance verdict \
-     is required before PR finalization",
+    let finalized = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+        .time("cook.publish", || {
+            (ctx.side_effects).finalize(lifecycle_store, options, run_id, &promotion)
+        });
+    let finalization = match finalized {
+        Ok(finalization) => finalization,
+        Err(error) if error.message.contains("awaiting_acceptance") => {
+            return Ok(ctx.report(
+                CookStatus::AwaitingAcceptance,
+                Some(serde_json::json!({
+                    "status": "awaiting_acceptance",
+                    "reason": error.message,
+                    "run_id": run_id,
+                    "status_command": cook_recovery_command_in_store(
+                        lifecycle_store,
+                        run_id,
+                        &["status", run_id, "--full"],
                     ),
-                    1,
-                ));
-            }
-            Err(error) => {
-                // A refusal is decided from durable facts the next pass reads
-                // unchanged: stop on it instead of re-running gates (#16441).
-                let Some(code) = CookDeliveryBlockerCode::of_error(&error) else {
-                    return Err(error);
-                };
-                let ControlFlow::Break(report) =
-                    ctx.blocked::<std::convert::Infallible>(code, error.message, Vec::new())?;
-                return Ok(report);
-            }
-        };
+                })),
+                Some(
+                    "deterministic gates passed; an independent acceptance verdict \
+     is required before PR finalization",
+                ),
+                1,
+            ));
+        }
+        Err(error) => {
+            // A refusal is decided from durable facts the next pass reads
+            // unchanged: stop on it instead of re-running gates (#16441).
+            let Some(code) = CookDeliveryBlockerCode::of_error(&error) else {
+                return Err(error);
+            };
+            let ControlFlow::Break(report) =
+                ctx.blocked::<std::convert::Infallible>(code, error.message, Vec::new())?;
+            return Ok(report);
+        }
+    };
     let (final_status, published) = publication_status(&finalization);
     let stop_reason = (final_status == CookStatus::Gate(GateVerdict::NoChanges)).then_some(
         "cook completed provider execution and gates, but finalization found no changed files; task likely still requires review or retry",
@@ -1264,9 +1277,8 @@ pub(super) fn ensure_published(
     Ok(ctx.report(final_status, Some(finalization), stop_reason, exit_code))
 }
 
-/// Publish a candidate a loop policy accepted off the green path (an existing
-/// candidate behind a verified no-change review, or an accepted inherited
-/// baseline-red gate). A published outcome reports `published_status` when set.
+/// Publish an existing candidate accepted by a verified no-change review.
+/// A published outcome reports `published_status` when set.
 pub(super) fn publish_accepted(
     ctx: &mut CookDeliveryContext<'_, '_>,
     promotion: &AgentTaskPromotionReport,

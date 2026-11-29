@@ -27,7 +27,7 @@ Options:
 - `--verify`: after deployment, receipt-check exactly the components successfully deployed by this invocation. It does not audit unchanged components. Use `--check` separately for a full project audit.
   - Shows all components for the project with version comparison status.
   - Combines with `--outdated` or component IDs to filter results.
-- `--dry-run`: preview what would be deployed without executing (no build, no upload)
+- `--dry-run`: preview without uploading or installing; only exact-ref `--outdated` previews prepare packages to compare with the target
 - `--confirm-dangerous`: confirm real deploys that use dangerous modes such as `--head`, `--ref`, or `--force`
 - `--force`: deploy even with uncommitted changes
 - `--json`: JSON input spec for bulk operations (`{"component_ids": ["component-id", ...]}`)
@@ -43,7 +43,7 @@ Real deploys with `--head`, `--ref`, or `--force` require `--confirm-dangerous`.
 
 `--ref` is an explicit source selector and conflicts with `--head`, `--tagged`, `--behind-upstream`, and `--check`. It combines with `--outdated` and an independent `--version` assertion. Without `--ref`, release and `--head` selection behave as before. File sources and `deploy_strategy: "git"` are rejected because those strategies cannot package and upload the selected Git tree.
 
-Homeboy resolves `<git-ref-or-sha>^{commit}` in the repository containing the declared component `local_path`. If that checkout lacks the object, it fetches only the requested SHA or a single matching named ref through the checkout's configured Git remote, using the existing Git transport and credential policy. It pins the full commit SHA and uses a detached temporary worktree for local build and packaging without changing the configured checkout's branch, index, or worktree. Missing, non-commit, ambiguous, and unauthenticated refs fail before build or remote mutation. A dry run may add the resolved object to the local Git object database but does not build, deploy, or create a worktree.
+Homeboy resolves `<git-ref-or-sha>^{commit}` in the repository containing the declared component `local_path`. If that checkout lacks the object, it fetches only the requested SHA or a single matching named ref through the checkout's configured Git remote, using the existing Git transport and credential policy. It pins the full commit SHA and uses a detached temporary worktree for local build and packaging without changing the configured checkout's branch, index, or worktree. Missing, non-commit, ambiguous, and unauthenticated refs fail before build or remote mutation. A dry run may add the resolved object to the local Git object database. Without `--outdated`, it does not build, deploy, or create a worktree.
 
 Components can declare `deploy_together` in their component config. When any selected component belongs to a deploy-together group, Homeboy requires the full group in the same deploy plan and fails before build/upload if only part of the group was selected. Use explicit component IDs for the whole group or `--all` for the project.
 
@@ -74,7 +74,7 @@ If no component IDs are provided and none of `--all`, `--outdated`, `--behind-up
   "results": [
     {
       "id": "<component_id>",
-      "status": "deployed|applied_unverified|failed|skipped|planned|checked",
+      "status": "deployed|applied_unverified|failed|skipped|planned|current|checked",
       "deploy_reason": "explicitly_selected|all_selected|version_mismatch|unknown_local_version|unknown_remote_version",
       "component_status": "up_to_date|version_up_to_date_content_unverified|needs_update|behind_remote|behind_upstream|source_stale|remote_modified|missing|mixed_drift|unknown",
       "local_version": "<v>|null",
@@ -98,7 +98,7 @@ If no component IDs are provided and none of `--all`, `--outdated`, `--behind-up
       "resolution_mode": "local|remote_sha|remote_named_ref",
       "phase_timings": {
         "spans": [
-          { "id": "build", "status": "ok", "duration_ms": 1234.5, "started_at": "<rfc3339>", "homeboy_version": "<v>" }
+          { "id": "build.built", "status": "ok", "duration_ms": 1234.5, "started_at": "<rfc3339>", "homeboy_version": "<v>" }
         ]
       }
     }
@@ -130,8 +130,9 @@ Notes:
 - `deploy_reason` is omitted when not applicable.
 - `status: "applied_unverified"` means the artifact mutation completed, but Homeboy could not complete a post-deploy verification read from the applied tree after bounded retries. Treat it as terminal-no-retry for mutation, inspect the preserved artifact and exit-code evidence, and reverify with `homeboy deploy <project> --check`.
 - `component_status` is only present when using `--check` or `--check --dry-run`.
-- `artifact_path` is the component build artifact path as configured; it may be relative but must include a filename.
-- Deploy output does not include `build_command`. Builds are resolved from the linked extension, and deploy records only build/deploy exit codes plus the artifact path used.
+- `artifact_path` normally describes the configured artifact. In exact-ref `--outdated` previews it is the absolute path to the prepared package, for both `planned` and `current` (already matching the target) results. Strategies without a package have no package path.
+- `content_key`, when present, identifies the build cache entry. For preview packages that are not cacheable, it is the SHA-256 of the exported bytes instead.
+- Deploy output does not include `build_command`. It records build/deploy exit codes, the artifact path used, and timing for local build work.
 - `deployed_ref` is omitted when no tag or branch ref was deployed.
 - `requested_ref`, `resolved_sha`, `source`, and `resolution_mode` are persisted for `--ref` deploy evidence and omitted for other source modes. `build_provenance.built_from_ref` and `build_provenance.built_from_commit` carry the same identity.
 
@@ -139,13 +140,14 @@ Note: `build_exit_code`/`deploy_exit_code` are numbers when present (not strings
 
 ### Phase timings
 
-Real deploys record `results[].phase_timings.spans` (also under
+Deploys record `results[].phase_timings.spans` (also under
 `projects[].results[]` for multi-project deploys): one span per step the
 component ran, in execution order, with `duration_ms`. Steps that did not run
 are omitted. Span ids:
 
 - `source.materialize`, `source.verify`, `source.dependencies`, `source.package_inputs` — exact-ref (`--ref`) or isolated tag checkout, verification, dependency hydration, declared package inputs
-- `build`, `package` — local build/payload preparation and archive manifest/hash
+- `build.built`, `build.cache` — elapsed time for a fresh local build or a content-keyed package cache hit, respectively. These spans also appear in `--outdated --dry-run` results when exact-ref package preparation runs. Plan-only dry runs do not build and omit these spans.
+- `package` — archive manifest/hash
 - `preflight.manifest` — remote content-manifest re-probe before the first write
 - `transfer`, `install` — upload; then the single remote install script (extract/install command, permission fix, extension verify command, cleanup)
 - `verify.version` — post-deploy remote version read
@@ -208,7 +210,9 @@ homeboy deploy myproject my-plugin --version 1.2.3 --tagged --dry-run
 homeboy deploy myproject my-plugin --ref origin/reviewed-branch --dry-run
 ```
 
-An exact-ref dry-run resolves the ref without checking out, creating a worktree, building, or uploading. When the configured checkout lacks the requested object, it may fetch that object through the declared remote. Each planned result reports the requested ref, resolved SHA, source, resolution mode, packaging plan, and remote destination.
+An exact-ref dry run without `--outdated` resolves the ref without checking out, creating a worktree, building, or uploading. When the configured checkout lacks the requested object, it may fetch that object through the declared remote. Each planned result reports the requested ref, resolved SHA, source, resolution mode, packaging plan, and remote destination.
+
+With `--outdated`, Homeboy builds or restores the exact-ref packages before comparing them with the target. Preview results reference named copies under `deploy-preview` in the build cache (`HOMEBOY_BUILD_CACHE_DIR`, or the default build cache). These paths survive checkout and deploy cleanup. A subsequent deploy with the same build cache key restores the same package bytes while the cache entry is available.
 
 ## Check Component Status
 
@@ -234,6 +238,25 @@ homeboy release changes --project myproject
 # Show changes with git diffs included
 homeboy release changes --project myproject --git-diffs
 ```
+
+## Shared remote paths
+
+A project has one deploy owner per effective server path. Homeboy resolves relative
+paths against the project base or managed path root before comparing them with
+absolute paths. Comparison ignores redundant slashes, `.` segments, and trailing
+slashes; it does not follow remote symlinks.
+
+`--check` replaces the competing status rows with one `deploy.remote_path_collision`
+diagnostic per path. The `remote_path_conflict` field identifies the server, path,
+and every competing component ID and local checkout. Unrelated checks still run;
+a targeted check reports only collisions involving a selected component. The check
+exits nonzero when it finds a collision. Deploys refuse ambiguous ownership before
+building or writing to the remote.
+
+If two names intentionally refer to the same installation, declare the non-owning
+name in the project's [`remote_path_aliases`](../reference/schemas/project-schema.md#fields).
+Project-wide deploys and checks use only the canonical owner. An explicit check of
+an alias checks its owner; to deploy, select the owner directly.
 
 ## Dual-deliverable components
 
@@ -264,13 +287,15 @@ A component whose deploy source resolves to a GitHub Release asset does not need
 
 - The project attachment's `local_path` is missing or does not point at an existing directory — the attachment may omit `local_path` entirely; checked-in project config is not required to carry an empty placeholder.
 - The standalone component registry entry for that component ID has a GitHub `remote_url` (`homeboy component set <id> --remote-url https://github.com/<owner>/<repo>`).
-- The repository has at least one GitHub Release.
+- The repository has a matching GitHub Release that the configured credentials can read.
 
 When those hold, `homeboy deploy` reads `homeboy.json` directly from the repository (the raw file at the latest release tag, falling back to the tag's source archive if that 404s) instead of requiring `discover_from_portable` to find it on disk. This is enough to resolve `remote_path`, `build_artifact`, `version_targets`, and every other portable field a checkout would otherwise supply — the component is deployed exactly like an ordinary release-asset deploy from there, and nothing about the deploy touches a working tree:
 
 ```sh
 homeboy deploy myproject my-plugin --version 1.2.3 --dry-run
 ```
+
+If GitHub release lookup fails, Homeboy names the component and repository and reports the underlying error rather than suggesting a checkout. An HTTP 404 from the releases list can mean the repository moved, was deleted, or is private and inaccessible to the token. For a private repository, use a token with `Contents: read` access to that repository. A readable repository without a matching release is reported separately.
 
 **`--outdated` compares against the latest GitHub Release.** For a checkout-less component there is no local `version_targets` file to read a "current" version from, so `--outdated` (and any other local-vs-remote version comparison) uses the version implied by the repository's latest release tag instead — the same authority a version-pinned deploy falls back to when `--version` is omitted. This makes a project-wide `--outdated` catch-up deploy cheap on a host with no workspace: it costs one GitHub API call per checkout-less component, not one clone.
 
@@ -279,7 +304,7 @@ homeboy deploy myproject my-plugin --version 1.2.3 --dry-run
 **What still requires a checkout:**
 
 - `--head`, `--tagged`, and `--ref` all name a specific source ref, and there is no working tree to resolve one from. Homeboy refuses these early with an actionable message (`component X has no local checkout; --head, --tagged, and --ref require one`) rather than degrading into a vaguer git error.
-- A non-GitHub `remote_url` (or none at all). Resolution keeps its original "no homeboy.json was found" error unchanged in that case.
+- A non-GitHub `remote_url` (or none at all). Without an eligible standalone entry, resolution reports the missing local checkout as before.
 - `deploy_strategy: "git"` and `deploy_strategy: "file"` components, which deploy from the checkout itself by design.
 - Every local-build safety guard (uncommitted changes, source freshness, unreleased-commit gaps) still applies to any component that *does* build locally — checkout-less resolution only ever exempts a component that already resolves to a release asset.
 
@@ -344,6 +369,30 @@ Version probes, header verification, content manifests, permission and
 ownership fixes, and post:deploy hooks all operate through the symlink on
 the active release. See [release isolation](../development/deploy-inline-cache-refresh.md)
 for the full design and residual limits.
+
+### Cleaning up archive backups
+
+If Homeboy cannot remove a replaced tree, it reports the leftover path in the
+component's `warnings`. Cleanup runs as the deploy user and does not affect
+installation or version verification. A verified deploy reports the installed
+version even if backup cleanup failed.
+
+For in-place installs, the fallback backup is adjacent to the target as
+`<target>.homeboy-bak.<pid>`; after an atomic exchange the old tree is
+inside an adjacent `.homeboy-install.*` staging directory. Homeboy attempts
+to remove only the paths created by the current install. To list leftovers
+for review on the deploy host, set `target` to the absolute component path
+(without a trailing slash) and run:
+
+```sh
+find "${target%/*}" -mindepth 1 -maxdepth 1 \
+  \( -name "${target##*/}.homeboy-bak.*" -o -name '.homeboy-install.*' \) -print
+```
+
+Staging directories can belong to any component in that parent directory.
+Confirm no deploy is using the path and that it isn't needed for recovery,
+then have a server administrator prune the exact path (for example,
+`sudo rm -rf -- '/absolute/path/from/the/warning'`). Do not prune by wildcard.
 
 ## Post-Deploy Hooks
 

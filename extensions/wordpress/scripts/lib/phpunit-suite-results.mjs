@@ -1,3 +1,6 @@
+/**
+ * External dependencies
+ */
 import { readFile, writeFile } from 'node:fs/promises';
 
 // A runner invocation owns several suites, but core consumes one sidecar.
@@ -7,7 +10,7 @@ export function createPhpunitSuiteResults(destination) {
   const partials = new Set();
   const metadata = {};
   return async (summary) => {
-    if (!destination) return;
+    if (!destination) { return; }
     for (const key of Object.keys(totals)) {
       const value = summary?.[key] ?? 0;
       if (!Number.isSafeInteger(value) || value < 0) {
@@ -18,11 +21,11 @@ export function createPhpunitSuiteResults(destination) {
     // Runtime writers may attach provenance or other contract fields. Keep
     // those fields even when a later host suite supplies only numeric counts.
     for (const [key, value] of Object.entries(summary ?? {})) {
-      if (!(key in totals) && key !== 'partial') metadata[key] = value;
+      if (!(key in totals) && key !== 'partial') { metadata[key] = value; }
     }
-    if (summary?.partial) partials.add(summary.partial);
+    if (summary?.partial) { partials.add(summary.partial); }
     const result = { ...metadata, ...totals };
-    if (partials.size) result.partial = [...partials].join(',');
+    if (partials.size) { result.partial = [...partials].join(','); }
     await writeFile(destination, `${JSON.stringify(result, null, 2)}\n`);
   };
 }

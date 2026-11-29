@@ -933,6 +933,14 @@ fn connect_with_live_lease(
         .build_identity
         .clone()
         .unwrap_or(configured_build_identity.clone());
+    // An automatic adoption carries the same compare-and-swap coordinates an
+    // operator would have passed to `--adopt-live-lease` (#19458).
+    let adopted_replaced_lease = daemon.adopted_replaced_lease.clone();
+    let adopted_lease_id = daemon.lease_id.clone();
+    let adopted_coordinates = adopted_replaced_lease
+        .as_ref()
+        .and(adopted_lease_id.as_deref().zip(daemon.pid));
+    let live_lease_expectation = live_lease_expectation.or(adopted_coordinates);
     let connection = connect_remote_daemon(connection_daemon::RemoteDaemonConnectRequest {
         owner_bound: false,
         server: &server,
@@ -942,8 +950,8 @@ fn connect_with_live_lease(
         expected_identity: &expected_identity,
         runner_id,
         session_path: &session_path,
-        // An explicit live-lease adoption names the exact daemon to attach, so
-        // it never replaces it.
+        // A live-lease adoption, explicit or automatic, names the exact daemon
+        // to attach, so it never replaces it.
         unresponsive_recovery: live_lease_expectation.is_none().then_some(
             connection_daemon::UnresponsiveDaemonRecovery {
                 client: &client,
@@ -988,9 +996,12 @@ fn connect_with_live_lease(
     if live_lease_expectation.is_some() {
         replacement_journal::terminalize_ensure_running_replay_for_live_lease_adoption(runner_id)?;
     }
-    let connection_warning = match replaced_unresponsive {
-        Some(replaced) => Some(replaced.report_warning(&daemon)),
-        None => daemon
+    let connection_warning = match (replaced_unresponsive, adopted_replaced_lease.as_deref()) {
+        (Some(replaced), _) => Some(replaced.report_warning(&daemon)),
+        (None, Some(previous_lease)) => {
+            Some(adopted_replaced_lease_warning(previous_lease, &daemon))
+        }
+        (None, None) => daemon
             .inspected_freshness
             .as_ref()
             .and_then(|report| stale_reattach_warning_for_report(&runner.id, report)),
@@ -1085,6 +1096,7 @@ fn remote_daemon_from_recovery(
         version: None,
         build_identity: Some(configured_build_identity.to_string()),
         inspected_freshness: None,
+        adopted_replaced_lease: None,
     }
 }
 
@@ -1120,6 +1132,7 @@ fn remote_daemon_from_session(session: &RunnerSession) -> Result<RemoteDaemon> {
         version: None,
         build_identity: session.homeboy_build_identity.clone(),
         inspected_freshness: None,
+        adopted_replaced_lease: None,
     })
 }
 
@@ -1765,11 +1778,25 @@ pub(crate) fn daemon_lab_handoff_capabilities(
 }
 
 /// One `/version` body from the daemon currently serving this session.
+///
+/// The daemon wraps every response in a `{"success", "data"}` envelope; this
+/// returns the `data` payload so callers read capability keys directly
+/// (#19474). A bare body (older daemons, test doubles) is returned unchanged.
 pub(crate) fn daemon_version_body(local_url: &str) -> std::result::Result<Value, String> {
     connection_daemon::daemon_http_version_body_with_timeout(
         local_url,
         crate::readonly_probe::DEFAULT_READONLY_PROBE_TIMEOUT,
     )
+    .map(unwrap_daemon_envelope)
+}
+
+fn unwrap_daemon_envelope(body: Value) -> Value {
+    match body {
+        Value::Object(mut map) if map.get("data").is_some_and(Value::is_object) => {
+            map.remove("data").expect("checked data payload")
+        }
+        body => body,
+    }
 }
 
 fn status_for_admission_with<Status, Reconnect>(
@@ -1940,10 +1967,10 @@ fn runner_jobs_until(
     runner_jobs_with_client(runner_id, session, &client, timeout)
 }
 
-struct DirectRunnerObservation {
-    freshness: DaemonFreshnessReport,
-    active_jobs: Vec<ActiveRunnerJobSummary>,
-    stale_jobs: Vec<ActiveRunnerJobSummary>,
+pub(crate) struct DirectRunnerObservation {
+    pub(crate) freshness: DaemonFreshnessReport,
+    pub(crate) active_jobs: Vec<ActiveRunnerJobSummary>,
+    pub(crate) stale_jobs: Vec<ActiveRunnerJobSummary>,
 }
 
 pub(crate) const PRE_DESCRIBE_CAPABILITY_MISSING: &str = "runner_observation_capability_missing";
@@ -2161,16 +2188,23 @@ fn parse_direct_runner_observation(
         .map_err(|error| {
             Error::internal_unexpected(format!("invalid runner freshness observation: {error}"))
         })?;
-    if freshness.lease_id.as_deref() != body["lease_id"].as_str()
-        || body["active_runner_job_count"].as_u64() != Some(active_jobs.len() as u64)
-        || freshness.active_jobs != active_jobs.len()
-    {
+    if freshness.lease_id.as_deref() != body["lease_id"].as_str() {
         return Err(Error::validation_invalid_argument(
             "runner_observation",
-            "runner observation count and job identities disagree",
+            "runner freshness lease does not match the observed service lease",
             Some(runner_id.to_string()),
             None,
         ));
+    }
+    if body["active_runner_job_count"].as_u64() != Some(active_jobs.len() as u64)
+        || freshness.active_jobs != active_jobs.len()
+    {
+        let mut error = crate::observation_health::observation_unavailable_error(format!(
+            "runner `{runner_id}` observation count and job identities disagree: freshness={}, declared={}, observed={}",
+            freshness.active_jobs, body["active_runner_job_count"], active_jobs.len(),
+        ));
+        error.details["transient"] = Value::Bool(true);
+        return Err(error);
     }
     Ok(DirectRunnerObservation {
         freshness,
@@ -2179,40 +2213,17 @@ fn parse_direct_runner_observation(
     })
 }
 
-/// Probe typed jobs through a direct daemon endpoint whose ownership was
-/// already verified by an operation-scoped caller.
-pub(crate) fn probe_verified_direct_daemon_jobs(
+/// Read capacity and job identities from one lease-bound snapshot after an
+/// operation-scoped caller has verified the direct endpoint.
+pub(crate) fn probe_verified_direct_daemon_observation(
     runner_id: &str,
     session: &RunnerSession,
-) -> Result<(Vec<ActiveRunnerJobSummary>, Vec<ActiveRunnerJobSummary>)> {
-    if session.local_url.is_none() {
-        return Err(Error::validation_invalid_argument(
-            "runner",
-            "verified runner connect has no direct daemon endpoint for typed job admission",
-            Some(runner_id.to_string()),
-            None,
-        ));
-    }
-    runner_jobs(runner_id, session)
-}
-
-/// Reconcile capacity from a single lease-bound observation. `/health`
-/// counts restart blockers, not all jobs that occupy runner capacity.
-pub(crate) fn probe_verified_direct_runner_capacity(
-    runner_id: &str,
-    session: &RunnerSession,
-) -> Result<(Vec<ActiveRunnerJobSummary>, Vec<ActiveRunnerJobSummary>)> {
-    let observed = describe_direct_runner_until(
+) -> Result<DirectRunnerObservation> {
+    describe_direct_runner_until(
         runner_id,
         session,
         Instant::now() + crate::readonly_probe::readonly_probe_timeout(),
-    )?;
-    if !observed.freshness.fresh || observed.freshness.pid != session.remote_daemon_pid {
-        return Err(Error::internal_unexpected(
-            "runner capacity observation did not match the connected daemon",
-        ));
-    }
-    Ok((observed.active_jobs, observed.stale_jobs))
+    )
 }
 
 /// Re-probe the typed health endpoint before a one-operation admission relies
@@ -2730,6 +2741,17 @@ fn unverifiable_configured_identity_message(homeboy: &str) -> String {
     format!(
         "configured runner executable `{homeboy}` did not report an immutable build identity; run `{} self identity` on the runner and ensure it reports `git_commit` or an exact `display`, then retry. If the binary is stale, run `homeboy runner refresh-homeboy <runner-id>`",
         posix_quote_arg(homeboy),
+    )
+}
+
+fn adopted_replaced_lease_warning(previous_lease: &str, daemon: &RemoteDaemon) -> String {
+    format!(
+        "Adopted live remote daemon lease `{}` (PID {}, build `{}`), which replaced persisted session lease `{previous_lease}`; the daemon was reattached, not restarted, and its jobs were preserved.",
+        daemon.lease_id.as_deref().unwrap_or("unavailable"),
+        daemon
+            .pid
+            .map_or_else(|| "unavailable".to_string(), |pid| pid.to_string()),
+        daemon.build_identity.as_deref().unwrap_or("unavailable"),
     )
 }
 

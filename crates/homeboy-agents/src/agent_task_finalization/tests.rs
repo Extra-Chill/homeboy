@@ -442,45 +442,40 @@ fn publishes_with_accepted_inherited_gate_without_policy_opt_in() {
 }
 
 #[test]
-fn committed_evidence_is_flagged_in_published_body_without_losing_form_evidence() {
-    let mut backend = MockBackend {
-        changed_files: vec!["evidence/x.md".into(), "docs/evidence/y.md".into()],
-        added_paths: vec!["evidence/x.md".into(), "docs/evidence/y.md".into()],
-        ..Default::default()
-    };
-    let mut options = options();
-    options.review_dossier.evidence.push(
-        crate::agent_task_review_dossier::AgentTaskReviewEvidence {
-            summary: "Observed the expected behavior in the focused fixture.".into(),
-            url: None,
-        },
-    );
-    finalize_pr_with_backend(options, &mut backend).expect("flagged candidate remains publishable");
-    assert!(backend.last_body.contains("## Evidence"));
-    assert!(backend
-        .last_body
-        .contains("Warning: candidate adds repository evidence notes:"));
-    assert!(backend.last_body.contains("evidence/x.md"));
-    assert!(backend.last_body.contains("docs/evidence/y.md"));
-    assert!(backend
-        .last_body
-        .contains("Observed the expected behavior in the focused fixture."));
-}
-
-#[test]
-fn deleting_evidence_or_adding_unrelated_paths_is_not_flagged() {
-    let mut backend = MockBackend {
-        changed_files: vec!["evidence/old.md".into(), "src/evidence/new.rs".into()],
-        added_paths: vec![
-            "src/evidence/new.rs".into(),
-            "docs/evidence-policy.md".into(),
-        ],
-        ..Default::default()
-    };
-    finalize_pr_with_backend(options(), &mut backend).expect("cleanup publishes");
-    assert!(!backend
-        .last_body
-        .contains("Warning: candidate adds repository evidence notes:"));
+fn published_body_warns_only_for_added_evidence_notes() {
+    let evidence = "Observed the expected behavior in the focused fixture.";
+    let notes = ["evidence/x.md", "docs/evidence/y.md"];
+    let unrelated = ["src/evidence/new.rs", "docs/evidence-policy.md"];
+    for (added_paths, warns) in [(notes, true), (unrelated, false)] {
+        let mut backend = MockBackend {
+            changed_files: added_paths
+                .into_iter()
+                .chain(["evidence/old.md"])
+                .map(String::from)
+                .collect(),
+            added_paths: added_paths.map(String::from).to_vec(),
+            ..Default::default()
+        };
+        let mut request = options();
+        request.review_dossier.evidence.push(
+            crate::agent_task_review_dossier::AgentTaskReviewEvidence {
+                summary: evidence.into(),
+                url: None,
+            },
+        );
+        finalize_pr_with_backend(request, &mut backend).expect("candidate remains publishable");
+        assert_eq!(
+            backend
+                .last_body
+                .contains("Warning: candidate adds repository evidence notes:"),
+            warns
+        );
+        assert!(backend.last_body.contains("## Evidence"));
+        assert!(backend.last_body.contains(evidence));
+        for note in notes {
+            assert_eq!(backend.last_body.contains(note), warns, "{note}");
+        }
+    }
 }
 
 #[test]
@@ -549,6 +544,14 @@ fn creates_new_pr_after_green_gates() {
     assert!(report.finalization_outcome.pushed);
     assert!(report.finalization_outcome.published);
     assert_eq!(
+        report.publication_proof.publication_sha.as_deref(),
+        report
+            .publication_proof
+            .git_tracking
+            .as_ref()
+            .map(|tracking| tracking.verified_remote_sha.as_str())
+    );
+    assert_eq!(
         report
             .publication_proof
             .git_identity
@@ -585,8 +588,6 @@ fn creates_new_pr_after_green_gates() {
 
 #[test]
 fn adopts_a_pr_a_concurrent_publication_created_after_the_lookup() {
-    // #15482: the lookup misses a seconds-old PR, so `gh pr create` reports
-    // that it already exists. Publication adopts it instead of failing.
     let mut backend = MockBackend {
         changed_files: vec!["src/lib.rs".to_string()],
         concurrent_pr: Some(AgentTaskPrRef {
@@ -902,40 +903,26 @@ fn partial_delivery() -> Vec<homeboy_control_plane_contract::CookDeliveryItem> {
 }
 
 #[test]
-fn undelivered_items_open_a_draft_pr_and_report_succeeded_partial() {
-    let mut backend = MockBackend {
-        changed_files: vec!["src/lib.rs".to_string()],
-        ..Default::default()
-    };
-    let mut finalization = options();
-    finalization.draft_pr = false;
-    finalization.review_dossier.delivery = partial_delivery();
+fn delivery_status_controls_draft_publication() {
+    for (item_count, draft, status) in [(1, false, "review_ready"), (2, true, "succeeded_partial")]
+    {
+        let mut backend = MockBackend {
+            changed_files: vec!["src/lib.rs".to_string()],
+            ..Default::default()
+        };
+        let mut finalization = options();
+        finalization.review_dossier.delivery = partial_delivery();
+        finalization.review_dossier.delivery.truncate(item_count);
 
-    let report = finalize_pr_with_backend(finalization, &mut backend).expect("finalized");
+        let report = finalize_pr_with_backend(finalization, &mut backend).expect(status);
 
-    assert!(backend.created);
-    assert!(backend.created_draft, "partial delivery opens a draft");
-    assert_eq!(report.status.as_str(), "succeeded_partial");
-    assert_eq!(report.finalization_outcome.status, "succeeded_partial");
-    assert_eq!(report.pr_draft, Some(true));
-    assert_eq!(report.review_dossier.delivery.len(), 2);
-}
-
-#[test]
-fn fully_delivered_items_keep_the_ready_publication() {
-    let mut backend = MockBackend {
-        changed_files: vec!["src/lib.rs".to_string()],
-        ..Default::default()
-    };
-    let mut finalization = options();
-    finalization.review_dossier.delivery = partial_delivery();
-    finalization.review_dossier.delivery.truncate(1);
-
-    let report = finalize_pr_with_backend(finalization, &mut backend).expect("finalized");
-
-    assert!(!backend.created_draft);
-    assert_eq!(report.status.as_str(), "review_ready");
-    assert_eq!(report.pr_draft, Some(false));
+        assert!(backend.created, "{status}");
+        assert_eq!(backend.created_draft, draft, "{status}");
+        assert_eq!(report.status.as_str(), status);
+        assert_eq!(report.finalization_outcome.status, status);
+        assert_eq!(report.pr_draft, Some(draft), "{status}");
+        assert_eq!(report.review_dossier.delivery.len(), item_count, "{status}");
+    }
 }
 
 #[test]
@@ -1754,7 +1741,7 @@ fn durable_finalization_publishes_green_candidate_despite_failed_runtime_history
     // runtime that produced the candidate stays Failed (it timed out after
     // producing it). The candidate and its bound gate receipts authorize
     // publication on their own.
-    let mut timed_out = successful_lifecycle("roadie/cook-heavy");
+    let mut timed_out = successful_lifecycle("sample-provider/cook-heavy");
     timed_out.provider_runtime[0].state = ProviderRuntimeState::Failed;
     // An authenticated all-successful provider recovery stays eligible.
     let mut partial = successful_lifecycle("openai/gpt-5.6-terra");
@@ -2401,6 +2388,7 @@ pub(super) fn options() -> AgentTaskPrFinalizationOptions {
             }],
             evidence: Vec::new(),
             verified_commands: Vec::new(),
+            cook_run: None,
             failed_gate_output: Vec::new(),
             changed_public_contracts: Vec::new(),
             public_contract_evidence: None,
@@ -2437,7 +2425,7 @@ pub(super) fn options() -> AgentTaskPrFinalizationOptions {
 }
 
 #[test]
-fn changed_files_mismatch_error_reports_missing_and_unexpected_paths() {
+fn changed_files_mismatch_error_reports_a_bounded_path_diff() {
     let paths = |items: &[&str]| {
         items
             .iter()
@@ -2467,6 +2455,11 @@ fn changed_files_mismatch_error_reports_missing_and_unexpected_paths() {
                 "stale/f0.rs",
             ],
         ),
+        (
+            Vec::new(),
+            (0..30).map(|index| format!("dir/f{index:02}.rs")).collect(),
+            vec!["expected_count=30", "dir/f00.rs", "+10 more"],
+        ),
     ] {
         let message = changed_files_mismatch_error("agent-task-1", &caller, &expected).message;
         for fragment in fragments
@@ -2476,17 +2469,4 @@ fn changed_files_mismatch_error_reports_missing_and_unexpected_paths() {
             assert!(message.contains(fragment), "{fragment}: {message}");
         }
     }
-}
-
-#[test]
-fn changed_files_mismatch_error_bounds_large_path_sets() {
-    let caller: Vec<String> = Vec::new();
-    let expected: Vec<String> = (0..30).map(|index| format!("dir/f{index:02}.rs")).collect();
-
-    let error = changed_files_mismatch_error("agent-task-3", &caller, &expected);
-    let message = error.message;
-
-    assert!(message.contains("expected_count=30"), "{message}");
-    // Only the bounded prefix is listed, with an explicit omitted count.
-    assert!(message.contains("+10 more"), "{message}");
 }

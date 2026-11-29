@@ -400,16 +400,22 @@ that as a host-specific addition on top of the shared file.
 WooCommerce stubs. Level 7 unlocks argument-type flow analysis (catches
 `false` / `null` leaking into strict-typed callees). `missingType.*`
 identifiers are suppressed by default to keep the signal-to-noise ratio
-high. Tests are analyzed alongside source.
+high. Homeboy uses the same production scope for single-file, PR, release-range,
+and full lint: PHP files in `tests/` directories (including support fixtures)
+and standalone smoke harnesses get syntax checks instead of production PHPCS
+or PHPStan. PHPStan also excludes their declarations from runtime symbol
+discovery so harness stand-ins cannot override WordPress signatures.
 
-Components with pre-existing findings can capture a baseline:
+Components with pre-existing production findings can capture a baseline.
+When invoking PHPStan directly, pass only production paths and exclude test
+and smoke-harness files from discovery in the local configuration:
 
 ```bash
 path/to/extension/vendor/bin/phpstan analyse \
-    --configuration=path/to/extension/phpstan.neon.dist \
+    --configuration=phpstan.neon \
     --level=7 --memory-limit=2G \
     --generate-baseline=phpstan-baseline.neon \
-    .
+    plugin.php inc/
 ```
 
 Commit `phpstan-baseline.neon` at the component root. The runner detects
@@ -462,7 +468,7 @@ homeboy review build <component>
     ├─ Build frontend assets     (@wordpress/scripts when present)
     ├─ Install production deps   (composer --no-dev)
     ├─ Stage into a private temp dir (the component tree is never written)
-    ├─ Copy files                (rsync, or an exact package profile)
+    ├─ Copy files                (tracked source and build outputs, or an exact package profile)
     ├─ Validate build structure  (php -l, PSR-4)
     ├─ ZIP → build/<component-id>.zip
     └─ Restore dev dependencies  (skipped for disposable sources)
@@ -477,7 +483,18 @@ the build then restores dev dependencies exactly once, on success or failure.
 When `HOMEBOY_BUILD_SOURCE_DISPOSABLE=1` marks the source as a throwaway
 checkout, the restore is skipped.
 
-Production builds exclude arbitrary nested `*.zip` files by default to avoid
+In a Git checkout, the default package starts with the working copies of
+Git-tracked files. Untracked files are not picked up, whether ignored or not.
+The build also includes the production `vendor/` install and files written by
+successful frontend builds to `build/` or `dist/` in their package directory,
+subject to the usual packaging exclusions. The defaults still exclude root
+`/dist/`. For custom output locations, declare `package_artifacts` or a
+`package_profile`. Git is required to detect checkouts; a standalone source
+export without Git metadata still uses exclude-only staging.
+
+`.buildignore` replaces the default rsync exclusions and can remove tracked
+files that are only needed for development. Production builds exclude arbitrary
+nested `*.zip` files by default to avoid
 shipping stale release artifacts. Components that intentionally need ZIP package
 artifacts inside the deployed plugin or theme can declare explicit include globs:
 
@@ -504,7 +521,7 @@ after the default rsync excludes, and reported with SHA-256 values in the build
 output.
 
 `package_excludes` adds rsync exclusions without replacing `.buildignore`, the
-defaults, or mandatory Homeboy safety exclusions. Use component-root rsync
+defaults, or the Git-tracked source selection. Use component-root rsync
 patterns such as `/playground-runtime/` to exclude a root directory. Exclude
 patterns are strings and cannot traverse outside the component.
 
@@ -532,8 +549,8 @@ names an entry under `profiles`. Each profile provides `selectors` with
 generated `vendor/` files are eligible. When the setting is present, staging
 copies exactly the selected regular files under the existing package root. Invalid manifest or profile names,
 absolute paths, traversal, malformed selectors, unmatched explicit files, and
-missing required files fail closed. Components without this setting keep the
-current rsync behavior. The build writes a deterministic selected-file
+missing required files fail closed. Components without this setting use the
+default staging rules above. The build writes a deterministic selected-file
 inventory plus the manifest and profile identity as
 `wordpress.package_profile` evidence.
 
@@ -1166,7 +1183,7 @@ wordpress/
 ## Requirements
 
 - **bash 4.0+** (macOS users: `brew install bash`; system bash 3.2 is rejected at runtime)
-- **PHP** — host PHP only required for the `host-smoke` backend, lint, and build verbs. PHPUnit itself runs through WP Codebox.
+- **PHP** — host PHP is required for host PHPUnit suites, the `host-smoke` backend, lint, and build verbs. WordPress integration PHPUnit suites run through WP Codebox.
 - **Node.js 18.12+** (WP Codebox tooling and ESLint)
 - **Composer** (PHP toolchain install)
 
@@ -1177,19 +1194,24 @@ szepeviktor/phpstan-wordpress `^2.0`, wp-phpunit/wp-phpunit `^6.8`.
 
 ## Migration from local infrastructure
 
-If a component carries its own bootstrap or PHPUnit config, the runner
-warns and ignores it:
+With `wp_codebox_phpunit_bootstrap_mode: "auto"` (the default) and no
+`wp_codebox_phpunit_suites` entries, the runner checks the resolved PHPUnit
+config (`phpunit.xml` takes precedence over `phpunit.xml.dist` by default).
+If its readable bootstrap is inferred to run without WordPress, the runner
+uses the component's `vendor/bin/phpunit` on the host. This is appropriate
+for suites that stub WordPress functions rather than load WordPress.
+WordPress integration configs stay in the sandbox, as does the default suite
+in explicit `managed` or `project` mode.
 
-```text
-⚠ Warning: Local bootstrap.php found and will be IGNORED
-  Location: /path/to/plugin/tests/bootstrap.php
-  Homeboy WordPress extension provides complete test infrastructure.
-```
+For multiple configs or explicit routing, set `wp_codebox_phpunit_suites`
+with a `name`, `config`, and optional `runtime` (`sandbox` by default, or
+`host`). A list may contain only host suites; those runs do not resolve WP
+Codebox or install WordPress. Install the component's Composer development
+dependencies to provide `vendor/bin/phpunit`. A missing binary or a host
+suite that executes zero tests fails the run.
 
-Files safe to remove after migration:
-
-- `tests/bootstrap.php`
-- `phpunit.xml` / `phpunit.xml.dist`
+When migrating to a managed WordPress bootstrap, remove local configs or
+bootstrap files only if your tests no longer need them.
 - Local `phpcs.xml`, `phpstan.neon`, `.eslintrc*` (the extension owns these)
 
 The one exception is `phpstan-baseline.neon` — components may keep one

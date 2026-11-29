@@ -440,6 +440,84 @@ fn daemon_exec_does_not_require_runner_config_on_daemon_host() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn direct_ssh_lab_job_retains_runner_telemetry_even_on_command_failure() {
+    if crate::test_support::isolated_process() {
+        return;
+    }
+    register_driver();
+    let _home = create_lab_local_runner();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().join("checkout");
+    std::fs::create_dir(&cwd).unwrap();
+    let store = JobStore::default();
+    let key = homeboy_lab_contract::LAB_HOST_TELEMETRY_KEY;
+    let mut payload = direct_exec_body(
+        serde_json::json!({
+            "runner_id": "lab-local",
+            "cwd": cwd,
+            "command": ["sh", "-c", "mkdir -p ../checkout-homeboy-artifacts; printf test > ../checkout-homeboy-artifacts/result; sleep 0.5; exit 7"]
+        }),
+        "lab-telemetry-failure",
+    );
+    payload["submission"]["envelope"]["metadata"][key] = serde_json::json!({
+        "controller": "homeboy 1.0.0+controller",
+        "command_build": "homeboy 1.1.0+command",
+        "transport": "direct_ssh",
+        "has_workspace_artifacts": true,
+    });
+    let response = route_with_body("POST", "/exec", Some(payload), &store);
+    assert_eq!(response.status_code, 200, "{}", response.body);
+    let job = wait_for_job(&store, response.body["body"]["job"]["id"].as_str().unwrap());
+    assert_eq!(job.status, JobStatus::Failed);
+    let events = store.events(job.id).unwrap();
+    let sample = events
+        .iter()
+        .find_map(|event| {
+            (event.kind == JobEventKind::Progress)
+                .then(|| event.data.as_ref()?.get(key))
+                .flatten()
+        })
+        .expect("daemon-owned telemetry progress event");
+    assert_eq!(sample["transport"], "direct_ssh");
+    assert_eq!(sample["identity"]["controller"], "homeboy 1.0.0+controller");
+    assert_eq!(
+        sample["identity"]["command"]["build"],
+        "homeboy 1.1.0+command"
+    );
+    assert_eq!(
+        sample["identity"]["active_daemon"],
+        homeboy_core::build_identity::current().display
+    );
+    assert_eq!(sample["identity"]["collector"]["role"], "active_daemon");
+    for metric in [
+        "memory_available_bytes",
+        "swap_available_bytes",
+        "host_process_count",
+        "collector_rss_bytes",
+    ] {
+        assert!(
+            sample[metric]["before"].is_u64() && sample[metric]["after"].is_u64(),
+            "{metric}: {sample}"
+        );
+    }
+    assert!(sample["load_average_1m"]["after"].is_number());
+    assert!(sample["peak_job_rss_bytes"].is_u64());
+    assert!(sample["peak_job_child_process_count"].is_u64());
+    assert_eq!(sample["process_group"]["live_members_after"], 0);
+    assert!(sample["artifact_dir_growth_bytes"].as_i64().unwrap() >= 4);
+    let result = events
+        .iter()
+        .find(|event| event.kind == JobEventKind::Result)
+        .unwrap()
+        .data
+        .as_ref()
+        .unwrap();
+    assert_eq!(result["exit_code"], 7);
+    assert_eq!(&result[key], sample);
+}
+
+#[test]
 fn exec_applies_request_env_to_daemon_command() {
     if crate::test_support::isolated_process() {
         return;

@@ -32,7 +32,7 @@ assert_zip_not_contains() {
 
 component_dir="${TMP_DIR}/package-artifact-plugin"
 mkdir -p "${component_dir}/runtime/packages" "${component_dir}/runtime/nested/packages" "${component_dir}/runtime/omit" "${component_dir}/includes"
-mkdir -p "${component_dir}/.git"
+git -C "$component_dir" init -q
 
 cat > "${component_dir}/package-artifact-plugin.php" <<'PHP'
 <?php
@@ -47,7 +47,8 @@ printf '%s\n' 'accidental release zip' > "${component_dir}/accidental.zip"
 printf '%s\n' 'intentional package zip' > "${component_dir}/runtime/packages/static-site-importer.zip"
 printf '%s\n' 'nested package zip' > "${component_dir}/runtime/nested/packages/nested.zip"
 printf '%s\n' 'excluded runtime source' > "${component_dir}/runtime/omit/source.txt"
-printf '%s\n' 'ref: refs/heads/main' > "${component_dir}/.git/HEAD"
+printf '%s\n' 'tracked dev-only source' > "${component_dir}/includes/dev-only.txt"
+git -C "$component_dir" add -- package-artifact-plugin.php includes accidental.zip runtime/omit/source.txt
 ln -s "${component_dir}/runtime/packages/static-site-importer.zip" "${component_dir}/runtime/packages/linked.zip"
 
 (
@@ -64,8 +65,11 @@ assert_zip_contains "$default_zip" "package-artifact-plugin/package-artifact-plu
 assert_zip_not_contains "$default_zip" "package-artifact-plugin/accidental.zip"
 assert_zip_not_contains "$default_zip" "package-artifact-plugin/runtime/packages/static-site-importer.zip"
 assert_zip_not_contains "$default_zip" "package-artifact-plugin/.git/HEAD"
+assert_zip_contains "$default_zip" "package-artifact-plugin/includes/dev-only.txt"
 
+printf '%s\n' '/includes/dev-only.txt' '*.zip' > "${component_dir}/.buildignore"
 (
+
     cd "$component_dir"
     HOMEBOY_EXTENSION_PATH="$EXTENSION_DIR" \
     HOMEBOY_COMPONENT_ID="package-artifact-plugin" \
@@ -80,6 +84,7 @@ assert_zip_contains "$included_zip" "package-artifact-plugin/runtime/packages/st
 assert_zip_contains "$included_zip" "package-artifact-plugin/runtime/nested/packages/nested.zip"
 assert_zip_not_contains "$included_zip" "package-artifact-plugin/accidental.zip"
 assert_zip_not_contains "$included_zip" "package-artifact-plugin/runtime/omit/source.txt"
+assert_zip_not_contains "$included_zip" "package-artifact-plugin/includes/dev-only.txt"
 assert_zip_not_contains "$included_zip" "package-artifact-plugin/runtime/packages/linked.zip"
 
 if ! grep -Fq '"type":"wordpress.package_artifacts"' "${TMP_DIR}/included-build.out"; then

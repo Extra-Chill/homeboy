@@ -254,8 +254,16 @@ fn workspace_content_walk_controlled(
             );
         }
         if fs::symlink_metadata(&source).is_ok_and(|m| m.file_type().is_symlink()) {
-            let target =
-                fs::read_link(&source).map_err(|e| Error::internal_io(e.to_string(), None))?;
+            let target = match fs::read_link(&source) {
+                Ok(target) => target,
+                Err(err) if is_vanished_entry(&err) => continue,
+                Err(err) => {
+                    return Err(Error::internal_io(
+                        err.to_string(),
+                        Some("read sync symlink target".to_string()),
+                    ))
+                }
+            };
             if entry.kind == "symlink"
                 || source.canonicalize().is_ok_and(|p| {
                     p.strip_prefix(&root)
@@ -345,6 +353,11 @@ impl ContentHashTraversal<'_> {
         self.control.checkpoint()?;
         let mut children = match fs::read_dir(path) {
             Ok(children) => children,
+            // A nested directory that vanished after its parent listed it is
+            // an entry that disappeared mid-walk, not a snapshot failure.
+            Err(err) if is_vanished_entry(&err) && !logical.as_os_str().is_empty() => {
+                return Ok(());
+            }
             Err(err) => {
                 return Err(Error::internal_io(
                     err.to_string(),
@@ -375,6 +388,7 @@ impl ContentHashTraversal<'_> {
             test_snapshot_directory_discovery_hook::run(&entry_path);
             let link_metadata = match fs::symlink_metadata(&entry_path) {
                 Ok(metadata) => metadata,
+                Err(err) if is_vanished_entry(&err) => continue,
                 Err(err) => {
                     return Err(Error::internal_io(
                         err.to_string(),
@@ -391,12 +405,16 @@ impl ContentHashTraversal<'_> {
                 match entry_path.canonicalize() {
                     Ok(resolved) => resolved,
                     Err(_) => {
-                        let target = fs::read_link(&entry_path).map_err(|err| {
-                            Error::internal_io(
-                                err.to_string(),
-                                Some("read sync symlink target".to_string()),
-                            )
-                        })?;
+                        let target = match fs::read_link(&entry_path) {
+                            Ok(target) => target,
+                            Err(err) if is_vanished_entry(&err) => continue,
+                            Err(err) => {
+                                return Err(Error::internal_io(
+                                    err.to_string(),
+                                    Some("read sync symlink target".to_string()),
+                                ));
+                            }
+                        };
                         let target = target.to_string_lossy().replace('\\', "/");
                         hash_symlink_entry(self.hasher, &relative, &target);
                         record_workspace_content_manifest_entry(
@@ -418,6 +436,7 @@ impl ContentHashTraversal<'_> {
             };
             let metadata = match fs::metadata(&resolved) {
                 Ok(metadata) => metadata,
+                Err(err) if is_vanished_entry(&err) => continue,
                 Err(err) => {
                     return Err(Error::internal_io(
                         err.to_string(),
@@ -428,6 +447,7 @@ impl ContentHashTraversal<'_> {
             if metadata.is_dir() {
                 let canonical = match resolved.canonicalize() {
                     Ok(canonical) => canonical,
+                    Err(err) if is_vanished_entry(&err) => continue,
                     Err(err) => return Err(Error::internal_io(err.to_string(), None)),
                 };
                 if ancestors.contains(&canonical) {
@@ -453,12 +473,24 @@ impl ContentHashTraversal<'_> {
                 self.collect(&resolved, &relative_path, ancestors)?;
                 ancestors.pop();
             } else if metadata.is_file() {
+                // Open before hashing the header so a file that vanished after
+                // its stat is skipped without leaving a partial entry behind.
+                let file = match fs::File::open(&resolved) {
+                    Ok(file) => file,
+                    Err(err) if is_vanished_entry(&err) => continue,
+                    Err(err) => {
+                        return Err(Error::internal_io(
+                            err.to_string(),
+                            Some("read snapshot file".to_string()),
+                        ));
+                    }
+                };
                 let hash_executable = self.executable_capability.value(&metadata);
                 hash_file_entry_header(self.hasher, &relative, hash_executable, metadata.len());
                 self.stats.files += 1;
                 self.stats.bytes = self.stats.bytes.saturating_add(metadata.len());
                 let mut file_hash = homeboy_engine_primitives::content_hash::sha256_hasher();
-                let bytes = read_file_chunks(&resolved, self.control, |chunk| {
+                let bytes = read_open_file_chunks(file, self.control, |chunk| {
                     self.hasher.update(chunk);
                     file_hash.update(chunk);
                     Ok(())
@@ -483,6 +515,13 @@ impl ContentHashTraversal<'_> {
         }
         Ok(())
     }
+}
+
+/// An entry listed by `read_dir` that is gone by the time it is stat'd, read,
+/// or opened vanished mid-walk; the snapshot reflects the tree without it.
+/// Every other I/O error still fails the snapshot.
+fn is_vanished_entry(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::NotFound
 }
 
 fn record_workspace_content_manifest_entry(
@@ -592,9 +631,17 @@ fn collect_stats(
     control: &WorkspaceControl,
 ) -> Result<()> {
     control.checkpoint()?;
-    for entry in fs::read_dir(path).map_err(|err| {
-        Error::internal_io(err.to_string(), Some("read sync directory".to_string()))
-    })? {
+    let children = match fs::read_dir(path) {
+        Ok(children) => children,
+        Err(err) if is_vanished_entry(&err) && path != root => return Ok(()),
+        Err(err) => {
+            return Err(Error::internal_io(
+                err.to_string(),
+                Some("read sync directory".to_string()),
+            ));
+        }
+    };
+    for entry in children {
         control.checkpoint()?;
         let entry = entry.map_err(|err| {
             Error::internal_io(
@@ -606,9 +653,18 @@ fn collect_stats(
         if !membership.includes(entry_path.strip_prefix(root).unwrap_or(&entry_path)) {
             continue;
         }
-        let metadata = entry.metadata().map_err(|err| {
-            Error::internal_io(err.to_string(), Some("read sync file metadata".to_string()))
-        })?;
+        #[cfg(test)]
+        test_snapshot_directory_discovery_hook::run(&entry_path);
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(err) if is_vanished_entry(&err) => continue,
+            Err(err) => {
+                return Err(Error::internal_io(
+                    err.to_string(),
+                    Some("read sync file metadata".to_string()),
+                ));
+            }
+        };
         if metadata.is_dir() {
             collect_stats(root, &entry_path, membership, stats, control)?;
         } else if metadata.is_file() {
@@ -1901,12 +1957,21 @@ pub(super) fn snapshot_file_sha256(path: &Path, control: &WorkspaceControl) -> R
 fn read_file_chunks(
     path: &Path,
     control: &WorkspaceControl,
+    consume: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<u64> {
+    control.checkpoint()?;
+    let file = fs::File::open(path).map_err(|error| {
+        Error::internal_io(error.to_string(), Some("read snapshot file".to_string()))
+    })?;
+    read_open_file_chunks(file, control, consume)
+}
+
+fn read_open_file_chunks(
+    mut file: fs::File,
+    control: &WorkspaceControl,
     mut consume: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<u64> {
     control.checkpoint()?;
-    let mut file = fs::File::open(path).map_err(|error| {
-        Error::internal_io(error.to_string(), Some("read snapshot file".to_string()))
-    })?;
     let mut buffer = [0; SNAPSHOT_COPY_CHUNK_BYTES];
     let mut bytes = 0;
     loop {

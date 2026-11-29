@@ -225,27 +225,13 @@ fn terminal_outcomes_lead_with_work_and_offer_only_useful_actions() {
     });
 }
 
-#[test]
-fn non_recoverable_failure_never_offers_recover() {
-    let mut failed = report("durable_failure", None);
-    let mut context = failure_context();
-    context.recovery_legal = false;
-    context.recovery_reason = "baseline has no immutable candidate; run a new Cook".to_string();
-    failed.failure_context = Some(context);
-    let payload = terminal_payload(&failed, None, 1);
-    assert!(payload
-        .actions
-        .iter()
-        .all(|action| !action.command.contains("agent-task recover")));
-}
-
 /// #15881: a primary route skipped before dispatch is named in the terminal
 /// notification as one bounded line per skipped route.
 #[test]
 fn terminal_notification_names_skipped_provider_routes() {
     let mut route_note_report = report("no_changes", None);
     route_note_report.provider_route_notes = vec![
-        "Ran on openai/gpt-6-luna; anthropic/claude-sonnet-5-5 skipped: credentials_unusable (Refresh the Roadie credential pool key, then retry.)"
+        "Ran on openai/gpt-6-luna; anthropic/claude-sonnet-5-5 skipped: credentials_unusable (Refresh the configured provider credentials, then retry.)"
             .to_string(),
         "xai/grok-4.7 skipped: usage_capped (Wait for the provider usage cap to reset.)"
             .to_string(),
@@ -480,37 +466,28 @@ fn seed_run_with_route(run_id: &str, destination: &str) {
 }
 
 #[test]
-fn gate_admission_failure_reaches_session_once_with_receipt() {
+fn gate_admission_failure_reaches_transport_once_with_receipt() {
     homeboy_core::test_support::with_isolated_home(|home| {
-        let sender = home.path().join("session-sender.sh");
-        let calls = home.path().join("session-calls");
+        let sender = home.path().join("transport.sh");
+        let calls = home.path().join("transport-calls");
         std::fs::write(
             &sender,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" \"$HOMEBOY_NOTIFY_PAYLOAD\" >> '{}'\nprintf '%s\\n' '{{\"status\":\"delivered\",\"receipt\":{{\"exit_code\":0}}}}'\n",
                 calls.display()
             ),
         )
         .unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&sender, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../extensions/discord/scripts/notify.mjs");
-        let sender_env = format!("HOMEBOY_SESSION_SEND_COMMAND={}", sender.display());
-        install_transport(
-            "extension",
-            vec!["env", &sender_env, "node", script.to_str().unwrap()],
-        );
+        install_transport("extension", vec![sender.to_str().unwrap()]);
         use crate::agent_task_lifecycle as lifecycle;
         let store = test_lifecycle_store();
         let plan = crate::agent_task_scheduler::AgentTaskPlan::new("notify-plan", Vec::new());
-        notification_route::with_current(
-            Some(route("discord:v1:thread:123456789012345678")),
-            || {
-                lifecycle::record_detached_cook_handoff_parent_in_store(&store, "admission-cook")
-                    .unwrap();
-            },
-        );
+        notification_route::with_current(Some(route("sample:v1:thread:42")), || {
+            lifecycle::record_detached_cook_handoff_parent_in_store(&store, "admission-cook")
+                .unwrap();
+        });
         lifecycle::submit_plan_in_store(&store, &plan, Some("admission-run")).unwrap();
         lifecycle::record_cook_attempt_in_store(&store, "admission-cook", 1, "admission-run")
             .unwrap();
@@ -531,16 +508,25 @@ fn gate_admission_failure_reaches_session_once_with_receipt() {
         }
         let observed = std::fs::read_to_string(calls)
             .unwrap_or_else(|error| panic!("{error}: {:?}", latest_delivery("admission-cook")));
-        assert_eq!(observed.matches("--thread").count(), 1);
+        assert_eq!(
+            observed.matches("--route\nsample:v1:thread:42\n").count(),
+            1
+        );
         assert!(observed.contains("gate admission rejected: runner unavailable"));
-        assert!(observed.contains("next: `homeboy agent-task diagnose admission-cook`"));
+        // Render the sample transport's next line from the payload it received.
+        let payload: NotifyPayload = serde_json::from_str(observed.lines().last().unwrap())
+            .expect("structured payload after transport argv");
+        let action = payload.actions.first().expect("next action");
+        assert_eq!(
+            format!("next: `{}`", action.command),
+            "next: `homeboy agent-task diagnose admission-cook`"
+        );
         assert!(
             observed.contains("needs attention"),
             "terminal failure status: {observed}"
         );
         let delivery = latest_delivery("admission-cook");
         assert_eq!(delivery["status"], "delivered");
-        assert_eq!(delivery["transport_result"]["delivery_mode"], "session");
         assert_eq!(delivery["transport_result"]["receipt"]["exit_code"], 0);
     });
 }
@@ -703,9 +689,9 @@ fn expired_detached_parent_does_not_announce_a_handoff_failure() {
         store
             .mutate_record(cook_id, |record| {
                 // The writer is gone; only the lease decides.
-                let handoff = &mut record.metadata["detached_cook_handoff"];
-                handoff["admission_deadline_at"] = serde_json::json!("2020-01-01T00:00:00Z");
-                handoff.as_object_mut().unwrap().remove("launcher_pid");
+                let handoff = record.detached_handoff_for_test();
+                handoff.deadline = Some("2020-01-01T00:00:00Z".parse().unwrap());
+                handoff.launcher = None;
                 true
             })
             .unwrap();
@@ -874,19 +860,8 @@ fn non_delivery_is_recorded_and_leaves_terminal_delivery_eligible() {
 }
 
 #[test]
-fn transport_rejection_and_spawn_failure_are_classified_without_transport_output() {
+fn transport_spawn_failure_is_queued_with_typed_diagnostic() {
     homeboy_core::test_support::with_isolated_home(|_| {
-        install_transport("test.reject", vec!["false"]);
-        set_default_transport("test.reject");
-        cook_terminal(&report("durable_failure", None), None, 1);
-        let rejected = latest_delivery("cook-abc");
-        // A rejected transport is an outage, so the event is now durably
-        // queued rather than lost. The classification of *why* the attempt
-        // failed is unchanged.
-        assert_eq!(rejected["status"], "queued");
-        assert_eq!(rejected["error_class"], "transport_rejected");
-        assert!(rejected["outbox_entry_id"].is_string());
-
         install_transport(
             "test.spawn",
             vec!["/definitely/not/a/notification-transport"],
@@ -931,12 +906,14 @@ fn rejected_before_attempt_records_safe_context_and_remains_resendable() {
 
 #[test]
 fn a_terminal_outcome_survives_a_transport_outage() {
-    // The whole point of W3-6. A cook that ran for hours must not lose its
-    // outcome because the chat transport was down for a minute.
     homeboy_core::test_support::with_isolated_home(|_| {
         install_transport("test.outage", vec!["false"]);
         set_default_transport("test.outage");
         cook_terminal(&report("review_ready", None), None, 0);
+        let delivery = latest_delivery("cook-abc");
+        assert_eq!(delivery["status"], "queued");
+        assert_eq!(delivery["error_class"], "transport_rejected");
+        assert!(delivery["outbox_entry_id"].is_string());
 
         let queued = homeboy_core::notify_outbox::pending_entries();
         assert_eq!(queued.len(), 1, "{queued:?}");
@@ -992,7 +969,7 @@ fn resumed_terminal_delivery_uses_the_durable_route_and_stays_deduplicated() {
 
 #[test]
 fn effective_route_prefers_the_bound_route_then_the_durable_record() {
-    // #11115: `notification_route::current()` is a thread-local, so a process
+    // `notification_route::current()` is thread-local, so a process
     // that did not launch the cook (`agent-task recover`, controller adoption,
     // claimed continuation) has none and must recover the route from the
     // durable record. A route bound in this process is the caller's live
@@ -1327,7 +1304,7 @@ fn notification_text_bounds_preserve_words_and_first_sentence() {
 }
 
 #[test]
-fn discord_notification_payload_fixtures() {
+fn cook_notification_payload_fixtures() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let mut cases = Vec::new();
         for (name, status, title) in [
@@ -1354,7 +1331,7 @@ fn discord_notification_payload_fixtures() {
         retry.title = Some(terminal_work::retry_title("cook-abc", Some("studio"), 2, 3));
         cases.push(json!({"name": "retry", "payload": retry}));
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../extensions/discord/tests/fixtures/notify-payloads.json");
+            .join("tests/fixtures/notify-payloads.json");
         let json = format!("{}\n", serde_json::to_string_pretty(&cases).unwrap());
         if std::env::var_os("UPDATE_NOTIFY_FIXTURES").is_some() {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();

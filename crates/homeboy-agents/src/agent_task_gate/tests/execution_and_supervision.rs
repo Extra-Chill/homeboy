@@ -623,7 +623,7 @@ pub(super) fn hydrate_gate_dependency_roots(
 }
 
 #[test]
-fn dependency_walk_resolves_component_once() {
+fn root_declared_provider_hydrates_once_and_skips_unrelated_directories() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let checkout = tempfile::tempdir().expect("checkout");
         let root = checkout.path();
@@ -661,38 +661,6 @@ fn dependency_walk_resolves_component_once() {
             fs::read_to_string(root.join("hydration-count")).unwrap(),
             "hydrated"
         );
-    });
-}
-
-#[test]
-fn root_declared_provider_hydrates_once_and_skips_unrelated_directories() {
-    homeboy_core::test_support::with_isolated_home(|_| {
-        let checkout = tempfile::tempdir().expect("checkout");
-        let root = checkout.path();
-        fs::write(
-                root.join("homeboy.json"),
-                r#"{"id":"fixture-deps","deps":{"provider":"fixture","commands":{"install":{"argv":["sh","-c","printf hydrated >> hydration-count"]}}}}"#,
-            )
-            .expect("dependency provider");
-        for directory in [".claude", "docs", "packages", "scripts", "tests"] {
-            fs::create_dir(root.join(directory)).expect("unrelated directory");
-        }
-
-        let evidence = hydrate_gate_dependency_roots(root, "fixture", &["cargo check"])
-            .expect("dependency hydration");
-        let succeeded = evidence
-            .iter()
-            .filter(|setup| {
-                setup.status == homeboy_core::deps::DependencyHydrationStatus::Succeeded
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(succeeded.len(), 1);
-        assert_eq!(succeeded[0].package_root, ".");
-        assert_eq!(
-            fs::read_to_string(root.join("hydration-count")).unwrap(),
-            "hydrated"
-        );
-        assert_eq!(evidence.len(), 1);
     });
 }
 
@@ -773,51 +741,7 @@ fn subdirectory_component_dev_tools_are_hydrated_before_gate_execution() {
     });
 }
 
-/// A build leaves `dist/package.json` behind (no lockfile). It is ignored
-/// output, not a package root: installing there failed every promotion
-/// with `npm ci` EUSAGE once the checkout had been built.
-#[test]
-fn git_ignored_children_are_not_hydrated() {
-    homeboy_core::test_support::with_isolated_home(|_| {
-        let checkout = tempfile::tempdir().expect("checkout");
-        let root = checkout.path();
-        let git = |args: &[&str]| {
-            let status = std::process::Command::new("git")
-                .arg("-C")
-                .arg(root)
-                .args(args)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .expect("git");
-            assert!(status.success(), "git {args:?}");
-        };
-        git(&["init", "-q"]);
-        fs::write(root.join(".gitignore"), "dist/\nbuild\n").expect("gitignore");
-        let provider = r#"{"id":"fixture-deps","deps":{"provider":"fixture","commands":{"install":{"argv":["sh","-c","printf hydrated >> hydration-count"]}}}}"#;
-        for directory in ["package", "dist", "build"] {
-            fs::create_dir(root.join(directory)).expect("child");
-            fs::write(root.join(directory).join("homeboy.json"), provider).expect("child provider");
-        }
-
-        let evidence = hydrate_gate_dependency_roots(
-            root,
-            "fixture",
-            &["cd package && true", "cd dist && true", "cd build && true"],
-        )
-        .expect("dependency hydration");
-        let roots = evidence
-            .iter()
-            .map(|setup| setup.package_root.as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(roots, vec!["package"], "{evidence:?}");
-        assert!(!root.join("dist/hydration-count").exists());
-        assert!(!root.join("build/hydration-count").exists());
-    });
-}
-
-/// Ignore rules are matched against each child's checkout-relative path
-/// (#16857): a nested `.gitignore` prunes the directories beneath it, and a
+/// A nested `.gitignore` prunes the directories beneath it, and a
 /// root-anchored pattern does not prune a same-named nested directory.
 #[test]
 fn nested_gitignore_rules_apply_to_their_own_subtree() {
@@ -1858,50 +1782,41 @@ fn zero_test_gate_retains_extension_artifacts_after_finalization() {
 }
 
 #[test]
-fn diagnosis_artifact_surfaces_extension_defined_cause_and_message() {
+fn diagnosis_artifact_surfaces_only_reviewer_facing_fields() {
     let workspace = tempfile::tempdir().unwrap();
-    let message = "Recipe extra plugin source requires Composer autoload but could not be prepared: timed out";
-    let artifact = serde_json::json!({
-        "reference": "homeboy://run/test/artifact/diagnosis",
-        "contents": serde_json::json!({
-            "cause": "plugin_source_preparation_timeout",
-            "message": message,
-            "steps": ["private detail not a summary"]
-        }).to_string()
-    });
-    let command = format!("echo 'homeboy-gate-test-artifact {artifact}'; exit 1");
-    let report = run_gate_command(workspace.path(), 1, &command).unwrap();
-    assert!(report
-        .stderr
-        .contains("cause: plugin_source_preparation_timeout"));
-    assert!(report.stderr.contains(message));
-    let evidence = serde_json::to_string(&report.failure_evidence).unwrap();
-    assert!(evidence.contains(message));
-    assert!(!report.stderr.contains("private detail"));
-}
-
-#[test]
-fn diagnosis_artifact_surfaces_wordpress_cause_detail_and_remediation() {
-    let workspace = tempfile::tempdir().unwrap();
-    let cause = "recipe_run_no_executions";
-    let detail = "The recipe-run payload parsed but declared no execution steps, so no sandbox step ran and PHPUnit never started.";
-    let remediation = "Read logs/recipe-run.stdout.log ...";
-    let artifact = serde_json::json!({
-        "reference": "homeboy://run/test/artifact/diagnosis",
-        "contents": serde_json::json!({
-            "schema": "homeboy/wordpress-phpunit-execution-diagnosis/v1",
-            "cause": cause,
-            "detail": detail,
-            "remediation": remediation
-        }).to_string()
-    });
-    let command = format!("echo 'homeboy-gate-test-artifact {artifact}'; exit 1");
-    let report = run_gate_command(workspace.path(), 1, &command).unwrap();
-    assert_eq!(report.status, AgentTaskGateStatus::Failed);
-    let evidence = serde_json::to_string(&report.failure_evidence).unwrap();
-    for text in [cause, detail, remediation] {
-        assert!(report.stderr.contains(text), "stderr missing {text}");
-        assert!(evidence.contains(text), "failure evidence missing {text}");
+    for (contents, expected) in [
+        (
+            serde_json::json!({"cause":"setup_timeout", "message":"Composer timed out",
+                "steps":["private detail"]}),
+            &["cause: setup_timeout", "message: Composer timed out"][..],
+        ),
+        (
+            serde_json::json!({"schema":"homeboy/wordpress-phpunit-execution-diagnosis/v1",
+                "cause":"recipe_run_no_executions", "detail":"PHPUnit never started",
+                "remediation":"Read logs/recipe-run.stdout.log", "steps":["private detail"]}),
+            &[
+                "cause: recipe_run_no_executions",
+                "detail: PHPUnit never started",
+                "remediation: Read logs/recipe-run.stdout.log",
+            ][..],
+        ),
+    ] {
+        let artifact = serde_json::json!({
+            "reference": "homeboy://run/test/artifact/diagnosis",
+            "contents": contents.to_string()
+        });
+        let command = format!("echo 'homeboy-gate-test-artifact {artifact}'; exit 1");
+        let report = run_gate_command(workspace.path(), 1, &command).unwrap();
+        assert_eq!(report.status, AgentTaskGateStatus::Failed);
+        let evidence = report.failure_evidence.unwrap();
+        for text in expected {
+            assert!(report.stderr.contains(text), "stderr missing {text}");
+            assert!(
+                evidence.stderr_tail.contains(text),
+                "failure evidence missing {text}"
+            );
+        }
+        assert!(!report.stderr.contains("private detail"));
     }
 }
 

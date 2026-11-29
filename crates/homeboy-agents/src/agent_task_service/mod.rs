@@ -35,7 +35,9 @@ pub use cook_attempt_workspace::{
     gate_cook_base, gate_cook_target_branch, rebased_gate_base, AttemptWorkspaceNotAtBase,
 };
 mod cook_baseline;
-pub(crate) use cook_baseline::compare_gate_failures_to_verified_base;
+pub(crate) use cook_baseline::{
+    awaits_base_comparison, compare_gate_failures, compare_gate_failures_to_verified_base,
+};
 mod cook_budget;
 mod cook_delivery;
 /// The named readers of the artifacts the `cook_delivery` record holds.
@@ -61,7 +63,8 @@ mod cook_supervision;
 mod discovery;
 mod lab_admission;
 pub use lab_admission::{
-    cook_admission_wait, execution_step_wait, queued_admission, QueuedAdmission,
+    cook_admission_wait, cook_identity_first_json, execution_step_wait, local_run_exists,
+    project_pressure_holders, queued_admission, QueuedAdmission,
 };
 mod execution;
 mod execution_step;

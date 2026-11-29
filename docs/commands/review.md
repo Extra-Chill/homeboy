@@ -140,6 +140,23 @@ Runs the lint workflow. Common flags: `--summary`, `--file`, `--glob`,
 `--changed-only`, `--changed-since`, `--ci-job`, `--category`, `--fix`,
 `--force`, `--json-summary`, and baseline flags.
 
+Use `homeboy review lint <component> --baseline` to record the current lint
+findings. A complete `homeboy review lint <component> --ratchet` run can then
+shrink the matching saved baseline in `homeboy.json`, but only if at least one
+known fingerprint disappears and no new fingerprint is found. A matching
+baseline must already exist for the same lint population, including its producer
+set. Incomplete measurements (for example, missing structured findings or a
+skipped producer) do not write a baseline. Ratchet invocations run locally so
+any update lands in the source checkout.
+
+File, glob, changed-file, and finding-filtered runs do not write with
+`--ratchet`. CI-job and ad hoc settings or extension overrides are also
+comparison-only in ratchet mode. In particular, `--changed-since` compares
+against the Git base, not against the full saved population; it never removes
+out-of-scope fingerprints. To persist an improvement found by a scoped run,
+rerun without the scope or overrides. `--ignore-baseline` disables comparison
+and ratcheting; `--baseline` explicitly records the current run instead.
+
 ### `review test`
 
 Runs the test workflow. Common flags: `--skip-lint`, `--coverage`,
@@ -182,6 +199,14 @@ positional or auto-discovered target rather than selecting an entity.
 Owns CI reproduction profile and action-support utilities:
 `list`, `plan`, `run`, `autofix`, `scope`, `differential-gate`, and `triage`.
 
+For a failed Homeboy Action reconciliation, copy `homeboy review ci triage
+<PR URL>` from the failed job or PR comment. Triage reports the retained
+terminal status, phase, timeout budget when known, and what to retry. If the
+job retained an artifact, use the accompanying `homeboy runs import
+--from-gh-actions` command to import its JSON into your local observation
+store. These commands need GitHub read access but do not need a registered
+local component.
+
 ## Arguments
 
 - `[component]`: Component ID. Optional — auto-discovered from the current
@@ -189,10 +214,13 @@ Owns CI reproduction profile and action-support utilities:
 
 ## Scope flags
 
-- `--changed-since <REF>`: Run lint and test only against files changed
-  since this git ref (branch, tag, or SHA). Triple-dot diff against `HEAD`,
-  excludes deletes, handles shallow CI clones automatically. Mutually exclusive
-  with `--changed-only`.
+- `--changed-since <REF>`: Scope lint and test to changes since this git ref
+  (branch, tag, or SHA). Triple-dot diff against `HEAD`, excludes deletes, and
+  handles shallow CI clones automatically. Mutually exclusive with `--changed-only`.
+  Rust test-support files such as `src/test_support.rs` select the owning crate's
+  tests. When changed source or test-harness files map to no tests, `review test`
+  runs the full suite instead. Changes that don't affect source, tests, or the
+  test harness can still skip test execution.
 - `--changed-only`: Run against files modified in the working tree (staged,
   unstaged, untracked). **Only the lint stage scopes natively** — test
   does not currently accept working-tree-only scoping, so they run against the

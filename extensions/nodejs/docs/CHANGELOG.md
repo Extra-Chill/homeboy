@@ -2,6 +2,11 @@
 
 All notable changes to the **nodejs** extension will be documented in this file.
 
+## [3.9.16] - 2026-11-29
+
+### Fixed
+- synchronize flaky lifecycle and workspace lock tests
+
 ## [3.9.15] - 2026-11-28
 
 ### Fixed

@@ -438,7 +438,7 @@ pub(super) fn homeboy_gate_target_unresolved(stdout: &str, stderr: &str) -> bool
 
 /// Preserve the actual diagnostic and effective path rather than describing a
 /// resolved target with a missing capability as an unresolved component.
-fn homeboy_gate_diagnostic(stdout: &str, stderr: &str) -> Option<String> {
+pub(super) fn homeboy_gate_diagnostic(stdout: &str, stderr: &str) -> Option<String> {
     [stdout, stderr].into_iter().find_map(|stream| {
         let result: serde_json::Value = serde_json::from_str(stream.trim()).ok()?;
         if result.get("success")?.as_bool()? {

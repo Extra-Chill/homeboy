@@ -105,6 +105,10 @@ pub(super) fn exec_via_daemon(
     let submission_key = run_id
         .clone()
         .unwrap_or_else(|| format!("direct-daemon:v1:{}:{}", runner.id, uuid::Uuid::new_v4()));
+    let telemetry = lab_telemetry_request(runner, accepted_session.as_ref(), &env);
+    if telemetry.is_some() {
+        require_lab_telemetry(local_url, &runner.id)?;
+    }
     let secret_env_names = secret_env_plan.secret_env_names();
     let envelope = runner_api_execution_envelope(RunnerApiExecutionInput {
         runner_id: runner.id.clone(),
@@ -124,6 +128,9 @@ pub(super) fn exec_via_daemon(
         metadata: {
             let mut metadata =
                 runner_exec_request_metadata(run_id.as_deref(), "daemon", &runner.id);
+            if let Some(telemetry) = &telemetry {
+                metadata[homeboy_lab_contract::LAB_HOST_TELEMETRY_KEY] = json!(telemetry);
+            }
             metadata["admission_no_wait"] = json!(super::queue_wait::no_wait());
             metadata["attached_exec"] = json!(run_id_owns_generic_exec && !detach_after_handoff);
             metadata["guard_duplicate_exec"] = json!(run_id_owns_generic_exec && !allow_concurrent);
@@ -166,10 +173,12 @@ pub(super) fn exec_via_daemon(
             Some("serialize direct runner submission".to_string()),
         )
     })?;
+    let mut submitted_endpoint = local_url.to_string();
     let response = submit_daemon_exec_with_session_recovery(
         local_url,
         accepted_session.as_ref(),
         |endpoint| {
+            submitted_endpoint = endpoint.to_string();
             daemon_post_json_text(
                 &client,
                 endpoint,
@@ -181,9 +190,21 @@ pub(super) fn exec_via_daemon(
                 },
             )
         },
-        |accepted| recovered_daemon_submission_endpoint(&runner.id, accepted),
+        |accepted| {
+            let endpoint = recovered_daemon_submission_endpoint(&runner.id, accepted)?;
+            if telemetry.is_some() {
+                require_lab_telemetry(&endpoint, &runner.id)?;
+            }
+            Ok(endpoint)
+        },
     )
-    .map_err(|err| daemon_exec_loopback_transport_error(&runner.id, err))?;
+    .map_err(|err| {
+        if err.code == ErrorCode::RunnerCapabilityMissing {
+            err
+        } else {
+            daemon_exec_loopback_transport_error(&runner.id, err)
+        }
+    })?;
     let status_code = response.status_code;
     let response_body = response.body;
     let envelope: DaemonEnvelope = serde_json::from_str(&response_body).map_err(|err| {
@@ -210,10 +231,13 @@ pub(super) fn exec_via_daemon(
     let job: Job = serde_json::from_value(job_value.clone()).map_err(|err| {
         Error::internal_json(err.to_string(), Some("parse daemon exec job".to_string()))
     })?;
+    let owner_transport = JobOwnerTransport::new(accepted_session.as_ref());
+    let owner_heartbeat = (!detach_after_handoff && !job.status.is_terminal())
+        .then(|| ExecOwnerHeartbeat::start(&client, &submitted_endpoint, job.id.to_string()));
     // A newly accepted job is briefly Queued before its worker acquires
     // capacity. Do not mistake that publication window for an admission wait.
     if body["admission"]["pending_admission_reason"].is_string() {
-        observe_exec_admission(&client, local_url, &body, &job)?;
+        observe_exec_admission(&client, &submitted_endpoint, &body, &job)?;
     }
     if detach_after_handoff && print_handoff_output {
         eprintln!("Job {} detached.\nhomeboy runner job logs {} {} --follow\nhomeboy runner job cancel {} {}", job.id, runner.id, job.id, runner.id, job.id);
@@ -224,9 +248,7 @@ pub(super) fn exec_via_daemon(
         .map(|_| ObservationStore::open_initialized_in_roots(&roots))
         .transpose()?;
     let foreground_source_lease = std::cell::RefCell::new(None);
-    let daemon_endpoint = std::cell::RefCell::new(local_url.to_string());
-    let owner_transport = JobOwnerTransport::new(accepted_session.as_ref());
-    let queued_owner_heartbeat = QueuedOwnerHeartbeat::default();
+    let daemon_endpoint = std::cell::RefCell::new(submitted_endpoint);
     // The runner owns the job's event log; the controller keeps only a
     // cursor into it (#13881 step 2).
     let watch_follow = std::cell::RefCell::new(DaemonWatchFollow::default());
@@ -316,12 +338,13 @@ pub(super) fn exec_via_daemon(
                     ));
                 }
             }
-            // Attached exec ownership continues after admission; queued-only
-            // clients remain compatible with the same observe endpoint.
-            if !current.status.is_terminal() {
-                queued_owner_heartbeat.beat(&client, &daemon_endpoint.borrow(), &job_id);
-            }
-            let reload = || owner_transport.reload(&runner.id, &client, &job_id);
+            let reload = || {
+                let endpoint = owner_transport.reload(&runner.id, &client, &job_id)?;
+                if let (Some(heartbeat), Some(endpoint)) = (&owner_heartbeat, &endpoint) {
+                    heartbeat.set_endpoint(endpoint);
+                }
+                Ok(endpoint)
+            };
             let poll_failure = |err| {
                 terminal_runner_poll_failure(
                     runner,
@@ -626,6 +649,186 @@ fn require_daemon_workspace_owner_lease_v2(client: &Client, local_url: &str) -> 
             None,
         )
     })
+}
+
+fn lab_telemetry_request(
+    runner: &Runner,
+    session: Option<&RunnerSession>,
+    env: &HashMap<String, String>,
+) -> Option<homeboy_lab_contract::LabHostTelemetryRequest> {
+    let lab: Value =
+        serde_json::from_str(env.get(homeboy_core::observation::LAB_OFFLOAD_METADATA_ENV)?).ok()?;
+    if lab["dispatch_schema"] != crate::offload_metadata::LAB_OFFLOAD_METADATA_SCHEMA
+        || lab["status"] != "offloaded"
+        || lab["runner_id"] != runner.id.as_str()
+    {
+        return None;
+    }
+    Some(homeboy_lab_contract::LabHostTelemetryRequest {
+        controller: homeboy_product_identity::build_identity().display,
+        command_build: lab
+            .pointer("/execution_bundle/binary/build_identity")
+            .and_then(Value::as_str)
+            .or_else(|| lab["runner_command_build"].as_str())
+            .map(str::to_owned),
+        transport: session.map(|session| session.mode.clone()),
+        has_workspace_artifacts: lab["execution_bundle"].is_object(),
+        controller_setup_ms: lab["controller_setup_ms"].as_u64(),
+    })
+}
+
+fn require_lab_telemetry(endpoint: &str, runner_id: &str) -> Result<()> {
+    let version = crate::connection::daemon_version_body(endpoint);
+    use homeboy_lab_contract::LAB_HOST_TELEMETRY_VERSION_KEY;
+    if version
+        .as_ref()
+        .is_ok_and(|body| body[LAB_HOST_TELEMETRY_VERSION_KEY] == 1)
+    {
+        return Ok(());
+    }
+    let daemon_build = version.as_ref().ok().and_then(|body| {
+        body.pointer("/build_identity/display")
+            .or_else(|| body.get("build_identity"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    });
+    let daemon_pid = version
+        .as_ref()
+        .ok()
+        .and_then(|body| body.pointer("/lease/pid"))
+        .and_then(Value::as_u64);
+    let reason = match version {
+        Ok(body) if body[LAB_HOST_TELEMETRY_VERSION_KEY] == 0 => {
+            "Lab host telemetry requires a Linux runner with readable /proc".to_string()
+        }
+        Ok(_) => format!(
+            "the active daemon at {endpoint} ({}) does not advertise Lab host telemetry v1",
+            daemon_build.as_deref().unwrap_or("unknown build")
+        ),
+        Err(error) => format!(
+            "could not verify Lab host telemetry on the active daemon at {endpoint}: {error}"
+        ),
+    };
+    Err(Error::new(
+        ErrorCode::RunnerCapabilityMissing,
+        format!("Lab offload refused runner `{runner_id}`: {reason}."),
+        json!({
+            "runner_id": runner_id,
+            "capability": homeboy_lab_contract::LAB_HOST_TELEMETRY_CAPABILITY,
+            "reason": reason,
+            "endpoint": endpoint,
+            "daemon_build_identity": daemon_build,
+            "daemon_pid": daemon_pid,
+        }),
+    ).with_hint("Use a Linux runner with readable /proc and reconnect it with a Homeboy build that supports Lab host telemetry v1."))
+}
+
+#[cfg(test)]
+mod lab_telemetry_tests {
+    use super::*;
+
+    #[test]
+    fn lab_telemetry_request_preserves_command_identity_across_tunnel_modes() {
+        let runner = crate::test_support::ssh_runner();
+        let env = crate::lab_env::build_lab_offload_env(&json!({
+            "schema": crate::offload_metadata::LAB_OFFLOAD_METADATA_SCHEMA,
+            "status": "offloaded",
+            "runner_id": runner.id,
+            "execution_bundle": {"binary": {"build_identity": "homeboy 1.1+command"}},
+            "controller_setup_ms": 42,
+        }));
+        let mut session = crate::test_support::direct_ssh_session("lease");
+        for mode in [
+            crate::RunnerTunnelMode::DirectSsh,
+            crate::RunnerTunnelMode::Loopback,
+        ] {
+            session.mode = mode.clone();
+            let request = lab_telemetry_request(&runner, Some(&session), &env).unwrap();
+            assert_eq!(request.transport, Some(mode));
+            assert_eq!(
+                request.command_build.as_deref(),
+                Some("homeboy 1.1+command")
+            );
+            assert_eq!(request.controller_setup_ms, Some(42));
+        }
+    }
+
+    #[test]
+    fn lab_telemetry_requires_an_advertising_daemon() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0; 1024];
+            let received = socket.read(&mut request).unwrap();
+            assert!(request[..received].starts_with(b"GET /version "));
+            let body = r#"{"version":"older-daemon"}"#;
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let error = require_lab_telemetry(&endpoint, "lab").unwrap_err();
+        server.join().unwrap();
+        assert_eq!(error.code, ErrorCode::RunnerCapabilityMissing);
+        assert_eq!(error.details["capability"], "lab-host-telemetry");
+        assert_eq!(error.details["endpoint"], endpoint);
+        assert!(error.message.contains("does not advertise"));
+        assert!(error.message.contains(&endpoint), "{}", error.message);
+    }
+
+    fn serve_version_once(body: &'static str) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0; 1024];
+            let received = socket.read(&mut request).unwrap();
+            assert!(request[..received].starts_with(b"GET /version "));
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        (endpoint, server)
+    }
+
+    /// The real daemon wraps `/version` in `{"success","data"}` (#19474).
+    #[test]
+    fn lab_telemetry_accepts_an_enveloped_advertising_daemon() {
+        let (endpoint, server) = serve_version_once(
+            r#"{"success":true,"data":{"version":"0.506.2","lab_host_telemetry_version":1}}"#,
+        );
+        let result = require_lab_telemetry(&endpoint, "lab");
+        server.join().unwrap();
+        result.expect("enveloped telemetry v1 is accepted");
+    }
+
+    #[test]
+    fn lab_telemetry_refusal_names_the_enveloped_daemon_build() {
+        let (endpoint, server) = serve_version_once(
+            r#"{"success":true,"data":{"version":"0.502.1","build_identity":{"display":"homeboy 0.502.1+eb503f4"},"lease":{"pid":4242}}}"#,
+        );
+        let error = require_lab_telemetry(&endpoint, "lab").unwrap_err();
+        server.join().unwrap();
+        assert_eq!(error.code, ErrorCode::RunnerCapabilityMissing);
+        assert!(
+            error.message.contains("homeboy 0.502.1+eb503f4"),
+            "{}",
+            error.message
+        );
+        assert_eq!(
+            error.details["daemon_build_identity"],
+            "homeboy 0.502.1+eb503f4"
+        );
+        assert_eq!(error.details["daemon_pid"], 4242);
+    }
 }
 
 type WorkspaceOwnerRegistration = (WorkspaceIdentity, String);
@@ -1900,20 +2103,89 @@ const DAEMON_TERMINAL_WAIT_INITIAL_BACKOFF: Duration = Duration::from_millis(200
 /// steady low rate instead of 5 times a second for its whole duration.
 const DAEMON_TERMINAL_WAIT_MAX_BACKOFF: Duration = Duration::from_secs(5);
 
-/// How often a waiting client renews its owner heartbeat on a queued job. The
-/// daemon reaps an opted-in queued job after
-/// [`homeboy_core::api_jobs::QUEUED_OWNER_DEADLINE_MS`] of silence (#18601).
+/// Renew well within both the attached-exec deadline and the longer
+/// queued-only owner deadline (#18601).
 const QUEUED_OWNER_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 
-/// A waiting client's heartbeat for queued or running daemon work.
-///
-/// While the job is queued, each [`Self::beat`] tells the daemon, at most once
-/// per [`QUEUED_OWNER_HEARTBEAT_INTERVAL`], that this client still waits for
-/// it. If the client is cancelled, killed, or gives up, the beats stop and the
-/// daemon frees the job's queue position instead of holding it for hours.
-/// Beats stop once the daemon reports the job settled, or rejects
-/// the route (an older daemon keeps its no-deadline queue policy). A failed
-/// beat is never an observation failure: the poll loop owns transport errors.
+/// Keep foreground ownership independent of watch/status reads. Even one
+/// slow daemon read can take the entire attached-owner deadline, and the
+/// resilient watch can spend much longer reconnecting without a poll tick.
+struct ExecOwnerHeartbeat {
+    endpoint: Arc<Mutex<String>>,
+    stop: Sender<()>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ExecOwnerHeartbeat {
+    fn start(client: &Client, endpoint: &str, job_id: String) -> Self {
+        let endpoint = Arc::new(Mutex::new(endpoint.to_string()));
+        let (stop, stopped) = mpsc::channel();
+        let worker = {
+            let endpoint = endpoint.clone();
+            let client = client.clone();
+            std::thread::spawn(move || {
+                while stopped.try_recv() == Err(mpsc::TryRecvError::Empty) {
+                    let url = endpoint.lock().unwrap().clone();
+                    if send_owner_heartbeat(&client, &url, &job_id)
+                        || stopped.recv_timeout(QUEUED_OWNER_HEARTBEAT_INTERVAL)
+                            != Err(mpsc::RecvTimeoutError::Timeout)
+                    {
+                        break;
+                    }
+                }
+            })
+        };
+        Self {
+            endpoint,
+            stop,
+            worker: Some(worker),
+        }
+    }
+
+    fn set_endpoint(&self, endpoint: &str) {
+        *self.endpoint.lock().unwrap() = endpoint.to_string();
+    }
+}
+
+impl Drop for ExecOwnerHeartbeat {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// Returns true if the daemon reports the job settled or doesn't implement
+/// the route. Transport errors and temporary refusals must not stop renewal.
+fn send_owner_heartbeat(client: &Client, endpoint: &str, job_id: &str) -> bool {
+    let Ok(response) = daemon_post_json_text(
+        client,
+        endpoint,
+        &format!("/jobs/{job_id}/observe"),
+        &json!({}),
+        DaemonPostOptions {
+            connection_close: true,
+            timeout: Some(Duration::from_secs(2)),
+        },
+    ) else {
+        return false;
+    };
+    if matches!(response.status_code, 405 | 501) {
+        return true;
+    }
+    if response.status_code >= 400 {
+        return false;
+    }
+    serde_json::from_str::<Value>(&response.body)
+        .ok()
+        .and_then(|body| body.pointer("/data/body/job/status").cloned())
+        .and_then(|status| serde_json::from_value::<JobStatus>(status).ok())
+        .is_some_and(JobStatus::is_terminal)
+}
+
+/// Best-effort queue heartbeat for observers that do not own the foreground
+/// exec lease. Their queued-only deadline is much longer than a poll tick.
 #[derive(Default)]
 struct QueuedOwnerHeartbeat {
     last: std::cell::Cell<Option<Instant>>,
@@ -1931,26 +2203,8 @@ impl QueuedOwnerHeartbeat {
             return;
         }
         self.last.set(Some(Instant::now()));
-        let Ok(response) = daemon_post_json_text(
-            client,
-            endpoint,
-            &format!("/jobs/{job_id}/observe"),
-            &json!({}),
-            DaemonPostOptions::default(),
-        ) else {
-            return;
-        };
-        if response.status_code >= 400 {
-            self.done.set(true);
-            return;
-        }
-        let status = serde_json::from_str::<Value>(&response.body)
-            .ok()
-            .and_then(|body| body.pointer("/data/body/job/status").cloned())
-            .and_then(|status| serde_json::from_value::<JobStatus>(status).ok());
-        if status.is_some_and(|status| status.is_terminal()) {
-            self.done.set(true);
-        }
+        self.done
+            .set(send_owner_heartbeat(client, endpoint, job_id));
     }
 }
 

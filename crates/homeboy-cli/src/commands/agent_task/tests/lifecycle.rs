@@ -3128,11 +3128,9 @@ fn abandoned_recipe_only_cook_is_reconciled_rather_than_recovered() {
         agent_task_lifecycle::submit_plan(&test_plan(), Some(cook_id)).expect("Cook root");
         agent_task_lifecycle::rewrite_record_for_test(cook_id, |record| {
             record.set_state_for_test(RunExecutionState::Succeeded);
-            record.metadata["detached_cook_handoff"] = json!({
-                "cook_id": cook_id,
-                "admission_state": "materialized",
-                "attempt_run_id": attempt_id,
-            });
+            record.detached_handoff_for_test().admission =
+                agent_task_lifecycle::DetachedAdmission::Materialized;
+            record.detached_handoff_for_test().attempt_run_id = Some(attempt_id.to_string());
             record.submitted_at = "2020-01-01T00:00:00Z".into();
             record.updated_at = Some("2020-01-01T00:00:00Z".into());
         })
@@ -6561,7 +6559,9 @@ fn reconcile_apply_accounts_for_each_record_in_a_cook_scope() {
         )
         .expect("Cook index");
         agent_task_lifecycle::rewrite_record_for_test(cook_id, |record| {
-            record.metadata["detached_cook_handoff"]["attempt_run_id"] = json!(&attempt_id);
+            record.detached_handoff_for_test().admission =
+                agent_task_lifecycle::DetachedAdmission::Materialized;
+            record.detached_handoff_for_test().attempt_run_id = Some((&attempt_id).to_string());
         })
         .expect("bind accepted child");
 
@@ -6884,8 +6884,8 @@ fn competing_retry_run_consumers_dispatch_a_queued_cook_replacement_exactly_once
         assert_eq!(record.metadata["retry_of"], source_run_id);
         assert_eq!(record.metadata["cook_id"], cook_id);
         assert_eq!(
-            record.metadata["execution_step_owner"]["intent_id"],
-            replacement.record.metadata["execution_scheduling"]["current_intent_id"]
+            Some(record.execution_step_process().unwrap().intent_id.as_str()),
+            replacement.record.metadata["execution_scheduling"]["current_intent_id"].as_str()
         );
     });
 }
@@ -7861,4 +7861,77 @@ fn failed_execution_step_publishes_its_recovery_report_failure() {
     assert!(ok.get("failure").is_none(), "{ok:#}");
     let bare = super::super::execution_step_result("intent-1", &Value::Null, 1);
     assert!(bare.get("failure").is_none(), "{bare:#}");
+}
+
+/// #19411: an admission replay that printed a structured `durable_failure`
+/// Cook report publishes the report's cause, never the bare "exited 1
+/// without reporting a failure cause".
+#[test]
+fn failed_admission_step_publishes_the_cook_reports_declared_cause() {
+    let summary_of = |result: Value| {
+        let response = crate::commands::utils::response::cli_response_for_json_result_for_identity(
+            &Ok(result),
+            1,
+            &crate::commands::utils::response::CommandIdentity::with_operation(
+                "agent-task",
+                "execution-step",
+            ),
+            None,
+        );
+        serde_json::to_value(response).expect("serialize response")["summary"]
+            .as_str()
+            .expect("summary")
+            .to_string()
+    };
+    let context = serde_json::json!({
+        "lifecycle_state": "recipe_persisted_without_lifecycle_record",
+        "reason_code": "recipe_persisted_without_lifecycle_record",
+        "phase": "provider",
+        "provider_executions_consumed": 0,
+        "recovery_legal": true,
+        "recovery_reason": "Continue the exact attempt to materialize it from the recipe",
+    });
+
+    // The materialization error is the Cook's primary failure.
+    let with_primary = serde_json::json!({
+        "cook_id": "agent-task-19411",
+        "status": "durable_failure",
+        "failure_context": context,
+        "primary_failure": {
+            "operation": "internal.io_error",
+            "phase": "controller",
+            "stderr_excerpt": "IO error: write lifecycle record: No space left on device",
+            "diagnostic": {"message": "IO error: write lifecycle record: No space left on device"},
+        },
+    });
+    let result = super::super::execution_step_result("intent-1", &with_primary, 1);
+    assert_eq!(result["failure"]["code"], "internal.io_error", "{result:#}");
+    let summary = summary_of(result);
+    assert!(summary.contains("No space left on device"), "{summary}");
+    assert!(
+        !summary.contains("without reporting a failure cause"),
+        "{summary}"
+    );
+
+    // Without a primary failure the reason code still names the cause.
+    let reason_only = serde_json::json!({
+        "cook_id": "agent-task-19411",
+        "status": "durable_failure",
+        "failure_context": context,
+        "primary_failure": null,
+    });
+    let result = super::super::execution_step_result("intent-1", &reason_only, 1);
+    assert_eq!(
+        result["failure"]["code"], "agent_task.recipe_persisted_without_lifecycle_record",
+        "{result:#}"
+    );
+    let summary = summary_of(result);
+    assert!(
+        summary.contains("recipe_persisted_without_lifecycle_record"),
+        "{summary}"
+    );
+    assert!(
+        !summary.contains("without reporting a failure cause"),
+        "{summary}"
+    );
 }

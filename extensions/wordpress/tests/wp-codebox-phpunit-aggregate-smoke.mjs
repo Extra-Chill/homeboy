@@ -47,6 +47,8 @@ final class SecondTest extends TestCase {
 }
 `);
 await writeFile(path.join(component, 'tests', 'override.php'), '<?php require_once __DIR__ . "/bootstrap.php";\n');
+// Keep the standalone fixture for the native PHPUnit check; the sandbox
+// reporting checks below use an integration bootstrap for auto routing.
 await writeFile(path.join(component, 'phpunit.xml.dist'), '<phpunit bootstrap="tests/bootstrap.php"><testsuites><testsuite name="suite"><directory>tests</directory></testsuite></testsuites></phpunit>\n');
 await writeFile(path.join(dependency, 'dependency.php'), '<?php /* Plugin Name: Dependency */\n');
 await writeFile(path.join(dataMachine, 'data-machine.php'), '<?php /* Plugin Name: Data Machine */\n');
@@ -80,6 +82,7 @@ try {
   const nativeSuite = spawnSync(path.join(extension, 'vendor', 'bin', 'phpunit'), ['--configuration', path.join(component, 'phpunit.xml.dist')], { encoding: 'utf8' });
   assert.equal(nativeSuite.status, 0, nativeSuite.stderr || nativeSuite.stdout);
   assert.match(nativeSuite.stdout, /OK \(2 tests, 2 assertions\)/);
+  await writeFile(path.join(component, 'tests', 'bootstrap.php'), '<?php require getenv("WP_TESTS_DIR") . "/includes/bootstrap.php";\n');
 
   const unknownSidecar = { schema: 'wp-codebox/test-results/v1', status: 'unknown', summary: { total: 0, passed: 0, failed: 0, skipped: 0 } };
   const tenPassingSidecar = { schema: 'wp-codebox/test-results/v1', status: 'passed', summary: { total: 10, passed: 10, failed: 0, skipped: 0 }, suites: [], rawLogReferences: [] };
@@ -161,7 +164,7 @@ try {
     assert.equal(options.bootstrapMode, testCase.bootstrapMode || (testCase.settings?.wp_codebox_phpunit_bootstrap_mode === 'managed' ? 'managed' : 'project'));
     assert.equal(options.projectBootstrap || '', testCase.projectBootstrap || '');
     assert.deepEqual(options.preloadFiles || [], options.bootstrapMode === 'managed' ? ['/wp-codebox-wp-cli-bootstrap.php'] : []);
-    assert.equal(profile.phpunit.environment, testCase.noBootstrap ? 'wordpress-integration' : 'standalone-php');
+    assert.equal(profile.phpunit.environment, 'wordpress-integration');
     assert.deepEqual(provenance.source_refs, [
       { slug: 'component', source: component, source_subpath: null },
       { slug: 'dependency', source: dependency },
@@ -219,6 +222,68 @@ printf '%s\\n' '${JSON.stringify({ data: { entity: { local_path: conflictingData
     { source: component, slug: 'component', activate: true },
   ]);
   assert.deepEqual(metadataProvenance.source_refs.slice(1), [{ slug: 'data-machine', source: dataMachine }]);
+
+  // Composed header-to-recipe boundary: a real `Requires Plugins` header with
+  // no declared validation_dependencies must mount and activate the resolved
+  // dependency graph (transitive first) before the plugin under test.
+  const headerComponent = path.join(root, 'header-component');
+  const headerDependency = path.join(root, 'header-dependency');
+  const headerBase = path.join(root, 'header-base');
+  const headerBin = path.join(root, 'header-bin');
+  await mkdir(path.join(headerComponent, 'tests'), { recursive: true });
+  await mkdir(headerDependency);
+  await mkdir(headerBase);
+  await mkdir(headerBin);
+  await writeFile(path.join(headerComponent, 'header-component.php'), '<?php\n/**\n * Plugin Name: Header Component\n * Requires Plugins: header-dependency\n */\n');
+  await writeFile(path.join(headerComponent, 'tests', 'bootstrap.php'), '<?php require getenv("WP_TESTS_DIR") . "/includes/bootstrap.php";\n');
+  await writeFile(path.join(headerComponent, 'phpunit.xml.dist'), '<phpunit bootstrap="tests/bootstrap.php"><testsuites><testsuite name="suite"><directory>tests</directory></testsuite></testsuites></phpunit>\n');
+  await writeFile(path.join(headerDependency, 'header-dependency.php'), '<?php\n/**\n * Plugin Name: Header Dependency\n * Requires Plugins: header-base\n */\n');
+  await writeFile(path.join(headerBase, 'header-base.php'), '<?php\n/**\n * Plugin Name: Header Base\n */\n');
+  const registryEntry = (localPath) => JSON.stringify({ data: { entity: localPath ? { local_path: localPath } : {} } });
+  await writeFile(path.join(headerBin, 'homeboy'), [
+    '#!/usr/bin/env sh',
+    'case "$3" in',
+    `  header-dependency) printf '%s\\n' '${registryEntry(headerDependency)}' ;;`,
+    `  header-base) printf '%s\\n' '${registryEntry(headerBase)}' ;;`,
+    `  *) printf '%s\\n' '${registryEntry()}' ;;`,
+    'esac',
+    '',
+  ].join('\n'));
+  await chmod(path.join(headerBin, 'homeboy'), 0o755);
+  const headerArtifacts = path.join(root, 'header-artifacts');
+  const headerRun = spawnSync(runner, [], {
+    env: {
+      ...process.env,
+      PATH: `${headerBin}:${process.env.PATH}`,
+      FIXTURE: JSON.stringify({ sidecar: unknownSidecar, output: green }),
+      HOMEBOY_COMPONENT_PATH: headerComponent,
+      COMPONENT_ID: 'header-component',
+      HOMEBOY_WP_CODEBOX_BIN: cli,
+      HOMEBOY_WP_CODEBOX_ARTIFACTS_DIR: headerArtifacts,
+      HOMEBOY_RUNTIME_WRITE_TEST_RESULTS: resultsWriter,
+      HOMEBOY_TEST_RESULTS_FILE: path.join(root, 'header-results.json'),
+      HOMEBOY_WORDPRESS_DEPENDENCY_PATHS: '',
+      HOMEBOY_SETTINGS_JSON: '{}',
+    },
+    encoding: 'utf8',
+  });
+  assert.equal(headerRun.status, 0, headerRun.stderr);
+  const headerRunArtifact = path.join(headerArtifacts, (await readdir(headerArtifacts)).find((entry) => entry.startsWith('wp-codebox-phpunit.')));
+  const headerOptions = JSON.parse(await readFile(path.join(headerRunArtifact, 'wp-codebox-phpunit-recipe-options.json'), 'utf8'));
+  const headerProvenance = JSON.parse(await readFile(path.join(headerRunArtifact, 'wp-codebox-phpunit-provenance.json'), 'utf8'));
+  assert.deepEqual(
+    headerOptions.extra_plugins.map(({ source, slug, activate }) => [slug, source, activate]),
+    [
+      ['header-base', headerBase, true],
+      ['header-dependency', headerDependency, true],
+      ['header-component', headerComponent, true],
+    ],
+    'Requires Plugins dependencies are mounted and activated before the plugin under test',
+  );
+  assert.deepEqual(headerProvenance.source_refs.slice(1).map(({ slug, source }) => [slug, source]), [
+    ['header-base', headerBase],
+    ['header-dependency', headerDependency],
+  ]);
 
   const malformedManifestArtifacts = path.join(root, 'malformed-manifest-artifacts');
   await mkdir(malformedManifestArtifacts);

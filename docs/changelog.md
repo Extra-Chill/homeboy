@@ -4,6 +4,155 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.507.3] - 2026-11-29
+
+### Fixed
+- let accepted inherited gate failures pass ordered fail-fast
+- read Lab host telemetry from the daemon /version envelope
+
+## [0.507.2] - 2026-11-29
+
+### Fixed
+- diagnose prepared releases missing a tag
+- report snapshot drift against the original checkout
+
+## [0.507.1] - 2026-11-29
+
+### Fixed
+- keep isolated temp paths short enough for Unix sockets
+- report checkout-less GitHub release lookup failures
+- resolve registered sources independently of the caller directory
+- keep component discovery out of placement preflight
+- prevent Linux scope cleanup from signaling reused PIDs
+- publish Homeboy recovery commands when reconciliation fails
+- remove chat-bridge assumptions from Homeboy core
+- rework published Cook feedback through its PR
+
+## [0.507.0] - 2026-11-29
+
+### Added
+- add a compact stale-source inventory
+
+### Changed
+- make workspace sync output compact by default
+
+### Fixed
+- probe migration + self-delegated system units
+- preserve declared bench paths alongside immutable refs
+- persist safe baseline ratchet improvements
+
+## [0.506.2] - 2026-11-29
+
+### Changed
+- consolidate overlapping behavior coverage
+- prune promotion, finalization, and dossier tests by behavior
+- prune overlapping scheduler and provider coverage
+- prune duplicate gate coverage by behavior
+
+### Fixed
+- auto-adopt a healthy replaced daemon lease on connect
+- expose prepared packages in exact-ref outdated previews
+
+## [0.506.1] - 2026-11-29
+
+### Changed
+- remove unreachable Cook lifecycle metadata paths
+
+### Fixed
+- refill build lanes as nodes finish and report build timing
+- skip entries that vanish mid-snapshot and make installed-extension Lab handoffs workspace-less
+- collect resource telemetry on the active runner daemon
+- keep queued recovery steps from terminal-linked retirement
+- surface replay materialization failures and keep recipe-only Cooks recoverable
+- lead queued Cook output with its own id and redact Lab pressure holders
+
+## [0.506.0] - 2026-11-29
+
+### Added
+- attribute Cook and controller job wall time with durable phase spans
+
+### Fixed
+- reuse Cargo gate targets without copying artifacts
+
+## [0.505.0] - 2026-11-29
+
+### Added
+- reuse lockfile-keyed dependency installs
+
+### Changed
+- prune duplicate Cook service coverage
+- prune duplicate lifecycle regression tests
+- prune duplicate lifecycle tests by behavior
+- prune overlapping agent-task service tests
+
+### Fixed
+- explain and bound runner pressure waits
+- synchronize flaky lifecycle and workspace lock tests
+- recover Cook attempts after agent execution
+- validate shipped scripts and restore release coverage
+
+## [0.504.4] - 2026-11-29
+
+### Fixed
+- canonicalize ESLint paths and reject invalid baseline measurements
+- treat in-worktree monorepo siblings as current validation dependencies
+
+## [0.504.3] - 2026-11-29
+
+### Fixed
+- route owned PR rework through the publishing Cook
+- keep queued hydration alive and retry runner cancellations
+
+## [0.504.2] - 2026-11-29
+
+### Fixed
+- allow concurrent providers to use private Cargo targets
+- one pressure predicate for gate and Cook admission lanes
+
+## [0.504.1] - 2026-11-28
+
+### Fixed
+- run owning crate tests for Rust fixture changes
+- retry transient Cook admission failures
+- prevent Cook recovery from deadlocking on retry
+- queue --placement lab cook-batch on a waiting Lab instead of refusing
+
+## [0.504.0] - 2026-11-28
+
+### Added
+- add workflow-callable batch landing
+
+### Changed
+- make detached handoff a typed lifecycle transition
+
+### Fixed
+- make admission pressure units explicit
+- recognize detached Cook roots by their typed handoff
+- run monorepo sub-component gates from the repository root
+
+## [0.503.0] - 2026-11-28
+
+### Changed
+- unbreak main after the job inventory probe
+- verify offline curl exits with stdin open
+- store execution custody in one typed field
+- make offline release fixtures independent of stdin
+
+### Fixed
+- resolve publishing Cooks from pull request URLs
+- render multi-line operator evidence and validate it before attesting
+- follow monorepo release tags on update
+- reject stale default-branch release plans
+- resolve validation dependencies before lint
+- initialize ci_job in the baseline dispatch test
+- preserve extension setup timeout diagnostics
+- resolve stale task worktrees with the controller manifest
+- make --replace env replace the configured map
+- bound high-cardinality JSON detail
+- prevent JSON output from overwriting fetched artifacts
+- notify routed Cook terminal failures
+- reject misplaced helper names before planning
+
 ## [0.502.1] - 2026-11-28
 
 ### Fixed

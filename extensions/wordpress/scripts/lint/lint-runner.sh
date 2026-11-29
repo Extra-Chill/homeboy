@@ -43,27 +43,7 @@ if [ "${HOMEBOY_DEBUG:-}" = "1" ]; then
     echo "HOMEBOY_CATEGORY=${HOMEBOY_CATEGORY:-NOT_SET}"
 fi
 
-wordpress_lint_role_for_path() {
-    local rel_path="$1"
-
-    case "$rel_path" in
-        scoper.inc.php|scoper.php|*.scoper.inc.php)
-            printf '%s\n' 'scoper_config'
-            ;;
-        tools/*|bin/*)
-            printf '%s\n' 'tooling'
-            ;;
-        tests/*-smoke.php|tests/smoke-*.php|*/smoke-*.php|*/*-smoke.php)
-            printf '%s\n' 'smoke_harness'
-            ;;
-        tests/*Test.php|tests/*TestCase.php|*/tests/*Test.php|*/tests/*TestCase.php)
-            printf '%s\n' 'phpunit_test'
-            ;;
-        *)
-            printf '%s\n' 'production'
-            ;;
-    esac
-}
+source "${SCRIPT_DIR}/lint-roles.sh"
 
 # Category to sniff mappings
 declare -A CATEGORY_SNIFFS
@@ -224,7 +204,7 @@ WORDPRESS_LINT_ROLE="production"
 if [ -n "${HOMEBOY_WORDPRESS_LINT_ROLE:-}" ]; then
     WORDPRESS_LINT_ROLE="$HOMEBOY_WORDPRESS_LINT_ROLE"
 elif [ -n "${HOMEBOY_LINT_FILE:-}" ]; then
-    WORDPRESS_LINT_ROLE=$(wordpress_lint_role_for_path "$HOMEBOY_LINT_FILE")
+    WORDPRESS_LINT_ROLE=$(wordpress_lint_role_for_path "$(wordpress_lint_relpath "$HOMEBOY_LINT_FILE")")
 fi
 export HOMEBOY_WORDPRESS_LINT_ROLE="$WORDPRESS_LINT_ROLE"
 
@@ -239,13 +219,6 @@ if [ "${HOMEBOY_DEBUG:-}" = "1" ]; then
     echo "Fix-only: ${HOMEBOY_FIX_ONLY:-0}"
 fi
 
-homeboy_lint_relpath() {
-    local path="$1"
-    path="${path#$PLUGIN_PATH/}"
-    path="${path#./}"
-    printf '%s\n' "$path"
-}
-
 homeboy_wordpress_runtime_lint_file() {
     local rel_path="$1"
     local lint_role
@@ -257,35 +230,18 @@ homeboy_wordpress_runtime_lint_file() {
     esac
 
     lint_role=$(wordpress_lint_role_for_path "$rel_path")
-    case "$lint_role" in
-        scoper_config|smoke_harness|phpunit_test)
-            return 1
-            ;;
-    esac
-
-    return 0
+    ! wordpress_lint_syntax_only_role "$lint_role"
 }
 
 homeboy_php_syntax_check() {
     local syntax_errors=0
-    local lint_target php_file rel_path
+    local php_file
 
-    for lint_target in "$@"; do
-        if [ -d "$lint_target" ]; then
-            while IFS= read -r -d '' php_file; do
-                rel_path=$(homeboy_lint_relpath "$php_file")
-                if ! homeboy_wordpress_runtime_lint_file "$rel_path"; then
-                    if ! php -l "$php_file" > /dev/null 2>&1; then
-                        php -l "$php_file" || true
-                        syntax_errors=$((syntax_errors + 1))
-                    fi
-                fi
-            done < <(find "$lint_target" -type f -name '*.php' -print0)
-        elif [ -f "$lint_target" ] && [[ "$lint_target" == *.php ]]; then
-            if ! php -l "$lint_target" > /dev/null 2>&1; then
-                php -l "$lint_target" || true
-                syntax_errors=$((syntax_errors + 1))
-            fi
+    for php_file in "$@"; do
+        [[ "$php_file" == *.php ]] || continue
+        if ! php -l "$php_file" > /dev/null 2>&1; then
+            php -l "$php_file" || true
+            syntax_errors=$((syntax_errors + 1))
         fi
     done
 
@@ -306,12 +262,26 @@ RUNTIME_LINT_FILES=()
 NON_RUNTIME_LINT_FILES=()
 
 for lint_target in "${LINT_FILES[@]}"; do
-    rel_target=$(homeboy_lint_relpath "$lint_target")
-    if [ -f "$lint_target" ] && ! homeboy_wordpress_runtime_lint_file "$rel_target"; then
-        NON_RUNTIME_LINT_FILES+=("$lint_target")
+    scope_path="$lint_target"
+    [[ "$scope_path" == /* ]] || scope_path="$PLUGIN_PATH/${scope_path#./}"
+    # Expand directory scopes before partitioning so PHPCS cannot recurse
+    # into the syntax-only side of the partition.
+    while IFS= read -r -d '' scoped_file; do
+        if homeboy_wordpress_runtime_lint_file "$(wordpress_lint_relpath "$scoped_file")"; then
+            if [[ "$lint_target" == /* ]]; then
+                RUNTIME_LINT_FILES+=("$scoped_file")
+            else
+                RUNTIME_LINT_FILES+=("$(wordpress_lint_relpath "$scoped_file")")
+            fi
+        else
+            NON_RUNTIME_LINT_FILES+=("$scoped_file")
+        fi
+    done < <(if [ -d "$scope_path" ]; then
+        find "$scope_path" \( -type d \( -name .git -o -name vendor -o -name vendor_prefixed -o -name node_modules \) -prune \) \
+            -o -type f -name '*.php' -print0
     else
-        RUNTIME_LINT_FILES+=("$lint_target")
-    fi
+        printf '%s\0' "$scope_path"
+    fi)
 done
 
 if [ "${#NON_RUNTIME_LINT_FILES[@]}" -gt 0 ]; then

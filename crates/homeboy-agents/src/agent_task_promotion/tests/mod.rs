@@ -28,7 +28,6 @@ pub(super) const VALID_PATCH: &str = "diff --git a/src/lib.rs b/src/lib.rs\n--- 
 pub(super) struct FakePromotionWorkspaceProvider {
     pub(super) workspace_path: Option<PathBuf>,
     apply_calls: Vec<AgentTaskPromotionApplyRequest>,
-    applied_patch_contents: Vec<String>,
     verify_calls: Vec<(
         PathBuf,
         String,
@@ -230,84 +229,6 @@ pub(super) fn write_empty_patch_source(temp: &tempfile::TempDir) -> (PathBuf, St
     .to_string();
     std::fs::write(&source_path, &source).expect("write source");
     (source_path, source)
-}
-
-pub(super) fn recoverable_patch_source(
-    temp: &tempfile::TempDir,
-    patch_count: usize,
-) -> (PathBuf, String) {
-    let artifacts = (0..patch_count)
-        .map(|index| {
-            let name = format!("candidate-{index}.patch");
-            let patch = if index == 2 {
-                VALID_PATCH
-                    .replace("a/src/lib.rs", "a/workspace/repo@recoverable/src/lib.rs")
-                    .replace("b/src/lib.rs", "b/workspace/repo@recoverable/src/lib.rs")
-            } else {
-                VALID_PATCH.to_string()
-            };
-            std::fs::write(temp.path().join(&name), &patch).expect("write candidate patch");
-            serde_json::json!({
-                "schema": AGENT_TASK_ARTIFACT_SCHEMA,
-                "id": format!("candidate-{index}"),
-                "kind": if index == 0 { "patch" } else { "git-diff" },
-                "path": name,
-                "size_bytes": patch.len(),
-                "sha256": sha256_hex(&patch),
-                "metadata": {
-                    "role": "patch",
-                    "run_id": "recoverable-run",
-                    "task_id": "task-1",
-                    "producer_attempt": 1,
-                    "base_ref": "base-fingerprint",
-                    "provider_backend": "provider",
-                    "repository_identity": "repository-identity",
-                    "workspace_identity": "workspace-identity"
-                }
-            })
-        })
-        .collect::<Vec<_>>();
-    let source_path = temp.path().join("recoverable-outcome.json");
-    let source = serde_json::json!({
-        "schema": AGENT_TASK_OUTCOME_SCHEMA,
-        "task_id": "task-1",
-        "status": "candidate_recoverable",
-        "artifacts": artifacts
-    })
-    .to_string();
-    std::fs::write(&source_path, &source).expect("write recoverable source");
-    (source_path, source)
-}
-
-pub(super) fn promote_recoverable_patch_count(
-    patch_count: usize,
-) -> (Result<AgentTaskPromotionReport>, usize) {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let (source_path, source) = recoverable_patch_source(&temp, patch_count);
-    let mut provider = FakePromotionWorkspaceProvider {
-        workspace_path: Some(temp.path().join("target")),
-        ..Default::default()
-    };
-    let result = promote_with_provider(
-        AgentTaskPromotionRequest {
-            source,
-            source_run_id: Some("recoverable-run".to_string()),
-            source_path: Some(source_path),
-            source_worktree_path: None,
-            base_ref: None,
-            task_base_sha: None,
-            candidate_ref: None,
-            to_worktree: "repo@recoverable".to_string(),
-            task_id: None,
-            artifact_id: None,
-            dry_run: false,
-            gates: VerifyGateOptions::default(),
-            provider_invocation: None,
-            repository_integrity_evidence: None,
-        },
-        &mut provider,
-    );
-    (result, provider.apply_calls.len())
 }
 
 /// An isolated home for a test that executes or resumes promotion gates.

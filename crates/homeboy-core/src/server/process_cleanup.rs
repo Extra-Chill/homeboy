@@ -7,6 +7,14 @@ use std::time::Duration;
 #[cfg(unix)]
 const PROCESS_GROUP_CLEANUP_GRACE: Duration = Duration::from_millis(200);
 
+#[cfg(all(test, unix))]
+thread_local! {
+    // Tests that need proof of graceful completion can use a watchdog rather
+    // than require a child to be scheduled within the production grace period.
+    pub(crate) static TEST_CLEANUP_GRACE: std::cell::Cell<Duration> =
+        const { std::cell::Cell::new(PROCESS_GROUP_CLEANUP_GRACE) };
+}
+
 #[cfg(unix)]
 static ACTIVE_CLEANUP_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
@@ -231,9 +239,13 @@ fn cleanup_process_group(
 ) -> Option<ProcessCleanupReport> {
     #[cfg(not(target_os = "linux"))]
     let _ = context;
+    #[cfg(test)]
+    let grace = TEST_CLEANUP_GRACE.get();
+    #[cfg(not(test))]
+    let grace = PROCESS_GROUP_CLEANUP_GRACE;
     #[cfg(target_os = "linux")]
     if let Some(containment) = containment {
-        match containment.cleanup_with_grace(PROCESS_GROUP_CLEANUP_GRACE, context) {
+        match containment.cleanup_with_grace(grace, context) {
             Ok(cleanup) if cleanup.complete => return None,
             Ok(cleanup) => {
                 return Some(ProcessCleanupReport {
@@ -244,7 +256,7 @@ fn cleanup_process_group(
                 });
             }
             Err(error) => {
-                cleanup_process_group_fallback(pgid);
+                cleanup_process_group_fallback_within(pgid, grace);
                 return Some(ProcessCleanupReport {
                     incomplete: format!("process containment cleanup failed: {error}"),
                 });
@@ -252,13 +264,8 @@ fn cleanup_process_group(
         }
     }
 
-    cleanup_process_group_fallback(pgid);
+    cleanup_process_group_fallback_within(pgid, grace);
     None
-}
-
-#[cfg(unix)]
-fn cleanup_process_group_fallback(pgid: libc::pid_t) {
-    cleanup_process_group_fallback_within(pgid, PROCESS_GROUP_CLEANUP_GRACE);
 }
 
 #[cfg(unix)]
@@ -283,12 +290,6 @@ fn cleanup_process_group_fallback_within(pgid: libc::pid_t, grace: Duration) {
     // adopted and reaped rather than left as zombies under a non-reaping PID 1.
     let _ = crate::engine::command::terminate_remaining_process_group(pgid as u32);
 }
-
-/// Serializes tests that raise SIGINT/SIGTERM in the test process with tests
-/// that read [`termination_signals`], so a raised signal cannot stop another
-/// test's foreground wait scope.
-#[cfg(test)]
-pub(crate) static SIGNAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -333,7 +334,7 @@ mod tests {
             .expect("spawn group leader");
         let pgid = child.id() as libc::pid_t;
 
-        cleanup_process_group_fallback(pgid);
+        cleanup_process_group_fallback_within(pgid, PROCESS_GROUP_CLEANUP_GRACE);
         let status = child.wait().expect("leader is reaped");
         assert!(!status.success(), "the running group was terminated");
     }
@@ -342,9 +343,6 @@ mod tests {
     /// the test process) and wait for both observers to see it.
     #[cfg(unix)]
     fn raise_sigterm_and_assert_both_observers(stop: &std::sync::atomic::AtomicBool) {
-        let _signals = super::SIGNAL_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while !stop.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
@@ -360,49 +358,61 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn cleanup_handler_installed_after_terminate_handler_chains_sigterm() {
-        crate::process::reset_terminate_request_for_test();
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        crate::process::install_terminate_handler(stop.clone()).expect("terminate handler");
-        // The daemon order: drain handlers first, then a local child spawn.
-        let mut command = Command::new("true");
-        configure_process_group_cleanup(&mut command);
-
-        raise_sigterm_and_assert_both_observers(&stop);
+        crate::test_support::with_isolated_signal_test(
+            module_path!(),
+            "cleanup_handler_installed_after_terminate_handler_chains_sigterm",
+            || {
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                crate::process::install_terminate_handler(stop.clone()).expect("terminate handler");
+                // The daemon order: drain handlers first, then a local child spawn.
+                let mut command = Command::new("true");
+                configure_process_group_cleanup(&mut command);
+                raise_sigterm_and_assert_both_observers(&stop);
+            },
+        );
     }
 
     #[cfg(unix)]
     #[test]
     fn terminate_handler_installed_after_cleanup_handler_chains_sigterm() {
-        crate::process::reset_terminate_request_for_test();
-        install_process_cleanup_signal_handlers();
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        crate::process::install_terminate_handler(stop.clone()).expect("terminate handler");
-
-        raise_sigterm_and_assert_both_observers(&stop);
+        crate::test_support::with_isolated_signal_test(
+            module_path!(),
+            "terminate_handler_installed_after_cleanup_handler_chains_sigterm",
+            || {
+                install_process_cleanup_signal_handlers();
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                crate::process::install_terminate_handler(stop.clone()).expect("terminate handler");
+                raise_sigterm_and_assert_both_observers(&stop);
+            },
+        );
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn containment_guard_preserves_a_signal_received_after_spawn_preparation() {
-        let _signals = SIGNAL_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        ACTIVE_CLEANUP_SIGNAL.store(libc::SIGTERM, Ordering::SeqCst);
-        let mut command = Command::new("sh");
-        let containment = prepare_process_scope_cleanup(&mut command).expect("prepare containment");
-        assert_eq!(
-            active_cleanup_signal(),
-            None,
-            "preparation clears stale signals"
+        crate::test_support::with_isolated_signal_test(
+            module_path!(),
+            "containment_guard_preserves_a_signal_received_after_spawn_preparation",
+            || {
+                ACTIVE_CLEANUP_SIGNAL.store(libc::SIGTERM, Ordering::SeqCst);
+                let mut command = Command::new("sh");
+                let containment =
+                    prepare_process_scope_cleanup(&mut command).expect("prepare containment");
+                assert_eq!(
+                    active_cleanup_signal(),
+                    None,
+                    "preparation clears stale signals"
+                );
+
+                // Model SIGTERM arriving after the child announces readiness but before
+                // its containment guard has been constructed.
+                ACTIVE_CLEANUP_SIGNAL.store(libc::SIGTERM, Ordering::SeqCst);
+                let mut guard = ProcessGroupCleanupGuard::with_containment(0, containment);
+                assert_eq!(active_cleanup_signal(), Some(libc::SIGTERM));
+
+                // This is a construction-only test; avoid signaling a process group on drop.
+                guard.pgid = None;
+            },
         );
-
-        // Model SIGTERM arriving after the child announces readiness but before
-        // its containment guard has been constructed.
-        ACTIVE_CLEANUP_SIGNAL.store(libc::SIGTERM, Ordering::SeqCst);
-        let mut guard = ProcessGroupCleanupGuard::with_containment(0, containment);
-        assert_eq!(active_cleanup_signal(), Some(libc::SIGTERM));
-
-        // This is a construction-only test; avoid signaling a process group on drop.
-        guard.pgid = None;
     }
 }

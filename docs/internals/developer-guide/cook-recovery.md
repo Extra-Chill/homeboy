@@ -91,6 +91,21 @@ or a GitHub issue source. `--preflight` validates these requirements without
 creating tracker entries or publishing. A durable follow-up receipt and a remote
 marker allow interrupted recovery to reuse the existing follow-up.
 
+## Candidate symlink portability
+
+Promotion checks a committed candidate's symlinks against its recorded base
+commit, not against the checkout's `HEAD`. Only links the candidate adds,
+retargets, or moves are validated. A non-portable link that is unchanged from
+the base does not block, and a candidate that deletes one is admissible.
+
+## Terminal notifications
+
+Only the Cook lifecycle announces a Cook's terminal outcome. When a detached
+Cook launcher's runner job exits successfully, that only confirms the handoff,
+so the runner sends no notification for agent-task Cook workloads. A run that
+ends `candidate_recoverable` without a PR reports as needing attention, not
+succeeded.
+
 ## Inputs
 
 `CookRecoveryInputs` holds every fact the decision reads: the Cook status,

@@ -267,8 +267,9 @@ Notes:
 `homeboy review build <project> --all` (or selected project components) uses the
 same package artifact cache as deploy and release builds. Evidence includes
 `status` (`built` or `cached`), `key` (null for uncacheable inputs), and
-`duration_ms`. Workspace inputs build before their consumers; up to three lanes
-run concurrently (`HOMEBOY_BUILD_CONCURRENCY`, 1–32).
+`duration_ms`. Workspace inputs build before their consumers. A free lane
+starts the next ready build without waiting for other lanes. There are three
+lanes by default (`HOMEBOY_BUILD_CONCURRENCY`, 1–32).
 
 Extensions opt in through `build.cache`:
 
@@ -298,6 +299,6 @@ Homeboy's configured artifact root. CI can persist this directory with
 `actions/cache`, using Homeboy version as its outer cache namespace. Entries are
 published atomically and per-key OS locks serialize builders. Only the exact
 package artifact is restored, not dependency install directories. Deploy checks
-before detached-source dependency hydration and reports `build.cached` when it
+before detached-source dependency hydration and reports `build.cache` when it
 reuses an entry. Keep extension recipe versions current when changing build
 helpers or other undeclared inputs; toolchain probes must be deterministic.

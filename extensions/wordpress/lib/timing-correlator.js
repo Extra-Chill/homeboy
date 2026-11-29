@@ -84,7 +84,7 @@ function normalizeUrl(url, options = {}) {
 		if (params.length > 0) {
 			search = '?' + params.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&');
 		}
-	} catch (error) {
+	} catch {
 		// Fall back to a manual strip for inputs URL() refuses.
 		const fragmentIndex = trimmed.indexOf('#');
 		const noFragment = fragmentIndex >= 0 ? trimmed.slice(0, fragmentIndex) : trimmed;

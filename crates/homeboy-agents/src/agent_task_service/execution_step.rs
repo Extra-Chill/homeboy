@@ -10,9 +10,7 @@ use homeboy_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::agent_task_lifecycle::{
-    AgentTaskLifecycleStore, AgentTaskRunRecord, CookAdmissionPhase,
-};
+use crate::agent_task_lifecycle::{AgentTaskLifecycleStore, AgentTaskRunRecord, DetachedAdmission};
 use crate::agent_task_scheduler::AgentTaskPlan;
 
 pub const EXECUTION_STEP_KIND: &str = "agent-task-execution-step";
@@ -70,6 +68,18 @@ pub struct ExecutionStepIntent {
 /// remain in this service. A transport validates workspace input before claim.
 pub trait ExecutionStepTransport {
     fn admission(&self, argv: Vec<String>, runner: Option<String>) -> Result<i32>;
+    /// Run one admission and return the Cook report it printed with its exit
+    /// code. A failed admission's structured report (`failure_context`,
+    /// `primary_failure`) is the cause the execution-step child publishes
+    /// instead of a bare nonzero exit (#19411). Transports that cannot observe
+    /// the report return `Value::Null`.
+    fn admission_reported(
+        &self,
+        argv: Vec<String>,
+        runner: Option<String>,
+    ) -> Result<(Value, i32)> {
+        self.admission(argv, runner).map(|code| (Value::Null, code))
+    }
     /// Run one admitted recovery step, returning the step's own report with
     /// its exit code. The report carries the step's declared failure, which
     /// the execution-step child must publish as its cause.
@@ -132,7 +142,7 @@ impl ExecutionStepIntent {
                 == Some(self.intent_id.as_str())
             // A cancelled detached handoff parent is fenced.
             && !(record.state() == RunExecutionState::Cancelled
-                && record.metadata["detached_cook_handoff"]["cook_id"] == record.run_id.as_str())
+                && record.detached_handoff().is_some())
     }
 
     pub fn work_intent(&self) -> Result<WorkIntent> {
@@ -812,18 +822,19 @@ pub(super) fn consume_execution_terminal_in_store(
         if stored.metadata["execution_scheduling"]["current_intent_id"].as_str()
             != Some(&delivery.key)
             || (stored.state().is_terminal()
-                && CookAdmissionPhase::of(stored) != Some(CookAdmissionPhase::Materialized))
+                && stored.detached_admission() != Some(&DetachedAdmission::Materialized))
         {
             return None;
         }
         // Published admissions have transferred ownership to the reserved
         // attempt. Inspect it before permitting any pre-publication replay.
         let mut execution_record = stored.clone();
-        if let Some(child) = stored.metadata["detached_cook_handoff"]
-            ["materializing_attempt_run_id"]
-            .as_str()
-            .or_else(|| stored.metadata["detached_cook_handoff"]["attempt_run_id"].as_str())
-        {
+        if let Some(child) = stored.detached_handoff().and_then(|handoff| {
+            handoff
+                .materializing_attempt_run_id
+                .as_deref()
+                .or(handoff.attempt_run_id.as_deref())
+        }) {
             match store.record_exists(child).and_then(|exists| {
                 if exists {
                     store.read_record(child).map(Some)
@@ -862,7 +873,7 @@ pub(super) fn consume_execution_terminal_in_store(
             return None;
         }
         if !delivery.cancelled
-            && CookAdmissionPhase::of(stored) == Some(CookAdmissionPhase::Materialized)
+            && stored.detached_admission() == Some(&DetachedAdmission::Materialized)
         {
             // A published attempt already owns a deferral or its durable
             // terminal result. Never manufacture another initial admission.
@@ -1083,7 +1094,7 @@ pub(super) fn consume_execution_terminal_in_store(
     let record = store.read_record(subject)?;
     let cook_id = record.metadata["cook_id"]
         .as_str()
-        .or_else(|| record.metadata["detached_cook_handoff"]["cook_id"].as_str());
+        .or_else(|| record.detached_handoff().map(|_| record.run_id.as_str()));
     if let Some(cook_id) = cook_id {
         if let Err(error) = super::cook_driver::finish_cook_terminal(store, cook_id) {
             homeboy_core::log_status!(
@@ -1189,9 +1200,9 @@ pub fn execute_execution_step(
 }
 
 /// Run one execution step and return the report its mode produced with the
-/// exit code. Only a recovery step returns a report (`Value::Null` otherwise):
-/// its declared failure is the cause the execution-step child must publish
-/// instead of a bare nonzero exit.
+/// exit code. Recovery and admission steps return a report (`Value::Null`
+/// otherwise): its declared failure is the cause the execution-step child must
+/// publish instead of a bare nonzero exit.
 pub fn execute_execution_step_reported(
     id: &str,
     executor: crate::agent_task_scheduler::SharedAgentTaskExecutor,
@@ -1215,7 +1226,7 @@ pub fn execute_execution_step_reported(
     let Some(_generation) = pin_execution_generation_or_defer(&store, &intent.subject_id)? else {
         return Ok((Value::Null, 75));
     };
-    let code = match &intent.mode {
+    let (report, code) = match &intent.mode {
         ExecutionStepMode::Recovery {
             step,
             overrides,
@@ -1238,7 +1249,7 @@ pub fn execute_execution_step_reported(
                 &record.metadata,
             );
             homeboy_core::notification_route::with_current(route, || {
-                transport.admission(argv, intent.runner.clone())
+                transport.admission_reported(argv, intent.runner.clone())
             })?
         }
         ExecutionStepMode::QueuedRun { retry_preparation } => {
@@ -1249,12 +1260,15 @@ pub fn execute_execution_step_reported(
                     preparation,
                 )?;
             }
-            super::execution::execute_exact_queued_intent(
-                &store, &intent, executor, dispatcher, transport,
-            )?
+            (
+                Value::Null,
+                super::execution::execute_exact_queued_intent(
+                    &store, &intent, executor, dispatcher, transport,
+                )?,
+            )
         }
     };
-    Ok((Value::Null, code))
+    Ok((report, code))
 }
 
 /// Pin before either adapter can provision transport/workspace/provider input.

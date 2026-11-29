@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -13,9 +12,11 @@ use serde_json::json;
 
 use crate::{Error, Result};
 
+mod gate_pool;
+pub use gate_pool::acquire_gate_cargo_target;
+
 pub const HOMEBOY_CARGO_TARGET_ROOT_ENV: &str = "HOMEBOY_CARGO_TARGET_ROOT";
 const LOCK_FILE: &str = ".homeboy-lock";
-const PROVIDER_ADMISSION_DIR: &str = ".provider-admission";
 const LEASE_FILE: &str = ".homeboy-lease";
 const OWNER_FILE: &str = ".homeboy-owner";
 const LAST_USED_FILE: &str = ".homeboy-last-used-ms";
@@ -114,11 +115,7 @@ pub struct ManagedCargoTarget {
     /// the next worktree provisioned for the same repository identity seeds
     /// warmer.
     promote_to: Option<PathBuf>,
-    seed_ms: u128,
-    seed_bytes: u64,
     _lease: Option<SharedCargoTargetLease>,
-    // Released after publication and the private lease have finished.
-    provider_admission: Option<File>,
 }
 
 /// The complete, non-secret compatibility surface used to select a shared
@@ -144,6 +141,15 @@ impl ManagedCargoTarget {
         self.resolution
     }
 
+    /// Commit reusable source timestamps only after a passing gate verified
+    /// that it did not modify the candidate. Interrupted gates leave no stamp.
+    pub fn confirm_gate_tree(&self) -> Result<()> {
+        if let Some(lease) = self._lease.as_ref().filter(|_| self.resolution == "pooled") {
+            gate_pool::confirm_stamp(lease.target_dir())?;
+        }
+        Ok(())
+    }
+
     pub fn evidence(&self) -> homeboy_engine_primitives::cargo_target::CargoTargetEvidence {
         homeboy_engine_primitives::cargo_target::CargoTargetEvidence {
             path: self.target_dir.to_string_lossy().to_string(),
@@ -152,18 +158,22 @@ impl ManagedCargoTarget {
         }
     }
 
-    /// Invalidate path-crate fingerprints in an isolated target, regardless of
-    /// controller mtimes. Candidate targets use their recorded time instead.
-    pub fn stamp_isolated_sources(&self, source: &Path) -> Result<()> {
-        stamp_candidate_sources(source, &self.target_dir, false)
+    /// A leased directory for gate-private tooling inputs that must keep a
+    /// stable absolute path across invocations (Cargo fingerprints it).
+    pub fn gate_tooling_dir(&self) -> Option<PathBuf> {
+        let lease = self
+            ._lease
+            .as_ref()
+            .filter(|_| self.resolution == "pooled")?;
+        Some(lease.target_dir().join("tooling"))
     }
 
-    pub fn seed_ms(&self) -> u128 {
-        self.seed_ms
-    }
-
-    pub fn seed_bytes(&self) -> u64 {
-        self.seed_bytes
+    pub fn store_identity(&self) -> Option<String> {
+        self._lease
+            .as_ref()?
+            .target_dir()
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
     }
 
     pub fn size_bytes(&self) -> Result<u64> {
@@ -274,10 +284,7 @@ pub fn acquire_isolated_cargo_target(
         resolution: "isolated",
         owner: owner.to_string(),
         promote_to: None,
-        seed_ms: 0,
-        seed_bytes: 0,
         _lease: Some(lease),
-        provider_admission: None,
     })
 }
 
@@ -309,247 +316,11 @@ pub fn acquire_managed_cargo_target_for_environment(
     explicit_target: Option<&str>,
     environment: &BTreeMap<String, String>,
 ) -> Result<ManagedCargoTarget> {
-    let compatibility = cargo_target_compatibility_from_environment(source_path, environment);
-    acquire_managed_cargo_target_for_compatibility(
-        owner,
-        source_path,
-        explicit_target,
-        &compatibility,
-    )
-}
-
-/// Admit a provider before it starts, keyed by the same compatibility contract
-/// as its warm Cargo cache. The guard is separate from the cache publication
-/// lock: providers still build in private targets, and gates and cleanup may
-/// access the cache without waiting for a provider to exit.
-pub fn admit_managed_cargo_provider(
-    owner: &str,
-    run_id: &str,
-    source_path: &Path,
-    environment: &BTreeMap<String, String>,
-) -> Result<ManagedCargoTarget> {
-    let compatibility = cargo_target_compatibility_from_environment(source_path, environment);
-    let root = shared_cargo_target_root()?;
-    let admission = try_cargo_provider_admission(&root, owner, &compatibility, run_id)?;
-    let mut target =
-        acquire_managed_cargo_target_for_compatibility(owner, source_path, None, &compatibility)?;
-    target.provider_admission = Some(admission);
-    Ok(target)
-}
-
-fn try_cargo_provider_admission(
-    root: &Path,
-    owner: &str,
-    compatibility: &CargoTargetCompatibility,
-    run_id: &str,
-) -> Result<File> {
-    let identity = format!("{owner}:{}", compatibility.identity());
-    let target = shared_store_dir(root, &identity);
-    // Keep stable lock inodes outside the stores that cache cleanup can remove.
-    let directory = root.join(PROVIDER_ADMISSION_DIR);
-    let lock_path = directory.join(content_hash::sha256_hex(identity.as_bytes()));
-    let error =
-        |operation, source| cargo_lease_io_error(&target, &lock_path, &identity, operation, source);
-    fs::create_dir_all(directory).map_err(|source| error("create admission directory", source))?;
-    // Serialize only the admission decision and holder record. A contender
-    // cannot read a half-written ID or one left by an earlier holder.
-    let open = |path: &Path| {
-        OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(path)
-    };
-    let decision = open(&lock_path.with_extension("decision"))
-        .map_err(|source| error("open admission decision lock", source))?;
-    FileExt::lock_exclusive(&decision)
-        .map_err(|source| error("acquire admission decision lock", source))?;
-    let mut lock = open(&lock_path).map_err(|source| error("open admission lock", source))?;
-    let contention = match FileExt::try_lock_exclusive(&lock) {
-        Ok(true) => None,
-        Ok(false) => Some(fs4::lock_contended_error()),
-        Err(source) if source.kind() == std::io::ErrorKind::WouldBlock => Some(source),
-        Err(source) => return Err(error("acquire admission lock", source)),
-    };
-    if let Some(source) = contention {
-        let holder = fs::read_to_string(&lock_path)
-            .ok()
-            .filter(|holder| !holder.trim().is_empty());
-        let mut error = error("acquire admission lock", source).with_retryable(true);
-        error.message = format!(
-            "{}; competing run: {}",
-            error.message,
-            holder.as_deref().unwrap_or("not yet recorded")
-        );
-        error.details["reason"] = json!("contention");
-        error.details["holder_run_id"] = json!(holder);
-        return Err(error);
-    }
-    lock.set_len(0)
-        .and_then(|()| lock.write_all(run_id.as_bytes()))
-        .map_err(|source| error("record admission holder", source))?;
-    Ok(lock)
-}
-
-fn cargo_target_compatibility_from_environment(
-    source_path: &Path,
-    environment: &BTreeMap<String, String>,
-) -> CargoTargetCompatibility {
     let declared = environment
         .iter()
         .map(|(name, value)| (name.as_str(), value.as_str()))
         .collect::<Vec<_>>();
-    cargo_target_compatibility(source_path, &declared)
-}
-
-/// Acquire a candidate-private target. The caller must provide the content
-/// identity of the entire materialized workspace, not a commit or source mtime.
-/// An overlapping gate never waits on or mutates this candidate's target.
-pub fn acquire_candidate_cargo_target_for_environment(
-    owner: &str,
-    source_path: &Path,
-    environment: &BTreeMap<String, String>,
-    tree: &str,
-) -> Result<ManagedCargoTarget> {
-    let declared = environment
-        .iter()
-        .filter(|(name, _)| cargo_compatibility_environment_name(name))
-        .map(|(name, value)| (name.as_str(), value.as_str()))
-        .collect::<Vec<_>>();
-    let compatibility = cargo_target_compatibility(source_path, &declared);
-    let root = shared_cargo_target_root()?;
-    admit_shared_cargo_target(&root)?;
-    let target =
-        acquire_candidate_cargo_target_in(&root, owner, source_path, &compatibility, tree)?;
-    let mut current = vec![target.target_dir()];
-    current.extend(target.promote_to.as_deref());
-    retain_recent_shared_cargo_targets(&root, &current);
-    Ok(target)
-}
-
-const CANDIDATE_SOURCE_TIME: &str = ".homeboy-candidate-source-time";
-
-fn acquire_candidate_cargo_target_in(
-    root: &Path,
-    owner: &str,
-    source_path: &Path,
-    compatibility: &CargoTargetCompatibility,
-    tree: &str,
-) -> Result<ManagedCargoTarget> {
-    let base_owner = format!("{owner}:{}", compatibility.identity());
-    let candidate_owner = format!("{base_owner}:candidate:{tree}");
-    let target_dir = shared_store_dir(root, &candidate_owner);
-    fs::create_dir_all(&target_dir).map_err(|e| io_error(e, "create candidate target"))?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(target_dir.join(LOCK_FILE))
-        .map_err(|e| io_error(e, "open candidate lease"))?;
-    if !lock
-        .try_lock_exclusive()
-        .map_err(|e| io_error(e, "lock candidate target"))?
-    {
-        let target = acquire_managed_cargo_target_for_compatibility_in(
-            root,
-            owner,
-            source_path,
-            compatibility,
-        )?;
-        stamp_candidate_sources(source_path, target.target_dir(), false)?;
-        return Ok(target);
-    }
-    let lease = SharedCargoTargetLease { target_dir, lock };
-    write_lifecycle(
-        lease.target_dir(),
-        Some(&candidate_owner),
-        SystemTime::now(),
-    )?;
-    let base_dir = shared_store_dir(root, &base_owner);
-    let started = Instant::now();
-    let initialized = lease.target_dir().join(CANDIDATE_SOURCE_TIME).is_file();
-    if !initialized {
-        seed_worktree_cargo_target_until(
-            &base_dir,
-            lease.target_dir(),
-            Some(Instant::now() + CARGO_TARGET_LEASE_WAIT),
-        )?;
-    }
-    stamp_candidate_sources(source_path, lease.target_dir(), initialized)?;
-    Ok(ManagedCargoTarget {
-        target_dir: lease.target_dir().to_path_buf(),
-        resolution: "candidate",
-        owner: owner.to_owned(),
-        promote_to: Some(base_dir),
-        seed_ms: started.elapsed().as_millis(),
-        seed_bytes: if initialized {
-            0
-        } else {
-            path_size(lease.target_dir()).unwrap_or(0)
-        },
-        _lease: Some(lease),
-        provider_admission: None,
-    })
-}
-
-// Do not follow symlinks into external inputs or stamp Git/Cargo mutable state.
-fn visit_candidate_files(
-    root: &Path,
-    sources: bool,
-    visitor: &mut impl FnMut(&Path) -> Result<()>,
-) -> Result<()> {
-    for entry in fs::read_dir(root).map_err(|e| io_error(e, "read candidate files"))? {
-        let entry = entry.map_err(|e| io_error(e, "read candidate entry"))?;
-        if sources && (entry.file_name() == ".git" || entry.file_name() == "target") {
-            continue;
-        }
-        let kind = entry
-            .file_type()
-            .map_err(|e| io_error(e, "inspect candidate entry"))?;
-        if kind.is_dir() {
-            visit_candidate_files(&entry.path(), sources, visitor)?;
-        } else if kind.is_file() {
-            visitor(&entry.path())?;
-        }
-    }
-    Ok(())
-}
-
-fn stamp_candidate_sources(source: &Path, target: &Path, initialized: bool) -> Result<()> {
-    let marker = target.join(CANDIDATE_SOURCE_TIME);
-    let time: SystemTime = if initialized {
-        serde_json::from_slice(
-            &fs::read(&marker).map_err(|e| io_error(e, "read candidate source time"))?,
-        )
-        .map_err(|e| Error::internal_io(e.to_string(), None))?
-    } else {
-        let mut newest = SystemTime::now();
-        visit_candidate_files(target, false, &mut |path| {
-            let modified = fs::metadata(path)
-                .and_then(|m| m.modified())
-                .map_err(|e| io_error(e, "inspect seeded artifact time"))?;
-            newest = newest.max(modified);
-            Ok(())
-        })?;
-        let time = newest + Duration::from_millis(1);
-        // Cargo must start after the source timestamp, including on coarse clocks.
-        if let Ok(wait) = time.duration_since(SystemTime::now()) {
-            std::thread::sleep(wait);
-        }
-        fs::write(
-            &marker,
-            serde_json::to_vec(&time).map_err(|e| Error::internal_io(e.to_string(), None))?,
-        )
-        .map_err(|e| io_error(e, "record candidate source time"))?;
-        time
-    };
-    visit_candidate_files(source, true, &mut |path| {
-        File::open(path)
-            .and_then(|file| file.set_modified(time))
-            .map_err(|e| io_error(e, "stamp candidate source"))
-    })
+    acquire_managed_cargo_target_with_compatibility(owner, source_path, explicit_target, &declared)
 }
 
 /// Acquire a run-private Cargo target seeded from the shared,
@@ -580,7 +351,11 @@ fn acquire_managed_cargo_target_for_compatibility(
     }
 
     let root = shared_cargo_target_root()?;
-    admit_shared_cargo_target(&root)?;
+    admit_shared_cargo_target(&root).map_err(|error| {
+        let identity = format!("{owner}:{}", compatibility.identity());
+        let target = shared_store_dir(&root, &identity);
+        with_cargo_lease_io_context(error, &target, &target.join(LOCK_FILE), &identity)
+    })?;
     let target = acquire_managed_cargo_target_for_compatibility_in(
         &root,
         owner,
@@ -629,7 +404,6 @@ fn acquire_managed_cargo_target_for_compatibility_in_until(
         std::process::id()
     );
     let lease = acquire_shared_cargo_target_in(&root, &run_owner, SystemTime::now())?;
-    let seed_started = Instant::now();
     optional_cargo_cache_transfer("seed skipped; using cold private target", || {
         // Touch base liveness, then release it: nothing compiles there.
         drop(acquire_shared_cargo_target_in_until(
@@ -640,17 +414,22 @@ fn acquire_managed_cargo_target_for_compatibility_in_until(
             || false,
         )?);
         seed_worktree_cargo_target_until(&base_dir, lease.target_dir(), Some(seed_deadline))
+            .map_err(|error| {
+                with_cargo_lease_io_context(
+                    error,
+                    &base_dir,
+                    &base_dir.join(LOCK_FILE),
+                    &base_owner,
+                )
+            })
     })?;
 
     Ok(ManagedCargoTarget {
         target_dir: lease.target_dir().to_path_buf(),
         resolution: "isolated",
         owner: owner.to_string(),
-        seed_ms: seed_started.elapsed().as_millis(),
-        seed_bytes: path_size(lease.target_dir()).unwrap_or(0),
         promote_to: Some(base_dir),
         _lease: Some(lease),
-        provider_admission: None,
     })
 }
 
@@ -716,7 +495,9 @@ fn shared_store_dir(root: &Path, owner: &str) -> PathBuf {
 /// Cargo's output, and must never be seeded or promoted between stores.
 fn is_lifecycle_sidecar(name: &std::ffi::OsStr) -> bool {
     name == LOCK_FILE
-        || name == CANDIDATE_SOURCE_TIME
+        || name == ".homeboy-candidate-source-time" // sidecar from legacy gate targets
+        || name == gate_pool::SOURCE_STAMP
+        || name == gate_pool::PENDING_STAMP
         || name == LEASE_FILE
         || name == OWNER_FILE
         || name == LAST_USED_FILE
@@ -1046,10 +827,7 @@ fn acquire_explicit_cargo_target_in(
         resolution: "local",
         owner: owner.to_string(),
         promote_to: None,
-        seed_ms: 0,
-        seed_bytes: 0,
         _lease: Some(lease),
-        provider_admission: None,
     })
 }
 
@@ -1236,17 +1014,8 @@ fn acquire_shared_cargo_target_in_until(
             CARGO_TARGET_LEASE_POLL.min(deadline.saturating_duration_since(Instant::now())),
         );
     }
-    write_lifecycle(&target_dir, Some(owner), now).map_err(|mut error| {
-        error.message = format!(
-            "record shared Cargo target lease `{owner}` at {}: {}",
-            target_dir.display(),
-            error.details["error"].as_str().unwrap_or(&error.message)
-        );
-        error.details["target_path"] = json!(target_dir);
-        error.details["lock_path"] = json!(lock_path);
-        error.details["lease_identity"] = json!(owner);
-        error
-    })?;
+    write_lifecycle(&target_dir, Some(owner), now)
+        .map_err(|error| with_cargo_lease_io_context(error, &target_dir, &lock_path, owner))?;
     Ok(SharedCargoTargetLease { target_dir, lock })
 }
 
@@ -1770,9 +1539,6 @@ fn evict_stale_shared_cargo_targets(
     let mut active_owners = Vec::new();
     let mut idle = Vec::new();
     for entry in entries.filter_map(|entry| entry.ok()) {
-        if entry.file_name() == PROVIDER_ADMISSION_DIR {
-            continue;
-        }
         let path = entry.path();
         let Ok(metadata) = fs::symlink_metadata(&path) else {
             continue;
@@ -1838,9 +1604,6 @@ fn inventory(
         fs::read_dir(root).map_err(|error| io_error(error, "read shared Cargo target root"))?
     {
         let entry = entry.map_err(|error| io_error(error, "read shared Cargo target entry"))?;
-        if entry.file_name() == PROVIDER_ADMISSION_DIR {
-            continue;
-        }
         let path = entry.path();
         let metadata = fs::symlink_metadata(&path)
             .map_err(|error| io_error(error, "stat shared Cargo target entry"))?;
@@ -2092,21 +1855,38 @@ fn cargo_lease_io_error(
     operation: &str,
     source: std::io::Error,
 ) -> Error {
-    let os_error = source.to_string();
     let contention = source.kind() == std::io::ErrorKind::WouldBlock;
     let mut error = io_error(source, operation).with_retryable(contention);
     if contention {
         error.details["reason"] = json!("contention");
     }
+    with_cargo_lease_io_context(error, target, lock_path, identity)
+}
+
+fn with_cargo_lease_io_context(
+    mut error: Error,
+    target: &Path,
+    lock_path: &Path,
+    identity: &str,
+) -> Error {
+    if !error.details["lease_identity"].is_null() {
+        return error;
+    }
+    let Some(os_error) = error.details["error"].as_str() else {
+        return error;
+    };
+    let operation = error.details["context"]
+        .as_str()
+        .unwrap_or("access Cargo cache");
     error.message = format!(
         "shared Cargo target lease `{identity}` at {}: {operation} ({}): {os_error}",
         target.display(),
         lock_path.display()
     );
+    error.details["os_error"] = json!(os_error);
     error.details["target_path"] = json!(target);
     error.details["lock_path"] = json!(lock_path);
     error.details["lease_identity"] = json!(identity);
-    error.details["os_error"] = json!(os_error);
     error
 }
 
@@ -2180,80 +1960,6 @@ mod tests {
             finished.metadata().unwrap().ino()
         );
         assert_eq!(fs::read(private.join("finished")).unwrap(), b"new");
-    }
-
-    #[test]
-    fn cargo_target_candidate_lease_reuses_sequentially_and_isolates_overlap() {
-        let root = TempDir::new().unwrap();
-        let workspace = TempDir::new().unwrap();
-        fs::write(workspace.path().join("source.rs"), "candidate").unwrap();
-        let compatibility = cargo_target_compatibility(workspace.path(), &[]);
-        let first = acquire_candidate_cargo_target_in(
-            root.path(),
-            "gate",
-            workspace.path(),
-            &compatibility,
-            "tree-a",
-        )
-        .unwrap();
-        let first_path = first.target_dir().to_path_buf();
-        let first_time = fs::metadata(workspace.path().join("source.rs"))
-            .unwrap()
-            .modified()
-            .unwrap();
-        fs::write(first.target_dir().join("artifact"), "built").unwrap();
-        let overlap = acquire_candidate_cargo_target_in(
-            root.path(),
-            "gate",
-            workspace.path(),
-            &compatibility,
-            "tree-a",
-        )
-        .unwrap();
-        assert_ne!(first.target_dir(), overlap.target_dir());
-        assert_eq!(overlap.resolution(), "isolated");
-        drop(overlap);
-        drop(first);
-        let next = acquire_candidate_cargo_target_in(
-            root.path(),
-            "gate",
-            workspace.path(),
-            &compatibility,
-            "tree-a",
-        )
-        .unwrap();
-        assert_eq!(first_path, next.target_dir());
-        assert_eq!(next.seed_bytes(), 0);
-        assert_eq!(
-            fs::metadata(workspace.path().join("source.rs"))
-                .unwrap()
-                .modified()
-                .unwrap(),
-            first_time
-        );
-        let other = acquire_candidate_cargo_target_in(
-            root.path(),
-            "gate",
-            workspace.path(),
-            &compatibility,
-            "tree-b",
-        )
-        .unwrap();
-        assert_ne!(next.target_dir(), other.target_dir());
-        let artifact_time = fs::metadata(other.target_dir().join("artifact"))
-            .unwrap()
-            .modified()
-            .unwrap();
-        assert!(
-            fs::metadata(workspace.path().join("source.rs"))
-                .unwrap()
-                .modified()
-                .unwrap()
-                > artifact_time
-        );
-        assert!(!cache_projection(other.promote_to.as_ref().unwrap())
-            .join(CANDIDATE_SOURCE_TIME)
-            .exists());
     }
 
     #[test]

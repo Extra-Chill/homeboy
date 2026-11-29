@@ -372,6 +372,7 @@ mod tests {
             status: PhaseStatus::Ok,
             homeboy_version: "v".to_string(),
             usage: None,
+            blocking_reason: None,
         };
         let report = PhaseTimingReport {
             spans: vec![

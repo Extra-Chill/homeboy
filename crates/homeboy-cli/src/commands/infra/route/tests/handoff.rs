@@ -585,13 +585,15 @@ fn connected_default_lab_runner() -> Option<String> {
 
 fn route_runner_for(args: &[&str], inferred: &Option<String>) -> Option<String> {
     let cli = Cli::try_parse_from(args).expect("generated command parses");
-    let lab_command = lab_offload_command(&cli.command)
-        .expect("lab route contract resolves")
+    let contract = cli
+        .command
+        .portability_contract()
+        .lab_command()
         .expect("agent-task commands carry a Lab contract");
     inferred.as_deref().and_then(|runner| {
         (cli.runner.is_some()
             || lab_routing::authorizes_policy_lab_runner(
-                &lab_command,
+                &contract,
                 cli.placement,
                 lab_routing::captured_pressure_severity().as_deref(),
             ))

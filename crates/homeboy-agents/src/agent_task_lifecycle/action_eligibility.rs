@@ -201,7 +201,9 @@ fn placement_update_availability(
     if record.metadata["provider_executions"]
         .as_array()
         .is_some_and(|executions| !executions.is_empty())
-        || record.metadata["detached_cook_handoff"]["materializing_attempt_run_id"].is_string()
+        || record
+            .detached_handoff()
+            .is_some_and(|handoff| handoff.materializing_attempt_run_id.is_some())
     {
         return unavailable("execution ownership has crossed the placement-update safety boundary");
     }
@@ -270,8 +272,8 @@ fn resume_availability(
     }
     if super::has_pending_detached_cook_handoff(record)
         && matches!(
-            record.metadata["detached_cook_handoff"]["admission_state"].as_str(),
-            Some("pre_supervisor") | None
+            record.detached_admission(),
+            Some(super::DetachedAdmission::PreSupervisor | super::DetachedAdmission::StepAdmitted)
         )
     {
         return unavailable(
@@ -341,7 +343,10 @@ fn retry_availability(
             "runner resource guard stopped this attempt; retry would hit the same guard",
         );
     }
-    if !state.retryable {
+    // A terminal Cook can also reserve a revision for operator feedback.
+    // Let durable Cook admission decide that case, not generic run eligibility.
+    let terminal_cook = state.terminal && record.metadata["cook_id"].is_string();
+    if !state.retryable && !terminal_cook {
         return unavailable("retry requires a failed, cancelled, or partial-failure run");
     }
     if record.acceptance.as_ref().is_some_and(|acceptance| {
@@ -368,6 +373,9 @@ fn retry_availability(
                 return available(
                 "durable Cook retry is admitted; runtime admission will be revalidated before execution",
             )
+            }
+            Ok(crate::agent_task_service::RetryProjectionAdmission::GenericLifecycle) if !state.retryable => {
+                return unavailable("generic retry requires a failed, cancelled, or partial-failure run");
             }
             Ok(crate::agent_task_service::RetryProjectionAdmission::GenericLifecycle) => {
                 return available(
@@ -459,13 +467,12 @@ mod tests {
     #[test]
     fn reconcile_cancel_and_recover_share_run_owner_liveness() {
         use super::super::cook_run_state::classify_liveness;
-        use super::super::run_owner::{
-            run_owner_liveness, OwnerLiveness, RunOwner, SupervisorJobs,
-        };
+        use super::super::run_owner::SupervisorJobs;
+        use super::super::{ExecutionStepProcess, ExecutionSupervisor};
         use crate::agent_task_service::AgentTaskLiveness;
         use serde_json::json;
+        use AgentTaskLiveness::{Active, Stale};
         use ControlPlaneActionAvailability::{Available, Indeterminate, Unavailable};
-        use OwnerLiveness::{Dead, Live, Unverifiable};
 
         let now = chrono::Utc::now();
         let pid = std::process::id();
@@ -487,64 +494,118 @@ mod tests {
             },
         };
         let job_id = uuid::Uuid::new_v4();
-        for expected in [Live, Dead, Unverifiable] {
-            let jobs = match expected {
-                Live => SupervisorJobs::observed([job_id]),
-                Dead => SupervisorJobs::observed([]),
-                Unverifiable => SupervisorJobs::default(),
-            };
-            for daemon in [false, true] {
-                let mut record = record(RunExecutionState::Running);
-                let owner = if daemon {
-                    record.metadata["local_cook_supervisor"] = json!({
-                        "job_type": homeboy_core::daemon::step_job::STEP_JOB_TYPE,
-                        "job_id": job_id,
-                    });
-                    RunOwner::daemon_job(&record.metadata["local_cook_supervisor"]["job_id"], &jobs)
-                        .unwrap()
-                } else {
-                    record.metadata["runner_pid"] =
-                        json!(if expected == Unverifiable { 0 } else { pid });
-                    record.metadata["runner_process_start_identity"] = json!(if expected == Dead {
-                        &other_identity
-                    } else {
-                        &identity
-                    });
-                    RunOwner::from_process_metadata(
-                        &record.metadata,
-                        "runner_pid",
-                        "runner_process_start_identity",
-                    )
-                    .unwrap()
-                };
-                assert_eq!(run_owner_liveness(&owner), expected, "daemon={daemon}");
-                let state = CookRunState::of_at(&record, now, &jobs);
-                let report = project_action_eligibility(&record, None, None, &state);
-                let liveness = match (expected, daemon) {
-                    (Live, _) => AgentTaskLiveness::Active,
-                    (Unverifiable, false) => AgentTaskLiveness::Unreconciled,
-                    _ => AgentTaskLiveness::Stale,
-                };
-                assert_eq!(classify_liveness(&record, now, &jobs), liveness);
-                assert_eq!(state.liveness, liveness);
-                assert_eq!(decision(&report, ControlPlaneAction::Cancel), Available);
-                assert_eq!(
-                    decision(&report, ControlPlaneAction::Reconcile),
-                    if expected == Live {
-                        Unavailable
-                    } else {
-                        Available
-                    }
-                );
-                assert_eq!(
-                    decision(&report, ControlPlaneAction::Recover),
-                    match (expected, daemon) {
-                        (Live, false) => Unavailable,
-                        (Live, true) => Indeterminate,
-                        _ => Available,
-                    }
-                );
+        let process = |pid, identity| ExecutionStepProcess {
+            intent_id: "step".into(),
+            job_id: Some(job_id.to_string()),
+            pid,
+            process_start_identity: identity,
+        };
+        let cases = [
+            (
+                "live step",
+                Some(process(pid, Some(identity.clone()))),
+                None,
+                Active,
+                Indeterminate,
+            ),
+            (
+                "reused step PID",
+                Some(process(pid, Some(other_identity))),
+                None,
+                Stale,
+                Available,
+            ),
+            (
+                "superseded step",
+                Some(ExecutionStepProcess {
+                    intent_id: "superseded".into(),
+                    ..process(pid, Some(identity.clone()))
+                }),
+                None,
+                Stale,
+                Available,
+            ),
+            // A matching admitted step with missing start evidence still fences recovery.
+            (
+                "unverifiable step",
+                Some(process(pid, None)),
+                None,
+                Active,
+                Indeterminate,
+            ),
+            (
+                "live supervisor",
+                None,
+                Some(SupervisorJobs::observed([job_id])),
+                Active,
+                Indeterminate,
+            ),
+            (
+                "dead supervisor",
+                None,
+                Some(SupervisorJobs::observed([])),
+                Stale,
+                Available,
+            ),
+            (
+                "unverifiable supervisor",
+                None,
+                Some(SupervisorJobs::default()),
+                Stale,
+                Available,
+            ),
+            ("legacy metadata only", None, None, Stale, Available),
+        ];
+        for (label, step, jobs, liveness, recover) in cases {
+            let mut record = record(RunExecutionState::Running);
+            record.metadata["execution_scheduling"] = json!({"current_intent_id": "step"});
+            if let Some(step) = step {
+                record.execution_custody_mut().step = Some(step);
             }
+            if jobs.is_some() {
+                let supervisor =
+                    ExecutionSupervisor::supervising(job_id.to_string(), &record.run_id);
+                record.execution_custody_mut().supervisor = Some(supervisor);
+            }
+            let legacy = record.execution_custody().is_none();
+            if legacy {
+                record.metadata["execution_step_owner"] =
+                    json!(process(pid, Some(identity.clone())));
+                record.metadata["local_cook_supervisor"] = json!({
+                    "job_id": job_id,
+                    "job_type": homeboy_core::daemon::step_job::STEP_JOB_TYPE,
+                    "state": "supervising",
+                    "pinned_run_id": record.run_id,
+                });
+            }
+            let jobs = jobs.unwrap_or_else(|| SupervisorJobs::observed([job_id]));
+            let record: AgentTaskRunRecord =
+                serde_json::from_value(serde_json::to_value(&record).unwrap()).unwrap();
+            if legacy {
+                assert!(record.execution_custody().is_none());
+            }
+            let state = CookRunState::of_at(&record, now, &jobs);
+            let report = project_action_eligibility(&record, None, None, &state);
+            assert_eq!(classify_liveness(&record, now, &jobs), liveness, "{label}");
+            assert_eq!(
+                decision(&report, ControlPlaneAction::Cancel),
+                Available,
+                "{label}"
+            );
+            assert_eq!(
+                decision(&report, ControlPlaneAction::Reconcile),
+                if liveness == Active {
+                    Unavailable
+                } else {
+                    Available
+                },
+                "{label}"
+            );
+            assert_eq!(
+                decision(&report, ControlPlaneAction::Recover),
+                recover,
+                "{label}"
+            );
         }
     }
 

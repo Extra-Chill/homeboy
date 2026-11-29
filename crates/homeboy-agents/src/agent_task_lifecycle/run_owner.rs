@@ -1,4 +1,4 @@
-//! Read existing custody metadata and observe owners in one place.
+//! Resolve recorded custody and observe owners in one place.
 //!
 //! Storage and phase-specific admission/deadline policies are unchanged. Missing
 //! evidence is not proof of death; callers decide whether uncertainty fences a
@@ -9,7 +9,23 @@ use homeboy_core::process::{ProcessIdentityState, ProcessStartIdentity};
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::AgentTaskRunRecord;
+use super::{AgentTaskRunRecord, ExecutionStepProcess, ExecutionSupervisor};
+
+/// Durable identity of a local process, observed through `RunOwner`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProcessOwner {
+    pub pid: u32,
+    pub start_identity: Option<ProcessStartIdentity>,
+}
+
+impl ProcessOwner {
+    pub(crate) fn observed_owner(&self) -> RunOwner<'static> {
+        RunOwner::Process {
+            pid: self.pid,
+            start_identity: ProcessEvidence::StartIdentity(self.start_identity.clone()),
+        }
+    }
+}
 
 pub(crate) enum RunOwner<'a> {
     Process {
@@ -44,13 +60,6 @@ impl<'a> RunOwner<'a> {
         }
     }
 
-    pub(crate) fn identified_process(pid: u32, start_identity: ProcessStartIdentity) -> Self {
-        Self::Process {
-            pid,
-            start_identity: ProcessEvidence::StartIdentity(Some(start_identity)),
-        }
-    }
-
     /// Field names belong to the existing object's schema, not a role string.
     pub(crate) fn from_process_metadata(value: &Value, pid: &str, identity: &str) -> Option<Self> {
         Some(Self::Process {
@@ -59,10 +68,6 @@ impl<'a> RunOwner<'a> {
                 serde_json::from_value(value[identity].clone()).ok(),
             ),
         })
-    }
-
-    pub(crate) fn detached_child(value: &Value) -> Option<Self> {
-        Self::from_process_metadata(value, "child_pid", "child_start_identity")
     }
 
     fn has_start_identity(&self) -> bool {
@@ -93,9 +98,19 @@ impl<'a> RunOwner<'a> {
         })
     }
 
-    pub(crate) fn daemon_job(value: &Value, jobs: &'a SupervisorJobs) -> Option<Self> {
+    fn execution_step(step: &ExecutionStepProcess) -> Self {
+        Self::Process {
+            pid: step.pid,
+            start_identity: ProcessEvidence::StartIdentity(step.process_start_identity.clone()),
+        }
+    }
+
+    pub(crate) fn execution_supervisor(
+        record: &AgentTaskRunRecord,
+        jobs: &'a SupervisorJobs,
+    ) -> Option<Self> {
         Some(Self::DaemonJob {
-            job_id: Uuid::parse_str(value.as_str()?).ok()?,
+            job_id: Uuid::parse_str(supervisor_step_job_id(record)?).ok()?,
             jobs,
         })
     }
@@ -132,9 +147,7 @@ impl SupervisorJobs {
         record: &AgentTaskRunRecord,
         roots: &homeboy_core::paths::PathRoots,
     ) -> Self {
-        if record.metadata["local_cook_supervisor"]["job_type"].as_str()
-            != Some(homeboy_core::daemon::step_job::STEP_JOB_TYPE)
-        {
+        if supervisor_step_job_id(record).is_none() {
             return Self::default();
         }
         let path = homeboy_core::paths::observation_db_in_root(roots.data());
@@ -231,6 +244,15 @@ pub(crate) fn continuation_owner_expired(value: &Value) -> bool {
     })
 }
 
+fn supervisor_step_job_id(record: &AgentTaskRunRecord) -> Option<&str> {
+    match record.execution_supervisor()? {
+        ExecutionSupervisor::Supervising {
+            job_id, job_type, ..
+        } if job_type == homeboy_core::daemon::step_job::STEP_JOB_TYPE => Some(job_id),
+        _ => None,
+    }
+}
+
 pub(crate) fn has_live_execution_step_owner(record: &AgentTaskRunRecord) -> bool {
     use homeboy_lifecycle_contract::RunExecutionState;
     let scheduling = &record.metadata["execution_scheduling"];
@@ -242,13 +264,11 @@ pub(crate) fn has_live_execution_step_owner(record: &AgentTaskRunRecord) -> bool
     if record.lifecycle.execution.state == RunExecutionState::Queued {
         return true;
     }
-    let value = &record.metadata["execution_step_owner"];
-    if value["intent_id"] != scheduling["current_intent_id"] || !value["job_id"].is_string() {
-        return false;
-    }
-    RunOwner::from_process_metadata(value, "pid", "process_start_identity")
-        .filter(RunOwner::has_start_identity)
-        .is_none_or(|owner| run_owner_liveness(&owner) != OwnerLiveness::Dead)
+    record.current_execution_step_process().is_some_and(|step| {
+        step.job_id.is_some()
+            && (step.process_start_identity.is_none()
+                || run_owner_liveness(&RunOwner::execution_step(step)) != OwnerLiveness::Dead)
+    })
 }
 
 pub(crate) fn local_owner_liveness(record: &AgentTaskRunRecord) -> super::LocalOwnerLiveness {
@@ -278,12 +298,7 @@ pub(crate) fn local_cancellable_owner(
             "runner_process_start_identity",
         )?
     } else {
-        let value = &record.metadata["execution_step_owner"];
-        let intent = &record.metadata["execution_scheduling"]["current_intent_id"];
-        if !intent.is_string() || value["intent_id"] != *intent {
-            return None;
-        }
-        RunOwner::from_process_metadata(value, "pid", "process_start_identity")?
+        RunOwner::execution_step(record.current_execution_step_process()?)
     };
     let RunOwner::Process {
         pid,

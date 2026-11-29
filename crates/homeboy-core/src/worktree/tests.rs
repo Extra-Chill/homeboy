@@ -680,6 +680,61 @@ fn registered_create_fixture(home: &Path, id: &str) -> (PathBuf, WorktreeCreateO
 }
 
 #[test]
+fn create_uses_registered_local_path_regardless_of_caller_cwd() {
+    crate::test_support::with_isolated_home(|home| {
+        let (source, options) = registered_create_fixture(home.path(), "cwd-fixture");
+        let source = source.canonicalize().expect("canonical source");
+        let neutral = home.path().join("neutral");
+        fs::create_dir_all(&neutral).expect("neutral directory");
+        let clone = home.path().join("elsewhere/cwd-fixture");
+        fs::create_dir_all(clone.parent().unwrap()).expect("clone parent");
+        run_git(
+            clone.parent().unwrap(),
+            &["clone", "-q", &source.to_string_lossy(), "cwd-fixture"],
+        );
+        // A matching origin is what makes the general-purpose resolver prefer
+        // a different clone in the caller's CWD over the registered checkout.
+        run_git(
+            &source,
+            &["remote", "add", "origin", &source.to_string_lossy()],
+        );
+
+        let snapshot = home.path().join("snapshot");
+        fs::create_dir_all(&snapshot).expect("snapshot directory");
+        fs::copy(source.join("homeboy.json"), snapshot.join("homeboy.json"))
+            .expect("snapshot manifest");
+        let _snapshot = crate::test_support::EnvVarGuard::set(
+            crate::observation::SOURCE_SNAPSHOT_METADATA_ENV,
+            serde_json::json!({ "remote_path": snapshot }).to_string(),
+        );
+
+        for cwd in [&neutral, &source, &clone, &snapshot] {
+            let _cwd = CurrentDirGuard::set(cwd);
+            let created = create(options.clone())
+                .unwrap_or_else(|error| panic!("create from {}: {}", cwd.display(), error.message));
+            assert_eq!(
+                PathBuf::from(&created.record.source_checkout),
+                source,
+                "create from {} must use the registered local_path",
+                cwd.display()
+            );
+        }
+    });
+}
+
+#[test]
+fn create_reports_the_resolved_non_git_source_path() {
+    crate::test_support::with_isolated_home(|home| {
+        let (source, options) = registered_create_fixture(home.path(), "non-git-fixture");
+        fs::remove_dir_all(source.join(".git")).expect("remove Git metadata");
+        let _cwd = CurrentDirGuard::set(home.path());
+        let error = create(options).expect_err("non-Git source must be rejected");
+        assert!(error.message.contains("non-git-fixture"));
+        assert!(error.message.contains(source.to_str().unwrap()));
+    });
+}
+
+#[test]
 fn create_branches_from_the_shared_base_when_the_primary_checkout_has_drifted() {
     crate::test_support::with_isolated_home(|home| {
         let parent = home.path().join("Developer");
@@ -2177,6 +2232,7 @@ fn provider_admission_rejects_dirty_missing_primary_outside_and_branch_mismatch_
 
 #[test]
 fn identityless_manifest_is_a_diagnostic_and_does_not_stop_residue_retirement() {
+    let _home = crate::test_support::HomeGuard::new();
     let dir = tempfile::tempdir().unwrap();
     let source = git_repo();
     let store = dir.path().join("store");
@@ -3826,7 +3882,7 @@ fn queue_create_uses_runner_checkout_when_lab_snapshot_is_not_git_backed() {
         run_git(&source, &["add", "."]);
         run_git(&source, &["commit", "-q", "-m", "initial"]);
         write_component_registration(home.path(), "lab-fixture", &snapshot);
-        let _cwd = CurrentDirGuard::set(&snapshot);
+        let _cwd = CurrentDirGuard::set(home.path());
 
         let output = queue_create(WorktreeQueueCreateOptions {
             repo: "lab-fixture".to_string(),

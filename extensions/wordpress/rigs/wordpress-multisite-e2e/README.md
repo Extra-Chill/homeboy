@@ -39,6 +39,25 @@ HOMEBOY_ARTIFACT_ROOT="$PWD/artifacts/wordpress-multisite-e2e" \
   homeboy rig up wordpress-multisite-e2e
 ```
 
+## Retrieve Run Evidence
+
+For an observed `rig up`, WP Codebox writes to a fresh subdirectory of
+`HOMEBOY_ARTIFACT_ROOT` (or the default rig artifact directory). Homeboy retains
+that directory as `wp_codebox_bundle` on success or failure whenever WP Codebox
+produces files. Start with `manifest.json`, whose schema is
+`wp-codebox/recipe-run-artifact-pointer/v1`; runtime logs, diagnostics, and
+provenance stay together in the bundle. Dry runs do not register a bundle.
+
+Use the enclosing Homeboy run ID to list or pull the bundle:
+
+```bash
+homeboy runs artifacts <run-id> --kind wp_codebox_bundle
+homeboy runs artifacts <run-id> --pull
+```
+
+Registration does not replace a failing WP Codebox exit code. Homeboy reports
+that code on the failed pipeline step.
+
 ## Consumer Configuration
 
 The runner reads the WordPress extension's existing `HOMEBOY_SETTINGS_JSON`

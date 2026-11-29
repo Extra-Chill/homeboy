@@ -5,6 +5,9 @@
  */
 const fs = require('node:fs');
 const { spawnSync } = require('node:child_process');
+/**
+ * Internal dependencies
+ */
 const { canonicalWpCodeboxRuntime } = require('./wp-codebox-recipe-helper');
 
 const ARTIFACT_KEYS = {

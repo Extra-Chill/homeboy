@@ -21,7 +21,7 @@ fn fuzz_output_contract_includes_results_file_and_parsed_campaign() {
         provenance: None,
         replay: None,
         lifecycle: None,
-        metadata: serde_json::Value::Null,
+        metadata: Default::default(),
         extra: std::collections::BTreeMap::new(),
     };
     let run = serde_json::to_value(FuzzOutput::Run(FuzzRunOutput {
@@ -133,7 +133,8 @@ fn fuzz_performance_hotspots_extracts_generic_metadata_metrics() {
             "rows_count": 3
         },
         "label": "ignored"
-    });
+    })
+    .into();
     campaign.coverage_summary = Some(homeboy::fuzz::FuzzCoverageSummary {
         schema: homeboy::fuzz::FUZZ_COVERAGE_SUMMARY_SCHEMA.to_string(),
         declared_targets: 0,
@@ -222,7 +223,8 @@ fn fuzz_observation_hotspots_rank_observation_set_metrics() {
                 }
             ]
         }
-    });
+    })
+    .into();
 
     let hotspots = fuzz_observation_hotspots(&campaign).expect("observation hotspots");
 

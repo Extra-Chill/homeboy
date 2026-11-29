@@ -96,6 +96,8 @@ prepared-release resume mode.
 
 When the newest matching release tag is reachable from `HEAD` but all configured source version targets lag it, Homeboy previews and then reconciles every target to that tag's version as the first release-owned mutation before applying the requested bump. This recovers an externally-created release without reusing a tag. Higher tags on unreachable history, conflicting targets, malformed versions, and non-advancing targets still refuse.
 
+If a release stops after committing the version and finalizing the changelog but before tagging, a normal retry identifies the prepared version instead of planning another bump. From a clean checkout of that commit on the default branch, verify that its tag and GitHub Release are absent. Run `homeboy release <component_id> --recover --apply` to create and push the tag, then `homeboy release <component_id> --head --apply` to finish publication. Pass `--path .` to both commands if you are working in a checkout other than the registered component path. Recovery's `git_recovered` result means the Git repair is complete, not that the release was published.
+
 `--head` can finish releases where another step already created the release commit and tag, but Homeboy should still own the rest of the release lifecycle. In that case, it keeps the safe preflight checks, skips changelog/version/git mutation steps, populates release state from the version and tag at HEAD, then runs `release.package` (unless `--from-artifacts` is provided), `github.release`, `release.publish`, cleanup, and post-release hooks through the normal pipeline.
 
 `--protected-branch` prepares and pushes `release/<tag>`, then opens the release PR without creating a tag. If PR creation fails after the branch is pushed, rerun the same prepare command from that branch: `homeboy release <component_id> --protected-branch --apply`. Homeboy verifies that the checked-out branch matches the version-derived release branch, its remote ref, and the expected release commit before retrying only the branch/PR boundary. After the PR is merged, check out its merge or squash commit and run `homeboy release <component_id> --head --apply`. If the version-derived tag is missing, Homeboy verifies that HEAD is the exact merged commit of `release/<tag>` into the default branch and is reachable from that branch. It creates and pushes only the release tag, then continues packaging and publishing. `--protected-branch --head --apply` remains supported.
@@ -119,6 +121,8 @@ External CI artifacts must also provide `manifest.json`; bare directories are re
 ```
 
 `release artifact-source-authority` writes this inventory for a completed artifact directory. It recursively records every publication file (except `manifest.json`) in stable path order and binds its SHA-256 bytes to the supplied release identity. Use it after all platform artifacts have been assembled and before `--from-artifacts` finalization.
+
+Release lint runs extension-provided linters in strict validation-dependency mode, including on a first release without a prior tag. Extensions still resolve their own dependencies; a stale-checkout warning blocks the release rather than silently affecting the lint result.
 
 Risky real release modes require explicit `--apply`: `--deploy`, `--recover`, `--retag`, `--head`, and bare `--skip-checks`. Dry-run previews never require `--apply`, and granular skips such as `--skip-checks=lint` keep the normal release flow because other quality gates remain active.
 

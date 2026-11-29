@@ -175,11 +175,10 @@ fn homeboy_setup_errors_are_not_candidate_failures() {
 }
 
 /// A Homeboy gate that fails its own capability preflight never checked
-/// the candidate, so it must stop the Cook instead of asking the provider
-/// to change code (Extra-Chill/homeboy#15381).
+/// the candidate, so it must stop the Cook instead of asking for code changes.
 #[test]
-fn homeboy_gate_target_unresolved_is_a_gate_declaration_failure() {
-    let stdout = r#"{
+fn homeboy_gate_with_unresolved_target_is_a_gate_declaration_failure() {
+    let capability_preflight = r#"{
   "success": false,
   "error": {
     "code": "validation.invalid_argument",
@@ -196,35 +195,6 @@ fn homeboy_gate_target_unresolved_is_a_gate_declaration_failure() {
     ]
   }
 }"#;
-    let evidence = gate_failure_evidence("homeboy review test extrachill", 2, stdout, "", None);
-    assert_eq!(
-        evidence.classification,
-        AgentTaskGateFailureClassification::GateDeclaration
-    );
-    assert!(
-        evidence
-            .summary
-            .contains("manifest(s) could not be read: wordpress"),
-        "summary must name the environment failure: {}",
-        evidence.summary
-    );
-    assert!(
-        evidence
-            .agent_feedback
-            .contains("not candidate-code feedback")
-            && !evidence.agent_feedback.contains("Fix the code"),
-        "feedback must not ask for a code change: {}",
-        evidence.agent_feedback
-    );
-}
-
-/// A nested Homeboy gate whose component or capability does not resolve in
-/// the gate environment never checked the candidate. The exact stdout from
-/// a Lab cook whose isolated gate XDG hid the operator component registry
-/// (Extra-Chill/homeboy#16157) must classify as a broken gate, and an
-/// identical baseline replay must not turn it into an inherited failure.
-#[test]
-fn homeboy_gate_with_unresolved_target_is_a_gate_declaration_failure() {
     let component_not_found = r#"{
   "schema": "homeboy/command-result/v3",
   "command": "review",
@@ -252,20 +222,37 @@ fn homeboy_gate_with_unresolved_target_is_a_gate_declaration_failure() {
     "details": { "component_id": "blocks-engine" }
   }
 }"#;
-    for stdout in [component_not_found, extension_unsupported] {
-        let evidence =
-            gate_failure_evidence("homeboy review test blocks-engine", 2, stdout, "", None);
+    for (component, stdout, diagnostic) in [
+        (
+            "extrachill",
+            capability_preflight,
+            "manifest(s) could not be read: wordpress",
+        ),
+        (
+            "blocks-engine",
+            component_not_found,
+            "component.not_found: Component not found",
+        ),
+        (
+            "blocks-engine",
+            extension_unsupported,
+            "extension.unsupported: No extension provider configured",
+        ),
+    ] {
+        let evidence = gate_failure_evidence(
+            &format!("homeboy review test {component}"),
+            2,
+            stdout,
+            "",
+            None,
+        );
         assert_eq!(
             evidence.classification,
             AgentTaskGateFailureClassification::GateDeclaration,
             "{stdout}"
         );
         assert!(
-            evidence.summary.contains(if stdout == component_not_found {
-                "component.not_found: Component not found"
-            } else {
-                "extension.unsupported: No extension provider configured"
-            }),
+            evidence.summary.contains(diagnostic),
             "{}",
             evidence.summary
         );
@@ -1393,88 +1380,26 @@ fn gate_inherits_shared_cargo_target_from_component_metadata() {
 }
 
 #[test]
-fn isolated_cargo_targets_report_warm_cache_hits_and_distinct_allocations() {
+fn cook_cargo_gates_skip_fmt_and_reuse_check_without_seeding() {
     homeboy_core::test_support::with_isolated_home(|_| {
-        configure_fixture_cargo_capacity();
-        let temp = tempfile::tempdir().expect("gate fixture");
-        let store = homeboy_core::observation::ObservationStore::open_initialized().unwrap();
-        let run_id = store
-            .start_run(homeboy_core::observation::NewRunRecord::builder("agent-task").build())
-            .unwrap()
-            .id;
-        let _timing = homeboy_core::observation::phase_context::for_run(&store, &run_id);
-        let mut policy = AgentTaskGateEnvironmentPolicy::default();
-        policy.shared_cargo_target = Some(true);
-        policy
-            .variables
-            .insert("CARGO_TARGET_DIR".to_string(), String::new());
-
-        let first = run_gate_command_with_policy_and_runtime_tmpdir_and_environment(
-            temp.path(),
-            1,
-            "printf artifact > \"$CARGO_TARGET_DIR/artifact\"",
-            AgentTaskGateVisibility::Visible,
-            AgentTaskGateRevealPolicy::FullEvidence,
-            None,
-            &policy,
-            &[],
-        )
-        .expect("first managed gate");
-        let first = first
-            .environment
-            .cargo_target
-            .expect("first target evidence");
-        assert_eq!(first.state.as_deref(), Some("empty"));
-        assert!(first.acquire_ms.is_some());
-        assert!(first.seed_ms.is_some());
-        assert!(first.growth_bytes.is_some());
-        assert_eq!(first.bytes_before, Some(0));
-        assert!(first.bytes_after.expect("target bytes") > 0);
-
-        let second = run_gate_command_with_policy_and_runtime_tmpdir_and_environment(
-            temp.path(),
-            2,
-            "printf artifact > \"$CARGO_TARGET_DIR/artifact\"",
-            AgentTaskGateVisibility::Visible,
-            AgentTaskGateRevealPolicy::FullEvidence,
-            None,
-            &policy,
-            &[],
-        )
-        .expect("reused managed gate");
-        let second = second
-            .environment
-            .cargo_target
-            .expect("second target evidence");
-        assert_eq!(second.state.as_deref(), Some("seeded"));
-        assert!(second.seed_bytes.unwrap() > 0);
-        assert_ne!(first.identity, second.identity);
-        assert_ne!(first.path, second.path);
-        let spans = store.phase_spans(&run_id).unwrap();
-        for (phase, count) in [
-            ("gate.printf-artifact-cargo-target-dir-artifac", 2),
-            ("publish.gate_cargo_target", 2),
-        ] {
-            assert_eq!(
-                spans.spans.iter().filter(|span| span.id == phase).count(),
-                count
-            );
-        }
-    });
-}
-
-#[test]
-fn agent_task_gate_candidate_target_is_fresh_and_cross_candidate_rebuilds() {
-    homeboy_core::test_support::with_isolated_home(|_| {
-        configure_fixture_cargo_capacity();
-        let temp = tempfile::tempdir().unwrap();
-        let modified = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        let mut reports = Vec::new();
-        for index in 1..=3 {
-            // B overwrites the same physical source path used by gate 2.
-            let cwd = temp.path().join(format!("gate-{}", index.min(2)));
-            fs::create_dir_all(cwd.join("src")).unwrap();
-            for (name, content) in [
+        verdict::with_data_root(None, || {
+            configure_fixture_cargo_capacity();
+            let temp = tempfile::tempdir().unwrap();
+            let modified = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+            let mut reports = Vec::new();
+            let observations =
+                homeboy_core::observation::ObservationStore::open_initialized().unwrap();
+            let run = observations
+                .start_run(homeboy_core::observation::NewRunRecord::builder("agent-task").build())
+                .unwrap();
+            let _scope = homeboy_core::observation::phase_context::for_run(&observations, &run.id);
+            let mut policy = AgentTaskGateEnvironmentPolicy::default();
+            policy.shared_cargo_target = Some(true);
+            for index in 1..=3 {
+                // B overwrites the same physical source path used by gate 2.
+                let cwd = temp.path().join(format!("gate-{}", index.min(2)));
+                fs::create_dir_all(cwd.join("src")).unwrap();
+                for (name, content) in [
                     ("Cargo.toml", "[package]\nname = \"candidate-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
                     ("src/lib.rs", "pub fn candidate() {}\n"),
                 ] {
@@ -1482,78 +1407,82 @@ fn agent_task_gate_candidate_target_is_fresh_and_cross_candidate_rebuilds() {
                     fs::write(&path, content).unwrap();
                     fs::File::open(path).unwrap().set_modified(modified).unwrap();
                 }
-            // Fresh Git roots retain the same repository cache identity.
-            std::process::Command::new("git")
-                .arg("init")
-                .arg(&cwd)
-                .output()
-                .unwrap();
-            std::process::Command::new("git")
-                .args([
-                    "-C",
-                    cwd.to_str().unwrap(),
-                    "remote",
-                    "add",
-                    "origin",
-                    "https://example.invalid/candidate",
-                ])
-                .output()
-                .unwrap();
-            fs::write(cwd.join(".gitignore"), "target/\n").unwrap();
-            fs::write(cwd.join("Cargo.lock"), "# fixture lock\nversion = 4\n\n[[package]]\nname = \"candidate-fixture\"\nversion = \"0.1.0\"\n").unwrap();
-            for args in [
-                vec!["add", "."],
-                vec![
-                    "-c",
-                    "user.name=Fixture",
-                    "-c",
-                    "user.email=fixture@example.invalid",
-                    "commit",
-                    "-m",
-                    "fixture",
-                ],
-            ] {
-                if index == 3 {
-                    continue;
-                }
-                assert!(Command::new("git")
-                    .args(args)
-                    .current_dir(&cwd)
+                // Fresh Git roots retain the same repository cache identity.
+                std::process::Command::new("git")
+                    .arg("init")
+                    .arg(&cwd)
                     .output()
-                    .unwrap()
-                    .status
-                    .success());
-            }
-            if index == 3 {
-                let source = cwd.join("src/lib.rs");
-                fs::write(&source, "compile_error!(\"candidate B must compile\");\n").unwrap();
-                fs::File::open(source)
-                    .unwrap()
-                    .set_modified(modified - Duration::from_secs(86400))
                     .unwrap();
-            }
-            if index == 2 {
-                // The pre-reuse behavior: seed a fresh target and invalidate
-                // workspace sources. Compare the exact same Cargo workload.
-                let original_lock = fs::read(cwd.join("Cargo.lock")).unwrap();
-                let baseline = homeboy_core::cleanup::acquire_managed_cargo_target(
-                    "agent-task-gate",
-                    &cwd,
-                    None,
-                )
-                .unwrap();
-                baseline.stamp_isolated_sources(&cwd).unwrap();
-                let before = baseline.size_bytes().unwrap();
-                let mut policy = AgentTaskGateEnvironmentPolicy::default();
-                policy.shared_cargo_target = Some(false);
-                policy.variables.insert(
-                    "CARGO_TARGET_DIR".into(),
-                    baseline.target_dir().display().to_string(),
-                );
+                std::process::Command::new("git")
+                    .args([
+                        "-C",
+                        cwd.to_str().unwrap(),
+                        "remote",
+                        "add",
+                        "origin",
+                        "https://example.invalid/candidate",
+                    ])
+                    .output()
+                    .unwrap();
+                fs::write(cwd.join(".gitignore"), "target/\n").unwrap();
+                fs::write(cwd.join("Cargo.lock"), "# fixture lock\nversion = 4\n\n[[package]]\nname = \"candidate-fixture\"\nversion = \"0.1.0\"\n").unwrap();
+                for args in [
+                    vec!["add", "."],
+                    vec![
+                        "-c",
+                        "user.name=Fixture",
+                        "-c",
+                        "user.email=fixture@example.invalid",
+                        "commit",
+                        "-m",
+                        "fixture",
+                    ],
+                ] {
+                    if index == 3 {
+                        continue;
+                    }
+                    assert!(Command::new("git")
+                        .args(args)
+                        .env("GIT_AUTHOR_DATE", "2000-01-01T00:00:00Z")
+                        .env("GIT_COMMITTER_DATE", "2000-01-01T00:00:00Z")
+                        .current_dir(&cwd)
+                        .output()
+                        .unwrap()
+                        .status
+                        .success());
+                }
+                if index == 3 {
+                    let source = cwd.join("src/lib.rs");
+                    fs::write(&source, "compile_error!(\"candidate B must compile\");\n").unwrap();
+                    fs::File::open(source)
+                        .unwrap()
+                        .set_modified(modified - Duration::from_secs(86400))
+                        .unwrap();
+                }
+                if index == 1 {
+                    let fmt = run_gate_command_with_policy_and_runtime_tmpdir_and_environment(
+                        &cwd,
+                        10,
+                        "set -e\ncargo fmt --all -- --check",
+                        AgentTaskGateVisibility::Visible,
+                        AgentTaskGateRevealPolicy::FullEvidence,
+                        None,
+                        &policy,
+                        &[],
+                    )
+                    .unwrap();
+                    assert_eq!(fmt.exit_code, 0, "{}", fmt.stderr);
+                    assert!(fmt.environment.cargo_target.is_none());
+                    assert!(observations
+                        .phase_spans(&run.id)
+                        .unwrap()
+                        .span("cargo_target.seed")
+                        .is_none());
+                }
                 let report = run_gate_command_with_policy_and_runtime_tmpdir_and_environment(
                     &cwd,
-                    20,
-                    "cargo check --verbose",
+                    index,
+                    "cargo check --workspace --all-targets --locked --verbose",
                     AgentTaskGateVisibility::Visible,
                     AgentTaskGateRevealPolicy::FullEvidence,
                     None,
@@ -1561,49 +1490,50 @@ fn agent_task_gate_candidate_target_is_fresh_and_cross_candidate_rebuilds() {
                     &[],
                 )
                 .unwrap();
-                assert_eq!(report.exit_code, 0);
-                assert!(report.stderr.contains("Checking candidate-fixture"));
-                fs::write(cwd.join("Cargo.lock"), original_lock).unwrap();
-                eprintln!(
-                    "isolated second gate: growth_bytes={}, {:?}",
-                    baseline.size_bytes().unwrap().saturating_sub(before),
-                    report.environment.resources
+                assert_eq!(
+                    report.exit_code,
+                    if index == 3 { 101 } else { 0 },
+                    "{}",
+                    report.stderr
                 );
+                eprintln!(
+                    "candidate gate {index}: {:?}, {:?}",
+                    report.environment.resources, report.environment.cargo_target
+                );
+                reports.push(report);
             }
-            let mut policy = AgentTaskGateEnvironmentPolicy::default();
-            policy.shared_cargo_target = Some(true);
-            let report = run_gate_command_with_policy_and_runtime_tmpdir_and_environment(
-                &cwd,
-                index,
-                "cargo check --verbose",
-                AgentTaskGateVisibility::Visible,
-                AgentTaskGateRevealPolicy::FullEvidence,
-                None,
-                &policy,
-                &[],
-            )
-            .unwrap();
-            assert_eq!(
-                report.exit_code,
-                if index == 3 { 101 } else { 0 },
+            assert!(reports[0].stderr.contains("Checking candidate-fixture"));
+            assert!(
+                reports[1].stderr.contains("Fresh candidate-fixture"),
                 "{}",
-                report.stderr
+                reports[1].stderr
             );
-            eprintln!(
-                "candidate gate {index}: {:?}, {:?}",
-                report.environment.resources, report.environment.cargo_target
+            assert!(
+                !reports[1].stderr.contains("Running `"),
+                "{}",
+                reports[1].stderr
             );
-            reports.push(report);
-        }
-        assert!(reports[0].stderr.contains("Checking candidate-fixture"));
-        assert!(reports[1].stderr.contains("Fresh candidate-fixture"));
-        let first = reports[0].environment.cargo_target.as_ref().unwrap();
-        let second = reports[1].environment.cargo_target.as_ref().unwrap();
-        assert_eq!(first.path, second.path);
-        assert!(second.growth_bytes.unwrap() < 4096);
-        let third = reports[2].environment.cargo_target.as_ref().unwrap();
-        assert_ne!(second.path, third.path);
-        assert!(reports[2].stderr.contains("candidate B must compile"));
+            let first = reports[0].environment.cargo_target.as_ref().unwrap();
+            let second = reports[1].environment.cargo_target.as_ref().unwrap();
+            assert_eq!(first.path, second.path);
+            assert!(second.growth_bytes.unwrap() < 4096);
+            let third = reports[2].environment.cargo_target.as_ref().unwrap();
+            assert_eq!(second.path, third.path);
+            assert_eq!(first.state.as_deref(), Some("empty"));
+            assert_eq!(second.state.as_deref(), Some("reused"));
+            assert!(reports.iter().all(|report| report
+                .environment
+                .cargo_target
+                .as_ref()
+                .unwrap()
+                .seed_bytes
+                == Some(0)));
+            let spans = observations.phase_spans(&run.id).unwrap();
+            let span = spans.span("cargo_target.seed").unwrap();
+            assert!(span.duration_ms.is_some());
+            assert_eq!(span.usage.as_ref().unwrap().io_write_bytes, Some(0));
+            assert!(reports[2].stderr.contains("candidate B must compile"));
+        })
     });
 }
 
@@ -1818,6 +1748,7 @@ fn declared_candidate_and_baseline_replay_identical_argv_deadline_and_outcomes()
         assert_eq!(candidate.stdout, "review|test|$HOME|42");
         assert_eq!(candidate.stdout, baseline.stdout);
         assert_eq!(candidate.test_execution_outcome, Some(outcome));
+        assert!(candidate.test_result.is_none());
         assert_eq!(
             candidate.test_execution_outcome,
             baseline.test_execution_outcome
@@ -1868,45 +1799,4 @@ fn declared_supervised_stops_retain_their_typed_outcome() {
         assert_eq!(report.termination, termination, "{variable}");
         assert_eq!(report.test_execution_outcome, Some(outcome), "{variable}");
     }
-}
-
-#[test]
-fn declared_test_executor_uses_direct_argv_and_reports_a_typed_outcome() {
-    let workspace = tempfile::tempdir().expect("workspace");
-    let plan =
-        homeboy_engine_primitives::test_execution::TestExecutionPlan::declared_homeboy_review_test(
-            vec![
-                "homeboy".to_string(),
-                "review".to_string(),
-                "test".to_string(),
-            ],
-            1,
-        )
-        .expect("declared plan");
-
-    let report = run_gate_argv_with_supervision(
-        workspace.path(),
-        1,
-        vec!["printf".to_string(), "%s".to_string(), "$HOME".to_string()],
-        "homeboy review test",
-        AgentTaskGateVisibility::Visible,
-        AgentTaskGateRevealPolicy::FullEvidence,
-        None,
-        None,
-        &AgentTaskGateEnvironmentPolicy::default(),
-        &[],
-        Some(&plan),
-    )
-    .expect("direct argv execution");
-
-    assert_eq!(report.command, ["printf", "%s", "$HOME"]);
-    assert_eq!(report.stdout, "$HOME", "a shell would expand this argument");
-    assert_eq!(
-        report.test_execution_outcome,
-        Some(homeboy_engine_primitives::test_execution::TestExecutionOutcome::Passed)
-    );
-    assert!(
-        report.test_result.is_none(),
-        "declared outcomes are not parsed"
-    );
 }

@@ -64,15 +64,6 @@ pub(crate) fn decide_and_install(layout: &DeployReleaseLayoutPolicy, exchange_py
         .replace("@WARN@", WARN_MARKER)
 }
 
-/// Shell run after the in-place flow when a release directory was prepared
-/// but the layout fell back: drop it and any release root it left empty.
-pub(crate) fn discard_unused_release(layout: &DeployReleaseLayoutPolicy) -> String {
-    format!(
-        "if [ \"$use_release\" != 1 ] && [ -n \"$release_dir\" ]; then rm -rf \"$release_dir\"; discard_release=; rmdir \"$release_base\" 2>/dev/null; rmdir \"$parent/{}\" 2>/dev/null; fi\n",
-        layout.release_root_dir
-    )
-}
-
 /// Shell run after a successful flip (and after the after-switch command)
 /// that prunes old releases. Best-effort: it never fails the deploy and never
 /// removes the active release.
@@ -84,10 +75,9 @@ pub(crate) fn garbage_collect(layout: &DeployReleaseLayoutPolicy) -> String {
 
 const HEADER: &str = r#"use_release=0
 release_dir=
-discard_release=
-trap 'rm -rf "$staged"; if [ -n "$discard_release" ]; then rm -rf "$discard_release"; fi' EXIT
 release_slug=$(basename "$target")
-release_base="$parent/@ROOT@/$release_slug"
+release_root="$parent/@ROOT@"
+release_base="$release_root/$release_slug"
 release_rel_prefix="@ROOT@/$release_slug"
 "#;
 

@@ -127,7 +127,6 @@ decisional acceptance_repair
 decisional acceptance_requirement
 decisional action_model
 decisional active_provider
-decisional agent_task_lifecycle_quarantine
 decisional agent_task_terminal_state
 decisional artifact
 decisional artifact_projection
@@ -154,7 +153,6 @@ decisional component
 decisional control_plane
 decisional control_plane_submission
 decisional controller_admission
-decisional controller_admission_cancellation_requested
 decisional controller_identity
 decisional controller_job_cancellation
 decisional cook_admission_key
@@ -176,7 +174,6 @@ decisional cook_prepared_base_sha
 decisional cook_prior_attempt_candidate_preservation
 decisional cook_progress
 decisional cook_provider_route_overrides
-decisional cook_recovery_checkpoint
 decisional cook_repository_identity
 decisional cook_repro_base
 decisional cook_retry_placement
@@ -189,8 +186,6 @@ decisional cook_workspace_base_snapshot
 decisional cook_workspace_identity
 decisional cook_workspace_identity_predecessor
 decisional current_phase
-decisional dependency_rebase
-decisional detached_cook_handoff
 decisional detached_cook_handoff_cancellation
 decisional execution_placement_decision
 decisional execution_placement_inherited
@@ -201,7 +196,6 @@ decisional execution_placement_transition
 decisional execution_provider
 decisional execution_retry_preparation
 decisional execution_scheduling
-decisional execution_step_owner
 decisional executor
 decisional executor_artifact_finalized
 decisional exit_code
@@ -239,7 +233,6 @@ decisional lifecycle_store_owner
 decisional live_cancellation
 decisional live_cancellation_unsupported
 decisional local_command
-decisional local_cook_supervisor
 decisional local_provider_ownership
 decisional logical_workspace_branch
 decisional lost_accepted_runner_job
@@ -316,7 +309,6 @@ decisional runner_exec_phase
 decisional runner_execution_context
 decisional runner_execution_record
 decisional runner_execution_runtime
-decisional runner_generation
 decisional runner_handoff
 decisional runner_id
 decisional runner_job_id

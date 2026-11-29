@@ -13,7 +13,27 @@ pub fn is_git_url(source: &str) -> bool {
         || source.starts_with("https://")
         || source.starts_with("git@")
         || source.starts_with("ssh://")
+        || source.starts_with("file://")
         || source.ends_with(".git")
+}
+
+/// Managed refresh snapshots are not development checkouts, even when the
+/// install links to them. Find legacy installs by their marker or link target.
+pub fn managed_snapshot_path(extension_dir: &Path) -> Option<PathBuf> {
+    std::fs::read_link(extension_dir)
+        .ok()
+        .and_then(|path| managed_snapshot_source(&extension_dir.parent()?.join(path)))
+        .or_else(|| managed_snapshot_source(Path::new(&read_source_url(extension_dir)?)))
+}
+
+pub(super) fn managed_snapshot_source(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let root = paths::homeboy().ok()?.join("extension-sources");
+    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.clone());
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    (path.starts_with(&root) || canonical.starts_with(&canonical_root)).then_some(canonical)
 }
 
 /// Whether a refresh source names an extant controller-local resource.
@@ -22,7 +42,7 @@ pub fn is_git_url(source: &str) -> bool {
 /// lifecycle agree about which inputs are local rather than inferring product
 /// conventions from extension IDs or manifests.
 pub fn is_local_source(source: &str) -> bool {
-    !is_git_url(source) && Path::new(source).exists()
+    !is_git_url(source) && crate::expand_tilde_path(source).exists()
 }
 
 /// Check if a git-cloned extension has updates available.
@@ -171,13 +191,22 @@ pub fn read_source_revision_at(extension_dir: &Path) -> Option<String> {
         return None;
     }
 
-    // Try .git first (single-extension repos and linked extensions)
-    if let Some(rev) = git::head_sha(extension_dir) {
-        return Some(rev);
+    // A managed snapshot is identified by its recorded revision, not an
+    // incidental enclosing repository or a legacy copy of .git.
+    if managed_snapshot_path(extension_dir).is_some() {
+        return read_source_metadata_value(extension_dir, "revision");
     }
+    git::head_sha(extension_dir).or_else(|| read_source_metadata_value(extension_dir, "revision"))
+}
 
-    // Fall back to source metadata files (monorepo installs and staged linked installs).
-    read_source_metadata_value(extension_dir, "revision")
+/// Resolve a recorded local source, excluding private snapshot paths.
+pub fn recorded_local_source(extension_dir: &Path) -> Option<PathBuf> {
+    let source = read_source_url(extension_dir)?;
+    if is_git_url(&source) {
+        return None;
+    }
+    let source = crate::expand_tilde_path(source);
+    (managed_snapshot_source(&source).is_none()).then_some(source)
 }
 
 /// Whether `path` is provenance Homeboy itself writes into an installed
@@ -325,6 +354,18 @@ pub(super) fn read_source_metadata_value(extension_dir: &Path, kind: &str) -> Op
 
 pub fn read_source_url(extension_dir: &Path) -> Option<String> {
     read_source_metadata_value(extension_dir, "url")
+}
+
+/// A copied install owns provenance inside its directory. Discard metadata
+/// from an older link so it cannot supply an unrelated ref or source later.
+pub(super) fn clear_linked_source_metadata(extension_dir: &Path) {
+    if let (Some(parent), Some(id)) = (extension_dir.parent(), extension_dir.file_name()) {
+        for kind in ["url", "revision", "requested-ref"] {
+            let _ = std::fs::remove_file(
+                parent.join(format!(".{}.source-{kind}", id.to_string_lossy())),
+            );
+        }
+    }
 }
 
 pub(super) fn source_metadata_dir(extension_dir: &Path) -> PathBuf {

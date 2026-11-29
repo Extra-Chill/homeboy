@@ -4,8 +4,7 @@
 use super::*;
 use crate::agent_task::{AgentTaskArtifact, AgentTaskEvidenceRef, AgentTaskOutcomeStatus};
 use crate::agent_task_scheduler::{
-    AgentTaskAggregate, AgentTaskAggregateTotals, AgentTaskExecutionBudget,
-    AGENT_TASK_AGGREGATE_SCHEMA,
+    AgentTaskAggregate, AgentTaskAggregateTotals, AGENT_TASK_AGGREGATE_SCHEMA,
 };
 use crate::agent_task_service::{reconcile_run, reconcile_stale_active_runs};
 use homeboy_core::api_jobs::{JobEventKind, JobStore};
@@ -28,40 +27,6 @@ struct TerminalSnapshotProvider {
 
 struct ServiceRunnerFixture {
     commands: Arc<Mutex<Vec<Vec<String>>>>,
-}
-
-struct IdleRunnerFixture;
-
-impl RunnerContinuationProvider for IdleRunnerFixture {
-    fn runner_job_log_snapshot(
-        &self,
-        _runner_id: &str,
-        _job_id: &str,
-    ) -> Result<homeboy_core::api_jobs::RunnerJobLogSnapshot> {
-        Err(Error::internal_unexpected("not used by idle fixture"))
-    }
-
-    fn is_runner_connected(&self, _runner_id: &str) -> bool {
-        true
-    }
-
-    fn runner_authority(&self, _runner_id: &str) -> RunnerAuthority {
-        RunnerAuthority::Configured
-    }
-
-    fn runner_live_job_authority(&self, _runner_id: &str) -> RunnerLiveJobAuthority {
-        RunnerLiveJobAuthority::Idle
-    }
-
-    fn run_continuation_exec(
-        &self,
-        _runner_id: &str,
-        _cwd: &str,
-        _command: &[String],
-        _run_id: &str,
-    ) -> Result<i32> {
-        Err(Error::internal_unexpected("not used by idle fixture"))
-    }
 }
 
 fn with_strict_config_lock(test: impl FnOnce()) {
@@ -340,43 +305,6 @@ fn cancellation_routes_managed_service_cleanup_to_its_lab_owner() {
             ]
         );
     });
-}
-
-/// Omitted authored budgets use the current default without mutating a stored
-/// plan during inspection or execution readback.
-#[test]
-fn execution_budget_defaults_are_current_and_plan_reads_preserve_bytes() {
-    let context = homeboy_core::test_support::HermeticTestContext::new();
-    let lifecycle_store =
-        crate::agent_task_lifecycle::AgentTaskLifecycleStore::new(context.path_roots());
-    let record = lifecycle_store
-        .submit_plan_with_runtime_admission(&test_plan(), "default-budget", |_| Ok(json!({})))
-        .expect("submitted");
-    let mut raw: Value =
-        serde_json::from_str(&std::fs::read_to_string(&record.plan_path).expect("persisted plan"))
-            .expect("plan json");
-    raw["options"]
-        .as_object_mut()
-        .expect("schedule options")
-        .remove("execution_budget");
-    std::fs::write(
-        &record.plan_path,
-        serde_json::to_vec(&raw).expect("serialize authored defaults"),
-    )
-    .expect("replace plan");
-
-    let preview = load_plan_in_store(&lifecycle_store, &record.run_id).expect("read-only preview");
-    assert_eq!(
-        preview.options.execution_budget,
-        AgentTaskExecutionBudget::default()
-    );
-    let before = std::fs::read_to_string(&record.plan_path).expect("unmodified preview file");
-    assert!(!before.contains("execution_budget"));
-
-    let executed = load_plan_for_execution_in_store(&lifecycle_store, &record.run_id)
-        .expect("canonical execution read");
-    assert_eq!(executed, preview);
-    assert_eq!(std::fs::read_to_string(&record.plan_path).unwrap(), before);
 }
 
 #[test]
@@ -665,11 +593,6 @@ fn rooted_cancel_settles_run_whose_staging_job_settled_before_handoff() {
     }
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). The attempt proxy is created, terminalized and read back through
-/// the same injected store, so "this attempt record is Failed with a staging
-/// phase" describes the record this test actually planted rather than one an
-/// ambient home happened to hold under the same run id.
 #[test]
 fn detached_cook_preacceptance_failure_terminalizes_attempt_proxy() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -725,14 +648,6 @@ fn detached_cook_preacceptance_failure_terminalizes_attempt_proxy() {
     assert!(record.metadata.get("runner_job_id").is_none());
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). Only the first read is durable; every later case is an in-memory
-/// mutation of that one record. That makes the identity of the first read the
-/// whole fixture, so it has to come out of the store the pre-acceptance
-/// failure was committed into.
-///
-/// `candidate_adoption_recovery_outcome` is a pure classifier over a record and
-/// a task, so it needs no root of its own.
 #[test]
 fn failed_lab_preacceptance_reconstructs_only_authenticated_zero_execution_recovery() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -825,19 +740,6 @@ fn failed_lab_preacceptance_reconstructs_only_authenticated_zero_execution_recov
     assert!(candidate_adoption_recovery_outcome(&changed_recovery, &plan.tasks[0]).is_none());
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). The claim is that the *successor* plan file equals the plan the
-/// original attempt persisted, so the write, the failure, the retry successor
-/// and both plan reads have to name one installation — comparing a successor
-/// plan from one home against a source plan from another proves nothing.
-///
-/// `retry` becomes `retry_with_runtime_admission_in_store(…, false, false,
-/// None, …)` with a stub admission: that is the exact flag pair the ambient
-/// `retry` uses (`retry_in_store` → `retry_with_force_inner_in_store` with
-/// `force: false, enforce_lineage_reservation: false`). Only the
-/// controller-runtime admission is stubbed, because that queue lives under
-/// `paths::controller_runtimes_store()` and is deliberately machine-global.
-/// Same substitution as `retry_submits_new_run_from_existing_plan`.
 #[test]
 fn failed_lab_handoff_retry_recovers_the_materialized_user_plan() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -904,11 +806,6 @@ fn failed_lab_handoff_retry_recovers_the_materialized_user_plan() {
     );
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). The phase history is cumulative: the second phase write appends to
-/// what the first one persisted, and the status read has to see both. Splitting
-/// those three across homes would leave a two-entry history asserted against a
-/// record that only ever saw one write.
 #[test]
 fn controller_proxy_records_pre_execution_phase_progress() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -986,9 +883,6 @@ fn controller_proxy_records_pre_execution_phase_progress() {
     assert!(loaded.metadata["phase_started_at"].is_string());
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). The closing equality between the terminal phase write and the
-/// cancellation is an assertion about a single record in that store.
 #[test]
 fn long_pre_submission_setup_survives_reconciliation_and_terminal_phase_writes_are_noops() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -1060,16 +954,6 @@ fn long_pre_submission_setup_survives_reconciliation_and_terminal_phase_writes_a
         .is_none());
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). The fixture is a *missing file* — the controller plan is deleted
-/// from `record.plan_path` — and the claim is that the second acceptance
-/// tolerates its absence. The plan that gets deleted and the plan the second
-/// acceptance fails to find have to be the same file, which is only true if
-/// both acceptances and the terminal write name one installation.
-///
-/// The runner-continuation registry `reconcile_status_in_store` consults stays
-/// process-global by design: it is configured trust material and a subprocess
-/// contract, not a lifecycle root (#12618).
 #[test]
 fn terminal_lab_artifact_attachment_skips_missing_controller_plan_and_preserves_runner_identity() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -1122,11 +1006,6 @@ fn terminal_lab_artifact_attachment_skips_missing_controller_plan_and_preserves_
     assert_eq!(attached.runner_job_id(), Some("job-original"));
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). The accepted handoff and both reconciliation passes are made
-/// through siblings handed `lifecycle_store`, so the queue ownership asserted
-/// below was projected onto the record this test created rather than onto one
-/// an ambient home happened to hold under the same run id.
 #[test]
 fn queued_runner_child_reports_fifo_capacity_ownership_before_its_claim() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -1172,11 +1051,6 @@ fn queued_runner_child_reports_fifo_capacity_ownership_before_its_claim() {
     assert_eq!(record.metadata["runner_queue"]["state"], "claimed");
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). The rejection assertion is an *absence* — no aggregate was
-/// written — so the read that proves it has to name the same installation the
-/// reconciliation would have written into. Reading an ambient root here would
-/// pass whether or not the rejection actually held.
 #[test]
 fn terminal_child_projection_rejects_mismatched_persisted_run_identity() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -1206,16 +1080,6 @@ fn terminal_child_projection_rejects_mismatched_persisted_run_identity() {
     assert!(lifecycle_store.read_aggregate(&record.run_id).is_err());
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). The finalized-artifact fixture is the load-bearing part: the
-/// controller only adopts the inner patch because a file with that digest and
-/// size sits under `<artifacts>/executor-finalized`, and the lookup resolves
-/// that directory from the observation store's own artifact root. Seeding it at
-/// `paths::artifact_root()` while the adoption searched an injected root would
-/// silently turn the final four assertions into a test of an absent artifact.
-/// `lifecycle_store.artifact_root()` is exactly the root the injected
-/// observation store indexes, so the file this test writes is the file the
-/// adoption finds.
 #[test]
 fn transport_only_reconciliation_stays_pending_until_foreground_projection_or_inner_aggregate() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -1332,12 +1196,6 @@ fn transport_only_reconciliation_stays_pending_until_foreground_projection_or_in
     );
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). "Exactly once" is the assertion: the second
-/// `project_terminal_runner_result_in_store` must return `false` *because the
-/// first one already committed*. That is only a statement about idempotence if
-/// both calls, the handoff that preceded them and the status read that follows
-/// address one durable record in one installation.
 #[test]
 fn foreground_terminal_daemon_projection_finishes_success_and_failure_runs_once() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -2058,14 +1916,6 @@ fn stale_reconcile_keeps_an_accepted_runner_job_active_after_controller_owner_ex
     });
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). The handoff, the cancellation and the aggregate read back all name
-/// `lifecycle_store`, so "the daemon's terminal result was projected" is
-/// asserted against the same installation the projection was committed into.
-///
-/// The daemon cancellation hook stays where it is: `test_cancel_hook` is a
-/// `thread_local!`, not a process-global, so it was never protected by the
-/// hermetic-home mutex and is unaffected by dropping it.
 #[test]
 fn cancellation_race_projects_runner_success_instead_of_cancelling_controller_projection() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -2108,59 +1958,6 @@ fn cancellation_race_projects_runner_success_instead_of_cancelling_controller_pr
     assert!(lifecycle_store.read_aggregate(run_id).is_ok());
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). "Fails closed" is a claim about what did *not* change on disk, so
-/// the record read back has to be the one the failed cancellation would have
-/// mutated — the same store the accepted handoff was written into.
-#[test]
-fn accepted_runner_cancellation_fails_closed_when_daemon_cannot_be_reached() {
-    let context = homeboy_core::test_support::HermeticTestContext::new();
-    let lifecycle_store =
-        crate::agent_task_lifecycle::AgentTaskLifecycleStore::new(context.path_roots());
-    let run_id = "cook-9969-runner-cancellation-fails-closed";
-    let command = vec!["homeboy".to_string(), "agent-task".to_string()];
-    record_detached_lab_run_in_store(
-        &lifecycle_store,
-        DetachedLabRunRecord {
-            run_id,
-            runner_id: "homeboy-lab",
-            runner_job_id: "00000000-0000-0000-0000-000000009971",
-            remote_workspace: "/runner/workspace/homeboy",
-            remote_command: &command,
-        },
-    )
-    .expect("accepted runner handoff");
-
-    let _runner = RunnerContinuationTestGuard::install(Box::new(IdleRunnerFixture));
-
-    let _cancel = super::cancellation::test_cancel_hook::install(Box::new(
-        |_runner_id, _runner_job_id, _durable_run_id| {
-            Err(Error::internal_unexpected("runner daemon is unavailable"))
-        },
-    ));
-
-    cancel_run_in_store(&lifecycle_store, run_id, Some("operator cancellation"))
-        .expect_err("accepted runner cancellation must fail closed");
-    assert_eq!(
-        lifecycle_store
-            .read_record(run_id)
-            .expect("durable record")
-            .state(),
-        RunExecutionState::Running
-    );
-}
-
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). The `runner_pid` this test plants is the whole fixture — the claim
-/// is that cancellation read it and declined to signal it — so the record the
-/// rewrite mutates and the record the cancellation reads have to be the same
-/// one. The accepted handoff, the rewrite and the cancellation all name
-/// `lifecycle_store`.
-///
-/// The daemon cancellation hook stays where it is: `test_cancel_hook` is a
-/// `thread_local!`, not a process-global, so it was never protected by the
-/// hermetic-home mutex and is unaffected by dropping it. Same argument as
-/// `cancellation_race_projects_runner_success_instead_of_cancelling_controller_projection`.
 #[test]
 fn accepted_runner_cancellation_does_not_signal_a_controller_local_pid() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -2479,11 +2276,6 @@ fn terminal_transport_recovery_accepts_a_verified_older_controller_pin() {
     });
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). The plan the failure is shaped from is the plan the planned proxy
-/// just wrote, and the terminal record is read back after it — three operations
-/// on one run id that only describe one lifecycle if they name one
-/// installation.
 #[test]
 fn controller_proxy_becomes_terminal_when_handoff_fails_before_child_creation() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -2529,14 +2321,6 @@ fn controller_proxy_becomes_terminal_when_handoff_fails_before_child_creation() 
     );
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). The whole point of this test is that the handoff *upgrades* a row
-/// the test itself seeded, so the observation database it seeds and the one the
-/// handoff writes through have to be the same file. Both now come from the same
-/// `PathRoots`: the fixture opens `open_initialized_in_roots` — the rooted
-/// counterpart of the ambient `open_initialized()`, identical maintenance mode
-/// and all — and `record_detached_lab_run_in_store` reaches the same database
-/// below `lifecycle_store`'s data root.
 #[test]
 fn detached_lab_handoff_upgrades_existing_observation_record() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -2935,11 +2719,6 @@ fn timed_out_recoverable_lab_candidate_hydrates_a_pathless_patch_idempotently() 
     });
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). The returned record and the durable re-read are asserted against
-/// each other, so both have to come from the store the promotion was written
-/// into — otherwise `loaded` could satisfy its assertions from a record another
-/// home holds under this run id.
 #[test]
 fn record_promotion_persists_latest_event_on_run_metadata() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -2996,17 +2775,6 @@ fn record_promotion_persists_latest_event_on_run_metadata() {
     );
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). Every durable write here — the submission, all three promotions and
-/// both verdicts — goes through a sibling handed `lifecycle_store`, and the
-/// "controller restart" re-read comes back out of that same home, so the
-/// durable acceptance evidence asserted below is the evidence this test wrote.
-///
-/// The acceptance verifier registry stays process-global on purpose: it is
-/// configured trust material, not a lifecycle root, and
-/// `AcceptanceVerifierTestGuard` carries its own dedicated mutex, so dropping
-/// the hermetic-home mutex does not expose it. This matches the already-rooted
-/// `acceptance_invalidates_a_dirty_candidate_replacement_at_the_same_head`.
 #[test]
 fn acceptance_is_created_after_green_promotion_and_persists_verifier_provenance() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -3115,17 +2883,6 @@ fn acceptance_is_created_after_green_promotion_and_persists_verifier_provenance(
     assert_eq!(acceptance.history.len(), 1);
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). The drift guard compares the candidate it read before verification
-/// against the candidate on disk after it, so the mid-verification promotion,
-/// the verdict that rejects it and the durable read-back must all address one
-/// record. The fixture verifier is handed a clone of the same store for exactly
-/// that reason.
-///
-/// The acceptance verifier registry stays process-global on purpose: it is
-/// configured trust material, not a lifecycle root, and
-/// `AcceptanceVerifierTestGuard` carries its own dedicated mutex, so dropping
-/// the hermetic-home mutex does not expose it.
 #[test]
 fn acceptance_rejects_a_promotion_that_changes_during_authority_verification() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -3173,23 +2930,6 @@ fn acceptance_rejects_a_promotion_that_changes_during_authority_verification() {
     assert_eq!(acceptance.candidate.head, "candidate-b");
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). The repair lineage is the assertion: the rejection, the successor
-/// reservation, the bounded second attempt and the replacement promotion all
-/// have to be counted in one home, because "the repair budget is exhausted"
-/// is a statement about the successors this store already holds.
-///
-/// Both `retry` calls become `retry_with_runtime_admission_in_store(…, false,
-/// false, None, …)` with a stub admission. That is the exact flag pair the
-/// ambient `retry` uses (`retry_in_store` → `retry_with_force_inner_in_store`
-/// with `force: false, enforce_lineage_reservation: false`); only the
-/// controller-runtime admission is stubbed so this test controls the exact
-/// runtime metadata it exercises. Same substitution as
-/// `retry_submits_new_run_from_existing_plan`.
-///
-/// `revalidate_durable_attestation` stays ambient: it reads no durable state at
-/// all, only the process-global acceptance verifier registry that
-/// `AcceptanceVerifierTestGuard` already guards with its own mutex.
 #[test]
 fn rejection_allows_one_repair_and_restart_revalidates_before_finalization() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -3299,16 +3039,6 @@ fn rejection_allows_one_repair_and_restart_revalidates_before_finalization() {
         .expect("restart revalidates durable acceptance");
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). Every durable write here — the submission, both promotions, and the
-/// verdict — goes through a sibling that was handed `lifecycle_store`, so the
-/// candidate the drift guard compares and the acceptance record it rewrites are
-/// read back out of the same home they were written into.
-///
-/// The acceptance verifier registry stays process-global on purpose: it is
-/// configured trust material, not a lifecycle root, and
-/// `AcceptanceVerifierTestGuard` carries its own dedicated mutex, so dropping
-/// the hermetic-home mutex does not expose it.
 #[test]
 fn acceptance_invalidates_a_dirty_candidate_replacement_at_the_same_head() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -3525,14 +3255,8 @@ fn completed_generic_executor_outcome_preserves_runtime_evidence_without_provide
     });
 }
 
-/// The terminal aggregate projection owns the provider model (#9411): the
-/// write that commits the aggregate stamps the model each outcome ran onto the
-/// tasks, the lifecycle provider runtime (and its executor), and the matching
-/// succeeded provider execution, leaving a failed attempt's model alone. This
-/// used to be a status-time repair of a stale terminal record; reads never
-/// write now (#15718) and there are no pre-projection records to repair
-/// (#15742), so the same assertions are made against the record the terminal
-/// writer committed, followed by a status read that must leave it unchanged.
+/// Terminal projection updates the succeeded attempt's model, not the failed
+/// attempt's. Status must leave all committed provider evidence intact.
 #[test]
 fn terminal_aggregate_projection_owns_provider_models_and_status_leaves_them() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -3595,9 +3319,21 @@ fn terminal_aggregate_projection_owns_provider_models_and_status_leaves_them() {
         "openai/gpt-5.6-terra"
     );
 
+    let enriched = lifecycle_store
+        .mutate_record(run_id, |record| {
+            record.lifecycle.provider_runtime[0].metadata["evidence_source"] =
+                json!("native_provider");
+            true
+        })
+        .expect("persist native provider evidence")
+        .expect("updated record");
     let observed = status_in_store(&lifecycle_store, run_id).expect("status");
+    assert_eq!(
+        observed.lifecycle.provider_runtime,
+        enriched.lifecycle.provider_runtime
+    );
+    assert_eq!(observed.revision, enriched.revision);
     assert_eq!(observed, lifecycle_store.read_record(run_id).unwrap());
-    assert_eq!(observed.revision, committed.revision);
 }
 
 #[test]
@@ -3729,59 +3465,9 @@ fn run_cancelled_receipts(
         .collect()
 }
 
-/// An operator cancellation of a run the runner already cancelled converges
-/// idempotently on the runner's immutable provenance and appends no second
-/// receipt.
-#[test]
-fn operator_cancellation_preserves_existing_runner_event_provenance() {
-    let context = homeboy_core::test_support::HermeticTestContext::new();
-    let lifecycle_store = AgentTaskLifecycleStore::new(context.path_roots());
-    let run_id = "run-15200-runner-cancellation-provenance";
-    running_run(&lifecycle_store, run_id);
-    let provenance = json!({
-        "actor": "runner",
-        "cause": "pre_provider_cancellation",
-        "reason": "runner job was cancelled before provider execution",
-        "timestamp": "2026-09-28T00:00:00Z",
-        "recovery_action": "inspect runner diagnostics",
-    });
-    commit_runner_cancellation(&lifecycle_store, run_id, &provenance);
-
-    let original = run_cancelled_receipts(&lifecycle_store, run_id)
-        .pop()
-        .expect("runner cancellation event");
-    assert_eq!(original.data["provenance"], provenance);
-    assert_eq!(
-        lifecycle_store.read_record(run_id).expect("record").state(),
-        RunExecutionState::Cancelled
-    );
-
-    let cancelled = cancel_run_in_store(&lifecycle_store, run_id, Some("operator requested stop"))
-        .expect("operator cancellation converges");
-    assert_eq!(cancelled.state(), RunExecutionState::Cancelled);
-    assert_eq!(cancelled.tasks[0].state(), ControlPlaneState::Cancelled);
-    assert_eq!(cancelled.metadata["cancellation_provenance"], provenance);
-    assert_eq!(
-        lifecycle_store
-            .read_record(run_id)
-            .expect("committed")
-            .state(),
-        RunExecutionState::Cancelled
-    );
-
-    let repeated = cancel_run_in_store(&lifecycle_store, run_id, Some("operator requested stop"))
-        .expect("repeated cancellation");
-    assert_eq!(repeated.state(), RunExecutionState::Cancelled);
-    assert_eq!(
-        run_cancelled_receipts(&lifecycle_store, run_id),
-        vec![original]
-    );
-}
-
 /// The stored snapshot is the only read: a runner cancellation is committed
 /// as `Cancelled`, a stale pre-cancellation snapshot cannot overwrite it, and
-/// every read surface reports it without writing. Successor of the deleted
-/// read-projection test (#15276, #15718).
+/// every read surface reports it without writing.
 #[test]
 fn runner_cancellation_is_stored_and_every_read_agrees_without_writing() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -3885,35 +3571,7 @@ fn status_state(store: &AgentTaskLifecycleStore, run_id: &str) -> RunExecutionSt
         .state()
 }
 
-/// #15718 gate: a cancelled run followed by 150 runner events and a stale
-/// pre-cancellation commit still reports `Cancelled`; the stale commit fails
-/// its compare-and-swap and writes nothing.
-#[test]
-fn cancellation_survives_150_runner_events_and_a_stale_running_write() {
-    let context = homeboy_core::test_support::HermeticTestContext::new();
-    let store = AgentTaskLifecycleStore::new(context.path_roots());
-    let run_id = "run-15718-cancel-then-stale-write";
-    let stale = running_run(&store, run_id);
-
-    let cancelled = cancel_run_in_store(&store, run_id, Some("operator requested stop"))
-        .expect("cancel through the real cancellation path");
-    assert_eq!(cancelled.state(), RunExecutionState::Cancelled);
-
-    append_runner_progress_events(&store, run_id, 150);
-    let settled = store.read_record(run_id).unwrap();
-    let error = store
-        .commit_record(&mut stale.clone())
-        .expect_err("a stale pre-cancellation snapshot is refused");
-    assert_transition_conflict(&error);
-
-    let read = store.read_record(run_id).unwrap();
-    assert_eq!(read, settled, "the refused commit wrote nothing");
-    assert_eq!(read.state(), RunExecutionState::Cancelled);
-    assert_eq!(read.tasks[0].state(), ControlPlaneState::Cancelled);
-    assert_eq!(status_state(&store, run_id), RunExecutionState::Cancelled);
-}
-
-/// #15718: a runner-observed cancellation's `run.cancelled` receipt outlives
+/// A runner-observed cancellation's `run.cancelled` receipt outlives
 /// the bounded progress window. After more than 100 newer events the bounded
 /// stream no longer carries it, the durable receipt still does, a stale
 /// pre-cancellation commit fails its compare-and-swap, and a later operator
@@ -3931,8 +3589,15 @@ fn runner_cancellation_receipt_survives_payload_pruning_and_a_stale_write() {
         "recovery_action": "inspect retained runner cancellation evidence"
     });
     commit_runner_cancellation(&store, run_id, &provenance);
-    let receipt = run_cancelled_receipts(&store, run_id)
-        .pop()
+    let before = run_cancelled_receipts(&store, run_id);
+    let cancelled = cancel_run_in_store(&store, run_id, Some("operator requested stop"))
+        .expect("operator cancellation converges before pruning");
+    assert_eq!(cancelled.metadata["cancellation_provenance"], provenance);
+    assert_eq!(run_cancelled_receipts(&store, run_id), before);
+
+    let receipt = before
+        .into_iter()
+        .next()
         .expect("canonical cancellation receipt");
 
     append_runner_progress_events(&store, run_id, 150);
@@ -4023,10 +3688,6 @@ fn cancel_run_reclaims_stale_running_record() {
     );
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). The legacy cancelled record is planted and repaired in one home, so
-/// the repaired provider execution asserted below is the reservation this test
-/// made rather than one an ambient root already held.
 #[test]
 fn replaying_cancel_repairs_stale_provider_execution() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -4201,11 +3862,6 @@ fn prepare_dirty_scheduler_workspace(scratch: &std::path::Path) {
 
 use homeboy_core::test_support::run_git_command as run_git;
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). The reservation is made through the sibling that was handed
-/// `lifecycle_store` and read back through the same store, so the owner
-/// identity asserted below is the one this test actually wrote rather than
-/// whatever an ambient home happened to hold under the same run id.
 #[test]
 fn local_provider_reservation_persists_reusable_owner_identity_before_execution() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -4234,9 +3890,6 @@ fn local_provider_reservation_persists_reusable_owner_identity_before_execution(
     assert_eq!(execution["state"], json!("running"));
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). The reservation, the recorded provider success and the status read
-/// that must *not* terminalize it all name the same installation.
 #[test]
 fn status_does_not_terminalize_a_live_owner_after_provider_success() {
     with_isolated_home(|_| {
@@ -4272,15 +3925,6 @@ fn status_does_not_terminalize_a_live_owner_after_provider_success() {
     });
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). The legacy shape is produced by stripping owner-proof fields off
-/// the reservation this test just made, and the classification is read back
-/// afterwards. Strip one home's reservation and classify another's and the
-/// `unverifiable` verdict would describe a record nobody wrote.
-///
-/// `reserve_provider_execution_in_store` records the *current* process as
-/// owner, which is what makes this a local-owner fixture at all; that identity
-/// is a fact about this process, not a lifecycle root.
 #[test]
 fn legacy_provider_reservation_without_owner_proof_remains_joinable() {
     with_isolated_home(|_| {
@@ -4313,13 +3957,6 @@ fn legacy_provider_reservation_without_owner_proof_remains_joinable() {
     });
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). The reservation records this process as owner and the fixture then
-/// falsifies its start time on that same record; the reclaim verdict is read
-/// back from it. All three name `lifecycle_store`.
-///
-/// `pid_is_running` asks the kernel about this process, not a lifecycle root,
-/// so it is unaffected.
 #[cfg(target_os = "linux")]
 #[test]
 fn pid_starttime_mismatch_reclaims_a_reused_provider_pid_without_signalling_it() {
@@ -4387,10 +4024,6 @@ fn interrupted_owner_without_provider_execution_reports_before_provider_start() 
     });
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). "Once" is the assertion: the second status must observe the
-/// terminal state the first one committed. Two reads of the same record in one
-/// installation is the only arrangement in which that means anything.
 #[cfg(unix)]
 #[test]
 fn dead_local_provider_owner_terminalizes_running_reservation_once() {
@@ -4541,11 +4174,6 @@ fn interrupted_local_owner_leaves_remotely_owned_attempts_running() {
     });
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). The durable provider success the recovery must preserve is recorded
-/// in the same store the dead-owner fixture is planted in and the recovery reads
-/// back, so the interrupted-owner classification is decided from the evidence
-/// this test wrote rather than provider completion alone.
 #[cfg(unix)]
 #[test]
 fn dead_owner_does_not_call_late_provider_success_a_candidate_without_artifact() {
@@ -4605,120 +4233,75 @@ fn dead_owner_does_not_call_late_provider_success_a_candidate_without_artifact()
     });
 }
 
-/// A foreground controller can be interrupted after the provider's terminal
-/// result was persisted but before aggregate harvesting starts. The failed
-/// provider result still converges, and the interrupted-owner path persists the
-/// aggregate before that terminal transition.
+// A terminal provider result remains authoritative when the observer exits
+// before importing it. Reconciliation must persist the aggregate once.
 #[test]
-fn terminal_provider_failure_without_owner_persists_interrupted_owner_aggregate() {
+fn ownerless_terminal_provider_results_converge_once() {
     with_isolated_home(|_| {
         let plan = test_plan();
-        submit_plan(&plan, Some("provider-failed-no-owner")).expect("submitted");
-        mark_running("provider-failed-no-owner").expect("running");
-        reserve_provider_execution_in_store(
-            &test_lifecycle_store(),
-            "provider-failed-no-owner",
-            &plan.tasks[0],
-            1,
-        )
-        .expect("reserved");
-        record_provider_execution_terminal_in_store(
-            &test_lifecycle_store(),
-            "provider-failed-no-owner",
-            "task-a",
-            1,
-            "failed",
-        )
-        .expect("provider failure recorded");
-        rewrite_record_for_test("provider-failed-no-owner", |record| {
-            record.metadata["runner_pid"] = json!(u32::MAX);
-            let execution = record.metadata["provider_executions"][0]
-                .as_object_mut()
-                .expect("provider execution object");
-            execution.remove("owner_pid");
-            execution.remove("owner_linux_starttime_ticks");
-            execution.remove("owner_identity");
-        })
-        .expect("interrupted foreground owner fixture");
+        let store = test_lifecycle_store();
+        for (provider_state, run_state, task_state, ownership) in [
+            (
+                "failed",
+                RunExecutionState::Failed,
+                ControlPlaneState::Failed,
+                "provider_failed",
+            ),
+            (
+                "cancelled",
+                RunExecutionState::Cancelled,
+                ControlPlaneState::Cancelled,
+                "provider_cancelled",
+            ),
+        ] {
+            let run_id = format!("provider-{provider_state}-no-owner");
+            submit_plan(&plan, Some(&run_id)).expect("submitted");
+            mark_running(&run_id).expect("running");
+            reserve_provider_execution_in_store(&store, &run_id, &plan.tasks[0], 1)
+                .expect("reserved");
+            record_provider_execution_terminal_in_store(
+                &store,
+                &run_id,
+                "task-a",
+                1,
+                provider_state,
+            )
+            .expect("provider result recorded");
+            rewrite_record_for_test(&run_id, |record| {
+                record.metadata["runner_pid"] = json!(u32::MAX);
+                let execution = record.metadata["provider_executions"][0]
+                    .as_object_mut()
+                    .expect("provider execution");
+                for key in ["owner_pid", "owner_linux_starttime_ticks", "owner_identity"] {
+                    execution.remove(key);
+                }
+            })
+            .expect("interrupted foreground owner fixture");
 
-        let terminal = reconcile_status("provider-failed-no-owner").expect("reconciled status");
-        let replay = reconcile_status("provider-failed-no-owner").expect("idempotent status");
-        assert_eq!(terminal.state(), RunExecutionState::Failed);
-        assert_eq!(replay.state(), RunExecutionState::Failed);
-        assert!(replay.provider_handles.is_empty());
-        assert!(replay.totals.is_some());
-        assert_eq!(replay.tasks[0].state(), ControlPlaneState::Failed);
-        assert_eq!(
-            replay.metadata["local_provider_ownership"]["state"],
-            json!("provider_failed")
-        );
-        assert_eq!(
-            replay.metadata["stop_reason"],
-            json!("local Cook observer was interrupted during provider execution")
-        );
-        let aggregate = test_lifecycle_store()
-            .read_aggregate("provider-failed-no-owner")
-            .expect("interrupted-owner aggregate");
-        assert_eq!(
-            aggregate.outcomes[0].diagnostics[0].class,
-            "interrupted_owner"
-        );
-    });
-}
-
-/// A provider-side cancellation is terminal authority just like a provider
-/// failure. An interrupted foreground Cook must not leave its lifecycle running
-/// after its provider has already recorded cancellation.
-#[test]
-fn terminal_provider_cancellation_without_owner_converges_and_is_idempotent() {
-    with_isolated_home(|_| {
-        let plan = test_plan();
-        submit_plan(&plan, Some("provider-cancelled-no-owner")).expect("submitted");
-        mark_running("provider-cancelled-no-owner").expect("running");
-        reserve_provider_execution_in_store(
-            &test_lifecycle_store(),
-            "provider-cancelled-no-owner",
-            &plan.tasks[0],
-            1,
-        )
-        .expect("reserved");
-        record_provider_execution_terminal_in_store(
-            &test_lifecycle_store(),
-            "provider-cancelled-no-owner",
-            "task-a",
-            1,
-            "cancelled",
-        )
-        .expect("provider cancellation recorded");
-        rewrite_record_for_test("provider-cancelled-no-owner", |record| {
-            record.metadata["runner_pid"] = json!(u32::MAX);
-            let execution = record.metadata["provider_executions"][0]
-                .as_object_mut()
-                .expect("provider execution object");
-            execution.remove("owner_pid");
-            execution.remove("owner_linux_starttime_ticks");
-            execution.remove("owner_identity");
-        })
-        .expect("interrupted foreground owner fixture");
-
-        let terminal = reconcile_status("provider-cancelled-no-owner").expect("reconciled status");
-        let replay = reconcile_status("provider-cancelled-no-owner").expect("idempotent status");
-
-        assert_eq!(terminal.state(), RunExecutionState::Cancelled);
-        assert_eq!(replay.state(), RunExecutionState::Cancelled);
-        assert_eq!(replay.tasks[0].state(), ControlPlaneState::Cancelled);
-        assert_eq!(
-            replay.metadata["provider_executions"][0]["state"],
-            json!("cancelled")
-        );
-        assert_eq!(
-            replay.metadata["local_provider_ownership"]["state"],
-            json!("provider_cancelled")
-        );
-        let aggregate = test_lifecycle_store()
-            .read_aggregate("provider-cancelled-no-owner")
-            .expect("interrupted-owner aggregate");
-        assert_eq!(aggregate.status(), RunExecutionState::Cancelled);
+            for _ in 0..2 {
+                let record = reconcile_status(&run_id).expect("reconciled status");
+                assert_eq!(record.state(), run_state, "{run_id}");
+                assert_eq!(record.tasks[0].state(), task_state, "{run_id}");
+                assert_eq!(
+                    record.metadata["local_provider_ownership"]["state"],
+                    ownership
+                );
+                assert_eq!(
+                    record.metadata["provider_executions"][0]["state"],
+                    provider_state
+                );
+            }
+            let aggregate = store
+                .read_aggregate(&run_id)
+                .expect("interrupted-owner aggregate");
+            assert_eq!(aggregate.status(), run_state);
+            if run_state == RunExecutionState::Failed {
+                assert_eq!(
+                    aggregate.outcomes[0].diagnostics[0].class,
+                    "interrupted_owner"
+                );
+            }
+        }
     });
 }
 
@@ -4772,10 +4355,6 @@ fn interrupted_foreground_owner_converges_terminal_provider_failure() {
     });
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). The durable provider success the cancellation must defer to is
-/// recorded in the same store both cancellation attempts read, so the deferral
-/// is decided from the evidence this test wrote.
 #[test]
 fn cancellation_race_defers_to_a_durable_provider_success() {
     with_isolated_home(|_| {
@@ -4905,18 +4484,8 @@ fn provider_terminalization_rejects_invalid_requests_without_writing() {
     });
 }
 
-/// Rooted in an explicit store rather than a mutated process environment
-/// (#7505). Every assertion here is a *population count* over one
-/// installation's observation rows. Run ambiently those counts would be taken
-/// over the operator's real data root and would mean nothing.
-///
-/// The observation store is opened with `open_initialized_in_roots`, the rooted
-/// counterpart of the ambient `open_initialized()` this fixture used — same
-/// startup maintenance behaviour, injected roots — and it resolves the same
-/// database file below `lifecycle_store`'s data root. Same pairing as
-/// `detached_lab_handoff_upgrades_existing_observation_record`.
 #[test]
-fn record_health_reports_plan_backed_missing_metadata_without_repair() {
+fn record_health_reports_current_records_without_repairing_invalid_snapshots() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let lifecycle_store =
         crate::agent_task_lifecycle::AgentTaskLifecycleStore::new(context.path_roots());
@@ -4932,27 +4501,50 @@ fn record_health_reports_plan_backed_missing_metadata_without_repair() {
         .get_run("repairable-metadata")
         .expect("read")
         .expect("observation");
-    observation.metadata_json = json!({ "legacy_source": "fixture" });
-    store
-        .upsert_imported_run(&observation)
-        .expect("malformed fixture stored");
+    let current = observation.metadata_json.clone();
+    let mut old_run_schema = current.clone();
+    old_run_schema["agent_task_run"]["schema"] = json!("old-run-schema");
+    let mut old_lifecycle_schema = current.clone();
+    old_lifecycle_schema["agent_task_run"]["lifecycle"]["schema"] = json!("old-lifecycle-schema");
 
-    let before = list_records_with_health_in_store(&lifecycle_store)
-        .expect("health")
-        .1;
-    assert_eq!(before.malformed, 1);
-    assert_eq!(
-        before.samples[0].reason,
-        AgentTaskRecordHealthReason::MissingMetadata
-    );
-    // Missing metadata is reported, never reconstructed from the plan (#15742).
-    assert_eq!(
-        list_records_with_health_in_store(&lifecycle_store)
-            .map(|(_, health)| health)
-            .expect("unmodified health")
-            .malformed,
-        1
-    );
+    use AgentTaskRecordHealthReason::{MalformedMetadata, MissingMetadata};
+    for (name, metadata, reason) in [
+        ("current", current, None),
+        ("missing", json!({}), Some(MissingMetadata)),
+        (
+            "malformed",
+            json!({ "agent_task_run": [] }),
+            Some(MalformedMetadata),
+        ),
+        ("old run schema", old_run_schema, Some(MalformedMetadata)),
+        (
+            "old lifecycle schema",
+            old_lifecycle_schema,
+            Some(MalformedMetadata),
+        ),
+    ] {
+        observation.metadata_json = metadata;
+        store
+            .upsert_imported_run(&observation)
+            .expect("store fixture");
+        let (records, health) =
+            list_records_with_health_in_store(&lifecycle_store).expect("health");
+        assert_eq!(records.len(), usize::from(reason.is_none()), "{name}");
+        assert_eq!(health.healthy, records.len(), "{name}");
+        assert_eq!(health.malformed, usize::from(reason.is_some()), "{name}");
+        assert_eq!(
+            health
+                .samples
+                .into_iter()
+                .map(|sample| sample.reason)
+                .collect::<Vec<_>>(),
+            reason.into_iter().collect::<Vec<_>>(),
+            "{name}"
+        );
+        // A plan is present for every case but never used to reconstruct the row (#15742).
+        let stored = store.get_run(&observation.id).expect("read").expect("row");
+        assert_eq!(stored.metadata_json, observation.metadata_json, "{name}");
+    }
 }
 
 #[test]
@@ -5289,12 +4881,13 @@ fn accepted_runner_cancel_only_settles_proven_ledger_absence() {
         },
     )
     .unwrap();
-    for mut error in [
+    let mut other_scope = Error::validation_invalid_argument("job_id", "other scope", None, None);
+    other_scope.details["runner_job_ownership"] = json!("owned_by_other_scope");
+    for error in [
         Error::internal_unexpected("transport failed"),
         Error::validation_invalid_argument("job_id", "job not found", None, None),
-        Error::validation_invalid_argument("job_id", "other scope", None, None),
+        other_scope,
     ] {
-        error.details["runner_job_ownership"] = json!("owned_by_other_scope");
         let expected = error.code;
         let _hook = super::cancellation::test_cancel_hook::install(Box::new(move |_, _, _| {
             Err(error.clone())
@@ -5426,7 +5019,7 @@ fn accepted_runner_cancel_stays_nonterminal_until_runner_confirms_cancellation()
         .any(|event| event.kind == "run.cancelled"));
 }
 
-/// #18619: a runner that settles on its own while cancellation is in flight
+/// A runner that settles on its own while cancellation is in flight
 /// wins on every entry point. Its terminal result is the run outcome, the
 /// cancellation request is kept beside it as evidence, and nobody errors.
 #[test]

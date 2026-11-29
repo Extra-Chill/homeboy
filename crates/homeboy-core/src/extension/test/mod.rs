@@ -501,10 +501,19 @@ fn rust_cargo_changed_test_env(component: &Component, files: &[String]) -> Vec<(
             continue;
         };
 
-        if routing_file.starts_with("src/") && !is_test_only_rust_path(&routing_file) {
+        let test_support = is_rust_test_support_source(&routing_file);
+        if test_support
+            || (routing_file.starts_with("src/") && !is_test_only_rust_path(&routing_file))
+        {
             let graph = metadata.get_or_insert_with(|| workspace_cargo_metadata(component));
             let targets = graph.as_ref().and_then(|graph| {
-                let packages = workspace_reverse_dependencies(graph, &package)?;
+                let packages = if test_support {
+                    // Shared fixtures may be used by any test in the crate;
+                    // filtering to the fixture module would match none.
+                    BTreeSet::from([package])
+                } else {
+                    workspace_reverse_dependencies(graph, &package)?
+                };
                 Some(workspace_test_targets(
                     graph,
                     &packages,
@@ -520,7 +529,7 @@ fn rust_cargo_changed_test_env(component: &Component, files: &[String]) -> Vec<(
                 }
             } else {
                 fallback_message = Some(
-                    "Could not resolve workspace reverse dependencies; running the full test command."
+                    "Could not resolve affected Cargo test targets; running the full test command."
                         .to_string(),
                 );
             }
@@ -734,6 +743,14 @@ fn is_test_only_rust_path(path: &str) -> bool {
             || part.ends_with("_test.rs")
             || part.ends_with("_tests.rs")
     })
+}
+
+fn is_rust_test_support_source(package_relative_path: &str) -> bool {
+    package_relative_path.starts_with("src/")
+        && package_relative_path
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name == "test_support.rs" || name.ends_with("_test_support.rs"))
 }
 
 fn workspace_cargo_metadata(component: &Component) -> Option<serde_json::Value> {
@@ -1463,7 +1480,8 @@ pub fn resolve_drift_options(
 /// Compute which test files are impacted by changes since a git ref.
 ///
 /// Combines two sources: (1) changed files that are test paths, and
-/// (2) test files flagged by drift detection as needing re-runs.
+/// (2) test files flagged by drift detection as needing re-runs. Also
+/// includes changed inline tests and Rust support files that Cargo can route.
 /// This is the single source of truth — used by test scope, refactor
 /// planning, and verification smoke tests.
 pub fn compute_changed_test_files(
@@ -1515,11 +1533,8 @@ fn component_relative_changed_files(component: &Component, files: &[String]) -> 
 /// Return the subset of `changed_files` that are production or test source per
 /// the component's drift source/test patterns.
 ///
-/// This is the "should have selected a test" signal: if any such file changed
-/// but the computed test scope is empty, the changed-scope gate is producing a
-/// false green (source changed, zero tests run). Documentation, config, and
-/// other non-source changes are excluded so a legitimate no-test scope is not
-/// forced to fail. (#8340)
+/// If any such file changed but the computed scope is empty, run the full
+/// suite rather than treating missing mappings as a no-test change.
 pub fn source_relevant_changed_files(opts: &DriftOptions, changed_files: &[String]) -> Vec<String> {
     changed_files
         .iter()
@@ -1546,8 +1561,25 @@ fn compute_changed_test_files_with_drift_options(
         selected.insert(drifted.test_file.clone());
     }
 
-    for file in inline_test_sources(opts, changed_files) {
-        selected.insert(file);
+    selected.extend(inline_test_sources(opts, changed_files));
+    // Cargo routing can select the owning crate even when drift finds no
+    // symbol references and the changed fixture declares no tests of its own.
+    let rust_support_files = changed_files.iter().filter(|file| {
+        file.ends_with("test_support.rs")
+            && cargo_relative_test_path(component, file)
+                .is_some_and(|path| is_rust_test_support_source(&path))
+    });
+    let mut rust_support_files = rust_support_files.peekable();
+    if rust_support_files.peek().is_some()
+        && resolve_test_command(component)
+            .and_then(|context| test_changed_file_routing(&context.extension_id))
+            .is_ok_and(|routing| {
+                routing.is_some_and(|routing| {
+                    routing.strategy == TestChangedFileRoutingStrategy::RustCargo
+                })
+            })
+    {
+        selected.extend(rust_support_files.cloned());
     }
 
     Ok(selected.into_iter().collect())
@@ -1589,17 +1621,16 @@ pub fn compute_changed_test_scope_for_files(
     let source_changes_without_tests = if selected_files.is_empty() {
         // A relocation refactor (symbol moved between files, unchanged name and
         // behavior) is coverage-neutral: it introduces no new untested surface,
-        // so it must not force the changed-scope gate to fail closed. Exclude
-        // files whose entire source change is a pure cross-file relocation
-        // before flagging the rest as false-green. (#8927)
+        // so it must not trigger the full-suite fallback. Exclude files whose
+        // entire source change is a pure cross-file relocation. (#8927)
         let relocation_only = drift::relocation_only_source_files(&opts, &changed_files);
 
         // Guard against silently-disabled source relevance. If the component's
         // drift config resolves no source/test glob patterns (e.g. a language
         // extension that declares no file extensions), pattern-based relevance
-        // would pass every change as a false green. Warn loudly and fall back
-        // to a conservative docs/config heuristic so real source changes still
-        // fail closed. (#8927)
+        // could skip real source changes. Warn and use a conservative
+        // docs/config heuristic so unmapped source still runs the full suite.
+        // (#8927)
         let relevant: Vec<String> = if opts.has_usable_patterns() {
             source_relevant_changed_files(&opts, &changed_files)
         } else {
@@ -2517,10 +2548,58 @@ mod tests {
     }
 
     #[test]
+    fn rust_test_support_only_change_routes_to_owning_crate() {
+        homeboy_core::test_support::with_isolated_home(|home| {
+            let dir = TempDir::new().unwrap();
+            let root = dir.path();
+            let mut component = init_scope_repo(root);
+            let extension = home.path().join(".config/homeboy/extensions/scope-rust");
+            fs::create_dir_all(&extension).unwrap();
+            fs::write(
+                extension.join("scope-rust.json"),
+                r#"{"name":"Rust scope fixture","version":"1.0.0","test":{"extension_script":"test.sh","changed_file_routing":{"strategy":"rust_cargo"},"drift":{"source_dirs":["src"],"test_dirs":["tests"],"file_extensions":["rs"],"inline_tests":true}}}"#,
+            )
+            .unwrap();
+            fs::write(extension.join("test.sh"), "#!/bin/sh\n").unwrap();
+            component.extensions = Some(std::collections::HashMap::from([(
+                "scope-rust".into(),
+                Default::default(),
+            )]));
+
+            let support = "crates/homeboy-deploy/src/test_support.rs";
+            commit_changes(root, &[
+                ("Cargo.toml", "[package]\nname = 'scope-test'\nversion = '0.1.0'\n[workspace]\nmembers = ['crates/homeboy-deploy']\n"),
+                ("crates/homeboy-deploy/Cargo.toml", "[package]\nname = 'homeboy-deploy'\nversion = '0.1.0'\n"),
+                ("crates/homeboy-deploy/src/lib.rs", "#[cfg(test)] mod test_support;\n#[test] fn deploy() { assert!(test_support::fixture()); }\n"),
+                ("crates/homeboy-deploy/tests/integration.rs", "#[test] fn integration() {}\n"),
+                (support, "pub fn fixture() -> bool { true }\n"),
+            ]);
+            commit_changes(root, &[(support, "pub fn fixture() -> bool { 1 == 1 }\n")]);
+
+            let scope = compute_changed_test_scope(&component, "HEAD~1").unwrap();
+            assert_eq!(scope.selected_files, [support]);
+            assert!(scope.source_changes_without_tests.is_empty());
+            assert_union_candidates(
+                &rust_cargo_changed_test_env(&component, &scope.selected_files),
+                &[
+                    "homeboy-deploy::lib::homeboy_deploy::",
+                    "homeboy-deploy::test::integration::",
+                ],
+            );
+
+            fs::write(root.join("Cargo.toml"), "not valid Cargo metadata").unwrap();
+            let env = rust_cargo_changed_test_env(&component, &scope.selected_files);
+            assert!(env
+                .iter()
+                .any(|(key, value)| key == "HOMEBOY_TEST_SCOPE_KIND" && value == "full"));
+        });
+    }
+
+    #[test]
     fn zero_selection_flags_source_changes_but_not_docs_changes() {
         // #8340: a production source change that maps to no tests must record
-        // the impacted files so the gate can fail closed; a docs-only change
-        // legitimately selects zero tests and must not be flagged.
+        // the impacted files so the gate can run the full suite. A docs-only
+        // change legitimately selects zero tests and must not be flagged.
         for (rel, contents, flagged) in [
             ("src/lib.rs", "pub fn thing() {}\npub fn added() {}\n", true),
             ("README.md", "# scope-test\n\nmore docs\n", false),
@@ -2569,8 +2648,8 @@ mod tests {
     fn pure_relocation_does_not_flag_false_green() {
         // #8927: relocating a symbol between source files (unchanged name and
         // behavior) is coverage-neutral and must NOT be flagged as a source
-        // change without tests, so the changed-scope gate does not fail closed
-        // on refactor/extraction commits.
+        // change without tests, so the changed scope does not widen on
+        // refactor/extraction commits.
         let dir = TempDir::new().expect("temp dir");
         let root = dir.path();
         let component = init_scope_repo(root);

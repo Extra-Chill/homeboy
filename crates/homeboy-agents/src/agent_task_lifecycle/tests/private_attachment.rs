@@ -36,12 +36,13 @@ fn private_attachments_require_an_authoritative_safe_run_and_kind() {
 fn private_attachment_is_idempotent_and_conflicts_without_leaking_payload() {
     with_isolated_home(|_| {
         submit_attachment_run("attachment-replay");
-        let payload = json!({"nested": {"value": "first-secret-marker"}});
+        let payload = json!({"nested": {"value": "first-secret-marker", "version": 1}});
+        let reordered = json!({"nested": {"version": 1, "value": "first-secret-marker"}});
         let first = persist_private_run_attachment("attachment-replay", "recipe", &payload)
             .expect("persist");
         assert_eq!(
-            persist_private_run_attachment("attachment-replay", "recipe", &payload)
-                .expect("replay"),
+            persist_private_run_attachment("attachment-replay", "recipe", &reordered)
+                .expect("replay of the same payload with reordered keys"),
             first
         );
         let error = persist_private_run_attachment(
@@ -52,20 +53,6 @@ fn private_attachment_is_idempotent_and_conflicts_without_leaking_payload() {
         .expect_err("conflict");
         assert!(!error.message.contains("first-secret-marker"));
         assert!(!error.message.contains("second-secret-marker"));
-    });
-}
-
-#[test]
-fn private_attachment_canonicalizes_unordered_maps() {
-    with_isolated_home(|_| {
-        submit_attachment_run("attachment-canonical");
-        let first = json!({"z": [{"b": 2, "a": 1}], "a": {"d": 4, "c": 3}});
-        let reordered = json!({"a": {"c": 3, "d": 4}, "z": [{"a": 1, "b": 2}]});
-        let persisted = persist_private_run_attachment("attachment-canonical", "recipe", &first)
-            .expect("persist");
-        let replay = persist_private_run_attachment("attachment-canonical", "recipe", &reordered)
-            .expect("canonical replay");
-        assert_eq!(persisted.payload_digest, replay.payload_digest);
     });
 }
 

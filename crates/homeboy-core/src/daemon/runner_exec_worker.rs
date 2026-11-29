@@ -110,6 +110,7 @@ pub(super) struct RunnerExecWork {
     pub(super) accepted_handoff_id: Option<String>,
     pub(super) workspace_owner: Option<PendingOwnerRegistration>,
     pub(super) job_store: JobStore,
+    pub(super) telemetry: Option<homeboy_lab_contract::LabHostTelemetryRequest>,
     pub(super) baseline: Option<patch_capture::BaselineCapture>,
     pub(super) source_snapshot: Option<SourceSnapshot>,
     pub(super) path_materialization_plan: Option<PathMaterializationPlan>,
@@ -124,6 +125,7 @@ impl RunnerExecWork {
             accepted_handoff_id,
             workspace_owner,
             job_store,
+            telemetry,
             baseline,
             source_snapshot,
             path_materialization_plan,
@@ -224,7 +226,10 @@ impl RunnerExecWork {
         let stall_evidence = Arc::new(Mutex::new(None));
         let progress_job = job.clone();
         let progress_liveness = Arc::clone(&liveness);
-        let progress_sink = Arc::new(move |data| {
+        let progress_sink = Arc::new(move |mut data: serde_json::Value| {
+            if let Some(fields) = data.as_object_mut() {
+                fields.remove(homeboy_lab_contract::LAB_HOST_TELEMETRY_KEY);
+            }
             // Select a stall before accepting progress so a late wrapper
             // heartbeat cannot race a selected cancellation back to life.
             if !progress_liveness
@@ -240,7 +245,10 @@ impl RunnerExecWork {
         });
         let started_job = job.clone();
         let started_liveness = Arc::clone(&liveness);
+        let child_identity = Arc::new(Mutex::new(None));
+        let started_identity = Arc::clone(&child_identity);
         let child_started = Arc::new(move |identity: runner_exec_driver::RunnerChildIdentity| {
+            *started_identity.lock().expect("runner child identity lock") = Some(identity);
             // The execution owner captured this identity before the
             // root could be reaped. Re-probing `/proc` here raced the
             // Linux supervisor reaping a short-lived command.
@@ -317,6 +325,9 @@ impl RunnerExecWork {
         let mut timer = homeboy_engine_primitives::phase_timing::PhaseTimer::with_version(env!(
             "CARGO_PKG_VERSION"
         ));
+        let telemetry = telemetry.map(|request| {
+            super::runner_exec_telemetry::Capture::start(request, &plan.cwd, custody.dir())
+        });
         let execute_started = std::time::Instant::now();
         let process_output = runner_exec_driver::execute_exec(
             &plan,
@@ -328,25 +339,40 @@ impl RunnerExecWork {
             true,
             Some(child_started),
         );
+        let command_elapsed = execute_started.elapsed();
         if process_output
             .as_ref()
             .is_ok_and(|output| output.exit_code == 0)
         {
-            timer.record_ok(
-                "stage.lab.observe.runner.execute",
-                execute_started.elapsed(),
-            );
+            timer.record_ok("stage.lab.observe.runner.execute", command_elapsed);
         } else {
-            timer.record_failed(
-                "stage.lab.observe.runner.execute",
-                execute_started.elapsed(),
-            );
+            timer.record_failed("stage.lab.observe.runner.execute", command_elapsed);
         }
         if let Err(error) = job.progress(json!({ "phase_spans": timer.into_report() })) {
             crate::log_status!("observe", "runner timing publication failed: {}", error);
         }
         let _ = watchdog_stop.send(());
         let _ = watchdog.join();
+        let telemetry = telemetry.map(|capture| {
+            let elapsed = command_elapsed.as_millis();
+            let identity = *child_identity.lock().expect("runner child identity lock");
+            capture.finish(
+                identity,
+                plan.command.first().map(String::as_str),
+                elapsed,
+                process_output
+                    .as_ref()
+                    .ok()
+                    .and_then(|output| output.metrics.as_ref()),
+            )
+        });
+        if let Some(evidence) = &telemetry {
+            if let Err(error) =
+                job.progress(json!({ (homeboy_lab_contract::LAB_HOST_TELEMETRY_KEY): evidence }))
+            {
+                crate::log_status!("observe", "Lab telemetry publication failed: {}", error);
+            }
+        }
         let process_output = match process_output {
             Ok(output) => output,
             Err(mut error) if cancellation_requested.load(Ordering::SeqCst) => {
@@ -398,6 +424,9 @@ impl RunnerExecWork {
             "metrics": metrics,
             "capture": capture,
         });
+        if let Some(evidence) = telemetry {
+            result[homeboy_lab_contract::LAB_HOST_TELEMETRY_KEY] = evidence;
+        }
         if job.is_cancelled() {
             let _ = job.progress(json!({
                 "phase": "cancelled",

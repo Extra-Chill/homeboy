@@ -642,7 +642,11 @@ pub(crate) fn settle_undriven_cook(
         .or_else(|| record.metadata["execution_step_failure"]["message"].as_str())
         .or_else(|| record.metadata["cook_controller_failure"]["message"].as_str())
         .or_else(|| record.metadata["unmaterialized_cook_admission"]["reason"].as_str())
-        .or_else(|| record.metadata["detached_cook_handoff"]["reason"].as_str())
+        .or_else(|| {
+            record
+                .detached_admission()
+                .and_then(crate::agent_task_lifecycle::DetachedAdmission::reason)
+        })
         .map(str::to_string);
     report.report_stores = Some((recipes, lifecycle.clone()));
     agent_task_lifecycle::settle_cook_terminal_observations_in_store(
@@ -824,18 +828,29 @@ pub(super) fn run_cook_reported(
                 || lifecycle_store
                     .read_cook_index(&failure_options.identity.cook_id)
                     .is_err();
-            if admission_incomplete
-                && store.recipe_exists(&failure_options.identity.cook_id)
-                && super::cook_pre_execution::recover_recipe_attempt_with_stores(
+            if admission_incomplete && store.recipe_exists(&failure_options.identity.cook_id) {
+                match super::cook_pre_execution::recover_recipe_attempt_with_stores(
                     store,
                     lifecycle_store,
                     &failure_options.identity.initial_run_id,
-                )
-                .ok()
-                .flatten()
-                .is_some()
-            {
-                error.details["cook_materialized_by_invocation"] = Value::Bool(true);
+                ) {
+                    Ok(Some(_)) => {
+                        attach_error_detail(
+                            &mut error,
+                            "cook_materialized_by_invocation",
+                            Value::Bool(true),
+                        );
+                    }
+                    Ok(None) => {}
+                    // Materialization itself failed: keep its cause beside
+                    // the original error so the report names why the attempt
+                    // has no lifecycle record (#19411).
+                    Err(materialization_error) => attach_error_detail(
+                        &mut error,
+                        "cook_materialization_failure",
+                        bounded_error_diagnostic(&materialization_error),
+                    ),
+                }
             }
             // Once the attempt exists, a controller-side validation failure has
             // not reached a provider and must retain the pre-execution contract.
@@ -1041,16 +1056,78 @@ pub(super) fn durable_cook_error_report_with_store(
                 &diagnostic,
             )?;
         }
+        let attempt_materialized = agent_task_lifecycle::run_record_exists_in_store(
+            lifecycle_store,
+            &options.identity.initial_run_id,
+        )?;
+        if !attempt_materialized {
+            // No lifecycle record holds the controller failure, so the report
+            // is the only carrier of the cause. `primary_failure` survives
+            // failure-context re-projection, which rebuilds from durable
+            // records only (#19411).
+            report.value.primary_failure = Some(materialization_primary_failure(
+                &options.identity.cook_id,
+                &options.identity.initial_run_id,
+                &error,
+                diagnostic.clone(),
+            ));
+        }
         if let Some(context) = &mut report.value.failure_context {
             // This is a controller failure, not a provider attempt. Keep a
             // bounded, redacted cause so continuation never needs redispatch.
             context.phase = "controller".to_string();
             context.reason_code = error.code.as_str().to_string();
-            context.diagnostic = Some(bounded_error_diagnostic(&error));
+            context.diagnostic = Some(diagnostic);
         }
         return Ok(report);
     }
     Err(error)
+}
+
+/// Insert one detail into an error, promoting non-object details to an object
+/// that keeps the original value under `original_details`.
+fn attach_error_detail(error: &mut Error, key: &str, value: Value) {
+    if !error.details.is_object() {
+        let original = std::mem::take(&mut error.details);
+        let mut details = serde_json::Map::new();
+        if !original.is_null() {
+            details.insert("original_details".to_string(), original);
+        }
+        error.details = Value::Object(details);
+    }
+    if let Some(details) = error.details.as_object_mut() {
+        details.insert(key.to_string(), value);
+    }
+}
+
+/// The bounded controller cause of a Cook whose durable recipe exists but
+/// whose attempt never materialized a lifecycle record.
+pub(super) fn materialization_primary_failure(
+    cook_id: &str,
+    run_id: &str,
+    error: &Error,
+    diagnostic: Value,
+) -> AgentTaskCookPrimaryFailure {
+    let excerpt = diagnostic
+        .pointer("/deepest_cause/message")
+        .or_else(|| diagnostic.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or(error.message.as_str())
+        .to_string();
+    AgentTaskCookPrimaryFailure {
+        schema: "homeboy/agent-task-cook-primary-failure/v1",
+        provider_id: "controller".to_string(),
+        operation: error.code.as_str().to_string(),
+        phase: "controller".to_string(),
+        exit_code: 1,
+        stderr_excerpt: excerpt,
+        evidence_ref: format!("homeboy://agent-task/cooks/{cook_id}/recipe"),
+        next_action: AgentTaskCookRecoveryAction {
+            action: "resume".to_string(),
+            command: super::cook_recovery_command(run_id, &["recover", run_id]),
+        },
+        diagnostic: Some(diagnostic),
+    }
 }
 
 /// [`agent_task_lifecycle::reconcile_status`] against an explicitly injected lifecycle

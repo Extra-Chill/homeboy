@@ -150,7 +150,7 @@ fn execution_step_admission_exact_child_expands_verified_inputs_once_and_stale_i
         let record = store.read_record("step-inputs").unwrap();
         assert_eq!(record.state(), RunExecutionState::Running);
         assert_eq!(
-            record.metadata["execution_step_owner"]["intent_id"],
+            record.execution_step_process().unwrap().intent_id,
             intent.intent_id
         );
     });
@@ -874,16 +874,13 @@ fn orphan_claimed_admission(store: &agent_task_lifecycle::AgentTaskLifecycleStor
     let dead_pid = child.id();
     child.wait().unwrap();
     let identity = homeboy_core::process::process_start_identity(std::process::id()).unwrap();
-    store
-        .mutate_record(subject, |record| {
-            record.metadata["execution_step_owner"]["pid"] = serde_json::json!(dead_pid);
-            record.metadata["execution_step_owner"]["process_start_identity"] =
-                serde_json::json!(identity);
-            record.metadata["runner_pid"] = serde_json::json!(dead_pid);
-            record.metadata["runner_process_start_identity"] = serde_json::json!(identity);
-            true
-        })
-        .unwrap();
+    let mut record = store.read_record(subject).unwrap();
+    let step = record.execution_custody_mut().step.as_mut().unwrap();
+    step.pid = dead_pid;
+    step.process_start_identity = identity.clone();
+    record.metadata["runner_pid"] = serde_json::json!(dead_pid);
+    record.metadata["runner_process_start_identity"] = serde_json::json!(identity);
+    store.write_record(&record).unwrap();
 }
 
 /// #18377 acceptance: a queued, not-yet-materialized Cook is daemon work. Its
@@ -921,16 +918,14 @@ fn queued_cook_admission_survives_its_owner_exiting_and_dispatches_when_unblocke
             requeued.metadata
         );
         assert!(requeued.metadata.get("runner_pid").is_none());
-        assert!(requeued.metadata.get("execution_step_owner").is_none());
+        assert!(requeued.execution_step_process().is_none());
         assert_eq!(
             requeued.metadata["unmaterialized_cook_admission"]["state"],
             "queued"
         );
         assert_eq!(
-            agent_task_lifecycle::CookAdmissionPhase::of(&requeued),
-            Some(agent_task_lifecycle::CookAdmissionPhase::Pending {
-                step: Some("unmaterialized")
-            })
+            requeued.detached_admission(),
+            Some(&agent_task_lifecycle::DetachedAdmission::Unmaterialized)
         );
         assert!(!requeued.is_stale_running());
         let next = current_intent(&store, subject);
@@ -1004,7 +999,7 @@ fn live_claimed_cook_admission_is_not_requeued() {
 }
 
 #[test]
-fn unobserved_readiness_requeues_queued_cook_admission_instead_of_failing() {
+fn unobserved_readiness_requeues_until_the_bound_then_fails_with_evidence() {
     with_isolated_home(|home| {
         let store = test_lifecycle_store();
         let subject = "readiness-wait";
@@ -1027,25 +1022,21 @@ fn unobserved_readiness_requeues_queued_cook_admission_instead_of_failing() {
         );
         assert_eq!(scheduling["admission_wait"]["consecutive_observations"], 1);
         assert_eq!(current_intent(&store, subject).epoch, intent.epoch + 1);
-    });
-}
 
-#[test]
-fn unobserved_readiness_fails_after_the_bound_with_readiness_evidence() {
-    with_isolated_home(|home| {
-        let store = test_lifecycle_store();
-        let subject = "readiness-exhausted";
-        record_queued_admission(&store, home.path(), subject);
-
-        let mut receipt = Value::Null;
-        for _ in 0..20 {
-            receipt = unobserved_readiness_admission_tick(&store, subject).0;
-            if receipt["disposition"] != "runner_wait" {
-                break;
-            }
+        // The first observation above started the wait. Only the twentieth
+        // may exhaust it, and the terminal failure must retain the evidence.
+        for observation in 2..=20 {
+            let (receipt, _) = unobserved_readiness_admission_tick(&store, subject);
+            let expected = if observation < 20 {
+                "runner_wait"
+            } else {
+                "exhausted"
+            };
+            assert_eq!(
+                receipt["disposition"], expected,
+                "observation {observation}"
+            );
         }
-
-        assert_eq!(receipt["disposition"], "exhausted");
         let record = store.read_record(subject).unwrap();
         assert_eq!(record.state(), RunExecutionState::Failed);
         assert_eq!(
@@ -1198,8 +1189,12 @@ fn execution_step_interrupted_materialization_retains_the_reserved_child_and_pro
         consume_execution_terminal_in_store(&store, &delivery).unwrap();
         let recovered = store.read_record(parent).unwrap();
         assert_eq!(
-            recovered.metadata["detached_cook_handoff"]["materializing_attempt_run_id"],
-            child
+            recovered
+                .detached_handoff()
+                .unwrap()
+                .materializing_attempt_run_id
+                .as_deref(),
+            Some(child)
         );
         assert_eq!(
             recovered.metadata["execution_scheduling"]["recovery_failures"],
@@ -1300,94 +1295,49 @@ fn unmaterialized_admission_advances_as_its_first_attempt_materializes() {
         let admission = &parent_record.metadata["unmaterialized_cook_admission"];
         assert_eq!(admission["state"], "materializing");
         assert_eq!(
-            agent_task_lifecycle::CookAdmissionPhase::of(&parent_record),
-            Some(agent_task_lifecycle::CookAdmissionPhase::Materialized)
-        );
-        assert_eq!(
-            parent_record.metadata["detached_cook_handoff"]["admission_state"],
-            "materialized"
+            parent_record.detached_admission(),
+            Some(&agent_task_lifecycle::DetachedAdmission::Materialized)
         );
     });
 }
 
 #[test]
-fn materialized_attempt_inherits_cook_notification_route() {
+fn materialized_attempt_prefers_its_own_notification_route_then_inherits() {
     with_isolated_home(|_| {
         let store = test_lifecycle_store();
-        let parent = "routed-cook";
-        let child = "routed-cook-attempt-1";
-        let route = homeboy_core::notification_route::NotificationRoute {
-            transport: "discord.run-completion".to_string(),
-            route: "discord:v1:thread:16179".to_string(),
+        let route = |thread| homeboy_core::notification_route::NotificationRoute {
+            transport: "sample.run-completion".to_string(),
+            route: format!("sample:v1:thread:{thread}"),
         };
-        agent_task_lifecycle::prepare_unmaterialized_cook_admission(
-            parent,
-            serde_json::json!({}),
-            "queued",
-            "test",
-        )
-        .unwrap();
-        agent_task_lifecycle::persist_notification_route(parent, &route).unwrap();
-        agent_task_lifecycle::reserve_detached_cook_handoff_materialization_in_store(
-            &store, parent, child,
-        )
-        .unwrap();
-        // The attempt is created by a process that does not hold the route.
-        agent_task_lifecycle::submit_plan_in_store(&store, &test_plan(), Some(child)).unwrap();
-        assert_eq!(
-            homeboy_core::notification_route::NotificationRoute::from_metadata(
-                &store.read_record(child).unwrap().metadata
-            ),
-            None
-        );
+        for (parent, child_route, expected) in [
+            ("inherited-route", None, "16179"),
+            ("explicit-route", Some("16180"), "16180"),
+        ] {
+            let child = format!("{parent}-attempt-1");
+            agent_task_lifecycle::prepare_unmaterialized_cook_admission(
+                parent,
+                serde_json::json!({}),
+                "queued",
+                "test",
+            )
+            .unwrap();
+            agent_task_lifecycle::persist_notification_route(parent, &route("16179")).unwrap();
+            agent_task_lifecycle::reserve_detached_cook_handoff_materialization_in_store(
+                &store, parent, &child,
+            )
+            .unwrap();
+            agent_task_lifecycle::submit_plan_in_store(&store, &test_plan(), Some(&child)).unwrap();
+            if let Some(thread) = child_route {
+                agent_task_lifecycle::persist_notification_route(&child, &route(thread)).unwrap();
+            }
 
-        agent_task_lifecycle::record_cook_attempt_in_store(&store, parent, 1, child).unwrap();
-        assert_eq!(
-            homeboy_core::notification_route::NotificationRoute::from_metadata(
-                &store.read_record(child).unwrap().metadata
-            ),
-            Some(route.clone())
-        );
-        // Terminal announcements resolve the route from the attempt.
-        assert_eq!(
-            agent_task_lifecycle::durable_notification_route(child),
-            Some(route)
-        );
-    });
-}
-
-#[test]
-fn attempt_keeps_its_own_notification_route_over_the_cook_route() {
-    with_isolated_home(|_| {
-        let store = test_lifecycle_store();
-        let parent = "own-route-cook";
-        let child = "own-route-cook-attempt-1";
-        let route = |thread: &str| homeboy_core::notification_route::NotificationRoute {
-            transport: "discord.run-completion".to_string(),
-            route: format!("discord:v1:thread:{thread}"),
-        };
-        agent_task_lifecycle::prepare_unmaterialized_cook_admission(
-            parent,
-            serde_json::json!({}),
-            "queued",
-            "test",
-        )
-        .unwrap();
-        agent_task_lifecycle::persist_notification_route(parent, &route("cook")).unwrap();
-        agent_task_lifecycle::reserve_detached_cook_handoff_materialization_in_store(
-            &store, parent, child,
-        )
-        .unwrap();
-        agent_task_lifecycle::submit_plan_in_store(&store, &test_plan(), Some(child)).unwrap();
-        agent_task_lifecycle::persist_notification_route(child, &route("attempt")).unwrap();
-
-        agent_task_lifecycle::record_cook_attempt_in_store(&store, parent, 1, child).unwrap();
-        assert_eq!(
-            homeboy_core::notification_route::NotificationRoute::from_metadata(
-                &store.read_record(child).unwrap().metadata
-            ),
-            Some(route("attempt"))
-        );
+            agent_task_lifecycle::record_cook_attempt_in_store(&store, parent, 1, &child).unwrap();
+            assert_eq!(
+                agent_task_lifecycle::durable_notification_route(&child),
+                Some(route(expected)),
+                "{parent}"
+            );
+        }
     });
 }
 
@@ -2881,21 +2831,13 @@ fn pending_detached_cook_handoff_is_discoverable_before_attempt_materialization(
         // attempt exists yet, so both discovery views must expose it.
         assert!(parent.tasks.is_empty());
         assert_eq!(
-            parent.metadata["detached_cook_handoff"]["admission_state"],
-            "pre_supervisor"
+            parent.detached_admission(),
+            Some(&agent_task_lifecycle::DetachedAdmission::PreSupervisor)
         );
         assert!(agent_task_lifecycle::has_pending_detached_cook_handoff(
             &parent
         ));
-        let mut legacy_parent = parent.clone();
-        legacy_parent.metadata["detached_cook_handoff"]
-            .as_object_mut()
-            .expect("handoff metadata")
-            .remove("admission_state");
-        assert!(
-            agent_task_lifecycle::has_pending_detached_cook_handoff(&legacy_parent),
-            "records written before admission_state remain protected from recovery"
-        );
+
         let active = discover_runs(AgentTaskDiscoveryFilter::Active).expect("active discovery");
         assert!(active.runs.iter().any(|run| run.run_id == cook_id));
         let all = discover_runs(AgentTaskDiscoveryFilter::All).expect("all discovery");
@@ -2994,10 +2936,6 @@ fn discovery_active_classifies_liveness_and_source() {
 
 #[test]
 fn reconcile_previews_then_cancels_a_running_record_whose_owner_is_dead() {
-    // #9718: a `running` record whose owner pid is present but dead (and whose
-    // heartbeat is not yet age-stale) must classify Stale, so
-    // `agent-task reconcile --all --apply` terminalizes it without a manual
-    // `cancel`. A preview reports it without writing.
     with_isolated_home(|_| {
         agent_task_lifecycle::submit_plan(&discovery_plan(), Some("run-dead-owner"))
             .expect("submitted");
@@ -3022,6 +2960,10 @@ fn reconcile_previews_then_cancels_a_running_record_whose_owner_is_dead() {
         assert_eq!(preview.considered, 1);
         assert_eq!(preview.runs[0].action, "would-reconcile");
         assert_eq!(
+            preview.runs[0].authoritative_state,
+            RunExecutionState::Running
+        );
+        assert_eq!(
             lifecycle_status("run-dead-owner").expect("status").state(),
             RunExecutionState::Running
         );
@@ -3031,6 +2973,10 @@ fn reconcile_previews_then_cancels_a_running_record_whose_owner_is_dead() {
         assert_eq!(applied.reconciled, 1);
         assert_eq!(applied.failed, 0);
         assert_eq!(applied.runs[0].action, "reconciled");
+        assert_eq!(
+            applied.runs[0].authoritative_state,
+            RunExecutionState::Cancelled
+        );
         assert_eq!(
             lifecycle_status("run-dead-owner").expect("status").state(),
             RunExecutionState::Cancelled
@@ -3194,9 +3140,9 @@ fn cancelled_workflow_cook_step_cancels_the_attempt_its_cook_redirected_to() {
         agent_task_lifecycle::submit_plan(&discovery_plan(), Some(&attempt_id)).expect("attempt");
         agent_task_lifecycle::rewrite_record_for_test(cook_id, |record| {
             // A workflow step owns its Cook by ID; it records no launcher.
-            let handoff = &mut record.metadata["detached_cook_handoff"];
-            handoff["attempt_run_id"] = serde_json::json!(&attempt_id);
-            handoff["admission_state"] = serde_json::json!("materialized");
+            let handoff = record.detached_handoff_for_test();
+            handoff.attempt_run_id = Some(attempt_id.clone());
+            handoff.admission = agent_task_lifecycle::DetachedAdmission::Materialized;
         })
         .expect("redirect parent");
         agent_task_lifecycle::rewrite_record_for_test(&attempt_id, |record| {
@@ -3316,10 +3262,12 @@ fn cook_step_missing_redirected_index_settles_and_acks_after_daemon_restart() {
         .unwrap();
         agent_task_lifecycle::rewrite_record_for_test(cook_id, |record| {
             agent_task_lifecycle::set_run_state(record, RunExecutionState::Succeeded);
-            record.metadata["detached_cook_handoff"]["admission_state"] =
-                serde_json::json!("materialized");
-            record.metadata["detached_cook_handoff"]["attempt_run_id"] =
-                serde_json::json!("missing-attempt");
+            record.detached_handoff_for_test().admission =
+                agent_task_lifecycle::DetachedAdmission::Materialized;
+            record.detached_handoff_for_test().admission =
+                agent_task_lifecycle::DetachedAdmission::Materialized;
+            record.detached_handoff_for_test().attempt_run_id =
+                Some(("missing-attempt").to_string());
         })
         .unwrap();
 
@@ -3405,10 +3353,11 @@ fn scoped_reconcile_keeps_exact_attempts_separate_and_expands_cook_aliases_to_th
         agent_task_lifecycle::rewrite_record_for_test(cook_id, |record| {
             // Model the durable parent/attempt link while both projections are
             // stale after normal handoff completion has redirected the parent.
-            record.metadata["detached_cook_handoff"]["attempt_run_id"] =
-                serde_json::json!(&attempt_id);
-            record.metadata["detached_cook_handoff"]["admission_state"] =
-                serde_json::json!("materialized");
+            record.detached_handoff_for_test().admission =
+                agent_task_lifecycle::DetachedAdmission::Materialized;
+            record.detached_handoff_for_test().attempt_run_id = Some((&attempt_id).to_string());
+            record.detached_handoff_for_test().admission =
+                agent_task_lifecycle::DetachedAdmission::Materialized;
         })
         .expect("link stale parent projection");
         for run_id in [cook_id, attempt_id.as_str()] {
@@ -3467,8 +3416,9 @@ fn upgrade_admission_dedupes_linked_parent_and_attempt_recovery_commands() {
         .expect("parent");
         agent_task_lifecycle::submit_plan(&discovery_plan(), Some(&attempt_id)).expect("attempt");
         agent_task_lifecycle::rewrite_record_for_test(cook_id, |record| {
-            record.metadata["detached_cook_handoff"]["attempt_run_id"] =
-                serde_json::json!(&attempt_id);
+            record.detached_handoff_for_test().admission =
+                agent_task_lifecycle::DetachedAdmission::Materialized;
+            record.detached_handoff_for_test().attempt_run_id = Some((&attempt_id).to_string());
         })
         .expect("link parent");
         for run_id in [cook_id, attempt_id.as_str()] {
@@ -4096,11 +4046,7 @@ fn idle_runner_evidence_does_not_reclaim_live_or_ambiguous_queued_records() {
                     }
                     "queued-supervised" => {
                         record.metadata["cook_id"] = serde_json::json!("supervised-cook");
-                        record
-                            .metadata
-                            .as_object_mut()
-                            .unwrap()
-                            .extend(agent_task_lifecycle::execution_step_owner_fixture("cook"));
+                        agent_task_lifecycle::record_execution_step_fixture(record, "cook");
                     }
                     _ => unreachable!(),
                 }
@@ -4146,8 +4092,9 @@ fn scoped_reconcile_rejects_an_unproven_parent_child_link() {
             agent_task_lifecycle::submit_plan(&discovery_plan(), Some(&attempt_id))
                 .expect("attempt");
             agent_task_lifecycle::rewrite_record_for_test(cook_id, |record| {
-                record.metadata["detached_cook_handoff"]["attempt_run_id"] =
-                    serde_json::json!(&attempt_id);
+                record.detached_handoff_for_test().admission =
+                    agent_task_lifecycle::DetachedAdmission::Materialized;
+                record.detached_handoff_for_test().attempt_run_id = Some((&attempt_id).to_string());
             })
             .expect("link parent");
             agent_task_lifecycle::rewrite_record_for_test(&attempt_id, |record| {
@@ -4179,8 +4126,9 @@ fn upgrade_admission_keeps_an_unindexed_handoff_child_independent_with_executabl
         agent_task_lifecycle::rewrite_record_for_test(cook_id, |record| {
             agent_task_lifecycle::set_run_state(record, RunExecutionState::Running);
             record.metadata["runner_pid"] = serde_json::json!(std::process::id());
-            record.metadata["detached_cook_handoff"]["attempt_run_id"] =
-                serde_json::json!(&attempt_id);
+            record.detached_handoff_for_test().admission =
+                agent_task_lifecycle::DetachedAdmission::Materialized;
+            record.detached_handoff_for_test().attempt_run_id = Some((&attempt_id).to_string());
         })
         .expect("unindexed parent link");
         agent_task_lifecycle::rewrite_record_for_test(&attempt_id, |record| {
@@ -4228,8 +4176,9 @@ fn scoped_reconcile_uses_validated_handoff_child_not_later_index_attempt() {
             .expect("record Cook identity");
         }
         agent_task_lifecycle::rewrite_record_for_test(cook_id, |record| {
-            record.metadata["detached_cook_handoff"]["attempt_run_id"] =
-                serde_json::json!(&attempt_one);
+            record.detached_handoff_for_test().admission =
+                agent_task_lifecycle::DetachedAdmission::Materialized;
+            record.detached_handoff_for_test().attempt_run_id = Some((&attempt_one).to_string());
         })
         .expect("bind accepted child");
         index_cook_attempts(cook_id, &attempt_one, &attempt_two);
@@ -5197,11 +5146,7 @@ fn record_stale_accepted_lab_handoff(run_id: &str, runner_id: &str) {
     agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
         record.submitted_at = "2000-01-01T00:00:00+00:00".to_string();
         record.updated_at = Some("2000-01-01T00:00:00+00:00".to_string());
-        record
-            .metadata
-            .as_object_mut()
-            .expect("record metadata")
-            .remove("detached_cook_handoff");
+        record.set_detached_handoff_for_test(None);
     })
     .expect("age accepted handoff");
 }

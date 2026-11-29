@@ -3,6 +3,7 @@ use homeboy_core::component::Component;
 use homeboy_core::error::{Error, Result};
 use homeboy_core::git;
 
+use super::executor::GhReleaseLookup;
 use super::planning_semver::resolve_tag_and_commits;
 use super::scope::ReleaseScope;
 use super::types::{ReleaseChangelogPlan, ReleaseOptions};
@@ -22,6 +23,78 @@ pub(super) fn build_changelog_plan(
         entries,
         entry_count,
     })
+}
+
+/// Refuse to bump past a release commit that still needs its initial tag.
+pub(super) fn guard_prepared_untagged_release(
+    component: &Component,
+    component_id: &str,
+    scope: &ReleaseScope,
+    version: &str,
+) -> Result<()> {
+    if component.changelog_target.is_none() {
+        return Ok(());
+    }
+
+    let tag = scope.tag_name(version);
+    if git::tag_exists_locally(&scope.git_root, &tag)? {
+        return Ok(());
+    }
+
+    let subject = git::execute_git_for_release(&scope.git_root, &["log", "-1", "--format=%s"])?;
+    if !subject.status.success()
+        || String::from_utf8_lossy(&subject.stdout).trim()
+            != git::release_commit_subject(version, scope.tag_prefix())
+    {
+        return Ok(());
+    }
+
+    let changelog_path = changelog::resolve_changelog_path(component)?;
+    let Ok(relative_path) = changelog_path.strip_prefix(&scope.git_root) else {
+        return Ok(());
+    };
+    let object = format!("HEAD:{}", relative_path.display());
+    let content = git::execute_git_for_release(&scope.git_root, &["show", &object])?;
+    if !content.status.success()
+        || changelog::get_latest_finalized_version(&String::from_utf8_lossy(&content.stdout))
+            .as_deref()
+            != Some(version)
+    {
+        return Ok(());
+    }
+
+    // Unlike the best-effort remote tag query, a failed probe is not evidence
+    // that the tag is absent. Still diagnose the prepared commit in that case.
+    let remote = git::resolve_default_remote(std::path::Path::new(&scope.git_root));
+    let tag_ref = format!("refs/tags/{tag}");
+    let remote_tags =
+        git::execute_git_for_release(&scope.git_root, &["ls-remote", "--refs", &remote, &tag_ref])?;
+    if remote_tags.status.success() && !remote_tags.stdout.is_empty() {
+        return Ok(());
+    }
+
+    let publication = super::executor::github_release_lookup_for_tag(component, &tag);
+    if publication == Some(GhReleaseLookup::Published) {
+        return Ok(());
+    }
+
+    let state = if !remote_tags.status.success() {
+        "the remote tag state could not be verified"
+    } else if matches!(publication, Some(GhReleaseLookup::Indeterminate(_))) {
+        "the tag is missing, but GitHub Release status could not be verified"
+    } else {
+        "the tag is missing and the release was not published"
+    };
+    let id = homeboy_engine_primitives::shell::shell_arg(component_id);
+    let release = format!("homeboy release {id} --path .");
+    Err(Error::validation_invalid_argument(
+        "release",
+        format!(
+            "Version {version} was prepared at HEAD ({tag}); {state}. From a clean checkout of the release commit on the default branch, confirm that no tag or published release exists, then run `{release} --recover --apply` to create and push the tag, followed by `{release} --head --apply` to publish."
+        ),
+        Some(tag),
+        None,
+    ))
 }
 
 /// Generate changelog entries from the commits since the last tag.
@@ -61,9 +134,8 @@ pub(super) fn generate_changelog_entries(
         ));
     }
 
-    // If the changelog is already finalized ahead of the latest tag, the
-    // release commit was produced in a prior run that got interrupted before
-    // tagging. No new entries to generate; let the rest of the pipeline finish.
+    // Do not regenerate entries already covered by a finalized section ahead
+    // of the latest reachable tag.
     let changelog_path = changelog::resolve_changelog_path(component)?;
     let changelog_content =
         read_changelog_for_release(component, &changelog_path, options.dry_run)?;

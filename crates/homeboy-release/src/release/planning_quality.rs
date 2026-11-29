@@ -148,7 +148,11 @@ pub(super) fn validate_lint_quality(
             precomputed_changed_files: None,
             sniff_filters: extension::lint::LintSniffFilters::default(),
             category: None,
-            ci_env: Vec::new(),
+            // A stale validation dependency must block release even without a prior tag.
+            ci_env: vec![(
+                extension::invoke::STRICT_VALIDATION_DEPENDENCIES_ENV.into(),
+                "1".into(),
+            )],
             baseline_flags: Default::default(),
             json_summary: true,
         },
@@ -1316,6 +1320,33 @@ exit 1
             );
 
             assert!(validate_lint_quality(&component, "fixture").expect_passed_with_value(true));
+        });
+    }
+
+    #[test]
+    fn first_extension_release_blocks_stale_validation_dependencies() {
+        homeboy_core::test_support::with_isolated_home(|home| {
+            let source = tempfile::tempdir().expect("source dir");
+            let component = extension_lint_component(
+                home.path(),
+                source.path(),
+                r#"#!/bin/sh
+test "${HOMEBOY_STRICT_VALIDATION_DEPENDENCIES:-}" = 1 || exit 2
+printf '[]\n' > "$HOMEBOY_LINT_FINDINGS_FILE"
+printf "Warning: Resolved validation dependency 'shared' to local checkout '/tmp/shared', but it is behind origin/main by 3 commit(s).\n" >&2
+"#,
+                false,
+            );
+
+            let error = validate_lint_quality(&component, "fixture").expect_failed();
+            assert!(
+                error.message.contains("stale validation dependency"),
+                "{error:?}"
+            );
+            assert!(
+                error.message.contains("behind origin/main by 3"),
+                "{error:?}"
+            );
         });
     }
 

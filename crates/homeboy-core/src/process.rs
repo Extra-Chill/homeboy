@@ -14,6 +14,11 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 #[cfg(target_os = "linux")]
+mod linux_scope;
+#[cfg(target_os = "linux")]
+use linux_scope::{discover_scope, ScopeEvidence};
+
+#[cfg(target_os = "linux")]
 const PROCESS_SCOPE_ENV: &str = "HOMEBOY_PROCESS_SCOPE";
 
 /// Identity of the process performing a durable action. Capture this at the
@@ -828,11 +833,6 @@ extern "C" fn record_terminate(
     PREVIOUS_SIGTERM.forward(signal, info, context);
 }
 
-#[cfg(all(test, unix))]
-pub(crate) fn reset_terminate_request_for_test() {
-    TERMINATE_REQUESTED.store(false, Ordering::SeqCst);
-}
-
 /// Route SIGTERM to a graceful-stop flag instead of the default immediate
 /// exit, and forward it into `stop`. Supervisors (systemd, launchd,
 /// containers) stop a foreground server with SIGTERM and expect it to drain
@@ -1146,29 +1146,31 @@ fn terminate_linux_scope_members(
     owner_pid: Option<u32>,
 ) -> Result<ProcessContainmentCleanup> {
     let deadline = Instant::now() + timeout;
+    let mut evidence = ScopeEvidence::default();
+    let mut targets = discover_scope(scope, &mut evidence)?;
     loop {
-        let targets = linux_scope_pids(scope)?;
-        signal_pids(&targets.pids, libc::SIGKILL)?;
-        let survivors = linux_scope_pids(scope)?;
-        if survivors.pids.is_empty() {
+        targets.signal(libc::SIGKILL, &mut evidence)?;
+        targets = discover_scope(scope, &mut evidence)?;
+        let now = Instant::now();
+        if targets.is_empty() {
             return Ok(scope_cleanup_report(
-                targets,
-                survivors,
+                &evidence,
+                &[],
                 true,
                 ProcessContainmentCleanupContext::LeaderMayBeRunning,
             ));
         }
-        if Instant::now() >= deadline {
+        if now >= deadline {
             let owner = owner_pid
                 .map(|pid| format!(" {pid}"))
                 .unwrap_or_else(|| " after leader exit".to_string());
-            return Err(Error::internal_unexpected(format!(
+            return Err(evidence.cleanup_error(format!(
                 "owned process scope{owner} did not exit within {} ms; surviving pids: {}",
                 timeout.as_millis(),
-                join_pids(&survivors.pids)
+                join_pids(&targets.pids())
             )));
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(10).min(deadline.saturating_duration_since(now)));
     }
 }
 
@@ -1178,43 +1180,35 @@ fn terminate_linux_scope_members_with_grace(
     grace: Duration,
     context: ProcessContainmentCleanupContext,
 ) -> Result<ProcessContainmentCleanup> {
-    let targets = linux_scope_pids(scope)?;
-    signal_pids(&targets.pids, libc::SIGTERM)?;
-    if wait_for_linux_scope_exit(scope, grace)? {
-        return Ok(scope_cleanup_report(
-            targets,
-            linux_scope_pids(scope)?,
-            false,
-            context,
-        ));
+    let mut evidence = ScopeEvidence::default();
+    discover_scope(scope, &mut evidence)?.signal(libc::SIGTERM, &mut evidence)?;
+    let survivors = wait_for_linux_scope_exit(scope, grace, &mut evidence)?;
+    if survivors.is_empty() {
+        return Ok(scope_cleanup_report(&evidence, &[], false, context));
     }
-    let survivors = linux_scope_pids(scope)?;
-    signal_pids(&survivors.pids, libc::SIGKILL)?;
-    if !wait_for_linux_scope_exit(scope, SIGKILL_REAP_GRACE)? {
-        let survivors = linux_scope_pids(scope)?;
-        // Errors when anything outlived SIGKILL; returns Ok once the scope is
-        // empty. Either way this path did escalate, so the caller is told the
-        // grace period was not enough.
-        ensure_sigkill_reaped("owned process scope", 0, &survivors.pids)?;
+    survivors.signal(libc::SIGKILL, &mut evidence)?;
+    let survivors = wait_for_linux_scope_exit(scope, SIGKILL_REAP_GRACE, &mut evidence)?;
+    if !survivors.is_empty() {
+        return Err(evidence.cleanup_error(format!(
+            "owned process scope survived SIGKILL escalation; surviving pids: {}",
+            join_pids(&survivors.pids())
+        )));
     }
-    Ok(scope_cleanup_report(
-        targets,
-        linux_scope_pids(scope)?,
-        true,
-        context,
-    ))
+    Ok(scope_cleanup_report(&evidence, &[], true, context))
 }
 
 #[cfg(target_os = "linux")]
-fn wait_for_linux_scope_exit(scope: &str, grace: Duration) -> Result<bool> {
+fn wait_for_linux_scope_exit(
+    scope: &str,
+    grace: Duration,
+    evidence: &mut ScopeEvidence,
+) -> Result<linux_scope::ScopeTargets> {
     let deadline = Instant::now() + grace;
     loop {
-        if linux_scope_pids(scope)?.pids.is_empty() {
-            return Ok(true);
-        }
+        let targets = discover_scope(scope, evidence)?;
         let now = Instant::now();
-        if now >= deadline {
-            return Ok(false);
+        if targets.is_empty() || now >= deadline {
+            return Ok(targets);
         }
         std::thread::sleep(Duration::from_millis(10).min(deadline.saturating_duration_since(now)));
     }
@@ -1222,14 +1216,12 @@ fn wait_for_linux_scope_exit(scope: &str, grace: Duration) -> Result<bool> {
 
 #[cfg(target_os = "linux")]
 fn scope_cleanup_report(
-    targets: LinuxScopeDiscovery,
-    survivors: LinuxScopeDiscovery,
+    evidence: &ScopeEvidence,
+    survivors: &[u32],
     forced: bool,
     context: ProcessContainmentCleanupContext,
 ) -> ProcessContainmentCleanup {
-    let unreadable = targets
-        .unreadable_environments
-        .max(survivors.unreadable_environments);
+    let unreadable = evidence.unreadable_environments;
     // A marker-owned target gives this cleanup an explicit run scope. Once the
     // follow-up scan proves that scope empty, unreadable environments elsewhere
     // in /proc are diagnostic host noise, not evidence that this run survived.
@@ -1245,16 +1237,16 @@ fn scope_cleanup_report(
     // would replace that command's real error with a containment complaint.
     // `scope_cleanup_keeps_unreadable_same_owner_environments_as_diagnostics`
     // pins this contract.
-    let marker_scope_was_observed = !targets.pids.is_empty();
+    let marker_scope_was_observed = evidence.marker_observed;
     let leader_was_reaped = context == ProcessContainmentCleanupContext::LeaderReaped;
     let discovery_was_complete = unreadable == 0;
-    let complete = survivors.pids.is_empty()
+    let complete = survivors.is_empty()
         && (marker_scope_was_observed || leader_was_reaped || discovery_was_complete);
     let detail = (!complete).then(|| {
-        if !survivors.pids.is_empty() {
+        if !survivors.is_empty() {
             format!(
                 "run-owned process scope still has surviving pids: {}",
-                join_pids(&survivors.pids)
+                join_pids(survivors)
             )
         } else if unreadable > 0 {
             format!(
@@ -1264,21 +1256,13 @@ fn scope_cleanup_report(
             "process-scope discovery found no marker-owned process; an escaped descendant may have removed HOMEBOY_PROCESS_SCOPE".to_string()
         }
     });
+    let diagnostic = evidence.diagnostic();
     ProcessContainmentCleanup {
         forced,
         complete,
-        // Foreign-owned entries are not counted, so anything left here is a process this user owns but still cannot inspect (#13128).
-        diagnostic: (unreadable > 0).then(|| {
-            format!(
-                "process-scope discovery could not read {unreadable} same-owner /proc environment entries"
-            )
-        }),
+        warning: if complete { diagnostic.clone() } else { None },
+        diagnostic,
         detail,
-        warning: (complete && unreadable > 0).then(|| {
-            format!(
-                "process-scope discovery could not read {unreadable} same-owner /proc environment entries after the run-owned scope was reaped"
-            )
-        }),
     }
 }
 
@@ -1515,80 +1499,6 @@ fn unix_descendant_pids(owner_pid: u32) -> Result<Vec<u32>> {
     .collect())
 }
 
-#[cfg(target_os = "linux")]
-struct LinuxScopeDiscovery {
-    pids: Vec<u32>,
-    unreadable_environments: usize,
-}
-
-/// Whether `/proc/<pid>` is owned by the user this process runs as. A false
-/// answer — including a `/proc` entry that vanished before it could be
-/// inspected — means the process cannot belong to a Homeboy process scope.
-#[cfg(target_os = "linux")]
-fn linux_proc_is_same_owner(proc_entry: &std::path::Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-
-    let euid = unsafe { libc::geteuid() };
-    std::fs::metadata(proc_entry).is_ok_and(|metadata| metadata.uid() == euid)
-}
-
-/// Whether a failed `/proc/<pid>/environ` read is a gap in owned-scope
-/// discovery.
-///
-/// `NotFound` is a process that exited mid-scan (#7505). `PermissionDenied` is
-/// unreadable only for a same-owner process; a foreign-owned process cannot
-/// carry this run's marker (#13128). Any other error stays fail-closed.
-#[cfg(target_os = "linux")]
-fn linux_environ_read_error_is_unreadable(kind: std::io::ErrorKind, same_owner: bool) -> bool {
-    match kind {
-        std::io::ErrorKind::NotFound => false,
-        std::io::ErrorKind::PermissionDenied => same_owner,
-        _ => true,
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn linux_scope_pids(scope: &str) -> Result<LinuxScopeDiscovery> {
-    let entries = std::fs::read_dir("/proc").map_err(|error| {
-        Error::internal_unexpected(format!("inspect owned process scope: {error}"))
-    })?;
-    let expected = format!("{PROCESS_SCOPE_ENV}={scope}");
-    let mut pids = Vec::new();
-    let mut unreadable_environments = 0;
-    for entry in entries.flatten() {
-        let file_name = entry.file_name();
-        let Some(name) = file_name.to_str() else {
-            continue;
-        };
-        let Ok(pid) = name.parse::<u32>() else {
-            continue;
-        };
-        let environment = match std::fs::read(entry.path().join("environ")) {
-            Ok(environment) => environment,
-            Err(error) => {
-                let kind = error.kind();
-                if linux_environ_read_error_is_unreadable(
-                    kind,
-                    kind == std::io::ErrorKind::PermissionDenied
-                        && linux_proc_is_same_owner(&entry.path()),
-                ) {
-                    unreadable_environments += 1;
-                }
-                continue;
-            }
-        };
-        if environment_contains_assignment(&environment, expected.as_bytes()) && pid_is_running(pid)
-        {
-            pids.push(pid);
-        }
-    }
-    pids.sort_unstable();
-    Ok(LinuxScopeDiscovery {
-        pids,
-        unreadable_environments,
-    })
-}
-
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
@@ -1610,10 +1520,6 @@ mod tests {
     #[test]
     fn scope_cleanup_keeps_unreadable_same_owner_environments_as_diagnostics() {
         use ProcessContainmentCleanupContext::{LeaderMayBeRunning, LeaderReaped};
-        let discovery = |pids: &[u32], unreadable_environments| LinuxScopeDiscovery {
-            pids: pids.to_vec(),
-            unreadable_environments,
-        };
         // (case, targets, survivors, unreadable, context, complete, detail, warning)
         for (case, targets, survivors, unreadable, context, complete, detail, warning) in [
             // A scope already empty when teardown starts, with every same-owner
@@ -1685,12 +1591,10 @@ mod tests {
                 false,
             ),
         ] {
-            let report = scope_cleanup_report(
-                discovery(targets, unreadable),
-                discovery(survivors, unreadable),
-                true,
-                context,
-            );
+            let mut evidence = ScopeEvidence::default();
+            evidence.marker_observed = !targets.is_empty();
+            evidence.unreadable_environments = unreadable;
+            let report = scope_cleanup_report(&evidence, survivors, true, context);
             assert_eq!(report.complete, complete, "{case}");
             assert!(report.forced, "{case}");
             match detail {
@@ -1718,7 +1622,9 @@ mod tests {
     fn wait_for_scope_pids(scope: &str, expected: &[u32], bound: Duration) {
         let deadline = Instant::now() + bound;
         loop {
-            let discovered = linux_scope_pids(scope).expect("scope discovery").pids;
+            let discovered = discover_scope(scope, &mut ScopeEvidence::default())
+                .expect("scope discovery")
+                .pids();
             if discovered == expected {
                 return;
             }
@@ -1742,24 +1648,6 @@ mod tests {
     }
 
     #[test]
-    fn scope_discovery_ignores_environments_owned_by_other_users() {
-        for (kind, same_owner, unreadable) in [
-            (std::io::ErrorKind::NotFound, false, false),
-            (std::io::ErrorKind::NotFound, true, false),
-            (std::io::ErrorKind::PermissionDenied, false, false),
-            (std::io::ErrorKind::PermissionDenied, true, true),
-            (std::io::ErrorKind::InvalidData, false, true),
-            (std::io::ErrorKind::InvalidData, true, true),
-        ] {
-            assert_eq!(
-                linux_environ_read_error_is_unreadable(kind, same_owner),
-                unreadable,
-                "{kind:?} same_owner={same_owner}"
-            );
-        }
-    }
-
-    #[test]
     fn scope_discovery_finds_an_owned_child() {
         let mut command = Command::new("sleep");
         command.arg("30");
@@ -1768,14 +1656,23 @@ mod tests {
         let pid = child.0.id();
         wait_for_scope_pids(&containment.scope, &[pid], Duration::from_secs(1));
 
-        let unused = linux_scope_pids(&Uuid::new_v4().to_string()).expect("unused scope");
+        let mut evidence = ScopeEvidence::default();
+        let unused =
+            discover_scope(&Uuid::new_v4().to_string(), &mut evidence).expect("unused scope");
         assert!(
-            unused.pids.is_empty(),
+            unused.is_empty(),
             "an unused scope must not claim the owned child"
         );
 
-        let _ = child.0.kill();
-        let _ = child.0.wait();
+        discover_scope(&containment.scope, &mut evidence)
+            .expect("owned scope")
+            .signal(libc::SIGTERM, &mut evidence)
+            .expect("signal owned child");
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(
+            child.0.wait().expect("reap owned child").signal(),
+            Some(libc::SIGTERM)
+        );
         wait_for_scope_pids(&containment.scope, &[], Duration::from_secs(1));
     }
 }

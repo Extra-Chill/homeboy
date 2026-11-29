@@ -10,7 +10,7 @@ pub mod verdict;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -512,7 +512,8 @@ impl VerifyGateOptions {
     /// Check declared gate toolchains and targets in their execution placement
     /// before admitting a run. Runner-backed environments use the runner probe.
     pub fn preflight(&self, workspace: &Path) -> Result<()> {
-        preflight_verify_gate_options(workspace, self)
+        let root = homeboy_core::git::repo_root(workspace);
+        preflight::preflight_verify_gate_options(root.as_deref().unwrap_or(workspace), self)
     }
 
     pub fn gate_timeout(&self) -> Duration {
@@ -568,6 +569,8 @@ impl VerifyGateOptions {
     /// Reject repository-owned npm gate declarations that no candidate patch can
     /// repair before a provider is admitted.
     pub(crate) fn preflight_declarations(&self, workspace: &Path) -> Result<()> {
+        let root = homeboy_core::git::repo_root(workspace);
+        let workspace = root.as_deref().unwrap_or(workspace);
         for command in self.verify.iter().chain(&self.private_verify) {
             let Some(script) = npm_run_script(command) else {
                 continue;
@@ -895,11 +898,17 @@ pub enum AgentTaskGateDifferentialResult {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentTaskGateEnvironment {
+    /// Repository-relative package path retained for dependency setup and gate replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component_cwd: Option<String>,
     /// Time waiting for local host admission, excluded from execution budgets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admission_wait_ms: Option<u128>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<telemetry::GateResources>,
+    /// Linux Lab gate process and reaped descendants, including target setup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -942,6 +951,8 @@ pub struct AgentTaskGateEnvironment {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentTaskGateCargoTargetEvidence {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_started_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acquire_ms: Option<u128>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1115,7 +1126,7 @@ impl AgentTaskGateEnvironment {
             hydrate_dependencies: true,
             shared_cargo_target: self.cargo_target.as_ref().map(|_| true),
             admitted_component_id: None,
-            component_cwd: None,
+            component_cwd: self.component_cwd.clone(),
             data_inputs: self.data_inputs.clone(),
             extension_inputs: self
                 .extension_inputs
@@ -1512,10 +1523,10 @@ impl AgentTaskGateReport {
             id.clone(),
             "agent_task.gate",
             match status {
-                AgentTaskGateStatus::Succeeded => PlanStepStatus::Success,
-                AgentTaskGateStatus::Failed | AgentTaskGateStatus::AcceptedInheritedFailure => {
-                    PlanStepStatus::Failed
+                AgentTaskGateStatus::Succeeded | AgentTaskGateStatus::AcceptedInheritedFailure => {
+                    PlanStepStatus::Success
                 }
+                AgentTaskGateStatus::Failed => PlanStepStatus::Failed,
                 AgentTaskGateStatus::Skipped
                 | AgentTaskGateStatus::Deferred
                 | AgentTaskGateStatus::Unavailable => PlanStepStatus::Skipped,
@@ -1700,12 +1711,12 @@ impl AgentTaskGateReport {
             HomeboyGateStatus::AcceptedInheritedFailure,
         )
         .summary(
-            "candidate failure matches the immutable baseline; required gate remains failed because the shared environment is red",
+            "candidate failure matches the immutable baseline; accepted as non-regressing (baseline red)",
         )
         .visibility(self.visibility)
         .reveal_policy(self.reveal_policy)
         .retryable(false);
-        self.step = PlanStep::builder(self.id.clone(), "agent_task.gate", PlanStepStatus::Failed)
+        self.step = PlanStep::builder(self.id.clone(), "agent_task.gate", PlanStepStatus::Success)
             .inputs(PlanValues::new().json("command", &self.command))
             .output_value("exit_code", serde_json::json!(self.exit_code))
             .output_value("accepted_inherited_failure", serde_json::json!(true))
@@ -1826,7 +1837,9 @@ pub(crate) fn huge_review_test_failure_capture() -> (String, String) {
 }
 
 mod dependency_setup;
-pub(crate) use dependency_setup::hydrate_gate_dependency_roots_for_component;
+pub(crate) use dependency_setup::{
+    hydrate_gate_dependencies, hydrate_gate_dependency_roots_for_component,
+};
 
 mod diagnostics;
 pub(crate) use diagnostics::ingest_gate_diagnostic_sidecars;
@@ -1867,7 +1880,8 @@ mod cargo_selection_admission;
 
 mod preflight;
 pub use preflight::preflight_gate_toolchains;
-pub(crate) use preflight::preflight_verify_gate_options;
+#[cfg(test)]
+use preflight::preflight_verify_gate_options;
 use preflight::*;
 
 mod failure_evidence;

@@ -9,17 +9,21 @@ see [`docs/architecture/provider-fanout-boundary.md`](../architecture/provider-f
 ## Runner-eligibility waits
 
 Queued Cook execution steps report the controller daemon's live runner wait in
-`status`, `diagnose`, and `recover`: runner, refusal reason, waiting-since time,
-and next action. `recover` probes eligibility again; it does not bypass the step's
+`status`, `diagnose`, and `recover`: runner, refusal reason, elapsed wait, and
+next action. `runs show` and `runs watch` include the reason and elapsed wait for
+Cook batch children. When pressure is the blocker, the wait identifies the
+readings above their applied limits. `recover` probes eligibility again; it does not bypass the step's
 spawn gate. Build/freshness refusals recommend
 `homeboy runner refresh-homeboy <runner> --reconnect` and include recorded builds
 when available. Stale jobs recommend runner reconciliation.
 
-`daemon_incompatible`, `daemon_not_fresh`, and `stale_jobs` waits fail with a typed
-`runner_eligibility_timeout` after ten minutes. Configure the controller daemon's
-`HOMEBOY_RUNNER_WAIT_BUDGET_SECONDS` to override that budget. Recorded wait time
-survives daemon adoption. Capacity and pressure refusals continue waiting rather
-than failing on that budget.
+`daemon_incompatible`, `daemon_not_fresh`, `stale_jobs`, and `pressure` waits fail
+with a typed `runner_eligibility_timeout` after ten minutes. Configure the
+controller daemon's `HOMEBOY_RUNNER_WAIT_BUDGET_SECONDS` to override that budget.
+Recorded wait time survives daemon adoption. A pressure timeout does not switch
+placement: inspect `homeboy runner status <runner> --full` and recover once
+pressure clears, or resubmit with local execution explicitly authorized. Slot
+capacity refusals are not subject to this budget.
 
 ## Declared gate host inputs
 
@@ -72,6 +76,12 @@ strings for repeated inputs), derived from the live command tree.
 `--gate-input-source` records provenance for already-snapshotted verification
 programs. Neither supplies a shared gate/provider file.
 
+With `--isolate-gate-home` or `--isolate-gate-xdg`, Homeboy puts the isolated
+roots under the gate's temporary directory and sets `TMPDIR`, `TMP`, and `TEMP`
+to that directory. It uses the invocation's managed scratch when the gate
+path leaves room for Unix sockets, and otherwise creates a short, private
+scratch directory that it removes when the gate environment is released.
+
 ## Tracker notes
 
 A Cook that settles without publishing a pull request comments its final review
@@ -87,7 +97,9 @@ opts out.
 
 When the operator has verified the acceptance that an agent could not reach, use `homeboy agent-task recover <attempt> --publish --evidence 'Live acceptance passed with this candidate build: …'` (or `--evidence @evidence.txt`). This requires a valid recorded incomplete form and passing candidate gates. Homeboy retains the original form, binds the operator attestation to the candidate and gate proof, and includes it under `## Evidence` as operator-verified. It publishes as complete without filing a follow-up; the lifecycle state is `succeeded` and the publication summary is `review_ready`. `--preflight` validates without recording an attestation or publishing. This cannot be combined with partial publication, form replacements, or regating.
 
-For a green candidate whose agent explicitly declares `completion: incomplete`, use `homeboy agent-task recover <attempt> --publish-partial`. This preserves the recorded form, quotes its remaining scope in a draft PR, files a follow-up on the source task's GitHub tracker, and links the PR and both tracker entries. Status and batch summaries report `succeeded_partial`; the source task is not closed. `--preflight` validates without publishing or filing issues.
+For a green candidate whose agent explicitly declares `completion: incomplete`, use `homeboy agent-task recover <attempt> --publish-partial`. This preserves the recorded form, quotes its remaining scope in a draft PR, files a follow-up on the source task's GitHub tracker, and links the PR and both tracker entries. Status and batch summaries report `succeeded_partial`; the source task is not closed. `--preflight` validates without publishing or filing issues. Both publication
+routes record their receipts only after the candidate and PR dossier pass
+validation and the body has rendered.
 
 Once deterministic gates pass, a missing or failed review form never blocks publication: Cook publishes the gated candidate SHA as a draft, with deterministic task, diff-stat and gate evidence plus the review failure reason. `--publish-incomplete-draft` remains opt-in preservation for candidates that failed their gates.
 
@@ -120,7 +132,7 @@ publication.
 |---|---|
 | `run-plan` | Run an `AgentTaskPlan` through the built-in Pi executor. |
 | `run <run-id>` | Execute one exact durable run id, bypassing older queued work. |
-| `status <run-id> [--exact] [--watch]` | Read durable run status; `--exact` bypasses Cook alias resolution to inspect that concrete lifecycle record. `--watch` emits changed snapshots and exits when terminal or timed out. |
+| `status <run-id\|cook-id\|pr-url> [--exact] [--watch]` | Read durable run status. A GitHub PR URL resolves to its recorded publishing Cook; `--exact` requires a concrete run ID and bypasses alias resolution. `--watch` emits changed snapshots and exits when terminal or timed out. |
 | `reconcile <run-id>\|--all [--dry-run\|--apply]` | Preview one durable run/group or the active fleet; mutate only with `--apply`. |
 | `artifacts <run-id>` | List artifacts and evidence refs recorded for a completed run. |
 | `cancel <run-id>` | Mark a queued or stale-running durable run as cancelled. Retains the writing process's PID and redacted argv in `metadata.cancellation_actor`, visible through status and independent of daemon job retention. |
@@ -128,7 +140,7 @@ publication.
 | `prompts save\|list\|show\|remove` | Manage markdown prompts in Homeboy-owned storage. |
 | `history --task-url <url> [--limit N] [--cursor C]` | Attempt history as data: every Cook and attempt for the task URL, newest first, read from the durable run store (`homeboy/agent-task-history/v1`). |
 
-`agent-task history --task-url <url>` returns one entry per Cook record (`kind: "cook"`) and attempt (`kind: "attempt"`) with `cook_id`, `run_id`, `admitted_at`, `finished_at`, `state`, `outcome` (the terminal outcome kind, else the lifecycle state), `failure_class`, `candidate_head_sha`, `pr_url`, and a `summary` bounded to 280 characters. A PR URL also matches the Cook that published that PR, so `--task-url <pr>` returns the original Cook and every PR-task rework of it; cap rework from this count rather than from tracker comments. Pages follow the bounded discovery contract below (`search_status`, opaque `next_cursor`). Daemon clients read the same page over `GET /v1/control-plane/task-history?task_url=<url>[&limit=N][&cursor=C]`.
+`agent-task history --task-url <url>` returns one entry per Cook record (`kind: "cook"`) and attempt (`kind: "attempt"`) with `cook_id`, `run_id`, `admitted_at`, `finished_at`, `state`, `outcome` (the terminal outcome kind, else the lifecycle state), `failure_class`, `candidate_head_sha`, `pr_url`, and a `summary` bounded to 280 characters. A PR URL also matches the Cook that published that PR, so `--task-url <pr>` returns the original Cook and every PR-task rework of it; cap rework from this count rather than from tracker comments. Detached Cooks are included, and only matching records count toward the page limit. `next_cursor` is present only when more matches remain; otherwise `search_status` is `complete`. Daemon clients read the same page over `GET /v1/control-plane/task-history?task_url=<url>[&limit=N][&cursor=C]`.
 
 `homeboy runs list --kind agent-task` reads durable Cook discovery directly; `--active` adds the existing liveness buckets and per-record reconcile guidance. Both default to 20 newest rows. Use `--limit 1` for the newest match, `--cursor <next_cursor>` to continue a bounded page, or `--full` for all matching records. `--full` conflicts with `--limit` and `--cursor`.
 
@@ -138,7 +150,7 @@ List filters are `--repo`, `--workspace`, `--task-url`, `--since` (RFC3339 or re
 
 Paged `runs list --kind agent-task` and `runs list --kind agent-task --active` inspect at most 100 physical lifecycle rows per request and return at most 100 matching rows. A supplied `--limit` above 100 is retained as `requested_limit`; `limit` reports the effective 100-row ceiling. `search_status: "complete"` means the scoped history was exhausted. `"matching_limit_reached"` means the matching output cap was reached. `"search_window_exhausted"` means discovery stopped at its bounded physical window, so an empty `runs` array is incomplete rather than proof of no matches; resume with the returned opaque `next_cursor`.
 
-`agent-task status <run-id>` returns the canonical `ControlPlaneRun` resource (`homeboy/control-plane-run/v1`). Human summaries read that resource directly; they do not reconstruct `homeboy/agent-task-status-scope/v1` or wrap the run under `control_plane_run`. It is a bounded, non-reconciling read; use `runs logs <run-id> [--cursor <cursor>]` for canonical `ControlPlaneEventPage`s, `agent-task diagnose <run-id> --full` for detailed failure evidence, and `agent-task reconcile <run-id> --apply` for explicit state repair.
+`agent-task status <run-id>` returns the canonical `ControlPlaneRun` resource (`homeboy/control-plane-run/v1`). Human summaries read that resource directly; they do not reconstruct `homeboy/agent-task-status-scope/v1` or wrap the run under `control_plane_run`. It is a non-reconciling read. For `agent-task status <pr-url>`, Homeboy finds the newest admitted run with a matching publication in the durable store and reports its `cook_id`; a rework that merely targeted the PR does not replace the publisher. New Cook PRs also list the Cook ID and attempt run ID in the **Cook run** section. Use `runs logs <run-id> [--cursor <cursor>]` for canonical `ControlPlaneEventPage`s, `agent-task diagnose <run-id> --full` for detailed failure evidence, and `agent-task reconcile <run-id> --apply` for explicit state repair.
 
 Both `agent-task status <run> --json` and `agent-task diagnose <run> --json` include a top-level `failure` object for the first rejecting deterministic gate, or `null` when no gate rejected the candidate. It is projected from the retained gate report, including Lab receipts:
 
@@ -659,7 +671,10 @@ is ignored. With no qualifying PR, it
 chooses a fresh issue-derived branch (adding `-2`, `-3`, … when an earlier
 attempt occupied the default name), rather than adopting closed or merged work.
 Several open linked PRs are refused with their URLs; select one with
-`--task-url <PR URL>`.
+`--task-url <PR URL>`. If the PR already has a publishing Cook in this
+installation, `cook` refuses before admission and prints the command to submit
+feedback to that Cook. Use that command instead of creating a second Cook on
+the same branch.
 
 `--repo` accepts a registered component slug (`blocks-engine`), a local
 checkout path (`~/Developer/blocks-engine`, or any clone whose remote matches a
@@ -710,6 +725,13 @@ homeboy agent-task cook --cwd /path/to/existing-worktree \
 
 Cook snapshots the prompt once for the durable plan; provider rotations retry
 that same task against the same destination checkout.
+
+Cook applies candidates natively. Omit legacy `--provider-argv` inputs; use
+`--backend` or `--selector` to choose the coding executor. If promotion stops
+after the executor produces a candidate, the default Cook result names the
+failure and retains the attempt. Use `failure_context` for the admitted recovery
+action, or run `homeboy agent-task recover <attempt> --preflight` to check what
+can be resumed after correcting the failure.
 
 **Completion evidence.** An accepted durable handoff (including a Lab job) means
 an owner will carry the Cook forward, not that the change has been delivered.
@@ -918,14 +940,16 @@ processes start. Compact `agent-task status` includes `execution_location` as
 Pi is Cook's coding backend. Backend selection uses `--backend`, then Homeboy
 config `agent_task.default_backend`, then the built-in `pi` backend. Built-in
 selection reports `source: builtin`; component settings and extension manifests
-do not select the default backend. Pi routes bill through the Roadie
-credential pool with a per-runner client key, so the reference rotation uses
-pool-backed `roadie/<rotation>` models:
+do not select the default backend. Use a provider-qualified model listed by
+`pi --list-models` in the route's Pi agent directory. Pi reads provider
+credentials from that directory, selected by `provider_config.pi_agent_dir`
+or `PI_CODING_AGENT_DIR` (default `~/.pi/agent`). For example, replace
+`provider/model` below with an available model:
 
 ```bash
 homeboy config set /agent_task/default_backend pi
 homeboy config set /agent_task/rotation \
-  '{"entries":[{"backend":"pi","model":"roadie/anthropic-claude-sonnet-5-5"}]}' --json
+  '{"entries":[{"backend":"pi","model":"provider/model"}]}' --json
 homeboy agent-task providers --validate-readiness
 ```
 
@@ -1148,8 +1172,8 @@ homeboy agent-task review "$run_id" \
   arrays for apply candidates, completed with `--to-worktree` when supplied.
 - `transport.chat_state_required: false`, making Homeboy the source of truth.
 
-This is the terminal/daemon-owned review surface for fleet cooking. Kimaki or any
-other chat UI should submit, poll, render, and call these commands rather than
+This is the terminal/daemon-owned review surface for fleet cooking. A chat UI
+should submit, poll, render, and call these commands rather than
 owning scheduling, state, artifacts, reconciliation, or promotion.
 
 ## Provider Capacity
@@ -1385,11 +1409,47 @@ evidence to the agent.
 
 `homeboy agent-task cook-feedback <cook> --file feedback.md` records operator
 findings and invokes recovery when a revision is admissible. For a terminal,
-published Cook with an open PR, this reserves another attempt in the same Cook,
-keeps its destination and publication recipe, and returns the recovery receipt.
+published Cook with an open PR, this reserves another attempt in the same Cook
+and returns the recovery receipt. The successor uses the PR URL from the
+publication receipt to rework the existing head, not the original issue's
+workspace route. It keeps the issue context, destination and publication recipe.
 The provider receives pending feedback at dispatch; normal gates and publication
-still apply. Exhausted attempt budgets and closed or merged PRs refuse feedback
-with a replacement Cook command rather than silently storing unactionable work.
+still apply. If feedback is already pending, `homeboy agent-task recover <cook>`
+returns the queued successor's run ID, or a refusal if it cannot reserve one.
+Exhausted budgets, closed or merged PRs, receipts without a GitHub PR URL,
+and GitHub state checks that fail or time out refuse feedback rather than
+silently storing unactionable work.
+
+To verify this flow live, use a published Cook whose PR the operator has
+approved for the test. It must be open and the Cook must have attempt budget
+left. Put a small, specific change that is not already present in `feedback.md`.
+From the controller that owns the Cook, record the PR's branch and head before
+submitting the finding. Confirm the selected Cook candidate matches the PR head,
+then set `reviewed_head` to that `headRefOid`:
+
+```bash
+gh pr view "$pr_url" --json url,state,headRefName,headRefOid
+homeboy agent-task status "$cook_id" --full
+homeboy agent-task cook-feedback "$cook_id" --candidate "$reviewed_head" \
+  --file feedback.md --output ./feedback-receipt.json
+```
+
+A recovery receipt may acknowledge admission before it identifies the next
+attempt. Use `homeboy agent-task status "$cook_id" --full` to resolve the new
+attempt, then watch that attempt by ID rather than watching the already terminal
+source attempt. After it publishes, check the ledger and the PR again:
+
+```bash
+homeboy agent-task status "$attempt_id" --exact --watch
+homeboy agent-task cook-feedback "$cook_id" --status
+gh pr view "$pr_url" --json url,state,headRefName,headRefOid
+```
+
+Quote the receipt, successor attempt ID and gate verdict, and before/after PR
+heads in the review. The finding's `consumed_by_attempt_id` must identify the
+successor, the PR URL and branch must be unchanged, and the new commit must
+address the finding. A queued receipt or a changed head alone does not prove
+this flow worked.
 
 When a promotion's gates fail, Cook converts the promotion report and the
 original `AgentTaskRequest` into a provider-neutral feedback decision

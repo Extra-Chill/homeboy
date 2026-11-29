@@ -333,10 +333,9 @@ fn detached_handoff_fence_rejects_cancellation() {
     let store = AgentTaskLifecycleStore::new(context.path_roots());
     let cook_id = "handoff-fence-cook";
     let mut handoff = record(&store, cook_id, "fence");
-    handoff.metadata["detached_cook_handoff"] = json!({
-        "cook_id": cook_id,
-        "state": "pending",
-    });
+    handoff.set_detached_handoff_for_test(Some(crate::agent_task_lifecycle::DetachedHandoff::new(
+        crate::agent_task_lifecycle::DetachedAdmission::PreSupervisor,
+    )));
     store.write_record(&handoff).unwrap();
     store
         .require_detached_cook_handoff_fence_open(cook_id)

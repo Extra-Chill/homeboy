@@ -87,7 +87,7 @@ pub(super) fn run_report(args: FuzzReportArgs) -> homeboy::core::Result<FuzzRepo
 }
 
 pub(super) fn fuzz_observation_hotspots(campaign: &FuzzCampaign) -> Option<FuzzHotspotSet> {
-    parse_fuzz_observation_set_value(&campaign.metadata)
+    parse_fuzz_observation_set_value(campaign.metadata.as_json())
         .map(|set| rank_fuzz_observation_set_hotspots(&set))
 }
 
@@ -256,7 +256,7 @@ pub(super) fn evaluate_expected_metric_gates(
 
 pub(super) fn fuzz_campaign_metric(campaign: &FuzzCampaign, metric: &str) -> Option<f64> {
     let mut metrics = BTreeMap::new();
-    collect_value_metrics(None, &campaign.metadata, &mut metrics);
+    collect_value_metrics(None, campaign.metadata.as_json(), &mut metrics);
     for (key, value) in &campaign.extra {
         collect_value_metrics(Some(key), value, &mut metrics);
     }
@@ -448,7 +448,7 @@ fn artifact_ref_count(envelope: &FuzzResultEnvelope, kind: &str) -> usize {
                 .iter()
                 .filter(|artifact| artifact.kind == kind)
                 .count()
-                + metadata_artifact_kind_count(&campaign.metadata, kind)
+                + metadata_artifact_kind_count(campaign.metadata.as_json(), kind)
         })
         .unwrap_or(0);
 
@@ -557,7 +557,7 @@ fn case_evidence_artifact_count(
                 .contains(&artifact.kind.as_str())
         })
         .count();
-    campaign_artifacts + metadata_case_evidence_artifact_count(&campaign.metadata, profile)
+    campaign_artifacts + metadata_case_evidence_artifact_count(campaign.metadata.as_json(), profile)
 }
 
 fn metadata_case_evidence_artifact_count(
@@ -664,7 +664,7 @@ pub(super) fn fuzz_coverage_completeness(
 pub(super) fn fuzz_performance_hotspots(campaign: &FuzzCampaign) -> PerformanceHotspotSummary {
     let mut points = Vec::new();
 
-    collect_metadata_metric_points(&campaign.id, &campaign.metadata, &mut points);
+    collect_metadata_metric_points(&campaign.id, campaign.metadata.as_json(), &mut points);
     collect_extra_metric_points(&campaign.id, &campaign.extra, &mut points);
 
     if let Some(summary) = campaign.coverage_summary.as_ref() {

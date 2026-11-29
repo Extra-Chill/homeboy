@@ -27,7 +27,12 @@ pub const MAX_RUN_PAGE_LIMIT: i64 = 1000;
 /// answer. A wrong answer is worse than a loud one.
 pub const MAX_EXHAUSTIVE_RUN_ROWS: i64 = 100_000;
 
-const ACTIVE_TASK_SCOPE_QUERY: &str = r#"
+// Each branch names a predicate shared by the existing and fresh partial
+// indexes. A single OR with a subset of the old predicates does not imply
+// the old index predicate to SQLite's query planner.
+macro_rules! active_task_scope_branch {
+    ($predicate:literal) => {
+        concat!(r#"
     SELECT id,
            COALESCE(
                json_extract(metadata_json, '$.agent_task_run.metadata.caller_workspace.repository'),
@@ -41,12 +46,21 @@ const ACTIVE_TASK_SCOPE_QUERY: &str = r#"
     WHERE kind = 'agent-task'
       AND json_extract(metadata_json, '$.agent_task_run.state') IN ('queued', 'running')
       AND json_extract(metadata_json, '$.agent_task_run.metadata.client_context.caller_context') = ?1
-      AND (json_type(metadata_json, '$.agent_task_run.metadata.caller_workspace') IS NOT NULL
-           OR json_type(metadata_json, '$.agent_task_run.metadata.detached_cook_handoff') = 'object'
-           OR json_type(metadata_json, '$.agent_task_run.metadata.unmaterialized_cook_admission') = 'object'
-           OR json_type(metadata_json, '$.agent_task_run.metadata.cook_id') = 'text')
-    LIMIT 33
-"#;
+      AND "#, $predicate)
+    };
+}
+
+const ACTIVE_TASK_SCOPE_QUERY: &str = concat!(
+    active_task_scope_branch!("json_type(metadata_json, '$.agent_task_run.metadata.caller_workspace') IS NOT NULL"),
+    " UNION ALL ",
+    active_task_scope_branch!("json_type(metadata_json, '$.agent_task_run.metadata.unmaterialized_cook_admission') = 'object'
+        AND json_type(metadata_json, '$.agent_task_run.metadata.caller_workspace') IS NULL"),
+    " UNION ALL ",
+    active_task_scope_branch!("json_type(metadata_json, '$.agent_task_run.metadata.cook_id') = 'text'
+        AND json_type(metadata_json, '$.agent_task_run.metadata.caller_workspace') IS NULL
+        AND json_type(metadata_json, '$.agent_task_run.metadata.unmaterialized_cook_admission') IS NOT 'object'"),
+    " LIMIT 33",
+);
 
 /// Whether any live agent-task record holds an unmaterialized Cook admission.
 ///
@@ -2012,16 +2026,22 @@ impl ObservationStore {
     /// Kinds listed in `cutoffs.per_kind` use their own cutoff; every other
     /// kind uses `cutoffs.default_before`. Unknown statuses are deliberately
     /// retained rather than guessed terminal.
-    pub fn terminal_run_ids_before(
+    pub(crate) fn terminal_run_page(
         &self,
         cutoffs: &crate::observation::TerminalRunCutoffs,
+        after: Option<&crate::observation::run_retention_policy::TerminalRunPosition>,
         limit: i64,
-    ) -> Result<Vec<String>> {
-        let mut values: Vec<&str> = Vec::new();
+    ) -> Result<
+        Vec<(
+            crate::observation::run_retention_policy::TerminalRunPosition,
+            String,
+        )>,
+    > {
+        let mut values: Vec<Option<&str>> = Vec::new();
         let mut clauses = Vec::new();
         for (kind, before) in &cutoffs.per_kind {
-            values.push(kind);
-            values.push(before);
+            values.push(Some(kind));
+            values.push(Some(before));
             clauses.push(format!(
                 "(kind = ?{} AND finished_at < ?{})",
                 values.len() - 1,
@@ -2036,22 +2056,49 @@ impl ObservationStore {
                 .join(", ");
             default_clause.push_str(&format!("kind NOT IN ({kinds}) AND "));
         }
-        values.push(&cutoffs.default_before);
+        values.push(Some(&cutoffs.default_before));
         default_clause.push_str(&format!("finished_at < ?{})", values.len()));
         clauses.push(default_clause);
+        values.push(after.map(|key| key.finished_at.as_str()));
+        values.push(after.map(|key| key.id.as_str()));
+        let time = values.len() - 1;
+        let id = values.len();
         let sql = format!(
-            "SELECT id FROM runs WHERE {TERMINAL_RUN_STATUS_PREDICATE} AND ({}) ORDER BY finished_at ASC, rowid ASC LIMIT {}",
+            "SELECT finished_at, id, kind FROM runs WHERE {TERMINAL_RUN_STATUS_PREDICATE} AND ({}) \
+             AND (?{time} IS NULL OR (finished_at, id) > (?{time}, ?{id})) \
+             ORDER BY finished_at, id LIMIT {}",
             clauses.join(" OR "),
-            limit.clamp(1, 1000)
+            limit.clamp(1, MAX_RUN_PAGE_LIMIT) + 1
         );
         let mut statement = self
             .connection
             .prepare(&sql)
             .map_err(sqlite_error("prepare terminal run retention candidates"))?;
         let rows = statement
-            .query_map(params_from_iter(values), |row| row.get(0))
+            .query_map(params_from_iter(values), |row| {
+                Ok((
+                    crate::observation::run_retention_policy::TerminalRunPosition {
+                        finished_at: row.get(0)?,
+                        id: row.get(1)?,
+                    },
+                    row.get(2)?,
+                ))
+            })
             .map_err(sqlite_error("list terminal run retention candidates"))?;
         collect_rows(rows, "collect terminal run retention candidates")
+    }
+
+    pub(crate) fn is_terminal_retention_candidate(
+        &self,
+        position: &crate::observation::run_retention_policy::TerminalRunPosition,
+    ) -> Result<bool> {
+        self.connection
+            .query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM runs WHERE id = ?1 AND finished_at = ?2 AND {TERMINAL_RUN_STATUS_PREDICATE})"),
+                params![position.id, position.finished_at],
+                |row| row.get(0),
+            )
+            .map_err(sqlite_error("revalidate terminal run retention candidate"))
     }
 
     /// Delete terminal runs and every run-owned child row, set-based.
@@ -2061,7 +2108,8 @@ impl ObservationStore {
     /// explicitly so older databases that did not enable SQLite foreign keys
     /// keep referential integrity, and every statement repeats the terminal
     /// status predicate so a run that is still active is never touched.
-    pub fn delete_terminal_runs(&mut self, ids: &[String]) -> Result<()> {
+    pub fn delete_terminal_runs(&mut self, ids: &[String]) -> Result<usize> {
+        let mut removed = 0;
         for batch in ids.chunks(TERMINAL_RUN_DELETE_BATCH) {
             let placeholders = (1..=batch.len())
                 .map(|index| format!("?{index}"))
@@ -2078,7 +2126,7 @@ impl ObservationStore {
                 )
                 .map_err(sqlite_error(format!("delete terminal run {table}")))?;
             }
-            tx.execute(
+            removed += tx.execute(
                 &format!(
                     "DELETE FROM runs WHERE id IN ({placeholders}) AND {TERMINAL_RUN_STATUS_PREDICATE}"
                 ),
@@ -2089,7 +2137,8 @@ impl ObservationStore {
                 .map_err(sqlite_error("commit terminal run retention batch"))?;
         }
         self.compact_run_metadata()?;
-        self.reclaim_retention_pages()
+        self.reclaim_retention_pages()?;
+        Ok(removed)
     }
 
     /// Reclaim only a small page budget, not the entire multi-GB freelist.
@@ -2943,14 +2992,10 @@ mod tests {
                 serde_json::json!(["owner"])
             );
             let mut pending_cook = scoped_run("pending-cook", "caller", "queued", None);
-            let metadata = pending_cook.metadata_json["agent_task_run"]["metadata"]
-                .as_object_mut()
-                .unwrap();
-            metadata.remove("caller_workspace");
-            metadata.insert(
-                "detached_cook_handoff".into(),
-                serde_json::json!({"state": "pending"}),
-            );
+            // A detached root publishes a caller workspace slot even while its
+            // checkout is not known, so its active scope is reported as pending.
+            pending_cook.metadata_json["agent_task_run"]["metadata"]["caller_workspace"] =
+                serde_json::Value::Null;
             store.upsert_imported_run(&pending_cook).unwrap();
             assert_eq!(
                 store.active_task_scope("caller").unwrap()["pending_run_ids"],

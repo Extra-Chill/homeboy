@@ -1046,27 +1046,12 @@ fn values_for_declared_path_flag(args: &[String], flag: &str) -> Vec<String> {
 
 fn values_for_declared_setting_path(args: &[String], setting_path: &str) -> Vec<String> {
     let mut values = Vec::new();
-    let mut iter = args.iter().peekable();
-    while let Some(arg) = iter.next() {
-        if arg == "--" {
-            break;
-        }
-        let (raw, json) = if arg == "--setting" || arg == "--setting-json" {
-            let json = arg == "--setting-json";
-            let Some(raw) = iter.next() else { continue };
-            (raw.as_str(), json)
-        } else if let Some(raw) = arg.strip_prefix("--setting=") {
-            (raw, false)
-        } else if let Some(raw) = arg.strip_prefix("--setting-json=") {
-            (raw, true)
-        } else {
-            continue;
-        };
+    for (raw, json) in path_setting_args(args) {
         let Some((key, value)) = raw.split_once('=') else {
             continue;
         };
         if key == setting_path {
-            values.push(value.to_string());
+            push_path_setting_value(raw, json, &mut values);
         } else if json {
             let Some(suffix) = setting_path
                 .strip_prefix(key)
@@ -1088,9 +1073,8 @@ fn values_for_declared_setting_path(args: &[String], setting_path: &str) -> Vec<
 }
 
 pub(super) fn path_values_extra_workspaces(
-    values: Vec<String>,
+    values: impl IntoIterator<Item = (String, &'static str)>,
     source_path: &Path,
-    role: &str,
 ) -> Result<Vec<ExtraLabWorkspace>> {
     let source_canon = source_path
         .canonicalize()
@@ -1098,7 +1082,7 @@ pub(super) fn path_values_extra_workspaces(
     let mut seen = BTreeSet::new();
     let mut workspaces = Vec::new();
 
-    for value in values {
+    for (value, role) in values {
         add_candidate_extra_workspace(&value, role, &source_canon, &mut seen, &mut workspaces)?;
     }
 
@@ -1509,31 +1493,32 @@ fn read_agent_task_plan_spec_to_string(spec: &str, source_path: &Path) -> Result
     })
 }
 
+fn path_setting_args(args: &[String]) -> impl Iterator<Item = (&str, bool)> {
+    let mut args = args.iter().take_while(|arg| *arg != "--");
+    std::iter::from_fn(move || loop {
+        let arg = args.next()?;
+        if arg == "--setting" || arg == "--setting-json" {
+            return args
+                .next()
+                .map(|raw| (raw.as_str(), arg == "--setting-json"));
+        }
+        if let Some(raw) = arg.strip_prefix("--setting=") {
+            return Some((raw, false));
+        }
+        if let Some(raw) = arg.strip_prefix("--setting-json=") {
+            return Some((raw, true));
+        }
+    })
+}
+
 pub(super) fn path_setting_values(args: &[String]) -> Vec<String> {
     let mut values = Vec::new();
-    let mut iter = args.iter().peekable();
-    let mut passthrough = false;
-    while let Some(arg) = iter.next() {
-        if passthrough {
-            continue;
-        }
-        if arg == "--" {
-            passthrough = true;
-            continue;
-        }
-        if arg == "--setting" || arg == "--setting-json" {
-            if let Some(raw) = iter.next() {
-                push_path_setting_value(raw, &mut values);
-            }
-            continue;
-        }
-        if let Some(raw) = arg
-            .strip_prefix("--setting=")
-            .or_else(|| arg.strip_prefix("--setting-json="))
-        {
-            push_path_setting_value(raw, &mut values);
-        }
+    for (raw, json) in path_setting_args(args) {
+        push_path_setting_value(raw, json, &mut values);
     }
+    // Inferred inputs must be controller paths, not arbitrary setting strings
+    // that happen to name an entry in Homeboy's current directory.
+    values.retain(|value| Path::new(value).is_absolute() || value.starts_with("~/"));
     values
 }
 

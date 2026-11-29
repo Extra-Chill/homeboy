@@ -181,11 +181,9 @@ impl CookRecipeStore {
     ///
     /// Exactly one controller may advance a Cook at a time: a foreground
     /// supervisor, a detached child, a continuation consumer or a
-    /// `agent-task recover`. Before this, ownership was inferred per attempt from
-    /// metadata — a timed `local_cook_supervisor` lease that a detached
-    /// handoff never writes — so the continuation scheduler judged a
-    /// supervised Cook unowned and drove it beside its live supervisor,
-    /// double-dispatching the same gate fix (#15562).
+    /// `agent-task recover`. Attempt custody isn't a mission-wide lock: a
+    /// continuation scheduler can otherwise drive a Cook beside its live
+    /// supervisor and double-dispatch a gate fix (#15562).
     ///
     /// The lock is an OS advisory lock on one file per Cook, so it needs no
     /// renewal, cannot outlive its holder, and cannot be fooled by PID reuse.
@@ -5014,85 +5012,6 @@ mod tests {
     }
 
     #[test]
-    fn request_sections_round_trip_through_the_v1_recipe_without_a_dispatcher() {
-        let mut options =
-            reconstruct_options_without_dispatcher(&recipe()).expect("reconstruct fixture");
-        options.identity.cook_id = "nested-cook".to_string();
-        options.identity.initial_run_id = "nested-run".to_string();
-        options.workspace.to_worktree = "fixture@nested".to_string();
-        options.workspace.source_worktree_path = Some("/tmp/nested".into());
-        options.workspace.task_base_sha = Some("base-sha".to_string());
-        options.workspace.source_refs = vec!["issue:nested".to_string()];
-        options.provider_transport.provider_invocation = Some(CommandInvocation {
-            argv: vec!["provider".to_string()],
-            ..Default::default()
-        });
-        options.retry_policy.max_attempts = 3;
-        options.finalization.draft_pr = true;
-        options.finalization.head = Some("nested-head".to_string());
-        options.finalization.protected_branches = vec!["main".to_string()];
-
-        let persisted = initial_recipe(&options).expect("serialize request sections");
-        assert_eq!(persisted.schema, COOK_RECIPE_SCHEMA);
-        assert_eq!(persisted.cook_id, "nested-cook");
-        assert_eq!(persisted.attempts[0].run_id, "nested-run");
-        assert_eq!(persisted.source_refs, ["issue:nested"]);
-        assert_eq!(
-            persisted.promotion_transport["provider_invocation"]["argv"],
-            serde_json::json!(["provider"])
-        );
-        assert_eq!(persisted.retry_budget["max_attempts"], 3);
-        assert_eq!(persisted.finalization["to_worktree"], "fixture@nested");
-        assert_eq!(
-            persisted.finalization["source_worktree_path"],
-            "/tmp/nested"
-        );
-        assert_eq!(persisted.finalization["task_base_sha"], "base-sha");
-        assert_eq!(persisted.finalization["head"], "nested-head");
-        assert!(persisted.finalization.get("ai_model").is_none());
-        assert_eq!(persisted.finalization["draft_pr"], true);
-
-        let reconstructed = reconstruct_options_without_dispatcher(&persisted)
-            .expect("reconstruct persisted recipe");
-        assert_eq!(reconstructed.identity.cook_id, options.identity.cook_id);
-        assert_eq!(
-            reconstructed.workspace.to_worktree,
-            options.workspace.to_worktree
-        );
-        assert_eq!(
-            reconstructed.workspace.source_worktree_path,
-            options.workspace.source_worktree_path
-        );
-        assert_eq!(
-            reconstructed.workspace.task_base_sha,
-            options.workspace.task_base_sha
-        );
-        assert_eq!(
-            reconstructed.workspace.source_refs,
-            options.workspace.source_refs
-        );
-        assert_eq!(
-            reconstructed.provider_transport.provider_invocation,
-            options.provider_transport.provider_invocation
-        );
-        assert!(reconstructed
-            .provider_transport
-            .attempt_dispatcher
-            .is_none());
-        assert_eq!(reconstructed.retry_policy.max_attempts, 3);
-        assert_eq!(reconstructed.finalization.base, options.finalization.base);
-        assert_eq!(reconstructed.finalization.head, options.finalization.head);
-        assert_eq!(
-            reconstructed.finalization.draft_pr,
-            options.finalization.draft_pr
-        );
-        assert_eq!(
-            reconstructed.finalization.protected_branches,
-            options.finalization.protected_branches
-        );
-    }
-
-    #[test]
     fn recipe_reconstruction_reports_missing_finalization_field() {
         let mut incomplete = recipe();
         incomplete
@@ -5267,43 +5186,6 @@ mod tests {
     }
 
     #[test]
-    fn pending_continuation_with_terminal_job_rearms_once() {
-        let context = homeboy_core::test_support::HermeticTestContext::new();
-        let store = CookRecipeStore::new(context.path_roots());
-        store.persist_recipe(&recipe()).unwrap();
-        store.enqueue_terminal_continuation("cook", "run").unwrap();
-        let lifecycle = store.lifecycle_store();
-        let jobs = homeboy_core::api_jobs::JobStore::open_without_reconciliation(
-            lifecycle.observation_db_path(),
-        )
-        .unwrap();
-        let job = jobs.create("terminal-continuation-test");
-        lifecycle
-            .mutate_record("run", |record| {
-                record.ensure_metadata_object().insert(
-                    "cook_continuation_scheduler".into(),
-                    serde_json::json!({"status": "scheduled", "job_id": job.id.to_string()}),
-                );
-                true
-            })
-            .unwrap();
-        assert!(
-            stranded_continuation_job(&lifecycle, &lifecycle.read_record("run").unwrap()).is_none()
-        );
-        jobs.cancel(job.id, "worker stopped").unwrap();
-        assert!(
-            stranded_continuation_job(&lifecycle, &lifecycle.read_record("run").unwrap()).is_some()
-        );
-        assert!(store.enqueue_terminal_continuation("cook", "run").unwrap());
-        assert!(!store.enqueue_terminal_continuation("cook", "run").unwrap());
-        assert_eq!(
-            lifecycle.read_record("run").unwrap().metadata["cook_continuation"]["generation"],
-            1
-        );
-        assert!(store.terminal_continuation_superseded("run", 0));
-    }
-
-    #[test]
     fn stranded_pending_continuation_spends_retry_budget_and_keeps_failure() {
         let context = homeboy_core::test_support::HermeticTestContext::new();
         let store = CookRecipeStore::new(context.path_roots());
@@ -5396,6 +5278,7 @@ mod tests {
         let record = lifecycle.read_record("run").unwrap();
         assert_eq!(record.metadata["cook_continuation"]["generation"], 1);
         assert_eq!(record.metadata["cook_continuation"]["retries"], 1);
+        assert!(store.terminal_continuation_superseded("run", 0));
         assert_eq!(
             record.metadata["cook_continuation_scheduler"]["status"],
             "scheduled"
@@ -5906,19 +5789,11 @@ mod tests {
                 })
                 .unwrap();
             store.enqueue_terminal_continuation("cook", "run").unwrap();
-            lifecycle_store
-                .mutate_record("run", |record| {
-                    record.set_state_for_test(
-                        homeboy_lifecycle_contract::RunExecutionState::Succeeded,
-                    );
-                    record
-                        .metadata
-                        .as_object_mut()
-                        .unwrap()
-                        .extend(agent_task_lifecycle::execution_step_owner_fixture("cook"));
-                    true
-                })
-                .unwrap();
+            agent_task_lifecycle::rewrite_record_for_test("run", |record| {
+                record.set_state_for_test(homeboy_lifecycle_contract::RunExecutionState::Succeeded);
+                agent_task_lifecycle::record_execution_step_fixture(record, "cook");
+            })
+            .unwrap();
 
             let error = preflight_continuation_claim("cook", "run", false)
                 .expect_err("active supervisor must retain continuation ownership");

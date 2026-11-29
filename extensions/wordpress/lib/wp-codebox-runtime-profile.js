@@ -1,5 +1,8 @@
 'use strict';
 
+/**
+ * Internal dependencies
+ */
 const {
   runtimeContractSchemas,
 } = require('./wp-codebox-runtime-contract-source');

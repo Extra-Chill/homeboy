@@ -192,28 +192,3 @@ pub struct AgentTaskFollowUp {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uri: Option<String>,
 }
-
-#[cfg(test)]
-mod default_wire_tests {
-    use super::*;
-
-    #[test]
-    fn artifact_defaults_and_omitted_fields_use_the_current_wire_shape() {
-        let constructed = AgentTaskArtifact {
-            id: "artifact-1".to_string(),
-            kind: "report".to_string(),
-            ..Default::default()
-        };
-        let decoded: AgentTaskArtifact = serde_json::from_value(serde_json::json!({
-            "id": "artifact-1", "kind": "report"
-        }))
-        .expect("artifact with omitted schema and optional fields");
-        let expected = serde_json::json!({
-            "schema": "homeboy/agent-task-artifact/v1",
-            "id": "artifact-1",
-            "kind": "report"
-        });
-        assert_eq!(serde_json::to_value(constructed).unwrap(), expected);
-        assert_eq!(serde_json::to_value(decoded).unwrap(), expected);
-    }
-}

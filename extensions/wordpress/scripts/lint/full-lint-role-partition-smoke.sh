@@ -11,9 +11,9 @@ COMPONENT_DIR="${TMP_DIR}/component"
 PHPCS_ARGS_FILE="${TMP_DIR}/phpcs-args.txt"
 
 PRODUCTION_REL="plugin.php"
-HARNESS_REL="tests/smoke-deliberately-non-wpcs.php"
+HARNESS_REL="tests/Support/BookingTestHarness.php"
 
-mkdir -p "${EXTENSION_DIR}/vendor/bin" "${EXTENSION_DIR}/scripts/lint" "${EXTENSION_DIR}/rulesets" "${COMPONENT_DIR}/tests"
+mkdir -p "${EXTENSION_DIR}/vendor/bin" "${EXTENSION_DIR}/scripts/lint" "${EXTENSION_DIR}/rulesets" "${COMPONENT_DIR}/tests/Support"
 touch "${EXTENSION_DIR}/phpcs.xml.dist"
 touch "${EXTENSION_DIR}/rulesets/homeboy-wordpress-project.xml"
 
@@ -67,7 +67,7 @@ assert_args_exclude() {
     fi
 }
 
-run_full_lint() {
+run_lint() {
     : > "$PHPCS_ARGS_FILE"
     HOMEBOY_EXTENSION_PATH="$EXTENSION_DIR" \
     HOMEBOY_COMPONENT_PATH="$COMPONENT_DIR" \
@@ -80,36 +80,29 @@ run_full_lint() {
 
 # Full-repository lint must partition by WordPress lint role: the production
 # file runs through PHPCS, the test harness gets php -l only (#2799).
-run_full_lint
+run_lint
 assert_args_contain "${COMPONENT_DIR}/${PRODUCTION_REL}"
 assert_args_exclude "${COMPONENT_DIR}/${HARNESS_REL}"
 
-# Scoped glob behavior is unchanged: the partition applies to explicit globs
-# too, so the harness stays on php -l and only the production file hits PHPCS.
-: > "$PHPCS_ARGS_FILE"
-(
-    cd "$COMPONENT_DIR"
-    HOMEBOY_EXTENSION_PATH="$EXTENSION_DIR" \
-    HOMEBOY_COMPONENT_PATH="$COMPONENT_DIR" \
-    HOMEBOY_COMPONENT_ID="full-lint-role-partition-fixture" \
-    HOMEBOY_SUMMARY_MODE=1 \
-    HOMEBOY_STEP="phpcs" \
-    HOMEBOY_LINT_GLOB="{${PRODUCTION_REL},${HARNESS_REL}}" \
-    PHPCS_ARGS_FILE="$PHPCS_ARGS_FILE" \
-        bash "$RUNNER" >/dev/null 2>&1
-)
+# A changed-file glob must apply the same partition, even when invoked
+# outside the component working directory.
+HOMEBOY_LINT_GLOB="{${PRODUCTION_REL},${HARNESS_REL}}" run_lint
 assert_args_contain "${PRODUCTION_REL}"
 assert_args_exclude "${HARNESS_REL}"
 
-# The harness must still be syntax-gated outside the production profile: a
-# broken harness fails the full lint without ever reaching PHPCS.
+# A directory glob also keeps its test helper off the production lint path.
+HOMEBOY_LINT_GLOB="{${PRODUCTION_REL},tests}" run_lint
+assert_args_contain "${PRODUCTION_REL}"
+assert_args_exclude "${HARNESS_REL}"
+
+# A broken test helper in a mixed scope fails the syntax check before PHPCS.
 printf '%s\n' '<?php' 'function broken( {' > "${COMPONENT_DIR}/${HARNESS_REL}"
 set +e
-run_full_lint
+HOMEBOY_LINT_GLOB="{${PRODUCTION_REL},${HARNESS_REL}}" run_lint
 broken_harness_rc=$?
 set -e
 if [ "$broken_harness_rc" -eq 0 ]; then
-    echo "FAIL: full lint passed despite broken syntax in the non-runtime test harness" >&2
+    echo "FAIL: range lint passed despite broken syntax in the test helper" >&2
     exit 1
 fi
 assert_args_exclude "${HARNESS_REL}"

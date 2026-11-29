@@ -419,9 +419,7 @@ where
     fire_runner_direct_notification(
         terminal_notification_run_id(mirror_run_id.as_deref(), flow.run_id.as_deref()),
         &job,
-        flow.lab_runner_workload
-            .as_ref()
-            .and_then(|workload| workload.notification_route.as_ref()),
+        flow.lab_runner_workload.as_ref(),
     );
     let artifacts = mirrored
         .map(|evidence| evidence.artifacts)

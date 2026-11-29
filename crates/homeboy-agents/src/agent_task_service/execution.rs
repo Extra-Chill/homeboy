@@ -2596,7 +2596,17 @@ fn retryable_cook_attempt(
     if operator_revision {
         let promotion =
             super::persisted_promotion_for_attempt_in_store(lifecycle_store, &source.run_id)?;
+        let published_pr = super::cook_recovery::published_pull_request(source);
+        let rework_url = published_pr
+            .as_deref()
+            .map(super::cook_recovery::published_feedback_pr_url)
+            .transpose()?;
         for task in &mut plan.tasks {
+            if let Some(pr) = rework_url {
+                // The issue still supplies the Cook's source context; the
+                // attempt must enter through the published PR's rework route.
+                task.workspace.task_url = Some(pr.to_string());
+            }
             if let Some(root) = promotion
                 .as_ref()
                 .and_then(|report| report.provenance["worktree_path"].as_str())
@@ -2608,8 +2618,7 @@ fn retryable_cook_attempt(
             if !task.inputs.is_object() {
                 task.inputs = serde_json::json!({});
             }
-            // Keep the destination binding and publication recipe. The next
-            // provider starts from the delivered branch, not an old artifact.
+            // Keep the destination binding and publication recipe.
             task.inputs["cook_loop"] = serde_json::json!({
                 "source_run_id": source.run_id,
                 "operator_feedback": true,
@@ -3544,21 +3553,25 @@ mod tests {
     }
 
     #[test]
-    fn validate_plan_rejects_unsupported_plan_schema_with_structured_failure() {
+    fn validate_plan_reports_structured_input_failures() {
         let workspace = tempfile::tempdir().expect("workspace");
-        let mut plan = one_task_plan("schema-plan", workspace.path());
-        plan.schema = "homeboy/agent-task-plan/v999".to_string();
+        let plan = one_task_plan("invalid-plan", workspace.path());
+        let mut unknown_schema = plan.clone();
+        unknown_schema.schema = "homeboy/agent-task-plan/v999".to_string();
+        let mut duplicate_task = plan;
+        duplicate_task.tasks.push(duplicate_task.tasks[0].clone());
 
-        let report = validate_plan_spec(&serde_json::to_string(&plan).expect("plan JSON"));
-
-        assert!(!report.valid);
-        assert_eq!(report.plan_id.as_deref(), Some("schema-plan"));
-        assert_eq!(report.failures.len(), 1);
-        assert_eq!(
-            report.failures[0].kind,
-            AgentTaskPlanValidationKind::InvalidInput
-        );
-        assert_eq!(report.failures[0].code, "validation.invalid_argument");
+        for (plan, message) in [(unknown_schema, "schema"), (duplicate_task, "unique")] {
+            let report = validate_plan_spec(&serde_json::to_string(&plan).expect("plan JSON"));
+            assert!(!report.valid, "{message}");
+            assert_eq!(report.plan_id.as_deref(), Some("invalid-plan"));
+            let [failure] = report.failures.as_slice() else {
+                panic!("expected one validation failure for {message}");
+            };
+            assert_eq!(failure.kind, AgentTaskPlanValidationKind::InvalidInput);
+            assert_eq!(failure.code, "validation.invalid_argument");
+            assert!(failure.reason.contains(message), "{}", failure.reason);
+        }
     }
 
     #[test]
@@ -3612,17 +3625,6 @@ mod tests {
             plan.clone().canonicalize().homeboy_plan,
             "the portable plan projection is rebuilt with the override"
         );
-    }
-
-    #[test]
-    fn validate_plan_structure_rejects_duplicate_tasks() {
-        let workspace = tempfile::tempdir().expect("workspace");
-        let mut duplicate = one_task_plan("duplicate-plan", workspace.path());
-        duplicate.tasks.push(duplicate.tasks[0].clone());
-        assert!(validate_plan_structure(&duplicate)
-            .expect_err("duplicate task")
-            .message
-            .contains("unique"));
     }
 
     #[test]
@@ -4216,7 +4218,7 @@ mod tests {
     /// Submission stamps the submitting caller's `client_context` from the
     /// ambient `HOMEBOY_CALLER_CONTEXT`/`HOMEBOY_REQUESTER`. A Cook retry
     /// prepared without it, or submitted by a different session, is the same
-    /// work; before this, every Cook retry from a Roadie session failed with
+    /// work; before this, every Cook retry from an external session failed with
     /// "reserved controller plan differs from the frozen retry preparation".
     #[test]
     fn retry_identity_ignores_the_submitting_caller_context() {
@@ -4225,11 +4227,11 @@ mod tests {
         for (expected, observed) in [
             (
                 Value::Null,
-                json!({"client_context": {"caller_context": "roadie:session:b"}}),
+                json!({"client_context": {"caller_context": "sample:session:b"}}),
             ),
             (
-                json!({"client_context": {"caller_context": "roadie:session:a"}, "repo": "r"}),
-                json!({"client_context": {"requester": "discord:user:1"}, "repo": "r"}),
+                json!({"client_context": {"caller_context": "sample:session:a"}, "repo": "r"}),
+                json!({"client_context": {"requester": "sample:user:1"}, "repo": "r"}),
             ),
         ] {
             let mut expected_plan = prepared.clone();

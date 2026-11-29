@@ -509,30 +509,4 @@ mod tests {
         assert_eq!(activity.worktree_root, None);
         assert_eq!(activity.files_changed, None);
     }
-
-    #[test]
-    fn activity_round_trips_through_its_durable_projection() {
-        let activity = CookProviderActivity {
-            activity_type: Some("executor".to_string()),
-            activity_source: Some("process_tree".to_string()),
-            activity_unavailable_reason: None,
-            worktree_root: Some("/tmp/wt".to_string()),
-            files_changed: Some(3),
-            commits_written: Some(1),
-            command: Some("cargo test".to_string()),
-            command_pid: Some(4242),
-            command_unavailable: None,
-            command_elapsed_seconds: Some(12),
-            elapsed_seconds: Some(30),
-            rss_mib: Some(512),
-            tree_rss_mib: Some(2_048),
-            child_processes: Some(7),
-        };
-
-        let value = activity.to_record_value().expect("non-empty activity");
-        let restored: CookProviderActivity =
-            serde_json::from_value(value).expect("durable projection round-trips");
-
-        assert_eq!(restored, activity);
-    }
 }

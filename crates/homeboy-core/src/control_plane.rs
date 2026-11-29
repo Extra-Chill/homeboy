@@ -692,15 +692,23 @@ struct NoopProvider;
 
 impl ControlPlaneProvider for NoopProvider {}
 
-homeboy_engine_primitives::provider_registry! {
+homeboy_engine_primitives::provider_registry_arc! {
     provider: dyn ControlPlaneProvider,
     noop: NoopProvider,
-    /// Register the control-plane orchestration provider. Called once at
-    /// startup by the agent-task layer.
-    register: pub fn register_control_plane_provider,
-    /// Run `f` against the registered provider, or the no-op provider if none
-    /// is registered.
-    with: fn with_provider,
+    register: fn register_provider,
+    active: fn active_provider,
+}
+
+/// Register the control-plane orchestration provider.
+pub fn register_control_plane_provider(provider: Box<dyn ControlPlaneProvider>) {
+    register_provider(Arc::from(provider));
+}
+
+fn with_provider<T>(f: impl FnOnce(&dyn ControlPlaneProvider) -> T) -> T {
+    // Only hold the registry lock while cloning the provider. Recover can
+    // dispatch a nested Retry through this very registry (#18809).
+    let provider = active_provider();
+    f(provider.as_ref())
 }
 
 pub fn capabilities() -> ControlPlaneCapabilities {

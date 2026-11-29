@@ -98,16 +98,21 @@ impl LintBaselineProvenance {
             exclude_sniffs,
         }
     }
+
+    pub(super) fn supports_ratchet(&self) -> bool {
+        self.scope == "full"
+            && self.category.is_none()
+            && !self.errors_only
+            && self.sniffs.is_none()
+            && self.exclude_sniffs.is_none()
+    }
 }
 
 struct LintFingerprint<'a>(&'a HomeboyFinding);
 
 impl Fingerprintable for LintFingerprint<'_> {
     fn fingerprint(&self) -> String {
-        self.0
-            .fingerprint
-            .clone()
-            .unwrap_or_else(|| self.0.message.clone())
+        finding_fingerprint(self.0).to_owned()
     }
 
     fn description(&self) -> String {
@@ -122,6 +127,10 @@ impl Fingerprintable for LintFingerprint<'_> {
     }
 }
 
+pub(super) fn finding_fingerprint(finding: &HomeboyFinding) -> &str {
+    finding.fingerprint.as_deref().unwrap_or(&finding.message)
+}
+
 pub type LintBaseline = generic::Baseline<LintBaselineMetadata>;
 pub type BaselineComparison = generic::Comparison;
 
@@ -130,8 +139,15 @@ fn config(source_path: &Path, provenance: &LintBaselineProvenance) -> BaselineCo
 }
 
 pub fn parse_findings_file(path: &Path) -> homeboy_core::error::Result<Vec<HomeboyFinding>> {
+    Ok(read_findings_evidence(path)?.unwrap_or_default())
+}
+
+/// Distinguish a measured empty array from absent or blank evidence.
+pub(super) fn read_findings_evidence(
+    path: &Path,
+) -> homeboy_core::error::Result<Option<Vec<HomeboyFinding>>> {
     if !path.exists() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
 
     let content = std::fs::read_to_string(path).map_err(|e| {
@@ -146,7 +162,7 @@ pub fn parse_findings_file(path: &Path) -> homeboy_core::error::Result<Vec<Homeb
     })?;
 
     if content.trim().is_empty() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
 
     let mut payload: serde_json::Value = serde_json::from_str(&content).map_err(|e| {
@@ -173,10 +189,12 @@ pub fn parse_findings_file(path: &Path) -> homeboy_core::error::Result<Vec<Homeb
         )
     })?;
 
-    Ok(findings
-        .into_iter()
-        .map(|finding| normalize_sidecar_finding(finding, path))
-        .collect())
+    Ok(Some(
+        findings
+            .into_iter()
+            .map(|finding| normalize_sidecar_finding(finding, path))
+            .collect(),
+    ))
 }
 
 pub fn save_baseline_for_scope(

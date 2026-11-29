@@ -171,6 +171,13 @@ reviewer-facing envelope. Missing strict artifacts fail the run after extension
 execution, so the runner stdout/stderr and raw results path remain available for
 diagnosis.
 
+Campaign `metadata` keeps its existing JSON shape. Homeboy projects run outcome
+signals from the top-level `status`, boolean `success`, and integer
+`case_counts.failed` / `case_counts.errored`. For older reports, it also reads
+nested skip, unsupported, and not-executed statuses, and positive numeric
+`failure_count` or `*_failure_count` values (including numeric strings). Other
+runner metadata is retained for reporting and evidence.
+
 Destructive fuzz remains explicit: pass `--allow-destructive` to include
 destructive operations. That flag also infers isolated mode and attaches a
 generated `homeboy/isolation-proof/v1` to the execution request for the common

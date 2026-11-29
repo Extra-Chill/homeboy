@@ -532,9 +532,9 @@ pub(crate) fn recover_recipe_attempt_with_stores(
 /// Whether a terminal Cook failure may reserve a successor without replaying
 /// provider work from the failed record.
 pub fn retryable_pre_execution_failure(record: &agent_task_lifecycle::AgentTaskRunRecord) -> bool {
-    record.metadata["pre_execution_failure"]["retryable"] == Value::Bool(true)
-        || (record.metadata["pre_execution_failure"]["phase"] == "local_retry_supervisor"
-            && record.provider_executions_consumed() == 0)
+    !record.has_cook_agent_progress()
+        && (record.metadata["pre_execution_failure"]["retryable"] == Value::Bool(true)
+            || record.metadata["pre_execution_failure"]["phase"] == "local_retry_supervisor")
 }
 
 #[derive(Debug)]
@@ -676,6 +676,18 @@ fn has_post_provider_result(aggregate: &crate::agent_task_scheduler::AgentTaskAg
     })
 }
 
+pub(crate) fn cook_attempt_reached_agent(
+    lifecycle: &AgentTaskLifecycleStore,
+    run_id: &str,
+) -> bool {
+    lifecycle
+        .read_record(run_id)
+        .is_ok_and(|record| record.has_cook_agent_progress())
+        || lifecycle
+            .read_aggregate(run_id)
+            .is_ok_and(|aggregate| has_post_provider_result(&aggregate))
+}
+
 pub(crate) fn pre_execution_failure_report(
     stores: CookStores<'_>,
     cook_id: String,
@@ -685,8 +697,7 @@ pub(crate) fn pre_execution_failure_report(
     invocation_latest_run_id: Option<&str>,
 ) -> AgentTaskRunResult<AgentTaskCookReport> {
     let post_provider = invocation_latest_run_id
-        .and_then(|run_id| stores.lifecycle.read_aggregate(run_id).ok())
-        .is_some_and(|aggregate| has_post_provider_result(&aggregate));
+        .is_some_and(|run_id| cook_attempt_reached_agent(stores.lifecycle, run_id));
     let phase = failure
         .phase
         .clone()
@@ -725,7 +736,7 @@ pub(crate) fn pre_execution_failure_report(
         attempts,
         finalization: None,
         stop_reason: Some(if post_provider {
-            format!("post-provider continuation failure: {error_message}")
+            format!("post-provider continuation failure: {cause}")
         } else {
             format!(
                 "pre-provider failure in phase `{phase}` classified as `{classification}`: {cause}"
@@ -1047,6 +1058,76 @@ mod tests {
             assert_eq!(
                 report.value.terminal_failure_classification.as_deref(),
                 Some("controller_failure")
+            );
+        });
+    }
+
+    #[test]
+    fn post_agent_failure_without_provider_outcome_reports_blocker_and_next_action() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            use homeboy_lifecycle_contract::RunExecutionState;
+
+            let lifecycle = AgentTaskLifecycleStore::from_environment().unwrap();
+            let recipes = CookRecipeStore::for_lifecycle_store(&lifecycle);
+            let cook_id = "cook-missing-provider-outcome";
+            let run_id = "attempt-missing-provider-outcome";
+            let plan = plan(run_id, "provider-started");
+            recipes
+                .persist_initial_recipe(&options_for(cook_id, run_id, plan.clone()))
+                .unwrap();
+            materialize_cook_attempt_with_stores(&recipes, &lifecycle, cook_id, run_id, &plan)
+                .unwrap();
+            lifecycle
+                .mutate_record(run_id, |record| {
+                    record.set_state_for_test(RunExecutionState::Failed);
+                    record.metadata["provider_executions"] =
+                        serde_json::json!([{"state": "failed"}]);
+                    true
+                })
+                .unwrap();
+            let blocker =
+                "install runner exec signal handler: Ctrl-C signal handler already registered";
+            let error = Error::internal_unexpected(blocker);
+            let record = lifecycle
+                .record_pre_execution_failure(run_id, &plan, "transport_dispatch", &error)
+                .unwrap();
+            assert!(record.metadata.get("pre_execution_failure").is_none());
+            assert_eq!(
+                record.metadata["transport_follow_up_failure"]["message"],
+                blocker
+            );
+            assert_eq!(record.provider_executions_consumed(), 1);
+
+            let report = pre_execution_failure_report(
+                CookStores {
+                    recipe: &recipes,
+                    lifecycle: &lifecycle,
+                },
+                cook_id.into(),
+                Vec::new(),
+                pre_execution_failure_details(Some(&record), &error),
+                error,
+                Some(run_id),
+            );
+            assert_eq!(report.value.status.as_str(), "failed");
+            assert_eq!(report.value.terminal_phase.as_deref(), Some("controller"));
+            let (recovery, exit) = super::super::recover_cook(
+                run_id,
+                super::super::CookRecoveryRequest::default(),
+                &crate::recovery_action::ControlPlaneRecoveryPerformer,
+            )
+            .unwrap();
+            assert_eq!(exit, 1, "{recovery:?}");
+            assert_eq!(recovery.status, "failed");
+            assert!(matches!(
+                recovery.step,
+                super::super::CookRecoveryStep::None { .. }
+            ));
+            let failure = recovery.failure.unwrap();
+            assert!(failure["message"].as_str().unwrap().contains(blocker));
+            assert_eq!(
+                failure["next_command"],
+                format!("homeboy agent-task diagnose {run_id}")
             );
         });
     }
@@ -1413,10 +1494,8 @@ mod tests {
                 .unwrap();
             store
                 .mutate_record(cook_id, |record| {
-                    record.metadata["detached_cook_handoff"] = serde_json::json!({
-                        "state": "pending",
-                        "cook_id": cook_id,
-                    });
+                    record.detached_handoff_for_test().admission =
+                        agent_task_lifecycle::DetachedAdmission::PreSupervisor;
                     true
                 })
                 .unwrap();

@@ -252,6 +252,36 @@ fn import_runner_phase_spans(
     }
 }
 
+/// The daemon publishes this on a progress event even if no result is produced.
+pub(super) fn lab_host_telemetry(
+    snapshot: &homeboy_core::api_jobs::RunnerJobLogSnapshot,
+) -> Option<&Value> {
+    snapshot.events.iter().rev().find_map(|event| {
+        if event.kind != homeboy_core::api_jobs::JobEventKind::Progress {
+            return None;
+        }
+        event
+            .data
+            .as_ref()?
+            .get(homeboy_lab_contract::LAB_HOST_TELEMETRY_KEY)
+    })
+}
+
+fn project_lab_host_telemetry(
+    record: &mut AgentTaskRunRecord,
+    snapshot: &homeboy_core::api_jobs::RunnerJobLogSnapshot,
+) -> bool {
+    let key = homeboy_lab_contract::LAB_HOST_TELEMETRY_KEY;
+    let sample = lab_host_telemetry(snapshot);
+    if let Some(sample) = sample.filter(|sample| record.metadata.get(key) != Some(*sample)) {
+        record
+            .ensure_metadata_object()
+            .insert(key.to_string(), sample.clone());
+        return true;
+    }
+    false
+}
+
 pub(crate) fn reconcile_runner_job_snapshot_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     record: &mut AgentTaskRunRecord,
@@ -271,6 +301,9 @@ pub(crate) fn reconcile_runner_job_snapshot_in_store(
     if record.state().is_terminal() {
         validate_runner_job_snapshot(record, snapshot)?;
         import_runner_phase_spans(lifecycle_store, record, snapshot);
+        if project_lab_host_telemetry(record, snapshot) {
+            lifecycle_store.commit_record(record)?;
+        }
         // A transport-only terminal result can arrive before the daemon has
         // published the inner agent-task aggregate. Adopt that later evidence
         // when it proves the same controller run rather than losing its patch.
@@ -300,6 +333,7 @@ pub(crate) fn reconcile_runner_job_snapshot_in_store(
     validate_runner_job_snapshot(record, snapshot)?;
     import_runner_phase_spans(lifecycle_store, record, snapshot);
     let mut reconciled = record.clone();
+    project_lab_host_telemetry(&mut reconciled, snapshot);
     reconciled.record_runner_reachable();
     // Typed terminal evidence is authoritative even when a daemon restart left
     // the denormalized job row queued/running. Consume it before that stale row
@@ -504,6 +538,9 @@ pub fn project_terminal_runner_result_in_store(
     // the run is already bound.
     bind_pending_lab_handoff_snapshot_in_store(lifecycle_store, &mut record, snapshot)?;
     validate_runner_job_snapshot(&record, snapshot)?;
+    if project_lab_host_telemetry(&mut record, snapshot) && record.state().is_terminal() {
+        lifecycle_store.commit_record(&mut record)?;
+    }
     if let Some(event) = terminal_runner_lifecycle_event(&record, snapshot)? {
         let aggregate = projected_runner_aggregate(&record, &event.aggregate);
         if lifecycle_store.read_aggregate(&record.run_id).ok().as_ref() == Some(&aggregate) {

@@ -144,7 +144,7 @@ pub(crate) fn plan_extension_dev_run(
         sync_mode: RunnerWorkspaceSyncMode::Snapshot,
         install_command: Vec::new(),
         command: command.to_vec(),
-        persistent_state: "runner extension is left refreshed/linked to the synced source path"
+        persistent_state: "runner extension retains a durable snapshot of the synced source"
             .to_string(),
     })
 }
@@ -785,7 +785,7 @@ mod tests {
             "snapshot-1"
         );
         assert_eq!(output.remote_source, "/remote/demo");
-        assert!(output.persistent_state.contains("left refreshed/linked"));
+        assert!(output.persistent_state.contains("durable snapshot"));
         assert_eq!(
             output.lifecycle.overlay_id,
             "extension-overlay:lab:demo".to_string()

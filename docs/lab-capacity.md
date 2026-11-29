@@ -101,6 +101,27 @@ account capacity. `homeboy runner doctor` includes a `lab_capacity` check.
 Observations come from the execution daemon, not the controller's CPU/load.
 Disconnected or older daemons without the endpoint cannot supply observations.
 
+## Per-job resource evidence
+
+Managed Lab jobs use the same runner-side collector over direct SSH and
+loopback. The active daemon advertises the capability before command submission.
+If it cannot provide it, use a Linux runner with readable `/proc` and reconnect
+with a newer Homeboy build.
+
+Look for `lab_host_telemetry` in the job's structured logs and in compact JSON
+`agent-task status` after the runner result has been synchronized. The record
+separates the controller and dispatched command builds from the active daemon,
+which is also the collector. `wall_ms` describes the runner command window,
+not controller setup. Memory, free swap, load, host process count, and collector
+RSS are sampled before and after the command. Job RSS and child count are peaks
+from the existing process monitor; the final process-group sample counts live
+members remaining in the original group. Artifact growth covers the daemon's
+capture directory and the Lab artifact directory (a sibling of a materialized
+checkout, or `.homeboy-artifacts` in a runner-resident workspace).
+A null value means no observation was possible (for example, the bounded scan
+ran out of budget); it is not a zero or evidence of cleanup. Host values are
+shared with other jobs, not attributed to this job alone.
+
 ## Reserved gate lane
 
 Set `HOMEBOY_LAB_GATE_RESERVE=<n>` in the executing daemon environment to reserve

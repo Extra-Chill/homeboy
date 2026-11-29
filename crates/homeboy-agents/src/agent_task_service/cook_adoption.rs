@@ -269,8 +269,7 @@ pub fn adopt_cook_candidate(
             )
         })?,
     };
-    let gate_workspace = super::cook_promotion::component_workspace_path(&options)?
-        .unwrap_or_else(|| source_worktree.clone());
+    super::cook_promotion::component_dependency_workspace(&options)?;
     // Resolve the caller input to the commit object before durable ownership is
     // claimed, then use that immutable SHA for every subsequent operation.
     let candidate_sha = resolve_candidate_revision(&source_worktree, candidate_ref)?;
@@ -465,7 +464,7 @@ pub fn adopt_cook_candidate(
                             source,
                             source_run_id: Some(record.run_id.clone()),
                             source_path: None,
-                            source_worktree_path: Some(gate_workspace.clone()),
+                            source_worktree_path: Some(source_worktree.clone()),
                             base_ref: Some(options.finalization.base.clone()),
                             task_base_sha: options.workspace.task_base_sha.clone(),
                             candidate_ref: Some(candidate_sha.clone()),
@@ -545,6 +544,12 @@ pub fn adopt_cook_candidate(
         .or_else(|| {
             super::cook::cook_repository_identity_component_id(&options.identity.initial_plan)
         });
+    let gate_root = promotion
+        .target
+        .path
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or(source_worktree);
     // The differential replays run after the adoption gates' supervision scope
     // closed. Reopen the declared scope so a Lab runner enforces the declared
     // gate budgets instead of its defaults (#15856).
@@ -555,8 +560,7 @@ pub fn adopt_cook_candidate(
                 &lifecycle_store.open_observation_initialized()?,
                 &mut promotion,
                 &options.gates.repro,
-                &source_worktree,
-                &gate_workspace,
+                &gate_root,
                 &candidate_base_sha,
                 options.gates.gate_timeout(),
                 admitted_component_id.as_deref(),

@@ -515,68 +515,50 @@ mod provider_rotation_tests {
     }
 
     #[test]
-    fn provider_reported_timeout_with_fingerprinted_patch_converges() {
+    fn provider_reported_timeout_rotates_only_without_a_fingerprinted_patch() {
         let _home = homeboy_core::test_support::HomeGuard::new();
-        let temp = tempfile::tempdir().expect("tempdir");
-        let workspace = temp.path().join("workspace");
-        super::super::concurrency::concurrency_tests::init_git_workspace(&workspace);
-        let calls = Arc::new(AtomicUsize::new(0));
-        let mut plan = plan_with_tasks(1);
-        plan.tasks[0].workspace.root = Some(workspace.display().to_string());
-        plan.options.rotation = Some(rotation_policy(vec![entry("fallback-backend-a")]));
-        enable_rotation(&mut plan);
+        for (returns_patch, expected_status, expected_calls, rotation_attempts) in [
+            (true, RunExecutionState::CandidateRecoverable, 1, None),
+            (false, RunExecutionState::Succeeded, 2, Some(2)),
+        ] {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let workspace = temp.path().join("workspace");
+            super::super::concurrency::concurrency_tests::init_git_workspace(&workspace);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut plan = plan_with_tasks(1);
+            plan.tasks[0].workspace.root = Some(workspace.display().to_string());
+            plan.options.rotation = Some(rotation_policy(vec![entry("fallback-backend-a")]));
+            enable_rotation(&mut plan);
 
-        let aggregate = AgentTaskScheduler::new(Arc::new(ProviderReportedTimeoutExecutor {
-            calls: Arc::clone(&calls),
-            returns_patch: true,
-        }))
-        .run(plan);
+            let aggregate = AgentTaskScheduler::new(Arc::new(ProviderReportedTimeoutExecutor {
+                calls: Arc::clone(&calls),
+                returns_patch,
+            }))
+            .run(plan);
 
-        assert_eq!(aggregate.status(), RunExecutionState::CandidateRecoverable);
-        assert_eq!(
-            aggregate.outcomes[0].status,
-            AgentTaskOutcomeStatus::CandidateRecoverable
-        );
-        assert_eq!(
-            aggregate.outcomes[0].selected_model(),
-            Some("anthropic/claude-sonnet-5")
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(aggregate.outcomes[0].diagnostics.iter().any(|diagnostic| {
-            diagnostic.class == "agent_task.provider_timeout_recoverable_candidate"
-        }));
-        assert!(aggregate.outcomes[0]
-            .metadata
-            .pointer("/provider_rotation")
-            .is_none());
-    }
-
-    #[test]
-    fn provider_reported_timeout_without_patch_rotates() {
-        let _home = homeboy_core::test_support::HomeGuard::new();
-        let temp = tempfile::tempdir().expect("tempdir");
-        let workspace = temp.path().join("workspace");
-        super::super::concurrency::concurrency_tests::init_git_workspace(&workspace);
-        let calls = Arc::new(AtomicUsize::new(0));
-        let mut plan = plan_with_tasks(1);
-        plan.tasks[0].workspace.root = Some(workspace.display().to_string());
-        plan.options.rotation = Some(rotation_policy(vec![entry("fallback-backend-a")]));
-        enable_rotation(&mut plan);
-
-        let aggregate = AgentTaskScheduler::new(Arc::new(ProviderReportedTimeoutExecutor {
-            calls: Arc::clone(&calls),
-            returns_patch: false,
-        }))
-        .run(plan);
-
-        assert_eq!(aggregate.status(), RunExecutionState::Succeeded);
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert_eq!(
-            aggregate.outcomes[0].metadata["provider_rotation"]["attempts"]
-                .as_array()
-                .map(Vec::len),
-            Some(2)
-        );
+            assert_eq!(
+                aggregate.status(),
+                expected_status,
+                "returns_patch={returns_patch}"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+            let outcome = &aggregate.outcomes[0];
+            assert_eq!(
+                outcome
+                    .metadata
+                    .pointer("/provider_rotation/attempts")
+                    .and_then(Value::as_array)
+                    .map(Vec::len),
+                rotation_attempts
+            );
+            if returns_patch {
+                assert_eq!(outcome.status, AgentTaskOutcomeStatus::CandidateRecoverable);
+                assert_eq!(outcome.selected_model(), Some("anthropic/claude-sonnet-5"));
+                assert!(outcome.diagnostics.iter().any(|diagnostic| {
+                    diagnostic.class == "agent_task.provider_timeout_recoverable_candidate"
+                }));
+            }
+        }
     }
 
     #[test]
@@ -828,30 +810,7 @@ mod provider_rotation_tests {
         assert_eq!(adoption.provider_model.as_deref(), Some("model-a"));
     }
 
-    #[test]
-    fn primary_success_does_not_rotate() {
-        let executor = RotationScriptedExecutor::new(vec![success()]);
-        let calls = Arc::clone(&executor.calls);
-        let scheduler = AgentTaskScheduler::new(Arc::new(executor));
-        let mut plan = plan_with_tasks(1);
-        plan.options.rotation = Some(rotation_policy(vec![entry("fallback-backend-a")]));
-        enable_rotation(&mut plan);
-
-        let aggregate = scheduler.run(plan);
-
-        assert_eq!(aggregate.status(), RunExecutionState::Succeeded);
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(aggregate.outcomes[0]
-            .metadata
-            .pointer("/provider_rotation")
-            .is_none());
-    }
-
-    /// #9013: with a configured `rotation.entries` default and no explicit
-    /// --model, the first entry's model is applied to the very first request
-    /// so it is persisted before execution — otherwise the cook runs with a
-    /// null model and fails finalization after publishing a PR. The initial
-    /// application only fills gaps: an explicit --model wins.
+    /// The first rotation entry supplies a model only if none was requested.
     #[test]
     fn initial_attempt_applies_the_first_rotation_entry_model_unless_one_is_explicit() {
         for (explicit, expected) in [
@@ -881,6 +840,11 @@ mod provider_rotation_tests {
                 Some(expected),
                 "explicit={explicit:?}"
             );
+            assert_eq!(observed.len(), 1, "primary success must not rotate");
+            assert!(aggregate.outcomes[0]
+                .metadata
+                .pointer("/provider_rotation")
+                .is_none());
         }
     }
 

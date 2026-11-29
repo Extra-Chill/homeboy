@@ -70,7 +70,18 @@ pub fn finalize_pr_with_backend<B: AgentTaskPrFinalizationBackend + ?Sized>(
     backend: &mut B,
     lifecycle_store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
 ) -> Result<AgentTaskPrFinalizationReport> {
-    finalize_pr_with_backend_mode(options, backend, true, lifecycle_store)
+    finalize_pr_with_backend_mode(options, backend, true, lifecycle_store, || Ok(()))
+}
+
+/// Checkpoint a recovery receipt before remote mutation, but only once the
+/// finalization engine has validated the candidate and rendered its dossier.
+pub(crate) fn finalize_pr_with_checkpoint<B: AgentTaskPrFinalizationBackend + ?Sized>(
+    options: AgentTaskPrFinalizationOptions,
+    backend: &mut B,
+    lifecycle_store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
+    checkpoint: impl FnOnce() -> Result<()>,
+) -> Result<AgentTaskPrFinalizationReport> {
+    finalize_pr_with_backend_mode(options, backend, true, lifecycle_store, checkpoint)
 }
 
 pub fn preflight_pr_with_backend<B: AgentTaskPrFinalizationBackend + ?Sized>(
@@ -78,17 +89,14 @@ pub fn preflight_pr_with_backend<B: AgentTaskPrFinalizationBackend + ?Sized>(
     backend: &mut B,
     lifecycle_store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
 ) -> Result<AgentTaskPrFinalizationReport> {
-    finalize_pr_with_backend_mode(options, backend, false, lifecycle_store)
+    finalize_pr_with_backend_mode(options, backend, false, lifecycle_store, || Ok(()))
 }
 
-/// Update an open PR for this candidate. Finalization never changes an
-/// existing PR's review state: a draft stays draft (#18884). Draft to ready is
-/// an explicit operator action.
-fn update_existing_pr<B: AgentTaskPrFinalizationBackend + ?Sized>(
+fn reconcile_existing_pr_body<B: AgentTaskPrFinalizationBackend + ?Sized>(
     backend: &mut B,
     options: &mut AgentTaskPrFinalizationOptions,
     existing: &AgentTaskPrRef,
-) -> Result<(&'static str, AgentTaskPrRef)> {
+) -> Result<()> {
     let existing_body = backend.open_pr_body(
         options.component_id.as_deref(),
         &options.path,
@@ -99,17 +107,22 @@ fn update_existing_pr<B: AgentTaskPrFinalizationBackend + ?Sized>(
         &existing.url,
         existing_body.as_deref().unwrap_or_default(),
     );
-    let body = render_review_dossier_for_worktree(
-        &options.review_dossier,
-        &options.review_profile,
-        std::path::Path::new(&options.path),
-    );
+    Ok(())
+}
+
+/// Update the body and title without changing the existing PR's review state.
+fn update_existing_pr<B: AgentTaskPrFinalizationBackend + ?Sized>(
+    backend: &mut B,
+    options: &AgentTaskPrFinalizationOptions,
+    existing: &AgentTaskPrRef,
+    body: &str,
+) -> Result<(&'static str, AgentTaskPrRef)> {
     let updated = backend.update_pr(
         options.component_id.as_deref(),
         &options.path,
         existing.number,
         &options.title,
-        &body,
+        body,
     )?;
     Ok((
         "updated",
@@ -192,6 +205,7 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
     backend: &mut B,
     publish: bool,
     lifecycle_store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
+    checkpoint: impl FnOnce() -> Result<()>,
 ) -> Result<AgentTaskPrFinalizationReport> {
     if options.gate_failed_draft {
         if options.manual_finalization {
@@ -440,17 +454,6 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
             durable_acceptance,
         ));
     }
-    let dates = backend.candidate_dates(&options.path, &candidate.candidate_sha)?;
-    let published_sha = backend.publish_tree(
-        &options.path,
-        &candidate,
-        &base.sha,
-        &options.commit_message,
-        &dates,
-    )?;
-    let commit_sha = published_sha.as_str();
-    git_identity.commit_sha = Some(published_sha.clone());
-    let git_tracking = Some(backend.push_branch(&options.path, commit_sha, &head)?);
     let existing = backend.find_open_pr(
         options.component_id.as_deref(),
         &options.path,
@@ -485,15 +488,30 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
         verified_base.publication_sha = publication_base_sha;
         verified_base.behind_by = behind_by;
     }
+    if let Some(pr) = &existing {
+        reconcile_existing_pr_body(backend, &mut options, pr)?;
+    }
     let body = render_review_dossier_for_worktree(
         &options.review_dossier,
         &options.review_profile,
         std::path::Path::new(&options.path),
     );
+    let dates = backend.candidate_dates(&options.path, &candidate.candidate_sha)?;
+    checkpoint()?;
+    let published_sha = backend.publish_tree(
+        &options.path,
+        &candidate,
+        &base.sha,
+        &options.commit_message,
+        &dates,
+    )?;
+    let commit_sha = published_sha.as_str();
+    git_identity.commit_sha = Some(published_sha.clone());
+    let git_tracking = Some(backend.push_branch(&options.path, commit_sha, &head)?);
     let mut newly_created = existing.is_none();
     let mut draft = existing.as_ref().map_or(options.draft_pr, |pr| pr.is_draft);
     let (action, pr) = match existing {
-        Some(existing) => update_existing_pr(backend, &mut options, &existing)?,
+        Some(existing) => update_existing_pr(backend, &options, &existing, &body)?,
         None => match backend.create_pr(
             options.component_id.as_deref(),
             &options.path,
@@ -523,7 +541,13 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
                 };
                 newly_created = false;
                 draft = adopted.is_draft;
-                update_existing_pr(backend, &mut options, &adopted)?
+                reconcile_existing_pr_body(backend, &mut options, &adopted)?;
+                let body = render_review_dossier_for_worktree(
+                    &options.review_dossier,
+                    &options.review_profile,
+                    std::path::Path::new(&options.path),
+                );
+                update_existing_pr(backend, &options, &adopted, &body)?
             }
             Err(error) => return Err(error),
         },
@@ -1204,6 +1228,9 @@ fn publication_proof(
         run_id: intent.run_id.clone(),
         status: status.to_string(),
         intent_schema: intent.schema.clone(),
+        publication_sha: git_tracking
+            .as_ref()
+            .map(|tracking| tracking.verified_remote_sha.clone()),
         target,
         adapter_action: (adapter_action != "none").then(|| adapter_action.to_string()),
         adapter_ref,

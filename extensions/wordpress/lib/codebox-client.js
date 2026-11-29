@@ -30,10 +30,10 @@ class CodeboxClient {
 
 	runtime(options = {}) {
 		const merged = { ...this.options, ...options };
-		const spawnSync = merged.spawnSync || (typeof merged.runPublicCli === 'function'
+		const runtimeSpawnSync = merged.spawnSync || (typeof merged.runPublicCli === 'function'
 			? (command, args) => merged.runPublicCli({ command, args, stdin: merged.stdin }, merged)
 			: undefined);
-		return resolveReadyWpCodeboxRuntime({ ...merged, ...(spawnSync ? { spawnSync } : {}) });
+		return resolveReadyWpCodeboxRuntime({ ...merged, ...(runtimeSpawnSync ? { spawnSync: runtimeSpawnSync } : {}) });
 	}
 
 	publicCliBin(options = {}) {

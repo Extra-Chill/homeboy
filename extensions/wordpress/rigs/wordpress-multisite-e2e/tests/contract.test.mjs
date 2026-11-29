@@ -247,4 +247,4 @@ else process.exitCode = 1;
   await rm(temporary, { recursive: true, force: true });
 }
 
-console.log('WordPress multisite E2E rig contracts passed.');
+process.stdout.write('WordPress multisite E2E rig contracts passed.\n');

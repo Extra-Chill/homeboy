@@ -99,6 +99,9 @@ pub struct PhaseSpan {
     /// What the step or phase consumed, recorded when it ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<ResourceUsage>,
+    /// Structured reason why this phase was blocked, if it was a wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocking_reason: Option<String>,
 }
 
 impl PhaseSpan {
@@ -111,6 +114,7 @@ impl PhaseSpan {
             started_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
             homeboy_version: String::new(),
             usage: None,
+            blocking_reason: None,
         }
     }
 
@@ -210,6 +214,7 @@ impl PhaseTimer {
             id: id.into(),
             started: Instant::now(),
             usage: Some(super::resource_usage::usage_scope()),
+            blocking_reason: None,
         }
     }
 
@@ -248,7 +253,7 @@ impl PhaseTimer {
     }
 
     fn record(&mut self, id: impl Into<String>, status: PhaseStatus, duration: Option<Duration>) {
-        self.record_with_usage(id, status, duration, None);
+        self.record_with_usage(id, status, duration, None, None);
     }
 
     fn record_with_usage(
@@ -257,9 +262,11 @@ impl PhaseTimer {
         status: PhaseStatus,
         duration: Option<Duration>,
         usage: Option<ResourceUsage>,
+        blocking_reason: Option<String>,
     ) {
         let mut span = PhaseSpan::new(id, status, duration);
         span.usage = usage;
+        span.blocking_reason = blocking_reason;
         span.started_at = (Utc::now()
             - chrono::Duration::from_std(duration.unwrap_or_default()).unwrap_or_default())
         .to_rfc3339_opts(SecondsFormat::Millis, true);
@@ -313,6 +320,7 @@ impl PhaseTimer {
             id: id.into(),
             started: Instant::now(),
             usage: Some(super::resource_usage::usage_scope()),
+            blocking_reason: None,
         }
     }
 
@@ -354,11 +362,17 @@ pub struct PhaseGuard<'a> {
     timer: GuardTimer<'a>,
     id: String,
     started: Instant,
+    blocking_reason: Option<String>,
     /// `None` once disarmed.
     usage: Option<super::resource_usage::UsageScope>,
 }
 
 impl PhaseGuard<'_> {
+    pub fn with_blocking_reason(mut self, reason: impl Into<String>) -> Self {
+        self.blocking_reason = Some(reason.into());
+        self
+    }
+
     fn complete(&mut self, failed: bool) {
         let Some(usage) = self.usage.take() else {
             return;
@@ -376,6 +390,7 @@ impl PhaseGuard<'_> {
             },
             Some(self.started.elapsed()),
             usage.finish(),
+            self.blocking_reason.take(),
         );
     }
 

@@ -12,6 +12,7 @@ mod lifecycle;
 mod orchestration;
 mod orchestration_ref_checkout;
 mod orchestration_tag_checkout;
+mod ownership;
 mod parallel;
 mod path_roots;
 pub(crate) mod permissions;
@@ -203,6 +204,7 @@ fn prepare_project_deployment(
     artifacts: &mut preparation::DeploymentArtifactStore,
 ) -> Result<PreparedProjectDeployment> {
     let project = project::load(project_id)?;
+    let config = &ownership::resolve_selection(&project, config)?;
     let source =
         lifecycle_identity(&[project_id.to_string()], &config.component_ids, config).source;
     let mut observation = should_observe_deploy(config)
@@ -458,10 +460,11 @@ fn disclose_server_routes(
     result: &mut DeployOrchestrationResult,
 ) {
     for row in &mut result.results {
-        if row
-            .warnings
-            .iter()
-            .any(|warning| warning.starts_with("deployment route:"))
+        if row.remote_path_conflict.is_some()
+            || row
+                .warnings
+                .iter()
+                .any(|warning| warning.starts_with("deployment route:"))
         {
             continue;
         }

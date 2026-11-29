@@ -886,6 +886,23 @@ fn cook_dispatch_stages_runner_identity_without_starting_handoff_lease() {
 }
 
 #[test]
+fn review_lint_ratchet_is_controller_local() {
+    for args in [
+        vec!["homeboy", "review", "lint", "--ratchet"],
+        vec!["homeboy", "review", "--ratchet", "lint"],
+        vec!["homeboy", "review", "--ratchet"],
+    ] {
+        let mut cli = Cli::parse_from(&args);
+        let Commands::Review(review) = &mut cli.command else {
+            unreachable!("expected review command");
+        };
+        review.project_effective_child_args().unwrap();
+        let command = lab_offload_command(&cli.command).unwrap().unwrap();
+        assert!(!command.is_portable(), "{args:?}");
+    }
+}
+
+#[test]
 fn review_quality_subcommands_resolve_specific_lab_labels_and_portability() {
     for (args, expected_label, portable_with_parity) in [
         (vec!["homeboy", "review", "lint"], "review lint", true),
@@ -908,11 +925,6 @@ fn review_quality_subcommands_resolve_specific_lab_labels_and_portability() {
         // Mutation flags stay portable so the runner can capture a patch.
         (
             vec!["homeboy", "review", "lint", "--fix"],
-            "review lint",
-            true,
-        ),
-        (
-            vec!["homeboy", "review", "lint", "--ratchet"],
             "review lint",
             true,
         ),
@@ -3733,10 +3745,7 @@ fn execution_step_recovers_preparing_inputs_after_crash_before_and_after_publish
             .expect("accepted binding");
             let admission = &prepared.metadata["unmaterialized_cook_admission"];
             assert_eq!(admission["state"], "preparing_inputs");
-            assert_eq!(
-                prepared.metadata["detached_cook_handoff"]["cook_id"],
-                cook_id
-            );
+            assert_eq!(prepared.run_id, cook_id);
             let root = admission_inputs_storage_root(cook_id).expect("published root");
             if published {
                 staged.publish().expect("publish before simulated crash");
@@ -4228,4 +4237,104 @@ fn admitted_cook_waits_through_busy_or_down_runner_but_fails_on_real_refusals() 
             "{reason}"
         );
     }
+}
+
+#[test]
+fn lab_cook_batch_waits_for_lab_admission_instead_of_refusing() {
+    use homeboy::core::parsed_command_preflight::LabReadinessSnapshot;
+
+    let readiness = |state: &str, reasons: &[&str]| LabReadinessSnapshot {
+        state: state.to_string(),
+        selected_runner_id: None,
+        available_runner_ids: Vec::new(),
+        reasons: reasons.iter().map(|reason| reason.to_string()).collect(),
+        remediation_commands: Vec::new(),
+        repair_admitted_runner_ids: Vec::new(),
+    };
+    let batch = |extra: &[&str]| {
+        let mut argv = vec![
+            "homeboy",
+            "--placement",
+            "lab",
+            "agent-task",
+            "fanout",
+            "cook-batch",
+            "https://github.com/o/r/issues/1",
+            "https://github.com/o/r/issues/2",
+            "--repo",
+            "r",
+            "--verify",
+            "cargo test",
+        ];
+        argv.extend_from_slice(extra);
+        Cli::parse_from(argv)
+    };
+    let single_cook = Cli::parse_from([
+        "homeboy",
+        "--placement",
+        "lab",
+        "agent-task",
+        "cook",
+        "--to-worktree",
+        "fixture@wave",
+        "--verify",
+        "true",
+        "--prompt",
+        "route this attempt",
+    ]);
+
+    let pressure = readiness("capacity_blocked", &["pressure"]);
+    for cli in [batch(&[]), batch(&["--run-plan"])] {
+        assert!(fanout_batch_awaits_lab_admission(
+            &cli.command,
+            cli.placement,
+            None,
+            Some(&pressure)
+        ));
+        for waiting in [
+            readiness("capacity_blocked", &["capacity_reached"]),
+            readiness("connected_ineligible", &[]),
+            readiness(
+                homeboy::core::parsed_command_preflight::READINESS_UNOBSERVED,
+                &[],
+            ),
+        ] {
+            assert!(fanout_batch_awaits_lab_admission(
+                &cli.command,
+                cli.placement,
+                None,
+                Some(&waiting)
+            ));
+        }
+        // Hard substrate refusals still fail the batch up front.
+        for refused in [
+            Some(readiness("disconnected", &["not_connected"])),
+            Some(readiness(
+                "capacity_blocked",
+                &["required_capabilities_unavailable"],
+            )),
+            None,
+        ] {
+            assert!(!fanout_batch_awaits_lab_admission(
+                &cli.command,
+                cli.placement,
+                None,
+                refused.as_ref()
+            ));
+        }
+        // A selected runner takes the ordinary path.
+        assert!(!fanout_batch_awaits_lab_admission(
+            &cli.command,
+            cli.placement,
+            Some("homeboy-lab"),
+            Some(&pressure)
+        ));
+    }
+    // Single Cooks keep their own unmaterialized admission path.
+    assert!(!fanout_batch_awaits_lab_admission(
+        &single_cook.command,
+        single_cook.placement,
+        None,
+        Some(&pressure)
+    ));
 }

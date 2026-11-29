@@ -3465,6 +3465,150 @@ fn component_lint_gate_is_added_after_file_gates_are_snapshotted() {
     });
 }
 
+#[cfg(unix)]
+#[test]
+fn cook_admits_repository_relative_monorepo_gate_and_selects_changed_lint_sibling() {
+    with_isolated_home(|home| {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        init_runtime_component_checkout(root);
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        for id in ["first", "second"] {
+            let package = root.join("plugins").join(id);
+            std::fs::create_dir_all(&package).unwrap();
+            let manifest = json!({"id": id, "scripts": {"lint": ["true"]}});
+            std::fs::write(package.join("homeboy.json"), manifest.to_string()).unwrap();
+            homeboy::core::component::write_standalone_component_config(
+                &serde_json::from_value(
+                    json!({"id": id, "local_path": package, "scripts": manifest["scripts"]}),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        git(&["add", "plugins"]);
+        git(&["commit", "-m", "monorepo base"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        git(&["branch", "cook/first"]);
+        let target = home.path().join("task");
+        git(&["worktree", "add", target.to_str().unwrap(), "cook/first"]);
+        let bin = home.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let calls = home.path().join("calls");
+        // Stub only the review executable: resolution still depends on the
+        // real relative path from the cwd picked by Cook and the lint guard
+        // still runs real git diff in the worktree.
+        homeboy_test_support::write_executable(
+            &bin.join("homeboy"),
+            r#"#!/bin/sh
+case "$*" in
+  'review test first --path plugins/first'*)
+    test -f "$5/homeboy.json" || exit 2
+    printf '%s\n' "$*" >> "$FIXTURE_CALLS" ;;
+  '--placement local review lint '*)
+    test -f "$7/homeboy.json" || exit 2
+    printf '%s\n' "$*" >> "$FIXTURE_CALLS" ;;
+  *) exit 3 ;;
+esac
+"#,
+            0o755,
+        )
+        .unwrap();
+        let cook = cook_args_from_cli(
+            [
+                "homeboy",
+                "agent-task",
+                "cook",
+                "--prompt",
+                "Repair the first plugin",
+                "--repo",
+                "first",
+                "--component",
+                "first",
+                "--cwd",
+                target.to_str().unwrap(),
+                "--to-worktree",
+                target.to_str().unwrap(),
+                "--backend",
+                "fixture",
+                "--no-finalize",
+                "--verify",
+                "homeboy review test first --path plugins/first",
+                "--run-id",
+                "monorepo-gate-cwd",
+                "--gate-env",
+                &format!("PATH={}:/usr/bin:/bin", bin.display()),
+                "--gate-env",
+                &format!("FIXTURE_CALLS={}", calls.display()),
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        );
+        let (report, _) = run_cook(
+            cook,
+            CookEntryContext {
+                executor: Arc::new(CapturingExecutor::default()),
+                attempt_dispatcher: Some(Arc::new(RecipeOnlyDispatcher)),
+                progress: None,
+                provenance: None,
+            },
+        )
+        .expect("Cook admits the repository-relative gate");
+        let recipe = homeboy::agents::agent_task_service::load_recipe("monorepo-gate-cwd").unwrap();
+        assert_eq!(
+            recipe.gate_policy["gate_environment"]["component_cwd"],
+            "plugins/first"
+        );
+        let probes = std::fs::read_to_string(&calls).unwrap();
+        assert!(
+            probes
+                .lines()
+                .filter(|line| line.ends_with("--preflight-only"))
+                .count()
+                >= 2,
+            "{probes}\n{report:#}"
+        );
+        let gate = recipe.gate_policy["verify"][1]
+            .as_str()
+            .unwrap()
+            .replace("__HOMEBOY_COOK_BASE_SHA__", &base);
+        assert!(gate.contains(":(literal)plugins/second"), "{gate}");
+        std::fs::write(
+            target.join("plugins/first/homeboy.json"),
+            "{\"id\":\"first\"}\n",
+        )
+        .unwrap();
+        std::fs::write(&calls, "").unwrap();
+        assert!(Command::new("sh")
+            .args(["-ec", &gate])
+            .current_dir(&target)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("FIXTURE_CALLS", &calls)
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(
+            std::fs::read_to_string(&calls).unwrap(),
+            format!(
+                "--placement local review lint first --path plugins/first --changed-since {base}\n"
+            )
+        );
+    });
+}
+
 #[test]
 fn cook_admits_a_project_attached_component_whose_repository_was_renamed() {
     // #16787: `platform-network` was renamed on the forge to `platform`, and a

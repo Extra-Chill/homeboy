@@ -300,8 +300,11 @@ following span ids. Intervals are clipped to the run window and overlaps count
 only once. For active runs the window ends now; completed runs use `finished_at`.
 Spans carry absolute RFC 3339 millisecond `started_at` timestamps, including
 across processes; timer-relative offsets are no longer supported. Coverage
-requires newly recorded spans, not event creation times. Waiting is attributed
-separately as `promote.wait`, not acquisition work.
+requires newly recorded spans, not event creation times. Cook traces distinguish
+`controller.queue.wait` from `admit.runner.wait` and `admit.runtime.wait`.
+Wait spans can carry a `blocking_reason` such as `capacity`, `pressure:io`,
+or `lease`. `promote.wait` is the delay before candidate pickup, not the
+acquisition work measured by `promote.acquire`.
 
 `homeboy runs hotspots <run-id>...` ranks generic fuzz hotspots from persisted fuzz artifacts. It reads typed `homeboy/fuzz-hotspot-set/v1` artifacts directly, ranks typed `homeboy/fuzz-observation-set/v1` artifacts into hotspot points, and falls back to generic finding or coverage-gap signals only when typed hotspot data is absent:
 
@@ -377,7 +380,7 @@ homeboy runs import --from-gh-actions \
 
 ### Durable Cook discovery
 
-`homeboy runs list --kind agent-task` returns the lifecycle discovery payload unchanged (not observation run records). `--active` adds liveness triage buckets, record health, and per-record reconciliation guidance.
+`homeboy runs list --kind agent-task` returns the lifecycle discovery payload unchanged (not observation run records). `--active` adds liveness triage buckets, record health, and per-record reconciliation guidance. Record health counts readable and invalid lifecycle snapshots and samples why invalid rows were excluded. It does not repair those rows; inspect them with `homeboy runs show <run-id>`.
 
 Both modes default to 20 newest rows; `--limit 1` selects the newest match. Bounded pages inspect at most 100 physical rows and return at most 100 matches. `requested_limit` preserves a supplied limit above 100; `limit` reports the effective ceiling. Continue incomplete searches using `--cursor <next_cursor>` and the same filters. `--full` opts out of bounded pagination and conflicts with `--limit` and `--cursor`.
 

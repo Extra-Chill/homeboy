@@ -195,8 +195,7 @@ pub struct AgentTaskDiscoveryReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<usize>,
     pub runs: Vec<AgentTaskDiscoveryRun>,
-    /// Bounded health evidence for malformed, legacy, conflicting, or
-    /// lifecycle-quarantined rows in the returned page.
+    /// Bounded health evidence for missing or invalid lifecycle records in the returned page.
     pub record_health: agent_task_lifecycle::AgentTaskRecordHealthSummary,
     /// Health for the records read: the indexed active set for active discovery,
     /// the pages walked for latest discovery, otherwise the bounded registry.
@@ -480,7 +479,7 @@ fn read_discovery_record_page(
     let (records, physical_count, physical_truncated, next) =
         if filter == AgentTaskDiscoveryFilter::Active {
             let (records, health) = store.read_active_records()?;
-            let physical_count = health.healthy + health.malformed + health.fixture;
+            let physical_count = health.healthy + health.malformed;
             active_health = Some(health);
             let records = records
                 .into_iter()
@@ -876,9 +875,8 @@ pub(crate) fn controller_upgrade_admission_for_records(
     let mut invalid_handoff_parents = BTreeSet::new();
     for record in &records {
         if let Some(attempt) = record
-            .metadata
-            .pointer("/detached_cook_handoff/attempt_run_id")
-            .and_then(serde_json::Value::as_str)
+            .detached_handoff()
+            .and_then(|handoff| handoff.attempt_run_id.as_deref())
         {
             let linked_attempt = records.iter().find(|candidate| candidate.run_id == attempt);
             let belongs_to_parent = linked_attempt
@@ -1063,14 +1061,16 @@ impl ControllerUpgradeAdmissionProvider for AgentTaskControllerUpgradeAdmissionP
             .iter()
             .flat_map(|record| {
                 [
-                    record.metadata.get("cook_id"),
                     record
                         .metadata
-                        .pointer("/detached_cook_handoff/attempt_run_id"),
+                        .get("cook_id")
+                        .and_then(serde_json::Value::as_str),
+                    record
+                        .detached_handoff()
+                        .and_then(|handoff| handoff.attempt_run_id.as_deref()),
                 ]
                 .into_iter()
                 .flatten()
-                .filter_map(serde_json::Value::as_str)
                 .map(str::to_owned)
             })
             .collect::<BTreeSet<_>>();
@@ -1522,12 +1522,11 @@ mod tests {
                 "submitted_at": "2026-01-01T00:00:00Z",
                 "updated_at": "2026-01-01T00:00:00Z",
                 "plan_path": "plan.json",
-                "metadata": {
-                    "cook_id": "cook",
-                    "local_cook_supervisor": {
-                        "job_id": job_id.to_string(),
-                        "job_type": homeboy_core::daemon::step_job::STEP_JOB_TYPE,
-                    },
+                "metadata": { "cook_id": "cook" },
+                "execution_custody": {
+                    "supervisor": agent_task_lifecycle::ExecutionSupervisor::supervising(
+                        job_id.to_string(), &format!("cook-{index}")
+                    ),
                 },
             }))
             .expect("supervisor record")
@@ -1542,7 +1541,7 @@ mod tests {
         let summary = liveness_summary_for_records(&records, now, &SupervisorJobs::default());
         assert_eq!(
             summary.active, 0,
-            "an empty observation confirms no supervisor"
+            "an unavailable observation cannot confirm a live supervisor"
         );
     }
 }

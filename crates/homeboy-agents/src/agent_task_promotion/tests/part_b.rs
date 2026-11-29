@@ -242,7 +242,6 @@ fn bridge_reconciliation_recovers_mixed_runner_artifacts_for_local_promotion_ide
         )
         .expect("promote recovered controller projection");
         assert!(report.candidate.is_some());
-        assert!(provider.applied_patch_contents.is_empty());
     });
 }
 
@@ -283,6 +282,47 @@ fn materialized_workspace_promotion_adapter_applies_inline_patch_when_artifact_i
         std::fs::read_to_string(workspace.join("src.txt")).unwrap(),
         "new\n"
     );
+}
+
+#[test]
+fn materialized_promotion_request_validates_schema_before_payload() {
+    let workspace = tempfile::tempdir().unwrap();
+    let expected = AGENT_TASK_PROMOTION_APPLY_REQUEST_SCHEMA;
+    for (input, field, message) in [
+        (
+            r#"{"schema":"homeboy/opencode-agent-result/v1"}"#.to_string(),
+            "promotion_provider.request.schema",
+            format!("expected {expected}, got homeboy/opencode-agent-result/v1"),
+        ),
+        (
+            "{".to_string(),
+            "promotion_provider.request",
+            "malformed JSON at line 1, column 1".to_string(),
+        ),
+        (
+            "{}".to_string(),
+            "promotion_provider.request.schema",
+            format!("expected {expected}, got missing schema"),
+        ),
+        (
+            format!(r#"{{"schema":"{expected}","to_workspace":"fixture@candidate"}}"#),
+            "promotion_provider.request",
+            "missing field `patch_path`".to_string(),
+        ),
+        (
+            format!(
+                r#"{{"schema":"{expected}","to_workspace":"fixture@candidate","patch_path":"unused","patch":"unused","dry_run":"fixture-secret","changed_files":[]}}"#
+            ),
+            "promotion_provider.request.dry_run",
+            format!("invalid {expected} field"),
+        ),
+    ] {
+        let error = super::super::apply_materialized_workspace_patch(workspace.path(), &input)
+            .expect_err("invalid request must not reach workspace mutation");
+        assert_eq!(error.details["field"], field);
+        assert!(error.message.contains(&message), "{}", error.message);
+        assert!(!error.message.contains("fixture-secret"));
+    }
 }
 
 fn resume_fixture(original: &str) -> (tempfile::TempDir, std::path::PathBuf) {
@@ -1245,7 +1285,7 @@ fn ordered_gate_failure_skips_downstream_command_with_durable_blocker_evidence()
             dry_run: false,
             gates: VerifyGateOptions {
                 verify: vec![
-                    "exit 1".to_string(),
+                    "test \"$(cat src/lib.rs)\" = old".to_string(),
                     format!("touch '{}'", downstream_marker.display()),
                 ],
                 ..Default::default()

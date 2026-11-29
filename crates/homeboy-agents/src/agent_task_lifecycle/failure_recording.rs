@@ -50,7 +50,9 @@ pub fn record_pre_execution_failure_in_store(
         // A completed provider candidate still needs its non-terminal transport
         // follow-up marker. Bare cancellation and other terminal winners are
         // returned unchanged rather than being overwritten by this aggregate.
-        if record.state().is_terminal() && !record.has_recorded_provider_progress() {
+        if record.state() == RunExecutionState::Cancelled
+            || (record.state().is_terminal() && !has_progress_to_preserve(&record))
+        {
             return Ok((record, None));
         }
         record_pre_execution_failure_locked(lifecycle_store, record, plan, phase, error)
@@ -592,6 +594,11 @@ pub fn record_workspace_snapshot_fence_invalidation_in_store(
     Ok(record)
 }
 
+fn has_progress_to_preserve(record: &AgentTaskRunRecord) -> bool {
+    record.has_recorded_provider_progress()
+        || (record.metadata["cook_id"].is_string() && record.has_cook_agent_progress())
+}
+
 fn record_pre_execution_failure_locked(
     lifecycle_store: &AgentTaskLifecycleStore,
     mut record: AgentTaskRunRecord,
@@ -607,7 +614,7 @@ fn record_pre_execution_failure_locked(
     // and record the follow-up failure as a non-terminal, recoverable marker so
     // controller reconciliation can adopt the completed candidate without
     // rerunning the provider.
-    if record.has_recorded_provider_progress()
+    if has_progress_to_preserve(&record)
         || (CookRunState::accepted_lab_handoff(&record)
             && crate::agent_task_service::is_store_contention(error))
     {
@@ -805,18 +812,9 @@ fn lab_pre_execution_identity(record: &AgentTaskRunRecord, plan: &AgentTaskPlan)
         })).collect::<Vec<_>>(),
     });
     let current_generation = homeboy_core::build_identity::current().display;
-    let runner_generation = record.metadata["runner_generation"]
-        .as_str()
-        .or_else(|| {
-            record
-                .metadata
-                .pointer("/runner_execution_record/generation")
-                .and_then(Value::as_str)
-        })
-        .unwrap_or(&current_generation);
     json!({
         "runner_id": record.runner_id().map(|value| bounded(value, 256)),
-        "runner_generation": bounded(runner_generation, 256),
+        "runner_generation": bounded(&current_generation, 256),
         "source_identity": content_hash::sha256_hex(
             serde_json::to_vec(&source).expect("source identity is serializable").as_slice(),
         ),

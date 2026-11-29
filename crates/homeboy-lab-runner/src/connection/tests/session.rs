@@ -154,23 +154,85 @@ fn missing_daemon_state_starts_the_daemon_with_or_without_active_jobs() {
     }
 }
 
+/// Another controller upgraded the shared runner, so the live lease replaced
+/// the one this controller persisted. A fresh, reachable daemon with a verified
+/// endpoint is adopted by a plain connect, busy or idle and whatever its build,
+/// because reattaching changes no remote state (#19458).
 #[test]
-fn stale_persisted_lease_requires_explicit_live_lease_adoption() {
+fn healthy_replaced_lease_is_adopted_without_explicit_flags() {
     let session = direct_ssh_session("lease-recorded");
-    let mut status = remote_daemon_status_for_test(true, true, 0, "lease-live", 4646);
-    status.daemon.as_mut().expect("daemon").build_identity =
-        Some("homeboy test+configured".to_string());
+    for (active_jobs, configured) in [
+        (0, "homeboy test+live"),
+        (14, "homeboy test+live"),
+        (14, "homeboy test+older-controller"),
+    ] {
+        let mut status = remote_daemon_status_for_test(true, true, active_jobs, "lease-live", 4646);
+        status.daemon.as_mut().expect("daemon").build_identity =
+            Some("homeboy test+live".to_string());
 
-    let action = remote_daemon_connect_action_for_runner(
+        assert_eq!(
+            remote_daemon_connect_action_for_runner(
+                Some(&session),
+                &status,
+                configured,
+                "<runner-id>",
+                None,
+            )
+            .expect("healthy replaced lease is adopted"),
+            RemoteDaemonConnectAction::AdoptReplacedLease,
+            "active_jobs={active_jobs} configured={configured}"
+        );
+    }
+}
+
+/// Automatic adoption is a reattach: it passes the active-job admission fence
+/// that refuses every create or replace action.
+#[test]
+fn adopted_replaced_lease_passes_the_active_job_fence() {
+    let fence = crate::admission_fence::AdmissionFence {
+        active_job_count: 3,
+    };
+    assert_eq!(
+        remote_daemon::fence_daemon_admission(
+            RemoteDaemonConnectAction::AdoptReplacedLease,
+            Some(&fence),
+            "runner-a",
+        )
+        .expect("adoption replaces nothing"),
+        RemoteDaemonConnectAction::AdoptReplacedLease
+    );
+}
+
+#[test]
+fn adopted_replaced_lease_warning_names_both_leases() {
+    let mut status = remote_daemon_status_for_test(true, true, 0, "lease-live", 4646);
+    let daemon = status.daemon.take().expect("daemon");
+    let warning = adopted_replaced_lease_warning("lease-recorded", &daemon);
+
+    assert!(warning.contains("`lease-live`"));
+    assert!(warning.contains("PID 4646"));
+    assert!(warning.contains("`lease-recorded`"));
+    assert!(warning.contains("not restarted"));
+}
+
+/// Unhealthy endpoints never auto-adopt: a failed identity/jobs probe still
+/// fails closed and points at explicit recovery.
+#[test]
+fn replaced_lease_with_failed_endpoint_probe_is_not_auto_adopted() {
+    let session = direct_ssh_session("lease-recorded");
+    let mut status = remote_daemon_status_for_test(true, true, 2, "lease-live", 4646);
+    status.endpoint_probe_error = Some("remote daemon typed job probe failed (exit 28)".into());
+
+    let error = remote_daemon_connect_action_for_runner(
         Some(&session),
         &status,
         "homeboy test+configured",
         "<runner-id>",
         None,
     )
-    .expect_err("matching build identity does not prove runner ownership");
+    .expect_err("an unverified endpoint is never adopted");
 
-    assert!(action.contains("--adopt-live-lease lease-live --expected-live-pid 4646"));
+    assert!(error.contains("unhealthy"));
 }
 
 /// Adoption is a compare-and-swap on the exact live lease and PID. It
@@ -359,9 +421,9 @@ fn stale_active_mismatched_daemon_never_reattaches_or_adopts() {
 }
 
 #[test]
-fn stale_persisted_lease_refuses_an_unverified_live_daemon_with_recovery_guidance() {
+fn stale_persisted_lease_refuses_a_stale_busy_live_daemon_with_recovery_guidance() {
     let session = direct_ssh_session("lease-recorded");
-    let status = remote_daemon_status_for_test(true, true, 0, "lease-live", 4646);
+    let status = remote_daemon_status_for_test(false, true, 1, "lease-live", 4646);
 
     let err = remote_daemon_connect_action_for_runner(
         Some(&session),
@@ -370,7 +432,7 @@ fn stale_persisted_lease_refuses_an_unverified_live_daemon_with_recovery_guidanc
         "<runner-id>",
         None,
     )
-    .expect_err("unverified live daemon must not be adopted");
+    .expect_err("a stale live daemon is never auto-adopted");
 
     assert!(err.contains("persisted session lease `lease-recorded`"));
     assert!(err.contains("live remote daemon lease `lease-live`"));

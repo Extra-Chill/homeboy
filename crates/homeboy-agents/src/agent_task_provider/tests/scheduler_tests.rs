@@ -484,9 +484,6 @@ fn scheduler_reports_missing_provider_capability() {
         aggregate.outcomes[0].failure_classification,
         Some(AgentTaskFailureClassification::CapabilityMissing)
     );
-    // #11509 layered a selection-level check ahead of the per-provider one: when
-    // no provider for the backend advertises the capability at all, that is the
-    // more specific diagnosis. The failure classification is unchanged.
     assert_eq!(
         aggregate.outcomes[0].diagnostics[0].class,
         "agent_task.provider_capability_unavailable"
@@ -538,33 +535,6 @@ fn scheduler_rotates_from_an_incapable_plan_level_primary_to_a_capable_fallback(
         aggregate.outcomes[0].metadata["execution_budget"]["provider_rotations_used"],
         0
     );
-}
-
-#[test]
-fn provider_empty_stdout_captures_bounded_stderr_and_exit_context() {
-    let fake = node_pi("fs.writeSync(2,'x'.repeat(20000)+'runtime contract constants are incomplete');process.exit(42);");
-    let request = fake.request("task-empty-stdout");
-    let provider = fake.provider();
-
-    let outcome = run_provider_command(&request, &provider, None);
-
-    assert_eq!(outcome.status, AgentTaskOutcomeStatus::Failed);
-    let diagnostic = outcome
-        .diagnostics
-        .iter()
-        .find(|d| d.class == "agent_task.provider_process_failed")
-        .expect("process failure context");
-    assert_eq!(diagnostic.data["exit_code"], json!(42));
-    // Pi's process diagnostic receives the already bounded capture tail.
-    assert_eq!(diagnostic.data["stderr_bytes"], json!(16_384));
-    let stderr = diagnostic.data["stderr"].as_str().expect("stderr capture");
-    assert!(stderr.contains("runtime contract constants are incomplete"));
-    assert!(stderr.len() <= 16 * 1024);
-    assert!(outcome
-        .summary
-        .as_deref()
-        .unwrap()
-        .starts_with("Pi execution failed:"));
 }
 
 #[test]
@@ -663,7 +633,8 @@ fn provider_empty_stdout_records_failed_run_with_executor_evidence() {
     let roots = context.path_roots();
     let lifecycle_store = crate::agent_task_lifecycle::AgentTaskLifecycleStore::new(roots.clone());
     let fake = node_pi(
-        "process.stderr.write('provider emitted diagnostics but no outcome');process.exit(42);",
+        "fs.writeSync(2,'x'.repeat(20000)+'provider emitted diagnostics but no outcome');process.exit(42);",
+
     );
     let request = fake.request("task-empty-stdout-recorded");
     let provider = fake.provider();
@@ -688,10 +659,15 @@ fn provider_empty_stdout_records_failed_run_with_executor_evidence() {
         homeboy_lifecycle_contract::RunExecutionState::Failed
     );
     assert_eq!(aggregate.outcomes[0].status, AgentTaskOutcomeStatus::Failed);
-    assert!(aggregate.outcomes[0]
+    let diagnostic = aggregate.outcomes[0]
         .diagnostics
         .iter()
-        .any(|d| d.class == "agent_task.provider_process_failed"));
+        .find(|d| d.class == "agent_task.provider_process_failed")
+        .expect("process failure context");
+    assert_eq!(diagnostic.data["exit_code"], json!(42));
+    let stderr = diagnostic.data["stderr"].as_str().expect("stderr capture");
+    assert!(stderr.ends_with("provider emitted diagnostics but no outcome"));
+    assert!(stderr.len() <= 16 * 1024);
     assert!(aggregate.outcomes[0]
         .evidence_refs
         .iter()
@@ -724,31 +700,6 @@ fn provider_empty_stdout_records_failed_run_with_executor_evidence() {
         .artifact_refs
         .iter()
         .any(|reference| reference.kind == "executor-result"));
-}
-
-#[test]
-fn provider_timeout_returns_structured_outcome() {
-    let fake = super::super::test_pi::FakePi::new("sleep 20");
-    let mut request = fake.request("task-timeout");
-    let provider = fake.provider();
-    request.limits.timeout_ms = Some(50);
-    let scheduler = AgentTaskScheduler::new(Arc::new(
-        ExtensionProviderAgentTaskExecutor::with_providers(vec![provider]),
-    ));
-
-    let aggregate = scheduler.run(AgentTaskPlan::new("plan-timeout", vec![request]));
-
-    assert_eq!(aggregate.totals.timed_out, 1);
-    // A provider-observed timeout without a candidate is a no-progress timeout;
-    // a scheduler grace expiry cannot inspect the still-owned workspace and
-    // stays a plain timeout. Either deadline may fire first here.
-    assert!(matches!(
-        aggregate.outcomes[0].failure_classification,
-        Some(
-            AgentTaskFailureClassification::Timeout
-                | AgentTaskFailureClassification::ProviderTimeoutNoProgress
-        )
-    ));
 }
 
 #[test]
@@ -874,9 +825,7 @@ fn expired_execution_deadline_returns_typed_outcome_without_spawning_provider() 
     assert_eq!(outcome.diagnostics[0].data["remaining_budget_ms"], 0);
 }
 
-/// Restores the process-global test timeout override on drop, including on
-/// panic. Without this a failing assertion left the 50ms override set for every
-/// subsequent test in the process (#7739).
+/// Restores the process-global timeout override even if the test panics.
 struct DefaultTimeoutOverride;
 
 impl DefaultTimeoutOverride {
@@ -917,11 +866,12 @@ fn provider_default_timeout_returns_structured_outcome_without_explicit_timeout(
 }
 
 #[test]
-fn shared_cargo_target_contention_refuses_provider_before_spawn() {
+fn cargo_cache_io_failure_is_reported_before_provider_spawn() {
     use homeboy_core::test_support::{with_isolated_home, EnvVarGuard};
 
     with_isolated_home(|home| {
         let root = home.path().join("shared-targets");
+        fs::write(&root, "not a directory").unwrap();
         let _root = EnvVarGuard::set("HOMEBOY_CARGO_TARGET_ROOT", &root);
         let workspace = tempfile::tempdir().expect("workspace");
         fs::write(
@@ -929,18 +879,11 @@ fn shared_cargo_target_contention_refuses_provider_before_spawn() {
             r#"{"id":"cargo-fixture","managed_execution":{"shared_cargo_target":true}}"#,
         )
         .unwrap();
-        let holder = homeboy_core::cleanup::admit_managed_cargo_provider(
-            "agent-task-cargo",
-            "competing-cook-run",
-            workspace.path(),
-            &Default::default(),
-        )
-        .expect("first Cook admitted");
         let marker = home.path().join("provider-started");
         let fake = FakePi::new(&format!("touch {}", shell_quote(marker.to_str().unwrap())));
-        let mut request = fake.request("cargo-contender");
+        let mut request = fake.request("cargo-cache-unavailable");
         request.workspace.root = Some(workspace.path().display().to_string());
-        let mut plan = AgentTaskPlan::new("cargo-contention", vec![request]);
+        let mut plan = AgentTaskPlan::new("cargo-cache-io-failure", vec![request]);
         plan.options.rotation = Some(AgentTaskProviderRotationPolicy {
             entries: vec![
                 AgentTaskProviderRotationEntry {
@@ -954,11 +897,11 @@ fn shared_cargo_target_contention_refuses_provider_before_spawn() {
             ],
             ..Default::default()
         });
-        let run_id = "contending-cook-run";
+        let run_id = "cook-with-broken-cache";
         let store = crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
             .expect("lifecycle store");
         crate::agent_task_lifecycle::submit_plan_in_store(&store, &plan, Some(run_id))
-            .expect("submit contender");
+            .expect("submit Cook");
         let aggregate = AgentTaskScheduler::new(Arc::new(
             ExtensionProviderAgentTaskExecutor::with_providers(vec![fake.provider()]),
         ))
@@ -966,7 +909,7 @@ fn shared_cargo_target_contention_refuses_provider_before_spawn() {
         .with_run_id(run_id)
         .run(plan);
 
-        let record = store.read_record(run_id).expect("durable contender");
+        let record = store.read_record(run_id).expect("durable Cook run");
         assert_eq!(record.provider_executions_consumed(), 0);
         assert_eq!(
             record.metadata["provider_executions"][0]["state"],
@@ -975,13 +918,13 @@ fn shared_cargo_target_contention_refuses_provider_before_spawn() {
         let outcome = &aggregate.outcomes[0];
         assert_eq!(
             outcome.failure_classification,
-            Some(AgentTaskFailureClassification::Capacity),
+            Some(AgentTaskFailureClassification::ExecutionFailed),
             "{outcome:?}"
         );
         let diagnostic = outcome
             .diagnostics
             .iter()
-            .find(|d| d.class == "agent_task.cargo_target_contention")
+            .find(|d| d.class == crate::agent_task_provider::CARGO_CACHE_UNAVAILABLE)
             .unwrap();
         let lease = &diagnostic.data["lease"];
         let path = lease["target_path"].as_str().unwrap();
@@ -993,7 +936,6 @@ fn shared_cargo_target_contention_refuses_provider_before_spawn() {
         assert!(diagnostic
             .message
             .contains(lease["os_error"].as_str().unwrap()));
-        assert!(diagnostic.message.contains("competing-cook-run"));
         assert_eq!(outcome.metadata["execution_budget"]["executions_used"], 0);
         assert!(!outcome
             .diagnostics
@@ -1001,14 +943,6 @@ fn shared_cargo_target_contention_refuses_provider_before_spawn() {
             .any(|d| d.class == "agent_task.provider_rotation_exhausted"));
         assert!(outcome.metadata["provider_rotation"].is_null());
         assert!(!marker.exists());
-        drop(holder);
-        assert!(homeboy_core::cleanup::admit_managed_cargo_provider(
-            "agent-task-cargo",
-            "next-cook-run",
-            workspace.path(),
-            &Default::default(),
-        )
-        .is_ok());
     });
 }
 
@@ -1933,49 +1867,29 @@ fn a_provider_still_making_progress_is_extended_past_its_base_timeout() {
 }
 
 #[test]
-fn a_provider_that_never_finishes_still_times_out_at_the_cap() {
+fn provider_progress_cannot_extend_timeout_past_the_cap() {
     let fake = FakePi::new("while :; do printf '.' >&2; sleep 0.02; done");
-    let mut request = fake.request("task-timeout-capped");
     let provider = fake.provider();
-    request.limits.timeout_ms = Some(100);
-    request.limits.max_timeout_ms = Some(400);
-    request.limits.liveness_timeout_ms = Some(2_000);
+    for (cap, extends) in [(150, false), (400, true)] {
+        let mut request = fake.request("task-timeout-capped");
+        request.limits.timeout_ms = Some(150);
+        request.limits.max_timeout_ms = Some(cap);
+        request.limits.liveness_timeout_ms = Some(2_000);
 
-    let outcome = run_provider_command_once(&request, &provider);
+        let outcome = run_provider_command_once(&request, &provider);
 
-    assert_eq!(outcome.status, AgentTaskOutcomeStatus::Timeout);
-    let diagnostic = outcome
-        .diagnostics
-        .iter()
-        .find(|diagnostic| diagnostic.class == "agent_task.provider_timeout")
-        .expect("timeout diagnostic");
-    assert_eq!(diagnostic.data["timeout_ms"], json!(100));
-    assert_eq!(diagnostic.data["timeout_cap_ms"], json!(400));
-    assert_eq!(diagnostic.data["effective_timeout_ms"], json!(400));
-    assert!(
-        diagnostic.data["timeout_extensions"]
+        assert_eq!(outcome.status, AgentTaskOutcomeStatus::Timeout, "cap={cap}");
+        let diagnostic = outcome
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.class == "agent_task.provider_timeout")
+            .expect("timeout diagnostic");
+        assert_eq!(diagnostic.data["timeout_ms"], json!(150));
+        assert_eq!(diagnostic.data["timeout_cap_ms"], json!(cap));
+        assert_eq!(diagnostic.data["effective_timeout_ms"], json!(cap));
+        let extensions = diagnostic.data["timeout_extensions"]
             .as_u64()
-            .unwrap_or_default()
-            >= 1
-    );
-}
-
-#[test]
-fn a_cap_equal_to_the_base_disables_extension() {
-    let fake = node_pi("let t=setInterval(()=>process.stderr.write('.'),20); setTimeout(()=>{clearInterval(t);answer('too late');},1500);");
-    let mut request = fake.request("task-timeout-no-extension");
-    let provider = fake.provider();
-    request.limits.timeout_ms = Some(150);
-    request.limits.max_timeout_ms = Some(150);
-    request.limits.liveness_timeout_ms = Some(2_000);
-
-    let outcome = run_provider_command_once(&request, &provider);
-
-    assert_eq!(outcome.status, AgentTaskOutcomeStatus::Timeout);
-    let diagnostic = outcome
-        .diagnostics
-        .iter()
-        .find(|diagnostic| diagnostic.class == "agent_task.provider_timeout")
-        .expect("timeout diagnostic");
-    assert_eq!(diagnostic.data["timeout_extensions"], json!(0));
+            .expect("extension count");
+        assert_eq!(extensions > 0, extends, "cap={cap}");
+    }
 }

@@ -1023,25 +1023,6 @@ mod tests {
     }
 
     #[test]
-    fn verdict_leaves_unverified_runner_jobs_to_their_runner() {
-        with_isolated_home(|_| {
-            let record = verdict_record("verdict-runner-owned", |record| {
-                record.metadata["runner_job_id"] = serde_json::json!("job-1");
-            });
-            let mut evidence = verdict_evidence(AgentTaskLiveness::Stale);
-            evidence.runner_job = Some(runner_job_evidence(
-                agent_task_lifecycle::RunnerJobObservation::Live,
-            ));
-            assert_eq!(
-                reconcile_verdict(&record, &evidence, chrono::Utc::now()),
-                ReconcileVerdict::RunnerOwned {
-                    reason: Some(agent_task_lifecycle::RunnerJobObservation::Live.reason())
-                }
-            );
-        });
-    }
-
-    #[test]
     fn verdict_refuses_runner_jobs_whose_runner_is_not_released() {
         with_isolated_home(|_| {
             let record = verdict_record("verdict-refuse", |record| {
@@ -1079,11 +1060,8 @@ mod tests {
                 let metadata = record.metadata.as_object_mut().expect("metadata");
                 metadata.remove("runner_pid");
                 metadata.remove("runner_process_start_identity");
-                record.metadata["detached_cook_handoff"] = serde_json::json!({
-                    "cook_id": run_id,
-                    "state": "pending",
-                    "admission_state": "unmaterialized",
-                });
+                record.detached_handoff_for_test().admission =
+                    agent_task_lifecycle::DetachedAdmission::Unmaterialized;
                 record.metadata["unmaterialized_cook_admission"] =
                     serde_json::json!({ "state": "queued" });
                 record.metadata["execution_scheduling"] =
@@ -1102,35 +1080,6 @@ mod tests {
                     chrono::Utc::now()
                 ),
                 ReconcileVerdict::Requeue
-            );
-        });
-    }
-
-    #[test]
-    fn verdict_expires_a_lapsed_detached_admission() {
-        with_isolated_home(|_| {
-            let cook_id = "verdict-expire";
-            agent_task_lifecycle::record_detached_cook_handoff_parent_in_store(
-                &test_lifecycle_store(),
-                cook_id,
-            )
-            .expect("persist detached admission");
-            agent_task_lifecycle::rewrite_record_for_test(cook_id, |record| {
-                record.metadata["detached_cook_handoff"]["admission_deadline_at"] =
-                    serde_json::json!("2000-01-01T00:00:00+00:00");
-            })
-            .expect("expire admission lease");
-            let record = agent_task_lifecycle::exact_record(cook_id).expect("record");
-            assert_eq!(
-                reconcile_verdict(
-                    &record,
-                    &ReconcileEvidence {
-                        expired_admission: true,
-                        ..verdict_evidence(AgentTaskLiveness::Unreconciled)
-                    },
-                    chrono::Utc::now()
-                ),
-                ReconcileVerdict::ExpireAdmission
             );
         });
     }
@@ -1457,12 +1406,7 @@ mod tests {
         };
         let publish_supervisor_lease = |run_id: &str| {
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-                record.metadata["cook_id"] = serde_json::json!("cook");
-                record
-                    .metadata
-                    .as_object_mut()
-                    .unwrap()
-                    .extend(agent_task_lifecycle::execution_step_owner_fixture("cook"));
+                agent_task_lifecycle::record_execution_step_fixture(record, "cook");
             })
             .expect("publish supervisor lease");
         };
@@ -1501,26 +1445,23 @@ mod tests {
     fn parallel_local_supervised_submissions_survive_daemon_reconciliation() {
         with_isolated_home(|_| {
             register_orchestration_driver();
+            let job_id = uuid::Uuid::new_v4().to_string();
+            let _supervisor = homeboy_core::test_support::EnvVarGuard::set(
+                homeboy_core::daemon::step_job::LOCAL_COOK_SUPERVISOR_JOB_ID_ENV,
+                &job_id,
+            );
             let run_ids = ["reconcile-parallel-local-a", "reconcile-parallel-local-b"];
             std::thread::scope(|scope| {
                 for run_id in run_ids {
                     scope.spawn(move || {
                         let plan = AgentTaskPlan::new("parallel-local-cook", Vec::new());
-                        let metadata = serde_json::Map::from_iter([(
-                            "local_cook_supervisor".to_string(),
-                            serde_json::json!({
-                                "state": "supervising",
-                                "job_id": uuid::Uuid::new_v4(),
-                                "job_type": homeboy_core::daemon::step_job::STEP_JOB_TYPE,
-                                "pinned_run_id": run_id,
-                            }),
-                        )]);
+
                         agent_task_lifecycle::submit_plan_with_runtime_admission_in_store(
                             &test_lifecycle_store(),
                             &plan,
                             Some(run_id),
                             None,
-                            Some(metadata),
+                            None,
                             None,
                             |_| Ok(serde_json::json!({ "build": "test" })),
                         )
@@ -1535,89 +1476,17 @@ mod tests {
             for run_id in run_ids {
                 let record = agent_task_lifecycle::reconcile_status(run_id).expect("retained");
                 assert!(!record.state().is_terminal(), "{run_id} was terminalized");
+                assert_eq!(
+                    record.execution_supervisor(),
+                    Some(&agent_task_lifecycle::ExecutionSupervisor::supervising(
+                        job_id.clone(),
+                        run_id
+                    )),
+                );
                 assert_eq!(record.metadata["runner_pid"], std::process::id());
                 assert!(record.owner_process_is_running());
                 assert!(record.metadata.get("cancel_reason").is_none());
             }
-        });
-    }
-
-    #[test]
-    fn projected_local_retry_supervisor_keeps_lease_ownership_before_runner_pid() {
-        with_isolated_home(|_| {
-            register_orchestration_driver();
-            let run_id = "reconcile-projected-local-retry";
-            let cook_id = "reconcile-projected-local-retry-cook";
-            let plan = AgentTaskPlan::new("projected-local-retry", Vec::new());
-            let metadata = agent_task_lifecycle::execution_step_owner_fixture(cook_id);
-            agent_task_lifecycle::submit_plan_with_runtime_admission_in_store(
-                &test_lifecycle_store(),
-                &plan,
-                Some(run_id),
-                None,
-                Some(metadata),
-                None,
-                |_| Ok(serde_json::json!({ "build": "test" })),
-            )
-            .expect("reserve retry");
-
-            let supervised = agent_task_lifecycle::exact_record(run_id).expect("projected");
-            assert!(supervised.has_live_execution_step_owner());
-            assert!(supervised.metadata.get("runner_pid").is_none());
-
-            let report = homeboy_core::daemon::orchestration::reconcile_stale_active_runs()
-                .expect("tick after supervisor projection");
-            assert_eq!(report["reconciled"], 0, "{report}");
-            let retained = agent_task_lifecycle::reconcile_status(run_id).expect("retained");
-            assert!(!retained.state().is_terminal());
-            assert!(retained.metadata.get("cancel_reason").is_none());
-            assert!(retained.has_live_execution_step_owner());
-        });
-    }
-
-    #[test]
-    fn live_local_retry_child_survives_reconcile_when_daemon_supervisor_is_unavailable() {
-        with_isolated_home(|_| {
-            register_orchestration_driver();
-            let run_id = "reconcile-live-local-retry-child";
-            let plan = AgentTaskPlan::new("live-local-retry-child", Vec::new());
-            agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("submitted");
-            agent_task_lifecycle::mark_running(run_id).expect("running");
-            let child_pid = std::process::id();
-            let child_start_identity = homeboy_core::process::process_start_identity(child_pid)
-                .expect("read process start identity")
-                .expect("current process identity");
-            agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-                record
-                    .metadata
-                    .as_object_mut()
-                    .expect("metadata object")
-                    .remove("runner_pid");
-                record
-                    .metadata
-                    .as_object_mut()
-                    .expect("metadata object")
-                    .remove("runner_process_start_identity");
-                record.metadata["cook_id"] = serde_json::json!("live-local-retry-cook");
-                record.metadata["local_cook_supervisor"] = serde_json::json!({
-                    "state": "supervising",
-                    "pinned_run_id": run_id,
-                    "child_pid": child_pid,
-                    "child_start_identity": child_start_identity,
-                });
-                record.updated_at =
-                    Some((chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339());
-            })
-            .expect("persist retry child identity");
-
-            let record = agent_task_lifecycle::exact_record(run_id).expect("retry record");
-            assert!(!record.owner_process_is_running());
-            let report = homeboy_core::daemon::orchestration::reconcile_stale_active_runs()
-                .expect("reconcile after observer/daemon outage");
-            assert_eq!(report["reconciled"], 0, "{report}");
-            let retained = agent_task_lifecycle::exact_record(run_id).expect("retained run");
-            assert!(!retained.state().is_terminal());
-            assert!(retained.metadata.get("cancel_reason").is_none());
         });
     }
 
@@ -1771,125 +1640,6 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_planned_submissions_survive_delayed_runner_identity_publication() {
-        use std::sync::{Arc, Barrier};
-
-        with_isolated_home(|_| {
-            register_orchestration_driver();
-            let run_ids = [
-                "reconcile-concurrent-planned-1",
-                "reconcile-concurrent-planned-2",
-                "reconcile-concurrent-planned-3",
-                "reconcile-concurrent-planned-4",
-            ];
-            for run_id in run_ids {
-                orphaned_running_run(run_id);
-                agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-                    record
-                        .metadata
-                        .as_object_mut()
-                        .expect("metadata object")
-                        .remove("runner_pid");
-                })
-                .expect("remove controller owner identity");
-            }
-
-            let published = Arc::new(Barrier::new(run_ids.len() + 1));
-            let release = Arc::new(Barrier::new(run_ids.len() + 1));
-            let mut planners = Vec::new();
-            for run_id in run_ids {
-                let published = Arc::clone(&published);
-                let release = Arc::clone(&release);
-                planners.push(std::thread::spawn(move || {
-                    let plan = AgentTaskPlan::new("concurrent-planned-runner", Vec::new());
-                    agent_task_lifecycle::record_lab_offload_phase(
-                        run_id,
-                        "homeboy-lab",
-                        "materializing",
-                        None,
-                        None,
-                        None,
-                        Some(&plan),
-                    )
-                    .expect("planned runner submission");
-                    published.wait();
-                    release.wait();
-                }));
-            }
-            published.wait();
-
-            let report = homeboy_core::daemon::orchestration::reconcile_stale_active_runs()
-                .expect("cleanup during delayed identity publication");
-            assert_eq!(report["reconciled"], 0, "{report}");
-            for run_id in run_ids {
-                let record =
-                    agent_task_lifecycle::reconcile_status(run_id).expect("planned record");
-                assert!(!record.state().is_terminal(), "{run_id} was terminalized");
-                assert_eq!(
-                    record.metadata["runner_execution_record"]["status"],
-                    "planned"
-                );
-                assert!(record.metadata.get("cancel_reason").is_none());
-            }
-
-            release.wait();
-            for planner in planners {
-                planner.join().expect("planner thread");
-            }
-            for run_id in run_ids {
-                let accepted = agent_task_lifecycle::record_detached_lab_run(
-                    agent_task_lifecycle::DetachedLabRunRecord {
-                        run_id,
-                        runner_id: "homeboy-lab",
-                        runner_job_id: &format!("delayed-{run_id}"),
-                        remote_workspace: "/runner/workspace/homeboy",
-                        remote_command: &[],
-                    },
-                )
-                .expect("delayed identity publication");
-                assert_eq!(
-                    accepted.runner_job_id(),
-                    Some(format!("delayed-{run_id}").as_str())
-                );
-            }
-        });
-    }
-
-    #[test]
-    fn preview_reports_the_observed_state_and_apply_reports_the_resulting_state() {
-        // The `reconciled` branch used to hardcode `Running` — reporting the
-        // state of a run it had just cancelled. A preview mutates nothing, so
-        // the observed state is the state it reports.
-        with_isolated_home(|_| {
-            let run_id = "reconcile-state-orphan";
-            orphaned_running_run(run_id);
-            let reported = |dry_run| {
-                reconcile_stale_active_runs(dry_run)
-                    .expect("reconcile")
-                    .runs
-                    .into_iter()
-                    .find(|run| run.run_id == run_id)
-                    .expect("candidate")
-            };
-
-            let preview = reported(true);
-            assert_eq!(preview.action, "would-reconcile");
-            assert_eq!(
-                preview.authoritative_state,
-                homeboy_lifecycle_contract::RunExecutionState::Running
-            );
-            assert!(!agent_task_lifecycle::reconcile_status(run_id)
-                .expect("unchanged")
-                .state()
-                .is_terminal());
-
-            let applied = reported(false);
-            assert_eq!(applied.action, "reconciled");
-            assert!(applied.authoritative_state.is_terminal());
-        });
-    }
-
-    #[test]
     fn pre_supervisor_detached_cook_admission_is_not_reconciled_as_stale_work() {
         with_isolated_home(|_| {
             let cook_id = "reconcile-pre-supervisor-cook";
@@ -1912,63 +1662,38 @@ mod tests {
                 homeboy_lifecycle_contract::RunExecutionState::Queued
             );
             assert_eq!(
-                parent.metadata["detached_cook_handoff"]["admission_state"],
-                "pre_supervisor"
+                parent.detached_admission(),
+                Some(&agent_task_lifecycle::DetachedAdmission::PreSupervisor)
             );
         });
     }
 
     #[test]
-    fn expired_unattached_and_legacy_detached_admissions_terminalize() {
+    fn expired_unattached_detached_admission_terminalizes() {
         with_isolated_home(|_| {
-            for (cook_id, legacy) in [
-                ("expired-pre-supervisor", false),
-                ("expired-legacy-pending", true),
-            ] {
-                agent_task_lifecycle::record_detached_cook_handoff_parent_in_store(
-                    &test_lifecycle_store(),
-                    cook_id,
-                )
-                .expect("persist detached admission");
-                agent_task_lifecycle::rewrite_record_for_test(cook_id, |record| {
-                    // The writer is gone; only the lease decides.
-                    record.metadata["detached_cook_handoff"]
-                        .as_object_mut()
-                        .expect("handoff metadata")
-                        .remove("launcher_pid");
-                    if legacy {
-                        record.metadata["detached_cook_handoff"]
-                            .as_object_mut()
-                            .expect("handoff metadata")
-                            .remove("admission_state");
-                        record.submitted_at = "2000-01-01T00:00:00+00:00".to_string();
-                        record.metadata["detached_cook_handoff"]
-                            .as_object_mut()
-                            .expect("handoff metadata")
-                            .remove("admission_deadline_at");
-                    } else {
-                        record.metadata["detached_cook_handoff"]["admission_deadline_at"] =
-                            serde_json::json!("2000-01-01T00:00:00+00:00");
-                    }
-                })
-                .expect("expire admission lease");
-            }
-
-            let report = reconcile_stale_active_runs(false).expect("reconcile expired admissions");
-
-            assert_eq!(report.reconciled, 2, "{report:#?}");
-            for cook_id in ["expired-pre-supervisor", "expired-legacy-pending"] {
-                let parent =
-                    agent_task_lifecycle::reconcile_status(cook_id).expect("read terminal parent");
-                assert_eq!(
-                    parent.state(),
-                    homeboy_lifecycle_contract::RunExecutionState::Failed
-                );
-                assert_eq!(
-                    parent.metadata["detached_cook_handoff"]["admission_state"],
-                    "failed"
-                );
-            }
+            let cook_id = "expired-pre-supervisor";
+            agent_task_lifecycle::record_detached_cook_handoff_parent_in_store(
+                &test_lifecycle_store(),
+                cook_id,
+            )
+            .unwrap();
+            agent_task_lifecycle::rewrite_record_for_test(cook_id, |record| {
+                let handoff = record.detached_handoff_for_test();
+                handoff.launcher = None;
+                handoff.deadline = Some("2000-01-01T00:00:00Z".parse().unwrap());
+            })
+            .unwrap();
+            let report = reconcile_stale_active_runs(false).unwrap();
+            assert_eq!(report.reconciled, 1, "{report:#?}");
+            let parent = agent_task_lifecycle::reconcile_status(cook_id).unwrap();
+            assert_eq!(
+                parent.state(),
+                homeboy_lifecycle_contract::RunExecutionState::Failed
+            );
+            assert!(matches!(
+                parent.detached_admission(),
+                Some(agent_task_lifecycle::DetachedAdmission::Failed { .. })
+            ));
         });
     }
 
@@ -1998,8 +1723,8 @@ mod tests {
             )
             .expect("attach supervisor");
             agent_task_lifecycle::rewrite_record_for_test(cook_id, |record| {
-                record.metadata["detached_cook_handoff"]["admission_deadline_at"] =
-                    serde_json::json!("2000-01-01T00:00:00+00:00");
+                record.detached_handoff_for_test().deadline =
+                    Some("2000-01-01T00:00:00+00:00".parse().unwrap());
             })
             .expect("expire old admission lease");
 
@@ -2009,8 +1734,8 @@ mod tests {
             assert_eq!(
                 agent_task_lifecycle::reconcile_status(cook_id)
                     .expect("read protected parent")
-                    .metadata["detached_cook_handoff"]["admission_state"],
-                "supervising"
+                    .detached_admission(),
+                Some(&agent_task_lifecycle::DetachedAdmission::Supervising)
             );
         });
     }

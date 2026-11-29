@@ -1,12 +1,15 @@
 'use strict';
 
+/**
+ * Internal dependencies
+ */
 const {
   artifactResultEnvelopeSchema,
   normalizeCodeboxPublicResultEnvelope,
 } = require('./wp-codebox-artifact-contract');
 
 function codeboxPublicResultEnvelope(result, options = {}) {
-  return options.publicResultEnvelope || options.public_result_envelope || normalizeCodeboxPublicResultEnvelope(result, options);
+  return options.publicResultEnvelope || options.public_result_envelope || normalizeCodeboxPublicResultEnvelope(result);
 }
 
 function publicEnvelopeBoundaryDiagnostic(result, options = {}) {

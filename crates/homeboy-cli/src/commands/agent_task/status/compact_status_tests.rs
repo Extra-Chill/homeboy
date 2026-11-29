@@ -2,6 +2,19 @@ use super::{compact_control_plane_status, deduplicate_control_plane_evidence};
 use serde_json::json;
 
 #[test]
+fn runner_resource_evidence_survives_compact_status() {
+    let key = homeboy_lab_contract::LAB_HOST_TELEMETRY_KEY;
+    let evidence = json!({
+        "transport": "direct_ssh",
+        "memory_available_bytes": {"before": 1024, "after": 512},
+        "process_group": {"live_members_after": 0},
+        "wall_ms": 110,
+    });
+    let compact = compact_control_plane_status(json!({ (key): evidence }));
+    assert_eq!(compact[key], evidence);
+}
+
+#[test]
 fn recovery_step_outcome_survives_compact_status() {
     let step = json!({
         "step": "regate", "intent_id": "intent-1", "job_id": "job-1",

@@ -55,6 +55,7 @@ mod router;
 use controller_supervisor::dispatch_claimed_controller_job;
 pub mod runner_exec_driver;
 pub mod runner_exec_job;
+mod runner_exec_telemetry;
 mod runner_exec_worker;
 pub mod runner_health;
 pub mod runner_staging;
@@ -3822,6 +3823,25 @@ fn enqueue_exec_request(
             request.envelope.mutation_policy.capture_patch,
         )
     })?;
+    let telemetry_request = request
+        .envelope
+        .metadata
+        .get(homeboy_lab_contract::LAB_HOST_TELEMETRY_KEY)
+        .map(|request| {
+            serde_json::from_value::<homeboy_lab_contract::LabHostTelemetryRequest>(request.clone())
+        })
+        .transpose()
+        .map_err(|error| {
+            Error::validation_invalid_argument("lab_host_telemetry", error.to_string(), None, None)
+        })?;
+    if telemetry_request.is_some() && runner_exec_telemetry::capability_version() == 0 {
+        return Err(Error::validation_invalid_argument(
+            "lab_host_telemetry",
+            "Lab host telemetry requires a Linux runner with readable /proc",
+            None,
+            None,
+        ));
+    }
     let submission_key = request.submission_key.clone();
     let prepare_request = runner_exec_driver::RunnerExecPrepareRequest {
         runner_id: dispatch.runner_id.clone(),
@@ -3900,19 +3920,18 @@ fn enqueue_exec_request(
     let mut run_ref_metadata =
         canonical_run_ref_metadata(lifecycle.as_ref(), workload.as_ref(), execution_metadata)
             .unwrap_or_else(|| json!({}));
-    run_ref_metadata["pressure_thresholds"] = request
+    let thresholds: crate::runner_pressure::PressureThresholds = request
         .runner
         .as_ref()
         .and_then(|runner| runner.pointer("/settings/pressure_thresholds"))
-        .cloned()
-        .unwrap_or_else(|| json!(crate::runner_pressure::PressureThresholds::default()));
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+        .unwrap_or_default();
+    run_ref_metadata["pressure_thresholds"] = json!(thresholds);
     if execution_metadata
         .and_then(|metadata| metadata.get("admission_no_wait"))
         .and_then(serde_json::Value::as_bool)
         == Some(true)
     {
-        let thresholds = serde_json::from_value(run_ref_metadata["pressure_thresholds"].clone())
-            .unwrap_or_default();
         let pressure = crate::runner_pressure::sample(&thresholds);
         if pressure.admission_reason.is_some() {
             return Err(pressure.admission_refusal());
@@ -4056,6 +4075,7 @@ fn enqueue_exec_request(
         accepted_handoff_id: metadata_string(execution_metadata, "accepted_handoff_id"),
         workspace_owner,
         job_store: job_store.clone(),
+        telemetry: telemetry_request,
         baseline,
         source_snapshot: source_snapshot.clone(),
         path_materialization_plan: path_materialization_plan.clone(),

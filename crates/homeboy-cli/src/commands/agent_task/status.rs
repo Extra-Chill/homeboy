@@ -123,7 +123,26 @@ pub(super) fn resolve_cook_reader_target(
     resolve_cook_reader_target_in_store(&lifecycle_store, run_or_cook_id)
 }
 
-pub(super) fn status(args: StatusArgs) -> CmdResult<Value> {
+pub(super) fn status(mut args: StatusArgs) -> CmdResult<Value> {
+    if !args.exact && agent_task_service::is_github_pull_request_url(&args.run_id) {
+        let cook_id =
+            agent_task_service::resolve_published_cook_id(&args.run_id)?.ok_or_else(|| {
+                homeboy::core::Error::validation_invalid_argument(
+                    "run_id",
+                    "no recorded Cook publication for this pull request",
+                    Some(args.run_id.clone()),
+                    None,
+                )
+            })?;
+        args.run_id = cook_id.clone();
+        let (mut value, code) = status_by_id(args)?;
+        value["cook_id"] = json!(cook_id);
+        return Ok((value, code));
+    }
+    status_by_id(args)
+}
+
+fn status_by_id(args: StatusArgs) -> CmdResult<Value> {
     if super::cook_batch::is_workflow_instance(&args.run_id) {
         return super::cook_batch::batch_rollup_from_daemon(&args.run_id, "status");
     }
@@ -305,6 +324,14 @@ fn status_without_feedback(args: StatusArgs) -> CmdResult<Value> {
         // Provider response identity, distinct from the requested routing tier.
         value["served_models"] = json!(record.served_models);
         attach_gate_cleanup_warnings(&mut value, outcome);
+        let telemetry_key = homeboy_lab_contract::LAB_HOST_TELEMETRY_KEY;
+        if let Some(telemetry) = outcome
+            .metadata
+            .get(telemetry_key)
+            .or_else(|| record.metadata.get(telemetry_key))
+        {
+            value[telemetry_key] = telemetry.clone();
+        }
         attach_lab_snapshot_failure_projection(&mut value, &record);
         let admission = agent_task_service::queued_admission(&record);
         attach_lab_admission_wait(&mut value, admission.as_ref());

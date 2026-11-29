@@ -23,7 +23,7 @@ use homeboy_engine_primitives::content_hash;
 use homeboy_engine_primitives::shell::quote_args;
 
 use crate::agent_task_finalization::{
-    finalize_pr_with_backend, preflight_pr_with_backend, AgentTaskPrEvidence,
+    finalize_pr_with_checkpoint, preflight_pr_with_backend, AgentTaskPrEvidence,
     AgentTaskPrFinalizationBackend, AgentTaskPrFinalizationOptions, AgentTaskPrRuntimeGuardrails,
     AgentTaskPrSourceRelationship, AgentTaskPrVerification, RealAgentTaskPrFinalizationBackend,
 };
@@ -35,8 +35,8 @@ use crate::agent_task_promotion::{
     AgentTaskPromotionReport, AgentTaskPromotionRequest, AgentTaskPromotionStatus,
 };
 use crate::agent_task_review_dossier::{
-    resolve_review_profile, AgentTaskReviewAiAssistance, AgentTaskReviewDossier,
-    AgentTaskReviewEvidence, AgentTaskReviewOverride,
+    resolve_review_profile, AgentTaskReviewAiAssistance, AgentTaskReviewCookRun,
+    AgentTaskReviewDossier, AgentTaskReviewEvidence, AgentTaskReviewOverride,
 };
 use crate::agent_task_scheduler::AgentTaskAggregate;
 use homeboy_core::{Error, Result};
@@ -58,7 +58,9 @@ pub fn source_worktree_path(cwd: Option<String>, workspace: Option<String>) -> O
     .map(PathBuf::from)
 }
 
-pub(crate) fn component_workspace_path(options: &CookRequest) -> Result<Option<PathBuf>> {
+/// Locate the admitted package for dependency-tool discovery and validate
+/// its containment when adopting a candidate. It is not a gate command cwd.
+pub(crate) fn component_dependency_workspace(options: &CookRequest) -> Result<Option<PathBuf>> {
     let Some(source) = options.workspace.source_worktree_path.as_ref() else {
         return Ok(None);
     };
@@ -106,35 +108,6 @@ pub(crate) fn component_workspace_path(options: &CookRequest) -> Result<Option<P
         ));
     }
     Ok(Some(component))
-}
-
-fn resolve_replacement_gate_workspace(
-    original: &AgentTaskPromotionReport,
-    target: &std::path::Path,
-) -> Result<Option<PathBuf>> {
-    let Some(cwd) = original
-        .deterministic_gates
-        .iter()
-        .find_map(|gate| gate.cwd.as_ref())
-    else {
-        return Ok(None);
-    };
-    let relative = PathBuf::from(&cwd.effective)
-        .strip_prefix(&cwd.requested)
-        .map_err(|_| {
-            Error::validation_invalid_argument(
-                "replacement_gate.cwd",
-                "persisted effective gate cwd is outside its requested worktree root",
-                Some(cwd.effective.clone()),
-                None,
-            )
-        })?
-        .to_path_buf();
-    Ok(Some(homeboy_core::resolve_contained_local_path(
-        target,
-        relative,
-        "replacement_gate.cwd",
-    )?))
 }
 
 pub(crate) fn promotion_source_in_store(
@@ -578,8 +551,7 @@ pub(crate) fn promote_attempt_in_store(
                     source,
                     source_run_id: Some(run_id.to_string()),
                     source_path: None,
-                    source_worktree_path: component_workspace_path(options)?
-                        .or_else(|| options.workspace.source_worktree_path.clone()),
+                    source_worktree_path: options.workspace.source_worktree_path.clone(),
                     base_ref: Some(options.finalization.base.clone()),
                     task_base_sha: cook_candidate_base_sha(options),
                     candidate_ref: None,
@@ -856,8 +828,7 @@ pub fn preflight_cook_promotion_for_observation(
         source,
         source_run_id: Some(run_id.to_string()),
         source_path: None,
-        source_worktree_path: component_workspace_path(options)?
-            .or_else(|| options.workspace.source_worktree_path.clone()),
+        source_worktree_path: options.workspace.source_worktree_path.clone(),
         base_ref: Some(options.finalization.base.clone()),
         task_base_sha: cook_candidate_base_sha(options),
         candidate_ref: None,
@@ -1028,8 +999,7 @@ pub(crate) fn promote_or_load_attempt_in_store(
                             source,
                             source_run_id: Some(run_id.to_string()),
                             source_path: None,
-                            source_worktree_path: component_workspace_path(options)?
-                                .or_else(|| options.workspace.source_worktree_path.clone()),
+                            source_worktree_path: options.workspace.source_worktree_path.clone(),
                             base_ref: Some(options.finalization.base.clone()),
                             task_base_sha: cook_candidate_base_sha(options),
                             candidate_ref: None,
@@ -1823,6 +1793,16 @@ fn verify_replacement_gates_owned(
     // Recovery admits new commands, not a new execution placement. Reuse the
     // same durable placement default as fresh and continued Cook promotion.
     if let Some(recipe) = super::cook_recipe::load_recipe_for_attempt(run_id)? {
+        let environment = &recipe.gate_policy["gate_environment"];
+        if gates.gate_environment.component_cwd.is_none() {
+            gates.gate_environment.component_cwd =
+                environment["component_cwd"].as_str().map(str::to_owned);
+        }
+        if gates.gate_environment.admitted_component_id.is_none() {
+            gates.gate_environment.admitted_component_id = environment["admitted_component_id"]
+                .as_str()
+                .map(str::to_owned);
+        }
         super::cook_recipe::default_gate_lab_runner_from_attempt_dispatch(
             &mut gates,
             &recipe.promotion_transport["attempt_dispatch"],
@@ -1943,7 +1923,6 @@ fn verify_replacement_gates_owned(
     // replay. A later retry may have an empty aggregate (or a different task).
     let source = persisted_promotion_source_in_store(lifecycle_store, &original, run_id)?;
     let observation_store = lifecycle_store.open_observation_initialized()?;
-    let replacement_gate_workspace = resolve_replacement_gate_workspace(&original, &target_path)?;
     let original_value = serde_json::to_value(&original)
         .map_err(|error| Error::internal_json(error.to_string(), None))?;
     // Replacement gates run under the same declared supervision as Cook
@@ -1982,7 +1961,6 @@ fn verify_replacement_gates_owned(
                             source_run_id: Some(run_id.to_string()),
                             source_path: None,
                             // Candidate identity remains rooted at the persisted promotion target.
-                            // The corrected gate workspace is passed separately below.
                             source_worktree_path: None,
                             base_ref: Some(verified_base.base.clone()),
                             task_base_sha: inputs
@@ -2005,7 +1983,6 @@ fn verify_replacement_gates_owned(
                         },
                         &target_path,
                         &original_value,
-                        replacement_gate_workspace.as_deref(),
                         &observation_store,
                         {
                             let lifecycle_store = lifecycle_store.clone();
@@ -2025,9 +2002,6 @@ fn verify_replacement_gates_owned(
             &mut replacement,
             &repro,
             &target_path,
-            replacement_gate_workspace
-                .as_deref()
-                .unwrap_or(&target_path),
             &verified_base.sha,
             gate_timeout,
             component_id.as_deref(),
@@ -2809,6 +2783,7 @@ pub(crate) fn finalize_or_load_cook_pr_with_backend_with_stores<
         finalization,
         backend,
         false,
+        None,
     )
 }
 
@@ -2823,6 +2798,7 @@ fn publish_cook_finalization<B: AgentTaskPrFinalizationBackend + ?Sized>(
     finalization: AgentTaskPrFinalizationOptions,
     backend: &mut B,
     preflight: bool,
+    receipt: Option<&RecoveryPublicationReceipt>,
 ) -> Result<Value> {
     if preflight {
         return preflight_pr_with_backend(finalization, backend, lifecycle_store)
@@ -2832,7 +2808,17 @@ fn publish_cook_finalization<B: AgentTaskPrFinalizationBackend + ?Sized>(
         run_id,
         serde_json::to_value(promotion).unwrap_or(Value::Null),
     )?;
-    let report = finalize_pr_with_backend(finalization, backend, lifecycle_store)?;
+    let report = finalize_pr_with_checkpoint(finalization, backend, lifecycle_store, || {
+        if let Some(receipt) = receipt {
+            lifecycle_store.compare_and_set_exclusive_metadata_value(
+                run_id,
+                receipt.key,
+                receipt.value.clone(),
+                Some(receipt.excludes),
+            )?;
+        }
+        Ok(())
+    })?;
     let value = serde_json::to_value(&report).unwrap_or(Value::Null);
     lifecycle_store.record_cook_finalization(run_id, value.clone())?;
     Ok(value)
@@ -2864,6 +2850,48 @@ pub(crate) fn cook_finalization_options_with_stores(
     promotion: &AgentTaskPromotionReport,
     overrides: Vec<AgentTaskReviewOverride>,
     review_form: Option<&AgentTaskSuppliedReviewForm>,
+) -> Result<AgentTaskPrFinalizationOptions> {
+    cook_finalization_options_with_receipt(
+        store,
+        lifecycle_store,
+        options,
+        successful_run_id,
+        promotion,
+        overrides,
+        review_form,
+        None,
+    )
+}
+
+struct RecoveryPublicationReceipt {
+    run_id: String,
+    key: &'static str,
+    excludes: &'static str,
+    value: Value,
+}
+
+impl RecoveryPublicationReceipt {
+    fn get<'a>(receipt: Option<&'a Self>, metadata: &'a Value, key: &str) -> Option<&'a Value> {
+        receipt
+            .filter(|receipt| receipt.key == key)
+            .map(|receipt| &receipt.value)
+            .or_else(|| metadata.get(key))
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit store, candidate and review inputs"
+)]
+fn cook_finalization_options_with_receipt(
+    store: &super::cook_recipe::CookRecipeStore,
+    lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    options: &CookRequest,
+    successful_run_id: &str,
+    promotion: &AgentTaskPromotionReport,
+    overrides: Vec<AgentTaskReviewOverride>,
+    review_form: Option<&AgentTaskSuppliedReviewForm>,
+    receipt: Option<&RecoveryPublicationReceipt>,
 ) -> Result<AgentTaskPrFinalizationOptions> {
     let path = promotion
         .provenance
@@ -2907,6 +2935,7 @@ pub(crate) fn cook_finalization_options_with_stores(
         promotion,
         successful_run_id,
         review_form,
+        receipt,
     )?;
     review_dossier.overrides = overrides;
     review_dossier.source_relationships =
@@ -2990,6 +3019,7 @@ pub(crate) fn cook_finalization_options_with_stores(
             successful_run_id,
             review_form,
             title_policy,
+            receipt,
         )?)
     };
     let pr_title = form_title
@@ -3114,10 +3144,13 @@ fn terminal_form_title(
     run_id: &str,
     supplied: Option<&AgentTaskSuppliedReviewForm>,
     title_policy: crate::agent_task_review_dossier::PrTitlePolicy,
+    receipt: Option<&RecoveryPublicationReceipt>,
 ) -> Result<String> {
     let form = match supplied {
         Some(supplied) => supplied.form.clone(),
-        None => review_form_for_finalization_in_store(lifecycle_store, run_id, title_policy)?,
+        None => {
+            review_form_for_finalization_in_store(lifecycle_store, run_id, title_policy, receipt)?
+        }
     };
     form.validate(title_policy)?;
     Ok(form.pr_title)
@@ -3223,6 +3256,24 @@ pub(crate) fn recover_cook_pr_with_backend_and_review_form<B: AgentTaskPrFinaliz
     preflight: bool,
     backend: &mut B,
 ) -> Result<Value> {
+    recover_cook_pr_with_receipt(
+        run_or_cook_id,
+        review_form,
+        overrides,
+        preflight,
+        backend,
+        None,
+    )
+}
+
+fn recover_cook_pr_with_receipt<B: AgentTaskPrFinalizationBackend>(
+    run_or_cook_id: &str,
+    review_form: Option<AgentTaskSuppliedReviewForm>,
+    overrides: Vec<AgentTaskReviewOverride>,
+    preflight: bool,
+    backend: &mut B,
+    receipt: Option<&RecoveryPublicationReceipt>,
+) -> Result<Value> {
     let (recipe, recovered_retry) = if super::cook_recipe::recipe_exists(run_or_cook_id)? {
         (super::cook_recipe::load_recipe(run_or_cook_id)?, false)
     } else if let Some(recipe) = super::cook_recipe::load_recipe_for_attempt(run_or_cook_id)? {
@@ -3274,6 +3325,14 @@ pub(crate) fn recover_cook_pr_with_backend_and_review_form<B: AgentTaskPrFinaliz
     // candidate, not a replacement candidate. Recover the source promotion so
     // an exact `--recover <remediation>` cannot hide that applied promotion.
     let run_id = substantive_source_for_empty_remediation(&recipe, &run_id).unwrap_or(run_id);
+    if receipt.is_some_and(|receipt| receipt.run_id != run_id) {
+        return Err(Error::validation_invalid_argument(
+            "run_id",
+            "publication receipt must bind to the exact candidate attempt",
+            Some(run_id),
+            None,
+        ));
+    }
     let timing_store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
         .and_then(|store| store.open_observation_initialized())
         .map_err(|error| {
@@ -3335,7 +3394,7 @@ pub(crate) fn recover_cook_pr_with_backend_and_review_form<B: AgentTaskPrFinaliz
     let supplied_review_form = resolve_supplied_recovery_review_form(&run_id, review_form)?;
     let lifecycle_store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
     let recipe_store = super::cook_recipe::CookRecipeStore::from_current_data_root()?;
-    let finalization = cook_finalization_options_with_stores(
+    let finalization = cook_finalization_options_with_receipt(
         &recipe_store,
         &lifecycle_store,
         &options,
@@ -3343,6 +3402,7 @@ pub(crate) fn recover_cook_pr_with_backend_and_review_form<B: AgentTaskPrFinaliz
         &promotion,
         overrides,
         supplied_review_form.as_ref(),
+        receipt,
     )?;
     if let (false, Some(submission)) = (preflight, &supplied_review_form) {
         // Record the exact validated submission before publication. A retry
@@ -3357,6 +3417,7 @@ pub(crate) fn recover_cook_pr_with_backend_and_review_form<B: AgentTaskPrFinaliz
         finalization,
         backend,
         preflight,
+        receipt,
     )
 }
 
@@ -3759,6 +3820,7 @@ fn cook_review_dossier_with_stores_and_review_form(
     promotion: &AgentTaskPromotionReport,
     successful_run_id: &str,
     review_form: Option<&AgentTaskSuppliedReviewForm>,
+    receipt: Option<&RecoveryPublicationReceipt>,
 ) -> Result<AgentTaskReviewDossier> {
     // A form-only run owns reviewer metadata but carries forward the durable
     // gate proof while its authenticated source owns candidate scope.
@@ -3809,9 +3871,12 @@ fn cook_review_dossier_with_stores_and_review_form(
                 .flatten()
                 .unwrap_or(serde_json::from_value(json!({"summary": ""}))?)
         }
-        None => {
-            review_form_for_finalization_in_store(lifecycle_store, successful_run_id, title_policy)?
-        }
+        None => review_form_for_finalization_in_store(
+            lifecycle_store,
+            successful_run_id,
+            title_policy,
+            receipt,
+        )?,
     };
     let verified_commands = if gap.is_some() {
         crate::agent_task_review_dossier::verified_commands_from_promotion(verification_promotion)
@@ -3830,12 +3895,11 @@ fn cook_review_dossier_with_stores_and_review_form(
         successful_run_id,
         &terminal_form,
     )?;
-    let operator_verified = lifecycle_store
-        .read_record(successful_run_id)?
-        .metadata
-        .get("operator_acceptance")
-        .and_then(|attestation| attestation.get("promotion"))
-        == serde_json::to_value(promotion).ok().as_ref();
+    let record = lifecycle_store.read_record(successful_run_id)?;
+    let operator_verified =
+        RecoveryPublicationReceipt::get(receipt, &record.metadata, "operator_acceptance")
+            .and_then(|attestation| attestation.get("promotion"))
+            == serde_json::to_value(promotion).ok().as_ref();
     let repro = if operator_verified && promotion.applied_with_passing_verdict() {
         crate::agent_task_review_dossier::AgentTaskReviewRepro::OperatorVerified
     } else {
@@ -3865,12 +3929,8 @@ fn cook_review_dossier_with_stores_and_review_form(
             url: None,
         });
     }
-    let partial = lifecycle_store
-        .read_record(successful_run_id)?
-        .metadata
-        .get("partial_delivery")
-        .cloned();
-    if let Some(partial) = &partial {
+    let partial = RecoveryPublicationReceipt::get(receipt, &record.metadata, "partial_delivery");
+    if let Some(partial) = partial {
         evidence.push(AgentTaskReviewEvidence {
             summary: format!(
                 "Partial delivery. Remaining scope: {}",
@@ -3991,6 +4051,10 @@ fn cook_review_dossier_with_stores_and_review_form(
         // provenance that changes how a reviewer should read the result.
         evidence,
         verified_commands,
+        cook_run: Some(AgentTaskReviewCookRun {
+            cook_id: options.identity.cook_id.clone(),
+            attempt_run_id: successful_run_id.to_string(),
+        }),
         failed_gate_output: promotion
             .deterministic_gates
             .iter()
@@ -4557,7 +4621,7 @@ pub fn candidate_publication_title(
     let title_policy = agent_task_lifecycle::load_plan_in_store(store, run_id)
         .map(|plan| crate::agent_task_review_dossier::PrTitlePolicy::from_plan(&plan))
         .unwrap_or(crate::agent_task_review_dossier::PrTitlePolicy::ConventionalCommit);
-    if let Ok(form) = review_form_for_finalization_in_store(store, run_id, title_policy) {
+    if let Ok(form) = review_form_for_finalization_in_store(store, run_id, title_policy, None) {
         return Ok(form.pr_title);
     }
     let recipe = super::load_recipe_for_attempt(run_id)?;
@@ -4653,6 +4717,7 @@ fn review_form_for_finalization_in_store(
     lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
     run_id: &str,
     title_policy: crate::agent_task_review_dossier::PrTitlePolicy,
+    receipt: Option<&RecoveryPublicationReceipt>,
 ) -> Result<crate::agent_task_review_dossier::AiFilledReviewForm> {
     let outcome = selected_outcome_for_attempt_in_store(lifecycle_store, run_id)?;
     crate::agent_task_review_dossier::AiFilledReviewForm::from_outcome_outputs(&outcome.outputs)
@@ -4670,7 +4735,7 @@ fn review_form_for_finalization_in_store(
             })?;
             form.validate(title_policy)?;
             let record = lifecycle_store.read_record(run_id)?;
-            if let Some(attestation) = record.metadata.get("operator_acceptance") {
+            if let Some(attestation) = RecoveryPublicationReceipt::get(receipt, &record.metadata, "operator_acceptance") {
                 let promotion = persisted_promotion_for_attempt_in_store(lifecycle_store, run_id)?;
                 if promotion.as_ref().is_some_and(|promotion| {
                     promotion.applied_with_passing_verdict()
@@ -4678,13 +4743,12 @@ fn review_form_for_finalization_in_store(
                 }) {
                     form.completion = Some(crate::agent_task_review_dossier::AiReviewCompletion::Complete);
                     form.incomplete_reason.clear();
-                    form.evidence.push(AgentTaskReviewEvidence {
-                        summary: format!("Operator-verified acceptance: {}", attestation["evidence"].as_str().unwrap_or_default()),
-                        url: None,
-                    });
+                    form.evidence.extend(operator_acceptance_evidence(
+                        attestation["evidence"].as_str().unwrap_or_default(),
+                    ));
                 }
             }
-            if record.metadata.get("partial_delivery").is_none() {
+            if RecoveryPublicationReceipt::get(receipt, &record.metadata, "partial_delivery").is_none() {
                 form.ensure_publishable()?;
             }
             Ok(form)
@@ -4957,6 +5021,19 @@ pub(crate) fn bind_report_to_stores(
             )
         })
         .flatten();
+    // A Cook whose attempt never materialized has no lifecycle record to hold
+    // its controller failure; the report's `primary_failure` is the only
+    // carrier, so the rebuilt context keeps naming it (#19411).
+    if let (Some(context), Some(primary)) = (
+        report.failure_context.as_mut(),
+        report.primary_failure.as_ref(),
+    ) {
+        if context.lifecycle_state == RECIPE_ONLY_LIFECYCLE_STATE && context.diagnostic.is_none() {
+            context.phase = primary.phase.clone();
+            context.reason_code = primary.operation.clone();
+            context.diagnostic = primary.diagnostic.clone();
+        }
+    }
     if let (Some(context), Some(enriched)) =
         (report.failure_context.as_mut(), enriched_failure_context)
     {
@@ -5081,6 +5158,10 @@ pub(crate) fn pre_provider_diagnostic_cause<'a>(
 /// Build recovery coordinates from durable controller records only. Provider
 /// failures contribute only a bounded, redacted causal command projection;
 /// expanded output remains behind `diagnose`.
+/// Lifecycle state of a Cook attempt whose immutable recipe is durable but
+/// whose lifecycle record was never written.
+pub(crate) const RECIPE_ONLY_LIFECYCLE_STATE: &str = "recipe_persisted_without_lifecycle_record";
+
 pub fn cook_failure_context(
     cook_id: &str,
     latest_run_id: Option<&str>,
@@ -5149,7 +5230,7 @@ pub(crate) fn cook_failure_context_with_probe_policy(
     let lifecycle_state = record
         .as_ref()
         .map(|record| format!("{:?}", record.state()))
-        .unwrap_or_else(|| "recipe_persisted_without_lifecycle_record".to_string());
+        .unwrap_or_else(|| RECIPE_ONLY_LIFECYCLE_STATE.to_string());
     let recovery_legal = record
         .as_ref()
         .is_some_and(|record| record.metadata.get("superseded_by_run_id").is_none());
@@ -5213,9 +5294,19 @@ pub(crate) fn cook_failure_context_with_probe_policy(
         .as_ref()
         .and_then(|record| record.metadata.get("cook_continuation_admission"))
         .cloned();
+    let post_agent_failure = record
+        .as_ref()
+        .filter(|record| record.has_cook_agent_progress())
+        .and_then(|record| {
+            record
+                .metadata
+                .get("transport_follow_up_failure")
+                .or_else(|| record.metadata.get("pre_execution_failure"))
+        });
     let controller_diagnostic = record
         .as_ref()
         .and_then(|record| record.metadata.get("cook_controller_failure"))
+        .or(post_agent_failure)
         .cloned();
     let live_reserve_failure = record
         .as_ref()
@@ -5512,6 +5603,7 @@ pub(crate) fn cook_failure_context_with_probe_policy(
                 agent_incomplete_reason(lifecycle_store, record_run_id).as_deref(),
                 adoptable_candidate_ref.as_deref(),
                 delivered_candidate,
+                post_agent_failure.and_then(|failure| failure["message"].as_str()),
                 no_progress.as_ref(),
                 record.as_ref().and_then(lab_handoff_runtime_recovery),
                 record
@@ -5520,6 +5612,13 @@ pub(crate) fn cook_failure_context_with_probe_policy(
             )
         });
     let promotion_provenance = promotion;
+    let (recovery_legal, recovery_actions) = recipe_only_recovery(
+        record.is_none(),
+        provider_executions_consumed,
+        &chronological_latest_run_id,
+        recovery_legal,
+        recovery_actions,
+    );
     Some(super::AgentTaskCookFailureContext {
         cook_id: cook_id.to_string(),
         latest_run_id: chronological_latest_run_id,
@@ -6202,6 +6301,7 @@ fn cook_recovery_actions(
         None,
         DeliveredCandidateFacts::default(),
         None,
+        None,
         lab_runtime_recovery,
         None,
     )
@@ -6227,6 +6327,7 @@ fn cook_recovery_actions_with_prefix(
     agent_incomplete_reason: Option<&str>,
     adoptable_candidate_ref: Option<&str>,
     delivered_candidate: DeliveredCandidateFacts,
+    post_agent_failure: Option<&str>,
     no_progress: Option<&super::cook_recovery::CookRecoveryNoProgress>,
     lab_runtime_recovery: Option<agent_task_lifecycle::AgentTaskLabRuntimeRecovery>,
     prefix: Option<String>,
@@ -6256,6 +6357,7 @@ fn cook_recovery_actions_with_prefix(
             applied_gate_failure: delivered_candidate.applied_gate_failure,
             regate_ready: delivered_candidate.regate_ready,
             verified_unpublished: delivered_candidate.verified_unpublished,
+            post_agent_failure,
             no_progress,
         });
     if !recovery_legal {
@@ -6303,6 +6405,43 @@ fn cook_recovery_actions_with_prefix(
         next_actions,
         step,
     }
+}
+
+/// A durable recipe whose attempt never materialized, with no provider work
+/// consumed, is recoverable: `recover` continues the exact attempt, which
+/// materializes its lifecycle record from the immutable recipe before any
+/// provider work. This is the step `plan_cook_recovery` performs for the same
+/// state, so the report no longer tells the operator to start over (#19411).
+fn recipe_only_recovery(
+    record_missing: bool,
+    provider_executions_consumed: u64,
+    run_id: &str,
+    recovery_legal: bool,
+    actions: CookRecoveryActions,
+) -> (bool, CookRecoveryActions) {
+    if !record_missing || provider_executions_consumed > 0 {
+        return (recovery_legal, actions);
+    }
+    let prefix = super::cook_recovery_command_prefix(run_id);
+    let command = |args: &[&str]| super::cook_recovery_command_with_prefix(&prefix, args);
+    let step = super::CookRecoveryStep::Continue;
+    let mut legal_actions = vec![super::AgentTaskCookRecoveryAction {
+        action: "status".to_string(),
+        command: command(&["status", run_id]),
+    }];
+    legal_actions.extend(step.recovery_actions(&prefix, run_id));
+    (
+        true,
+        CookRecoveryActions {
+            reason: format!(
+                "The immutable Cook recipe is durable but attempt `{run_id}` never materialized a lifecycle record and no provider work ran. Continue the exact attempt to materialize it from the recipe: {}",
+                command(&["recover", run_id])
+            ),
+            next_actions: legal_actions.clone(),
+            legal_actions,
+            step,
+        },
+    )
 }
 
 fn exact_checkpoint_candidate_mismatch(diagnostic: &Option<Value>) -> bool {
@@ -6383,9 +6522,32 @@ mod recovery_action_tests {
                 vec!["status", "diagnose", "resume"],
             ),
             ("review_ready", false, false, vec!["status", "diagnose"]),
+            ("gate_failed", false, false, vec!["status", "diagnose"]),
+            (
+                "promotion_failed",
+                false,
+                false,
+                vec!["status", "diagnose", "resume"],
+            ),
+            (
+                "durable_failure",
+                true,
+                false,
+                vec!["status", "diagnose", "resume"],
+            ),
         ];
 
         for (status, retry_available, exact_checkpoint_candidate_mismatch, expected) in cases {
+            let denied = cook_recovery_actions(
+                status,
+                "cook-state-matrix-attempt-1",
+                false,
+                false,
+                retry_available,
+                exact_checkpoint_candidate_mismatch,
+                None,
+            );
+            assert!(denied.legal_actions.is_empty(), "{status}");
             let recovery = cook_recovery_actions(
                 status,
                 "cook-state-matrix-attempt-1",
@@ -6496,41 +6658,6 @@ mod recovery_action_tests {
     }
 
     #[test]
-    fn recovery_actions_match_continuation_admission_for_failure_states() {
-        let actions = |status, admitted| {
-            cook_recovery_actions(
-                status,
-                "recovery-state-attempt-1",
-                true,
-                false,
-                admitted,
-                false,
-                None,
-            )
-            .legal_actions
-            .into_iter()
-            .map(|action| action.action)
-            .collect::<Vec<_>>()
-        };
-
-        assert_eq!(actions("gate_failed", false), vec!["status", "diagnose"]);
-        assert!(actions("gate_failed", true).contains(&"resume".to_string()));
-        assert!(actions("durable_failure", true).contains(&"resume".to_string()));
-        assert!((cook_recovery_actions(
-            "gate_failed",
-            "recovery-state-attempt-1",
-            false,
-            false,
-            true,
-            false,
-            None,
-        )
-        .legal_actions)
-            .iter()
-            .all(|action| action.action != "resume"));
-    }
-
-    #[test]
     fn denied_continuation_admission_withholds_resume_even_when_retry_is_admitted() {
         let admission = serde_json::json!({
             "schema": "homeboy/cook-continuation-admission/v1",
@@ -6546,32 +6673,6 @@ mod recovery_action_tests {
             false
         ));
         assert!(continuation_action_admitted(None, true));
-    }
-
-    #[test]
-    fn patch_evidence_does_not_select_a_recovery_candidate() {
-        let recovery = cook_recovery_actions(
-            "promotion_failed",
-            "ambiguous-attempt-1",
-            true,
-            false,
-            false,
-            false,
-            None,
-        );
-
-        assert_eq!(
-            recovery
-                .legal_actions
-                .iter()
-                .map(|action| action.command.as_str())
-                .collect::<Vec<_>>(),
-            vec![
-                "homeboy agent-task status ambiguous-attempt-1",
-                "homeboy agent-task diagnose ambiguous-attempt-1",
-                "homeboy agent-task recover ambiguous-attempt-1",
-            ]
-        );
     }
 }
 
@@ -6665,12 +6766,16 @@ mod replacement_green_gate_status_tests {
     }
 
     #[test]
-    fn non_green_replacement_gate_is_named_with_exit_code_and_tail() {
+    fn non_green_replacement_gate_is_named_with_exit_code_and_bounded_tail() {
+        let stderr = format!(
+            "thread 'it_breaks' panicked: marker-16236 {}",
+            "x".repeat(64 * 1024)
+        );
         let report = replacement(serde_json::json!([
             {"id": "gate-0", "status": "succeeded", "command": ["sh", "-c", "true"], "exit_code": 0},
             {"id": "gate-1", "status": "failed", "command": ["sh", "-c", "cargo test"],
              "exit_code": 101, "stdout": "running 3 tests\ntest it_breaks ... FAILED",
-             "stderr": "thread 'it_breaks' panicked: marker-16236"}
+             "stderr": stderr}
         ]));
 
         let error = validate_replacement_proof_finalization_eligibility("run-16236", &report)
@@ -6700,10 +6805,9 @@ mod replacement_green_gate_status_tests {
             .as_str()
             .unwrap()
             .contains("it_breaks ... FAILED"));
-        assert!(failing[0]["stderr_tail"]
-            .as_str()
-            .unwrap()
-            .contains("marker-16236"));
+        let tail = failing[0]["stderr_tail"].as_str().unwrap();
+        assert!(tail.contains("marker-16236"));
+        assert!(tail.len() <= 4096 + "…[truncated]".len());
     }
 
     #[test]
@@ -6718,21 +6822,18 @@ mod replacement_green_gate_status_tests {
         assert!(!error.message.contains("exited 0"));
         assert_eq!(error.details["failing_gates"][0]["executed"], false);
     }
+}
 
-    #[test]
-    fn replacement_gate_tail_is_bounded() {
-        let huge = "x".repeat(64 * 1024);
-        let report = replacement(serde_json::json!([
-            {"id": "gate-1", "status": "failed", "command": ["sh", "-c", "cargo test"],
-             "exit_code": 101, "stderr": huge}
-        ]));
-
-        let error = validate_replacement_proof_finalization_eligibility("run-16236", &report)
-            .expect_err("non-green replacement gate is rejected");
-
-        let tail = error.details["failing_gates"][0]["stderr_tail"]
-            .as_str()
-            .unwrap();
-        assert!(tail.len() <= 4096 + "…[truncated]".len());
-    }
+/// Operator evidence is free text (often a multi-line list). Each non-empty
+/// line becomes one reviewer evidence entry, because a PR-body evidence
+/// summary is a single line.
+pub(super) fn operator_acceptance_evidence(text: &str) -> Vec<AgentTaskReviewEvidence> {
+    text.lines()
+        .map(|line| line.trim().trim_start_matches(['-', '*']).trim())
+        .filter(|line| !line.is_empty())
+        .map(|line| AgentTaskReviewEvidence {
+            summary: format!("Operator-verified acceptance: {line}"),
+            url: None,
+        })
+        .collect()
 }

@@ -148,19 +148,6 @@ pub fn submit_plan_in_store(
 /// discoverability and cancellation anchor, not executable work. The eventual
 /// Cook attempt still goes through [`submit_plan_in_store`] and therefore retains
 /// the normal runtime admission contract.
-fn submit_detached_handoff_placeholder_in_store(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    cook_id: &str,
-) -> Result<AgentTaskRunRecord> {
-    let mut plan = AgentTaskPlan::new(format!("detached-cook-handoff-{cook_id}"), Vec::new());
-    plan.metadata["caller_workspace"] = Value::Null;
-    submit_plan_with_runtime_admission_in_store_without_runtime(
-        lifecycle_store,
-        &plan,
-        Some(cook_id),
-    )
-}
-
 /// Persist a detached Cook's handoff parent inside an explicitly rooted store.
 ///
 /// Both admission guards read the store the parent is written into. The alias
@@ -186,7 +173,7 @@ pub fn record_detached_cook_handoff_parent_in_store(
     }
     // This existence check only needs `cook_id`'s own row.
     if let Ok(record) = lifecycle_store.read_record_bounded(&cook_id) {
-        if record.metadata["detached_cook_handoff"]["cook_id"] == cook_id {
+        if record.detached_handoff().is_some() {
             return Ok(record);
         }
         return Err(Error::validation_invalid_argument(
@@ -197,17 +184,20 @@ pub fn record_detached_cook_handoff_parent_in_store(
         ));
     }
 
-    let mut record = submit_detached_handoff_placeholder_in_store(lifecycle_store, &cook_id)?;
-    let mut handoff = json!({
-        "admission_state": "pre_supervisor",
-        "cook_id": cook_id,
-    });
-    // The process writing the placeholder is the one about to claim it. Its
-    // observed liveness, not the bare lease, guards the window until the
-    // claim lands, which can exceed the lease under concurrent launches.
+    let mut plan = AgentTaskPlan::new(format!("detached-cook-handoff-{cook_id}"), Vec::new());
+    plan.metadata["caller_workspace"] = Value::Null;
+    let mut handoff = DetachedHandoff::new(DetachedAdmission::PreSupervisor);
     record_launcher_custody(&mut handoff);
-    record.metadata["detached_cook_handoff"] = handoff;
-    lifecycle_store.commit_record_without_events(&mut record)?;
+    let record = submit_plan_with_runtime_admission_in_store_optional::<fn(&str) -> Result<Value>>(
+        lifecycle_store,
+        &plan,
+        Some(&cook_id),
+        None,
+        None,
+        None,
+        None,
+        Some(handoff),
+    )?;
     record_cook_progress_in_store(
         lifecycle_store,
         &record.run_id,
@@ -234,9 +224,10 @@ pub fn claim_detached_cook_handoff_parent_in_store(
     // handoff it already holds (#14768). Identity match here is not a second
     // owner; it is idempotent re-entry.
     if let Ok(existing) = lifecycle_store.read_record_bounded(&cook_id) {
-        let handoff = &existing.metadata["detached_cook_handoff"];
-        if handoff["cook_id"] == cook_id
-            && handoff["launcher_id"] == launcher_id
+        if existing
+            .detached_handoff()
+            .and_then(DetachedHandoff::launcher_id)
+            == Some(launcher_id)
             && !existing.state().is_terminal()
             && detached_cook_launcher_is_live(&existing, chrono::Utc::now())
         {
@@ -260,28 +251,35 @@ pub fn claim_detached_cook_handoff_parent_in_store(
 
 /// Bind a handoff's launcher liveness to this process, with the lease as the
 /// fallback when its identity cannot be observed.
-fn record_launcher_custody(handoff: &mut Value) {
+fn record_launcher_custody(handoff: &mut DetachedHandoff) {
     let pid = std::process::id();
-    let identity = process_start_identity(pid).ok().flatten();
-    handoff["launcher_pid"] = json!(pid);
-    handoff["launcher_start_identity"] = json!(identity);
-    let lease = chrono::Duration::seconds(DETACHED_COOK_ADMISSION_LEASE_SECONDS);
-    handoff["admission_deadline_at"] = json!((chrono::Utc::now() + lease).to_rfc3339());
+    handoff.launcher = Some(ProcessOwner {
+        pid,
+        start_identity: process_start_identity(pid).ok().flatten(),
+    });
+    handoff.deadline = Some(detached_admission_deadline());
+}
+
+fn detached_admission_deadline() -> chrono::DateTime<chrono::Utc> {
+    chrono::Utc::now() + chrono::Duration::seconds(DETACHED_COOK_ADMISSION_LEASE_SECONDS)
+}
+
+fn detached_process_is_live(
+    owner: Option<&ProcessOwner>,
+    handoff: &DetachedHandoff,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    super::run_owner::detached_process_liveness(owner.map(ProcessOwner::observed_owner))
+        .unwrap_or_else(|| handoff.deadline.is_some_and(|deadline| deadline > now))
 }
 
 fn detached_cook_launcher_is_live(
     record: &AgentTaskRunRecord,
     now: chrono::DateTime<chrono::Utc>,
 ) -> bool {
-    super::run_owner::detached_process_liveness(super::run_owner::RunOwner::from_process_metadata(
-        &record.metadata["detached_cook_handoff"],
-        "launcher_pid",
-        "launcher_start_identity",
-    ))
-    .unwrap_or_else(|| {
-        detached_cook_deadline(record, "admission_deadline_at")
-            .is_some_and(|deadline| deadline > now)
-    })
+    record
+        .detached_handoff()
+        .is_some_and(|handoff| detached_process_is_live(handoff.launcher.as_ref(), handoff, now))
 }
 
 /// Create a complete detached parent and immutable admission binding in the
@@ -337,7 +335,7 @@ fn require_unmaterialized_cook_id(
     let Ok(record) = store.read_record(cook_id) else {
         return Ok(None);
     };
-    if record.metadata["detached_cook_handoff"]["cook_id"] != cook_id {
+    if record.detached_handoff().is_none() {
         return invalid("detached Cook id collides with an existing non-handoff run");
     }
     if !admission_matches(&record.metadata["unmaterialized_cook_admission"]) {
@@ -369,25 +367,20 @@ fn submit_unmaterialized_cook_root(
     caller_workspace: Option<Value>,
 ) -> Result<AgentTaskRunRecord> {
     let mut plan = AgentTaskPlan::new(format!("detached-cook-handoff-{cook_id}"), Vec::new());
-    if let Some(workspace) = caller_workspace {
-        plan.metadata["caller_workspace"] = workspace;
-    }
-    metadata.insert(
-        "detached_cook_handoff".to_string(),
-        json!({ "admission_state": "unmaterialized", "cook_id": cook_id }),
-    );
+    plan.metadata["caller_workspace"] = caller_workspace.unwrap_or(Value::Null);
     metadata.insert(
         "unmaterialized_cook_admission".to_string(),
         unmaterialized_admission_value(cook_id, binding, state, requested_state, reason),
     );
-    submit_plan_with_runtime_admission_in_store(
+    submit_plan_with_runtime_admission_in_store_optional(
         store,
         &plan,
         Some(cook_id),
         execution_runner_id(),
         Some(metadata),
         None,
-        |_| Ok(homeboy_core::controller_runtime::current()),
+        Some(|_: &str| Ok(homeboy_core::controller_runtime::current())),
+        Some(DetachedHandoff::new(DetachedAdmission::Unmaterialized)),
     )
 }
 
@@ -517,32 +510,44 @@ fn record_unmaterialized_cook_admission_locked(
     let state = state.to_string();
     let reason = homeboy_core::redaction::redact_string(reason);
     let binding_for_write = binding.clone();
-    let record = mutate_with_execution_intent(lifecycle_store, &cook_id, |record| {
-        if record.state().is_terminal() {
-            return Ok(false);
-        }
-        let existing = &record.metadata["unmaterialized_cook_admission"];
-        if existing.is_object() {
-            // The first immutable admission owns retry/lease state. An
-            // idempotent duplicate must not erase active execution ownership.
-            return Ok(false);
-        }
-        if record.metadata["caller_workspace"].is_null() {
-            if let Some(workspace) = binding_for_write.get("caller_workspace") {
-                record.metadata["caller_workspace"] = workspace.clone();
+    let record = mutate_with_execution_intent(
+        lifecycle_store,
+        &cook_id,
+        Some(AgentTaskAdvance::DetachedHandoff),
+        |record| {
+            if record.state().is_terminal() {
+                return Ok(false);
             }
-        }
-        record.metadata["unmaterialized_cook_admission"] =
-            unmaterialized_admission_value(&cook_id, binding_for_write, &state, &state, &reason);
-        // Unlike the short pre-spawn lease, this admission is daemon-owned and
-        // remains live until cancellation, exhaustion, or materialization.
-        record.metadata["detached_cook_handoff"]["admission_state"] = json!("unmaterialized");
-        record.metadata["detached_cook_handoff"]
-            .as_object_mut()
-            .expect("handoff metadata object")
-            .remove("admission_deadline_at");
-        Ok(true)
-    })?;
+            let existing = &record.metadata["unmaterialized_cook_admission"];
+            if existing.is_object() {
+                // The first immutable admission owns retry/lease state. An
+                // idempotent duplicate must not erase active execution ownership.
+                return Ok(false);
+            }
+            if record.metadata["caller_workspace"].is_null() {
+                if let Some(workspace) = binding_for_write.get("caller_workspace") {
+                    record.metadata["caller_workspace"] = workspace.clone();
+                }
+            }
+            record.metadata["unmaterialized_cook_admission"] = unmaterialized_admission_value(
+                &cook_id,
+                binding_for_write.clone(),
+                &state,
+                &state,
+                &reason,
+            );
+            // Unlike the short pre-spawn lease, this admission is daemon-owned and
+            // remains live until cancellation, exhaustion, or materialization.
+            let mut handoff = record
+                .detached_handoff()
+                .expect("admitted detached parent")
+                .clone();
+            handoff.admission = DetachedAdmission::Unmaterialized;
+            handoff.deadline = None;
+            record.set_detached_handoff(Some(handoff));
+            Ok(true)
+        },
+    )?;
     let Some(record) = record else {
         let existing = lifecycle_store.read_record(&cook_id)?;
         if existing.metadata["unmaterialized_cook_admission"]["binding"] != binding {
@@ -732,7 +737,7 @@ pub fn rearm_unmaterialized_cook_admission(cook_id: &str) -> Result<AgentTaskRun
             return Ok(updated.unwrap_or(current));
         }
     }
-    let updated = mutate_with_execution_intent(&store, &cook_id, |record| {
+    let updated = mutate_with_execution_intent(&store, &cook_id, None, |record| {
         let queued = record.state() == RunExecutionState::Queued;
         let admission = &mut record.metadata["unmaterialized_cook_admission"];
         if !queued || !admission.is_object() {
@@ -779,8 +784,7 @@ pub fn update_unmaterialized_cook_placement_in_store(
             let execution_started = record.metadata["provider_executions"]
                 .as_array()
                 .is_some_and(|executions| !executions.is_empty())
-                || record.metadata["detached_cook_handoff"]["materializing_attempt_run_id"]
-                    .as_str()
+                || record.detached_handoff().and_then(|handoff| handoff.materializing_attempt_run_id.as_deref())
                     .is_some_and(|run_id| store.read_record(run_id).is_ok());
             let already_local = record.metadata["placement_update"]["placement"] == "local";
             let queued = record.state() == RunExecutionState::Queued;
@@ -888,7 +892,7 @@ pub fn require_detached_cook_handoff_fence_open_in_store(
     let cook_id = sanitize_run_id(cook_id);
     match lifecycle_store.read_record(&cook_id) {
         Ok(record)
-            if record.metadata["detached_cook_handoff"]["cook_id"] == cook_id
+            if record.detached_handoff().is_some()
                 && record.state() == RunExecutionState::Cancelled =>
         {
             Err(Error::validation_invalid_argument(
@@ -957,12 +961,10 @@ pub fn cancel_reserved_detached_cook_handoff_attempt_if_cancelled_in_store(
     let Ok(parent) = lifecycle_store.read_record(&cook_id) else {
         return Ok(false);
     };
-    let handoff = &parent.metadata["detached_cook_handoff"];
-    let attempt_run_id = handoff["materializing_attempt_run_id"]
-        .as_str()
-        .filter(|_| {
-            handoff["cook_id"] == cook_id && parent.state() == RunExecutionState::Cancelled
-        });
+    let attempt_run_id = parent
+        .detached_handoff()
+        .and_then(|handoff| handoff.materializing_attempt_run_id.as_deref())
+        .filter(|_| parent.state() == RunExecutionState::Cancelled);
     // The reservation makes an unindexed child reachable, but it does not give
     // parent cancellation authority to overwrite a child that already finished.
     match attempt_run_id.map(|run_id| (run_id, lifecycle_store.read_record(run_id))) {
@@ -1046,47 +1048,44 @@ pub(crate) fn cook_handoff_event_admits(
     record: &AgentTaskRunRecord,
     event: CookHandoffEvent,
 ) -> bool {
-    use CookAdmissionPhase::{ExitedBeforeHandoff, Materialized, Materializing, Pending};
     use CookHandoffEvent::*;
-    let handoff = &record.metadata["detached_cook_handoff"];
+    use DetachedAdmission::*;
+    let Some(handoff) = record.detached_handoff() else {
+        return false;
+    };
     let live = !record.state().is_terminal();
-    let pre_supervisor = live && handoff["admission_state"] == "pre_supervisor";
-    let reserved = handoff["materializing_attempt_run_id"].as_str();
-    handoff["cook_id"] == cook_id
-        && match (CookAdmissionPhase::of(record), event) {
-            // A launch that failed before projecting anything is reclaimable.
-            (Some(ExitedBeforeHandoff), Claim(_)) => {
-                record.state() == RunExecutionState::Failed
-                    && lifecycle_store.read_cook_index(cook_id).is_err()
-                    && !record.metadata["unmaterialized_cook_admission"].is_object()
-                    && reserved.is_none()
-            }
-            (_, Claim(_)) => {
-                pre_supervisor
-                    && !handoff["supervisor_job_id"].is_string()
-                    && !(handoff.get("launcher_id").is_some()
-                        && detached_cook_launcher_is_live(record, chrono::Utc::now()))
-            }
-            (_, Admit(launcher_id, _) | Supervise(launcher_id, ..)) => {
-                pre_supervisor && handoff["launcher_id"] == launcher_id
-            }
-            (_, FailClaimed(launcher_id, _)) => {
-                pre_supervisor
-                    && handoff["launcher_id"] == launcher_id
-                    && !handoff["supervisor_job_id"].is_string()
-            }
-            // Replaying the reserved attempt rewrites nothing; neither does a
-            // reservation after the one-time handoff (later retries need none).
-            (_, Reserve(attempt_run_id)) if reserved.is_some() => reserved == Some(attempt_run_id),
-            (Some(Pending { .. } | Materialized), Reserve(_)) => true,
-            (_, Complete(_)) => live,
-            (Some(Pending { .. }), Fail(_) | Expire(_)) => true,
-            // A parent is protected once its reserved attempt record exists.
-            (Some(Materializing { attempt_run_id }), Fail(_) | Expire(_)) => {
-                lifecycle_store.read_record(attempt_run_id).is_err()
-            }
-            _ => false,
+    let reserved = handoff.materializing_attempt_run_id.as_deref();
+    match (&handoff.admission, event) {
+        (Failed { .. }, Claim(_)) => {
+            record.state() == RunExecutionState::Failed
+                && lifecycle_store.read_cook_index(cook_id).is_err()
+                && !is_unmaterialized_cook_admission(record)
+                && reserved.is_none()
         }
+        (PreSupervisor, Claim(_)) => {
+            live && !(handoff.launcher_id.is_some()
+                && detached_cook_launcher_is_live(record, chrono::Utc::now()))
+        }
+        (PreSupervisor, FailClaimed(launcher_id, _))
+        | (PreSupervisor | StepAdmitted, Admit(launcher_id, _) | Supervise(launcher_id, ..)) => {
+            live && handoff.launcher_id() == Some(launcher_id)
+        }
+        (_, Reserve(attempt_run_id)) if reserved.is_some() => reserved == Some(attempt_run_id),
+        (Materialized, Reserve(_)) => true,
+        (
+            PreSupervisor | StepAdmitted | Supervising | ChildAttached | Unmaterialized,
+            Reserve(_),
+        ) => live,
+        (
+            PreSupervisor | StepAdmitted | Supervising | ChildAttached | Unmaterialized,
+            Complete(_),
+        ) => live,
+        (
+            PreSupervisor | StepAdmitted | Supervising | ChildAttached | Unmaterialized,
+            Fail(_) | Expire(_),
+        ) => live && reserved.is_none_or(|attempt| lifecycle_store.read_record(attempt).is_err()),
+        _ => false,
+    }
 }
 
 /// Apply one handoff event under the store lock and return the written
@@ -1101,88 +1100,90 @@ pub(crate) fn apply_cook_handoff_event(
     let admits = |record: &AgentTaskRunRecord| {
         cook_handoff_event_admits(lifecycle_store, cook_id, record, event)
     };
-    let write = |handoff: &mut Value| match event {
-        Claim(launcher_id) => {
-            handoff["launcher_id"] = json!(launcher_id);
-            record_launcher_custody(handoff);
+    let decide = |record: &AgentTaskRunRecord| {
+        if !admits(record) {
+            return None;
         }
-        Admit(_, job_id) => {
-            handoff["supervisor_job_id"] = json!(job_id);
+        let mut handoff = record.detached_handoff()?.clone();
+        match event {
+            Complete(attempt_run_id) => {
+                handoff.admission = DetachedAdmission::Materialized;
+                handoff.attempt_run_id = Some(attempt_run_id.to_owned());
+                handoff.materializing_attempt_run_id = None;
+            }
+            Fail(reason) | FailClaimed(_, reason) | Expire(reason) => {
+                let boundary = if matches!(event, Expire(_)) {
+                    DetachedFailureBoundary::AdmissionLease
+                } else {
+                    DetachedFailureBoundary::Launch
+                };
+                handoff.admission = DetachedAdmission::Failed {
+                    reason: reason.to_owned(),
+                    boundary,
+                };
+            }
+            _ => {
+                let mut prepared = record.clone();
+                match event {
+                    Claim(launcher_id) => {
+                        if record.state().is_terminal() {
+                            set_run_state(&mut prepared, RunExecutionState::Queued);
+                            prepared.lifecycle.execution.finished_at = None;
+                            handoff.admission = DetachedAdmission::PreSupervisor;
+                        }
+                        handoff.launcher_id = Some(launcher_id.to_owned());
+                        record_launcher_custody(&mut handoff);
+                    }
+                    Admit(_, job_id) => {
+                        handoff.admission = DetachedAdmission::StepAdmitted;
+                        handoff.supervisor_job_id = Some(job_id.to_owned());
+                    }
+                    Supervise(_, pid, identity, job_id) => {
+                        handoff.admission = DetachedAdmission::Supervising;
+                        handoff.child = Some(ProcessOwner {
+                            pid,
+                            start_identity: Some(identity.clone()),
+                        });
+                        handoff.supervisor_job_id = Some(job_id.to_owned());
+                    }
+                    Reserve(attempt_run_id)
+                        if handoff.materializing_attempt_run_id.is_none()
+                            && handoff.admission != DetachedAdmission::Materialized =>
+                    {
+                        handoff.materializing_attempt_run_id = Some(attempt_run_id.to_owned());
+                        if let Some(admission) = prepared
+                            .metadata
+                            .get_mut("unmaterialized_cook_admission")
+                            .and_then(Value::as_object_mut)
+                        {
+                            admission.insert("state".to_string(), json!("materializing"));
+                            admission.insert(
+                                "reason".to_string(),
+                                json!(format!("materializing attempt {attempt_run_id}")),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                prepared.set_detached_handoff(Some(handoff));
+                prepared.updated_at = Some(now_timestamp());
+                return Some(AgentTaskTransition::Advance {
+                    kind: AgentTaskAdvance::DetachedHandoff,
+                    prepared: Box::new(prepared),
+                });
+            }
         }
-        Supervise(_, child_pid, child_start_identity, job_id) => {
-            handoff["child_pid"] = json!(child_pid);
-            handoff["child_start_identity"] = json!(child_start_identity);
-            handoff["supervisor_job_id"] = json!(job_id);
-            handoff["admission_state"] = json!("supervising");
-            handoff["reattach_command"] = json!(format!("homeboy agent-task status {cook_id}"));
-        }
-        Reserve(attempt_run_id) => handoff["materializing_attempt_run_id"] = json!(attempt_run_id),
-        Complete(attempt_run_id) => {
-            handoff["admission_state"] = json!("materialized");
-            handoff["attempt_run_id"] = json!(attempt_run_id);
-            let handoff = handoff.as_object_mut().expect("handoff metadata object");
-            handoff.remove("materializing_attempt_run_id");
-        }
-        Fail(reason) | FailClaimed(_, reason) | Expire(reason) => {
-            handoff["admission_state"] = json!("failed");
-            handoff["reason"] = json!(reason);
-        }
-    };
-    let terminate = |record: &AgentTaskRunRecord| {
-        admits(record).then(|| {
-            let mut handoff = record.metadata["detached_cook_handoff"].clone();
-            write(&mut handoff);
-            let outcome = match event {
-                Complete(_) => RunExecutionState::Succeeded,
-                _ => RunExecutionState::Failed,
-            };
-            let metadata = serde_json::Map::from_iter([("detached_cook_handoff".into(), handoff)]);
-            AgentTaskTransition::Terminate { outcome, metadata }
+        Some(AgentTaskTransition::EndDetachedHandoff {
+            handoff,
+            metadata: Default::default(),
         })
     };
     let record = match event {
         // `record_cook_attempt_in_store` already holds the store lock.
-        Complete(_) => lifecycle_store
-            .transition_when_locked_without_terminal_projection(cook_id, terminate)?,
-        Fail(_) | FailClaimed(..) | Expire(_) => {
-            lifecycle_store.transition_when(cook_id, terminate)?
+        Complete(_) => {
+            lifecycle_store.transition_when_locked_without_terminal_projection(cook_id, decide)?
         }
-        Claim(_) | Admit(..) | Supervise(..) | Reserve(_) => {
-            lifecycle_store.mutate_record(cook_id, |record| {
-                use CookAdmissionPhase::Pending;
-                let pending = matches!(CookAdmissionPhase::of(record), Some(Pending { .. }));
-                if !admits(record) {
-                    return false;
-                }
-                match event {
-                    // Replays and post-handoff reservations rewrite the record unchanged.
-                    Reserve(_) if !pending => return true,
-                    // Status never reports the pre-materialization blocker once an
-                    // attempt takes custody; materialization is the derived phase.
-                    Reserve(attempt_run_id) => {
-                        let admission = record.metadata.get_mut("unmaterialized_cook_admission");
-                        if let Some(admission) = admission.and_then(Value::as_object_mut) {
-                            admission.insert("state".to_string(), json!("materializing"));
-                            let reason = format!("materializing attempt {attempt_run_id}");
-                            admission.insert("reason".to_string(), json!(reason));
-                        }
-                    }
-                    // Only the reclaimable pre-projection failure is admitted terminal.
-                    Claim(_) if record.state().is_terminal() => {
-                        set_run_state(record, RunExecutionState::Queued);
-                        record.lifecycle.execution.finished_at = None;
-                        let handoff = &mut record.metadata["detached_cook_handoff"];
-                        handoff["admission_state"] = json!("pre_supervisor");
-                        let handoff = handoff.as_object_mut().expect("handoff metadata object");
-                        handoff.remove("reason");
-                    }
-                    _ => {}
-                }
-                write(&mut record.metadata["detached_cook_handoff"]);
-                record.updated_at = Some(now_timestamp());
-                true
-            })?
-        }
+        _ => lifecycle_store.transition_when(cook_id, decide)?,
     };
     let (message, existing) = match (record, event) {
         (Some(record), _) => {
@@ -1214,19 +1215,23 @@ pub(crate) fn apply_cook_handoff_event(
     let Some(record) = existing else {
         return Err(error);
     };
-    let handoff = &record.metadata["detached_cook_handoff"];
+    let handoff = record.detached_handoff();
     let details = &mut error.details;
-    details["handoff_state"] =
-        json!(CookAdmissionPhase::of(&record).map(CookAdmissionPhase::handoff_label));
-    details["admission_state"] = handoff["admission_state"].clone();
+    details["handoff_state"] = json!(record
+        .detached_admission()
+        .map(DetachedAdmission::handoff_label));
+    details["admission_state"] = json!(record.detached_admission().map(DetachedAdmission::label));
     details["run_state"] = json!(format!("{:?}", record.state()));
     if let Supervise(launcher_id, ..) = event {
         details["expected_launcher_id"] = json!(launcher_id);
-        details["actual_launcher_id"] = handoff["launcher_id"].clone();
-        details["attempt_run_id"] = handoff["attempt_run_id"].clone();
-        details["reason"] = handoff["reason"].clone();
+        details["actual_launcher_id"] = json!(handoff.and_then(DetachedHandoff::launcher_id));
+        details["attempt_run_id"] =
+            json!(handoff.and_then(|handoff| handoff.attempt_run_id.as_deref()));
+        details["reason"] = json!(record
+            .detached_admission()
+            .and_then(DetachedAdmission::reason));
     } else {
-        details["launcher_id"] = handoff["launcher_id"].clone();
+        details["launcher_id"] = json!(handoff.and_then(DetachedHandoff::launcher_id));
         details["launcher_live"] =
             json!(detached_cook_launcher_is_live(&record, chrono::Utc::now()));
     }
@@ -1236,20 +1241,24 @@ pub(crate) fn apply_cook_handoff_event(
 /// A detached Cook parent is admission state, never an executable queued plan.
 /// A terminal root that never handed off still reports its pending admission.
 pub fn has_pending_detached_cook_handoff(record: &AgentTaskRunRecord) -> bool {
-    record.metadata["detached_cook_handoff"]["cook_id"] == record.run_id
-        && CookAdmissionPhase::of(record).is_some_and(|phase| phase.handoff_label() == "pending")
+    record.detached_admission().is_some_and(|admission| {
+        !matches!(
+            admission,
+            DetachedAdmission::Materialized | DetachedAdmission::Failed { .. }
+        )
+    })
 }
 
 pub fn detached_cook_admission_is_live(
     record: &AgentTaskRunRecord,
     now: chrono::DateTime<chrono::Utc>,
 ) -> bool {
-    if !has_pending_detached_cook_handoff(record) {
+    let Some(handoff) = record.detached_handoff() else {
         return false;
-    }
-    match record.metadata["detached_cook_handoff"]["admission_state"].as_str() {
-        Some("supervising") => true,
-        Some("unmaterialized") => {
+    };
+    match handoff.admission {
+        DetachedAdmission::Supervising | DetachedAdmission::StepAdmitted => true,
+        DetachedAdmission::Unmaterialized => {
             record.state() == RunExecutionState::Queued
                 && record.metadata["unmaterialized_cook_admission"]["state"]
                     .as_str()
@@ -1265,20 +1274,10 @@ pub fn detached_cook_admission_is_live(
                         )
                     })
         }
-        Some("child_attached") => super::run_owner::detached_process_liveness(
-            super::run_owner::RunOwner::detached_child(&record.metadata["detached_cook_handoff"]),
-        )
-        .unwrap_or_else(|| {
-            detached_cook_deadline(record, "child_supervisor_deadline_at")
-                .is_some_and(|deadline| deadline > now)
-        }),
-        // Runtime sealing can outlast the initial lease. Use the same observed
-        // launcher custody as reclaim, falling back to the deadline only when
-        // process identity cannot be established.
-        Some("pre_supervisor") | None => {
-            record.metadata["detached_cook_handoff"]["supervisor_job_id"].is_string()
-                || detached_cook_launcher_is_live(record, now)
+        DetachedAdmission::ChildAttached => {
+            detached_process_is_live(handoff.child.as_ref(), handoff, now)
         }
+        DetachedAdmission::PreSupervisor => detached_cook_launcher_is_live(record, now),
         _ => false,
     }
 }
@@ -1301,9 +1300,12 @@ pub fn has_expired_detached_cook_admission(
 /// behalf, so the admission goes back to the daemon's queue instead of
 /// expiring as an ownerless detached handoff.
 pub fn has_orphaned_unmaterialized_cook_admission(record: &AgentTaskRunRecord) -> bool {
-    let step = Some("unmaterialized");
-    has_pending_detached_cook_handoff(record)
-        && CookAdmissionPhase::of(record) == Some(CookAdmissionPhase::Pending { step })
+    matches!(
+        record.detached_admission(),
+        Some(DetachedAdmission::Unmaterialized)
+    ) && record
+        .detached_handoff()
+        .is_some_and(|handoff| handoff.materializing_attempt_run_id.is_none())
         && is_unmaterialized_cook_admission(record)
         && record.state() == RunExecutionState::Running
         && record.metadata["execution_scheduling"]["current_intent_id"].is_string()
@@ -1389,25 +1391,10 @@ pub fn expire_detached_cook_admission_in_store(
     let event = CookHandoffEvent::Expire(reason);
     let terminal = apply_cook_handoff_event(lifecycle_store, &sanitize_run_id(cook_id), event)?;
     Ok(terminal.state() == RunExecutionState::Failed
-        && terminal.metadata["detached_cook_handoff"]["admission_state"] == "failed")
-}
-
-fn detached_cook_deadline(
-    record: &AgentTaskRunRecord,
-    field: &str,
-) -> Option<chrono::DateTime<chrono::Utc>> {
-    record.metadata["detached_cook_handoff"][field]
-        .as_str()
-        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
-        .map(|value| value.with_timezone(&chrono::Utc))
-        .or_else(|| {
-            chrono::DateTime::parse_from_rfc3339(&record.submitted_at)
-                .ok()
-                .map(|value| {
-                    value.with_timezone(&chrono::Utc)
-                        + chrono::Duration::seconds(DETACHED_COOK_ADMISSION_LEASE_SECONDS)
-                })
-        })
+        && matches!(
+            terminal.detached_admission(),
+            Some(DetachedAdmission::Failed { .. })
+        ))
 }
 
 /// Build the canonical decision for a run this controller is about to execute
@@ -2086,6 +2073,7 @@ where
         submission_metadata,
         admission_status,
         Some(admit_runtime),
+        None,
     )
 }
 
@@ -2121,9 +2109,11 @@ fn submit_plan_with_runtime_admission_in_store_without_runtime(
         None,
         None,
         None,
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn submit_plan_with_runtime_admission_in_store_optional<F>(
     lifecycle_store: &AgentTaskLifecycleStore,
     plan: &AgentTaskPlan,
@@ -2132,6 +2122,7 @@ fn submit_plan_with_runtime_admission_in_store_optional<F>(
     submission_metadata: Option<serde_json::Map<String, Value>>,
     admission_status: Option<&dyn Fn(&str) -> Option<Value>>,
     admit_runtime: Option<F>,
+    detached_handoff: Option<DetachedHandoff>,
 ) -> Result<AgentTaskRunRecord>
 where
     F: FnOnce(&str) -> Result<Value>,
@@ -2164,19 +2155,19 @@ where
     if let Ok(existing) = lifecycle_store.read_record_bounded(&run_id) {
         if existing.metadata["execution_scheduling"].is_object() && !existing.state().is_terminal()
         {
-            let owner = &existing.metadata["execution_step_owner"];
             let current_job = std::env::var(homeboy_core::daemon::step_job::STEP_JOB_ID_ENV).ok();
-            if existing.state() != RunExecutionState::Running
-                || owner["pid"].as_u64() != Some(u64::from(std::process::id()))
-                || owner["job_id"].as_str() != current_job.as_deref()
-                || owner["process_start_identity"]
-                    != json!(
-                        homeboy_core::process::process_start_identity(std::process::id())
+            let pid = std::process::id();
+            let authorized = if let Some(owner) = existing.current_execution_step_process() {
+                existing.state() == RunExecutionState::Running
+                    && owner.pid == pid
+                    && owner.job_id == current_job
+                    && owner.process_start_identity
+                        == homeboy_core::process::process_start_identity(pid)
                             .map_err(Error::internal_unexpected)?
-                    )
-                || owner["intent_id"]
-                    != existing.metadata["execution_scheduling"]["current_intent_id"]
-            {
+            } else {
+                false
+            };
+            if !authorized {
                 return Err(Error::validation_invalid_argument("run_id",
                     "execution intent owns this run; observe its canonical step instead of submitting it again",
                     Some(run_id), None));
@@ -2341,31 +2332,27 @@ where
             .expect("submission metadata is an object")
             .extend(submission_metadata);
     }
-    if let Ok(job_id) =
-        std::env::var(homeboy_core::daemon::step_job::LOCAL_COOK_SUPERVISOR_JOB_ID_ENV)
-    {
-        if !job_id.trim().is_empty() {
-            metadata["local_cook_supervisor"] = json!({
-                "state": "supervising",
-                "job_id": job_id,
-                "job_type": homeboy_core::daemon::step_job::STEP_JOB_TYPE,
-                "pinned_run_id": run_id,
-            });
-        }
-    }
-
     let mut record = AgentTaskRunRecord::new_queued(
         run_id.clone(),
         plan.plan_id.clone(),
         plan_path.display().to_string(),
         now_timestamp(),
     );
+    record.set_detached_handoff(detached_handoff);
     record.tasks = plan.tasks.iter().map(queued_task).collect();
     record.lifecycle = lifecycle_for_submitted_plan(plan);
     record.workspace_identity = plan.workspace_identity.clone();
     record.workspace_lifecycle_revision = plan.workspace_lifecycle_revision;
     record.workspace_owner_lease = plan.workspace_owner_lease.clone();
     record.metadata = metadata;
+    if let Ok(job_id) =
+        std::env::var(homeboy_core::daemon::step_job::LOCAL_COOK_SUPERVISOR_JOB_ID_ENV)
+    {
+        if !job_id.trim().is_empty() {
+            record.execution_custody_mut().supervisor =
+                Some(ExecutionSupervisor::supervising(job_id, &run_id));
+        }
+    }
     let mut preserved_controller_runtime = None;
     let mut pre_execution_recovery = false;
     let mut controller_pre_execution_recovery = false;
@@ -2379,6 +2366,7 @@ where
         // The submission replaces exactly this record: it is fenced at the
         // revision the merge below reads from (#15718).
         record.revision = existing.revision;
+        record.set_detached_handoff(existing.detached_handoff().cloned());
         // A resubmission for this exact run id always rebuilds `record` fresh
         // above, defaulting `state` to `Queued`. That discards a `Running`
         // existing record's state before the caller's subsequent
@@ -2422,12 +2410,10 @@ where
         // fields but must not erase Cook-owned execution identity. In particular,
         // a local retry's supervisor is reserved before the child re-enters this
         // path, and its exact pinned run remains the owner through terminalization.
-        for key in [
-            "cook_id",
-            "cook_attempt",
-            "cook_progress",
-            "local_cook_supervisor",
-        ] {
+        if let Some(supervisor) = existing.execution_supervisor() {
+            record.execution_custody_mut().supervisor = Some(supervisor.clone());
+        }
+        for key in ["cook_id", "cook_attempt", "cook_progress"] {
             if let Some(value) = existing.metadata.get(key) {
                 record.metadata[key] = value.clone();
             }
@@ -2494,8 +2480,8 @@ where
             record.workspace_owner_lease = existing.workspace_owner_lease;
         }
     }
-    if record.metadata["local_cook_supervisor"]["state"] == "supervising"
-        && record.metadata["local_cook_supervisor"]["pinned_run_id"] == run_id
+    if matches!(record.execution_supervisor(),
+        Some(ExecutionSupervisor::Supervising { pinned_run_id, .. }) if pinned_run_id == &run_id)
     {
         // This process is the daemon-supervised local executor. Publish its
         // identity in the first visible record rather than leaving a queued or
@@ -2585,9 +2571,7 @@ where
             // pre-execution admission failure when the waiter wakes up.
             // Bounded: this run's own just-committed row, not history (#14962).
             if let Ok(cancelled) = lifecycle_store.read_record_bounded(&run_id) {
-                if cancelled.state() == RunExecutionState::Cancelled
-                    || cancelled.metadata["controller_admission_cancellation_requested"] == true
-                {
+                if cancelled.state() == RunExecutionState::Cancelled {
                     return Ok(cancelled);
                 }
             }
@@ -2895,10 +2879,11 @@ pub fn mark_running_in_store(
 fn mutate_with_execution_intent(
     store: &AgentTaskLifecycleStore,
     run_id: &str,
-    mutate: impl FnOnce(&mut AgentTaskRunRecord) -> Result<bool>,
+    advance: Option<AgentTaskAdvance>,
+    mut mutate: impl FnMut(&mut AgentTaskRunRecord) -> Result<bool>,
 ) -> Result<Option<AgentTaskRunRecord>> {
     let mut failure = None;
-    let record = store.mutate_record(run_id, |record| {
+    let mut prepare = |record: &mut AgentTaskRunRecord| {
         let prepared = mutate(record).and_then(|accepted| {
             if accepted {
                 crate::agent_task_service::prepare_execution_intent(store, record, None)?;
@@ -2910,7 +2895,18 @@ fn mutate_with_execution_intent(
             failure = Some(error);
             false
         })
-    })?;
+    };
+    let record = if let Some(kind) = advance {
+        store.transition_when(run_id, |stored| {
+            let mut prepared = stored.clone();
+            prepare(&mut prepared).then(|| AgentTaskTransition::Advance {
+                kind,
+                prepared: Box::new(prepared),
+            })
+        })?
+    } else {
+        store.mutate_record(run_id, prepare)?
+    };
     failure.map_or(Ok(record), Err)
 }
 
@@ -3359,6 +3355,23 @@ pub fn record_cook_progress_with_activity_in_store(
         true
     })?;
     record.ok_or_else(|| Error::internal_unexpected("Cook progress record was unchanged"))
+}
+
+/// Append a landing decision to the child Cook before performing its side effect.
+pub fn record_cook_landing_event_in_store(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    run_id: &str,
+    event: Value,
+) -> Result<AgentTaskRunRecord> {
+    lifecycle_store
+        .mutate_record(run_id, |record| {
+            record.landing_events.push(AgentTaskLandingEvent {
+                at: now_timestamp(),
+                event,
+            });
+            true
+        })?
+        .ok_or_else(|| Error::internal_unexpected("Cook landing event record was unchanged"))
 }
 
 pub fn record_cook_observer_event_in_store(
@@ -3853,16 +3866,13 @@ pub fn record_detached_cook_handoff_child_in_store(
         if record.state().is_terminal() {
             return false;
         }
-        let metadata = record.ensure_metadata_object();
-        metadata["detached_cook_handoff"] = json!({
-        "admission_state": "child_attached",
-        "child_supervisor_deadline_at": (chrono::Utc::now()
-            + chrono::Duration::seconds(DETACHED_COOK_ADMISSION_LEASE_SECONDS))
-            .to_rfc3339(),
-            "cook_id": cook_id,
-            "child_pid": pid,
-            "child_start_identity": start_identity,
+        let mut handoff = DetachedHandoff::new(DetachedAdmission::ChildAttached);
+        handoff.child = Some(ProcessOwner {
+            pid,
+            start_identity: Some(start_identity),
         });
+        handoff.deadline = Some(detached_admission_deadline());
+        record.set_detached_handoff(Some(handoff));
         record.updated_at = Some(now_timestamp());
         true
     })?;
@@ -3887,13 +3897,12 @@ pub fn record_detached_cook_supervisor_in_store(
     let cook_id = sanitize_run_id(cook_id);
     let job_id = job_id.to_string();
     let _ = lifecycle_store.mutate_record(&cook_id, |record| {
-        if record.metadata["detached_cook_handoff"]["cook_id"] != cook_id {
+        if record.detached_handoff().is_none() {
             return false;
         }
-        record.metadata["detached_cook_handoff"]["supervisor_job_id"] = json!(job_id);
-        record.metadata["detached_cook_handoff"]["admission_state"] = json!("supervising");
-        record.metadata["detached_cook_handoff"]["reattach_command"] =
-            json!(format!("homeboy agent-task status {cook_id}"));
+        let handoff = record.detached_handoff_for_test();
+        handoff.supervisor_job_id = Some(job_id);
+        handoff.admission = DetachedAdmission::Supervising;
         true
     })?;
     Ok(())
@@ -6338,17 +6347,20 @@ pub(crate) fn record_cook_attempt_locked_in_store(
     let cook_id = sanitize_run_id(cook_id);
     let run_id = sanitize_run_id(run_id);
     if let Ok(parent) = lifecycle_store.read_record(&cook_id) {
-        let handoff = &parent.metadata["detached_cook_handoff"];
-        let reserved_child = handoff["materializing_attempt_run_id"] == run_id;
-        let phase = CookAdmissionPhase::of(&parent);
+        let handoff = parent.detached_handoff();
+        let reserved_child = handoff
+            .and_then(|handoff| handoff.materializing_attempt_run_id.as_deref())
+            == Some(run_id.as_str());
+        let admission = parent.detached_admission();
         // An existing index proves this is later-attempt materialization; a
         // terminal first-handoff placeholder no longer owns that boundary.
         if !lifecycle_store.cook_index_exists(&cook_id)
-            && handoff["cook_id"] == cook_id
-            && (((parent.state().is_terminal() && phase != Some(CookAdmissionPhase::Materialized))
+            && handoff.is_some()
+            && (((parent.state().is_terminal()
+                && admission != Some(&DetachedAdmission::Materialized))
                 || parent.state() == RunExecutionState::Cancelled)
                 && !reserved_child
-                || phase == Some(CookAdmissionPhase::ExitedBeforeHandoff))
+                || matches!(admission, Some(DetachedAdmission::Failed { .. })))
         {
             return Err(Error::validation_invalid_argument(
                 "cook_id",
@@ -6389,23 +6401,23 @@ pub(crate) fn record_cook_attempt_locked_in_store(
     let metadata = record.ensure_metadata_object();
     metadata.insert("cook_id".to_string(), json!(&cook_id));
     metadata.insert("cook_attempt".to_string(), json!(attempt));
-    if !metadata.contains_key("local_cook_supervisor") {
-        if let Ok(parent) = lifecycle_store.read_record(&cook_id) {
-            if let Some(supervisor) = parent.metadata["detached_cook_handoff"]
-                .get("supervisor_job_id")
-                .cloned()
-            {
-                metadata.insert(
-                    "local_cook_supervisor".to_string(),
-                    json!({
-                        "job_id": supervisor,
-                        "reattach_command": format!("homeboy agent-task status {cook_id}"),
-                    }),
-                );
-            }
-        }
-    }
-    let committed = lifecycle_store.commit_record_locked_without_terminal_projection(&record)?;
+    let inherited_job = if record.execution_supervisor().is_none() {
+        lifecycle_store
+            .read_record(&cook_id)
+            .ok()
+            .and_then(|parent| parent.detached_handoff()?.supervisor_job_id.clone())
+    } else {
+        None
+    };
+    let committed = if let Some(job_id) = inherited_job {
+        record.execution_custody_mut().supervisor = Some(ExecutionSupervisor::Inherited { job_id });
+        lifecycle_store.advance_record_locked_without_terminal_projection(
+            &record,
+            AgentTaskAdvance::InheritExecutionSupervisor,
+        )?
+    } else {
+        lifecycle_store.commit_record_locked_without_terminal_projection(&record)?
+    };
     // Completion can precede Cook registration during handoff recovery. Re-read
     // its persisted aggregate after the Cook identity is durable, then commit the
     // attempt and substantive pointer in the same index write.
@@ -6441,92 +6453,6 @@ impl CookAttemptRegistration {
         lifecycle_store.project_terminal_record_after_unlock(&self.run_id)?;
         Ok(self.index)
     }
-}
-
-pub fn record_cook_recovery_checkpoint_in_store(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    run_id: &str,
-    phase: &str,
-    next_command: &str,
-) -> Result<AgentTaskRunRecord> {
-    let run_id = sanitize_run_id(run_id);
-    let checkpoint = json!({
-        "schema": "homeboy/agent-task-cook-recovery-checkpoint/v1",
-        "phase": phase,
-        "next_command": next_command,
-    });
-    let record = lifecycle_store.mutate_record(&run_id, |record| {
-        if record.metadata.get("cook_recovery_checkpoint") == Some(&checkpoint) {
-            return false;
-        }
-        record.updated_at = Some(now_timestamp());
-        record
-            .ensure_metadata_object()
-            .insert("cook_recovery_checkpoint".to_string(), checkpoint.clone());
-        true
-    })?;
-    match record {
-        Some(record) => Ok(record),
-        None => lifecycle_store.read_record(&run_id),
-    }
-}
-
-/// Re-arm a finalized candidate inside an explicitly rooted store.
-///
-/// This is the invalidating half of [`record_cook_finalization_in_store`], and
-/// it has to erase from the same root that recorded. Its idempotence guard reads the checkpoint it is
-/// about to write, so an ambient reach would decide "already re-armed" from
-/// another home's evidence and leave this store's finalization standing — the
-/// exact state that lets a stale review be published as if its gates had been
-/// rerun.
-///
-/// The unchanged-record fallback read follows the injected store too, so the
-/// record handed back to the caller is always the one this call operated on.
-pub fn invalidate_cook_finalization_for_dependency_in_store(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    run_id: &str,
-    dependency_revision: &str,
-    next_command: &str,
-) -> Result<AgentTaskRunRecord> {
-    record_cook_delivery(lifecycle_store, run_id, |record, draft| {
-        let artifacts = &mut draft.artifacts;
-        // Retrying the same invalidation after an interrupted coordinator must
-        // preserve the original review evidence and leave its timestamp stable.
-        if artifacts.finalization.is_none()
-            && artifacts
-                .source_checkpoint
-                .as_ref()
-                .is_some_and(|checkpoint| {
-                    checkpoint["phase"] == "verification_pending"
-                        && checkpoint["dependency_revision"] == dependency_revision
-                })
-        {
-            return None;
-        }
-        let prior = artifacts.finalization.take();
-        let original_prior = artifacts
-            .source_checkpoint
-            .as_ref()
-            .and_then(|checkpoint| checkpoint.get("prior_finalization"))
-            .cloned()
-            .unwrap_or_else(|| prior.clone().unwrap_or(Value::Null));
-        let Some(promotion) = artifacts.promotion.as_mut() else {
-            // A terminal child can have no promotion only when it was never a
-            // review-ready Cook; retain an inspectable invalidation marker.
-            record.ensure_metadata_object().insert("dependency_rebase".to_string(), json!({ "revision": dependency_revision, "next_command": next_command, "prior_finalization": original_prior }));
-            return Some(CookDeliveryCommit::FollowDelivery);
-        };
-        promotion["status"] = json!("verification_pending");
-        promotion["dependency_revision"] = json!(dependency_revision);
-        artifacts.source_checkpoint = Some(json!({
-            "schema": "homeboy/agent-task-cook-recovery-checkpoint/v1",
-            "phase": "verification_pending",
-            "next_command": next_command,
-            "dependency_revision": dependency_revision,
-            "prior_finalization": original_prior,
-        }));
-        Some(CookDeliveryCommit::FollowDelivery)
-    })
 }
 
 pub fn cook_index(cook_id: &str) -> Result<AgentTaskCookIndex> {
@@ -6574,8 +6500,9 @@ pub fn resolve_detached_cook_materializing_attempt_in_store(
     if !has_pending_detached_cook_handoff(&parent) {
         return Ok(None);
     }
-    let Some(run_id) =
-        parent.metadata["detached_cook_handoff"]["materializing_attempt_run_id"].as_str()
+    let Some(run_id) = parent
+        .detached_handoff()
+        .and_then(|handoff| handoff.materializing_attempt_run_id.as_deref())
     else {
         return Ok(None);
     };
@@ -6838,16 +6765,15 @@ pub fn reconcile_scope_run_ids_in_store(
 
     if let Ok(parent) = lifecycle_store.read_record(&requested) {
         if let Some(attempt_run_id) = parent
-            .metadata
-            .pointer("/detached_cook_handoff/attempt_run_id")
-            .and_then(Value::as_str)
+            .detached_handoff()
+            .and_then(|handoff| handoff.attempt_run_id.as_deref())
         {
             let attempt_run_id = sanitize_run_id(attempt_run_id);
             let attempt = lifecycle_store.read_record(&attempt_run_id)?;
             let attempt_cook_id = attempt.metadata.get("cook_id").and_then(Value::as_str);
             if attempt_cook_id != Some(requested.as_str()) {
                 return Err(Error::validation_invalid_argument(
-                    "detached_cook_handoff.attempt_run_id",
+                    "detached_handoff.attempt_run_id",
                     "detached Cook handoff attempt does not belong to its parent Cook",
                     Some(attempt_run_id),
                     None,
@@ -6855,7 +6781,7 @@ pub fn reconcile_scope_run_ids_in_store(
             }
             let index = lifecycle_store.read_cook_index(&requested).map_err(|_| {
                 Error::validation_invalid_argument(
-                    "detached_cook_handoff.attempt_run_id",
+                    "detached_handoff.attempt_run_id",
                     "detached Cook handoff attempt has no Cook index authority",
                     Some(attempt.run_id.clone()),
                     None,
@@ -6867,7 +6793,7 @@ pub fn reconcile_scope_run_ids_in_store(
                 .any(|entry| entry.run_id == attempt.run_id)
             {
                 return Err(Error::validation_invalid_argument(
-                    "detached_cook_handoff.attempt_run_id",
+                    "detached_handoff.attempt_run_id",
                     "detached Cook handoff attempt is absent from its Cook index",
                     Some(attempt.run_id),
                     None,

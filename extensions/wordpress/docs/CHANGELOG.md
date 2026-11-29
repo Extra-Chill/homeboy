@@ -2,6 +2,47 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [3.57.9] - 2026-11-29
+
+### Fixed
+- register multisite E2E bundles on success and failure
+
+## [3.57.8] - 2026-11-29
+
+### Changed
+- cover Requires Plugins header through the generated PHPUnit recipe
+
+### Fixed
+- honor explicit WP Codebox source roots in fuzz runs
+- restore a clean JavaScript lint baseline
+
+## [3.57.7] - 2026-11-29
+
+### Fixed
+- keep untracked files out of release ZIPs
+
+## [3.57.6] - 2026-11-29
+
+### Fixed
+- isolate test harnesses from release PHPStan analysis
+
+## [3.57.5] - 2026-11-29
+
+### Fixed
+- validate shipped scripts and restore release coverage
+
+## [3.57.4] - 2026-11-29
+
+### Fixed
+- canonicalize ESLint paths and reject invalid baseline measurements
+- treat in-worktree monorepo siblings as current validation dependencies
+- resolve component-owned PHPUnit for host suites; skip inferred suites without one
+
+## [3.57.3] - 2026-11-28
+
+### Fixed
+- run standalone PHPUnit suites on the host
+
 ## [3.57.2] - 2026-11-28
 
 ### Fixed

@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn reserved_gate_ignores_bulk_pressure_but_waits_for_slots_and_memory() {
+fn reserved_gate_shares_the_step_pressure_predicate_and_waits_for_slots() {
     crate::test_support::with_isolated_home(|home| {
         if crate::lab_capacity::allowed_cpus().len() < 5 {
             return;
@@ -36,7 +36,21 @@ fn reserved_gate_ignores_bulk_pressure_but_waits_for_slots_and_memory() {
                 Ok(())
             })
             .unwrap();
+        // #19204: under IO pressure a gate and a step get the same
+        // decision, so gate admissions cannot hold the host above the
+        // threshold a waiting step needs to clear.
         assert!(!store.reconcile_direct_admission(step.id).unwrap());
+        assert!(!store.reconcile_direct_admission(gate.id).unwrap());
+        assert_eq!(
+            store.pending_admission_report(gate.id).unwrap()["pending_admission_reason"],
+            "pressure"
+        );
+        // CPU `some` PSI alone is telemetry for every lane.
+        std::env::set_var(
+            crate::runner_pressure::SAMPLE_ENV,
+            r#"{"cpu":9000,"io":0,"memory":0,"observed_load_per_cpu":5000}"#,
+        );
+        assert!(store.reconcile_direct_admission(step.id).unwrap());
         assert!(store.reconcile_direct_admission(gate.id).unwrap());
         assert!(store
             .reserve_local_child_with_runner_capacity(gate.id, "lab", 1)
@@ -82,7 +96,7 @@ fn reserved_gate_ignores_bulk_pressure_but_waits_for_slots_and_memory() {
         );
         assert!(!store.reconcile_direct_admission(second.id).unwrap());
         std::env::set_var("HOMEBOY_LAB_GATE_RESERVE", "0");
-        std::env::set_var(crate::runner_pressure::SAMPLE_ENV, r#"{"cpu":9000}"#);
+        std::env::set_var(crate::runner_pressure::SAMPLE_ENV, r#"{"io":9000}"#);
         assert!(!store.reconcile_direct_admission(second.id).unwrap());
         std::env::remove_var("HOMEBOY_LAB_GATE_RESERVE");
         std::env::remove_var("HOMEBOY_LAB_GATE_SLOTS");

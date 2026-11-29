@@ -10,6 +10,9 @@
 // `node archive-runtime-commands.js --write` rewrites wordpress.json in place;
 // `--check` exits non-zero when wordpress.json has drifted from the source.
 
+/**
+ * External dependencies
+ */
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -77,11 +80,11 @@ if (require.main === module) {
 	const next = render(current);
 	if (process.argv.includes('--write')) {
 		fs.writeFileSync(MANIFEST, next);
-		console.log(next === current ? 'wordpress.json already current' : 'wordpress.json updated');
+		process.stdout.write(next === current ? 'wordpress.json already current\n' : 'wordpress.json updated\n');
 	} else if (next !== current) {
-		console.error('wordpress.json archive_install commands drifted from scripts/deploy/fpm-fastcgi.php; run node scripts/deploy/archive-runtime-commands.js --write');
+		process.stderr.write('wordpress.json archive_install commands drifted from scripts/deploy/fpm-fastcgi.php; run node scripts/deploy/archive-runtime-commands.js --write\n');
 		process.exit(1);
 	} else {
-		console.log('wordpress.json archive_install commands are current');
+		process.stdout.write('wordpress.json archive_install commands are current\n');
 	}
 }

@@ -129,7 +129,7 @@ fn accepted_inherited_failure_rebuilds_the_embedded_plan_step() {
 
     assert_eq!(report.status, AgentTaskGateStatus::AcceptedInheritedFailure);
     let step = serde_json::to_value(&report.step).expect("serialize step");
-    assert_eq!(step["status"], "failed");
+    assert_eq!(step["status"], "success");
     assert_eq!(step["outputs"]["accepted_inherited_failure"], true);
     assert_eq!(step["outputs"]["baseline_red"], true);
     assert_eq!(
@@ -141,6 +141,9 @@ fn accepted_inherited_failure_rebuilds_the_embedded_plan_step() {
 #[test]
 fn gate_command_uses_the_declared_runtime_scratch_root() {
     let worktree = tempfile::tempdir().expect("worktree");
+    #[cfg(unix)]
+    let scratch = tempfile::tempdir_in("/tmp").expect("short scratch");
+    #[cfg(not(unix))]
     let scratch = tempfile::tempdir().expect("scratch");
 
     let report = run_gate_command_with_policy_and_runtime_tmpdir(
@@ -1073,16 +1076,29 @@ fn gate_target_probe_transport_failure_is_not_a_declaration_error() {
             json!({"stage": "terminal_projection", "gate_disposition": "unavailable"}),
         )
         .with_retryable(true);
-    let error =
-        gate_target_preflight_error("homeboy review test fixture", &probe, transport.clone());
+    let error = gate_target_preflight_error(
+        Path::new("/checkout"),
+        "homeboy review test fixture",
+        &probe,
+        transport.clone(),
+    );
     assert_eq!(error.code, transport.code);
     assert!(placement::is_lab_gate_transport_failure(&error));
     assert_ne!(error.details["failure_classification"], "gate_declaration");
 
     let ran_and_failed = Error::internal_unexpected("component fixture has no test capability");
-    let error = gate_target_preflight_error("homeboy review test fixture", &probe, ran_and_failed);
+    let error = gate_target_preflight_error(
+        Path::new("/checkout"),
+        "homeboy review test fixture",
+        &probe,
+        ran_and_failed,
+    );
     assert_eq!(error.details["failure_classification"], "gate_declaration");
     assert_eq!(error.retryable, Some(false));
+    assert!(error.message.contains("probe cwd: `/checkout`"));
+    assert!(error
+        .message
+        .contains("internal.unexpected: component fixture has no test capability"));
 }
 
 #[cfg(unix)]
@@ -1781,12 +1797,12 @@ exit 2
         serde_json::json!(["review", "test", "missing-component", "--preflight-only"])
     );
     assert_eq!(error.retryable, Some(false));
-    assert!(
-        error.message.contains("cannot run in the gate environment")
-            && !error.message.contains("toolchain"),
-        "{}",
-        error.message
-    );
+    assert_eq!(error.details["probe"]["cwd"], json!(workspace.path()));
+    assert!(error.message.contains("cannot run in the gate environment"));
+    assert!(error
+        .message
+        .contains("component.not_found: Component not found"));
+    assert!(error.message.contains(workspace.path().to_str().unwrap()));
 }
 
 /// #18869: a bench gate's report carries the compare verdict and artifact it

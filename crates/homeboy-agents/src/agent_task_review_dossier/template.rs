@@ -141,5 +141,13 @@ fn render_template(dossier: &AgentTaskReviewDossier, template: &str) -> String {
         }
         index = end;
     }
+    if dossier.cook_run.is_some()
+        && !output
+            .iter()
+            .any(|line| line.contains("<a id=\"cook-run\">"))
+    {
+        output.push(String::new());
+        output.extend(render_cook_run(dossier));
+    }
     output.join("\n").trim_end().to_string() + "\n"
 }

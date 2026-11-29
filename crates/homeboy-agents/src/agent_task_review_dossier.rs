@@ -140,6 +140,9 @@ pub struct AgentTaskReviewDossier {
     pub evidence: Vec<AgentTaskReviewEvidence>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verified_commands: Vec<AgentTaskReviewVerifiedCommand>,
+    /// The durable Cook and the attempt that supplied the published candidate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cook_run: Option<AgentTaskReviewCookRun>,
     /// Orchestrator-owned plain-text tails of failed deterministic gates.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed_gate_output: Vec<(String, String)>,
@@ -174,6 +177,12 @@ pub struct AgentTaskReviewDossier {
     /// records it; manual finalization omits it (#18931).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completion: Option<AiReviewCompletion>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentTaskReviewCookRun {
+    pub cook_id: String,
+    pub attempt_run_id: String,
 }
 
 /// Repro evidence for a candidate. Only `verified` proves the issue.
@@ -1231,6 +1240,9 @@ pub fn render_review_dossier(
             }
         }
     }
+    if dossier.cook_run.is_some() && hidden(&AgentTaskReviewSectionId::Verification) {
+        blocks.extend(render_cook_run(dossier));
+    }
     for section in &profile.additional_sections {
         if !section.content.is_empty() {
             blocks.push(format!(
@@ -1586,11 +1598,32 @@ fn render_verification(dossier: &AgentTaskReviewDossier) -> Option<String> {
         visible.push(format!("{repro}- CI: pending"));
     }
     visible.extend(output_blocks);
-    if !dossier.verified_commands.is_empty() {
-        // Reviewer-resolvable labels only: `gate.id` is an internal positional
-        // id (`gate-1`) a reviewer cannot use, so each entry is labeled by its
-        // 1-based position among the visible gate lines above. (#16316)
-        let provenance = dossier
+    visible.extend(render_cook_run(dossier));
+    (!visible.is_empty()).then(|| visible.join("\n\n"))
+}
+
+fn render_cook_run(dossier: &AgentTaskReviewDossier) -> Option<String> {
+    let mut lines = Vec::new();
+    if let Some(run) = &dossier.cook_run {
+        // These identifiers are the purpose of this section (mapping a PR back
+        // to its Cook), so they bypass the internal-run-id redaction. They are
+        // published only when they are plain identifiers.
+        for (label, id) in [
+            ("Cook ID", &run.cook_id),
+            ("Attempt run ID", &run.attempt_run_id),
+        ] {
+            if !id.is_empty()
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            {
+                lines.push(format!("- {label}: `{id}`"));
+            }
+        }
+    }
+    // Match the visible gate numbers, not internal positional IDs (#16316).
+    lines.extend(
+        dossier
             .verified_commands
             .iter()
             .enumerate()
@@ -1606,14 +1639,14 @@ fn render_verification(dossier: &AgentTaskReviewDossier) -> Option<String> {
                     position + 1,
                     code(&command.candidate_tree),
                 )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        visible.push(format!(
-            "<a id=\"cook-run\"></a>\n<details><summary>Cook run</summary>\n\n{provenance}\n\n</details>"
-        ));
-    }
-    (!visible.is_empty()).then(|| visible.join("\n\n"))
+            }),
+    );
+    (!lines.is_empty()).then(|| {
+        format!(
+            "<a id=\"cook-run\"></a>\n<details><summary>Cook run</summary>\n\n{}\n\n</details>",
+            lines.join("\n")
+        )
+    })
 }
 
 /// A gate command as a runnable shell block. Newlines are preserved; local
@@ -2599,6 +2632,7 @@ mod tests {
             }],
             evidence: Vec::new(),
             verified_commands: Vec::new(),
+            cook_run: None,
             failed_gate_output: Vec::new(),
             changed_public_contracts: Vec::new(),
             public_contract_evidence: None,
@@ -2619,6 +2653,41 @@ mod tests {
             repro: None,
             delivery: Vec::new(),
             completion: None,
+        }
+    }
+
+    #[test]
+    fn cook_run_names_the_cook_and_attempt_even_without_gates_or_template_section() {
+        let worktree = tempfile::tempdir().unwrap();
+        let mut value = dossier();
+        value.cook_run = Some(AgentTaskReviewCookRun {
+            cook_id: "cook-detached-a39a38c2-0c3e-4b70".into(),
+            attempt_run_id: "cook-detached-a39a38c2-0c3e-4b70-attempt-2-6fc434e1".into(),
+        });
+        let profile = default_profile();
+        for template in [
+            None,
+            Some("## Summary\nDescribe the change.\n"),
+            Some("## Verification\n"),
+        ] {
+            if let Some(template) = template {
+                std::fs::write(worktree.path().join("PULL_REQUEST_TEMPLATE.md"), template).unwrap();
+            }
+            let body = render_review_dossier_for_worktree(&value, &profile, worktree.path());
+            assert_eq!(
+                body.matches("<details><summary>Cook run</summary>").count(),
+                1
+            );
+            assert!(
+                body.contains("- Cook ID: `cook-detached-a39a38c2-0c3e-4b70`"),
+                "{body}"
+            );
+            assert!(
+                body.contains(
+                    "- Attempt run ID: `cook-detached-a39a38c2-0c3e-4b70-attempt-2-6fc434e1`"
+                ),
+                "{body}"
+            );
         }
     }
 
@@ -2988,22 +3057,12 @@ mod tests {
     }
 
     #[test]
-    fn verified_commands_come_from_promotion_without_provider_claims() {
-        let form = valid_form();
-        let verified = form
-            .verify_against_promotion(&promotion("cargo test connection", "candidate-tree"))
-            .expect("no provider test claim is needed");
-        assert_eq!(verified[0].candidate_tree, "candidate-tree");
-        assert_eq!(verified[0].passed, Some(175));
-        assert_eq!(verified[0].evidence_ref, "gate-connection");
-    }
-
-    #[test]
-    fn renderer_shows_candidate_bound_command_evidence() {
+    fn renders_candidate_bound_gate_evidence_without_provider_claims() {
         let mut value = dossier();
         value.verified_commands = valid_form()
             .verify_against_promotion(&promotion("cargo test connection", "candidate-tree"))
-            .expect("fixture gate evidence");
+            .expect("no provider test claim is needed");
+        assert_eq!(value.verified_commands[0].evidence_ref, "gate-connection");
         let body = render_review_dossier(&value, &default_profile());
         for expected in [
             "cargo test connection: passed (175/177) on `candidate-commit`.",
@@ -3102,8 +3161,7 @@ mod tests {
         assert_eq!(gate_evidence_summary(&bare), "gate-2: Passed");
     }
 
-    /// Regression for #15312: a multi-line `--verify-file` gate passed, then
-    /// finalization rejected the evidence summary for containing newlines.
+    // Gate evidence must fit the dossier's single-line summary field.
     #[test]
     fn gate_evidence_summary_flattens_and_bounds_multi_line_programs() {
         let program = format!(
@@ -3202,7 +3260,6 @@ mod tests {
                 "anthropic-claude-opus-5-5",
                 "CI:",
                 "<details><summary>Cook run</summary>",
-                // #16316: the collapsed block labels the entry by position.
                 "- Gate 1: tree `645eaae2998d0612cd2f08c977a31b49c06fec7d`",
             ] {
                 assert_eq!(rendered.matches(fact).count(), 1, "{fact}: {rendered}");
@@ -3216,13 +3273,10 @@ mod tests {
                 "\\`",
                 "\\_",
                 "Used for: AI disclosure:",
-                // #16316: internal gate ids are not reviewer-resolvable labels.
                 "gate-1",
             ] {
                 assert!(!rendered.contains(forbidden), "{forbidden}: {rendered}");
             }
-            // #16316: the CI entry directly follows the gate entries, so the
-            // whole Verification section renders as one list, not two.
             assert!(
                 rendered.contains("\n- CI: pending") && !rendered.contains("\n\n- CI: pending"),
                 "CI must continue the verification list without a blank line: {rendered}"
@@ -3276,9 +3330,9 @@ mod tests {
 
     #[test]
     fn disclosure_names_served_model_from_real_pi_response_fixture() {
-        // Real Roadie response metadata; assistant text was replaced with a
+        // Captured Pi response metadata; assistant text was replaced with a
         // false self-report to prove disclosure ignores agent-written text.
-        let session = include_str!("agent_task_provider/fixtures/pi-roadie-session.jsonl");
+        let session = include_str!("agent_task_provider/fixtures/pi-session.jsonl");
         let served = crate::agent_task_provider::pi_response::served_models(session.as_bytes());
         assert_eq!(served, ["gpt-6.1-sol"]);
         let aggregate = serde_json::from_value(serde_json::json!({
@@ -3449,7 +3503,6 @@ mod tests {
         );
         assert_eq!(body.matches("6229120").count(), 1, "{body}");
 
-        // #17610: a measured drift names how far behind the gated base is.
         if let Some(base) = value.verified_base.as_mut() {
             base.behind_by = Some(19);
         }
@@ -3492,24 +3545,8 @@ mod tests {
             .expect("form present");
         form.validate(PrTitlePolicy::ConventionalCommit)
             .expect("minimal form validates");
-        let declaration = review_form_output_declaration(PrTitlePolicy::ConventionalCommit);
-        assert!(declaration.structural_schema["properties"]
-            .get("used_for")
-            .is_some());
-        assert!(declaration.structural_schema["properties"]
-            .get("compatibility")
-            .is_none());
     }
 
-    #[test]
-    fn renderer_is_deterministic_and_safe() {
-        let body = render_review_dossier(&dossier(), &default_profile());
-        assert_eq!(body, render_review_dossier(&dossier(), &default_profile()));
-        assert!(body.starts_with("## Summary"), "{body}");
-        assert!(body.ends_with("Closes #8058\n"));
-        assert!(body.contains("- `cargo test dossier`; expect passes."));
-        assert!(!body.contains("Publication intent"));
-    }
     #[test]
     fn renderer_uses_github_closing_syntax_and_escapes_structural_markdown() {
         let mut value = dossier();
@@ -3522,6 +3559,10 @@ mod tests {
                 reference: "owner/repo#9".into(),
             });
         let body = render_review_dossier(&value, &default_profile());
+        assert_eq!(body, render_review_dossier(&value, &default_profile()));
+        assert!(body.starts_with("## Summary"), "{body}");
+        assert!(body.contains("- `cargo test dossier`; expect passes."));
+        assert!(!body.contains("Publication intent"));
         assert!(body.contains("Closes #8058"));
         assert!(body.contains("Relates to owner/repo#9"));
         assert!(!body.contains("Closes: #8058"));

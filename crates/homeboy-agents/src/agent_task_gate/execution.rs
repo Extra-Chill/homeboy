@@ -229,7 +229,7 @@ pub(super) fn run_gate_argv_with_supervision(
                         declared_plan,
                     )
                     .inspect(|report| {
-                        telemetry::record(&report.environment);
+                        telemetry::record(report);
                     })
                 },
                 |report| {
@@ -328,15 +328,8 @@ pub(crate) fn cached_gate(
     .ok()?;
     let (name, value) = plan.unwrap_or(&timeout).suite_timeout_env();
     process.env(name, value);
-    verdict::GateVerdict::prepare(
-        cwd,
-        &process,
-        &policy,
-        &selected.report,
-        Some(scratch.path()),
-        plan,
-    )?
-    .passed(index, visibility, reveal)
+    verdict::GateVerdict::prepare(cwd, &process, &policy, &selected.report, plan)?
+        .passed(index, visibility, reveal)
 }
 
 pub fn component_lint_base(command: &str) -> Option<&str> {
@@ -590,7 +583,6 @@ pub(super) fn run_gate_argv_local(
         &process,
         &gate_environment,
         &selected_environment.report,
-        execution.runtime_tmpdir,
         declared_plan,
     );
     if let Some(report) = verdict
@@ -602,8 +594,12 @@ pub(super) fn run_gate_argv_local(
     selected_environment.report.phase_name = Some(gate_phase_name(None, command, index));
     selected_environment.report.host_pressure_start = Some(telemetry::host_pressure());
     let verdict_started = Instant::now();
+    selected_environment.configure_cargo_target(
+        cwd,
+        gate_environment.shared_cargo_target,
+        &command_vec,
+    )?;
     selected_environment.configure_rust_cache(cwd)?;
-    selected_environment.configure_cargo_target(cwd, gate_environment.shared_cargo_target)?;
     selected_environment.configure_component_inputs(cwd, std::slice::from_ref(&command_vec))?;
     // Do not clear again: the declared suite deadline is already applied.
     process.envs(&selected_environment.values);
@@ -824,10 +820,7 @@ pub(super) fn run_gate_argv_local(
     selected_environment.report.resources =
         telemetry::delta(resources_before, telemetry::children());
     selected_environment.report.host_pressure_end = Some(telemetry::host_pressure());
-    homeboy_engine_primitives::phase_timing::PhaseTimer::current()
-        .time::<_, homeboy_core::Error>("publish.gate_cargo_target", || {
-            selected_environment.finish_cargo_target()
-        })?;
+    selected_environment.finish_cargo_target(exit_code == 0)?;
     let bench_compare = homeboy_core::bench_compare::is_cook_gate_command(command)
         .then(|| {
             homeboy_core::bench_compare::parse_gate_evidence(&stderr)

@@ -332,7 +332,11 @@ pub fn cancel_claimed_detached_cook_in_store(
     // kills an attached child and every later attach or materialization
     // refuses a terminal parent.
     let parent = lifecycle_store.read_record(&cook_id)?;
-    if parent.metadata["detached_cook_handoff"]["launcher_id"] != launcher_id {
+    if parent
+        .detached_handoff()
+        .and_then(DetachedHandoff::launcher_id)
+        != Some(launcher_id)
+    {
         return Ok(None);
     }
     cancel_run_in_store(lifecycle_store, &cook_id, reason).map(Some)
@@ -513,28 +517,21 @@ fn cancel_resolved_run_in_store(
         })?;
         record = lifecycle_store.read_record(&record.run_id)?;
     }
-    let detached_child = record.metadata["detached_cook_handoff"]
-        .as_object()
+    let detached_child = record
+        .detached_handoff()
         .filter(|_| has_pending_detached_cook_handoff(&record))
-        .and_then(|handoff| {
-            Some((
-                u32::try_from(handoff.get("child_pid")?.as_u64()?).ok()?,
-                handoff.get("child_start_identity").cloned(),
-            ))
-        });
-    if let Some((pid, start_identity)) = detached_child {
-        let start_identity = start_identity.and_then(|value| serde_json::from_value(value).ok());
-        let Some(start_identity) = start_identity else {
+        .and_then(|handoff| handoff.child.as_ref());
+    if let Some(child) = detached_child {
+        let pid = child.pid;
+        if child.start_identity.is_none() {
             return Err(Error::validation_invalid_argument(
-                "detached_cook_handoff.child_start_identity",
+                "detached_handoff.child.start_identity",
                 "detached Cook child has no verifiable start identity",
                 Some(record.run_id.clone()),
                 None,
             ));
-        };
-        match super::run_owner::process_observation(
-            &super::run_owner::RunOwner::identified_process(pid, start_identity),
-        ) {
+        }
+        match super::run_owner::process_observation(&child.observed_owner()) {
             homeboy_core::process::ProcessIdentityState::Live => {
                 let termination = homeboy_core::process::terminate_process_tree(
                     pid,
@@ -556,7 +553,7 @@ fn cancel_resolved_run_in_store(
             homeboy_core::process::ProcessIdentityState::IdentityMismatch
             | homeboy_core::process::ProcessIdentityState::Unverifiable => {
                 return Err(Error::validation_invalid_argument(
-                    "detached_cook_handoff.child_start_identity",
+                    "detached_handoff.child.start_identity",
                     "refusing to signal a detached Cook child without an exact process identity match",
                     Some(record.run_id.clone()),
                     None,
@@ -1418,8 +1415,6 @@ fn terminalize_running_provider_executions(
 #[cfg(test)]
 mod tests {
 
-    /// Tests are the entry point for their own unit of work, so the store
-    /// resolves once here (#7505).
     fn test_lifecycle_store() -> crate::agent_task_lifecycle::AgentTaskLifecycleStore {
         crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
             .expect("lifecycle store")
@@ -1455,17 +1450,15 @@ mod tests {
             .unwrap()
             .expect("live owner start identity");
         submit_plan(&AgentTaskPlan::new(id, Vec::new()), Some(id)).unwrap();
-        store
-            .mutate_record(id, |record| {
-                set_run_state(record, RunExecutionState::Queued);
-                record.metadata["execution_scheduling"] = json!({"current_intent_id": "intent"});
-                record.metadata["execution_step_owner"] = json!({
-                    "pid": pid, "process_start_identity": identity,
-                    "job_id": "step-job", "intent_id": "intent",
-                });
-                true
-            })
-            .unwrap();
+        let mut record = store.read_record(id).unwrap();
+        record.metadata["execution_scheduling"] = json!({"current_intent_id": "intent"});
+        record.execution_custody_mut().step = Some(ExecutionStepProcess {
+            pid,
+            process_start_identity: Some(identity),
+            job_id: Some("step-job".into()),
+            intent_id: "intent".into(),
+        });
+        store.write_record(&record).unwrap();
         store.read_record(id).unwrap()
     }
 
@@ -1501,27 +1494,25 @@ mod tests {
             ] {
                 let id = format!("unverified-step-owner-{invalid}");
                 queued_step_owner(&store, &id, child.0.id());
-                store
-                    .mutate_record(&id, |record| {
-                        let owner = &mut record.metadata["execution_step_owner"];
-                        match invalid {
-                            "intent" => owner["intent_id"] = json!("other-intent"),
-                            "identity" => {
-                                owner["process_start_identity"] =
-                                    json!({"platform": "linux", "starttime_ticks": 0})
-                            }
-                            "missing_identity" => {
-                                owner["process_start_identity"] = serde_json::Value::Null
-                            }
-                            "unverifiable" => owner["pid"] = json!(u32::MAX),
-                            // A runner without start evidence must not fall back to
-                            // the otherwise valid step owner or signal the runner.
-                            "runner" => record.metadata["runner_pid"] = json!(child.0.id()),
-                            _ => unreachable!(),
+                super::rewrite_record_for_test(&id, |record| {
+                    let owner = record.execution_custody_mut().step.as_mut().unwrap();
+                    match invalid {
+                        "intent" => owner.intent_id = "other-intent".into(),
+                        "identity" => {
+                            owner.process_start_identity =
+                                Some(homeboy_core::process::ProcessStartIdentity::Linux {
+                                    starttime_ticks: 0,
+                                });
                         }
-                        true
-                    })
-                    .unwrap();
+                        "missing_identity" => owner.process_start_identity = None,
+                        "unverifiable" => owner.pid = u32::MAX,
+                        // A runner without start evidence must not fall back to
+                        // the otherwise valid step owner or signal the runner.
+                        "runner" => record.metadata["runner_pid"] = json!(child.0.id()),
+                        _ => unreachable!(),
+                    }
+                })
+                .unwrap();
                 let cancelled = cancel_run_in_store(&store, &id, None).unwrap();
                 assert_eq!(cancelled.state(), RunExecutionState::Cancelled);
                 assert!(
@@ -1543,9 +1534,12 @@ mod tests {
                     store
                         .mutate_record(&id, |stored| {
                             stored.metadata["runner_pid"] = json!(std::process::id());
-                            stored.metadata["runner_process_start_identity"] = record.metadata
-                                ["execution_step_owner"]["process_start_identity"]
-                                .clone();
+                            stored.metadata["runner_process_start_identity"] = json!(
+                                record
+                                    .execution_step_process()
+                                    .unwrap()
+                                    .process_start_identity
+                            );
                             true
                         })
                         .unwrap();
@@ -1786,83 +1780,45 @@ mod tests {
     }
 
     #[test]
-    fn cook_alias_cancel_treats_a_just_finished_attempt_as_already_satisfied() {
+    fn cook_alias_cancel_only_swallows_the_already_terminal_error_after_a_race() {
         homeboy_core::test_support::with_isolated_home(|_| {
-            let cook_id = "cook-alias-just-finished";
-            let attempt_id = "cook-alias-just-finished-attempt-1";
-            submit_plan(
-                &AgentTaskPlan::new("just-finished-attempt", Vec::new()),
-                Some(attempt_id),
-            )
-            .expect("persist attempt");
-            record_cook_attempt_in_store(&test_lifecycle_store(), cook_id, 1, attempt_id)
-                .expect("index attempt");
-            let attempt_id_for_hook = attempt_id.to_string();
-            install_before_resolved_cancellation_for_test(move || {
-                store::mutate_record(&attempt_id_for_hook, |record| {
-                    set_run_state(record, RunExecutionState::Succeeded);
-                    true
-                })
-                .expect("attempt finishes after alias resolve");
-            });
+            let store = test_lifecycle_store();
+            for persistence_error in [false, true] {
+                let cook_id = format!("cook-alias-terminal-race-{persistence_error}");
+                let attempt_id = format!("{cook_id}-attempt-1");
+                submit_plan(
+                    &AgentTaskPlan::new("terminal-race-attempt", Vec::new()),
+                    Some(&attempt_id),
+                )
+                .expect("persist attempt");
+                record_cook_attempt_in_store(&store, &cook_id, 1, &attempt_id)
+                    .expect("index attempt");
+                let attempt_id_for_hook = attempt_id.clone();
+                install_before_resolved_cancellation_for_test(move || {
+                    store::mutate_record(&attempt_id_for_hook, |record| {
+                        set_run_state(record, RunExecutionState::Succeeded);
+                        true
+                    })
+                    .expect("attempt finishes after alias resolve");
+                });
+                if persistence_error {
+                    install_resolved_cancel_error_for_test(Error::internal_unexpected(
+                        "injected persistence failure",
+                    ));
+                }
 
-            let cancelled = cancel_run(cook_id, None)
-                .expect("Cook alias cancel admits a just-finished attempt");
-            assert_eq!(cancelled.run_id, attempt_id);
-            assert_eq!(cancelled.state(), RunExecutionState::Succeeded);
-        });
-    }
-
-    #[test]
-    fn cook_alias_cancel_preserves_unrelated_errors_when_the_attempt_is_terminal() {
-        homeboy_core::test_support::with_isolated_home(|_| {
-            let cook_id = "cook-alias-preserve-error";
-            let attempt_id = "cook-alias-preserve-error-attempt-1";
-            submit_plan(
-                &AgentTaskPlan::new("preserve-error-attempt", Vec::new()),
-                Some(attempt_id),
-            )
-            .expect("persist attempt");
-            record_cook_attempt_in_store(&test_lifecycle_store(), cook_id, 1, attempt_id)
-                .expect("index attempt");
-            let attempt_id_for_hook = attempt_id.to_string();
-            install_before_resolved_cancellation_for_test(move || {
-                store::mutate_record(&attempt_id_for_hook, |record| {
-                    set_run_state(record, RunExecutionState::Succeeded);
-                    true
-                })
-                .expect("attempt finishes after alias resolve");
-            });
-            install_resolved_cancel_error_for_test(Error::internal_unexpected(
-                "injected persistence failure",
-            ));
-
-            let error = cancel_run(cook_id, None).expect_err("unrelated error is preserved");
-            assert_eq!(error.code, ErrorCode::InternalUnexpected);
-            assert!(error.message.contains("injected persistence failure"));
-            assert!(!is_already_terminal_cancel_error(&error));
-        });
-    }
-
-    #[test]
-    fn exact_run_cancel_of_a_terminal_attempt_stays_an_error() {
-        homeboy_core::test_support::with_isolated_home(|_| {
-            let attempt_id = "exact-terminal-attempt";
-            submit_plan(
-                &AgentTaskPlan::new("exact-terminal", Vec::new()),
-                Some(attempt_id),
-            )
-            .expect("persist attempt");
-            store::mutate_record(attempt_id, |record| {
-                set_run_state(record, RunExecutionState::Succeeded);
-                true
-            })
-            .expect("terminalize");
-
-            let error =
-                cancel_run(attempt_id, None).expect_err("exact terminal cancel stays strict");
-            assert!(is_already_terminal_cancel_error(&error));
-            assert_eq!(error.details["field"], ALREADY_TERMINAL_FIELD);
+                let result = cancel_run(&cook_id, None);
+                if persistence_error {
+                    let error = result.expect_err("unrelated error is preserved");
+                    assert_eq!(error.code, ErrorCode::InternalUnexpected);
+                    assert!(error.message.contains("injected persistence failure"));
+                    assert!(!is_already_terminal_cancel_error(&error));
+                } else {
+                    let record = result.expect("alias accepts a just-finished attempt");
+                    assert_eq!(record.run_id, attempt_id);
+                    assert_eq!(record.state(), RunExecutionState::Succeeded);
+                }
+            }
         });
     }
 
@@ -1909,16 +1865,14 @@ mod tests {
                     terminal_state,
                     "parent cancellation must preserve the terminal child"
                 );
-                assert!(
-                    cancel_exact_run_in_store(
-                        &AgentTaskLifecycleStore::from_environment().expect("lifecycle store"),
-                        &attempt_id,
-                        None,
-                        None,
-                    )
-                    .is_err(),
-                    "direct cancellation retains strict terminal-run semantics"
-                );
+                for error in [
+                    cancel_run(&attempt_id, None).expect_err("direct run ID stays strict"),
+                    cancel_exact_run_in_store(&test_lifecycle_store(), &attempt_id, None, None)
+                        .expect_err("exact cancellation stays strict"),
+                ] {
+                    assert!(is_already_terminal_cancel_error(&error));
+                    assert_eq!(error.details["field"], ALREADY_TERMINAL_FIELD);
+                }
             }
         });
     }
@@ -1944,8 +1898,13 @@ mod tests {
             )
             .expect("persist child identity");
             store::mutate_record(cook_id, |record| {
-                record.metadata["detached_cook_handoff"]["child_start_identity"] =
-                    json!({ "platform": "linux", "starttime_ticks": 0 });
+                record
+                    .detached_handoff_for_test()
+                    .child
+                    .as_mut()
+                    .unwrap()
+                    .start_identity =
+                    Some(homeboy_core::process::ProcessStartIdentity::Linux { starttime_ticks: 0 });
                 true
             })
             .expect("replace identity with a mismatched fixture");

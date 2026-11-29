@@ -21,6 +21,8 @@ pub struct LocalArtifactRegistration {
     pub kind: String,
     pub artifact_type: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
     pub duplicate: bool,
 }
 
@@ -29,6 +31,8 @@ pub(crate) struct RegisteredLocalArtifact {
     pub kind: String,
     pub artifact_type: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -90,7 +94,16 @@ pub fn register_current_run_artifact(
     kind: &str,
     path: impl AsRef<Path>,
 ) -> Result<LocalArtifactRegistration> {
+    register_current_run_artifact_with_schema(kind, path, None)
+}
+
+pub fn register_current_run_artifact_with_schema(
+    kind: &str,
+    path: impl AsRef<Path>,
+    schema: Option<&str>,
+) -> Result<LocalArtifactRegistration> {
     validate_kind(kind)?;
+    validate_schema(schema)?;
     let (run_id, manifest_path) = REGISTRATION_CONTEXT
         .with(|slot| {
             slot.borrow()
@@ -122,15 +135,22 @@ pub fn register_current_run_artifact(
         .open(manifest_path)
         .map_err(|error| manifest_io_error(manifest_path, error))?;
     lock_manifest(&file)?;
-    let result = update_manifest(&mut file, &run_id, kind, &artifact_type, &path_string);
+    let registration = RegisteredLocalArtifact {
+        kind: kind.to_string(),
+        artifact_type,
+        path: path_string,
+        schema: schema.map(str::to_string),
+    };
+    let result = update_manifest(&mut file, &run_id, &registration);
     unlock_manifest(&file);
     let duplicate = result?;
 
     Ok(LocalArtifactRegistration {
         run_id,
-        kind: kind.to_string(),
-        artifact_type,
-        path: path_string,
+        kind: registration.kind,
+        artifact_type: registration.artifact_type,
+        path: registration.path,
+        schema: registration.schema,
         duplicate,
     })
 }
@@ -145,6 +165,7 @@ pub(crate) fn read_registrations(
     let mut validated = Vec::with_capacity(manifest.artifacts.len());
     for mut artifact in manifest.artifacts {
         validate_kind(&artifact.kind)?;
+        validate_schema(artifact.schema.as_deref())?;
         let (canonical, artifact_type) = safe_artifact_path(Path::new(&artifact.path))?;
         if artifact_type != artifact.artifact_type {
             return Err(Error::validation_invalid_argument(
@@ -168,16 +189,22 @@ pub(crate) fn read_registrations(
 fn update_manifest(
     file: &mut File,
     run_id: &str,
-    kind: &str,
-    artifact_type: &str,
-    path: &str,
+    registration: &RegisteredLocalArtifact,
 ) -> Result<bool> {
     let mut manifest = read_manifest(file, run_id)?;
-    if manifest
+    if let Some(existing) = manifest
         .artifacts
         .iter()
-        .any(|artifact| artifact.kind == kind && artifact.path == path)
+        .find(|artifact| artifact.kind == registration.kind && artifact.path == registration.path)
     {
+        if existing.schema != registration.schema {
+            return Err(Error::validation_invalid_argument(
+                "schema",
+                "artifact kind and path are already registered with a different schema",
+                registration.schema.clone(),
+                None,
+            ));
+        }
         return Ok(true);
     }
     if manifest.artifacts.len() >= MAX_REGISTRATIONS {
@@ -188,11 +215,7 @@ fn update_manifest(
             None,
         ));
     }
-    manifest.artifacts.push(RegisteredLocalArtifact {
-        kind: kind.to_string(),
-        artifact_type: artifact_type.to_string(),
-        path: path.to_string(),
-    });
+    manifest.artifacts.push(registration.clone());
     file.seek(SeekFrom::Start(0)).map_err(|error| {
         Error::internal_io(
             error.to_string(),
@@ -291,6 +314,26 @@ fn validate_kind(kind: &str) -> Result<()> {
         Some(kind.to_string()),
         None,
     ))
+}
+
+fn validate_schema(schema: Option<&str>) -> Result<()> {
+    let Some(schema) = schema else {
+        return Ok(());
+    };
+    if schema.is_empty()
+        || schema.len() > 256
+        || !schema.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'-' | b'_' | b':')
+        })
+    {
+        return Err(Error::validation_invalid_argument(
+            "schema",
+            "artifact schema must be a 1-256 byte identifier (ASCII letters, digits, slashes, dots, dashes, underscores or colons)",
+            None,
+            None,
+        ));
+    }
+    Ok(())
 }
 
 fn safe_artifact_path(path: &Path) -> Result<(std::path::PathBuf, String)> {
@@ -513,8 +556,16 @@ mod tests {
             register_current_run_artifact("wp_codebox_result", &file).expect("file registration");
         let duplicate = register_current_run_artifact("wp_codebox_result", &file)
             .expect("duplicate registration");
-        let bundle = register_current_run_artifact("wp_codebox_bundle", &directory)
-            .expect("directory registration");
+        let schema = "example/bundle/v1";
+        let bundle =
+            register_current_run_artifact_with_schema("example_bundle", &directory, Some(schema))
+                .expect("directory registration");
+        assert!(register_current_run_artifact_with_schema(
+            "example_bundle",
+            &directory,
+            Some("example/bundle/v2"),
+        )
+        .is_err());
         let registrations = read_registrations("rig-run-1", manifest.path()).expect("manifest");
 
         assert_eq!(first.artifact_type, "file");
@@ -523,7 +574,8 @@ mod tests {
         assert_eq!(bundle.artifact_type, "directory");
         assert_eq!(registrations.len(), 2);
         assert_eq!(registrations[0].kind, "wp_codebox_result");
-        assert_eq!(registrations[1].kind, "wp_codebox_bundle");
+        assert_eq!(registrations[1].kind, "example_bundle");
+        assert_eq!(registrations[1].schema.as_deref(), Some(schema));
     }
 
     #[test]

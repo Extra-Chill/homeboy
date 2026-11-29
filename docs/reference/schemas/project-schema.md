@@ -30,6 +30,7 @@ matter when the workflow needs environment context.
     }
   ],
   "component_overrides": {},
+  "remote_path_aliases": {},
   "services": [],
   "changelog_next_section_label": "string",
   "changelog_next_section_aliases": [],
@@ -71,6 +72,7 @@ matter when the workflow needs environment context.
 - **`shared_tables`** (array): List of shared table names across multi-site installations
 - **`sub_targets`** (array): Sub-target paths for multi-component sites
 - **`components`** (array): Project-attached component checkouts. Each entry requires `id` and `local_path`; optional `remote_path` overrides the repo-owned component `remote_path` for this project so the same component can deploy to projects with different filesystem layouts. `deployment_provider_input` is opaque project-only target input for a provider that declares layered input support. A repository provider policy becomes the selected route only when this attachment supplies `deployment_provider_input` or the legacy `deployment_provider` override; otherwise deployment uses the standard route, so a component that declares an optional provider stays deployable as a server artifact from projects that do not configure that provider's target. `homeboy deploy --target server|provider` overrides the inferred route for one invocation. `deployment_provider` cannot be combined with `deployment_provider_input`. Optional `depends_on` lists components (by id, local directory name, or remote directory name) that must be applied before this one when both deploy in the same run; see [deploy apply order](../../commands/deploy.md#apply-order).
+- **`remote_path_aliases`** (object): Optional map from read-only component IDs to their canonical server deploy owner, e.g. `{"previous-id": "current-id"}`. Both IDs must be attached to this project and neither may select a deployment provider. Self-references, chains, and cycles are invalid. An alias's own path and version configuration are not used for server deploy or check; `--check` resolves an explicitly named alias to the owner's row, and mutation must use the owner directly.
 - **`component_overrides`** (object): Per-component project overrides keyed by component ID. These remain the most-specific deploy overrides and take precedence over `components[].remote_path`.
 - **`services`** (array): Service names checked by project health status
 - **`changelog_next_section_label`** (string): Project-level changelog next-section label override

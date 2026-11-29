@@ -180,8 +180,12 @@ pub(crate) fn route_after_parse_with_provenance(
                 let roots = homeboy::core::paths::PathRoots::from_environment()?;
                 homeboy::rig::install(roots.config(), source, id, all)?;
             }
-            let (stdout, stderr, exit_code) =
-                run_rig_source_management_on_runner(runner_id, normalized_args, output_file)?;
+            let (stdout, stderr, exit_code) = run_rig_source_management_on_runner(
+                runner_id,
+                normalized_args,
+                output_file,
+                args.source_list_json(),
+            )?;
             if !stderr.is_empty() {
                 eprint!("{stderr}");
             }
@@ -190,7 +194,7 @@ pub(crate) fn route_after_parse_with_provenance(
         }
     }
 
-    let lab_command = lab_offload_command(&cli.command)?;
+    let supports_lab = cli.command.portability_contract().lab_command().is_some();
     let normalized_args = inline_portable_settings_profiles(cli, normalized_args)?;
 
     // Admission owns runner inventory. Routing consumes its immutable result;
@@ -198,8 +202,7 @@ pub(crate) fn route_after_parse_with_provenance(
     // a local fallback.
     let preflight = authoritative_preflight()?;
     let lab_readiness = preflight.lab_readiness.as_ref();
-    let inferred_runner_id = lab_command
-        .is_some()
+    let inferred_runner_id = supports_lab
         .then(|| {
             preflight
                 .placement
@@ -226,6 +229,18 @@ pub(crate) fn route_after_parse_with_provenance(
         let result = defer_until_runner_eligible(cli, &normalized_args, &preflight)?;
         println!("{result}");
         return Ok(Some(0));
+    }
+
+    // A cook-batch coordinator runs on this controller and each child Cook owns
+    // its own Lab admission. A busy, pressured, or unobserved Lab is a wait
+    // condition for those children, so it must not refuse the batch (#19177).
+    if fanout_batch_awaits_lab_admission(
+        &cli.command,
+        cli.placement,
+        inferred_runner_id.as_deref(),
+        lab_readiness,
+    ) {
+        return Ok(None);
     }
 
     // A split-placement coordinator honors `--placement lab`; it must never fall
@@ -299,11 +314,12 @@ pub(crate) fn route_after_parse_with_provenance(
     // durable record (#11597, #11599) and how an explicitly local run acquired
     // a Lab handoff it could not later recover (#11600).
     let route_runner_id = preflight.generic_route_runner_id.as_deref();
-    if lab_command.is_none()
+    if !supports_lab
         || (route_runner_id.is_none() && cli.placement != homeboy::cli_surface::Placement::Lab)
     {
         return Ok(None);
     }
+    let lab_command = lab_offload_command(&cli.command)?;
     let run_handoff = if lab_command.is_some() && route_runner_id.is_some() {
         materialize_agent_task_run_handoff(cli, &normalized_args)?
     } else {
@@ -365,8 +381,9 @@ fn dispatch_materialized_lab_command(
         inject_agent_task_cook_attempt_plan(&normalized_args, cook_plan.as_ref())?;
     let read_only_polling = cli
         .command
-        .lab_route_contract()?
-        .is_some_and(|contract| contract.command.routing_policy.read_only_polling);
+        .portability_contract()
+        .lab_command()
+        .is_some_and(|contract| contract.routing_policy.read_only_polling);
     let detach_after_handoff = cli.detach_after_handoff && !read_only_polling;
     let needs_generic_detached_handoff = lab_command.is_some()
         && route_runner_id.is_some()
@@ -1169,12 +1186,14 @@ fn report_unmaterialized_cook_admission(
         output["waiting_for"] = blocker["waiting_for"].clone();
         output["blocker"] = blocker;
     }
-    let stdout = serde_json::to_string_pretty(&output).map_err(|error| {
-        Error::internal_json(
-            error.to_string(),
-            Some("serialize unmaterialized Cook admission".to_string()),
-        )
-    })?;
+    let stdout = homeboy::agents::agent_task_service::cook_identity_first_json(&output).map_err(
+        |error| {
+            Error::internal_json(
+                error.to_string(),
+                Some("serialize unmaterialized Cook admission".to_string()),
+            )
+        },
+    )?;
     if let Some(path) = output_file {
         write_output_file(path, &stdout)?;
     }
@@ -2462,7 +2481,7 @@ fn unmaterialized_selection_refusal(
 pub(crate) fn execute_admitted_cook_arguments(
     argv: Vec<String>,
     runner: Option<String>,
-) -> homeboy::core::Result<i32> {
+) -> homeboy::core::Result<(serde_json::Value, i32)> {
     let mut cli = Cli::try_parse_from(&argv).map_err(|error| {
         Error::validation_invalid_argument("execution_intent.argv", error.to_string(), None, None)
     })?;
@@ -2499,9 +2518,10 @@ pub(crate) fn execute_admitted_cook_arguments(
         cli.runner = Some(selection);
     }
     let preflight = crate::cli_runtime::execution_step_cook_preflight(&cli, &argv)?;
-    if let Some(exit) = run_split_placement_cook(
+    // The Cook report is returned with its exit code so the execution step can
+    // publish the report's declared failure as its own cause (#19411).
+    if let Some(reported) = run_split_placement_cook_with_runtime(
         &cli,
-        &argv,
         None,
         preflight
             .placement
@@ -2510,13 +2530,15 @@ pub(crate) fn execute_admitted_cook_arguments(
             .map(|runner| runner.runner_id.as_str()),
         &preflight.placement,
         None,
+        None,
+        None,
     )? {
-        return Ok(exit);
+        return Ok(reported);
     }
     let Commands::AgentTask(args) = cli.command else {
         unreachable!()
     };
-    Ok(crate::commands::agent_task::run(args)?.1)
+    crate::commands::agent_task::run(args)
 }
 
 pub(crate) struct CliExecutionStepTransport;
@@ -2532,6 +2554,13 @@ impl crate::agents::agent_task_service::ExecutionStepTransport for CliExecutionS
         crate::commands::agent_task::recover::execute_admitted_step(run_id, step, overrides, regate)
     }
     fn admission(&self, argv: Vec<String>, runner: Option<String>) -> homeboy::core::Result<i32> {
+        execute_admitted_cook_arguments(argv, runner).map(|(_, code)| code)
+    }
+    fn admission_reported(
+        &self,
+        argv: Vec<String>,
+        runner: Option<String>,
+    ) -> homeboy::core::Result<(serde_json::Value, i32)> {
         execute_admitted_cook_arguments(argv, runner)
     }
 
@@ -2667,6 +2696,28 @@ fn cook_runner_readiness_label(
 ///
 /// `--placement lab-or-local` intentionally does not reach here: it authorizes
 /// controller execution when Lab cannot be served.
+/// A `--placement lab` cook-batch with no selectable runner whose Lab readiness
+/// only awaits admission. Its children queue for Lab admission exactly as a
+/// single `--placement lab` Cook does; hard refusals (disconnected, missing
+/// capabilities) still fail the batch.
+fn fanout_batch_awaits_lab_admission(
+    command: &Commands,
+    placement: homeboy::cli_surface::Placement,
+    inferred_runner_id: Option<&str>,
+    readiness: Option<&homeboy::core::parsed_command_preflight::LabReadinessSnapshot>,
+) -> bool {
+    placement == homeboy::cli_surface::Placement::Lab
+        && inferred_runner_id.is_none()
+        && matches!(
+            command,
+            Commands::AgentTask(crate::commands::agent_task::AgentTaskArgs {
+                command: crate::commands::agent_task::AgentTaskCommand::Fanout(_),
+            })
+        )
+        && readiness
+            .is_some_and(homeboy::core::parsed_command_preflight::lab_readiness_awaits_admission)
+}
+
 fn split_placement_lab_runner_unavailable_error(
     command: &Commands,
     placement: homeboy::cli_surface::Placement,
@@ -2954,6 +3005,7 @@ fn run_split_placement_cook(
         None,
         None,
     )
+    .map(|reported| reported.map(|(_, exit_code)| exit_code))
 }
 
 fn run_split_placement_cook_with_runtime(
@@ -2966,7 +3018,7 @@ fn run_split_placement_cook_with_runtime(
         Arc<dyn crate::agents::agent_task_service::AgentTaskCookAttemptDispatcher>,
     >,
     executor_override: Option<homeboy::agents::agent_task_scheduler::SharedAgentTaskExecutor>,
-) -> homeboy::core::Result<Option<i32>> {
+) -> homeboy::core::Result<Option<(serde_json::Value, i32)>> {
     let Commands::AgentTask(crate::commands::agent_task::AgentTaskArgs {
         command: crate::commands::agent_task::AgentTaskCommand::Cook(cook),
     }) = &cli.command
@@ -3085,7 +3137,7 @@ fn run_split_placement_cook_with_runtime(
         write_output_file(path, &stdout)?;
     }
     print!("{stdout}");
-    Ok(Some(exit_code))
+    Ok(Some((value, exit_code)))
 }
 
 /// The controller supplies this transport to the cook service. Every attempt
@@ -3232,6 +3284,14 @@ impl crate::agents::agent_task_service::AgentTaskCookAttemptDispatcher
         run_id: &str,
         derived_cook_baseline: Option<&DerivedCookBaselineCapability>,
     ) -> homeboy::core::Result<()> {
+        let timing = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
+            .and_then(|store| store.open_observation_initialized())
+            .ok();
+        let _timing = timing
+            .as_ref()
+            .map(|store| homeboy::core::observation::phase_context::for_run(store, run_id));
+        let _dispatch = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+            .into_guard("stage.lab.handoff");
         // Preserve the controller's canonical decision across ordinary retry,
         // continuation, and fanout replay. A derived baseline is the declared
         // pre-staging transition where a changed candidate may replace it.
@@ -4949,6 +5009,15 @@ fn controller_owns_agent_task_lifecycle_command(cli: &Cli) -> homeboy::core::Res
             Some(&args.run_id)
         }
         AgentTaskCommand::Recover(args) => Some(&args.id),
+        AgentTaskCommand::Status(args)
+            if !args.exact
+                && crate::agents::agent_task_service::is_github_pull_request_url(&args.run_id) =>
+        {
+            return Ok(
+                crate::agents::agent_task_service::resolve_published_cook_id(&args.run_id)?
+                    .is_some(),
+            );
+        }
         AgentTaskCommand::Status(args) => Some(&args.run_id),
         AgentTaskCommand::Diagnose(args) => Some(&args.run_id),
         AgentTaskCommand::Review(args) => Some(&args.run_id),

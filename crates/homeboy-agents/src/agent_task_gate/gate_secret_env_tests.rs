@@ -8,7 +8,7 @@ const WP_NAMES: [&str; 4] = [
 ];
 
 /// A monorepo root without test secrets, plus `plugins/events` whose test
-/// extension declares the WP_CODEBOX_DB_* names (#19187).
+/// extension declares the WP_CODEBOX_DB_* names.
 fn monorepo_fixture(home: &Path) -> tempfile::TempDir {
     let extension = home.join(".config/homeboy/extensions/secret-wp-fixture");
     std::fs::create_dir_all(&extension).unwrap();
@@ -53,39 +53,28 @@ fn args(words: &[&str]) -> Vec<String> {
 }
 
 #[test]
-fn argv_form_carries_the_tested_subcomponent_names() {
+fn gate_declares_secrets_for_the_component_its_test_command_targets() {
     homeboy_core::test_support::with_isolated_home(|home| {
         let root = monorepo_fixture(home.path());
-        let argv = args(&["homeboy", "review", "test", "mono-events-19187"]);
         assert!(
             gate_test_secret_env_names(Some("mono-root-19187"), root.path(), []).is_empty(),
             "the admitted root declares no test secrets"
         );
-        assert_eq!(
-            gate_test_secret_env_names(Some("mono-root-19187"), root.path(), [argv.as_slice()]),
-            expected()
-        );
-        let shell = crate::agent_task_gate::legacy_gate_argv(
-            "homeboy --placement local test mono-events-19187 --skip-lint",
-        );
-        assert_eq!(
-            gate_test_secret_env_names(Some("mono-root-19187"), root.path(), [shell.as_slice()]),
-            expected()
-        );
-    });
-}
-
-#[test]
-fn cd_subdir_form_carries_the_tested_subcomponent_names() {
-    homeboy_core::test_support::with_isolated_home(|home| {
-        let root = monorepo_fixture(home.path());
-        let shell = crate::agent_task_gate::legacy_gate_argv(
-            "( cd plugins/mono-events-19187 && homeboy review test )",
-        );
-        assert_eq!(
-            gate_test_secret_env_names(Some("mono-root-19187"), root.path(), [shell.as_slice()]),
-            expected()
-        );
+        for argv in [
+            args(&["homeboy", "review", "test", "mono-events-19187"]),
+            crate::agent_task_gate::legacy_gate_argv(
+                "homeboy --placement local test mono-events-19187 --skip-lint",
+            ),
+            crate::agent_task_gate::legacy_gate_argv(
+                "( cd plugins/mono-events-19187 && homeboy review test )",
+            ),
+        ] {
+            assert_eq!(
+                gate_test_secret_env_names(Some("mono-root-19187"), root.path(), [argv.as_slice()]),
+                expected(),
+                "{argv:?}"
+            );
+        }
     });
 }
 

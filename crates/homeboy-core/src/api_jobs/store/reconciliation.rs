@@ -521,6 +521,10 @@ impl JobStore {
                         || !stored_job_execution_liveness(stored, &local_child_liveness)
                             .driver_owned
                 })
+                // A recovery step admitted against a terminal run must stay
+                // queued until admitted and then run; that run's terminal
+                // state is its premise, not its outcome (#19380).
+                .filter(|stored| !allows_terminal_linked_run(stored))
                 .cloned()
                 .collect::<Vec<_>>()
         };
@@ -1012,4 +1016,13 @@ fn never_started(stored: &StoredJob) -> bool {
             .controller_job
             .as_ref()
             .is_none_or(|controller| controller.checkpoint.is_none())
+}
+
+/// The job's driver declares that its linked durable run may legitimately be
+/// terminal already, so that run's terminal state never retires the job.
+fn allows_terminal_linked_run(stored: &StoredJob) -> bool {
+    stored.controller_job.as_ref().is_some_and(|controller| {
+        crate::daemon::controller_job_driver::driver(&controller.job_type, controller.version)
+            .is_ok_and(|driver| driver.allows_terminal_linked_run(&controller.request))
+    })
 }

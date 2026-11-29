@@ -111,8 +111,9 @@ pub(crate) fn run_command_output(
                             .read_record(&cook_id)
                             .ok()
                             .and_then(|record| {
-                                record.metadata["detached_cook_handoff"]["launcher_id"]
-                                    .as_str()
+                                record
+                                    .detached_handoff()
+                                    .and_then(|handoff| handoff.launcher_id())
                                     .filter(|id| !id.is_empty())
                                     .map(str::to_string)
                             })
@@ -261,6 +262,9 @@ pub(crate) fn run_command_output(
             super::runner::doctor::compact_command_run(result.0, result.1)
         }
         Commands::Runner(args) => runner::run_command_output(args),
+        Commands::Rig(args) if args.source_list_json() == Some(false) => {
+            super::rig::source_list_command_run(args)
+        }
         Commands::Bench(args) => {
             let summarize = args.is_run_invocation() && !args.wants_full_json();
             command_run_with_summary(

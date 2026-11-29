@@ -892,6 +892,8 @@ pub(super) fn preflight_cook_workspace_resolved_base_ancestry(
     adopted_dirty_candidate: bool,
     task_url: Option<&str>,
 ) -> Result<Option<Value>> {
+    let _ancestry = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+        .into_guard("resolve.git_base.destination_ancestry");
     let AgentTaskPromotionCandidate::Git { fingerprint } =
         candidate_fingerprint(target.to_string_lossy().as_ref())?
     else {
@@ -1256,17 +1258,20 @@ pub(super) fn materialize_pending_cook_workspace(
 /// Reject a Cook whose destination needs a dependency tool this controller
 /// lacks, before any provider runs (#15364).
 pub(super) fn dependency_tool_preflight_error(options: &CookRequest) -> Result<Option<Error>> {
-    let Some(gate_workspace) = super::cook_promotion::component_workspace_path(options)?
-        .or_else(|| options.workspace.source_worktree_path.clone())
+    let Some(dependency_workspace) =
+        super::cook_promotion::component_dependency_workspace(options)?
+            .or_else(|| options.workspace.source_worktree_path.clone())
     else {
         return Ok(None);
     };
-    if !gate_workspace.is_dir() {
+    if !dependency_workspace.is_dir() {
         return Ok(None);
     }
     let component_id = admitted_registration_id(options);
-    let missing =
-        homeboy_core::deps::missing_dependency_tools(&gate_workspace, component_id.as_deref());
+    let missing = homeboy_core::deps::missing_dependency_tools(
+        &dependency_workspace,
+        component_id.as_deref(),
+    );
     if missing.is_empty() {
         return Ok(None);
     }
@@ -1293,7 +1298,7 @@ pub(super) fn dependency_tool_preflight_error(options: &CookRequest) -> Result<O
         format!(
             "this controller is missing dependency tool(s) its gates need: {summary}"
         ),
-        Some(gate_workspace.display().to_string()),
+        Some(dependency_workspace.display().to_string()),
         Some(vec![format!(
             "Install {} where the Homeboy controller runs gates (or put it on PATH), then start Cook again. No provider attempt was spent.",
             programs.join(", ")

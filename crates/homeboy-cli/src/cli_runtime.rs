@@ -139,11 +139,17 @@ impl CookStartupAdmission {
             }
         }
         std::env::set_var(COOK_STARTUP_LAUNCHER_ID_ENV, &launcher_id);
-        let handoff = &record.metadata["detached_cook_handoff"];
+        let Some(handoff) = record.detached_handoff() else {
+            return Ok(None);
+        };
         let progress_is_current = record.metadata["cook_progress"]["phase"] == "pre_supervisor";
         if !record.state().is_terminal()
-            && handoff["admission_state"] == "pre_supervisor"
-            && handoff["launcher_id"] == launcher_id
+            && matches!(
+                handoff.admission,
+                homeboy::agents::agent_task_lifecycle::DetachedAdmission::PreSupervisor
+                    | homeboy::agents::agent_task_lifecycle::DetachedAdmission::StepAdmitted
+            )
+            && handoff.launcher_id() == Some(launcher_id.as_str())
             && !progress_is_current
         {
             if let Err(error) = homeboy::agents::agent_task_lifecycle::record_cook_progress_in_store(
@@ -188,15 +194,18 @@ impl CookStartupAdmission {
         let Ok(record) = self.store.read_record_bounded(&self.cook_id) else {
             return;
         };
-        let handoff = &record.metadata["detached_cook_handoff"];
+        let Some(handoff) = record.detached_handoff() else {
+            return;
+        };
         // This process may fail only the startup claim it owns. A replay
         // or a transferred local launcher has a different token and must retain
         // its own handoff custody.
         if record.state().is_terminal()
-            || handoff["admission_state"] != "pre_supervisor"
-            || handoff["launcher_id"] != self.launcher_id
-            || handoff["launcher_pid"].as_u64() != Some(u64::from(std::process::id()))
-            || handoff["materializing_attempt_run_id"].is_string()
+            || handoff.admission
+                != homeboy::agents::agent_task_lifecycle::DetachedAdmission::PreSupervisor
+            || handoff.launcher_id() != Some(self.launcher_id.as_str())
+            || handoff.launcher_pid() != Some(std::process::id())
+            || handoff.materializing_attempt_run_id.is_some()
         {
             return;
         }
@@ -575,9 +584,9 @@ fn generic_route_policy_snapshot(
     cli: &Cli,
     selected_runner_id: Option<String>,
 ) -> crate::core::parsed_command_preflight::GenericRoutePolicySnapshot {
-    let command = crate::commands::route::lab_offload_command(&cli.command)
-        .ok()
-        .flatten();
+    // Placement needs policy, not the source or extension requirements of a
+    // materialized offload. In particular, don't resolve a Review target here.
+    let command = cli.command.portability_contract().lab_command();
     crate::core::parsed_command_preflight::GenericRoutePolicySnapshot {
         command_supports_lab: command.is_some(),
         automatic_authorized: command.as_ref().is_some_and(|command| {
@@ -1007,8 +1016,8 @@ fn register_startup_providers_after_reconcile(
     // argv to a hot-command label without depending on the full CLI parser.
     crate::runner::set_command_label_resolver(|argv| {
         let cli = <crate::cli_surface::Cli as clap::Parser>::try_parse_from(argv).ok()?;
-        let route_contract = cli.command.lab_route_contract().ok()??;
-        Some(route_contract.command.hot_label.to_string())
+        let contract = cli.command.portability_contract().lab_command()?;
+        Some(contract.hot_label.to_string())
     });
     // Register the agent-task dispatch resolver so core::runner can extract a
     // cook dispatch command from argv without depending on the CLI parser.
@@ -3897,6 +3906,61 @@ mod tests {
     }
     use super::*;
     use clap::Parser;
+
+    #[cfg(unix)]
+    #[test]
+    fn review_route_placement_does_not_run_git() {
+        let name = crate::test_support::harness_test_name(
+            module_path!(),
+            "review_route_placement_does_not_run_git_child",
+        );
+        let output =
+            crate::test_support::run_child_test(
+                std::process::Command::new(std::env::current_exe().expect("test executable"))
+                    .args(["--exact", &name, "--ignored"]),
+                &name,
+            );
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "runs with an isolated CWD and PATH in a child process"]
+    fn review_route_placement_does_not_run_git_child() {
+        crate::test_support::with_isolated_home(|home| {
+            let checkout = home.path().join("checkout");
+            std::fs::create_dir(&checkout).unwrap();
+            std::fs::write(checkout.join("homeboy.json"), r#"{"id":"fixture"}"#).unwrap();
+            crate::core::component::write_standalone_component_config(
+                &crate::core::component::Component {
+                    id: "fixture".to_string(),
+                    local_path: checkout.display().to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            std::env::set_current_dir(&checkout).unwrap();
+            let bin = home.path().join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            homeboy_test_support::write_executable(
+                &bin.join("git"),
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> git-calls\nexit 1\n",
+                0o755,
+            )
+            .unwrap();
+            let _path = crate::test_support::EnvVarGuard::set("PATH", bin);
+
+            let cli = Cli::parse_from(["homeboy", "--placement", "lab", "review", "test"]);
+            let directive = placement_directive(&cli, Some("lab-a"), false);
+            assert_eq!(directive.runner.as_ref().unwrap().runner_id, "lab-a");
+            let calls = checkout.join("git-calls");
+            assert!(
+                !calls.exists(),
+                "placement invoked git: {:?}",
+                std::fs::read_to_string(calls)
+            );
+        });
+    }
 
     #[test]
     fn review_test_without_lab_inventory_runs_locally_instead_of_waiting() {

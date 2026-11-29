@@ -15,10 +15,15 @@ pub fn execution_step_wait(record: &agent_task_lifecycle::AgentTaskRunRecord) ->
     }
     let store = homeboy_core::api_jobs::JobStore::open_without_reconciliation(path).ok()?;
     let mut wait = store.step_runner_wait(key).ok()??;
-    let runner = wait["runner_eligible"].as_str()?;
-    let reason = wait["reason"].as_str()?;
+    let runner = wait["runner_eligible"].as_str()?.to_string();
+    let reason = wait["reason"].as_str()?.to_string();
+    let (runner, reason) = (runner.as_str(), reason.as_str());
     let action = homeboy_core::substrate_wait::runner_wait_next_action(runner, reason);
-    let context = wait["builds"].clone();
+    let mut context = wait["builds"].clone();
+    if context.get("pressure_holders").is_some() {
+        context["pressure_holders"] =
+            project_pressure_holders(&context["pressure_holders"], local_run_exists);
+    }
     let builds = if context["runner_build"].is_string() {
         format!(
             "; controller build {}, runner build {}",
@@ -32,10 +37,9 @@ pub fn execution_step_wait(record: &agent_task_lifecycle::AgentTaskRunRecord) ->
         .as_str()
         .map(|time| format!("next attempt {time}"))
         .unwrap_or_else(|| "waiting for runner eligibility; no fixed retry time".to_string());
-    let message = format!(
-        "runner {runner}: {reason}; waiting since {}{queue}{builds}; {retry}; next action: {action}",
-        wait["waiting_since"].as_str().unwrap_or("unknown")
-    );
+    let headline = runner_wait_headline(runner, reason, &context, &wait["waiting_since"]);
+    let message = format!("{headline}{queue}{builds}; {retry}; next action: {action}");
+    wait["headline"] = json!(headline);
     for field in ["pressure", "pressure_thresholds", "pressure_holders"] {
         wait[field] = context[field].clone();
     }
@@ -43,6 +47,31 @@ pub fn execution_step_wait(record: &agent_task_lifecycle::AgentTaskRunRecord) ->
     wait["next_action"] = json!(action);
     wait["message"] = json!(message);
     Some(wait)
+}
+
+fn runner_wait_headline(runner: &str, reason: &str, context: &Value, since: &Value) -> String {
+    let explanation = if reason == "pressure" {
+        homeboy_core::runner_pressure::RunnerPressure::refusal_from_wait_context(context)
+            .unwrap_or_else(|| "host resource pressure".into())
+    } else {
+        match reason {
+            "capacity_reached" => "no free admission slot".into(),
+            _ => reason.to_string(),
+        }
+    };
+    let elapsed = since
+        .as_str()
+        .and_then(|since| chrono::DateTime::parse_from_rfc3339(since).ok())
+        .map(|since| (chrono::Utc::now() - since.to_utc()).num_seconds().max(0));
+    match elapsed {
+        Some(seconds) if seconds >= 60 => format!(
+            "waiting for {runner}: {explanation}, {}m{:02}s",
+            seconds / 60,
+            seconds % 60
+        ),
+        Some(seconds) => format!("waiting for {runner}: {explanation}, {seconds}s"),
+        None => format!("waiting for {runner}: {explanation}"),
+    }
 }
 
 /// The queue clause of a runner wait message: position (Lab-wide when the Lab
@@ -133,7 +162,113 @@ pub fn cook_admission_wait(record: &agent_task_lifecycle::AgentTaskRunRecord) ->
             .or_else(|| record.metadata["execution_scheduling"]["next_attempt_at"].as_str()),
         "pressure": context["pressure"],
         "pressure_thresholds": context["pressure_thresholds"],
-        "pressure_holders": context["pressure_holders"],
+        "pressure_holders": project_pressure_holders(&context["pressure_holders"], local_run_exists),
+    })
+}
+
+/// Whether `run_id` (or the Cook/run root of an attempt id) is a durable
+/// agent-task record on this controller.
+pub fn local_run_exists(run_id: &str) -> bool {
+    let Ok(store) = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment() else {
+        return false;
+    };
+    let exists = |id: &str| store.record_exists_readonly(id).unwrap_or(false);
+    exists(run_id)
+        || run_id
+            .find("-attempt-")
+            .is_some_and(|index| exists(&run_id[..index]))
+}
+
+/// Reduce runner pressure holders to non-identifying fields (#19371).
+///
+/// Holders are other jobs occupying the runner, often submitted by other
+/// controllers sharing it. Their command lines, working directories, and
+/// durable run ids are never projected: a foreign run id does not resolve on
+/// this controller and would be mistaken for the Cook's own id, and the paths
+/// expose another operator's workspace. Holders are grouped by origin
+/// (`local`/`foreign`) and kind with a count and the oldest elapsed time. Only
+/// a same-controller holder keeps its run reference, under the explicitly
+/// labelled `holder_run_ids`.
+///
+/// Idempotent: already-projected entries (carrying `origin`) pass through.
+pub fn project_pressure_holders(holders: &Value, is_local_run: impl Fn(&str) -> bool) -> Value {
+    let Some(entries) = holders.as_array() else {
+        return if holders.is_null() {
+            Value::Null
+        } else {
+            json!([])
+        };
+    };
+    if entries.iter().all(|entry| entry.get("origin").is_some()) {
+        return holders.clone();
+    }
+    let mut groups =
+        std::collections::BTreeMap::<(&'static str, String), (u64, u64, Vec<String>)>::new();
+    for entry in entries {
+        let run_id = entry["durable_run_id"]
+            .as_str()
+            .or_else(|| entry["holder_run_id"].as_str())
+            .filter(|id| !id.is_empty());
+        let local = entry["origin"] == "local" || run_id.is_some_and(&is_local_run);
+        let origin = if local { "local" } else { "foreign" };
+        let kind = entry["kind"]
+            .as_str()
+            .or_else(|| entry["operation"].as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let group = groups.entry((origin, kind)).or_default();
+        group.0 += entry["count"].as_u64().unwrap_or(1);
+        group.1 = group.1.max(entry["elapsed_ms"].as_u64().unwrap_or(0));
+        if local {
+            if let Some(id) = run_id {
+                group.2.push(id.to_string());
+            }
+        }
+    }
+    Value::Array(
+        groups
+            .into_iter()
+            .map(|((origin, kind), (count, elapsed_ms, run_ids))| {
+                let mut group = json!({
+                    "origin": origin,
+                    "kind": kind,
+                    "count": count,
+                    "elapsed_ms": elapsed_ms,
+                });
+                if !run_ids.is_empty() {
+                    group["holder_run_ids"] = json!(run_ids);
+                }
+                group
+            })
+            .collect(),
+    )
+}
+
+/// Serialize a Cook output object with the Cook's own identity first (#19371).
+///
+/// Clients that take the first `agent-task-<uuid>` in Cook output must get the
+/// Cook's id, never a pressure holder's. `cook_id` and `run_id` lead; every
+/// other field follows in its usual order.
+pub fn cook_identity_first_json(output: &Value) -> serde_json::Result<String> {
+    #[derive(serde::Serialize)]
+    struct IdentityFirst<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cook_id: Option<&'a Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        run_id: Option<&'a Value>,
+        #[serde(flatten)]
+        rest: serde_json::Map<String, Value>,
+    }
+    let Some(object) = output.as_object() else {
+        return serde_json::to_string_pretty(output);
+    };
+    let mut rest = object.clone();
+    rest.remove("cook_id");
+    rest.remove("run_id");
+    serde_json::to_string_pretty(&IdentityFirst {
+        cook_id: object.get("cook_id"),
+        run_id: object.get("run_id"),
+        rest,
     })
 }
 
@@ -207,8 +342,86 @@ pub(crate) fn queued_admission_in_store(
 
 #[cfg(test)]
 mod tests {
-    use super::runner_wait_queue_summary;
+    use super::{cook_identity_first_json, project_pressure_holders, runner_wait_queue_summary};
     use serde_json::json;
+
+    const OWN: &str = "agent-task-a3778a24-f442-4e4a-8fa2-e6d71b21e821";
+    const FOREIGN: &str = "agent-task-cc895181-5b96-4384-852f-44e385788f3f-attempt-1-f06a1e78";
+    const LOCAL: &str = "agent-task-e5cb3b4b-9087-4b02-9ec9-fce6733506e0-attempt-1-12868462";
+
+    fn raw_holders() -> serde_json::Value {
+        json!([
+            {
+                "runner_id": "homeboy-lab", "job_id": "11", "kind": "exec",
+                "operation": "runner.exec", "status": "running", "elapsed_ms": 9000,
+                "command": format!("/home/other/bin/homeboy agent-task run-plan --plan @/home/other/.local/share/homeboy/reverse-runner-private/plan.json --record-run-id {FOREIGN}"),
+                "cwd": "/home/other/Developer/_lab_workspaces/data-machine-fix-issue-3495",
+                "durable_run_id": FOREIGN,
+            },
+            {
+                "runner_id": "homeboy-lab", "job_id": "12", "kind": "exec",
+                "operation": "runner.exec", "status": "running", "elapsed_ms": 4000,
+                "command": format!("homeboy agent-task run-plan --record-run-id {LOCAL}"),
+                "cwd": "/home/me/Developer/_lab_workspaces/data-machine-fix-issue-4098",
+                "durable_run_id": LOCAL,
+            }
+        ])
+    }
+
+    fn first_agent_task_id(text: &str) -> Option<&str> {
+        let start = text.find("agent-task-")?;
+        let rest = &text[start..];
+        let len = "agent-task-".len() + 36;
+        rest.get(..len).filter(|id| {
+            id["agent-task-".len()..]
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || c == '-')
+        })
+    }
+
+    #[test]
+    fn pressure_holders_drop_foreign_identity_and_label_local_runs() {
+        let projected = project_pressure_holders(&raw_holders(), |id| id == LOCAL);
+        assert_eq!(
+            projected,
+            json!([
+                {"origin": "foreign", "kind": "exec", "count": 1, "elapsed_ms": 9000},
+                {"origin": "local", "kind": "exec", "count": 1, "elapsed_ms": 4000,
+                    "holder_run_ids": [LOCAL]},
+            ])
+        );
+        assert_eq!(project_pressure_holders(&projected, |_| false), projected);
+        assert!(project_pressure_holders(&json!(null), |_| true).is_null());
+    }
+
+    #[test]
+    fn queued_cook_output_leads_with_own_id_and_hides_foreign_holders() {
+        let output = json!({
+            "schema": "homeboy/unmaterialized-cook-admission-result/v1",
+            "admission_state": "queued",
+            "admission_wait": {
+                "pressure_holders": project_pressure_holders(&raw_holders(), |id| id == LOCAL),
+            },
+            "commands": {"status": format!("homeboy agent-task status {OWN}")},
+            "cook_id": OWN,
+            "run_id": OWN,
+        });
+        let stdout = cook_identity_first_json(&output).unwrap();
+        assert_eq!(first_agent_task_id(&stdout), Some(OWN), "{stdout}");
+        for leaked in [
+            FOREIGN,
+            "/home/other",
+            "_lab_workspaces",
+            "reverse-runner-private",
+            "run-plan",
+            "\"cwd\"",
+            "\"command\"",
+        ] {
+            assert!(!stdout.contains(leaked), "{leaked} leaked: {stdout}");
+        }
+        let reparsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(reparsed, output);
+    }
 
     #[test]
     fn runner_wait_queue_summary_table() {

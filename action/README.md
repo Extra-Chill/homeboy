@@ -37,11 +37,19 @@ feedback.
 
 For pull requests with `differential-gating: 'true'`, the reusable workflow
 materializes one candidate Homeboy binary, then runs candidate and base phases
-in separate jobs. A final reconciliation check is the only pass/fail decision:
+in separate jobs. The final reconciliation check owns differential attribution:
 it accepts only artifacts bound to the repository, candidate SHA, base SHA,
 command, component, action revision, CLI revision, and phase identity. Missing
-or mismatched evidence fails closed. This DAG behavior is specific to the
-reusable workflow; direct composite-action callers keep the combined behavior.
+or mismatched evidence fails closed. A candidate timeout or execution error
+fails the candidate job after evidence upload; comparable findings still defer
+to the differential verdict. Direct composite-action callers keep the combined
+behavior.
+
+Failed PR reconciliation prints an exact `homeboy review ci triage` command
+and, when evidence is available, an exact `homeboy runs import --from-gh-actions`
+command for the selected artifact, including on reruns that reuse an earlier
+attempt's artifact. The job summary and enabled PR comment link back to the
+failed job.
 
 For unsharded changed-scope Rust Test failures with valid per-test sidecars,
 the baseline enumerates the base inventory without executing it, then replays
@@ -553,7 +561,7 @@ Set `import-observations: true` on jobs that should consume observation bundles 
 
 Artifact boundaries:
 
-- `homeboy-ci-results-<component>-<commands>-<job>-<os>-<runtime>`: immediate structured command outputs used for pass/fail decisions and PR rendering, such as `bench.json`.
+- `homeboy-ci-results-<component>-<commands>-<job>-<os>-<runtime>`: immediate structured command outputs used for pass/fail decisions and PR rendering, such as `bench.json`. When extension runtime setup times out before review commands run, `setup.json` identifies the blocked extension and command, records cleanup and retry details, and links to the full redacted stdout and stderr in the observation bundle.
 - `homeboy-observations-<component>-<commands>-<job>-<os>-<runtime>`: persisted Homeboy run history exported for later import/query by agents and other tooling. The suffix prevents collisions when a workflow splits lint/test across jobs, matrix dimensions, or multiple action invocations.
 
 #### Continuous release outputs
@@ -595,7 +603,7 @@ Use these outputs to gate downstream jobs:
 | `source` | No | | Path to build homeboy from source (e.g. `.`). Falls back to release binary. |
 | `extension` | No | | Extension ID (e.g. `wordpress`, `rust`, `node`) |
 | `extension-source` | No | `Extra-Chill/homeboy` | Git URL to install the extension from. Extensions live in `extensions/` of the Homeboy repository. If an install from the default fails (an `extension-ref` naming a commit from the frozen `Extra-Chill/homeboy-extensions`, or a Homeboy release without nested extension roots), it is retried from `Extra-Chill/homeboy-extensions` with a warning. |
-| `extension-ref` | No | | Git revision to install the extension at. When it is immutable (a commit SHA, or a tag that `git ls-remote` still resolves to the installed commit) and the restored `Cache Homeboy` tree was installed from the same source at the same ref, the cached install is reused instead of reinstalled. Branches and an empty ref always reinstall. |
+| `extension-ref` | No | | Git revision to install the extension at. When it is immutable (a commit SHA, or a tag that `git ls-remote` still resolves to the installed commit) and the restored `Cache Homeboy` tree was installed from the same source at the same ref, the cached install is reused instead of reinstalled. Branches and an empty ref always refresh through `homeboy extension refresh`. |
 | `commands` | No | `review lint,review test` | Comma-separated commands to run |
 | `component` | No | *(repo name)* | Component name (auto-detected from repo) |
 | `args` | No | | Extra arguments passed to each command |
@@ -625,6 +633,7 @@ Test reconciliation consumes Homeboy's `homeboy/test-outcomes/v1` and `homeboy/t
 | `import-observations` | No | `false` | Download and best-effort import earlier `homeboy-observations-*` artifacts from the same workflow run before command execution. |
 | `php-version` | No | | PHP version (sets up via `shivammathur/setup-php`) |
 | `node-version` | No | | Node.js version (sets up via `actions/setup-node`) |
+| `auto-setup` | No | `true` | After PHP/Node setup, re-run extension setup and install component dependencies with `homeboy component setup`. The package manager comes from the component and its extensions, not the action. |
 | `scope` | No | `auto` | Execution scope: `auto` uses changed scope on PRs and full scope elsewhere; `changed` forces `--changed-since` when a base SHA is available; `full` scans the full workspace. |
 | `comment-key` | No | *(auto)* | Shared PR comment key so multiple jobs aggregate into one sticky comment |
 | `comment-section-key` | No | *(auto)* | Section key within the shared PR comment |

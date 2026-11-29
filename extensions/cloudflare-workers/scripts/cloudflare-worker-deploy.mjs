@@ -29,23 +29,18 @@ async function main() {
   }
   const result = resultFor(contract, dryRun);
   try {
-    const preflightResult = await preflight(contract, root, result, redact, childEnvironment, dryRun);
+    const { workerSecrets, commandSecretInputs, prior, secretPlan } = await preflight(contract, root, result, redact, childEnvironment, secretValues, dryRun);
     if (dryRun) {
       result.status = 'validated';
     } else {
-      const { workerSecrets, commandSecretInputs } = preflightResult;
-      secretValues.push(...workerSecrets.map(({ value }) => value), ...commandSecretInputs.values());
-      let prior = await deployedState(contract, root, redact, childEnvironment, contract.target.create_if_missing === true);
-      const creating = !prior;
       if (contract.predeploy_commands.length) await runPredeployCommands(contract, root, result, redact, childEnvironment, commandSecretInputs);
-      if (!prior) prior = await bootstrapWorker(contract, root, result, redact, childEnvironment);
-      if (workerSecrets.length) await provisionSecrets(contract, root, workerSecrets, prior, result, redact, childEnvironment);
-      if (creating && workerSecrets.length) prior = await deployedState(contract, root, redact, childEnvironment);
-      await deployAndGate(contract, root, prior, 'deploy', result, redact, childEnvironment);
+      const initialPrior = prior || await bootstrapWorker(contract, root, result, redact, childEnvironment);
+      await deployAndGate(contract, root, initialPrior, 'deploy', result, redact, childEnvironment, workerSecrets, secretPlan);
       if (contract.durability?.redeploy_same_revision) {
         const durabilityPrior = await deployedState(contract, root, redact, childEnvironment);
-        if (contract.durability.rotate_secrets && workerSecrets.length) await provisionSecrets(contract, root, workerSecrets, durabilityPrior, result, redact, childEnvironment, 'durability_secret_rotation');
-        await deployAndGate(contract, root, durabilityPrior, 'durability_redeploy', result, redact, childEnvironment);
+        const rotation = contract.durability.rotate_secrets ? workerSecrets : [];
+        const durabilityPlan = rotation.length ? await planSecrets(contract, root, durabilityPrior, redact, childEnvironment, 'durability_secret_rotation') : null;
+        await deployAndGate(contract, root, durabilityPrior, 'durability_redeploy', result, redact, childEnvironment, rotation, durabilityPlan, 'durability_secret_rotation');
       }
       result.status = 'succeeded';
     }
@@ -210,8 +205,7 @@ async function repositoryHead(root, redact, env, timeoutMs) {
 async function bootstrapWorker(contract, root, result, redact, env) {
   const stage = start(result, 'bootstrap_create');
   try {
-    await command(contract.wrangler.binary, ['deploy', '--config', resolvePath(root, contract.wrangler.config), '--name', contract.target.worker], root, redact, env, contract.timeout_ms);
-    const deployed = await deployedState(contract, root, redact, env);
+    const deployed = await deployWorker(contract, root, redact, env);
     result.deployments.push({ stage: 'bootstrap_create', source_revision: contract.repository.revision, prior_deployment: null, deployed });
     finish(stage, 'succeeded', { deployed });
     return deployed;
@@ -244,7 +238,7 @@ function resultFor(contract, dryRun) {
   return { schema: SCHEMA, status: 'running', mode: dryRun ? 'dry_run' : 'apply', source_revision: contract.repository.revision, source_ref: contract.repository.ref || 'declared-worktree', ...(contract.policy_reference ? { policy_reference: contract.policy_reference } : {}), config_ref: contract.wrangler.config_ref, target: { worker: contract.target.worker, account_id: contract.target.account_id }, stages: [], deployments: [], failure: null, remediation: [], artifact_policy: { secret_values: 'omitted', raw_provider_output: 'omitted', local_paths: 'omitted' } };
 }
 
-async function preflight(contract, root, result, redact, env, dryRun = false) {
+async function preflight(contract, root, result, redact, env, secretValues, dryRun) {
   const stage = start(result, 'preflight');
   try {
     const head = await command('git', ['rev-parse', 'HEAD'], root, redact, env, contract.timeout_ms);
@@ -256,66 +250,129 @@ async function preflight(contract, root, result, redact, env, dryRun = false) {
     for (const binding of contract.expected_bindings) if (!config.bindings.has(binding)) throw fail('binding_missing', `Wrangler config lacks expected binding ${binding}.`);
     const whoami = await command(contract.wrangler.binary, ['whoami', '--json', '--account', contract.target.account_id], root, redact, env, contract.timeout_ms);
     if (!authenticatedForAccount(whoami.stdout, contract.target.account_id)) throw fail('account_auth_failed', 'Wrangler authentication does not prove access to the declared account.');
-    await command(contract.wrangler.binary, ['deploy', '--dry-run', '--config', resolvePath(root, contract.wrangler.config), '--name', contract.target.worker], root, redact, env, contract.timeout_ms);
+    await command(contract.wrangler.binary, ['deploy', '--dry-run', ...wranglerTarget(contract, root)], root, redact, env, contract.timeout_ms);
     let workerSecrets = [];
     let commandSecretInputs = new Map();
     if (dryRun) {
       for (const descriptor of contract.secrets) await validateSecretDescriptor(descriptor, root, 'secret');
       for (const descriptor of contract.secret_inputs) await validateSecretDescriptor(descriptor, root, 'secret input');
     } else {
-      for (const descriptor of contract.secrets) workerSecrets.push({ name: descriptor.name, value: await readSecret(descriptor, root) });
-      for (const descriptor of contract.secret_inputs) commandSecretInputs.set(descriptor.id, await readSecretInput(descriptor, root));
+      for (const descriptor of contract.secrets) {
+        const value = await readSecret(descriptor, root);
+        if (value) secretValues.push(value);
+        workerSecrets.push({ name: descriptor.name, value });
+      }
+      for (const descriptor of contract.secret_inputs) {
+        const value = await readSecretInput(descriptor, root);
+        secretValues.push(value);
+        commandSecretInputs.set(descriptor.id, value);
+      }
     }
-    finish(stage, 'succeeded', { source_revision: head.stdout.trim(), config_ref: contract.wrangler.config_ref || contract.wrangler.config, expected_bindings: [...contract.expected_bindings], required_secret_names: contract.secrets.map(({ name }) => name), required_secret_input_ids: contract.secret_inputs.map(({ id }) => id), gate_ids: contract.gates.map(({ id }) => id), ...(dryRun ? { non_mutating: true, skipped: ['predeploy_commands', 'secret_provisioning', 'deployment', 'rollback', 'http_gates', 'result_file'] } : {}) });
-    return { workerSecrets, commandSecretInputs };
+    const prior = !dryRun || contract.secrets.length
+      ? await deployedState(contract, root, redact, env, contract.target.create_if_missing === true)
+      : null;
+    const secretPlan = contract.secrets.length ? await planSecrets(contract, root, prior, redact, env) : null;
+    finish(stage, 'succeeded', { source_revision: head.stdout.trim(), config_ref: contract.wrangler.config_ref || contract.wrangler.config, expected_bindings: [...contract.expected_bindings], required_secret_names: contract.secrets.map(({ name }) => name), required_secret_input_ids: contract.secret_inputs.map(({ id }) => id), gate_ids: contract.gates.map(({ id }) => id), ...(secretPlan ? { secret_plan: secretPlan } : {}), ...(dryRun ? { non_mutating: true, skipped: ['predeploy_commands', 'secret_provisioning', 'deployment', 'rollback', 'http_gates', 'result_file'] } : {}) });
+    return { workerSecrets, commandSecretInputs, prior, secretPlan };
   } catch (error) {
     error.stage ||= 'preflight'; finish(stage, 'failed', { code: error.code || 'preflight_failed', remediation: remediation(error.code) }); throw error;
   }
 }
 
-async function provisionSecrets(contract, root, secrets, prior, result, redact, env, id = 'secret_provisioning') {
-  const stage = start(result, id); let temporaryDirectory;
+async function planSecrets(contract, root, active, redact, env, stage) {
+  if (!active) return { ordering: 'bootstrap_then_secrets_then_deploy', active_deployment: null, latest_version_id: null };
+  let versions;
   try {
-    temporaryDirectory = await mkdtemp(join(os.tmpdir(), 'homeboy-cloudflare-worker-')); await chmod(temporaryDirectory, 0o700);
-    for (const secret of secrets) {
-      const material = join(temporaryDirectory, secret.name); await writeFile(material, secret.value, { mode: 0o600 }); await chmod(material, 0o600);
-      await command(contract.wrangler.binary, ['secret', 'put', secret.name, '--name', contract.target.worker, '--config', resolvePath(root, contract.wrangler.config)], root, redact, env, contract.timeout_ms, await readFile(material));
-    }
-    finish(stage, 'succeeded', { required_secret_names: secrets.map(({ name }) => name), delivery: 'stdin', temporary_material: 'cleaned' });
+    const output = await command(contract.wrangler.binary, ['versions', 'list', '--json', ...wranglerTarget(contract, root)], root, redact, env, contract.timeout_ms);
+    versions = JSON.parse(output.stdout);
   } catch (error) {
-    error.stage ||= id;
-    const rollbackResult = prior?.version_id ? await rollback(contract, root, prior, redact, env) : { status: 'not_available', reason: 'No single prior production version was recorded.' };
-    result.deployments.push({ stage: id, source_revision: contract.repository.revision, prior_deployment: prior, deployed: null, rollback: rollbackResult });
-    finish(stage, 'failed', { code: error.code || 'secret_provisioning_failed', rollback: rollbackResult, remediation: remediation(error.code) });
-    throw error;
+    throw fail(error.code || 'version_lookup_failed', 'Wrangler could not list Worker versions for secret provisioning.', stage);
   }
-  finally { if (temporaryDirectory) await rm(temporaryDirectory, { recursive: true, force: true }); }
+  // Wrangler outputs versions oldest first, sorted by metadata.created_on.
+  const latestVersionId = Array.isArray(versions) ? versions.at(-1)?.id : null;
+  if (typeof latestVersionId !== 'string' || !latestVersionId) throw fail('latest_version_identity_missing', 'Wrangler did not return a latest Worker version ID.', stage);
+  return {
+    ordering: latestVersionId === active.version_id ? 'secrets_then_deploy' : 'deploy_then_secrets',
+    active_deployment: active,
+    latest_version_id: latestVersionId,
+  };
 }
 
-async function deployAndGate(contract, root, prior, id, result, redact, env) {
-  const stage = start(result, id);
+async function provisionSecrets(contract, root, secrets, redact, env) {
+  for (const { name, value } of secrets) {
+    try {
+      await command(contract.wrangler.binary, ['secret', 'put', name, ...wranglerTarget(contract, root)], root, redact, env, contract.timeout_ms, value);
+    } catch (error) {
+      throw fail(error.code || 'secret_provisioning_failed', `Wrangler could not provision secret ${name}.`);
+    }
+  }
+}
+
+async function deployAndGate(contract, root, prior, id, result, redact, env, secrets, plan, secretId = 'secret_provisioning') {
+  const deployFirst = plan?.ordering === 'deploy_then_secrets';
+  const secretEvidence = plan ? { secret_plan: plan, required_secret_names: secrets.map(({ name }) => name), delivery: 'stdin' } : null;
+  let deployStage;
+  let stage;
+  let beforeSecrets = null;
   let deployed = null;
   try {
-    await command(contract.wrangler.binary, ['deploy', '--config', resolvePath(root, contract.wrangler.config), '--name', contract.target.worker], root, redact, env, contract.timeout_ms);
-    deployed = await deployedState(contract, root, redact, env);
-    result.deployments.push({ stage: id, source_revision: contract.repository.revision, prior_deployment: prior, deployed });
+    if (deployFirst) {
+      stage = deployStage = start(result, id);
+      beforeSecrets = await deployWorker(contract, root, redact, env);
+      if (beforeSecrets.version_id === prior.version_id || beforeSecrets.version_id === plan.latest_version_id) {
+        throw fail('new_version_not_active', 'The declared revision did not activate a new Worker version.');
+      }
+    }
+    if (plan) {
+      stage = start(result, secretId);
+      await provisionSecrets(contract, root, secrets, redact, env);
+      if (deployFirst || plan.ordering === 'bootstrap_then_secrets_then_deploy') {
+        const afterSecrets = await deployedState(contract, root, redact, env);
+        if (deployFirst) deployed = afterSecrets;
+        else prior = afterSecrets;
+      }
+      finish(stage, 'succeeded', { ...secretEvidence, ...(deployFirst ? { before_secrets: beforeSecrets, after_secrets: deployed } : {}) });
+    }
+    stage = deployStage || start(result, id);
+    if (!deployFirst) deployed = await deployWorker(contract, root, redact, env);
     const gates = await runGates(contract.gates, id);
-    finish(stage, 'succeeded', { prior_deployment: prior, deployed, gate_ids: contract.gates.map(({ id: gateId }) => gateId), gates });
+    result.deployments.push({ stage: id, source_revision: contract.repository.revision, prior_deployment: prior, deployed });
+    finish(stage, 'succeeded', { prior_deployment: prior, deployed, ...(beforeSecrets ? { before_secrets: beforeSecrets } : {}), gate_ids: contract.gates.map(({ id: gateId }) => gateId), gates });
   } catch (error) {
-    error.stage ||= id;
-    const rollbackResult = prior?.version_id ? await rollback(contract, root, prior, redact, env) : { status: 'not_available', reason: 'No single prior production version was recorded.' };
-    const existing = result.deployments.find((deployment) => deployment.stage === id);
-    if (existing) existing.rollback = rollbackResult;
-    else result.deployments.push({ stage: id, source_revision: contract.repository.revision, prior_deployment: prior, deployed, rollback: rollbackResult });
-    finish(stage, 'failed', { code: error.code || 'deployment_failed', rollback: rollbackResult, ...(error.gates ? { gates: error.gates } : {}) }); throw error;
+    error.stage ||= stage.id;
+    const rollbackResult = await rollback(contract, root, prior, redact, env);
+    result.deployments.push({ stage: stage.id, source_revision: contract.repository.revision, prior_deployment: prior, deployed, ...(beforeSecrets ? { before_secrets: beforeSecrets } : {}), rollback: rollbackResult });
+    if (deployStage && stage !== deployStage) finish(deployStage, 'failed', { code: 'secret_provisioning_failed', before_secrets: beforeSecrets, rollback: rollbackResult });
+    finish(stage, 'failed', { code: error.code || 'deployment_failed', rollback: rollbackResult, ...(stage.id === secretId ? secretEvidence : {}), ...(beforeSecrets ? { before_secrets: beforeSecrets } : {}), ...(error.gates ? { gates: error.gates } : {}) });
+    throw error;
   }
+}
+
+function wranglerTarget(contract, root) {
+  return ['--name', contract.target.worker, '--config', resolvePath(root, contract.wrangler.config)];
+}
+
+async function deployWorker(contract, root, redact, env) {
+  try {
+    await command(contract.wrangler.binary, ['deploy', ...wranglerTarget(contract, root)], root, redact, env, contract.timeout_ms);
+  } catch (error) {
+    throw fail(error.code || 'deployment_failed', 'Wrangler could not deploy the declared revision.');
+  }
+  return deployedState(contract, root, redact, env);
 }
 
 async function deployedState(contract, root, redact, env, allowMissing = false) {
   let output;
-  try { output = await command(contract.wrangler.binary, ['deployments', 'list', '--name', contract.target.worker, '--json'], root, redact, env, contract.timeout_ms); }
-  catch (error) { if (allowMissing && /does not exist|code:\s*10007/.test(error.message)) return null; throw error; }
-  const deployments = JSON.parse(output.stdout); const records = Array.isArray(deployments) ? deployments : deployments.deployments; const current = latestDeployment(records);
+  try { output = await command(contract.wrangler.binary, ['deployments', 'list', '--json', ...wranglerTarget(contract, root)], root, redact, env, contract.timeout_ms); }
+  catch (error) {
+    if (allowMissing && /does not exist|code:\s*10007/.test(error.message)) return null;
+    throw fail(error.code || 'deployment_lookup_failed', 'Wrangler could not list Worker deployments.');
+  }
+  let deployments;
+  try { deployments = JSON.parse(output.stdout); }
+  catch { throw fail('deployment_lookup_failed', 'Wrangler returned invalid deployment JSON.'); }
+  const records = Array.isArray(deployments) ? deployments : deployments?.deployments;
+  const current = latestDeployment(records);
   if (!current?.id) throw fail('deployment_identity_missing', 'Wrangler did not return a current deployment ID.');
   const versions = current.versions || (current.version_id ? [{ version_id: current.version_id, percentage: 100 }] : []);
   const active = versions.filter((version) => Number(version.percentage ?? version.traffic_percentage ?? 0) > 0);
@@ -336,8 +393,8 @@ function latestDeployment(records) {
 }
 
 async function rollback(contract, root, prior, redact, env) {
-  try { await command(contract.wrangler.binary, ['rollback', prior.version_id, '--name', contract.target.worker, '--config', resolvePath(root, contract.wrangler.config), '--yes'], root, redact, env, contract.timeout_ms); return { status: 'succeeded', restored_deployment_id: prior.deployment_id, restored_version_id: prior.version_id }; }
-  catch (error) { return { status: 'failed', restored_version_id: prior.version_id, error: redact(error.message) }; }
+  try { await command(contract.wrangler.binary, ['rollback', prior.version_id, ...wranglerTarget(contract, root), '--yes'], root, redact, env, contract.timeout_ms); return { status: 'succeeded', restored_deployment_id: prior.deployment_id, restored_version_id: prior.version_id }; }
+  catch (error) { return { status: 'failed', restored_version_id: prior.version_id, error: `Wrangler could not roll back the Worker (${error.code || 'rollback_failed'}).` }; }
 }
 
 async function runGates(gates, stage) {
@@ -389,7 +446,7 @@ function collectJsonBindings(value) { if (!value || typeof value !== 'object') r
 function matchToml(raw, key) { return raw.match(new RegExp(`^\\s*${key}\\s*=\\s*["']([^"']+)["']`, 'm'))?.[1]; }
 function authenticatedForAccount(json, accountId) { try { return hasString(JSON.parse(json), accountId); } catch { return false; } }
 function hasString(value, expected) { if (value === expected) return true; return value && typeof value === 'object' && Object.values(value).some((child) => hasString(child, expected)); }
-async function command(executable, args, cwd, redact, env, timeoutMs = 120000, input) { const child = spawn(executable, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] }); if (input) child.stdin.end(input); else child.stdin.end(); let stdout = ''; let stderr = ''; child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8'); child.stdout.on('data', (chunk) => { stdout += chunk; }); child.stderr.on('data', (chunk) => { stderr += chunk; }); let timedOut = false; const timer = setTimeout(() => { timedOut = true; child.kill('SIGTERM'); setTimeout(() => child.kill('SIGKILL'), 1000).unref(); }, timeoutMs); const code = await new Promise((resolveCode, reject) => { child.once('error', reject); child.once('close', resolveCode); }).finally(() => clearTimeout(timer)); if (timedOut) throw fail('command_timed_out', `Command exceeded ${timeoutMs}ms.`); if (code !== 0) throw fail('command_failed', `${executable} ${args.map(redact).join(' ')} failed: ${redact(stderr)}`); return { stdout: redact(stdout), stderr: redact(stderr) }; }
+async function command(executable, args, cwd, redact, env, timeoutMs = 120000, input) { const child = spawn(executable, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] }); let inputError; child.stdin.on('error', (error) => { inputError = error; }); child.stdin.end(input); let stdout = ''; let stderr = ''; child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8'); child.stdout.on('data', (chunk) => { stdout += chunk; }); child.stderr.on('data', (chunk) => { stderr += chunk; }); let timedOut = false; const timer = setTimeout(() => { timedOut = true; child.kill('SIGTERM'); setTimeout(() => child.kill('SIGKILL'), 1000).unref(); }, timeoutMs); const code = await new Promise((resolveCode, reject) => { child.once('error', reject); child.once('close', resolveCode); }).finally(() => clearTimeout(timer)); if (timedOut) throw fail('command_timed_out', `Command exceeded ${timeoutMs}ms.`); if (code !== 0) throw fail('command_failed', `${executable} ${args.map(redact).join(' ')} failed: ${redact(stderr)}`); if (input !== undefined && inputError) throw fail('command_stdin_failed', 'Could not deliver command input.'); return { stdout: redact(stdout), stderr: redact(stderr) }; }
 function start(result, id) { const stage = { id, status: 'running', evidence: null }; result.stages.push(stage); return stage; } function finish(stage, status, evidence) { stage.status = status; stage.evidence = evidence; } function fail(code, message, stage) { const error = new Error(message); error.code = code; error.stage = stage; return error; }
 function remediation(code) { return ({ ambiguous_deployment_versions: ['Use a single-version production deployment or declare a weighted-version selection policy.'], source_not_clean: ['Commit or discard source changes before deployment.'], source_revision_mismatch: ['Check out the declared immutable revision before deployment.'], http_gate_status_failed: ['Correct the deployed route or expected status before retrying the immutable revision.'] }[code] || ['Inspect redacted stage evidence and correct the deployment contract.']); }
 function resolvePath(root, value) { if (!value) throw fail('invalid_contract', 'Required path is missing.'); return isAbsolute(value) ? value : resolve(root, value); } function requiredArgument(name) { const index = process.argv.indexOf(name); if (index < 0 || !process.argv[index + 1]) throw new Error(`${name} is required`); return process.argv[index + 1]; }

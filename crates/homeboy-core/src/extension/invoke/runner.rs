@@ -1150,6 +1150,8 @@ mod tests {
 
     #[test]
     fn writes_lint_failure_sidecar_as_infrastructure_producer() {
+        // Keep a parallel test's temporary runtime root from disappearing mid-write.
+        let _guard = homeboy_core::test_support::home_env_guard();
         let run_dir = RunDir::create().expect("run dir");
         // A malformed findings file left by the failed runner is replaced.
         std::fs::write(

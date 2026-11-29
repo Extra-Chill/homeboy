@@ -222,7 +222,8 @@ pub(crate) fn materialize_lab_at_files_on_runner(
             lab_at_file_materialization_error(
                 runner_id,
                 spec,
-                format!("failed to create remote parent directory: {}", err.message),
+                "failed to create remote parent directory",
+                err,
             )
         })?;
         let upload = if spec.private {
@@ -235,11 +236,7 @@ pub(crate) fn materialize_lab_at_files_on_runner(
             transfer.upload_file(&spec.local_path.display().to_string(), &spec.remote_path)
         };
         upload.map_err(|err| {
-            lab_at_file_materialization_error(
-                runner_id,
-                spec,
-                format!("failed to upload file: {}", err.message),
-            )
+            lab_at_file_materialization_error(runner_id, spec, "failed to upload file", err)
         })?;
     }
 
@@ -266,16 +263,17 @@ pub(crate) fn lab_artifact_directory_error(runner_id: &str, parent: &str, err: E
     )
 }
 
-pub(crate) fn lab_at_file_materialization_error(
+fn lab_at_file_materialization_error(
     runner_id: &str,
     spec: &LabAtFileSpec,
-    reason: String,
+    operation: &str,
+    source: Error,
 ) -> Error {
-    Error::validation_invalid_argument(
+    let mut error = Error::validation_invalid_argument(
         "at_file",
         format!(
-            "Lab offload cannot materialize @file argument `{}` on runner `{}`: {}",
-            spec.original_spec, runner_id, reason
+            "Lab offload cannot materialize @file argument `{}` on runner `{runner_id}`: {operation}: {}",
+            spec.original_spec, source.message
         ),
         Some(spec.local_path.display().to_string()),
         Some(vec![
@@ -283,7 +281,14 @@ pub(crate) fn lab_at_file_materialization_error(
             format!("Runner-side file: {}", spec.remote_path),
             "Ensure the selected runner is reachable and its workspace root is writable, then retry Lab offload.".to_string(),
         ]),
-    )
+    );
+    if source.code == homeboy_core::error::ErrorCode::RunnerLabTransportFailure {
+        error.details["source_error"] = serde_json::json!({
+            "code": source.code.as_str(),
+            "details": source.details,
+        });
+    }
+    error
 }
 
 pub(crate) fn preflight_lab_offload_remote_dispatch_paths(
@@ -339,7 +344,6 @@ pub(crate) struct LabDispatchExecutionContext<'a> {
     pub(crate) workspace_mapping_metadata: serde_json::Value,
     pub(crate) materialized_workspace: Option<MaterializedWorkspace>,
     pub(crate) remote_output_file: Option<String>,
-    pub(crate) host_telemetry: Option<LabHostTelemetryCapture>,
     pub(crate) admission: Option<DaemonAdmissionReservation>,
     pub(crate) plan: HomeboyPlan,
     pub(crate) messages: Vec<String>,
@@ -575,6 +579,9 @@ pub(crate) fn exec_lab_context(
         )?;
     }
 
+    context.lab_metadata["controller_setup_ms"] =
+        serde_json::json!(context.observation.setup_elapsed_ms());
+    env.extend(crate::lab_env::build_lab_offload_env(&context.lab_metadata));
     let remote_exec_started = std::time::Instant::now();
     let exec_result = exec_with_status_snapshot(
         runner_id,
@@ -887,13 +894,6 @@ pub(crate) fn exec_lab_context(
         "stage.lab.artifact_import",
         artifact_import_started.elapsed(),
     );
-    if let Some(host_telemetry) = context.host_telemetry {
-        let host_telemetry = host_telemetry.finish();
-        eprintln!(
-            "Lab offload host telemetry: {}",
-            host_telemetry.to_metadata()
-        );
-    }
     ensure_lab_offload_streams_not_truncated(
         &exec_output,
         lab_offload_structured_result_available(&exec_output, output_file_content.as_deref()),
@@ -1512,11 +1512,6 @@ pub(crate) fn run_lab_offload_inner(
         .map(std::path::Path::to_path_buf)
         .or(rig_materialization::lab_offload_rig_component_checkout_root(request.normalized_args)?)
         .unwrap_or(lab_offload_source_path(request.normalized_args)?);
-    // Begin best-effort host-level telemetry capture around the offloaded run
-    // boundary (#3258). The opening snapshot of the controller host + watched
-    // source/artifact dir is taken now; the closing snapshot and before/after
-    // delta are produced after the run completes. Capture never fails the run.
-    let host_telemetry = LabHostTelemetryCapture::start(&source_path);
     if let Some(terminal) = terminal_lab_run_evidence(request.normalized_args, &source_path) {
         plan = with_step(
             plan,
@@ -1990,20 +1985,25 @@ pub(crate) fn run_lab_offload_inner(
         cleanup_policy,
     );
 
-    let runtime = materialize_lab_runtime(
-        &runner,
-        &homeboy_path,
-        &remote_cwd,
-        &changed_since_preflight.args,
-        &synced.local_path,
-        &source_snapshot,
-        &synced.snapshot_identity,
-        &runner_required_extensions,
-        plan,
-        remapped_args,
-        command,
-        remote_command,
-        || Ok(()),
+    let runtime = homeboy_engine_primitives::phase_timing::PhaseTimer::current().time(
+        "stage.lab.runtime_materialization",
+        || {
+            materialize_lab_runtime(
+                &runner,
+                &homeboy_path,
+                &remote_cwd,
+                &changed_since_preflight.args,
+                &synced.local_path,
+                &source_snapshot,
+                &synced.snapshot_identity,
+                &runner_required_extensions,
+                plan,
+                remapped_args,
+                command,
+                remote_command,
+                || Ok(()),
+            )
+        },
     )?;
     plan = runtime.plan;
     let synced_rigs = runtime.synced_rigs;
@@ -2239,7 +2239,6 @@ pub(crate) fn run_lab_offload_inner(
         "status": synced.workspace_cleanliness,
         "allow_dirty_lab_workspace": request.allow_dirty_lab_workspace,
     });
-    lab_metadata["lab_host_telemetry"] = host_telemetry.before_metadata();
     let secret_env_delta = secret_env_handoff
         .env_delta
         .iter()
@@ -2386,7 +2385,6 @@ pub(crate) fn run_lab_offload_inner(
         workspace_mapping_metadata,
         materialized_workspace: Some(materialized_workspace),
         remote_output_file,
-        host_telemetry: Some(host_telemetry),
         admission: Some(admission),
         plan,
         messages,
@@ -2872,7 +2870,6 @@ mod tests {
             workspace_mapping_metadata: serde_json::json!({}),
             materialized_workspace: None,
             remote_output_file: None,
-            host_telemetry: None,
             admission: None,
             plan: base_lab_plan(None),
             messages: Vec::new(),

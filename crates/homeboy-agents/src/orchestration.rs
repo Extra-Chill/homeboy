@@ -4759,8 +4759,12 @@ fn phase(record: &AgentTaskRunRecord) -> Option<String> {
         RunExecutionState::Failed | RunExecutionState::PartialFailure
     ) {
         return Some(
-            if record.metadata["pre_execution_failure"].is_object() {
+            if record.metadata["pre_execution_failure"].is_object()
+                && !record.has_cook_agent_progress()
+            {
                 "pre_execution_failure"
+            } else if crate::agent_task_lifecycle::CookRunState::of(record).recoverable {
+                "candidate_recoverable"
             } else {
                 "failed"
             }
@@ -4969,11 +4973,10 @@ fn blocker(
             }
         }
     }
-    if record.state().is_terminal()
-        && record.metadata["detached_cook_handoff"]["admission_state"] == "failed"
-    {
-        if let Some(reason) = record.metadata["detached_cook_handoff"]["reason"]
-            .as_str()
+    if record.state().is_terminal() {
+        if let Some(reason) = record
+            .detached_admission()
+            .and_then(crate::agent_task_lifecycle::DetachedAdmission::reason)
             .filter(|reason| !reason.trim().is_empty())
         {
             return Some(ControlPlaneBlocker {
@@ -5009,8 +5012,13 @@ fn blocker(
     if let Some(blocker) = delivery.and_then(|delivery| delivery.blocker.as_ref()) {
         return Some(delivery_blocker(blocker));
     }
-    // Diagnose prefers the durable pre-execution cause over controller history.
-    if let Some(failure) = record.metadata.get("pre_execution_failure") {
+    // Retain the original failure message even when agent evidence disproves
+    // a legacy pre-execution classification.
+    if let Some(failure) = record
+        .metadata
+        .get("transport_follow_up_failure")
+        .or_else(|| record.metadata.get("pre_execution_failure"))
+    {
         if let Some(message) = failure["message"]
             .as_str()
             .filter(|message| !message.trim().is_empty())
@@ -6922,15 +6930,13 @@ mod tests {
         record
     }
 
-    /// #16058: a gate a live driver is still running is verifying, not
-    /// recoverable.
     #[test]
-    fn live_gate_driver_projects_a_verifying_cook_with_no_recovery() {
+    fn gate_verification_projects_running_only_while_the_driver_is_held() {
         let temp = tempfile::tempdir().unwrap();
         let store =
             crate::agent_task_service::CookRecipeStore::from_data_root(temp.path().to_path_buf());
         let record = live_gate_driver_candidate();
-        let _driver = store
+        let driver = store
             .try_acquire_cook_driver(AGENT_TASK_COOK)
             .unwrap()
             .expect("driver lock");
@@ -6953,11 +6959,19 @@ mod tests {
             Some(super::LIVE_GATE_VERIFYING_PHASE)
         );
         assert!(projected.recovery.is_none());
-        // The durable latch is untouched.
+        // Releasing the driver exposes the same durable recovery latch again.
+        drop(driver);
+        let mut resource = super::project_summary_fields(&record, None, None).unwrap();
+        super::project_live_gate_verification_in(&mut resource, &record, &store);
+        assert_eq!(resource.state, ControlPlaneState::CandidateRecoverable);
+        assert_ne!(
+            resource.phase.as_deref(),
+            Some(super::LIVE_GATE_VERIFYING_PHASE)
+        );
         assert_eq!(record.state(), RunExecutionState::CandidateRecoverable);
     }
 
-    /// #19108: a Cook attempt whose gates a live owner is still running
+    /// A Cook attempt whose gates a live owner is still running
     /// projects as verifying with its gate progress, not as a finished
     /// recoverable candidate, whoever holds the Cook driver.
     #[test]
@@ -6995,25 +7009,6 @@ mod tests {
         record.metadata["promotion_progress"]["owner_pid"] = json!(99_999_999u32);
         let projected = project_record(&record, None, None).expect("project run");
         assert_eq!(projected.state, ControlPlaneState::CandidateRecoverable);
-    }
-
-    #[test]
-    fn live_gate_driver_absent_keeps_the_candidate_recoverable() {
-        let temp = tempfile::tempdir().unwrap();
-        let store =
-            crate::agent_task_service::CookRecipeStore::from_data_root(temp.path().to_path_buf());
-        let record = live_gate_driver_candidate();
-        assert_eq!(
-            project_record(&record, None, None).unwrap().state,
-            ControlPlaneState::CandidateRecoverable
-        );
-        let mut resource = super::project_summary_fields(&record, None, None).unwrap();
-        super::project_live_gate_verification_in(&mut resource, &record, &store);
-        assert_eq!(resource.state, ControlPlaneState::CandidateRecoverable);
-        assert_ne!(
-            resource.phase.as_deref(),
-            Some(super::LIVE_GATE_VERIFYING_PHASE)
-        );
     }
 
     /// Status projection names the model the provider actually dispatched
@@ -7242,7 +7237,9 @@ mod tests {
 
     #[test]
     fn terminal_staging_failure_overrides_in_flight_progress() {
-        let mut record = record(AGENT_TASK_RUN);
+        let mut record =
+            AgentTaskRunRecord::new_queued(AGENT_TASK_RUN, "plan", "/plan", "2026-01-01T00:00:00Z");
+        let mut active = record.clone();
         record.set_state_for_test(RunExecutionState::Failed);
         record.metadata["phase"] = json!("in_flight");
         record.metadata["cook_progress"] = json!({"phase": "in_flight"});
@@ -7259,7 +7256,6 @@ mod tests {
         assert_eq!(blocker.code.as_deref(), Some("checkpoint.stage_intent"));
         assert_eq!(blocker.message, "checkpoint.stage_intent failed closed");
 
-        let mut active = self::record(AGENT_TASK_RUN);
         active.set_state_for_test(RunExecutionState::Running);
         active.metadata["cook_progress"] = json!({"phase": "in_flight"});
         let resource = project_record(&active, None, None).expect("project staging attempt");
@@ -10203,9 +10199,7 @@ mod tests {
         record.set_state_for_test(RunExecutionState::Queued);
         let metadata = record.metadata.as_object_mut().unwrap();
         metadata.remove("cook_controller_failure");
-        metadata.extend(crate::agent_task_lifecycle::execution_step_owner_fixture(
-            "cook",
-        ));
+        crate::agent_task_lifecycle::record_execution_step_fixture(&mut record, "cook");
         record.metadata["unmaterialized_cook_admission"] = json!({
             "state": "blocked_runner_unavailable",
             "reason": "daemon_freshness_unavailable",
@@ -10539,9 +10533,7 @@ mod tests {
     fn execution_step_owner_does_not_override_the_cook_classifier() {
         let mut record = record(AGENT_TASK_RUN);
         record.set_state_for_test(RunExecutionState::Succeeded);
-        record.metadata.as_object_mut().unwrap().extend(
-            crate::agent_task_lifecycle::execution_step_owner_fixture("cook"),
-        );
+        crate::agent_task_lifecycle::record_execution_step_fixture(&mut record, "cook");
 
         let resource = project_record(&record, None, None).expect("project active supervisor");
         // A provider-succeeded Cook without verified, finalized evidence is a
@@ -10556,18 +10548,14 @@ mod tests {
     fn admission_pending_execution_step_projects_admission_not_promotion_gates() {
         let mut queued = record(AGENT_TASK_RUN);
         queued.set_state_for_test(RunExecutionState::Queued);
-        queued.metadata.as_object_mut().unwrap().extend(
-            crate::agent_task_lifecycle::execution_step_owner_fixture("cook"),
-        );
+        crate::agent_task_lifecycle::record_execution_step_fixture(&mut queued, "cook");
         let resource = project_record(&queued, None, None).expect("project queued step");
         assert_ne!(resource.state, ControlPlaneState::Succeeded);
         assert_eq!(resource.phase.as_deref(), Some("admission"));
 
         let mut parked = record(AGENT_TASK_RUN);
         parked.set_state_for_test(RunExecutionState::Running);
-        parked.metadata.as_object_mut().unwrap().extend(
-            crate::agent_task_lifecycle::execution_step_owner_fixture("cook"),
-        );
+        crate::agent_task_lifecycle::record_execution_step_fixture(&mut parked, "cook");
         parked.metadata["execution_scheduling"]["admission_wait"] = json!({
             "status": "pending_resource_admission", "reason": "pressure",
         });

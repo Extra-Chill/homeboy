@@ -14,9 +14,9 @@
 //!
 //! Non-terminal writes are fenced the same way. A caller-held snapshot is
 //! committed only as [`AgentTaskTransition::Annotate`], which may not change
-//! the run state, the Lab handoff or workspace ownership; those move only
-//! through a typed [`AgentTaskTransition::Advance`], which validates the
-//! state it leaves against the stored record.
+//! the run state, Lab handoff, execution custody or workspace ownership.
+//! A typed [`AgentTaskTransition::Advance`] validates those changes against
+//! the stored record.
 //! `mutate_record` re-reads under the config lock and commits at the revision
 //! it read, so no production writer can commit a stale snapshot.
 //!
@@ -33,6 +33,11 @@ use homeboy_lifecycle_contract::RunExecutionState;
 /// the expected revision, never to a caller-held snapshot of unknown age.
 #[derive(Debug, Clone)]
 pub enum AgentTaskTransition {
+    /// Terminalize a detached admission with its typed outcome.
+    EndDetachedHandoff {
+        handoff: super::DetachedHandoff,
+        metadata: serde_json::Map<String, Value>,
+    },
     /// Terminalize the run. `metadata` entries replace the same top-level
     /// metadata keys (a `null` value removes the key); every other field of
     /// the stored record is preserved.
@@ -81,11 +86,15 @@ pub enum AgentTaskAdvance {
     /// Create the run from a plan submission, or replace its plan-derived
     /// fields on re-submission.
     Submit,
+    /// Advance a detached admission or reclaim a failed launch.
+    DetachedHandoff,
     /// A consumer claimed the run: `Queued` -> `Running`, or a new owner
     /// reclaimed a running run whose owner is gone.
     Start,
     /// Return a live run to the queue before provider work begins.
     Requeue,
+    /// Register a Cook attempt, inheriting its parent's supervisor reference.
+    InheritExecutionSupervisor,
     /// Publish or refresh the controller's pending Lab handoff.
     PendLabHandoff,
     /// Bind the runner daemon's accepted job, moving the run to `Running`.
@@ -100,8 +109,10 @@ impl AgentTaskAdvance {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Submit => "submit",
+            Self::DetachedHandoff => "detached_handoff",
             Self::Start => "start",
             Self::Requeue => "requeue",
+            Self::InheritExecutionSupervisor => "inherit_execution_supervisor",
             Self::PendLabHandoff => "pend_lab_handoff",
             Self::BindLabHandoff => "bind_lab_handoff",
             Self::ReleaseLabHandoff => "release_lab_handoff",
@@ -117,14 +128,44 @@ impl AgentTaskAdvance {
     ) -> Option<&'static str> {
         let handoff_state =
             |record: &AgentTaskRunRecord| record.lab_handoff.as_ref().map(|h| h.state);
+        if stored.execution_step_process() != prepared.execution_step_process()
+            && !matches!(self, Self::Submit | Self::Start | Self::Requeue)
+        {
+            return Some("this transition cannot change the execution-step process");
+        }
+        if stored.execution_supervisor() != prepared.execution_supervisor()
+            && !matches!(self, Self::Submit | Self::InheritExecutionSupervisor)
+        {
+            return Some("this transition cannot change the execution supervisor");
+        }
+        if prepared.detached_handoff() != stored.detached_handoff() && self != Self::DetachedHandoff
+        {
+            return Some("this transition cannot change detached admission");
+        }
         match self {
             Self::Submit => None,
+            Self::DetachedHandoff => (stored.detached_handoff().is_none()
+                || prepared.detached_handoff().is_none()
+                || (prepared.state() != stored.state()
+                    && !(matches!(stored.detached_admission(), Some(super::DetachedAdmission::Failed { .. }))
+                        && stored.state() == RunExecutionState::Failed
+                        && prepared.state() == RunExecutionState::Queued)))
+                .then_some("detached admission must advance an existing handoff or reclaim a failed launch"),
             Self::Start => (stored.state().is_terminal()
                 || prepared.state() != RunExecutionState::Running)
                 .then_some("start must move a live run to running"),
             Self::Requeue => (stored.state().is_terminal()
                 || prepared.state() != RunExecutionState::Queued)
                 .then_some("requeue must return a live run to the queue"),
+            Self::InheritExecutionSupervisor => (prepared.state() != stored.state()
+                || stored.execution_supervisor().is_some()
+                || !matches!(
+                    prepared.execution_supervisor(),
+                    Some(ExecutionSupervisor::Inherited { .. })
+                ))
+            .then_some(
+                "an inherited supervisor can only fill an empty binding without changing run state",
+            ),
             Self::PendLabHandoff => (stored.state().is_terminal()
                 || prepared.state() != stored.state()
                 || accepted(stored).is_some()
@@ -185,6 +226,10 @@ pub(super) fn ownership_change(
         Some("the run state")
     } else if prepared.lab_handoff != stored.lab_handoff {
         Some("the Lab handoff")
+    } else if prepared.detached_handoff() != stored.detached_handoff() {
+        Some("detached admission")
+    } else if prepared.execution_custody() != stored.execution_custody() {
+        Some("execution custody")
     } else if prepared.workspace_identity != stored.workspace_identity
         || prepared.workspace_claim != stored.workspace_claim
         || lease_owner(prepared) != lease_owner(stored)
@@ -198,7 +243,7 @@ pub(super) fn ownership_change(
 impl AgentTaskTransition {
     pub(crate) fn name(&self) -> &'static str {
         match self {
-            Self::Terminate { .. } => "terminate",
+            Self::Terminate { .. } | Self::EndDetachedHandoff { .. } => "terminate",
             Self::ProjectAggregate { .. } => "project_aggregate",
             Self::CommitRecord { .. } => "commit_record",
             Self::Annotate { .. } => "annotate",
@@ -218,6 +263,10 @@ impl AgentTaskTransition {
     pub fn target_state(&self) -> RunExecutionState {
         match self {
             Self::Terminate { outcome, .. } => *outcome,
+            Self::EndDetachedHandoff { handoff, .. } => match handoff.admission {
+                super::DetachedAdmission::Materialized => RunExecutionState::Succeeded,
+                _ => RunExecutionState::Failed,
+            },
             Self::ProjectAggregate { prepared, .. }
             | Self::CommitRecord { prepared }
             | Self::Annotate { prepared }
@@ -233,6 +282,38 @@ impl AgentTaskTransition {
         stored_aggregate: Option<AgentTaskAggregate>,
     ) -> Result<(AgentTaskRunRecord, Option<AgentTaskAggregate>)> {
         match self {
+            Self::EndDetachedHandoff { handoff, metadata } => {
+                let outcome = match handoff.admission {
+                    super::DetachedAdmission::Materialized => RunExecutionState::Succeeded,
+                    super::DetachedAdmission::Failed { .. } => RunExecutionState::Failed,
+                    _ => {
+                        return Err(illegal_transition(
+                            &stored,
+                            stored.state(),
+                            "terminate",
+                            "expected a terminal detached admission",
+                        ))
+                    }
+                };
+                if stored.detached_handoff().is_none()
+                    || (stored.state().is_terminal()
+                        && !(outcome == RunExecutionState::Failed
+                            && stored.state() != RunExecutionState::Cancelled
+                            && stored.detached_admission()
+                                == Some(&super::DetachedAdmission::Materialized)))
+                {
+                    return Err(illegal_transition(
+                        &stored,
+                        outcome,
+                        "terminate",
+                        "expected a live detached admission",
+                    ));
+                }
+                let (mut record, aggregate) =
+                    Self::Terminate { outcome, metadata }.apply(stored, stored_aggregate)?;
+                record.set_detached_handoff(Some(handoff));
+                Ok((record, aggregate))
+            }
             Self::Terminate { outcome, metadata } => {
                 if !outcome.is_terminal() || outcome == RunExecutionState::Unknown {
                     return Err(illegal_transition(
@@ -265,8 +346,11 @@ impl AgentTaskTransition {
                     "project_aggregate",
                     "an aggregate projection",
                 )?;
+                let mut record = *prepared;
+                record.preserve_execution_custody_from(Some(&stored));
+                record.set_detached_handoff(stored.detached_handoff().cloned());
                 Ok((
-                    keep_committed_cancellation(&stored, *prepared),
+                    keep_committed_cancellation(&stored, record),
                     Some(*aggregate),
                 ))
             }
@@ -277,8 +361,11 @@ impl AgentTaskTransition {
                     "commit_record",
                     "a terminal record commit",
                 )?;
+                let mut record = *prepared;
+                record.preserve_execution_custody_from(Some(&stored));
+                record.set_detached_handoff(stored.detached_handoff().cloned());
                 Ok((
-                    keep_committed_cancellation(&stored, *prepared),
+                    keep_committed_cancellation(&stored, record),
                     stored_aggregate,
                 ))
             }
@@ -581,9 +668,9 @@ pub(crate) fn reset_for_requeue(record: &mut AgentTaskRunRecord) {
     for task in &mut record.tasks {
         task.write_state(ControlPlaneState::Queued, AUTHORITY);
     }
+    record.clear_execution_step_process();
     let metadata = record.ensure_metadata_object();
     for key in [
-        "execution_step_owner",
         "runner_pid",
         "runner_process_start_identity",
         "runner_started_at",

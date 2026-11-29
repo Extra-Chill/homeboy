@@ -1,5 +1,8 @@
 'use strict';
 
+/**
+ * External dependencies
+ */
 const assert = require('node:assert/strict');
 
 const fuzzReadinessLevels = new Set(['declared', 'executable', 'proven']);

@@ -270,12 +270,12 @@ impl ReviewArgs {
                     || self.baseline_args.baseline
                     || self.baseline_args.ignore_baseline
                     || self.baseline_args.ratchet
-                    || !self.extension_override.extensions.is_empty()
                 {
                     return Err(unsupported_nested_option(
-                        "--changed-only, --summary, baseline options, or --extension",
+                        "--changed-only, --summary, or baseline options",
                     ));
                 }
+                merge_extension_ids(&mut self.extension_override, &mut args.extension_override);
                 args.target_id = merge_option(
                     "component",
                     self.comp.component.take(),
@@ -320,6 +320,7 @@ impl ReviewArgs {
             Some(ReviewCommand::Ai(args)) => &args.extension_override.extensions,
             Some(ReviewCommand::Lint(args)) => &args.extension_override.extensions,
             Some(ReviewCommand::Test(args)) => &args.extension_override.extensions,
+            Some(ReviewCommand::Build(args)) => &args.extension_override.extensions,
             _ => &self.extension_override.extensions,
         }
     }
@@ -373,6 +374,11 @@ impl ReviewArgs {
             Some(LabCommandContract::local_only(
                 REVIEW_LAB_LABEL,
                 REVIEW_SCOPED_LAB_UNSUPPORTED_REASON,
+            ))
+        } else if self.baseline_args.ratchet {
+            Some(LabCommandContract::local_only(
+                REVIEW_LAB_LABEL,
+                "review ratchets write source-owned baseline state on the controller",
             ))
         } else {
             Some(LabCommandContract::portable(REVIEW_LAB_LABEL, None, true, &[]).release_gate())
@@ -988,8 +994,8 @@ pub(crate) fn run_umbrella(args: ReviewArgs) -> CmdResult<ReviewCommandOutput> {
             })
             .unwrap_or_default();
         let extension_id = ci_profile::select_extension_id(&extension_ids)?;
-        let output = ci_profile::run_for_extension(
-            &ctx.source_path,
+        let output = ci::run_local_selection(
+            &ctx,
             &extension_id,
             CiRunSelection::Profile(profile.clone()),
         )?;
@@ -2016,28 +2022,32 @@ mod tests {
     }
 
     #[test]
+    fn review_action_projection_routes_extension_override_to_build() {
+        let review = projected_review(&[
+            "homeboy",
+            "review",
+            "--extension",
+            "fixture",
+            "build",
+            "fixture",
+        ]);
+        let Some(ReviewCommand::Build(args)) = review.command else {
+            panic!("expected build action");
+        };
+        assert_eq!(args.extension_override.extensions, ["fixture"]);
+    }
+
+    #[test]
     fn review_action_projection_rejects_options_not_shared_by_the_action() {
-        for argv in [
-            ["homeboy", "review", "--summary", "build", "fixture"].as_slice(),
-            [
-                "homeboy",
-                "review",
-                "--extension",
-                "fixture",
-                "build",
-                "fixture",
-            ]
-            .as_slice(),
-        ] {
-            let mut cli = Cli::try_parse_from(argv).expect("command parses before projection");
-            let Commands::Review(review) = &mut cli.command else {
-                panic!("expected review command");
-            };
-            let error = review
-                .project_effective_child_args()
-                .expect_err("unsupported child option must fail before routing");
-            assert!(error.message.contains("not supported"), "{error}");
-        }
+        let mut cli = Cli::try_parse_from(["homeboy", "review", "--summary", "build", "fixture"])
+            .expect("command parses before projection");
+        let Commands::Review(review) = &mut cli.command else {
+            panic!("expected review command");
+        };
+        let error = review
+            .project_effective_child_args()
+            .expect_err("unsupported child option must fail before routing");
+        assert!(error.message.contains("not supported"), "{error}");
 
         assert!(
             Cli::try_parse_from(["homeboy", "review", "test", "fixture", "--changed-only"])

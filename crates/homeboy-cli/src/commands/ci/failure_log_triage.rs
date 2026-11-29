@@ -4,6 +4,9 @@
 //! metadata instead of raw Actions logs. Callers can render the `human_summary`
 //! field for operators while still keeping the machine-readable fields.
 
+mod reconciliation;
+
+use reconciliation::ReconciliationFailure;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::time::Instant;
@@ -105,6 +108,8 @@ mod types {
         pub html_url: Option<String>,
         pub failed_steps: Vec<String>,
         pub snippets: Vec<CiLogSnippet>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub reconciliation: Option<ReconciliationFailure>,
         pub suspected_category: CiFailureCategory,
         pub touched_files: Vec<String>,
         pub next_action_hint: String,
@@ -221,8 +226,30 @@ mod engine {
                         .collect::<Vec<_>>()
                         .join("\n")
                 );
-                let category = classify_failure(&evidence);
+                let reconciliation = job
+                    .steps
+                    .iter()
+                    .any(|step| {
+                        matches!(
+                            step.name.as_str(),
+                            "Report failed reconciliation" | "Report failed sharded reconciliation"
+                        ) && step.conclusion.as_deref() == Some("success")
+                    })
+                    .then(|| ReconciliationFailure::from_log(&log_text))
+                    .flatten();
+                let category = if reconciliation
+                    .as_ref()
+                    .is_some_and(|report| report.status == "timeout")
+                {
+                    CiFailureCategory::InfraTimeout
+                } else {
+                    classify_failure(&evidence)
+                };
                 let touched_files = detect_touched_files(&evidence);
+                let next_action_hint = reconciliation.as_ref().map_or_else(
+                    || next_action_hint(category),
+                    |report| report.retry_hint().to_string(),
+                );
                 job_summaries.push(CiFailedJobSummary {
                     job_id: job.id,
                     name: job.name,
@@ -233,7 +260,8 @@ mod engine {
                     snippets,
                     suspected_category: category,
                     touched_files,
-                    next_action_hint: next_action_hint(category),
+                    next_action_hint,
+                    reconciliation,
                 });
             }
 
@@ -905,8 +933,25 @@ mod engine {
                     "  - job {}: {:?}; {}",
                     job.name, job.suspected_category, steps
                 ));
-                for snippet in job.snippets.iter().take(2) {
-                    lines.push(format!("    line {}: {}", snippet.line, snippet.text));
+                if let Some(report) = &job.reconciliation {
+                    lines.push(format!(
+                        "    {}: {} in {}",
+                        report.command, report.status, report.phase
+                    ));
+                    if report.verdict != report.status {
+                        lines.push(format!("    Final verdict: {}", report.verdict));
+                    }
+                    if let Some(budget) = report.budget_seconds {
+                        lines.push(format!("    Timeout budget: {budget}s"));
+                    }
+                    if !report.artifact.is_empty() {
+                        lines.push(format!("    Retained artifact: {}", report.artifact));
+                    }
+                    lines.push(format!("    Next action: {}", job.next_action_hint));
+                } else {
+                    for snippet in job.snippets.iter().take(2) {
+                        lines.push(format!("    line {}: {}", snippet.line, snippet.text));
+                    }
                 }
             }
         }

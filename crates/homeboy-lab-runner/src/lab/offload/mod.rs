@@ -26,7 +26,6 @@ pub(crate) mod metadata;
 mod observation;
 mod path_materialization;
 mod resident;
-mod telemetry;
 mod types;
 pub(crate) mod workspace_stage;
 
@@ -153,5 +152,4 @@ pub(crate) use metadata::*;
 pub(crate) use observation::*;
 pub(crate) use path_materialization::*;
 pub(crate) use resident::*;
-pub(crate) use telemetry::*;
 pub(crate) use workspace_stage::*;

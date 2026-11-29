@@ -829,7 +829,10 @@ pub fn latest_release_tag_for_repo(
 
 /// Prefer this component's release namespace in a shared repository. GitHub's
 /// releases list is newest-first; paginate so busy siblings cannot hide it.
-/// Root-repository components retain the legacy latest-release fallback.
+/// When the list is readable but has no matching scoped tag, root-repository
+/// components retain the legacy latest-release fallback. Unlike `/latest`,
+/// the list can return an empty array, so a list 404 is an access failure,
+/// not evidence that the repository has no releases.
 pub fn latest_release_tag_for_component(
     github: &GitHubRepo,
     github_config: &GithubConfig,
@@ -845,7 +848,11 @@ pub fn latest_release_tag_for_component(
             token.as_deref(),
             github_command_env(github, github_config),
         )? {
-            FetchOutcome::NotFound => break,
+            FetchOutcome::NotFound => {
+                return Err(Error::internal_io("HTTP 404", Some(url)).with_hint(
+                    "Check that the repository still exists at this URL. For a private repository, use a GitHub token with Contents: read access to that repository.",
+                ));
+            }
             FetchOutcome::Found(bytes) => bytes,
         };
         let releases: Vec<Value> = serde_json::from_slice(&bytes).map_err(|error| {

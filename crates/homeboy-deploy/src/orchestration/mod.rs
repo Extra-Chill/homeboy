@@ -20,6 +20,7 @@ use super::orchestration_tag_checkout::{
     checkout_resolved_deploy_tags, partition_shared_root_conflicts, resolve_deploy_tags,
     restore_branches,
 };
+use super::ownership;
 use super::path_roots::{project_with_detected_path_roots, resolve_effective_remote_path};
 use super::phase_clock;
 use super::planning::{
@@ -120,7 +121,10 @@ pub(super) fn prepare_components(
     if !config.check && config.has_requested_refs() {
         let snapshot = homeboy_core::project::StandaloneComponentConfigSnapshot::load();
         for attachment in &project.components {
-            if !config.component_ids.is_empty() && !config.component_ids.contains(&attachment.id) {
+            if project.remote_path_owner(&attachment.id) != attachment.id
+                || (!config.component_ids.is_empty()
+                    && !config.component_ids.contains(&attachment.id))
+            {
                 continue;
             }
             let component = super::planning::resolve_project_component(
@@ -143,12 +147,22 @@ pub(super) fn prepare_components(
             }
         }
     }
-    let loaded = load_project_components_with_projection(
+    let mut loaded = load_project_components_with_projection(
         project,
         &config.component_ids,
         config.check || config.outdated,
         config.prepared_projection.as_ref(),
     )?;
+    let project = project_with_detected_path_roots(
+        project,
+        &loaded.path_claimants,
+        base_path,
+        &ctx.client,
+        "deploy",
+    );
+    let conflicts =
+        ownership::validate_selection(&project, base_path, &mut effective_config, &mut loaded)?;
+    let config = &effective_config;
     validate_preflighted_component_identities(&loaded.deployable, config)?;
     validate_supported_build_configs(&loaded.deployable)?;
 
@@ -156,10 +170,13 @@ pub(super) fn prepare_components(
     // (not hard-failed) so the read-only diff still reports everything else.
     // If nothing is deployable but components were extension-skipped, surface those
     // as skipped check results instead of erroring with "no deployable components".
-    if config.check && loaded.deployable.is_empty() && !loaded.extension_skipped.is_empty() {
-        let results = extension_skipped_results(&loaded.extension_skipped, project, base_path);
+    if config.check
+        && loaded.deployable.is_empty()
+        && (!loaded.extension_skipped.is_empty() || !conflicts.is_empty())
+    {
+        let results = extension_skipped_results(&loaded.extension_skipped, &project, base_path);
         let skipped = results.len() as u32;
-        return Ok(PreparedDeployment::Complete(DeployOrchestrationResult {
+        let mut result = DeployOrchestrationResult {
             results,
             summary: DeploySummary {
                 total: skipped,
@@ -168,7 +185,9 @@ pub(super) fn prepare_components(
                 skipped,
             },
             deploy_run_id: None,
-        }));
+        };
+        ownership::append_conflicts(&mut result, conflicts);
+        return Ok(PreparedDeployment::Complete(result));
     }
 
     // `--outdated` compares each resolvable component's local vs. remote
@@ -225,14 +244,6 @@ pub(super) fn prepare_components(
             ]),
         ));
     }
-
-    let project = project_with_detected_path_roots(
-        project,
-        &loaded.deployable,
-        base_path,
-        &ctx.client,
-        "deploy",
-    );
 
     // Exact-ref selection must inspect the requested tree, not the caller's
     // checkout. Defer outdated filtering until its payloads have been built.
@@ -322,8 +333,8 @@ pub(super) fn prepare_components(
             &mut artifacts.release_artifacts,
         )?;
 
-    // Resolve first, then materialize immutable detached worktrees for real deploys.
-    // Dry-run resolves in `run_dry_run_mode` and never creates a worktree.
+    // Materialize exact source for real deploys and outdated previews, which
+    // both need the package for content comparison.
     // A clean checkout already at the resolved commit builds in place; every
     // other (repository, commit) pair is materialized once as a full tree.
     // Shared materialization time is attributed to every component it served.
@@ -354,6 +365,19 @@ pub(super) fn prepare_components(
         .iter()
         .map(|checkout| (checkout.component.id.clone(), checkout.identity.clone()))
         .collect();
+    if !exact_ref_checkouts.is_empty() {
+        let materialized: Vec<_> = exact_ref_checkouts
+            .iter()
+            .map(|checkout| checkout.component.clone())
+            .collect();
+        ownership::validate_materialized_paths(
+            &project,
+            base_path,
+            config,
+            &loaded.path_claimants,
+            &materialized,
+        )?;
+    }
     for checkout in &exact_ref_checkouts {
         if checkout
             .component
@@ -429,7 +453,7 @@ pub(super) fn prepare_components(
         warn_non_default_branch(&local_build_components, config)?;
     }
 
-    // Check and dry-run modes return early without building or deploying
+    // Check and plan-only dry runs return early without building or deploying.
     if config.check {
         let mut result = run_check_mode(CheckModeInput {
             data_root,
@@ -445,6 +469,7 @@ pub(super) fn prepare_components(
             unavailable_canonical_packages: &unavailable_canonical_packages,
         });
         attach_version_sources(&mut result, &components);
+        ownership::append_conflicts(&mut result, conflicts);
         return Ok(PreparedDeployment::Complete(result));
     }
     if config.dry_run && !(config.outdated && config.has_requested_refs()) {
@@ -539,6 +564,19 @@ pub(super) fn prepare_components(
         let materialized =
             ExactRefCheckout::materialize_all(&requests, Some(&project), InPlace::Never)?;
         record_materialize(&mut timers, &materialized, started);
+        if !materialized.is_empty() {
+            let rebound: Vec<_> = materialized
+                .iter()
+                .map(|checkout| checkout.component.clone())
+                .collect();
+            ownership::validate_materialized_paths(
+                &project,
+                base_path,
+                config,
+                &loaded.path_claimants,
+                &rebound,
+            )?;
+        }
         for checkout in &materialized {
             prepare_materialized_source(
                 timers.entry(checkout.component.id.clone()).or_default(),
@@ -626,7 +664,7 @@ pub(super) fn prepare_components(
 
     if config.outdated && config.has_requested_refs() {
         let mut selected = Vec::new();
-        let mut selection_reasons = HashMap::new();
+        let mut preview_results = Vec::new();
         // Each component's remote comparison is independent and read-only, so
         // the SSH round trips run with bounded concurrency. Decisions are
         // applied below in component order, so logs, errors, and the selected
@@ -653,19 +691,8 @@ pub(super) fn prepare_components(
             candidates.len(),
             selection_started.elapsed().as_millis()
         );
-        let mut selection_timings: HashMap<String, PhaseTimingReport> = HashMap::new();
         for (prepared, (decision, selection_timer)) in candidates.into_iter().zip(decisions) {
             let (changed, reason) = decision?;
-            let mut report = timers
-                .get(&prepared.component.id)
-                .cloned()
-                .unwrap_or_default()
-                .into_report();
-            report
-                .spans
-                .extend(prepared.phase_timings.spans.iter().cloned());
-            report.spans.extend(selection_timer.into_report().spans);
-            selection_timings.insert(prepared.component.id.clone(), report);
             homeboy_core::log_status!(
                 "deploy",
                 "{}: {}",
@@ -676,34 +703,38 @@ pub(super) fn prepare_components(
                     "remote version and recorded content match"
                 }
             );
-            if changed {
-                selection_reasons.insert(prepared.component.id.clone(), reason.to_string());
+            if config.dry_run {
+                let id = &prepared.component.id;
+                let mut report = timers.get(id).cloned().unwrap_or_default().into_report();
+                report
+                    .spans
+                    .extend(prepared.phase_timings.spans.iter().cloned());
+                report.spans.extend(selection_timer.into_report().spans);
+                let entry = modes::outdated_preview_result(
+                    &prepared,
+                    &project,
+                    base_path,
+                    exact_ref_identities.get(id),
+                    changed.then_some(reason),
+                )?
+                .with_phase_timings(report);
+                preview_results.push(entry);
+            } else if changed {
                 selected.push(prepared);
             }
         }
         prepared_deployments.deployments = selected;
         if config.dry_run || prepared_deployments.is_empty() {
-            let mut result = run_dry_run_mode(
-                &prepared_deployments
-                    .iter()
-                    .map(|p| p.component.clone())
-                    .collect::<Vec<_>>(),
-                &local_versions,
-                &remote_versions,
-                &project,
-                base_path,
-                config,
-            )?;
-            for entry in &mut result.results {
-                if let Some(reason) = selection_reasons.get(&entry.id) {
-                    entry.warnings.push(format!("outdated selection: {reason}"));
-                }
-                if let Some(report) = selection_timings.remove(&entry.id) {
-                    if !report.is_empty() {
-                        entry.phase_timings = Some(report);
-                    }
-                }
-            }
+            let mut result = DeployOrchestrationResult {
+                summary: DeploySummary {
+                    total: preview_results.len() as u32,
+                    succeeded: 0,
+                    failed: 0,
+                    skipped: 0,
+                },
+                results: preview_results,
+                deploy_run_id: None,
+            };
             attach_version_sources(&mut result, &components);
             return Ok(PreparedDeployment::Complete(result));
         }
@@ -1019,6 +1050,7 @@ pub(super) fn apply_prepared_components(
             .spans
             .extend(result.phase_timings.take().unwrap_or_default().spans);
         result = result.with_phase_timings(timings);
+        result.content_key = prepared.build_key.clone();
 
         let exact_ref_identity = exact_ref_identities.get(&component.id);
         let deployed_ref = deployed_refs.get(&component.id).cloned();
@@ -1442,6 +1474,7 @@ mod tests {
             remote_version: Some(remote_version.to_string()),
             build_exit_code: None,
             artifact_path: None,
+            build_key: None,
             artifact_source: None,
             canonical_release_artifact: None,
             package_manifest: package,
@@ -1558,6 +1591,148 @@ mod tests {
 
         assert_eq!(serial, expected);
         assert_eq!(concurrent, serial);
+    }
+
+    #[test]
+    fn exact_ref_outdated_preview_exports_both_packages_for_deploy() {
+        with_isolated_home(|home| {
+            let _cache = homeboy_core::test_support::EnvVarGuard::set(
+                "HOMEBOY_BUILD_CACHE_DIR",
+                home.path().join("package-cache"),
+            );
+            let extension = home
+                .path()
+                .join(".config/homeboy/extensions/preview-packager");
+            std::fs::create_dir_all(&extension).expect("extension directory");
+            std::fs::write(extension.join("preview-packager.json"), r#"{"name":"preview-packager","version":"1.0.0","build":{"extension_script":"build.sh","artifact_pattern":"build/plugin.zip","cache":{"recipe":"preview-fixture"}}}"#).unwrap();
+            std::fs::write(
+                extension.join(".source-requested-ref"),
+                format!("v{}", homeboy_product_identity::product_version()),
+            )
+            .unwrap();
+            let build_log = extension.join("build.log");
+            std::fs::write(
+                extension.join("build.sh"),
+                format!(
+                    "mkdir -p build\nprintf 'build\\n' >> {}\ngit archive --format=zip --output=build/plugin.zip HEAD plugin.php\n",
+                    homeboy_core::engine::shell::quote_path(&build_log.to_string_lossy())
+                ),
+            )
+            .unwrap();
+
+            let repo = TempDir::new().expect("source repository");
+            run_git(repo.path(), &["init", "-q"]);
+            run_git(repo.path(), &["config", "user.email", "test@example.com"]);
+            run_git(repo.path(), &["config", "user.name", "Test"]);
+            let installed = TempDir::new().expect("install root");
+            for (id, remote_payload) in [
+                ("changed", "Version: 1.0.0\n"),
+                ("matching", "Version: 2.0.0\nmatching\n"),
+            ] {
+                let payload = format!("Version: 2.0.0\n{id}\n");
+                let source = repo.path().join(id);
+                std::fs::create_dir(&source).unwrap();
+                let remote = installed.path().join(id);
+                std::fs::create_dir(&remote).unwrap();
+                std::fs::write(remote.join("plugin.php"), remote_payload).unwrap();
+                std::fs::write(source.join("plugin.php"), payload).unwrap();
+                std::fs::write(
+                    source.join("homeboy.json"),
+                    serde_json::json!({
+                        "id": id,
+                        "remote_path": id,
+                        "extensions": {"preview-packager": {}},
+                        "extract_command": "unzip -o {{artifact}}",
+                        "version_targets": [{"file": "plugin.php", "pattern": "Version: ([0-9.]+)"}]
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+            }
+            run_git(repo.path(), &["add", "."]);
+            run_git(repo.path(), &["commit", "-qm", "requested packages"]);
+            let sha = git_stdout(repo.path(), &["rev-parse", "HEAD"]);
+            run_git(
+                repo.path(),
+                &["commit", "--allow-empty", "-qm", "advance checkout"],
+            );
+            let project = project_with_component_dirs(&[
+                ("changed", &repo.path().join("changed")),
+                ("matching", &repo.path().join("matching")),
+            ]);
+            let base = installed.path().to_str().unwrap();
+            let ctx = RemoteProjectContext {
+                project: project.clone(),
+                server_id: "local".into(),
+                server: serde_json::from_value(
+                    serde_json::json!({"host": "localhost", "user": "test"}),
+                )
+                .unwrap(),
+                client: crate::test_support::local_client(),
+                base_path: Some(base.into()),
+            };
+            let data_root = homeboy_core::paths::homeboy_data().unwrap();
+            let mut config = DeployConfig {
+                dry_run: true,
+                outdated: true,
+                requested_ref: Some(sha),
+                ..Default::default()
+            };
+            let prepare =
+                |config: &DeployConfig,
+                 artifacts: &mut crate::preparation::DeploymentArtifactStore| {
+                    prepare_components(&data_root, config, &project, &ctx, base, artifacts, None)
+                        .expect("prepare deployment")
+                };
+            let preview = match prepare(&config, &mut Default::default()) {
+                PreparedDeployment::Complete(result) => result,
+                PreparedDeployment::Apply(_) => panic!("preview must not apply"),
+            };
+            assert_eq!(preview.summary.total, 2, "{:?}", preview.results);
+            assert_eq!(preview.summary.skipped, 0);
+            let json = serde_json::to_value(preview.results).unwrap();
+            let rows = json.as_array().unwrap();
+            let changed = rows.iter().find(|row| row["id"] == "changed").unwrap();
+            let matching = rows.iter().find(|row| row["id"] == "matching").unwrap();
+            for (row, status) in [(changed, "planned"), (matching, "current")] {
+                assert_eq!(row["status"], status);
+                let path = Path::new(row["artifact_path"].as_str().unwrap());
+                assert!(path.is_absolute() && path.is_file(), "{}", path.display());
+                assert_eq!(path.extension().unwrap(), "zip");
+                let key = row["content_key"].as_str().expect("build content key");
+                let cached = homeboy_core::extension::build::cache::directory()
+                    .unwrap()
+                    .join(key)
+                    .join("package");
+                assert_eq!(std::fs::read(path).unwrap(), std::fs::read(cached).unwrap());
+            }
+            assert_eq!(
+                std::fs::read_to_string(installed.path().join("changed/plugin.php")).unwrap(),
+                "Version: 1.0.0\n"
+            );
+
+            assert_eq!(
+                std::fs::read_to_string(&build_log).unwrap(),
+                "build\nbuild\n"
+            );
+            config.dry_run = false;
+            let mut artifacts = crate::preparation::DeploymentArtifactStore::default();
+            let PreparedDeployment::Apply(plan) = prepare(&config, &mut artifacts) else {
+                panic!("real deploy must select the outdated component");
+            };
+            assert_eq!(plan.prepared_deployments.len(), 1);
+            let upload = &plan.prepared_deployments[0];
+            assert_eq!(upload.component.id, "changed");
+            assert_eq!(upload.build_key.as_deref(), changed["content_key"].as_str());
+            assert_eq!(
+                std::fs::read_to_string(&build_log).unwrap(),
+                "build\nbuild\n"
+            );
+            assert_eq!(
+                std::fs::read(upload.artifact_path.as_ref().unwrap()).unwrap(),
+                std::fs::read(changed["artifact_path"].as_str().unwrap()).unwrap()
+            );
+        });
     }
 
     fn make_component(id: &str, local_path: &str) -> Component {
@@ -2914,6 +3089,134 @@ mod tests {
             "deploy gate must not fall back to the stale plain tag: {}",
             err.message
         );
+    }
+
+    #[test]
+    fn outdated_dry_run_reports_build_then_cache_timing() {
+        // The exact-ref checkout and cache must not see another test's Homeboy roots.
+        const CHILD: &str = "HOMEBOY_DEPLOY_TIMING_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            use homeboy_core::test_support::{HermeticTestContext, TestBinary};
+            let output = HermeticTestContext::new()
+                .command(TestBinary::CurrentTest)
+                .args([
+                    "--exact",
+                    "orchestration::tests::outdated_dry_run_reports_build_then_cache_timing",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .expect("run isolated dry-run fixture");
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        with_isolated_home(|_| {
+            let extension = homeboy_core::paths::extension("timing-fixture").unwrap();
+            std::fs::create_dir_all(&extension).unwrap();
+            std::fs::write(
+                extension.join("timing-fixture.json"),
+                r#"{
+                "name":"Timing fixture", "version":"1.0.0",
+                "build":{"cache":{"recipe":"timing-fixture"}}
+            }"#,
+            )
+            .unwrap();
+            std::fs::write(
+                extension.join(".source-requested-ref"),
+                format!("v{}", homeboy_product_identity::product_version()),
+            )
+            .unwrap();
+
+            let source = TempDir::new().unwrap();
+            let target = TempDir::new().unwrap();
+            let root = source.path();
+            std::fs::write(root.join(".gitignore"), "build/\n").unwrap();
+            std::fs::write(root.join("version.txt"), "1.0.0\n").unwrap();
+            std::fs::write(root.join("homeboy.json"), serde_json::json!({
+                "id": "fixture",
+                "remote_path": "plugins/fixture",
+                "build_artifact": "build/fixture.bin",
+                "extensions": {"timing-fixture": {}},
+                "version_targets": [{"file": "version.txt", "pattern": "(1\\.0\\.0)"}],
+                "scripts": {"build": ["sleep 0.1 && mkdir -p build && echo payload > build/fixture.bin"]}
+            }).to_string()).unwrap();
+            run_git(root, &["init", "-q"]);
+            run_git(root, &["config", "user.email", "test@example.com"]);
+            run_git(root, &["config", "user.name", "Test"]);
+            run_git(root, &["add", "."]);
+            run_git(root, &["commit", "-qm", "fixture"]);
+            run_git(root, &["branch", "build-source"]);
+            // Both runs use a fresh detached tree, so the second can only
+            // obtain the package from the content-keyed cache.
+            run_git(root, &["commit", "--allow-empty", "-qm", "advance HEAD"]);
+            let project = project_with_component_dirs(&[("fixture", root)]);
+            let base_path = target.path().to_string_lossy();
+            let ctx = RemoteProjectContext {
+                project: project.clone(),
+                server_id: "fixture".into(),
+                server: homeboy_core::server::Server {
+                    id: "fixture".into(),
+                    aliases: Vec::new(),
+                    host: "localhost".into(),
+                    user: "test".into(),
+                    port: 22,
+                    identity_file: None,
+                    kind: None,
+                    auth: None,
+                    env: HashMap::new(),
+                    runner: None,
+                },
+                client: crate::test_support::local_client(),
+                base_path: Some(base_path.to_string()),
+            };
+            let config = DeployConfig {
+                outdated: true,
+                dry_run: true,
+                requested_ref: Some("build-source".into()),
+                skip_deps_hydration: true,
+                no_pull: true,
+                ..Default::default()
+            };
+            let data_root = homeboy_core::paths::homeboy_data().unwrap();
+            for expected in ["build.built", "build.cache"] {
+                let deployment = prepare_components(
+                    &data_root,
+                    &config,
+                    &project,
+                    &ctx,
+                    &base_path,
+                    &mut crate::preparation::DeploymentArtifactStore::default(),
+                    None,
+                )
+                .expect("prepare dry run");
+                let PreparedDeployment::Complete(result) = deployment else {
+                    panic!("dry run must not apply");
+                };
+                assert_eq!(result.results.len(), 1, "{:?}", result.results);
+                let report = result.results[0]
+                    .phase_timings
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("missing timings: {:?}", result.results[0]));
+                let build_spans: Vec<_> = report
+                    .spans
+                    .iter()
+                    .filter(|span| span.id.starts_with("build."))
+                    .collect();
+                assert_eq!(build_spans.len(), 1, "{report:?}");
+                assert_eq!(build_spans[0].id, expected);
+                let duration = build_spans[0].duration_ms.unwrap();
+                assert!(duration > 0.0);
+                if expected == "build.built" {
+                    assert!(duration >= 100.0, "fresh build took {duration} ms");
+                }
+            }
+            assert!(!target.path().join("plugins/fixture").exists());
+        });
     }
 
     #[test]

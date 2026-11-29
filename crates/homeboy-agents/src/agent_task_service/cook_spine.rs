@@ -58,14 +58,8 @@ pub(super) fn run_cook_spine(
         .read_record(&options.identity.initial_run_id)
         .ok()
         .is_some_and(|record| {
-            // A dependency rebase re-arms verification on the recovery
-            // checkpoint itself; that phase is recovery authority, not a
-            // delivery fact.
-            super::CookDeliveryArtifacts::from_run_metadata(&record.metadata)
-                .source_checkpoint
-                .is_some_and(|checkpoint| checkpoint["phase"] == "verification_pending")
-                || super::CookDelivery::from_run_metadata(&record.metadata)
-                    .is_some_and(|delivery| delivery.awaits_verification())
+            super::CookDelivery::from_run_metadata(&record.metadata)
+                .is_some_and(|delivery| delivery.awaits_verification())
         });
     let persisted_finalization = lifecycle_store
         .read_record(&options.identity.initial_run_id)
@@ -646,8 +640,10 @@ pub(super) fn run_cook_spine(
     // Admission through the first dispatch observes each runner identity once.
     let mut admission_identities = crate::agent_task_gate::placement::runner_identity_scope();
     if options.gates.has_npm_run_declaration() {
-        let gate_workspace = super::cook_promotion::component_workspace_path(&options)?
-            .or_else(|| options.workspace.source_worktree_path.clone())
+        let gate_workspace = options
+            .workspace
+            .source_worktree_path
+            .as_deref()
             .ok_or_else(|| {
                 Error::validation_invalid_argument(
                     "workspace",
@@ -656,7 +652,7 @@ pub(super) fn run_cook_spine(
                     None,
                 )
             })?;
-        if let Err(error) = options.gates.preflight_declarations(&gate_workspace) {
+        if let Err(error) = options.gates.preflight_declarations(gate_workspace) {
             let error = with_pre_execution_phase(error, "gate_declaration_preflight");
             record_pre_execution_failure(
                 lifecycle_store,
@@ -692,8 +688,10 @@ pub(super) fn run_cook_spine(
     {
         Ok(())
     } else {
-        let gate_workspace = super::cook_promotion::component_workspace_path(&options)?
-            .or_else(|| options.workspace.source_worktree_path.clone())
+        let gate_workspace = options
+            .workspace
+            .source_worktree_path
+            .as_deref()
             .ok_or_else(|| {
                 Error::validation_invalid_argument(
                     "workspace",
@@ -702,7 +700,7 @@ pub(super) fn run_cook_spine(
                     None,
                 )
             })?;
-        crate::agent_task_gate::preflight_verify_gate_options(&gate_workspace, &options.gates)
+        options.gates.preflight(gate_workspace)
     };
     let preflight = defer_gate_preflight_transport_failure(preflight);
     if let Err(error) = preflight {
@@ -1032,7 +1030,11 @@ pub(super) fn run_cook_spine(
         // A lost controller watch must adopt the existing daemon result, not
         // consume another provider attempt or retain the transport failure.
         agent_task_lifecycle::recover_disconnected_runner_in_store(lifecycle_store, &run_id)?;
-        let needs_execution = cook_attempt_needs_execution_with_store(lifecycle_store, &run_id);
+        let recorded_transient_failure = lifecycle_store
+            .read_record(&run_id)
+            .is_ok_and(|record| durable_transient_pre_execution_failure(&record));
+        let needs_execution = !recorded_transient_failure
+            && cook_attempt_needs_execution_with_store(lifecycle_store, &run_id);
         if needs_execution {
             // The local detached launcher persists this fence before spawn.
             // Recheck immediately before this attempt can publish provider work.
@@ -1070,6 +1072,8 @@ pub(super) fn run_cook_spine(
             }
             let mut failed_dispatch_plan = None;
             let execution = (|| {
+                let preparation = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+                    .into_guard("cook.prepare_attempt");
                 let workspace_base = if options.provider_transport.attempt_dispatcher.is_none()
                     || options.workspace.source_worktree_path.is_some()
                 {
@@ -1234,17 +1238,21 @@ pub(super) fn run_cook_spine(
                     bind_dispatch_workspace_attestations(&mut dispatch_plan)?;
                 }
                 failed_dispatch_plan = Some(dispatch_plan.clone());
+                drop(preparation);
                 if let Some(dispatcher) = &options.provider_transport.attempt_dispatcher {
                     admit_explicit_cook_workspace_before_provider(
                         lifecycle_store,
                         &options,
                         &run_id,
                     )?;
-                    let dispatched = dispatcher.dispatch_attempt(
-                        dispatch_plan,
-                        &run_id,
-                        effective_baseline.map(CookFollowUpBaseline::capability),
-                    );
+                    let dispatched = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+                        .time("cook.dispatch_provider", || {
+                            dispatcher.dispatch_attempt(
+                                dispatch_plan,
+                                &run_id,
+                                effective_baseline.map(CookFollowUpBaseline::capability),
+                            )
+                        });
                     // A detached dispatcher hands the baseline to Lab staging,
                     // which materializes it from a separate controller job
                     // after `dispatch_attempt` returns. Dropping the guard at
@@ -1586,7 +1594,44 @@ pub(super) fn run_cook_spine(
                     promotion: None,
                     feedback: None,
                 });
-                let retry = pre_provider_retry(&error, &pre_execution_failure);
+                // A dispatch error can arrive after the agent's result. Do
+                // not spend a transport retry on an already-executed attempt.
+                let retry = if super::cook_pre_execution::cook_attempt_reached_agent(
+                    lifecycle_store,
+                    &run_id,
+                ) {
+                    if record.as_ref().is_some_and(|record| {
+                        record.state().is_terminal() && record.has_cook_agent_progress()
+                    }) {
+                        // The dispatch boundary above left the terminal result
+                        // alone. Attach the failure without replacing its output.
+                        let phase = pre_execution_failure_phase(
+                            &error,
+                            options.provider_transport.attempt_dispatcher.as_deref(),
+                        );
+                        record_pre_execution_failure(
+                            lifecycle_store,
+                            &plan,
+                            &run_id,
+                            &error,
+                            phase,
+                        )?;
+                    }
+                    PreProviderRetry::Stop
+                } else if record
+                    .as_ref()
+                    .is_some_and(durable_transient_pre_execution_failure)
+                    && (!transient_infrastructure_failure(&error)
+                        || error.details["observation_unavailable"] == true
+                            && error.details.get("substrate_waited_seconds").is_some())
+                {
+                    // A durable transient refusal (including one reported as
+                    // validation) gets a bounded replacement. Do not restart
+                    // an exhausted admission wait on the same run.
+                    PreProviderRetry::Replace
+                } else {
+                    pre_provider_retry(&error, &pre_execution_failure)
+                };
                 let transient = retry == PreProviderRetry::Wait;
                 if retry == PreProviderRetry::Stop {
                     return Ok(pre_execution_failure_report(
@@ -1776,6 +1821,39 @@ pub(super) fn run_cook_spine(
                 exit_code,
                 invocation_latest_run_id: Some(&run_id),
             }));
+        }
+        if durable_transient_pre_execution_failure(&record)
+            && transport_retry_available(store, &cook_id, attempt, 0)?
+        {
+            // A resumed or detached attempt can publish its failure aggregate
+            // before the Cook sees it. Replay the recipe, not that aggregate.
+            agent_task_lifecycle::admit_lab_pre_execution_replay(&record, &plan)?;
+            if let Some((_, next_run_id)) = claim_pre_artifact_interruption_retry_with_stores(
+                (store, lifecycle_store),
+                &cook_id,
+                attempt,
+                &run_id,
+                &plan,
+                true,
+            )? {
+                materialize_cook_attempt_with_stores(
+                    store,
+                    lifecycle_store,
+                    &cook_id,
+                    &next_run_id,
+                    &plan,
+                )?;
+                attempts.push(AgentTaskCookAttemptReport {
+                    attempt,
+                    run_id,
+                    run_state: format!("{:?}", record.state()),
+                    promotion: None,
+                    feedback: None,
+                });
+                run_id = next_run_id;
+                next_plan = Some(plan);
+                continue;
+            }
         }
         let persisted_terminal_promotion =
             if super::CookDelivery::from_run_metadata(&record.metadata)
@@ -2151,6 +2229,7 @@ pub(super) fn run_cook_spine(
                         && diagnostic.data["pre_provider"] == Value::Bool(true)
                 });
             let status = if record.metadata["pre_execution_failure"].is_object()
+                && !record.has_cook_agent_progress()
                 || cargo_admission_failure.is_some()
             {
                 CookStatus::PreExecutionFailure
@@ -2473,13 +2552,7 @@ pub(super) fn run_cook_spine(
             }
             AgentTaskCookLoopStatus::BaselineRed => {
                 if promotion.finalization_eligible() {
-                    return super::cook_delivery::publish_accepted(
-                        &mut delivery,
-                        &promotion,
-                        "accepted inherited baseline-red gate",
-                        None,
-                        Some("finalized with proven inherited baseline-red gate evidence"),
-                    );
+                    return super::cook_delivery::ensure_published(&mut delivery, promotion);
                 }
                 let stop_reason = super::cook_recovery::baseline_red_refusal(&cook_id);
                 return Ok(stores.report(CookReportInput {

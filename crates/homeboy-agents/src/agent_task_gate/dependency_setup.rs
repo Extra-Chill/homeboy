@@ -1,13 +1,47 @@
 use super::*;
 
-/// Ask the generic dependency-provider resolver about the checkout root and its
-/// non-ignored descendant directories. This layer does not inspect manifests, infer ecosystems, or
-/// construct install commands.
-///
-/// `gate_commands` holds the text of every gate this setup is for (each argv
-/// joined by spaces). A descendant root is hydrated only when a gate names its
-/// checkout-relative path. `None` is for setup that serves no particular gate
-/// (a provider's attempt workspace) and hydrates every descendant root.
+/// Hydrate the checkout, admitted package, and any other dependency roots
+/// named by the gates, without changing their execution directory.
+pub(crate) fn hydrate_gate_dependencies(
+    checkout: &Path,
+    enabled: bool,
+    workspace: &str,
+    policy: &homeboy_core::deps::DependencyHydrationPolicy,
+    environment: &AgentTaskGateEnvironmentPolicy,
+    gate_commands: &[String],
+) -> Result<Vec<AgentTaskGateSetupEvidence>> {
+    if !enabled {
+        return Ok(Vec::new());
+    }
+    let checkout = checkout.canonicalize().map_err(|error| {
+        Error::internal_io(error.to_string(), Some(checkout.display().to_string()))
+    })?;
+    let component_root = homeboy_core::resolve_contained_local_path(
+        &checkout,
+        environment.component_cwd.as_deref().unwrap_or(""),
+        "component_cwd",
+    )?;
+    // A package might not exist on the immutable base. But an existing
+    // symlink must not redirect dependency discovery outside the checkout.
+    if component_root
+        .canonicalize()
+        .is_ok_and(|resolved| !resolved.starts_with(&checkout))
+    {
+        return Err(Error::invalid_argument(
+            "component_cwd",
+            "dependency setup component path escapes the gate checkout",
+        ));
+    }
+    hydrate_dependency_roots(
+        &checkout,
+        &component_root,
+        workspace,
+        policy,
+        environment.admitted_component_id.as_deref(),
+        Some(gate_commands),
+    )
+}
+
 pub(crate) fn hydrate_gate_dependency_roots_for_component(
     checkout: &Path,
     enabled: bool,
@@ -19,12 +53,39 @@ pub(crate) fn hydrate_gate_dependency_roots_for_component(
     if !enabled {
         return Ok(Vec::new());
     }
+    hydrate_dependency_roots(
+        checkout,
+        checkout,
+        workspace,
+        policy,
+        component_id,
+        gate_commands,
+    )
+}
+
+fn hydrate_dependency_roots(
+    checkout: &Path,
+    component_root: &Path,
+    workspace: &str,
+    policy: &homeboy_core::deps::DependencyHydrationPolicy,
+    component_id: Option<&str>,
+    gate_commands: Option<&[String]>,
+) -> Result<Vec<AgentTaskGateSetupEvidence>> {
     // One timing report covers the whole walk; per-root outcomes stay in the
     // returned setup evidence (#18027).
     homeboy_engine_primitives::phase_timing::PhaseTimer::current()
         .time_with_outcome::<_, homeboy_core::Error>(
             "stage.dependency_hydration",
-            || walk_gate_dependency_roots(checkout, workspace, policy, component_id, gate_commands),
+            || {
+                walk_gate_dependency_roots(
+                    checkout,
+                    component_root,
+                    workspace,
+                    policy,
+                    component_id,
+                    gate_commands,
+                )
+            },
             |outcomes| {
                 outcomes.iter().any(|outcome| {
                     outcome.status == homeboy_core::deps::DependencyHydrationStatus::Failed
@@ -33,15 +94,16 @@ pub(crate) fn hydrate_gate_dependency_roots_for_component(
         )
 }
 
-pub(super) fn walk_gate_dependency_roots(
+fn walk_gate_dependency_roots(
     checkout: &Path,
+    component_root: &Path,
     workspace: &str,
     policy: &homeboy_core::deps::DependencyHydrationPolicy,
     component_id: Option<&str>,
     gate_commands: Option<&[String]>,
 ) -> Result<Vec<AgentTaskGateSetupEvidence>> {
     let component = match homeboy_core::deps::resolve_dependency_hydration_component(
-        checkout,
+        component_root,
         workspace,
         ".",
         policy,
@@ -106,13 +168,20 @@ pub(super) fn walk_gate_dependency_roots(
     // hydration (its providers matched nothing) leaves its descendants to
     // hydrate themselves.
     let mut hydrated_roots: HashSet<PathBuf> = HashSet::new();
+    // Outside the admitted package, only use providers discovered at the
+    // candidate path. A component-owned setup script must not run at the
+    // repository root or in a sibling merely because a gate names that path.
+    let unscoped_component = homeboy_core::component::Component::default();
     for candidate in candidates {
         let relative = checkout_relative_path(checkout, &candidate);
         // Gate setup hydrates a descendant root only when a gate names it, as
         // in `cd php-transformer && composer run lint` (#16109). Any other
         // tracked lockfile is an install the gates do not need and one more
         // way for setup to fail (#16857).
+        // The admitted package needs setup even for gates that name it by ID
+        // rather than by path. That does not change the command's cwd.
         if candidate != checkout
+            && candidate != component_root
             && gate_commands
                 .is_some_and(|commands| !commands.iter().any(|command| command.contains(&relative)))
         {
@@ -125,6 +194,7 @@ pub(super) fn walk_gate_dependency_roots(
         // package.json, a workspace member) is not a dependency root (#16670);
         // descendants no adapter selects still reach their other providers.
         if candidate != checkout
+            && candidate != component_root
             && !selections.is_empty()
             && homeboy_core::deps::dependency_selection_roots(&candidate, false)?.is_empty()
         {
@@ -137,8 +207,17 @@ pub(super) fn walk_gate_dependency_roots(
         {
             continue;
         }
+        let setup_component = if candidate.starts_with(component_root) {
+            &component
+        } else {
+            &unscoped_component
+        };
         let mut outcomes = homeboy_core::deps::hydrate_declared_dependencies_with_component(
-            &component, &candidate, workspace, relative, policy,
+            setup_component,
+            &candidate,
+            workspace,
+            relative,
+            policy,
         )?;
         let failed = outcomes
             .iter()

@@ -88,10 +88,16 @@ fn supervise(
         })
         .ok();
     let timing_run_id = driver.linked_durable_run_id(&state.request);
-    let _execution = timing_store
-        .as_ref()
-        .zip(timing_run_id.as_deref())
-        .map(|(store, run_id)| store.phase_timer(run_id).into_guard("controller.job"));
+    let timing = timing_store.as_ref().zip(timing_run_id.as_deref());
+    if let Err(error) = timing
+        .filter(|_| !recovery)
+        .map(|(store, run_id)| record_queue_wait(store, run_id, &job))
+        .transpose()
+    {
+        crate::log_status!("observe", "phase timing persistence failed: {}", error);
+    }
+    let _execution =
+        timing.map(|(store, run_id)| store.phase_timer(run_id).into_guard("controller.job"));
     if job.is_cancelled() {
         cancel_before_prepare(&job, &state, recovery, driver.as_ref());
         return;
@@ -116,6 +122,62 @@ fn supervise(
         return;
     }
     run(&job, recovery, driver, prepared, cancel_rx);
+}
+
+/// The durable timestamps cover time before any supervisor (and across a
+/// queued daemon handover). Recovery must not count that interval again.
+fn record_queue_wait(
+    store: &crate::observation::ObservationStore,
+    run_id: &str,
+    handle: &JobHandle,
+) -> Result<()> {
+    use homeboy_engine_primitives::phase_timing::{PhaseSpan, PhaseStatus, PhaseTimingReport};
+    let job = handle.store().get(handle.job_id())?;
+    let Some(duration) = job
+        .started_at_ms
+        .and_then(|end| end.checked_sub(job.created_at_ms))
+    else {
+        return Ok(());
+    };
+    let Some(start) = chrono::DateTime::from_timestamp_millis(job.created_at_ms as i64) else {
+        return Ok(());
+    };
+    if duration == 0 {
+        return Ok(());
+    }
+    let reason = handle
+        .store()
+        .events(job.id)
+        .ok()
+        .and_then(|events| {
+            events
+                .iter()
+                .rev()
+                .filter_map(|event| event.data.as_ref())
+                .find_map(|data| match data["pending_admission_reason"].as_str()? {
+                    "daemon_draining" | "reservation" => Some("lease"),
+                    "capacity" | "capacity_reached" => Some("capacity"),
+                    "pressure" => Some("pressure"),
+                    _ => None,
+                })
+        })
+        .unwrap_or("controller_claim");
+    store.record_phase_spans(
+        run_id,
+        &format!("controller-queue:{}", job.id),
+        &PhaseTimingReport {
+            spans: vec![PhaseSpan {
+                id: "controller.queue.wait".into(),
+                attempt_id: None,
+                status: PhaseStatus::Ok,
+                duration_ms: Some(duration as f64),
+                started_at: start.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                homeboy_version: crate::build_identity::current().version,
+                usage: None,
+                blocking_reason: Some(reason.into()),
+            }],
+        },
+    )
 }
 
 /// Cancellation that lands before the job is prepared stops whatever work its
@@ -152,7 +214,10 @@ fn prepare(
     state: &ControllerJobState,
     driver: &dyn ControllerJobDriver,
 ) -> Option<Value> {
-    let prepared = match driver.prepare(state.request.clone()) {
+    let prepared = match homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+        .time("controller.job.prepare", || {
+            driver.prepare(state.request.clone())
+        }) {
         Ok(prepared) => prepared,
         Err(error) => {
             persist_driver_failure(job, driver, &error);
@@ -185,11 +250,16 @@ fn run(
     let execute_prepared = prepared.clone();
     let (sender, receiver) = mpsc::sync_channel(1);
     let execute = std::thread::spawn(crate::observation::phase_context::inherit(move || {
-        let result = if recovery {
-            execute_driver.resume(execute_prepared, driver_job)
-        } else {
-            execute_driver.execute(execute_prepared, driver_job)
-        };
+        let result = homeboy_engine_primitives::phase_timing::PhaseTimer::current().time(
+            "controller.job.driver",
+            || {
+                if recovery {
+                    execute_driver.resume(execute_prepared, driver_job)
+                } else {
+                    execute_driver.execute(execute_prepared, driver_job)
+                }
+            },
+        );
         let _ = sender.send(result);
     }));
     let mut cancellation_failed = false;
@@ -283,6 +353,8 @@ pub(super) fn persist_controller_completion(
     cancellation_interrupts: bool,
     mut persist: impl FnMut() -> Result<crate::api_jobs::Job>,
 ) -> bool {
+    let _phase = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+        .into_guard("controller.job.persist_result");
     let mut failures = 0_u32;
     loop {
         if job.is_terminal() {

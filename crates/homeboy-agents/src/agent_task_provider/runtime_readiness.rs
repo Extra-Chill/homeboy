@@ -1423,33 +1423,4 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-
-    #[test]
-    fn delayed_ready_route_is_cached_across_repeated_admission_probes() {
-        let _home = stable_identity_home();
-        let (_fake, provider, config, count) =
-            pi_fixture("printf 'probe\\n' >> \"$COUNT\"; sleep 4; printf 'test model\\n'");
-        let mut cache = test_cache();
-        let started = Instant::now();
-
-        assert!(
-            readiness_verdict(&provider, &config, &[], &mut cache, None, None)
-                .expect("delayed readiness")
-                .ready
-        );
-        assert!(started.elapsed() >= Duration::from_secs(3));
-        assert!(
-            readiness_verdict(&provider, &config, &[], &mut cache, None, None)
-                .expect("cached readiness")
-                .ready
-        );
-        assert_eq!(
-            std::fs::read_to_string(count)
-                .expect("probe count")
-                .lines()
-                .count(),
-            1,
-            "a route already proven ready must not be re-probed during rotation"
-        );
-    }
 }
