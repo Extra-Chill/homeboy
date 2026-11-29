@@ -13,12 +13,15 @@
 // case (budget breaches, runtime errors), not at the top level, and artifact
 // paths sit under `artifact.path`.
 
+/**
+ * External dependencies
+ */
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const [campaignPath, envelopePath, exitArg = '0', artifactPrefix = 'fuzz'] = process.argv.slice(2);
 if (!campaignPath || !envelopePath) {
-  console.error('usage: fuzz-envelope.mjs <campaign.json> <envelope.json> <runner-exit-code> [artifact-prefix]');
+  process.stderr.write('usage: fuzz-envelope.mjs <campaign.json> <envelope.json> <runner-exit-code> [artifact-prefix]\n');
   process.exit(2);
 }
 
@@ -34,9 +37,9 @@ const text = (value) => (typeof value === 'string' && value.trim() ? value.trim(
 // skipped) plus the generic aliases core's fuzz totals accept.
 function caseStatus(fuzzCase) {
   const raw = lower(fuzzCase.status) || lower(object(fuzzCase.metadata).status);
-  if (['passed', 'pass', 'ok', 'success', 'succeeded'].includes(raw)) return 'pass';
-  if (['failed', 'fail', 'error', 'errored'].includes(raw)) return 'fail';
-  if (['skipped', 'skip', 'unsupported'].includes(raw)) return 'skipped';
+  if (['passed', 'pass', 'ok', 'success', 'succeeded'].includes(raw)) { return 'pass'; }
+  if (['failed', 'fail', 'error', 'errored'].includes(raw)) { return 'fail'; }
+  if (['skipped', 'skip', 'unsupported'].includes(raw)) { return 'skipped'; }
   return null;
 }
 
@@ -56,9 +59,9 @@ for (const artifact of artifactSources) {
   const name = text(artifact.id) || text(artifact.name);
   const contract = object(artifact.artifact);
   const path = text(contract.path) || text(artifact.path) || '';
-  if (!name || artifactNames.has(name) || !path || path.startsWith('/') || path.split('/').includes('..')) continue;
+  if (!name || artifactNames.has(name) || !path || path.startsWith('/') || path.split('/').includes('..')) { continue; }
   const relative = artifactPrefix ? `${artifactPrefix}/${path}` : path;
-  if (artifactRoot && !existsSync(join(artifactRoot, relative))) continue;
+  if (artifactRoot && !existsSync(join(artifactRoot, relative))) { continue; }
   const mime = text(artifact.content_type) || text(object(artifact.metadata).content_type) || text(artifact.mime);
   artifactNames.add(name);
   artifacts.push({ name, path: relative, ...(mime ? { mime } : {}) });
@@ -128,7 +131,7 @@ if (['skipped', 'skip', 'unsupported', 'not_executed', 'not-executed'].includes(
   status = 'pass';
 }
 // The runner's exit code wins over a campaign that claims success.
-if (runnerExit !== 0 && status !== 'fail') status = 'error';
+if (runnerExit !== 0 && status !== 'fail') { status = 'error'; }
 
 const metrics = {
   cases_total: cases.length,
@@ -138,7 +141,9 @@ const metrics = {
 };
 const coverage = object(object(campaign.coverage_summary).totals);
 for (const [name, value] of Object.entries(coverage)) {
-  if (typeof value === 'number' && Number.isFinite(value)) metrics[`coverage_${name}`] = value;
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    metrics[`coverage_${name}`] = value;
+  }
 }
 
 const workloadId = process.env.HOMEBOY_WORKLOAD_ID || undefined;

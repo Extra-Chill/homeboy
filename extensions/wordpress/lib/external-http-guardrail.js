@@ -142,7 +142,7 @@ function redactExternalHttpGuardrailUrl(value) {
 		parsed.search = parsed.search ? '?redacted=1' : '';
 		parsed.hash = '';
 		return parsed.toString();
-	} catch (_error) {
+	} catch {
 		return value.replace(/([?&][^=&#]+)=([^&#]*)/g, '$1=redacted').replace(/#.*$/, '');
 	}
 }

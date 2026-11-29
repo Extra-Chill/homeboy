@@ -28,7 +28,7 @@ if (!needles) {
 function realpathIfExists(file) {
 	try {
 		return fs.realpathSync(file);
-	} catch (_error) {
+	} catch {
 		return '';
 	}
 }

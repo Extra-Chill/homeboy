@@ -3,10 +3,16 @@
 
 /* eslint-disable no-console */
 
+/**
+ * External dependencies
+ */
 const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
 
+/**
+ * Internal dependencies
+ */
 const { executeTerminalAction } = require('../../lib/agent-terminal-actions');
 
 function parseArgs(argv) {

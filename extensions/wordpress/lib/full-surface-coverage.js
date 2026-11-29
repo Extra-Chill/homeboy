@@ -96,9 +96,13 @@ function normalizeFullSurfaceCoverageArtifactRefs(input = {}) {
 		if (!isObject(rawRef)) {
 			continue;
 		}
-		const capabilities = Array.isArray(rawRef.capabilities)
-			? rawRef.capabilities.map(String)
-			: rawRef.capability ? [String(rawRef.capability)] : [];
+		let capabilities = [];
+		if (Array.isArray(rawRef.capabilities)) {
+			capabilities = rawRef.capabilities.map(String);
+		} else if (rawRef.capability) {
+			capabilities = [String(rawRef.capability)];
+		}
+		const fileRefs = Array.isArray(rawRef.file_refs) ? rawRef.file_refs : rawRef.fileRefs;
 		const ref = {
 			schema: 'homeboy/artifact-ref/v1',
 			artifact_id: String(rawRef.artifact_id || rawRef.artifactId || rawRef.id || rawRef.path || rawRef.file || rawRef.directory || rawRef.url || rawRef.href || ''),
@@ -113,7 +117,7 @@ function normalizeFullSurfaceCoverageArtifactRefs(input = {}) {
 			path: String(rawRef.path || rawRef.pathname || rawRef.file || rawRef.directory || rawRef.relativePath || rawRef.relative_path || ''),
 			url: String(rawRef.url || rawRef.href || ''),
 			capabilities,
-			file_refs: Array.isArray(rawRef.file_refs) ? rawRef.file_refs : Array.isArray(rawRef.fileRefs) ? rawRef.fileRefs : [],
+			file_refs: Array.isArray(fileRefs) ? fileRefs : [],
 			metadata: isObject(rawRef.metadata) ? rawRef.metadata : {},
 		};
 		const key = `${ref.kind}:${ref.role}:${ref.semantic_key}:${ref.surface_id}:${ref.target_id}:${ref.artifact_id || ref.name || ref.path || ref.url || ref.artifact_schema}`;
@@ -254,7 +258,7 @@ function artifactManifestFiles(value) {
 }
 
 function validateFullSurfaceCoverageArtifacts(input = {}) {
-	const manifest = normalizeFullSurfaceCoverageManifest(hasFullSurfaceRequirements(input) ? input : input.manifest ? input.manifest : input);
+	const manifest = normalizeFullSurfaceCoverageManifest(hasFullSurfaceRequirements(input) ? input : (input.manifest || input));
 	const artifactRefs = collectFullSurfaceCoverageArtifactRefs(input.artifactRefs || input.artifact_refs || input.artifacts || input.benchmarkArtifacts || input.benchmark_artifacts || input.benchResults || input.bench_results || input.results || input.scenarios ? input : input.artifactRefs || []);
 	const surfaces = Object.fromEntries(manifest.requiredSurfaces.map((surface) => {
 		const matchingRefs = artifactRefs.filter((ref) => artifactRefMatchesSurface(ref, surface));

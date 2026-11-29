@@ -1,6 +1,9 @@
 'use strict';
 
 const TYPED_ARTIFACT_SCHEMA = 'homeboy/agent-task-typed-artifact/v1';
+/**
+ * Internal dependencies
+ */
 const {
 	runtimeContractSchemas,
 } = require('./wp-codebox-runtime-contract-source');
@@ -72,7 +75,7 @@ function normalizeTypedArtifacts(value, options = {}) {
 }
 
 function typedArtifactsFromCodeboxResult(result, options = {}) {
-  const artifactResult = artifactResultEnvelopeFromCodeboxResult(result, options);
+  const artifactResult = artifactResultEnvelopeFromCodeboxResult(result);
   const typedArtifacts = typedArtifactsFromArtifactResultEnvelope(artifactResult, options);
   const runtimeAccess = runtimeAccessTypedArtifactFromCodeboxResult(result, artifactResult, options);
   if (runtimeAccess && !typedArtifacts.runtime_access) {
@@ -106,7 +109,7 @@ function firstFunction(...values) {
 }
 
 function caseArtifactIndexFromCodeboxResult(result, options = {}) {
-  const artifactResult = artifactResultEnvelopeFromCodeboxResult(result, options);
+  const artifactResult = artifactResultEnvelopeFromCodeboxResult(result);
   return normalizeCaseArtifactIndex({
     schema: WP_CODEBOX_CASE_ARTIFACT_INDEX_SCHEMA,
     caseRefs: [
@@ -314,7 +317,7 @@ function typedArtifactsFromArtifactResultEnvelope(artifactResult, options = {}) 
   return Object.assign({}, ...candidates.map((candidate) => normalizeTypedArtifacts(candidate, options)));
 }
 
-function artifactResultEnvelopeFromCodeboxResult(result, options = {}) {
+function artifactResultEnvelopeFromCodeboxResult(result) {
   const candidates = [
     result,
     result?.artifact_result,
@@ -323,8 +326,8 @@ function artifactResultEnvelopeFromCodeboxResult(result, options = {}) {
   return candidates.map(normalizeArtifactResultEnvelope).find(Boolean) || null;
 }
 
-function normalizeCodeboxPublicResultEnvelope(result, options = {}) {
-  const artifactResult = artifactResultEnvelopeFromCodeboxResult(result, options);
+function normalizeCodeboxPublicResultEnvelope(result) {
+  const artifactResult = artifactResultEnvelopeFromCodeboxResult(result);
   if (!artifactResult) {
     return null;
   }

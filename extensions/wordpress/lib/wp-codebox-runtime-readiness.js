@@ -1,8 +1,14 @@
 'use strict';
 
+/**
+ * External dependencies
+ */
 const fs = require('node:fs');
 const path = require('node:path');
 
+/**
+ * Internal dependencies
+ */
 const {
   coreModuleCandidates,
   loadCanonicalRuntimeContractSourceSync,
@@ -143,7 +149,10 @@ function normalizeContractErrors(errors) {
 }
 
 function normalizeArray(value) {
-  return Array.isArray(value) ? value : (value === undefined || value === null || value === '' ? [] : [value]);
+  if (Array.isArray(value)) {
+    return value;
+  }
+  return value === undefined || value === null || value === '' ? [] : [value];
 }
 
 function resolvePath(value) {

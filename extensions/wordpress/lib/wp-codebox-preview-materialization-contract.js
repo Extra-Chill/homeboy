@@ -1,5 +1,8 @@
 'use strict';
 
+/**
+ * Internal dependencies
+ */
 const {
   normalizePreviewMaterializationEvidence,
   normalizePreviewMaterializationRequest,

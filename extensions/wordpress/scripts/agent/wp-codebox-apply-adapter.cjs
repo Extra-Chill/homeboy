@@ -17,7 +17,7 @@ function argValue(name) {
 }
 
 function usage() {
-  console.error('Usage: wp-codebox-apply-adapter.cjs (--preflight <preflight.json> | --bundle <artifact-dir> --approved-file <sandbox-path> | --request <apply-request.json>) --worktree <path> [--wp-cli <wp>] [--patch-strip <n>]');
+  process.stderr.write('Usage: wp-codebox-apply-adapter.cjs (--preflight <preflight.json> | --bundle <artifact-dir> --approved-file <sandbox-path> | --request <apply-request.json>) --worktree <path> [--wp-cli <wp>] [--patch-strip <n>]\n');
   process.exit(1);
 }
 
@@ -51,8 +51,8 @@ try {
     wpCli,
     patchStrip: patchStripValue ? Number(patchStripValue) : undefined,
   });
-  console.log(JSON.stringify(result, null, 2));
+  process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
 } catch (error) {
-  console.error(error instanceof Error ? error.message : String(error));
+  process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
   process.exit(1);
 }

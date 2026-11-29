@@ -1,11 +1,17 @@
 #!/usr/bin/env node
 
+/**
+ * External dependencies
+ */
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 
+/**
+ * Internal dependencies
+ */
 const {
 	buildWpCodeboxFixtureWorkloadMatrixRecipe,
 	collectFixtureWorkloadMatrixRunResults,

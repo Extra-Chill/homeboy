@@ -56,7 +56,7 @@ function isSelfRedirect(url, location) {
 		const current = new URL(url);
 		const target = new URL(location, current);
 		return target.origin === current.origin && target.pathname === current.pathname && target.search === current.search;
-	} catch (_) {
+	} catch {
 		return false;
 	}
 }
@@ -72,12 +72,12 @@ function recordHttpStatus(history, status) {
 }
 
 function serializeError(err) {
-	if (!err) return null;
+	if (!err) { return null; }
 	const out = {
 		name: err.name || 'Error',
 		message: err.message || String(err),
 	};
-	if (err.code) out.code = err.code;
+	if (err.code) { out.code = err.code; }
 	if (err.cause) {
 		out.cause = err.cause instanceof Error ? serializeError(err.cause) : String(err.cause);
 	}
@@ -89,11 +89,11 @@ function probeTcp(host, port, timeoutMs) {
 		const socket = net.createConnection({ host, port });
 		let settled = false;
 		const finish = (result) => {
-			if (settled) return;
+			if (settled) { return; }
 			settled = true;
 			try {
 				socket.destroy();
-			} catch (_) {
+			} catch {
 				// best-effort cleanup
 			}
 			resolve(result);
@@ -120,7 +120,7 @@ function httpProbeOnce(url, requestTimeoutMs, options = {}) {
 		const startedAt = Date.now();
 		let settled = false;
 		const finish = (value) => {
-			if (settled) return;
+			if (settled) { return; }
 			settled = true;
 			resolve(value);
 		};
@@ -137,7 +137,7 @@ function httpProbeOnce(url, requestTimeoutMs, options = {}) {
 			const chunks = [];
 			let received = 0;
 			res.on('data', (chunk) => {
-				if (received >= maxBodyBytes) return;
+				if (received >= maxBodyBytes) { return; }
 				const room = maxBodyBytes - received;
 				const slice = chunk.length <= room ? chunk : chunk.slice(0, room);
 				chunks.push(slice);
@@ -147,7 +147,7 @@ function httpProbeOnce(url, requestTimeoutMs, options = {}) {
 				let body;
 				try {
 					body = Buffer.concat(chunks).toString('utf8');
-				} catch (_) {
+				} catch {
 					body = '';
 				}
 				finish({ ok: true, status, headers, body, elapsedMs: Date.now() - startedAt });
@@ -164,16 +164,16 @@ function httpProbeOnce(url, requestTimeoutMs, options = {}) {
 }
 
 async function emit(onEvent, source, event, data) {
-	if (typeof onEvent !== 'function') return;
+	if (typeof onEvent !== 'function') { return; }
 	try {
 		await onEvent(source, event, data || {});
-	} catch (_) {
+	} catch {
 		// trace bridge errors must not break readiness polling
 	}
 }
 
 function processExited(child) {
-	if (!child) return false;
+	if (!child) { return false; }
 	return child.exitCode !== null && child.exitCode !== undefined
 		|| child.signalCode !== null && child.signalCode !== undefined;
 }
@@ -182,6 +182,8 @@ async function waitForWordPressReady(baseUrl, options = {}) {
 	const { origin, host, port } = normalizeBaseUrl(baseUrl);
 	const path = typeof options.path === 'string' && options.path !== '' ? options.path : DEFAULT_READINESS_PATH;
 	const url = buildUrl(origin, path);
+	// Normalize up front so invalid readyStatus input fails before polling starts.
+	// eslint-disable-next-line @wordpress/no-unused-vars-before-return
 	const readySet = normalizeReadyStatus(options.readyStatus !== undefined ? options.readyStatus : 200);
 	const intervalMs = Number.isFinite(options.intervalMs) ? options.intervalMs : DEFAULT_INTERVAL_MS;
 	const requestTimeoutMs = Number.isFinite(options.requestTimeoutMs) ? options.requestTimeoutMs : DEFAULT_REQUEST_TIMEOUT_MS;

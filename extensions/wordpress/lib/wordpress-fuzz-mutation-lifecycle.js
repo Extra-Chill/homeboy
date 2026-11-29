@@ -10,9 +10,6 @@ const LIFECYCLE_REQUIRED_CAPABILITIES = Object.freeze({
 	database: Object.freeze(['database', 'disposable-runtime', 'disposable-sandbox-boundary', 'destructive-permission', 'mutation-isolation-artifact', 'sandbox-isolation-proof']),
 });
 
-const LIFECYCLE_REQUIRED_ANY_CAPABILITIES = Object.freeze({
-});
-
 function buildWordPressFuzzMutationLifecycleContract(input = {}) {
 	const kind = normalizeLifecycleKind(input.kind || input.surface_kind || input.surfaceKind || input.type);
 	const action = stringOrUndefined(input.action);
