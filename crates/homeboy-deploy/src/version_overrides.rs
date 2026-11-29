@@ -500,8 +500,8 @@ pub(crate) fn archive_install_override(policy: &DeployArchiveInstallPolicy) -> D
     //      The backup renames stay same-filesystem, O(1), and restorable, but
     //      the target path is briefly absent between them — this is the
     //      pre-#13569 behavior, kept only for hosts with neither mechanism.
-    // After a successful exchange the staged path *is* the backup (it holds
-    // the old tree), so cleanup removes it in place.
+    // After a successful exchange the extracted path holds the old tree,
+    // so the staging EXIT trap also handles that backup.
     //
     // Flow:
     //   1. Resolve + validate the archive root directory name.
@@ -509,11 +509,11 @@ pub(crate) fn archive_install_override(policy: &DeployArchiveInstallPolicy) -> D
     //   3. Locate the extracted root inside the temp dir.
     //   4. If the target exists: atomic exchange (with two-rename fallback).
     //      If it does not (first install): plain same-filesystem rename.
-    //   5. On fallback-install failure, restore the backup; always clean up
-    //      the temp dir (EXIT trap).
-    //   6. On success, refresh runtime caches inline, then remove the backup /
-    //      exchanged-out old tree. This narrows stale-bytecode exposure but
-    //      does not isolate in-flight requests from the new tree.
+    //   5. On fallback-install failure, restore the backup.
+    //   6. On success, refresh runtime caches inline, then attempt backup
+    //      cleanup without changing the install exit status. This narrows
+    //      stale-bytecode exposure but does not isolate in-flight requests
+    //      from the new tree.
     //
     // With an opt-in `release_layout` (#18365), steps 4-6 are replaced when
     // the extension precondition passes: the staged tree becomes a new
@@ -524,16 +524,36 @@ pub(crate) fn archive_install_override(policy: &DeployArchiveInstallPolicy) -> D
     let prelude = format!(
         "target=\"{{{{targetDir}}}}\" \
 && parent=\"{{{{targetParentDir}}}}\" \
-&& backup=\"$target.homeboy-bak.$$\" \
 && zip_root=$(unzip -Z1 \"{{{{stagingArtifact}}}}\" | awk -F/ 'NF && $1 != \"\" {{ print $1; exit }}') \
 && if [ -z \"$zip_root\" ]; then echo 'ERROR: Could not determine archive root directory' && exit 1; fi{root_check} \
 && mkdir -p \"$parent\" \
 && staged=$(mktemp -d \"{{{{targetAdjacentTempPattern}}}}\") || {{ echo 'ERROR: could not create adjacent staging dir' && exit 1; }} \
-&& trap 'rm -rf \"$staged\"' EXIT \
+&& discard_release= \
+&& backup=\"$target.homeboy-bak.$$\" \
+&& remove_backup=0 \
+&& trap cleanup_archive_install EXIT \
 && if ! unzip -oq \"{{{{stagingArtifact}}}}\" -d \"$staged\"; then echo 'ERROR: archive extraction failed' && exit 1; fi \
 && extracted=\"$staged/$zip_root\" \
-&& if [ ! -d \"$extracted\" ]; then echo \"ERROR: expected directory $zip_root not found in archive\" && exit 1; fi \
-&& rm -rf \"$backup\""
+&& if [ ! -d \"$extracted\" ]; then echo \"ERROR: expected directory $zip_root not found in archive\" && exit 1; fi"
+    );
+    // Preserve the publication status in the EXIT trap. Let the next steps
+    // verify the live tree even if foreign permissions prevented removal.
+    let cleanup_helper = format!(
+        r#"remove_install_leftover() {{
+    if ! rm -rf -- "${{1:?}}" 2>/dev/null; then
+        printf '\n{warn}%s\n' "Could not remove archive install leftover $1; ask a server administrator to remove this exact path after checking the live target."
+    fi
+}}
+cleanup_archive_install() {{
+    if [ "$remove_backup" = 1 ]; then remove_install_leftover "$backup"; fi
+    remove_install_leftover "$staged"
+    if [ -n "$discard_release" ]; then
+        remove_install_leftover "$discard_release"
+        rmdir "$release_base" "$release_root" 2>/dev/null || true
+    fi
+}}
+"#,
+        warn = super::install_script::WARN_MARKER,
     );
     let in_place = format!(
         "if [ -e \"$target\" ]; then \
@@ -544,13 +564,18 @@ elif python3 -c {exchange_py} \"$extracted\" \"$target\" 2>/dev/null; then \
 echo 'Installed via atomic renameat2 RENAME_EXCHANGE'; \
 else \
 echo 'Atomic exchange unavailable; installing via backup rename' \
+&& if [ -e \"$backup\" ] || [ -L \"$backup\" ]; then \
+echo \"ERROR: backup path already exists: $backup\" && exit 1; \
+fi \
 && if mv \"$target\" \"$backup\"; then \
 if ! mv \"$extracted\" \"$target\"; then \
-echo 'ERROR: archive install failed — restoring backup' \
-&& rm -rf \"$target\" \
-&& if [ -e \"$backup\" ]; then mv \"$backup\" \"$target\" || true; fi \
-&& exit 1; \
+echo 'ERROR: archive install failed — restoring backup' >&2; \
+if [ -e \"$target\" ] || [ -L \"$target\" ] || ! mv \"$backup\" \"$target\"; then \
+echo \"ERROR: could not restore backup; previous tree retained at $backup\" >&2; \
 fi; \
+exit 1; \
+fi; \
+remove_backup=1; \
 else \
 echo 'ERROR: could not back up existing target' && exit 1; \
 fi; \
@@ -564,29 +589,24 @@ fi \
     let install_command = match policy.release_layout.as_ref() {
         // In-place exchange only: the default for every policy that does
         // not opt in to the release layout.
-        None => format!(
-            "{prelude} && {in_place}\n{after_switch_block}rm -rf \"$backup\" \"$extracted\""
-        ),
+        None => format!("{cleanup_helper}{prelude} && {in_place}\n{after_switch_block}"),
         // Release layout (#18365): choose the layout (precondition), publish
         // a new release by symlink flip or migration, or fall back to the
         // in-place flow above. GC runs only after a successful flip.
         Some(layout) => format!(
-            "{prelude} || {{ echo 'ERROR: archive staging failed' && exit 1; }}\n\
+            "{cleanup_helper}{prelude} || {{ echo 'ERROR: archive staging failed' && exit 1; }}\n\
 {decide}if [ \"$use_release\" != 1 ]; then\n{in_place}\nfi\n\
 {after_switch_block}\
-if [ \"$use_release\" = 1 ]; then\n{gc}else\nrm -rf \"$backup\" \"$extracted\"\n{discard}fi",
+if [ \"$use_release\" = 1 ]; then\n{gc}fi",
             decide = super::release_layout::decide_and_install(layout, &exchange_py),
             gc = super::release_layout::garbage_collect(layout),
-            discard = super::release_layout::discard_unused_release(layout),
         ),
     };
     DeployOverride {
         path_pattern: policy.path_pattern.clone(),
         staging_path: policy.staging_path.clone(),
         install_command,
-        cleanup_command: Some(
-            "rm -f \"{{stagingArtifact}}\" && rm -rf \"{{targetDir}}.homeboy-bak.\"*".to_string(),
-        ),
+        cleanup_command: Some("rm -f -- \"{{stagingArtifact}}\"".to_string()),
         skip_permissions_fix: policy.skip_permissions_fix,
     }
 }
@@ -1869,6 +1889,93 @@ mod tests {
         assert!(target.join("manifest.txt").exists());
         assert!(!target.join("old.txt").exists());
         assert!(list_adjacent_install_temp_dirs(&parent, "component").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_backup_cleanup_failure_does_not_block_verification() {
+        for valid_header in [true, false] {
+            let temp = tempfile::tempdir().expect("temp dir");
+            let staging = temp.path().join("staging");
+            let target = temp.path().join("packages/fixture");
+            let artifact = temp.path().join("fixture.zip");
+            fs::create_dir_all(&target).expect("existing install");
+            fs::write(target.join("old.txt"), "old").expect("old marker");
+            let legacy = target.with_file_name("fixture.homeboy-bak.1");
+            fs::create_dir(&legacy).expect("unrelated backup");
+            let header = if valid_header {
+                "Package Name: Fixture\nVersion: 2.0.0\n"
+            } else {
+                "Missing header"
+            };
+            write_zip(&artifact, &[("fixture/fixture.manifest", header)]);
+
+            let bin = build_fallback_stub_bin(temp.path(), false);
+            fs::remove_file(bin.join("rm")).expect("remove rm symlink");
+            homeboy_test_support::write_executable(
+                bin.join("rm"),
+                "#!/bin/sh\nfor arg do\n  if [ -f \"$arg/old.txt\" ]; then echo 'Permission denied' >&2; exit 1; fi\ndone\nexec /bin/rm \"$@\"\n",
+                0o755,
+            ).expect("rm stub");
+            let policy = package_archive_policy(staging.to_string_lossy().into_owned());
+            let mut config = archive_install_override(&policy);
+            config.install_command = format!(
+                "export PATH={}\n{}",
+                posix_quote_arg(bin.to_str().unwrap()),
+                config.install_command
+            );
+            let verification = archive_install_verification(&policy).expect("verification");
+            let client = local_client();
+            let result = deploy_with_override(
+                &client,
+                &artifact,
+                target.to_str().unwrap(),
+                &config,
+                Some(&verification),
+                None,
+            )
+            .expect("deploy result");
+            assert_eq!(result.success, valid_header, "{:?}", result.error);
+            assert_eq!(
+                fs::read_to_string(target.join("fixture.manifest")).unwrap(),
+                header
+            );
+            assert!(
+                legacy.is_dir(),
+                "the deploy must not sweep unrelated backups"
+            );
+            assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
+            let backup = list_adjacent_install_temp_dirs(target.parent().unwrap(), "fixture")
+                .into_iter()
+                .find(|path| path.join("old.txt").is_file())
+                .expect("retained backup");
+            assert!(result.warnings[0].contains(backup.to_str().unwrap()));
+            assert!(!result.warnings[0].contains("Permission denied"));
+            if valid_header {
+                let mut component = versioned_component("packages/fixture");
+                component.version_targets.as_mut().unwrap()[0].file =
+                    "fixture.manifest".to_string();
+                let version = crate::effect::remote_version_after_deploy_effect(
+                    &component,
+                    &Project::default(),
+                    temp.path().to_str().unwrap(),
+                    &client,
+                    result.effect.as_ref(),
+                    Some(&"2.0.0".to_string()),
+                )
+                .expect("post-deploy version check");
+                assert!(
+                    matches!(version, crate::effect::PostDeployVerification::Verified(Some(version)) if version == "2.0.0")
+                );
+                assert_eq!(result.exit_code, 0);
+            } else {
+                assert!(result
+                    .error
+                    .as_deref()
+                    .unwrap()
+                    .contains("Archive install verification failed"));
+            }
+        }
     }
 
     // When the fallback's install rename fails after the backup rename

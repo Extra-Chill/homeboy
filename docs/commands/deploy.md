@@ -351,6 +351,30 @@ ownership fixes, and post:deploy hooks all operate through the symlink on
 the active release. See [release isolation](../development/deploy-inline-cache-refresh.md)
 for the full design and residual limits.
 
+### Cleaning up archive backups
+
+If Homeboy cannot remove a replaced tree, it reports the leftover path in the
+component's `warnings`. Cleanup runs as the deploy user and does not affect
+installation or version verification. A verified deploy reports the installed
+version even if backup cleanup failed.
+
+For in-place installs, the fallback backup is adjacent to the target as
+`<target>.homeboy-bak.<pid>`; after an atomic exchange the old tree is
+inside an adjacent `.homeboy-install.*` staging directory. Homeboy attempts
+to remove only the paths created by the current install. To list leftovers
+for review on the deploy host, set `target` to the absolute component path
+(without a trailing slash) and run:
+
+```sh
+find "${target%/*}" -mindepth 1 -maxdepth 1 \
+  \( -name "${target##*/}.homeboy-bak.*" -o -name '.homeboy-install.*' \) -print
+```
+
+Staging directories can belong to any component in that parent directory.
+Confirm no deploy is using the path and that it isn't needed for recovery,
+then have a server administrator prune the exact path (for example,
+`sudo rm -rf -- '/absolute/path/from/the/warning'`). Do not prune by wildcard.
+
 ## Post-Deploy Hooks
 
 After a successful deploy, Homeboy runs `post:deploy` hooks remotely via SSH on the deployment target. Hooks are resolved from extensions and components (see [hooks](../architecture/hooks.md)).
