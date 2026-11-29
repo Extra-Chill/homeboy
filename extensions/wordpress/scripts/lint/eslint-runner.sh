@@ -46,6 +46,22 @@ else
 fi
 homeboy_runner_harness_source_if_file "$SIDECAR_WRITER_HELPER"
 
+# ESLint compares explicit paths against its physical cwd. Resolve both sides
+# so an aliased worktree prefix does not look like a different checkout.
+if ! PLUGIN_PATH="$(cd -- "$PLUGIN_PATH" && pwd -P)"; then
+    echo "Invalid ESLint measurement: could not resolve the component directory" >&2
+    exit 2
+fi
+
+resolve_lint_target() {
+    local target="$1"
+    [[ "$target" = /* ]] || target="./$target"
+    if ! realpath "$target"; then
+        echo "Invalid ESLint measurement: could not resolve target $1" >&2
+        return 2
+    fi
+}
+
 write_eslint_findings_sidecar() {
     local target="$1"
     local source="$2"
@@ -121,10 +137,12 @@ if [ -n "${HOMEBOY_LINT_FILE:-}" ]; then
             ;;
     esac
 
-    if ! is_lint_source_file "${LINT_FILES[0]}"; then
+    resolved_file="$(resolve_lint_target "${LINT_FILES[0]}")" || exit 2
+    if ! is_lint_source_file "${LINT_FILES[0]}" || ! is_lint_source_file "$resolved_file"; then
         echo "Skipping generated or dependency JavaScript file: ${HOMEBOY_LINT_FILE}"
         exit 0
     fi
+    LINT_FILES=("$resolved_file")
 elif [ -n "${HOMEBOY_LINT_GLOB:-}" ]; then
     cd "$PLUGIN_PATH"
 
@@ -141,8 +159,9 @@ elif [ -n "${HOMEBOY_LINT_GLOB:-}" ]; then
     for matched_file in "${MATCHED_FILES[@]}"; do
         case "$matched_file" in
             *.js|*.jsx|*.ts|*.tsx)
-                if is_lint_source_file "$matched_file"; then
-                    JS_FILES+=("$matched_file")
+                resolved_file="$(resolve_lint_target "$matched_file")" || exit 2
+                if is_lint_source_file "$matched_file" && is_lint_source_file "$resolved_file"; then
+                    JS_FILES+=("$resolved_file")
                 fi
                 ;;
         esac
@@ -211,8 +230,9 @@ if [ -n "$TEXT_DOMAIN" ]; then
     eslint_base_args+=(--rule "@wordpress/i18n-text-domain: [error, { allowedTextDomain: \"$TEXT_DOMAIN\" }]")
 fi
 
+eslint_display_args=()
 if [[ "${HOMEBOY_ERRORS_ONLY:-}" == "1" ]]; then
-    eslint_base_args+=(--quiet)
+    eslint_display_args+=(--quiet)
 fi
 
 # Run from plugin directory to ensure jsconfig.json is found by import resolver
@@ -223,7 +243,7 @@ cd "$PLUGIN_PATH"
 if [[ "${HOMEBOY_FIX_ONLY:-}" == "1" ]]; then
     echo "Running ESLint auto-fix..."
     set +e
-    "$ESLINT_BIN" "${eslint_base_args[@]}" --fix "${LINT_FILES[@]}"
+    "$ESLINT_BIN" "${eslint_base_args[@]}" "${eslint_display_args[@]}" --fix "${LINT_FILES[@]}"
     FIX_EXIT=$?
     set -e
 
@@ -237,7 +257,8 @@ if [[ "${HOMEBOY_FIX_ONLY:-}" == "1" ]]; then
     exit 0
 fi
 
-# Get JSON report for summary
+# Measure without --quiet: it would hide outside-base warnings before we
+# can reject the measurement. Filter ordinary warnings below in errors-only mode.
 homeboy_runner_harness_temp ESLINT_JSON_STDERR "homeboy-eslint-stderr.XXXXXX"
 set +e
 json_output=$("$ESLINT_BIN" "${eslint_base_args[@]}" --format json "${LINT_FILES[@]}" 2>"$ESLINT_JSON_STDERR")
@@ -264,19 +285,27 @@ fi
 # the findings sidecar, summary and top violations all agree. "No matching
 # configuration" notices stay visible: they mean a file meant to be linted was
 # not.
-if [ -n "$json_output" ] && command -v node &> /dev/null; then
+if [ -n "$json_output" ]; then
     json_output=$(node -e '
         const data = JSON.parse(require("fs").readFileSync(0, "utf8"));
+        const errorsOnly = process.env.HOMEBOY_ERRORS_ONLY === "1";
         const ignoredNotice = (msg) => !msg.ruleId
             && /^File ignored because of a matching ignore pattern\b/.test(msg.message || "");
         for (const file of data) {
-            const kept = (file.messages || []).filter((msg) => !ignoredNotice(msg));
-            const dropped = (file.messages || []).length - kept.length;
-            file.messages = kept;
-            file.warningCount = Math.max(0, (file.warningCount || 0) - dropped);
+            const messages = file.messages || [];
+            const outsideBase = messages.find((msg) => !msg.ruleId
+                && /^File ignored because outside of base path\b/.test(msg.message || ""));
+            if (outsideBase) {
+                console.error(`Invalid ESLint measurement for ${file.filePath}: ${outsideBase.message}`);
+                process.exit(2);
+            }
+            file.messages = messages.filter((msg) => !ignoredNotice(msg)
+                && (!errorsOnly || msg.severity === 2));
+            file.warningCount = file.messages.filter((msg) => msg.severity === 1).length;
+            if (errorsOnly) file.fixableWarningCount = 0;
         }
         process.stdout.write(JSON.stringify(data));
-    ' <<<"$json_output")
+    ' <<<"$json_output") || exit 2
 fi
 
 # Write ESLint lint findings sidecar for homeboy baseline and drill-down.
@@ -404,7 +433,7 @@ if [[ "${HOMEBOY_SUMMARY_MODE:-}" == "1" ]]; then
 fi
 
 # Full report mode (default)
-if "$ESLINT_BIN" "${eslint_base_args[@]}" "${LINT_FILES[@]}"; then
+if "$ESLINT_BIN" "${eslint_base_args[@]}" "${eslint_display_args[@]}" "${LINT_FILES[@]}"; then
     echo "ESLint linting passed"
     exit 0
 else

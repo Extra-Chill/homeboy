@@ -286,33 +286,6 @@ pub fn run_main_lint_workflow(
         self_check_capture = Some(checks.capture);
     }
 
-    // Baseline lifecycle
-    let baseline_context = baseline_provenance(&args, scoped_plan.as_ref(), &producer_summaries);
-    let (baseline_comparison, baseline_exit_override, baseline_provenance) =
-        if args.changed_since.is_some()
-            && !args.baseline_flags.baseline
-            && !args.baseline_flags.ignore_baseline
-        {
-            match process_changed_since_baseline(
-                component,
-                source_path,
-                &args,
-                &baseline_context,
-                &lint_findings,
-            ) {
-                Ok(result) => result,
-                Err(error) => {
-                    eprintln!(
-                    "[lint] Changed-since baseline unavailable; preserving full finding set: {}",
-                    error.message
-                );
-                    (None, None, baseline_context)
-                }
-            }
-        } else {
-            process_baseline(source_path, &args, &lint_findings, baseline_context)?
-        };
-
     let harness_error = lint_exit_code != 0
         && self_check_output_is_harness_failure(output.exit_code, &output.stdout, &output.stderr);
     let infrastructure_failure = producer_summaries.iter().any(|producer| {
@@ -325,10 +298,41 @@ pub fn run_main_lint_workflow(
         || producer_summaries
             .iter()
             .any(|producer| producer.status == "error");
+
+    // Invalid measurements cannot be recorded or compared as lint baselines.
+    let baseline_context = baseline_provenance(&args, scoped_plan.as_ref(), &producer_summaries);
+    let (baseline_comparison, baseline_exit_override, baseline_provenance) = if hard_error {
+        (None, None, baseline_context)
+    } else if args.changed_since.is_some()
+        && !args.baseline_flags.baseline
+        && !args.baseline_flags.ignore_baseline
+    {
+        match process_changed_since_baseline(
+            component,
+            source_path,
+            &args,
+            &baseline_context,
+            &lint_findings,
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                eprintln!(
+                    "[lint] Changed-since baseline unavailable; preserving full finding set: {}",
+                    error.message
+                );
+                (None, None, baseline_context)
+            }
+        }
+    } else {
+        process_baseline(source_path, &args, &lint_findings, baseline_context)?
+    };
+
+    let invalid_baseline = baseline_exit_override == Some(2);
+    let infrastructure_failure = infrastructure_failure || invalid_baseline;
     let exit_code = effective_lint_exit_code(
         lint_exit_code,
         baseline_exit_override,
-        hard_error,
+        hard_error || invalid_baseline,
         lint_findings.is_empty(),
     );
     let status = if exit_code == 0 {
@@ -808,7 +812,7 @@ pub(super) fn process_changed_since_baseline(
     }
 
     let baseline_component_path = checkout.join(component_suffix);
-    let baseline_result = (|| {
+    let baseline_result = (|| -> homeboy_core::Result<Option<Vec<HomeboyFinding>>> {
         let groups = crate::extension::renamed_baseline::source_groups(
             &repo_root,
             &checkout,
@@ -841,11 +845,13 @@ pub(super) fn process_changed_since_baseline(
                 source_args,
                 &source_run_dir,
             )?;
-            if result.harness_error || result.infrastructure_failure {
-                return Err(homeboy_core::Error::git_command_failed(format!(
-                    "rename source baseline unavailable for {}",
-                    owner_path.display()
-                )));
+            if result.harness_error || result.infrastructure_failure || result.exit_code >= 2 {
+                eprintln!(
+                    "[lint] Invalid changed-since baseline measurement for {} (exit {})",
+                    owner_path.display(),
+                    result.exit_code
+                );
+                return Ok(None);
             }
             inherited.extend(crate::extension::renamed_baseline::rewrite(
                 result.findings.unwrap_or_default(),
@@ -861,7 +867,7 @@ pub(super) fn process_changed_since_baseline(
                 Some("lint.changed_since_baseline".to_string()),
             )
         })? {
-            return Ok(inherited);
+            return Ok(Some(inherited));
         }
         let mut baseline_component = component.clone();
         baseline_component.local_path = baseline_component_path.to_string_lossy().to_string();
@@ -877,16 +883,22 @@ pub(super) fn process_changed_since_baseline(
         );
         baseline_args.baseline_flags.ignore_baseline = true;
         let baseline_run_dir = RunDir::create()?;
-        run_main_lint_workflow(
+        let result = run_main_lint_workflow(
             &baseline_component,
             &baseline_component_path,
             baseline_args,
             &baseline_run_dir,
-        )
-        .map(|result| {
-            inherited.extend(result.findings.unwrap_or_default());
-            inherited
-        })
+        )?;
+        if result.harness_error || result.infrastructure_failure || result.exit_code >= 2 {
+            eprintln!(
+                "[lint] Invalid changed-since baseline measurement for {} (exit {})",
+                baseline_component_path.display(),
+                result.exit_code
+            );
+            return Ok(None);
+        }
+        inherited.extend(result.findings.unwrap_or_default());
+        Ok(Some(inherited))
     })();
     let remove = Command::new("git")
         .current_dir(&repo_root)
@@ -901,7 +913,9 @@ pub(super) fn process_changed_since_baseline(
             );
         }
     }
-    let baseline_findings = baseline_result?;
+    let Some(baseline_findings) = baseline_result? else {
+        return Ok((None, Some(2), provenance.clone()));
+    };
 
     let mut provenance = provenance.clone();
     provenance.compared = true;

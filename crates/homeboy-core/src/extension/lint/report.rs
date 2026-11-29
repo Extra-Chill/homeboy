@@ -5,7 +5,6 @@
 
 use homeboy_core::ci_profile::CiContext;
 use homeboy_core::finding::FindingProducerSummary;
-#[cfg(test)]
 use homeboy_core::finding::HomeboyFinding;
 use homeboy_extension_contract::AppliedLintFix;
 pub use homeboy_extension_contract::LintCommandOutput;
@@ -14,6 +13,7 @@ use homeboy_extension_contract::{
     PhaseFailureCategory, PhaseReport, VerificationPhase,
 };
 
+use super::baseline::{finding_fingerprint, BaselineComparison};
 use super::fix::LintFixRun;
 
 use super::run::{FormattingFindings, LintRunWorkflowResult};
@@ -41,12 +41,22 @@ pub fn from_main_workflow_with_ci_context(
         .map(|findings| findings.len())
         .unwrap_or(0);
     let json_summary = result.summary.is_some();
+    let drift_summary =
+        if exit_code == 1 && !result.infrastructure_failure && result.formatting_findings.is_none()
+        {
+            result.baseline_comparison.as_ref().and_then(|comparison| {
+                baseline_drift_summary(comparison, result.findings.as_deref().unwrap_or_default())
+            })
+        } else {
+            None
+        };
     let phase = lint_phase_report(
         exit_code,
         &result.status,
         finding_count,
         &result.producer_summaries,
         result.infrastructure_failure,
+        drift_summary.as_deref(),
     );
     let failure = if exit_code == 0 {
         None
@@ -56,6 +66,7 @@ pub fn from_main_workflow_with_ci_context(
             finding_count,
             result.formatting_findings.as_ref(),
             result.infrastructure_failure,
+            drift_summary.as_deref(),
         ))
     };
 
@@ -87,12 +98,48 @@ pub fn from_main_workflow_with_ci_context(
     )
 }
 
+fn baseline_drift_summary(
+    comparison: &BaselineComparison,
+    findings: &[HomeboyFinding],
+) -> Option<String> {
+    let first = comparison
+        .new_items
+        .first()
+        .filter(|_| comparison.drift_increased)?;
+    let matching_finding = findings
+        .iter()
+        .find(|finding| finding_fingerprint(finding) == first.fingerprint);
+    let count = comparison.new_items.len();
+    let mut summary = if count == 1 {
+        let tool = matching_finding.map_or_else(
+            || first.context_label.strip_prefix("lint:").unwrap_or("lint"),
+            |finding| finding.tool.as_str(),
+        );
+        format!("baseline drift: 1 new {tool} finding")
+    } else {
+        format!("baseline drift: {count} new lint findings")
+    };
+    if let Some((file, line)) = matching_finding.and_then(|finding| {
+        let location = &finding.location;
+        location.file.as_deref().map(|file| (file, location.line))
+    }) {
+        let location = match line.filter(|&line| line > 0) {
+            Some(line) => format!("{file}:{line}"),
+            None => file.to_owned(),
+        };
+        let label = if count == 1 { "" } else { "e.g. " };
+        summary.push_str(&format!(" ({label}{location})"));
+    }
+    Some(summary)
+}
+
 fn lint_phase_report(
     exit_code: i32,
     status: &str,
     finding_count: usize,
     producer_summaries: &[FindingProducerSummary],
     infrastructure_failure: bool,
+    drift_summary: Option<&str>,
 ) -> PhaseReport {
     PhaseReport {
         phase: VerificationPhase::Lint,
@@ -122,6 +169,8 @@ fn lint_phase_report(
             }
         } else if infrastructure_failure || exit_code >= 2 {
             format!("lint phase infrastructure failure (exit {})", exit_code)
+        } else if let Some(summary) = drift_summary {
+            summary.to_owned()
         } else if !producer_summaries.is_empty() {
             format!(
                 "lint phase failed with {} finding(s) across {}",
@@ -226,6 +275,7 @@ fn lint_phase_failure(
     finding_count: usize,
     formatting_findings: Option<&FormattingFindings>,
     infrastructure_failure: bool,
+    drift_summary: Option<&str>,
 ) -> PhaseFailure {
     if let Some(formatting) = formatting_findings {
         let count = formatting.files.len();
@@ -251,7 +301,9 @@ fn lint_phase_failure(
                 format!("lint runner infrastructure failure (exit {})", exit_code)
             }
             PhaseFailureCategory::Findings => {
-                if finding_count > 0 {
+                if let Some(summary) = drift_summary {
+                    summary.to_owned()
+                } else if finding_count > 0 {
                     format!("{} lint finding(s) detected", finding_count)
                 } else {
                     format!("lint phase reported findings (exit {})", exit_code)
@@ -309,6 +361,45 @@ mod tests {
             output.phase.summary,
             "lint phase failed with 2 finding(s) across phpcs passed: 0, eslint failed: 1, phpstan failed: 1"
         );
+    }
+
+    #[test]
+    fn lint_phase_names_baseline_drift_when_all_producers_pass() {
+        let finding = HomeboyFinding::builder("eslint", "Unused eslint-disable directive")
+            .file("src/editor/index.js")
+            .line(5)
+            .build();
+        let comparison =
+            super::super::baseline::compare_against_findings(std::slice::from_ref(&finding), &[]);
+        let result = LintRunWorkflowResult {
+            status: "failed".to_string(),
+            component: "fixture".to_string(),
+            exit_code: 1,
+            harness_error: false,
+            infrastructure_failure: false,
+            autofix: None,
+            hints: None,
+            baseline_comparison: Some(comparison),
+            baseline_provenance: None,
+            formatting_findings: None,
+            findings: Some(vec![finding]),
+            producer_summaries: vec![
+                FindingProducerSummary::new("eslint", "passed").finding_count(1)
+            ],
+            summary: None,
+            self_check_capture: None,
+            extension_phase_timings: Vec::new(),
+            cargo_target: None,
+        };
+
+        let (output, exit_code) = from_main_workflow(result);
+
+        assert_eq!(exit_code, 1);
+        let expected = "baseline drift: 1 new eslint finding (src/editor/index.js:5)";
+        assert_eq!(output.phase.summary, expected);
+        let failure = output.failure.expect("drift failure");
+        assert_eq!(failure.category, PhaseFailureCategory::Findings);
+        assert_eq!(failure.summary, expected);
     }
 
     /// A passing lint only claims "no findings" when there were none; advisory
