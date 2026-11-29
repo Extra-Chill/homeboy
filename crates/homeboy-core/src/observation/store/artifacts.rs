@@ -1779,6 +1779,34 @@ impl ObservationStore {
         collect_rows(rows, "collect artifact cleanup candidates")
     }
 
+    /// Fetch dependent artifacts with one indexed lookup over the selected run page.
+    pub(crate) fn terminal_retention_artifacts(
+        &self,
+        run_ids: &[String],
+        limit: usize,
+    ) -> Result<Vec<ArtifactCleanupCandidateRecord>> {
+        let ids = serde_json::to_string(run_ids)
+            .map_err(|error| Error::internal_json(error.to_string(), None))?;
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT a.id, a.run_id, a.kind, a.artifact_type, a.path, a.url,
+                    a.public_url, a.viewer_url, a.viewer_links_json, a.sha256,
+                    a.size_bytes, a.mime, a.metadata_json, a.created_at,
+                    r.kind, r.component_id, r.started_at, r.status
+             FROM json_each(?1) ids
+             CROSS JOIN runs r ON r.id = ids.value
+             CROSS JOIN artifacts a ON a.run_id = r.id
+             ORDER BY ids.key
+             LIMIT ?2",
+            )
+            .map_err(sqlite_error("prepare terminal run artifacts"))?;
+        let rows = statement
+            .query_map(params![ids, limit], row_to_artifact_cleanup_candidate)
+            .map_err(sqlite_error("read terminal run artifacts"))?;
+        collect_rows(rows, "collect terminal run artifacts")
+    }
+
     pub fn delete_artifact_record(&self, artifact_id: &str) -> Result<bool> {
         validate_required("artifact_id", artifact_id)?;
         let rows = execute_with_retry(&self.connection, "delete artifact record", || {
