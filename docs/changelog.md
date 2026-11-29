@@ -4,6 +4,18 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.507.1] - 2026-11-29
+
+### Fixed
+- keep isolated temp paths short enough for Unix sockets
+- report checkout-less GitHub release lookup failures
+- resolve registered sources independently of the caller directory
+- keep component discovery out of placement preflight
+- prevent Linux scope cleanup from signaling reused PIDs
+- publish Homeboy recovery commands when reconciliation fails
+- remove chat-bridge assumptions from Homeboy core
+- rework published Cook feedback through its PR
+
 ## [0.507.0] - 2026-11-29
 
 ### Added
