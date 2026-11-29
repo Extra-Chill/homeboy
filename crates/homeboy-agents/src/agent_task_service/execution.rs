@@ -1100,7 +1100,7 @@ fn retry_reservation_metadata(
     let value = serde_json::to_value(&preparation)
         .map_err(|error| Error::internal_json(error.to_string(), None))?;
     let recipe = recipes.load_recipe(&retry.cook_id)?;
-    let metadata = serde_json::Map::from_iter([
+    let mut metadata = serde_json::Map::from_iter([
         ("cook_id".into(), json!(retry.cook_id)),
         ("execution_retry_preparation".into(), value),
         (
@@ -1108,6 +1108,7 @@ fn retry_reservation_metadata(
             recipe.promotion_transport["attempt_dispatch"].clone(),
         ),
     ]);
+    super::cook_pre_execution::extend_inherited_placement(&recipe, &mut metadata);
     Ok((preparation, metadata))
 }
 

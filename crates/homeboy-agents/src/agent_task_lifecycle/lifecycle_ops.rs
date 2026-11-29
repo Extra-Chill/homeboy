@@ -1479,7 +1479,8 @@ pub fn normalize_missing_execution_placement_decision_in_store(
     let reason = if persisted.is_submission_stamp() {
         "durable run carried a submission-derived placement decision"
     } else if inherited
-        && (persisted.permits_local_execution() || !decision.permits_local_execution())
+        && homeboy_core::parsed_command_preflight::PlacementDirective::from(decision)
+            == homeboy_core::parsed_command_preflight::PlacementDirective::from(&persisted)
     {
         "durable run carried a placement decision inherited from its Cook mission"
     } else {
@@ -1556,11 +1557,8 @@ pub fn inherit_cook_execution_placement_decision_in_store(
                 Some("serialize inherited placement decision".to_string()),
             )
         })?;
-    record.metadata["execution_placement_inherited"] = json!({
-        "at": now_timestamp(),
-        "source": "cook_recipe_attempt_dispatch",
-        "decision_id": decision.decision_id,
-    });
+    record.metadata["execution_placement_inherited"] =
+        crate::agent_task_service::cook_pre_execution::inherited_placement_evidence(decision);
     lifecycle_store.commit_record(&mut record)?;
     Ok(true)
 }
@@ -2421,6 +2419,22 @@ where
         if !replaces_control_plane_submission {
             if let Some(value) = existing.metadata.get("control_plane_submission") {
                 record.metadata["control_plane_submission"] = value.clone();
+            }
+        }
+        if existing.metadata["cook_id"].is_string()
+            && existing.metadata["execution_placement_decision"]["selected"] == "lab"
+            && plan.metadata["execution_placement_decision"].is_null()
+        {
+            // A controller-side resubmission before Lab handoff may still be
+            // using the unstamped recipe plan. Its local submission default
+            // has no authority over the Cook's recorded Lab selection.
+            for key in [
+                "execution_placement_decision",
+                "execution_placement_inherited",
+            ] {
+                if let Some(value) = existing.metadata.get(key) {
+                    record.metadata[key] = value.clone();
+                }
             }
         }
         if pre_execution_recovery {

@@ -75,7 +75,8 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     }
     let target = resolve_cook_reader_target(&args.run_id, false)?;
     let run_id = &target.run_id;
-    // Diagnosis reads recorded evidence, never live runner state.
+    // Classify from recorded evidence. The bounded placement probe below only
+    // informs recovery guidance; it cannot rewrite the recorded failure.
     let durable_read = agent_task_lifecycle::durable_local_read(run_id)?;
     let record = durable_read.record;
     let aggregate = durable_read.aggregate;
@@ -243,12 +244,36 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         retry_replay_action(&replay_record)
     });
     let replay_probe_timed_out = retry_probe.is_none();
-    let retry = retry_probe.unwrap_or_else(|| {
+    let mut retry = retry_probe.unwrap_or_else(|| {
         RetryReplayAction::unavailable(
             json!({ "runner_id": record.runner_id() }),
             "probe_timed_out: replay workspace admission",
         )
     });
+    let decision = agent_task_service::cook_recovery_placement_decision(&record);
+    let runner_id = decision
+        .as_ref()
+        .and_then(|decision| decision.runner.as_ref())
+        .map(|runner| runner.runner_id.as_str())
+        .or_else(|| record.runner_id());
+    let lab_cook = record.metadata["cook_id"].is_string()
+        && decision.as_ref().is_some_and(|decision| {
+            decision.selected == homeboy_lab_contract::EffectiveExecutionPlacement::Lab
+        });
+    let runner_readiness = runner_id
+        .filter(|_| lab_cook)
+        .map(diagnose_runner_readiness);
+    if retry.action.is_some()
+        && retry.owner["runner_id"].as_str() == runner_id
+        && runner_readiness
+            .as_ref()
+            .is_some_and(|readiness| readiness["connected"] != true)
+    {
+        retry = RetryReplayAction::unavailable(
+            retry.owner,
+            "runner connection is not confirmed; check runner status before retrying",
+        );
+    }
     let lab_snapshot_failure = lab_snapshot_recovery_projection(&record, &retry);
     let next_commands = if gate_failure.is_some() {
         Vec::new() // The shared classification table below owns gate actions.
@@ -293,6 +318,13 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         "probe_timed_out": (replay_probe_timed_out.then_some("replay_workspace_admission").into_iter().collect::<Vec<_>>()),
         "continuation_admission": record.metadata.get("cook_continuation_admission"),
         "retry_replay": retry.projection(),
+        "recovery_placement": {
+            "original_decision": decision,
+            "resolved_runner": runner_id,
+            "runner_readiness": runner_readiness,
+            "controller_resource_state": diagnose_controller_resources(),
+            "implicit_local_fallback": if lab_cook { Some(false) } else { None },
+        },
         "lab_snapshot_failure": lab_snapshot_failure,
         "next_commands": next_commands,
     });
@@ -369,15 +401,23 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     if gate_failure.is_some() {
         project_gate_failure(&mut value, gate_failure, run_id);
     } else if let Some(plan) = recovery_plan {
-        let action = cook_diagnose_next_action(&plan.step, &recovery_prefix, &plan.cook_id);
-        value["next_commands"] = json!([action.command]);
+        let actions = cook_diagnose_recovery_actions(
+            &plan,
+            &recovery_prefix,
+            runner_id.filter(|_| lab_cook),
+            &retry,
+        );
+        value["next_commands"] = json!(actions
+            .iter()
+            .map(|action| &action.command)
+            .collect::<Vec<_>>());
         value["recovery_step"] = json!(plan.step);
         value["next_action_basis"] = json!(DIAGNOSE_ACTION_BASIS_DIAGNOSIS);
         attach_actionable_metadata(
             &mut value,
             CommandActionableMetadata {
-                run: Some(diagnose_run_ref(&record, record.runner_id())),
-                next_actions: vec![action],
+                run: Some(diagnose_run_ref(&record, runner_id)),
+                next_actions: actions,
                 ..Default::default()
             },
         );
@@ -387,7 +427,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
             &record,
             aggregate.as_ref(),
             &missing_artifacts,
-            record.runner_id(),
+            runner_id,
             retry.action.as_ref(),
             retry.continuation.as_ref(),
             runner_cancellation.is_some(),
@@ -412,6 +452,18 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         value["recovery_attempt"] = step;
     }
     preserve_controller_owner_placement_with_prefix(&mut value, run_id, &recovery_prefix);
+    if let Some(actions) = value
+        .pointer_mut(&format!("/{ACTIONABLE_METADATA_KEY}/next_actions"))
+        .and_then(Value::as_array_mut)
+    {
+        for action in actions {
+            let delta = action
+                .pointer("/action/evidence/placement_delta")
+                .cloned()
+                .unwrap_or_else(|| json!({ "requested": "unchanged", "resolved": "unchanged" }));
+            action["placement_delta"] = delta;
+        }
+    }
     // Placement is an observation: an unreadable control-plane projection
     // reports `pending` rather than failing the diagnosis.
     value["placement"] = crate::commands::run_placement::placement(
@@ -435,6 +487,42 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         value["summary"] = json!(format!("{summary} (slowest gate phase: {slowest})"));
     }
     Ok((value, 0))
+}
+
+fn diagnose_runner_readiness(runner_id: &str) -> Value {
+    use homeboy::runner::runners::{runner_admission_snapshot, RunnerAdmissionReadiness};
+    let runner_id = runner_id.to_owned();
+    let deadline = std::time::Instant::now() + DIAGNOSTIC_PROBE_TIMEOUT;
+    bounded_diagnostic_probe(
+        DIAGNOSTIC_PROBE_TIMEOUT,
+        move || match runner_admission_snapshot(
+            &runner_id,
+            Some(deadline),
+            RunnerAdmissionReadiness::Configured,
+        ) {
+            Ok(snapshot) => json!({
+                "state": snapshot.summary.readiness_state.as_deref().unwrap_or("unobserved"),
+                "connected": snapshot.summary.connected,
+                "accepting_jobs": snapshot.summary.accepting_jobs,
+                "reasons": snapshot.summary.reasons,
+            }),
+            Err(_) => json!({ "state": "unobserved" }),
+        },
+    )
+    .unwrap_or_else(|| json!({ "state": "probe_timed_out" }))
+}
+
+fn diagnose_controller_resources() -> Value {
+    bounded_diagnostic_probe(DIAGNOSTIC_PROBE_TIMEOUT, || {
+        match crate::commands::resources::run_preflight() {
+            Ok((resources, _)) => json!({
+                "state": resources.recommendation,
+                "load": resources.load,
+            }),
+            Err(_) => json!({ "state": "unobserved" }),
+        }
+    })
+    .unwrap_or_else(|| json!({ "state": "probe_timed_out" }))
 }
 
 /// Status and diagnose use the same retained-report projection and action table.
@@ -500,7 +588,26 @@ pub(super) fn project_gate_failure(value: &mut Value, failure: Option<Value>, ru
     }
 }
 
-/// Diagnose's Cook next action is exactly the shared recovery renderer's.
+pub(super) fn cook_diagnose_recovery_actions(
+    plan: &agent_task_service::CookRecoveryPlan,
+    prefix: &str,
+    lab_runner: Option<&str>,
+    retry: &RetryReplayAction,
+) -> Vec<CommandNextAction> {
+    let mut actions = Vec::new();
+    if let Some(runner) = lab_runner.filter(|_| plan.step == CookRecoveryStep::Retry) {
+        if retry.owner["runner_id"].as_str() == Some(runner) {
+            actions.extend(retry.action.clone());
+        }
+        if actions.is_empty() {
+            actions.extend(lost_runner_actions(Some(runner)));
+        }
+    }
+    actions.push(cook_diagnose_next_action(&plan.step, prefix, &plan.cook_id));
+    actions
+}
+
+/// Use the shared recovery renderer for the Cook's default next step.
 pub(super) fn cook_diagnose_next_action(
     step: &CookRecoveryStep,
     prefix: &str,
@@ -1256,10 +1363,7 @@ pub(super) fn retry_replay_action(record: &AgentTaskRunRecord) -> RetryReplayAct
             }
         }
     }
-    let decision = serde_json::from_value::<homeboy_lab_contract::ExecutionPlacementDecision>(
-        record.metadata["execution_placement_decision"].clone(),
-    )
-    .ok();
+    let decision = agent_task_service::cook_recovery_placement_decision(record);
     let decision_lab_runner = decision
         .as_ref()
         .filter(|decision| {
@@ -1267,14 +1371,20 @@ pub(super) fn retry_replay_action(record: &AgentTaskRunRecord) -> RetryReplayAct
         })
         .and_then(|decision| decision.runner.as_ref())
         .map(|runner| runner.runner_id.as_str());
-    let runner_id = record
-        .runner_id()
-        .or(decision_lab_runner)
+    let runner_id = decision_lab_runner
+        .or_else(|| record.runner_id())
         .filter(|id| !id.trim().is_empty());
+    let cook_owned = record.metadata["cook_id"].is_string();
     let local_owner = match runner_id {
         Some(runner_id) => json!({ "placement": "runner", "runner_id": runner_id }),
-        // A Lab-required decision must never be replayed onto the controller.
-        None if decision.as_ref().is_some_and(lab_required) => json!({ "placement": "lab" }),
+        // Even when policy allows an override, replay is not that override.
+        None if decision.as_ref().is_some_and(|decision| {
+            decision.selected == homeboy_lab_contract::EffectiveExecutionPlacement::Lab
+                || lab_required(decision)
+        }) =>
+        {
+            json!({ "placement": "lab" })
+        }
         None => json!({ "placement": "local" }),
     };
     let plan = match agent_task_lifecycle::load_plan(&record.run_id) {
@@ -1324,7 +1434,20 @@ pub(super) fn retry_replay_action(record: &AgentTaskRunRecord) -> RetryReplayAct
         (owner, action)
     } else {
         let owner = local_owner;
-        let action = owner_bound_retry_action(&record.run_id, runner_id, owner.clone());
+        let mut action = owner_bound_retry_action(&record.run_id, runner_id, owner.clone());
+        if let Some(executable) = &mut action.action {
+            if let Some(evidence) = &mut executable.evidence {
+                evidence["placement_delta"] = if cook_owned && owner["placement"] != "local" {
+                    json!({ "requested": "unchanged", "resolved": "unchanged", "runner_pin": runner_id })
+                } else {
+                    json!({
+                        "requested": owner["placement"],
+                        "resolved": if runner_id.is_some() { "lab" } else { owner["placement"].as_str().unwrap_or("unknown") },
+                        "runner_pin": runner_id,
+                    })
+                };
+            }
+        }
         (owner, action)
     };
     RetryReplayAction {
@@ -1359,6 +1482,7 @@ pub(super) fn lab_replay_retry_action(run_id: &str, owner: Value) -> CommandNext
             "owner": owner,
             "replay_ready": true,
             "materialization_identity": true,
+            "placement_delta": { "requested": "lab", "resolved": "lab" },
         })),
     )
 }
