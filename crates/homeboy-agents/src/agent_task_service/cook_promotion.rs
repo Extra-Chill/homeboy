@@ -5021,6 +5021,19 @@ pub(crate) fn bind_report_to_stores(
             )
         })
         .flatten();
+    // A Cook whose attempt never materialized has no lifecycle record to hold
+    // its controller failure; the report's `primary_failure` is the only
+    // carrier, so the rebuilt context keeps naming it (#19411).
+    if let (Some(context), Some(primary)) = (
+        report.failure_context.as_mut(),
+        report.primary_failure.as_ref(),
+    ) {
+        if context.lifecycle_state == RECIPE_ONLY_LIFECYCLE_STATE && context.diagnostic.is_none() {
+            context.phase = primary.phase.clone();
+            context.reason_code = primary.operation.clone();
+            context.diagnostic = primary.diagnostic.clone();
+        }
+    }
     if let (Some(context), Some(enriched)) =
         (report.failure_context.as_mut(), enriched_failure_context)
     {
@@ -5145,6 +5158,10 @@ pub(crate) fn pre_provider_diagnostic_cause<'a>(
 /// Build recovery coordinates from durable controller records only. Provider
 /// failures contribute only a bounded, redacted causal command projection;
 /// expanded output remains behind `diagnose`.
+/// Lifecycle state of a Cook attempt whose immutable recipe is durable but
+/// whose lifecycle record was never written.
+pub(crate) const RECIPE_ONLY_LIFECYCLE_STATE: &str = "recipe_persisted_without_lifecycle_record";
+
 pub fn cook_failure_context(
     cook_id: &str,
     latest_run_id: Option<&str>,
@@ -5213,7 +5230,7 @@ pub(crate) fn cook_failure_context_with_probe_policy(
     let lifecycle_state = record
         .as_ref()
         .map(|record| format!("{:?}", record.state()))
-        .unwrap_or_else(|| "recipe_persisted_without_lifecycle_record".to_string());
+        .unwrap_or_else(|| RECIPE_ONLY_LIFECYCLE_STATE.to_string());
     let recovery_legal = record
         .as_ref()
         .is_some_and(|record| record.metadata.get("superseded_by_run_id").is_none());
@@ -5595,6 +5612,13 @@ pub(crate) fn cook_failure_context_with_probe_policy(
             )
         });
     let promotion_provenance = promotion;
+    let (recovery_legal, recovery_actions) = recipe_only_recovery(
+        record.is_none(),
+        provider_executions_consumed,
+        &chronological_latest_run_id,
+        recovery_legal,
+        recovery_actions,
+    );
     Some(super::AgentTaskCookFailureContext {
         cook_id: cook_id.to_string(),
         latest_run_id: chronological_latest_run_id,
@@ -6381,6 +6405,43 @@ fn cook_recovery_actions_with_prefix(
         next_actions,
         step,
     }
+}
+
+/// A durable recipe whose attempt never materialized, with no provider work
+/// consumed, is recoverable: `recover` continues the exact attempt, which
+/// materializes its lifecycle record from the immutable recipe before any
+/// provider work. This is the step `plan_cook_recovery` performs for the same
+/// state, so the report no longer tells the operator to start over (#19411).
+fn recipe_only_recovery(
+    record_missing: bool,
+    provider_executions_consumed: u64,
+    run_id: &str,
+    recovery_legal: bool,
+    actions: CookRecoveryActions,
+) -> (bool, CookRecoveryActions) {
+    if !record_missing || provider_executions_consumed > 0 {
+        return (recovery_legal, actions);
+    }
+    let prefix = super::cook_recovery_command_prefix(run_id);
+    let command = |args: &[&str]| super::cook_recovery_command_with_prefix(&prefix, args);
+    let step = super::CookRecoveryStep::Continue;
+    let mut legal_actions = vec![super::AgentTaskCookRecoveryAction {
+        action: "status".to_string(),
+        command: command(&["status", run_id]),
+    }];
+    legal_actions.extend(step.recovery_actions(&prefix, run_id));
+    (
+        true,
+        CookRecoveryActions {
+            reason: format!(
+                "The immutable Cook recipe is durable but attempt `{run_id}` never materialized a lifecycle record and no provider work ran. Continue the exact attempt to materialize it from the recipe: {}",
+                command(&["recover", run_id])
+            ),
+            next_actions: legal_actions.clone(),
+            legal_actions,
+            step,
+        },
+    )
 }
 
 fn exact_checkpoint_candidate_mismatch(diagnostic: &Option<Value>) -> bool {

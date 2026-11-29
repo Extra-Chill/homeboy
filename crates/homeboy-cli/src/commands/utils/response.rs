@@ -804,7 +804,16 @@ pub(crate) fn nested_report_failure(exit_code: i32, report: &Value) -> Option<Va
     if !report.is_object() {
         return None;
     }
-    let diagnostics = failure_diagnostics_for_data(exit_code, &None, &[], report)?;
+    // A Cook report without a projected diagnostic still declares its cause
+    // in `primary_failure` or `failure_context.reason_code`; prefer that over
+    // the generic typed-result fallback (#19411).
+    let diagnostics = match failure_diagnostics_for_data(exit_code, &None, &[], report) {
+        Some(generic) if generic.code == "command.result" => {
+            cook_report_declared_cause(exit_code, report).unwrap_or(generic)
+        }
+        Some(diagnostics) => diagnostics,
+        None => cook_report_declared_cause(exit_code, report)?,
+    };
     let mut details = diagnostics.details;
     // The generic typed-result fallback embeds the whole report; the parent
     // already keeps the report's evidence, so carry only the causal fields.
@@ -990,6 +999,95 @@ fn deploy_failure_diagnostics(exit_code: i32, data: &Value) -> Option<CommandDia
 /// Cook reports retain controller and continuation refusals under the durable
 /// failure context. Promote that causal record before the generic exit fallback
 /// can erase it from the command envelope.
+/// The cause a Cook report declares outside `failure_context.diagnostic`:
+/// its bounded `primary_failure`, else the failure context's `reason_code`
+/// with the recovery it names.
+fn cook_report_declared_cause(exit_code: i32, report: &Value) -> Option<CommandDiagnostics> {
+    let context = report
+        .get("failure_context")
+        .filter(|value| value.is_object());
+    let nonempty = |value: Option<&Value>| {
+        value
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+    };
+    let mut details = Map::new();
+    for field in ["cook_id", "status", "latest_run_id"] {
+        if let Some(value) = report.get(field).filter(|value| !value.is_null()) {
+            details.insert(field.to_string(), value.clone());
+        }
+    }
+    if let Some(context) = context {
+        for field in [
+            "lifecycle_state",
+            "phase",
+            "reason_code",
+            "provider_executions_consumed",
+            "recovery_legal",
+            "recovery_reason",
+        ] {
+            if let Some(value) = context.get(field).filter(|value| !value.is_null()) {
+                details.insert(field.to_string(), value.clone());
+            }
+        }
+    }
+    let next_actions = context
+        .and_then(|context| context.get("next_actions"))
+        .cloned()
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default();
+    let primary = report
+        .get("primary_failure")
+        .filter(|value| value.is_object())
+        .and_then(|primary| {
+            let message = nonempty(primary.pointer("/diagnostic/deepest_cause/message"))
+                .or_else(|| nonempty(primary.pointer("/diagnostic/message")))
+                .or_else(|| nonempty(primary.get("stderr_excerpt")))?;
+            Some((primary, message))
+        });
+    if let Some((primary, message)) = primary {
+        let code = nonempty(primary.pointer("/diagnostic/deepest_cause/code"))
+            .or_else(|| nonempty(primary.get("operation")))
+            .unwrap_or_else(|| "agent_task.cook_failure".to_string());
+        details.insert("primary_failure".to_string(), primary.clone());
+        return Some(declared_failure_diagnostics(
+            exit_code,
+            DeclaredFailure {
+                code,
+                message,
+                details,
+                stdout_tail: None,
+                stderr_tail: None,
+                next_actions,
+                retryable: None,
+            },
+            "/primary_failure",
+        ));
+    }
+    let context = context?;
+    let reason_code = nonempty(context.get("reason_code"))?;
+    let status = nonempty(report.get("status")).unwrap_or_else(|| "failed".to_string());
+    let message = match nonempty(context.get("recovery_reason")) {
+        Some(reason) => format!("Cook {status}: {reason_code}; {reason}"),
+        None => format!("Cook {status}: {reason_code}"),
+    };
+    Some(declared_failure_diagnostics(
+        exit_code,
+        DeclaredFailure {
+            code: format!("agent_task.{reason_code}"),
+            message,
+            details,
+            stdout_tail: None,
+            stderr_tail: None,
+            next_actions,
+            retryable: None,
+        },
+        "/failure_context/reason_code",
+    ))
+}
+
 fn cook_failure_context_diagnostics(data: &Value) -> Option<DeclaredFailure> {
     let context = data.get("failure_context")?.as_object()?;
     let diagnostic = context.get("diagnostic")?.as_object()?;
