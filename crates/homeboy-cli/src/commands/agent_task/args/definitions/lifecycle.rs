@@ -360,12 +360,8 @@ pub struct ReviewArgs {
     /// Target managed worktree handle for the review candidate.
     #[arg(long, value_name = "HANDLE")]
     pub to_worktree: Option<String>,
-    /// Exact argv element for the promotion apply provider; repeat per element.
-    #[arg(
-        long = "provider-argv",
-        value_name = "ARG",
-        long_help = "Promotion-only apply-provider invocation argument. Repeat once per exact argv element: the first is the executable and later values are its arguments; values are never shell-split. This cannot select an executor. The provider reads stdin request schema `homeboy/agent-task-promotion-apply-request/v1` and writes response schema `homeboy/agent-task-promotion-apply-response/v1` with required `workspace_path`."
-    )]
+    /// Legacy promotion-provider argv. Omit it for native promotion.
+    #[arg(long = "provider-argv", value_name = "ARG")]
     pub provider_argv: Vec<String>,
 }
 #[derive(Args, Debug)]

@@ -1101,7 +1101,8 @@ pub(super) fn ensure_verified(
         Err(error) => {
             ctx.push_attempt(record, None);
             let selection_required = error.details["selection_required"] == Value::Bool(true);
-            let recovery = if selection_required {
+            let diagnostic = bounded_error_diagnostic(&error);
+            let stop_reason = if selection_required {
                 lifecycle_store.record_metadata_value(
                     run_id,
                     "cook_selection_required",
@@ -1109,19 +1110,29 @@ pub(super) fn ensure_verified(
                 )?;
                 "Cook found distinct canonical patch candidates. Select one of the exact commands in failure_context before promotion.".to_string()
             } else {
-                "promotion provider response was rejected. The successful candidate remains durable; use failure_context to inspect or continue the Cook.".to_string()
+                let cause = diagnostic["deepest_cause"]["message"]
+                    .as_str()
+                    .or_else(|| diagnostic["message"].as_str())
+                    .unwrap_or("no diagnostic available");
+                let preflight = cook_recovery_command_with_prefix(
+                    &cook_recovery_command_prefix_for_record(record),
+                    &["recover", run_id, "--preflight"],
+                );
+                format!(
+                    "Promotion failed: {cause}. Cook retained this attempt and its artifacts. See failure_context for recovery, or check admission with `{preflight}`."
+                )
             };
             agent_task_lifecycle::record_cook_controller_failure_in_store(
                 lifecycle_store,
                 run_id,
-                &bounded_error_diagnostic(&error),
+                &diagnostic,
             )?;
             let status = if selection_required {
                 CookStatus::SelectionRequired
             } else {
                 CookStatus::DurableFailure
             };
-            let report = ctx.report(status, None, Some(&recovery), 1);
+            let report = ctx.report(status, None, Some(&stop_reason), 1);
             return Ok(ControlFlow::Break(report));
         }
     };

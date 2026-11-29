@@ -49,25 +49,7 @@ pub fn preflight_managed_workspace(to_workspace: &str) -> Result<()> {
 /// runner, so promotion stays within the runner without requiring a controller
 /// workspace provider.
 pub fn apply_materialized_workspace_patch(workspace: &Path, request_json: &str) -> Result<String> {
-    let request: AgentTaskPromotionApplyRequest =
-        serde_json::from_str(request_json).map_err(|error| {
-            Error::validation_invalid_json(
-                error,
-                Some("agent-task promotion provider request".to_string()),
-                None,
-            )
-        })?;
-    if request.schema != AGENT_TASK_PROMOTION_APPLY_REQUEST_SCHEMA {
-        return Err(Error::validation_invalid_argument(
-            "promotion_provider.request.schema",
-            format!(
-                "expected {}, got {}",
-                AGENT_TASK_PROMOTION_APPLY_REQUEST_SCHEMA, request.schema
-            ),
-            None,
-            None,
-        ));
-    }
+    let request = decode_apply_request(request_json)?;
     validate_provider_workspace_path(workspace)?;
     super::destination::check(workspace, None)?;
     // The provider can run in a different materialized workspace from the
@@ -158,6 +140,72 @@ pub fn apply_materialized_workspace_patch(workspace: &Path, request_json: &str) 
             error.to_string(),
             Some("serialize promotion provider response".to_string()),
         )
+    })
+}
+
+fn decode_apply_request(input: &str) -> Result<AgentTaskPromotionApplyRequest> {
+    const REQUEST: &str = "promotion_provider.request";
+    const SCHEMA: &str = "promotion_provider.request.schema";
+    // Check the discriminator before interpreting any patch-specific fields.
+    let payload: serde_json::Value = serde_json::from_str(input).map_err(|error| {
+        Error::invalid_argument(
+            REQUEST,
+            format!(
+                "malformed JSON at line {}, column {}",
+                error.line(),
+                error.column()
+            ),
+        )
+    })?;
+    let schema = payload
+        .as_object()
+        .ok_or_else(|| Error::invalid_argument(REQUEST, "expected a JSON object"))?
+        .get("schema");
+    let expected = AGENT_TASK_PROMOTION_APPLY_REQUEST_SCHEMA;
+    if schema.and_then(serde_json::Value::as_str) != Some(expected) {
+        let actual = match schema {
+            None => "missing schema",
+            Some(serde_json::Value::String(name))
+                if name.len() <= 128
+                    && name.starts_with("homeboy/")
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"/-_.".contains(&b)) =>
+            {
+                name
+            }
+            Some(serde_json::Value::String(_)) => "unrecognized schema identifier",
+            Some(_) => "non-string schema",
+        };
+        return Err(Error::invalid_argument(
+            SCHEMA,
+            format!("expected {expected}, got {actual}"),
+        ));
+    }
+    // Deserialize the original input so duplicate fields are still rejected.
+    let mut deserializer = serde_json::Deserializer::from_str(input);
+    serde_path_to_error::deserialize(&mut deserializer).map_err(|error| {
+        let path = error.path().to_string();
+        let field = if path == "." {
+            REQUEST.to_string()
+        } else {
+            format!("{REQUEST}.{path}")
+        };
+        let cause = error.inner();
+        let message = cause.to_string();
+        // Missing and duplicate fields name only fields defined by the contract.
+        // Other serde errors may embed the rejected value (e.g. patch text).
+        let problem =
+            if message.starts_with("missing field `") || message.starts_with("duplicate field `") {
+                message
+            } else {
+                format!(
+                    "invalid {expected} field at line {}, column {}",
+                    cause.line(),
+                    cause.column()
+                )
+            };
+        Error::invalid_argument(field, problem)
     })
 }
 
@@ -294,9 +342,8 @@ pub(crate) struct AgentTaskPromotionApplyRequest {
     pub(crate) trusted_unpushed_candidate_destination: Option<TrustedUnpushedCandidateDestination>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct AgentTaskPromotionApplyResponse {
-    #[serde(default)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+struct AgentTaskPromotionApplyResponse {
     schema: String,
     workspace_path: String,
     #[serde(default)]
@@ -333,9 +380,9 @@ fn validate_provider_workspace_path(path: &Path) -> Result<()> {
     match output_allow_empty(path, &["rev-parse", "--is-inside-work-tree"]) {
         Some(value) if value == "true" => Ok(()),
         _ => Err(Error::validation_invalid_argument(
-            "promotion_provider.response.workspace_path",
+            "promotion.workspace_path",
             format!(
-                "promotion provider response workspace_path is not a git worktree: {}",
+                "promotion workspace is not a git worktree: {}",
                 path.display()
             ),
             None,
