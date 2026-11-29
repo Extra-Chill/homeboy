@@ -7,6 +7,14 @@ use std::time::Duration;
 #[cfg(unix)]
 const PROCESS_GROUP_CLEANUP_GRACE: Duration = Duration::from_millis(200);
 
+#[cfg(all(test, unix))]
+thread_local! {
+    // Tests that need proof of graceful completion can use a watchdog rather
+    // than require a child to be scheduled within the production grace period.
+    pub(crate) static TEST_CLEANUP_GRACE: std::cell::Cell<Duration> =
+        const { std::cell::Cell::new(PROCESS_GROUP_CLEANUP_GRACE) };
+}
+
 #[cfg(unix)]
 static ACTIVE_CLEANUP_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
@@ -231,9 +239,13 @@ fn cleanup_process_group(
 ) -> Option<ProcessCleanupReport> {
     #[cfg(not(target_os = "linux"))]
     let _ = context;
+    #[cfg(test)]
+    let grace = TEST_CLEANUP_GRACE.get();
+    #[cfg(not(test))]
+    let grace = PROCESS_GROUP_CLEANUP_GRACE;
     #[cfg(target_os = "linux")]
     if let Some(containment) = containment {
-        match containment.cleanup_with_grace(PROCESS_GROUP_CLEANUP_GRACE, context) {
+        match containment.cleanup_with_grace(grace, context) {
             Ok(cleanup) if cleanup.complete => return None,
             Ok(cleanup) => {
                 return Some(ProcessCleanupReport {
@@ -244,7 +256,7 @@ fn cleanup_process_group(
                 });
             }
             Err(error) => {
-                cleanup_process_group_fallback(pgid);
+                cleanup_process_group_fallback_within(pgid, grace);
                 return Some(ProcessCleanupReport {
                     incomplete: format!("process containment cleanup failed: {error}"),
                 });
@@ -252,13 +264,8 @@ fn cleanup_process_group(
         }
     }
 
-    cleanup_process_group_fallback(pgid);
+    cleanup_process_group_fallback_within(pgid, grace);
     None
-}
-
-#[cfg(unix)]
-fn cleanup_process_group_fallback(pgid: libc::pid_t) {
-    cleanup_process_group_fallback_within(pgid, PROCESS_GROUP_CLEANUP_GRACE);
 }
 
 #[cfg(unix)]
@@ -333,7 +340,7 @@ mod tests {
             .expect("spawn group leader");
         let pgid = child.id() as libc::pid_t;
 
-        cleanup_process_group_fallback(pgid);
+        cleanup_process_group_fallback_within(pgid, PROCESS_GROUP_CLEANUP_GRACE);
         let status = child.wait().expect("leader is reaped");
         assert!(!status.success(), "the running group was terminated");
     }

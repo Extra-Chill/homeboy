@@ -1393,6 +1393,27 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn sigterm_allows_child_process_group_to_exit_gracefully() {
+        const FIXTURE: &str = "HOMEBOY_TEST_LOCAL_EXEC_SIGTERM";
+        if std::env::var_os(FIXTURE).is_none() {
+            // The signal latch is process-wide. Parallel local commands can
+            // reset or consume it, so send the real signal only in a fixture
+            // process running this test alone.
+            let (_, module) = module_path!().split_once("::").expect("test module path");
+            let test = format!("{module}::sigterm_allows_child_process_group_to_exit_gracefully");
+            let fixture = Command::new(std::env::current_exe().expect("test executable"))
+                .args(["--exact", &test])
+                .env(FIXTURE, "1")
+                .output()
+                .expect("run isolated SIGTERM test");
+            let stdout = String::from_utf8_lossy(&fixture.stdout);
+            assert!(
+                fixture.status.success() && stdout.contains("1 passed"),
+                "SIGTERM fixture failed: {stdout}\n{}",
+                String::from_utf8_lossy(&fixture.stderr)
+            );
+            return;
+        }
+
         let run_dir = tempfile::tempdir().expect("run dir");
         let key = crate::engine::run_dir::run_dir_env();
         let value = run_dir.path().to_string_lossy().to_string();
@@ -1426,6 +1447,8 @@ mod tests {
         // traps; a background sleep plus `wait` can exit before TERM reaches
         // the shell if cleanup signals the sleep first. The builtin loop
         // cannot finish except through the trap (or the bounded timeout).
+        use crate::server::process_cleanup::TEST_CLEANUP_GRACE;
+        TEST_CLEANUP_GRACE.set(Duration::from_secs(30));
         let output = execute_local_command_in_dir_with_timeout(
             "trap 'printf graceful > \"$MARKER\"; exit 0' TERM; : > \"$READY\"; while :; do :; done",
             None,
@@ -1434,7 +1457,7 @@ mod tests {
         );
         interrupter.join().expect("interrupter");
 
-        assert_eq!(output.exit_code, 143);
+        assert_eq!(output.exit_code, 143, "{}", output.stderr);
         assert_eq!(
             std::fs::read_to_string(marker).expect("graceful marker"),
             "graceful"

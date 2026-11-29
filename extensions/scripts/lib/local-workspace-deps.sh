@@ -372,15 +372,16 @@ homeboy_local_workspace_lock_acquire() {
         printf -v "$handle_var" 'fd:%s' "$fd"
         return 0
     fi
+    command -v node >/dev/null 2>&1 || return 1
     local lock="${root}/${key}.lock" announced=""
-    while ! mkdir "$lock" 2>/dev/null; do
+    while ! _homeboy_local_workspace_lock_mkdir "$lock"; do
         holder="$(cat "${lock}/pid" 2>/dev/null || true)"
         if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
             # Reclaim under a second mkdir mutex and re-read the holder, so
             # two waiters that both saw the dead PID cannot delete the lock a
             # third process acquired in between. A reclaim mutex abandoned by
             # a killed waiter expires after a minute.
-            if mkdir "${lock}.reclaim" 2>/dev/null; then
+            if _homeboy_local_workspace_lock_mkdir "${lock}.reclaim"; then
                 if [ "$(cat "${lock}/pid" 2>/dev/null || true)" = "$holder" ]; then
                     rm -rf "$lock"
                 fi
@@ -399,9 +400,19 @@ homeboy_local_workspace_lock_acquire() {
         sleep 1
         waited=$((waited + 1))
     done
-    printf '%s' "$$" > "${lock}/pid"
+    if ! printf '%s' "${BASHPID:-$$}" > "${lock}/pid"; then
+        rmdir "$lock" 2>/dev/null || true
+        return 1
+    fi
     printf -v "$handle_var" 'dir:%s' "$lock"
     return 0
+}
+
+# Use Node's non-recursive mkdir directly. Some mkdir(1) implementations
+# report success when a racing process wins creation (e.g. uutils coreutils).
+# The lock must only succeed for the caller whose mkdir syscall succeeds.
+_homeboy_local_workspace_lock_mkdir() {
+    node -e 'require("fs").mkdirSync(process.argv[1])' "$1" 2>/dev/null
 }
 
 homeboy_local_workspace_lock_release() {
