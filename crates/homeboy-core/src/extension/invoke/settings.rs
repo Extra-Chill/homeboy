@@ -33,21 +33,23 @@ pub(crate) fn build_settings_json(
             obj.insert(key.clone(), value.clone());
         }
 
-        // String overrides from `--setting key=value` (always strings).
-        for (key, value) in settings_overrides {
-            merge_string_setting_override(obj, key, value);
-        }
-
-        // Typed-JSON overrides from `--setting-json key=<json>` (preserves
-        // object / array / typed-scalar). Applied AFTER string overrides
-        // so `--setting-json` wins when both target the same key —
-        // typed-JSON is strictly more expressive.
-        for (key, value) in settings_json_overrides {
-            obj.insert(key.clone(), value.clone());
-        }
+        apply_setting_overrides(obj, settings_overrides, settings_json_overrides);
     }
 
     homeboy_core::config::to_json_string(&settings)
+}
+
+/// Apply invocation settings above existing defaults, merging dotted string
+/// keys first and replacing whole values with typed JSON overrides last.
+pub fn apply_setting_overrides(
+    settings: &mut serde_json::Map<String, serde_json::Value>,
+    string_overrides: &[(String, String)],
+    json_overrides: &[(String, serde_json::Value)],
+) {
+    for (key, value) in string_overrides {
+        merge_string_setting_override(settings, key, value);
+    }
+    settings.extend(json_overrides.iter().cloned());
 }
 
 fn merge_string_setting_override(

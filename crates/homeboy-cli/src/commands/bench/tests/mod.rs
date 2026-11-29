@@ -483,6 +483,7 @@ pub(super) fn run_args(
         command: None,
         json: false,
         presentation: PresentationArgs::default(),
+        dry_run: false,
         run: BenchRunArgs {
             comp: PositionalComponentArgs {
                 component: component.map(str::to_string),
@@ -516,6 +517,7 @@ pub(super) fn run_args(
             rig_concurrency: 1,
             scenario_ids,
             profile: None,
+            preset: None,
             ci_profile: None,
             ci_job: None,
             ignore_default_baseline: false,

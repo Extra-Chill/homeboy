@@ -36,6 +36,7 @@ fn make_args(
         command: None,
         json: false,
         presentation: PresentationArgs::default(),
+        dry_run: false,
         run: BenchRunArgs {
             comp: PositionalComponentArgs {
                 component: None,
@@ -69,6 +70,7 @@ fn make_args(
             rig_concurrency: 1,
             scenario_ids: Vec::new(),
             profile: None,
+            preset: None,
             ci_profile: None,
             ci_job: None,
             ignore_default_baseline,
@@ -151,7 +153,7 @@ fn expand(case: &Case) -> homeboy::core::Result<Option<Vec<String>>> {
             case.ignore_default_baseline,
         );
         args.run.comp.component = case.component.map(str::to_string);
-        maybe_expand_default_baseline(&args.run)
+        maybe_expand_default_baseline(&args.run, args.dry_run)
             .map(|expansion| expansion.map(|expansion| expansion.rig_ids))
     })
 }
