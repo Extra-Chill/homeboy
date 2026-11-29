@@ -144,7 +144,7 @@ pub(super) fn prepare_component_deployments_with_payloads(
                     prepared.prepared_artifact = Some(payload.artifact.clone());
                     prepared.skip_build = true;
                     prepared.requested_ref = None;
-                    (prepared, payload_build_ran)
+                    (prepared, payload_build_ran, payload.build_key.clone())
                 }
                 Err(error) => {
                     let mut failure = ComponentDeployResult::failed(
@@ -162,7 +162,7 @@ pub(super) fn prepare_component_deployments_with_payloads(
                 }
             }
         } else {
-            (effective_config, false)
+            (effective_config, false, None)
         };
 
         match prepare_component_deploy(
@@ -175,6 +175,7 @@ pub(super) fn prepare_component_deployments_with_payloads(
             release_artifacts.get(&component.id).cloned(),
         ) {
             Ok(mut prepared) => {
+                prepared.build_key = effective_config.2;
                 if effective_config.1 {
                     record_payload_preparation_build(&mut prepared.build_provenance);
                 }

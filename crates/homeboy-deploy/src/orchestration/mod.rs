@@ -322,8 +322,8 @@ pub(super) fn prepare_components(
             &mut artifacts.release_artifacts,
         )?;
 
-    // Resolve first, then materialize immutable detached worktrees for real deploys.
-    // Dry-run resolves in `run_dry_run_mode` and never creates a worktree.
+    // Materialize exact source for real deploys and outdated previews, which
+    // both need the package for content comparison.
     // A clean checkout already at the resolved commit builds in place; every
     // other (repository, commit) pair is materialized once as a full tree.
     // Shared materialization time is attributed to every component it served.
@@ -626,7 +626,7 @@ pub(super) fn prepare_components(
 
     if config.outdated && config.has_requested_refs() {
         let mut selected = Vec::new();
-        let mut selection_reasons = HashMap::new();
+        let mut preview_results = Vec::new();
         // Each component's remote comparison is independent and read-only, so
         // the SSH round trips run with bounded concurrency. Decisions are
         // applied below in component order, so logs, errors, and the selected
@@ -653,19 +653,8 @@ pub(super) fn prepare_components(
             candidates.len(),
             selection_started.elapsed().as_millis()
         );
-        let mut selection_timings: HashMap<String, PhaseTimingReport> = HashMap::new();
         for (prepared, (decision, selection_timer)) in candidates.into_iter().zip(decisions) {
             let (changed, reason) = decision?;
-            let mut report = timers
-                .get(&prepared.component.id)
-                .cloned()
-                .unwrap_or_default()
-                .into_report();
-            report
-                .spans
-                .extend(prepared.phase_timings.spans.iter().cloned());
-            report.spans.extend(selection_timer.into_report().spans);
-            selection_timings.insert(prepared.component.id.clone(), report);
             homeboy_core::log_status!(
                 "deploy",
                 "{}: {}",
@@ -676,34 +665,42 @@ pub(super) fn prepare_components(
                     "remote version and recorded content match"
                 }
             );
-            if changed {
-                selection_reasons.insert(prepared.component.id.clone(), reason.to_string());
+            if config.dry_run {
+                let id = &prepared.component.id;
+                let mut report = timers.get(id).cloned().unwrap_or_default().into_report();
+                report
+                    .spans
+                    .extend(prepared.phase_timings.spans.iter().cloned());
+                report.spans.extend(selection_timer.into_report().spans);
+                let entry = modes::outdated_preview_result(
+                    &prepared,
+                    &project,
+                    base_path,
+                    exact_ref_identities.get(id),
+                    changed.then_some(reason),
+                )?
+                .with_phase_timings(report);
+                preview_results.push(entry);
+            } else if changed {
                 selected.push(prepared);
             }
         }
         prepared_deployments.deployments = selected;
         if config.dry_run || prepared_deployments.is_empty() {
-            let mut result = run_dry_run_mode(
-                &prepared_deployments
-                    .iter()
-                    .map(|p| p.component.clone())
-                    .collect::<Vec<_>>(),
-                &local_versions,
-                &remote_versions,
-                &project,
-                base_path,
-                config,
-            )?;
-            for entry in &mut result.results {
-                if let Some(reason) = selection_reasons.get(&entry.id) {
-                    entry.warnings.push(format!("outdated selection: {reason}"));
-                }
-                if let Some(report) = selection_timings.remove(&entry.id) {
-                    if !report.is_empty() {
-                        entry.phase_timings = Some(report);
-                    }
-                }
-            }
+            let skipped = preview_results
+                .iter()
+                .filter(|entry| entry.status == "skipped")
+                .count() as u32;
+            let mut result = DeployOrchestrationResult {
+                summary: DeploySummary {
+                    total: preview_results.len() as u32,
+                    succeeded: 0,
+                    failed: 0,
+                    skipped,
+                },
+                results: preview_results,
+                deploy_run_id: None,
+            };
             attach_version_sources(&mut result, &components);
             return Ok(PreparedDeployment::Complete(result));
         }
@@ -1019,6 +1016,7 @@ pub(super) fn apply_prepared_components(
             .spans
             .extend(result.phase_timings.take().unwrap_or_default().spans);
         result = result.with_phase_timings(timings);
+        result.content_key = prepared.build_key.clone();
 
         let exact_ref_identity = exact_ref_identities.get(&component.id);
         let deployed_ref = deployed_refs.get(&component.id).cloned();
@@ -1442,6 +1440,7 @@ mod tests {
             remote_version: Some(remote_version.to_string()),
             build_exit_code: None,
             artifact_path: None,
+            build_key: None,
             artifact_source: None,
             canonical_release_artifact: None,
             package_manifest: package,
@@ -1558,6 +1557,148 @@ mod tests {
 
         assert_eq!(serial, expected);
         assert_eq!(concurrent, serial);
+    }
+
+    #[test]
+    fn exact_ref_outdated_preview_exports_both_packages_for_deploy() {
+        with_isolated_home(|home| {
+            let _cache = homeboy_core::test_support::EnvVarGuard::set(
+                "HOMEBOY_BUILD_CACHE_DIR",
+                home.path().join("package-cache"),
+            );
+            let extension = home
+                .path()
+                .join(".config/homeboy/extensions/preview-packager");
+            std::fs::create_dir_all(&extension).expect("extension directory");
+            std::fs::write(extension.join("preview-packager.json"), r#"{"name":"preview-packager","version":"1.0.0","build":{"extension_script":"build.sh","artifact_pattern":"build/plugin.zip","cache":{"recipe":"preview-fixture"}}}"#).unwrap();
+            std::fs::write(
+                extension.join(".source-requested-ref"),
+                format!("v{}", homeboy_product_identity::product_version()),
+            )
+            .unwrap();
+            let build_log = extension.join("build.log");
+            std::fs::write(
+                extension.join("build.sh"),
+                format!(
+                    "mkdir -p build\nprintf 'build\\n' >> {}\ngit archive --format=zip --output=build/plugin.zip HEAD plugin.php\n",
+                    homeboy_core::engine::shell::quote_path(&build_log.to_string_lossy())
+                ),
+            )
+            .unwrap();
+
+            let repo = TempDir::new().expect("source repository");
+            run_git(repo.path(), &["init", "-q"]);
+            run_git(repo.path(), &["config", "user.email", "test@example.com"]);
+            run_git(repo.path(), &["config", "user.name", "Test"]);
+            let installed = TempDir::new().expect("install root");
+            for (id, remote_payload) in [
+                ("changed", "Version: 1.0.0\n"),
+                ("matching", "Version: 2.0.0\nmatching\n"),
+            ] {
+                let payload = format!("Version: 2.0.0\n{id}\n");
+                let source = repo.path().join(id);
+                std::fs::create_dir(&source).unwrap();
+                let remote = installed.path().join(id);
+                std::fs::create_dir(&remote).unwrap();
+                std::fs::write(remote.join("plugin.php"), remote_payload).unwrap();
+                std::fs::write(source.join("plugin.php"), payload).unwrap();
+                std::fs::write(
+                    source.join("homeboy.json"),
+                    serde_json::json!({
+                        "id": id,
+                        "remote_path": id,
+                        "extensions": {"preview-packager": {}},
+                        "extract_command": "unzip -o {{artifact}}",
+                        "version_targets": [{"file": "plugin.php", "pattern": "Version: ([0-9.]+)"}]
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+            }
+            run_git(repo.path(), &["add", "."]);
+            run_git(repo.path(), &["commit", "-qm", "requested packages"]);
+            let sha = git_stdout(repo.path(), &["rev-parse", "HEAD"]);
+            run_git(
+                repo.path(),
+                &["commit", "--allow-empty", "-qm", "advance checkout"],
+            );
+            let project = project_with_component_dirs(&[
+                ("changed", &repo.path().join("changed")),
+                ("matching", &repo.path().join("matching")),
+            ]);
+            let base = installed.path().to_str().unwrap();
+            let ctx = RemoteProjectContext {
+                project: project.clone(),
+                server_id: "local".into(),
+                server: serde_json::from_value(
+                    serde_json::json!({"host": "localhost", "user": "test"}),
+                )
+                .unwrap(),
+                client: crate::test_support::local_client(),
+                base_path: Some(base.into()),
+            };
+            let data_root = homeboy_core::paths::homeboy_data().unwrap();
+            let mut config = DeployConfig {
+                dry_run: true,
+                outdated: true,
+                requested_ref: Some(sha),
+                ..Default::default()
+            };
+            let prepare =
+                |config: &DeployConfig,
+                 artifacts: &mut crate::preparation::DeploymentArtifactStore| {
+                    prepare_components(&data_root, config, &project, &ctx, base, artifacts, None)
+                        .expect("prepare deployment")
+                };
+            let preview = match prepare(&config, &mut Default::default()) {
+                PreparedDeployment::Complete(result) => result,
+                PreparedDeployment::Apply(_) => panic!("preview must not apply"),
+            };
+            assert_eq!(preview.summary.total, 2, "{:?}", preview.results);
+            assert_eq!(preview.summary.skipped, 1);
+            let json = serde_json::to_value(preview.results).unwrap();
+            let rows = json.as_array().unwrap();
+            let changed = rows.iter().find(|row| row["id"] == "changed").unwrap();
+            let matching = rows.iter().find(|row| row["id"] == "matching").unwrap();
+            for (row, status) in [(changed, "planned"), (matching, "skipped")] {
+                assert_eq!(row["status"], status);
+                let path = Path::new(row["artifact_path"].as_str().unwrap());
+                assert!(path.is_absolute() && path.is_file(), "{}", path.display());
+                assert_eq!(path.extension().unwrap(), "zip");
+                let key = row["content_key"].as_str().expect("build content key");
+                let cached = homeboy_core::extension::build::cache::directory()
+                    .unwrap()
+                    .join(key)
+                    .join("package");
+                assert_eq!(std::fs::read(path).unwrap(), std::fs::read(cached).unwrap());
+            }
+            assert_eq!(
+                std::fs::read_to_string(installed.path().join("changed/plugin.php")).unwrap(),
+                "Version: 1.0.0\n"
+            );
+
+            assert_eq!(
+                std::fs::read_to_string(&build_log).unwrap(),
+                "build\nbuild\n"
+            );
+            config.dry_run = false;
+            let mut artifacts = crate::preparation::DeploymentArtifactStore::default();
+            let PreparedDeployment::Apply(plan) = prepare(&config, &mut artifacts) else {
+                panic!("real deploy must select the outdated component");
+            };
+            assert_eq!(plan.prepared_deployments.len(), 1);
+            let upload = &plan.prepared_deployments[0];
+            assert_eq!(upload.component.id, "changed");
+            assert_eq!(upload.build_key.as_deref(), changed["content_key"].as_str());
+            assert_eq!(
+                std::fs::read_to_string(&build_log).unwrap(),
+                "build\nbuild\n"
+            );
+            assert_eq!(
+                std::fs::read(upload.artifact_path.as_ref().unwrap()).unwrap(),
+                std::fs::read(changed["artifact_path"].as_str().unwrap()).unwrap()
+            );
+        });
     }
 
     fn make_component(id: &str, local_path: &str) -> Component {

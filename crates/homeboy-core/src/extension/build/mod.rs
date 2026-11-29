@@ -285,23 +285,24 @@ pub fn build_component(component: &component::Component) -> (Option<i32>, Option
 }
 
 /// Build a deploy's planned local components through one shared dependency graph.
-/// A graph failure blocks the planned set; retain its exit code and diagnostics
-/// for each component's deploy result.
-pub fn build_components(components: &[Component]) -> (Option<i32>, Option<String>) {
+/// Retain the original build keys, which cannot be recomputed from a built tree.
+pub fn build_components(
+    components: &[Component],
+) -> std::result::Result<BulkResult<BuildOutput>, (Option<i32>, String)> {
     match run_components_with_changed_since(components, None) {
-        Ok((BuildResult::Single(output), code)) => (
+        Ok((BuildResult::Single(output), code)) => Err((
             Some(code),
-            Some(format_build_error(
+            format_build_error(
                 &output.component_id,
                 &output.build_command,
                 "(planned build graph)",
                 code,
                 &output.output.stderr,
                 &output.output.stdout,
-            )),
-        ),
-        Ok((_, code)) => (Some(code), None),
-        Err(error) => (Some(1), Some(error.to_string())),
+            ),
+        )),
+        Ok((BuildResult::Bulk(output), _)) => Ok(output),
+        Err(error) => Err((Some(1), error.to_string())),
     }
 }
 

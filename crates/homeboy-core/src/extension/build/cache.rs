@@ -182,7 +182,8 @@ pub fn lock(key: &str) -> Option<fs::File> {
     Some(file)
 }
 
-fn directory() -> Option<PathBuf> {
+/// Root shared by build cache entries and exported deploy packages.
+pub fn directory() -> Option<PathBuf> {
     std::env::var_os("HOMEBOY_BUILD_CACHE_DIR")
         .map(PathBuf::from)
         .or_else(|| paths::artifact_root().ok().map(|p| p.join("build-cache")))

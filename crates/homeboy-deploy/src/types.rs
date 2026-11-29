@@ -602,6 +602,9 @@ pub struct ComponentDeployResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) error_code: Option<String>,
     pub(crate) artifact_path: Option<String>,
+    /// Build cache key, or the package digest for a non-cacheable preview payload.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) content_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) artifact_source: Option<DeployArtifactSource>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -733,6 +736,7 @@ impl ComponentDeployResult {
             error: None,
             error_code: None,
             artifact_path: component.build_artifact.clone(),
+            content_key: None,
             artifact_source: None,
             artifact_inputs: Vec::new(),
             remote_path: base_path::join_remote_path(Some(base_path), &component.remote_path).ok(),
