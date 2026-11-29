@@ -2,6 +2,82 @@ use serde::{Deserialize, Serialize};
 
 use super::{load_config, HomeboyConfig};
 
+#[cfg(test)]
+mod lab_local_execution_tests {
+    use super::*;
+
+    #[test]
+    fn lab_local_execution_resolves_default_list_scalar_and_legacy_precedence() {
+        for (json, bench, lint, test) in [
+            (r#"{}"#, None, None, None),
+            (
+                r#"{"bench":{"local_execution":"denied"}}"#,
+                Some("/bench/local_execution"),
+                None,
+                None,
+            ),
+            (
+                r#"{"lab":{"local_execution":{"denied":["lint"]}},"bench":{"local_execution":"denied"}}"#,
+                None,
+                Some("/lab/local_execution"),
+                None,
+            ),
+            (
+                r#"{"lab":{"local_execution":"allowed"},"bench":{"local_execution":"denied"}}"#,
+                None,
+                None,
+                None,
+            ),
+            (
+                r#"{"lab":{"local_execution":"denied"}}"#,
+                Some("/lab/local_execution"),
+                Some("/lab/local_execution"),
+                Some("/lab/local_execution"),
+            ),
+        ] {
+            let config: HomeboyConfig = serde_json::from_str(json).unwrap();
+            assert_eq!(config.lab_local_execution_denial("bench"), bench);
+            assert_eq!(config.lab_local_execution_denial("lint"), lint);
+            assert_eq!(config.lab_local_execution_denial("test"), test);
+            assert_eq!(config.lab_local_execution_denial("fuzz doctor"), None);
+        }
+    }
+}
+
+/// Controller-local execution policy for portable Lab workloads. The scalar
+/// form applies to all supported classes; the list denies only named classes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum LabLocalExecutionPolicy {
+    All(BenchLocalExecutionPolicy),
+    PerCommand { denied: Vec<String> },
+}
+
+impl HomeboyConfig {
+    /// Return the config key that denies local execution for a portable command.
+    /// An explicitly configured Lab policy takes precedence over the legacy bench key.
+    pub fn lab_local_execution_denial(&self, command: &str) -> Option<&'static str> {
+        if !matches!(command, "lint" | "test" | "bench" | "fuzz" | "trace") {
+            return None;
+        }
+        match &self.lab.local_execution {
+            Some(policy) => {
+                let denied = match policy {
+                    LabLocalExecutionPolicy::All(policy) => policy.is_denied(),
+                    LabLocalExecutionPolicy::PerCommand { denied } => {
+                        denied.iter().any(|entry| entry == command)
+                    }
+                };
+                denied.then_some("/lab/local_execution")
+            }
+            None if command == "bench" && self.bench.local_execution.is_denied() => {
+                Some("/bench/local_execution")
+            }
+            None => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BenchConfig {
     #[serde(default)]

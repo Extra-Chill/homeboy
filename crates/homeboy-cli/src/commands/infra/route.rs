@@ -8,6 +8,7 @@ use homeboy::core::lab_routing::{
     self, ExecutionPlacementOutcomeTarget, LabDispatchObserver, LabRouteOutcome, LabRoutingRequest,
     NoopLabDispatchObserver,
 };
+use homeboy::core::parsed_command_preflight::controller_execution_denied_error as lab_policy_unavailable;
 use homeboy::core::redaction::RedactionPolicy;
 use homeboy::core::Error;
 use homeboy::runner::runners::{self, RunnerExecOptions};
@@ -314,6 +315,13 @@ pub(crate) fn route_after_parse_with_provenance(
     if lab_command.is_none()
         || (route_runner_id.is_none() && cli.placement != homeboy::cli_surface::Placement::Lab)
     {
+        if let Some(key) = preflight.local_execution_denial.as_deref() {
+            return Err(lab_policy_unavailable(
+                key,
+                preflight.selected_runner_id.as_deref(),
+                None,
+            ));
+        }
         return Ok(None);
     }
     let run_handoff = if lab_command.is_some() && route_runner_id.is_some() {
@@ -505,6 +513,7 @@ fn dispatch_materialized_lab_command(
         }
     }
 
+    let allow_local_fallback = placement_decision.permits_local_fallback();
     let outcome = lab_routing::dispatch_lab_offload(
         LabRoutingRequest {
             placement_decision,
@@ -512,7 +521,7 @@ fn dispatch_materialized_lab_command(
             normalized_args: routed_args,
             explicit_runner: cli.runner.as_deref(),
             placement: cli.placement,
-            allow_local_fallback: cli.placement.allows_local_fallback(),
+            allow_local_fallback,
             allow_dirty_lab_workspace: cli.allow_dirty_lab_workspace,
             skip_deps_hydration: cli.skip_deps_hydration,
             delete_workspace_on_failure: cli.delete_workspace_on_failure,
@@ -546,11 +555,25 @@ fn dispatch_materialized_lab_command(
         Some(handoff) => {
             persist_retry_handoff_preacceptance_failure(handoff, route_runner_id, error)
         }
-        None => error,
+        None => {
+            if let Some(key) = preflight.local_execution_denial.as_deref() {
+                let diagnostic = lab_policy_unavailable(key, route_runner_id, Some(&error.message));
+                error.with_hint(diagnostic.message)
+            } else {
+                error
+            }
+        }
     })?;
 
     match outcome {
         LabRouteOutcome::RunLocal => {
+            if let Some(key) = preflight.local_execution_denial.as_deref() {
+                return Err(lab_policy_unavailable(
+                    key,
+                    route_runner_id,
+                    Some("Lab dispatch did not run the command"),
+                ));
+            }
             if destructive_fuzz_requires_lab(&cli.command) {
                 return Err(destructive_fuzz_local_execution_error());
             }

@@ -580,6 +580,39 @@ mod release_deadline_tests {
     }
 }
 
+/// Only portable workload contracts are covered, not read-only subcommands
+/// (bench history, fuzz doctor) or runner-side invocations of those workloads.
+fn lab_local_execution_denial(cli: &Cli) -> Option<&'static str> {
+    use crate::core::resource_policy_context as context;
+    if crate::core::lab_routing::is_lab_offload_subprocess()
+        || context::is_managed_runner_placement_context()
+        || context::has_lab_execution_provenance()
+    {
+        return None;
+    }
+    let contract = cli
+        .command
+        .lab_contract()
+        .filter(|contract| contract.is_portable())?;
+    let config = crate::core::defaults::load_config();
+    match contract.hot_label {
+        "review lint" => config.lab_local_execution_denial("lint"),
+        "review test" => config.lab_local_execution_denial("test").or_else(|| {
+            // The ordinary test pipeline can also run the lint gate.
+            if let Commands::Review(review) = &cli.command {
+                if matches!(&review.command, Some(crate::commands::review::ReviewCommand::Test(args)) if !args.skip_lint) {
+                    return config.lab_local_execution_denial("lint");
+                }
+            }
+            None
+        }),
+        "review" => config
+            .lab_local_execution_denial("lint")
+            .or_else(|| config.lab_local_execution_denial("test")),
+        class => config.lab_local_execution_denial(class),
+    }
+}
+
 fn generic_route_policy_snapshot(
     cli: &Cli,
     selected_runner_id: Option<String>,
@@ -1695,7 +1728,7 @@ impl CliRuntime {
                 live_lab_readiness,
                 crate::runner::lab_runner_wait_target,
             );
-            let result = match crate::core::parsed_command_preflight::resolve_parsed_command_preflight(
+            let result = match crate::core::parsed_command_preflight::resolve_with_local_execution_policy(
                 normalized.clone(),
                 preflight_input.clone(),
                 crate::core::parsed_command_preflight::ParsedCommandPolicySnapshot {
@@ -1717,6 +1750,7 @@ impl CliRuntime {
                     }),
                     auto_local_capacity_fallback: false,
                 },
+                lab_local_execution_denial(&cli),
             ) {
                 Ok(result) => result,
                 Err(err) => {
@@ -2775,6 +2809,8 @@ fn preflight_hot_command_with_input(
     }
     if let Some(hot_command) = resource_policy::hot_command_for_cli(cli) {
         if let Ok((resources, _)) = preflight() {
+            let local_execution_denial = lab_local_execution_denial(cli)
+                .filter(|_| !cli.placement.is_explicit_local_override());
             let mut lab_readiness = if hot_command.lab_offload_supported {
                 parsed_command_runner_evidence(
                     cli,
@@ -2860,7 +2896,8 @@ fn preflight_hot_command_with_input(
                     .as_ref()
                     .and_then(|readiness| readiness.selected_runner_id.as_deref()),
             );
-            let required_lab_placement = required_lab_placement(cli, hot_command);
+            let required_lab_placement =
+                local_execution_denial.is_some() || required_lab_placement(cli, hot_command);
             let runner_admits_offload = resource_policy::runner_admits_lab_dispatch(
                 hot_command,
                 &resources,
@@ -2882,12 +2919,13 @@ fn preflight_hot_command_with_input(
                             .unwrap_or(false)
                     })
                 });
-            let auto_local_capacity_fallback = resource_policy::admits_auto_local_capacity_fallback(
-                hot_command,
-                &resources,
-                lab_readiness.as_ref(),
-                cli.placement,
-            );
+            let auto_local_capacity_fallback = local_execution_denial.is_none()
+                && resource_policy::admits_auto_local_capacity_fallback(
+                    hot_command,
+                    &resources,
+                    lab_readiness.as_ref(),
+                    cli.placement,
+                );
             let required_lab_runner = required_lab_placement
                 .then_some(selected_lab_runner)
                 .flatten();
@@ -2952,7 +2990,7 @@ fn preflight_hot_command_with_input(
             let selected_runner_id = resource_policy_context.runner_selection.runner_id.clone();
             resource_policy::capture_context(resource_policy_context.clone());
             let result =
-                match crate::core::parsed_command_preflight::resolve_parsed_command_preflight(
+                match crate::core::parsed_command_preflight::resolve_with_local_execution_policy(
                     normalized_args.to_vec(),
                     preflight_input.clone(),
                     crate::core::parsed_command_preflight::ParsedCommandPolicySnapshot {
@@ -2993,6 +3031,7 @@ fn preflight_hot_command_with_input(
                         runner_admitted: runner_admits_offload,
                         auto_local_capacity_fallback,
                     },
+                    local_execution_denial,
                 ) {
                     Ok(result) => result,
                     Err(err) => {
@@ -3073,6 +3112,9 @@ fn place_required_environment(cli: &mut Cli) -> crate::core::Result<()> {
     let Some(requested) = &cli.require_environment else {
         return Ok(());
     };
+    let requires_remote = cli.placement.requests_lab()
+        || (cli.placement != crate::cli_surface::Placement::Local
+            && lab_local_execution_denial(cli).is_some());
     let mut offered = Vec::new();
     for runner in crate::runner::runners::list()? {
         if cli.runner.as_ref().is_some_and(|id| id != &runner.id) {
@@ -3083,8 +3125,7 @@ fn place_required_environment(cli: &mut Cli) -> crate::core::Result<()> {
         {
             continue;
         }
-        if cli.placement.requests_lab() && runner.kind == homeboy_runner_contract::RunnerKind::Local
-        {
+        if requires_remote && runner.kind == homeboy_runner_contract::RunnerKind::Local {
             continue;
         }
         offered.push(homeboy_runner_contract::RunnerEnvironmentOffer {
