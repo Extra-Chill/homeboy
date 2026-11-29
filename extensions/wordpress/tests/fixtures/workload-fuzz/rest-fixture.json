@@ -18,6 +18,61 @@
         "budget": { "max_query_count": 10 },
         "performance_metrics": { "query_count": 42 }
       }
+    ],
+    "artifacts": [
+      {
+        "name": "case-log",
+        "role": "case_log",
+        "semantic_key": "fuzz.case.log",
+        "path": "files/case-log.jsonl",
+        "content_type": "application/jsonl",
+        "payload": [
+          { "id": "case-list-posts", "status": "passed", "operation_id": "GET /wp/v2/posts" },
+          { "id": "case-get-post-404", "status": "failed", "operation_id": "GET /wp/v2/posts/{id}" },
+          { "id": "case-search-slow", "status": "passed", "operation_id": "GET /wp/v2/search" }
+        ]
+      },
+      {
+        "name": "replay-data",
+        "role": "replay_data",
+        "semantic_key": "fuzz.replay.data",
+        "path": "files/replay-data.json",
+        "content_type": "application/json",
+        "payload": {
+          "schema": "homeboy/fuzz-replay-data/v1",
+          "request_id": "rest-fixture",
+          "seed": 7,
+          "cases": [
+            { "id": "case-list-posts", "operation_id": "GET /wp/v2/posts" },
+            { "id": "case-get-post-404", "operation_id": "GET /wp/v2/posts/{id}" },
+            { "id": "case-search-slow", "operation_id": "GET /wp/v2/search" }
+          ]
+        }
+      },
+      {
+        "name": "coverage-summary",
+        "role": "coverage_summary",
+        "semantic_key": "fuzz.coverage.summary",
+        "path": "files/coverage-summary.json",
+        "content_type": "application/json",
+        "payload": {
+          "schema": "homeboy/wordpress-fuzz-coverage-summary/v1",
+          "declared_operations": 3,
+          "executed_operations": 3
+        }
+      },
+      {
+        "name": "result-envelope",
+        "role": "result_envelope",
+        "semantic_key": "fuzz.result.envelope",
+        "path": "files/result-envelope.json",
+        "content_type": "application/json",
+        "payload": {
+          "schema": "wp-codebox/fuzz-suite-result/v1",
+          "request_id": "rest-fixture",
+          "cases_total": 3
+        }
+      }
     ]
   }
 }

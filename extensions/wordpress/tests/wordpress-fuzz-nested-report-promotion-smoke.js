@@ -54,7 +54,31 @@ async function main() {
 		assert.equal(result.homeboy_fuzz_result_envelope.campaign.cases.length, 2);
 		assert.equal(result.wp_codebox_result.artifacts.some((artifact) => artifact.metadata?.sourcePath), false);
 		assert.equal(result.wp_codebox_result.artifacts.find((artifact) => artifact.name === 'mdi_native_sqlite_differential').path, path.relative(root, reportPath));
-		assert.equal(result.homeboy_fuzz_campaign.artifacts.find((artifact) => artifact.id === 'case-log').artifact.path, 'files/case-log.jsonl');
+		// Only artifacts the suite actually produced may appear; nothing is synthesized to satisfy gates.
+		for (const role of ['case_log', 'replay_data', 'coverage_summary', 'coverage_summary_gaps']) {
+			assert.equal(result.wp_codebox_result.artifacts.some((artifact) => artifact.role === role), false, `unexpected synthesized ${role} artifact`);
+		}
+		assert.equal(result.homeboy_fuzz_campaign.artifacts.some((artifact) => artifact.id === 'case-log'), false);
+
+		const missingEvidence = await runWordPressFuzzRunnerResult({
+			env: { workloadPath, runId: 'missing-evidence-run', workloadId: 'nested-report', artifactRoot: root },
+			runFuzzSuite: async () => ({
+				schema: 'wp-codebox/fuzz-suite-result/v1',
+				request_id: 'missing-evidence-run',
+				status: 'succeeded',
+				cases: [{ id: 'wrapper', status: 'passed' }],
+				coverage_summary: { surface_count: 1, exercised_count: 1 },
+			}),
+		});
+		assert.deepEqual(missingEvidence.wp_codebox_result.artifacts, []);
+		assert.deepEqual(missingEvidence.homeboy_fuzz_campaign.artifacts, []);
+		assert.equal(missingEvidence.wp_codebox_result.coverage_summary.exercised_count, 1);
+		const requiredArtifacts = missingEvidence.homeboy_fuzz_result_envelope.gates.required_artifacts;
+		for (const role of ['case_log', 'replay_data', 'coverage_summary', 'result_envelope']) {
+			assert.equal(requiredArtifacts.find((entry) => entry.role === role).status, 'missing');
+		}
+		assert.equal(missingEvidence.status, 'failed');
+		assert.equal(missingEvidence.succeeded, false);
 	} finally {
 		fs.rmSync(root, { recursive: true, force: true });
 		fs.rmSync(escapedRoot, { recursive: true, force: true });

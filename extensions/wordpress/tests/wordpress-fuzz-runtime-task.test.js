@@ -190,9 +190,9 @@ Promise.all([
 		}),
 	}).then((summary) => {
 		assert.equal(summary.status, 'succeeded');
-		assert.equal(summary.artifacts.length, 2);
-		assert.equal(summary.artifacts[0].semantic_key, 'fuzz.report');
-		assert.equal(summary.artifacts.some((artifact) => artifact.role === 'result_envelope'), true);
+		assert.deepEqual(summary.artifacts.map(({ semantic_key, path }) => ({ semantic_key, path })), [
+			{ semantic_key: 'fuzz.report', path: 'reports/fuzz.json' },
+		]);
 	}),
 
 	runWpCodeboxFuzzSuite({
@@ -243,8 +243,8 @@ Promise.all([
 		}),
 	}).then((summary) => {
 		assert.equal(summary.status, 'failed');
-		assert.equal(summary.failures[0].code, 'wp_codebox_fuzz_mutation_lifecycle_evidence_missing');
-		assert(summary.failures[0].missing_evidence.some((entry) => entry.kind === 'delete-boundary'));
+		const lifecycleFailure = summary.failures.find((failure) => failure.code === 'wp_codebox_fuzz_mutation_lifecycle_evidence_missing');
+		assert(lifecycleFailure?.missing_evidence.some((entry) => entry.kind === 'delete-boundary'));
 	}),
 
 	runWpCodeboxFuzzSuite({
