@@ -17,8 +17,35 @@
 //! cgroup v2 refuses while that root has controllers enabled for a populated
 //! subtree. The holder unit is never restarted by an upgrade.
 //!
-//! When delegation is unavailable runner jobs keep the sampled process-tree
-//! guard and step jobs keep their process-tree stop.
+//! Moving a process between cgroups requires write access to `cgroup.procs`
+//! of the *common ancestor* of the source and destination (cgroup v2
+//! "Delegation Containment"). That ancestor must be owned by the service
+//! user, which gives two supported recipes:
+//!
+//! - **User manager, sibling job tree unit** (the Lab runner): the daemon runs
+//!   under `user@UID.service`, and `HOMEBOY_JOB_CGROUP_UNIT` names a sibling
+//!   unit with `Delegate=yes` and `DelegateSubgroup=holder`. The common
+//!   ancestor is a user-owned slice of the user manager.
+//! - **System manager, self-delegated daemon unit** (systemd >= 254). A sibling
+//!   unit does not work under the system manager with `User=`: the common
+//!   ancestor is a root-owned slice. Instead delegate the daemon's own unit:
+//!
+//!   ```text
+//!   Delegate=yes
+//!   DelegateSubgroup=daemon
+//!   KillMode=process
+//!   Environment=HOMEBOY_JOB_CGROUP_UNIT=<own unit>
+//!   ```
+//!
+//!   The daemon runs in `<unit>/daemon` and the job tree is `<unit>/jobs`, so
+//!   the common ancestor is the delegated unit cgroup the service user owns.
+//!   `DelegateSubgroup=` starts every new main process in the leaf, never the
+//!   unit root, and `KillMode=process` lets jobs outlive a daemon restart.
+//!
+//! At startup the daemon proves it can migrate a probe child into
+//! `jobs/.probe-<uuid>/`. When delegation or that probe fails, runner jobs
+//! keep the sampled process-tree guard and step jobs keep their process-tree
+//! stop.
 
 use std::fs;
 use std::io;
@@ -59,7 +86,11 @@ pub fn initialize(jobs_memory_max: u64) -> Result<&'static Path, String> {
 
 /// The `jobs/` directory once [`initialize`] delegated this daemon's cgroup.
 pub fn jobs_dir() -> Option<&'static Path> {
-    DELEGATION.get()?.as_deref().ok()
+    delegated(&DELEGATION)
+}
+
+fn delegated(cell: &OnceLock<Result<PathBuf, String>>) -> Option<&Path> {
+    cell.get()?.as_deref().ok()
 }
 
 fn delegate(jobs_memory_max: u64) -> Result<PathBuf, String> {
@@ -69,10 +100,32 @@ fn delegate(jobs_memory_max: u64) -> Result<PathBuf, String> {
         .ok_or_else(|| format!("{JOB_TREE_UNIT_ENV} does not name a job tree unit"))?;
     let own = own_cgroup_dir()
         .ok_or("cgroup v2 is not mounted or this process's cgroup is unreadable")?;
-    let service = own
-        .parent()
-        .ok_or("this process's cgroup has no parent")?
-        .join(&unit);
+    let service = job_tree_service_dir(&own, &unit).ok_or("this process's cgroup has no parent")?;
+    delegate_in(&service, jobs_memory_max, probe_migration)
+}
+
+/// The delegated cgroup that holds `jobs/`, given this daemon's own cgroup.
+///
+/// When `unit` is the unit containing the daemon's own leaf
+/// (`.../<unit>/<leaf>`), the daemon unit is self-delegated and `jobs/` sits
+/// beside the leaf in the unit cgroup. Otherwise `unit` is a sibling job tree
+/// unit of the daemon's own cgroup.
+pub fn job_tree_service_dir(own: &Path, unit: &str) -> Option<PathBuf> {
+    let parent = own.parent()?;
+    if parent.file_name().is_some_and(|name| name == unit) {
+        Some(parent.to_path_buf())
+    } else {
+        Some(parent.join(unit))
+    }
+}
+
+/// Prepare `jobs/` in the delegated `service` cgroup and prove, through
+/// `probe`, that this process can migrate a child into it.
+fn delegate_in(
+    service: &Path,
+    jobs_memory_max: u64,
+    probe: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<PathBuf, String> {
     let controllers = read(&service.join("cgroup.controllers"))?;
     for controller in ["memory", "pids"] {
         if !controllers
@@ -87,7 +140,7 @@ fn delegate(jobs_memory_max: u64) -> Result<PathBuf, String> {
     }
     if !read(&service.join("cgroup.procs"))?.trim().is_empty() {
         return Err(format!(
-            "{} holds processes in its root; its unit must run them in `DelegateSubgroup={HOLDER_LEAF}`",
+            "{} holds processes in its root; its unit must run them in a `DelegateSubgroup=` leaf",
             service.display()
         ));
     }
@@ -96,7 +149,7 @@ fn delegate(jobs_memory_max: u64) -> Result<PathBuf, String> {
     create_dir(&jobs)?;
     write(&jobs.join("cgroup.subtree_control"), CONTROLLERS)?;
     // `io.stat` is usage evidence, not a limit: enable it where delegated.
-    for cgroup in [&service, &jobs] {
+    for cgroup in [service, jobs.as_path()] {
         let _ = fs::write(cgroup.join("cgroup.subtree_control"), OPTIONAL_CONTROLLERS);
     }
     write(&jobs.join("memory.max"), &limit_value(jobs_memory_max))?;
@@ -110,13 +163,70 @@ fn delegate(jobs_memory_max: u64) -> Result<PathBuf, String> {
         _ => {}
     }
     // Remove empty job cgroups a previous daemon left; populated ones belong
-    // to jobs that outlived it and refuse removal.
+    // to jobs that outlived it and refuse removal. Only `jobs/` is touched, so
+    // a self-delegated daemon's own leaf beside it is never removed.
     for entry in fs::read_dir(&jobs).into_iter().flatten().flatten() {
         if entry.path().is_dir() {
             let _ = fs::remove_dir(entry.path());
         }
     }
+    probe(&jobs).map_err(|reason| {
+        format!(
+            "cannot migrate processes into {}: {reason}; the daemon and its job tree need a common ancestor cgroup the service user owns",
+            jobs.display()
+        )
+    })?;
     Ok(jobs)
+}
+
+/// Spawn a short-lived child that joins `jobs/.probe-<uuid>/` through the
+/// same pre-exec path every job uses, reap it, and remove the probe cgroup.
+fn probe_migration(jobs: &Path) -> Result<(), String> {
+    let probe = jobs.join(format!(".probe-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&probe).map_err(|error| format!("create {}: {error}", probe.display()))?;
+    let result = (|| {
+        let procs = fs::OpenOptions::new()
+            .write(true)
+            .open(probe.join("cgroup.procs"))
+            .map_err(|error| error.to_string())?;
+        let mut command = Command::new("/bin/true");
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        join_fd_before_exec(&mut command, procs.as_raw_fd());
+        let status = command.status().map_err(|error| error.to_string())?;
+        drop(procs);
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("probe child exited with {status}"))
+        }
+    })();
+    // The reaped child may leave the cgroup a moment after `wait` returns.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while fs::remove_dir(&probe).is_err_and(|error| error.kind() != io::ErrorKind::NotFound)
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(DRAIN_POLL);
+    }
+    result
+}
+
+/// Make a spawned child write `0` to the `cgroup.procs` behind `fd` between
+/// fork and exec, migrating itself into that cgroup.
+fn join_fd_before_exec(command: &mut Command, fd: std::os::fd::RawFd) {
+    // SAFETY: only async-signal-safe write(2) runs between fork and exec;
+    // writing `0` to `cgroup.procs` migrates the writing process.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::write(fd, b"0".as_ptr().cast(), 1) == 1 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        });
+    }
 }
 
 /// This process's cgroup v2 directory.
@@ -127,10 +237,17 @@ pub fn own_cgroup_dir() -> Option<PathBuf> {
 /// The cgroup v2 directory of `/proc/<process>`, resolved through this
 /// process's cgroup mount.
 fn process_cgroup_dir(process: &str) -> Option<PathBuf> {
-    let membership =
-        cgroup_v2_membership_path(&fs::read_to_string(format!("/proc/{process}/cgroup")).ok()?)?;
-    let (mount_root, mount_point) =
-        cgroup_v2_mount(&fs::read_to_string("/proc/self/mountinfo").ok()?)?;
+    cgroup_dir_from(
+        &fs::read_to_string(format!("/proc/{process}/cgroup")).ok()?,
+        &fs::read_to_string("/proc/self/mountinfo").ok()?,
+    )
+}
+
+/// The cgroup v2 directory named by a `/proc/<pid>/cgroup` listing, resolved
+/// through the cgroup v2 mount in a mountinfo listing.
+pub fn cgroup_dir_from(membership: &str, mountinfo: &str) -> Option<PathBuf> {
+    let membership = cgroup_v2_membership_path(membership)?;
+    let (mount_root, mount_point) = cgroup_v2_mount(mountinfo)?;
     Some(Path::new(&mount_point).join(cgroup_relative_to_mount(&membership, &mount_root)?))
 }
 
@@ -399,18 +516,7 @@ impl JobCgroup {
     /// Make the spawned child join this cgroup between fork and exec, so the
     /// job and every descendant are members from their first instruction.
     pub fn join_before_exec(&self, command: &mut Command) {
-        let fd = self.procs.as_raw_fd();
-        // SAFETY: only async-signal-safe write(2) runs between fork and exec;
-        // writing `0` to `cgroup.procs` migrates the writing process.
-        unsafe {
-            command.pre_exec(move || {
-                if libc::write(fd, b"0".as_ptr().cast(), 1) == 1 {
-                    Ok(())
-                } else {
-                    Err(io::Error::last_os_error())
-                }
-            });
-        }
+        join_fd_before_exec(command, self.procs.as_raw_fd());
     }
 
     pub fn dir(&self) -> &Path {
@@ -558,3 +664,130 @@ pub fn io_bytes(stat: &str) -> (u64, u64) {
 /// Shared harness for end-to-end job cgroup tests in a delegated user scope.
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MOUNTINFO: &str =
+        "35 24 0:30 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime shared:9 - cgroup2 cgroup2 rw\n";
+
+    struct TempRoot(PathBuf);
+
+    impl TempRoot {
+        fn new() -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("homeboy-job-cgroup-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fake_service(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("cgroup.controllers"), "cpu io memory pids\n").unwrap();
+        fs::write(dir.join("cgroup.procs"), "").unwrap();
+    }
+
+    #[test]
+    fn sibling_job_tree_unit_resolves_beside_daemon_cgroup() {
+        let own = cgroup_dir_from(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/homeboy-daemon.service\n",
+            MOUNTINFO,
+        )
+        .unwrap();
+        assert_eq!(
+            job_tree_service_dir(&own, "homeboy-daemon-jobs.service").unwrap(),
+            Path::new(
+                "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/homeboy-daemon-jobs.service"
+            )
+        );
+    }
+
+    #[test]
+    fn self_delegated_unit_resolves_to_daemon_unit_cgroup() {
+        let own = cgroup_dir_from(
+            "0::/wp.slice/wp-coding-agents.slice/homeboy-daemon.service/daemon\n",
+            MOUNTINFO,
+        )
+        .unwrap();
+        assert_eq!(
+            job_tree_service_dir(&own, "homeboy-daemon.service").unwrap(),
+            Path::new("/sys/fs/cgroup/wp.slice/wp-coding-agents.slice/homeboy-daemon.service")
+        );
+    }
+
+    #[test]
+    fn failed_migration_probe_is_err_and_leaves_no_jobs_dir() {
+        let root = TempRoot::new();
+        let service = root.0.join("homeboy-daemon-jobs.service");
+        fake_service(&service);
+        let cell = OnceLock::new();
+        let result = cell
+            .get_or_init(|| {
+                delegate_in(&service, 0, |_| {
+                    Err(io::Error::from(io::ErrorKind::PermissionDenied).to_string())
+                })
+            })
+            .clone();
+        let error = result.unwrap_err();
+        assert!(error.contains("cannot migrate processes into"), "{error}");
+        assert!(error.contains("permission denied"), "{error}");
+        assert!(error.contains("common ancestor"), "{error}");
+        assert!(delegated(&cell).is_none());
+    }
+
+    #[test]
+    fn real_probe_fails_without_a_writable_cgroup_procs() {
+        let root = TempRoot::new();
+        let service = root.0.join("homeboy-daemon-jobs.service");
+        fake_service(&service);
+        let cell = OnceLock::new();
+        cell.get_or_init(|| delegate_in(&service, 0, probe_migration));
+        let error = cell.get().unwrap().clone().unwrap_err();
+        assert!(error.contains("cannot migrate processes into"), "{error}");
+        assert!(delegated(&cell).is_none());
+        // The probe cgroup is removed again.
+        let leftovers = fs::read_dir(service.join(JOBS_DIR))
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.path().is_dir())
+            .count();
+        assert_eq!(leftovers, 0);
+    }
+
+    #[test]
+    fn self_delegated_cleanup_keeps_daemon_leaf_and_only_touches_jobs() {
+        let root = TempRoot::new();
+        let service = root.0.join("homeboy-daemon.service");
+        fake_service(&service);
+        let leaf = service.join("daemon");
+        fs::create_dir_all(&leaf).unwrap();
+        fs::create_dir_all(service.join(JOBS_DIR).join("stale-job")).unwrap();
+        let own = leaf.clone();
+        let resolved = job_tree_service_dir(&own, "homeboy-daemon.service").unwrap();
+        assert_eq!(resolved, service);
+        let jobs = delegate_in(&resolved, 1024, |_| Ok(())).unwrap();
+        assert_eq!(jobs, service.join(JOBS_DIR));
+        assert!(leaf.is_dir(), "daemon leaf must survive startup cleanup");
+        assert!(!jobs.join("stale-job").exists());
+        assert_eq!(fs::read_to_string(jobs.join("memory.max")).unwrap(), "1024");
+    }
+
+    #[test]
+    fn job_tree_root_holding_processes_is_refused() {
+        let root = TempRoot::new();
+        let service = root.0.join("homeboy-daemon.service");
+        fake_service(&service);
+        fs::write(service.join("cgroup.procs"), "1234\n").unwrap();
+        let error = delegate_in(&service, 0, |_| Ok(())).unwrap_err();
+        assert!(error.contains("holds processes in its root"), "{error}");
+        assert!(!service.join(JOBS_DIR).exists());
+    }
+}
