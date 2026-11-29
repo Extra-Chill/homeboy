@@ -805,18 +805,9 @@ fn lab_pre_execution_identity(record: &AgentTaskRunRecord, plan: &AgentTaskPlan)
         })).collect::<Vec<_>>(),
     });
     let current_generation = homeboy_core::build_identity::current().display;
-    let runner_generation = record.metadata["runner_generation"]
-        .as_str()
-        .or_else(|| {
-            record
-                .metadata
-                .pointer("/runner_execution_record/generation")
-                .and_then(Value::as_str)
-        })
-        .unwrap_or(&current_generation);
     json!({
         "runner_id": record.runner_id().map(|value| bounded(value, 256)),
-        "runner_generation": bounded(runner_generation, 256),
+        "runner_generation": bounded(&current_generation, 256),
         "source_identity": content_hash::sha256_hex(
             serde_json::to_vec(&source).expect("source identity is serializable").as_slice(),
         ),

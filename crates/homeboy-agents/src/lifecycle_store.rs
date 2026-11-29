@@ -3052,16 +3052,6 @@ fn record_and_aggregate_from_run(
     Ok((snapshot_from_run(run)?, aggregate_from_run(run)?))
 }
 
-/// Decode a durable record without requiring the current schema.
-///
-/// Health reconciliation uses this boundary to classify and migrate legacy
-/// schemas. All normal reads go through [`snapshot_from_run`], which accepts only
-/// the current schema.
-pub(super) fn decode_record_from_run(run: &RunRecord) -> Result<AgentTaskRunRecord> {
-    let record = parse_record_from_run(run)?;
-    normalize_decoded_record(run, record)
-}
-
 fn parse_record_from_run(run: &RunRecord) -> Result<AgentTaskRunRecord> {
     let value = run.metadata_json.get("agent_task_run").ok_or_else(|| {
         Error::new(
