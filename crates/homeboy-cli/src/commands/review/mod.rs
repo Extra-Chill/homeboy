@@ -5,9 +5,7 @@
 //! `lint` and `test` commands and collapsing their structured
 //! results into a single consolidated report.
 //!
-//! The umbrella is deliberately thin: scoping logic lives in the underlying
-//! commands (and in `core/git/changes.rs::get_files_changed_since`). Review
-//! orchestrates ordering, short-circuits on empty changesets, and assembles
+//! Review resolves a shared changeset, runs the stages in order, and assembles
 //! the consolidated output envelope.
 //!
 //! See: https://github.com/Extra-Chill/homeboy/issues/1500
@@ -560,14 +558,23 @@ pub fn run(mut args: ReviewArgs) -> CmdResult<Value> {
                 ))
             }
         }
-        Some(ReviewCommand::Lint(lint_args)) => {
+        Some(ReviewCommand::Lint(mut lint_args)) => {
             let deadline = ReviewPreflightDeadline::start();
             let requested_source = lint_args.release_readiness_source.clone();
             let component = load_component_with_deadline(&lint_args.comp, deadline)?;
-            reject_manual_release_owned_edits_for_lint(&component, &lint_args)?;
-            prepare_local_review_dependencies(&component, &None, deadline)?;
+            // CI can lint a merge checkout while selecting files from the PR head.
+            let diff_head = std::env::var("HOMEBOY_LINT_DIFF_HEAD")
+                .ok()
+                .filter(|head| !head.is_empty());
+            lint_args.changed.lab.since.precomputed_changed_files = guarded_review_lint_scope(
+                &component,
+                &lint_args,
+                diff_head.as_deref().unwrap_or("HEAD"),
+            )?;
+            let result = prepare_local_review_dependencies(&component, &None, deadline)
+                .and_then(|()| lint::run(review_lint_args(lint_args)));
             to_value_with_readiness_provenance(
-                lint::run(review_lint_args(lint_args)),
+                result,
                 &component,
                 requested_source.as_deref(),
                 "lint",
@@ -577,9 +584,10 @@ pub fn run(mut args: ReviewArgs) -> CmdResult<Value> {
             let deadline = ReviewPreflightDeadline::start();
             let requested_source = test_args.release_readiness_source.clone();
             let component = load_component_with_deadline(&test_args.comp, deadline)?;
-            prepare_local_review_dependencies(&component, &None, deadline)?;
+            let result = prepare_local_review_dependencies(&component, &None, deadline)
+                .and_then(|()| test::run(test_args));
             to_value_with_readiness_provenance(
-                test::run(test_args),
+                result,
                 &component,
                 requested_source.as_deref(),
                 "test",
@@ -692,40 +700,57 @@ fn to_value_with_readiness_provenance<T: Serialize>(
     requested_source: Option<&str>,
     gate: &str,
 ) -> CmdResult<Value> {
-    let (output, exit_code) = result?;
-    let mut value = serde_json::to_value(output).map_err(|error| {
-        homeboy::core::Error::internal_unexpected(format!(
-            "failed to serialize review command output: {error}"
-        ))
-    })?;
+    let Some(requested_source) = requested_source else {
+        return to_value(result);
+    };
+    let (mut value, exit_code) = match result {
+        Ok(result) => to_value(Ok(result))?,
+        Err(error) => (
+            serde_json::json!({"failure": {
+                "code": error.code.as_str(),
+                "message": error.attributed_message(),
+                "details": error.details,
+                "retryable": error.retryable,
+            }}),
+            super::utils::response::exit_code_for_error(error.code),
+        ),
+    };
     let object = value.as_object_mut().ok_or_else(|| {
         homeboy::core::Error::internal_unexpected("review command output was not an object")
     })?;
-    if let Some(requested_source) = requested_source {
-        let provenance = homeboy_release::release::readiness_provenance(component)?;
-        let source_commit = homeboy::core::git::get_head_commit(&component.local_path)?;
-        let execution_provenance = crate::commands::utils::execution_provenance::captured();
-        let runner_id = release_readiness_runner_id(
+    match collect_review_readiness(component, requested_source, gate) {
+        Ok(readiness) => object.insert("release_readiness".to_string(), readiness),
+        // Provenance collection must not replace the original gate failure.
+        Err(error) if exit_code != 0 => object.insert(
+            "release_readiness_error".to_string(),
+            Value::String(error.attributed_message()),
+        ),
+        Err(error) => return Err(error),
+    };
+    Ok((value, exit_code))
+}
+
+fn collect_review_readiness(
+    component: &homeboy::core::component::Component,
+    requested_source: &str,
+    gate: &str,
+) -> homeboy::core::Result<Value> {
+    let execution_provenance = crate::commands::utils::execution_provenance::captured();
+    serde_json::to_value(ReviewChildReadinessEvidence {
+        gate: gate.to_string(),
+        requested_source_commit: requested_source.to_string(),
+        source_commit: homeboy::core::git::get_head_commit(&component.local_path)?,
+        runner_id: release_readiness_runner_id(
             execution_provenance.as_ref(),
             homeboy::core::resource_policy_context::lab_execution_runner_id(),
-        );
-        object.insert(
-            "release_readiness".to_string(),
-            serde_json::to_value(ReviewChildReadinessEvidence {
-                gate: gate.to_string(),
-                requested_source_commit: requested_source.to_string(),
-                source_commit,
-                runner_id,
-                provenance,
-            })
-            .map_err(|error| {
-                homeboy::core::Error::internal_unexpected(format!(
-                    "failed to serialize review readiness evidence: {error}"
-                ))
-            })?,
-        );
-    }
-    Ok((value, exit_code))
+        ),
+        provenance: homeboy_release::release::readiness_provenance(component)?,
+    })
+    .map_err(|error| {
+        homeboy::core::Error::internal_unexpected(format!(
+            "failed to serialize review readiness evidence: {error}"
+        ))
+    })
 }
 
 fn release_readiness_runner_id(
@@ -1523,25 +1548,14 @@ fn manual_changelog_edit(
     )
 }
 
-fn reject_manual_release_owned_edits_for_lint(
+fn guarded_review_lint_scope(
     component: &homeboy::core::component::Component,
     args: &lint::LintArgs,
-) -> homeboy::core::Result<()> {
-    let changed_files = match (args.changed.changed_since(), args.changed.changed_only) {
-        _ if args.changed.lab.lab_changed_files_json.is_some()
-            || args.changed.lab.since.precomputed_changed_files.is_some() =>
-        {
-            args.changed.resolve()?
-        }
-        (Some(git_ref), _) => Some(git::get_files_changed_since(
-            &component.local_path,
-            git_ref,
-        )?),
-        (_, true) => Some(git::get_dirty_files(&component.local_path)?),
-        _ => None,
-    };
+    head: &str,
+) -> homeboy::core::Result<Option<Vec<String>>> {
+    let changed_files = resolve_review_scope(&args.changed, &component.local_path, Some(head))?;
     let Some(changed_files) = changed_files else {
-        return Ok(());
+        return Ok(None);
     };
     if let Some(violation) = changelog::detect_manual_changelog_edit(
         component.changelog_target.as_deref(),
@@ -1561,6 +1575,7 @@ fn reject_manual_release_owned_edits_for_lint(
         &component.local_path,
         &args.changed,
         &changed_files,
+        head,
     );
     if !violations.is_empty() {
         return Err(homeboy::core::Error::validation_invalid_argument(
@@ -1574,7 +1589,7 @@ fn reject_manual_release_owned_edits_for_lint(
             None,
         ));
     }
-    Ok(())
+    Ok(Some(changed_files))
 }
 
 fn manual_release_owned_mutations(
@@ -1586,7 +1601,7 @@ fn manual_release_owned_mutations(
     let Some(changed_files) = review_context.precomputed_changed_files() else {
         return Vec::new();
     };
-    release_owned_mutations_for_scope(component, source_path, &args.changed, changed_files)
+    release_owned_mutations_for_scope(component, source_path, &args.changed, changed_files, "HEAD")
 }
 
 fn release_owned_mutations_for_scope(
@@ -1594,6 +1609,7 @@ fn release_owned_mutations_for_scope(
     source_path: &str,
     changed: &ChangedScopeArgs,
     changed_files: &[String],
+    head: &str,
 ) -> Vec<version::ReleaseOwnedMutationViolation> {
     let baseline = changed
         .changed_since()
@@ -1604,7 +1620,9 @@ fn release_owned_mutations_for_scope(
 
     let mutations = changed_files
         .iter()
-        .filter_map(|file| version_mutation_at(source_path, baseline, file, changed.changed_only))
+        .filter_map(|file| {
+            version_mutation_at(source_path, baseline, head, file, changed.changed_only)
+        })
         .collect::<Vec<_>>();
     version::detect_manual_release_owned_mutations(component, &mutations, None)
 }
@@ -1612,6 +1630,7 @@ fn release_owned_mutations_for_scope(
 fn version_mutation_at(
     source_path: &str,
     baseline: &str,
+    head: &str,
     file: &str,
     dirty_worktree: bool,
 ) -> Option<version::VersionMutation> {
@@ -1619,7 +1638,7 @@ fn version_mutation_at(
     let after = if dirty_worktree {
         std::fs::read_to_string(Path::new(source_path).join(file)).ok()?
     } else {
-        git_file_at(source_path, "HEAD", file)?
+        git_file_at(source_path, head, file)?
     };
     Some(version::VersionMutation {
         file: file.to_string(),
@@ -1652,6 +1671,24 @@ fn attach_review_actionable(output: &mut ReviewCommandOutput) {
     }
 }
 
+fn resolve_review_scope(
+    changed: &ChangedScopeArgs,
+    source_path: &str,
+    diff_head: Option<&str>,
+) -> homeboy::core::Result<Option<Vec<String>>> {
+    if let Some(files) = changed.resolve()? {
+        return Ok(Some(files));
+    }
+    match (changed.changed_since(), diff_head, changed.changed_only) {
+        (Some(base), Some(head), _) => {
+            git::get_committed_files_changed_between(source_path, base, head).map(Some)
+        }
+        (Some(base), None, _) => git::get_files_changed_since(source_path, base).map(Some),
+        (None, _, true) => git::get_dirty_files(source_path).map(Some),
+        _ => Ok(None),
+    }
+}
+
 fn preflight_review_scope(
     changed: &ChangedScopeArgs,
     source_path: &str,
@@ -1672,12 +1709,7 @@ fn preflight_review_scope(
         // Probe once at the umbrella level so review can short-circuit before
         // extension setup, include a stable changed-file count in its artifact,
         // and pass the same resolved scope to each internal stage.
-        let precomputed_changed_files = match (changed.changed_since(), changed.changed_only) {
-            _ if changed.lab.lab_changed_files_json.is_some() => changed.resolve()?,
-            (Some(git_ref), _) => Some(git::get_files_changed_since(&source_path, git_ref)?),
-            (_, true) => Some(git::get_dirty_files(&source_path)?),
-            _ => None,
-        };
+        let precomputed_changed_files = resolve_review_scope(&changed, &source_path, None)?;
         let changed_file_count = precomputed_changed_files.as_ref().map(Vec::len);
 
         Ok(ReviewExecutionContext {
@@ -2182,6 +2214,51 @@ mod tests {
     }
 
     #[test]
+    fn portable_review_gate_error_emits_typed_readiness_and_original_diagnostic() {
+        homeboy::core::test_support::with_isolated_home(|_| {
+            let (_temp, repo) =
+                homeboy::core::test_support::shared_committed_git_repo_fixture("portable-review");
+            let component = homeboy::core::component::Component {
+                id: "portable-review".to_string(),
+                local_path: repo.display().to_string(),
+                ..Default::default()
+            };
+            let source = homeboy::core::git::get_head_commit(&component.local_path).unwrap();
+            let error = crate::commands::utils::response::attach_portable_review_error_run(
+                homeboy::core::Error::internal_unexpected("test workflow could not start"),
+                true,
+                Some("portable-error-run"),
+                "test",
+            );
+            let (data, code) = to_value_with_readiness_provenance::<Value>(
+                Err(error),
+                &component,
+                Some(&source),
+                "test",
+            )
+            .expect("structured gate failure");
+            let envelope =
+                crate::commands::utils::response::cli_response_for_json_result_for_identity(
+                    &Ok(data),
+                    code,
+                    &crate::commands::utils::response::CommandIdentity::with_operation(
+                        "review", "test",
+                    ),
+                    None,
+                );
+            let envelope = serde_json::to_value(envelope).unwrap();
+            assert_eq!(envelope["success"], false);
+            assert_eq!(envelope["summary"], "test workflow could not start");
+            assert_eq!(envelope["run"]["id"], "portable-error-run");
+            assert_eq!(
+                envelope["data"]["release_readiness"]["source_commit"],
+                source
+            );
+            assert_eq!(envelope["data"]["release_readiness"]["gate"], "test");
+        });
+    }
+
+    #[test]
     fn release_readiness_runner_prefers_routed_provenance_then_durable_runner() {
         let routed = serde_json::json!({
             "resolved_execution": { "runner_id": "routed-runner" }
@@ -2451,7 +2528,7 @@ mod tests {
             ..Default::default()
         };
 
-        let error = reject_manual_release_owned_edits_for_lint(&component, &args)
+        let error = guarded_review_lint_scope(&component, &args, "HEAD")
             .expect_err("CI lint must reject release-owned changelog edits");
 
         assert_eq!(
@@ -2502,13 +2579,13 @@ mod tests {
             r#"{"version":"1.0.0","description":"new metadata"}"#,
         )
         .unwrap();
-        assert!(reject_manual_release_owned_edits_for_lint(&component, &args).is_ok());
+        assert!(guarded_review_lint_scope(&component, &args, "HEAD").is_ok());
 
         // The changelog exemption must not exempt version targets as well.
         component.release.allow_manual_changelog_edits = true;
         std::fs::write(root.join("package.json"), r#"{"version":"1.0.1"}"#).unwrap();
 
-        let error = reject_manual_release_owned_edits_for_lint(&component, &args).unwrap_err();
+        let error = guarded_review_lint_scope(&component, &args, "HEAD").unwrap_err();
         assert_eq!(
             error.code,
             homeboy::core::ErrorCode::ValidationInvalidArgument
@@ -2521,9 +2598,9 @@ mod tests {
         git(&["commit", "-m", "candidate"]);
         args.changed.changed_only = false;
         args.changed.lab.since.changed_since = Some("HEAD~1".to_string());
-        assert!(reject_manual_release_owned_edits_for_lint(&component, &args).is_err());
+        assert!(guarded_review_lint_scope(&component, &args, "HEAD").is_err());
         component.release.manual_version_targets = vec!["package.json".to_string()];
-        assert!(reject_manual_release_owned_edits_for_lint(&component, &args).is_ok());
+        assert!(guarded_review_lint_scope(&component, &args, "HEAD").is_ok());
 
         component.release.manual_version_targets.clear();
         // Compare the lockfile-only candidate with the original fixture, not the
@@ -2544,7 +2621,7 @@ mod tests {
         std::fs::write(root.join("package-lock.json"), "changed lockfile").unwrap();
         git(&["add", "."]);
         git(&["commit", "-m", "lockfile candidate"]);
-        assert!(reject_manual_release_owned_edits_for_lint(&component, &args).is_ok());
+        assert!(guarded_review_lint_scope(&component, &args, "HEAD").is_ok());
     }
 
     #[test]
@@ -2600,11 +2677,11 @@ mod tests {
             };
             let mut args = lint::LintArgs::for_test("fixture", root.to_str().unwrap());
             args.changed.changed_only = true;
-            let error = reject_manual_release_owned_edits_for_lint(&component, &args).unwrap_err();
+            let error = guarded_review_lint_scope(&component, &args, "HEAD").unwrap_err();
             assert!(error.message.contains(file));
             assert!(error.message.contains("revert the manual bump"));
             component.release.manual_version_targets = vec![file.to_string()];
-            assert!(reject_manual_release_owned_edits_for_lint(&component, &args).is_ok());
+            assert!(guarded_review_lint_scope(&component, &args, "HEAD").is_ok());
         }
     }
 

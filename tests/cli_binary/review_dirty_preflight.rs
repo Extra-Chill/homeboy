@@ -71,6 +71,119 @@ fn dirty_detached_review_acknowledges_then_terminalizes_with_its_root_cause() {
     );
 }
 
+#[test]
+fn review_lint_guards_the_pr_manifest_not_the_merge_checkout() {
+    use homeboy_test_support::git;
+
+    let home = tempfile::tempdir().expect("fixture home");
+    let extension = home
+        .path()
+        .join(".config/homeboy/extensions/manifest-fixture");
+    std::fs::create_dir_all(&extension).unwrap();
+    std::fs::write(
+        extension.join("manifest-fixture.json"),
+        r#"{"name":"Manifest fixture","version":"1.0.0","lint":{"extension_script":"lint.sh"}}"#,
+    )
+    .unwrap();
+    homeboy_test_support::write_executable(
+        extension.join("lint.sh"),
+        r#"#!/bin/sh
+set -eu
+cp "$HOMEBOY_LINT_CHANGED_FILES_FILE" "$HOME/observed-manifest"
+cp "$HOMEBOY_COMPONENT_PATH/CHANGELOG.md" "$HOME/observed-changelog"
+"#,
+        0o755,
+    )
+    .unwrap();
+
+    let repo = git::repo();
+    let root = repo.path();
+    std::fs::write(
+        root.join("homeboy.json"),
+        r#"{"id":"fixture","changelog_target":"CHANGELOG.md","extensions":{"manifest-fixture":{}}}"#,
+    )
+    .unwrap();
+    git::commit_file(root, "CHANGELOG.md", "original\n", "initial changelog");
+    git::commit_all(root, "configure lint fixture");
+    let base = git::head(root);
+
+    git::run(root, &["switch", "-c", "candidate"]);
+    git::commit_file(root, "src/code.txt", "candidate\n", "change source");
+    let candidate = git::head(root);
+    git::run(root, &["switch", "main"]);
+    git::commit_file(
+        root,
+        "CHANGELOG.md",
+        "upstream release\n",
+        "release on main",
+    );
+    git::run(root, &["merge", "--no-edit", "candidate"]);
+    assert_eq!(
+        git::output(
+            root,
+            &["diff", "--name-only", &format!("{base}...{candidate}")]
+        ),
+        "src/code.txt"
+    );
+
+    let lint = |diff_head: Option<&str>| {
+        homeboy(home.path(), |command| {
+            command
+                .args([
+                    "--placement",
+                    "local",
+                    "review",
+                    "lint",
+                    "fixture",
+                    "--path",
+                ])
+                .arg(root)
+                .args(["--changed-since", &base, "--ignore-baseline"])
+                .env_remove("HOMEBOY_LINT_DIFF_HEAD");
+            if let Some(diff_head) = diff_head {
+                command.env("HOMEBOY_LINT_DIFF_HEAD", diff_head);
+            }
+        })
+    };
+
+    let manifest = home.path().join("observed-manifest");
+    let observed_changelog = home.path().join("observed-changelog");
+    let assert_scoped_lint = |diff_head, changelog| {
+        let output = lint(diff_head);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            std::fs::read_to_string(&manifest).unwrap(),
+            "src/code.txt\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&observed_changelog).unwrap(),
+            changelog
+        );
+        std::fs::remove_file(&manifest).unwrap();
+    };
+    assert_scoped_lint(Some(candidate.as_str()), "upstream release\n");
+
+    git::run(root, &["switch", "candidate"]);
+    // Local --changed-since uses committed changes, not working-tree edits.
+    std::fs::write(root.join("CHANGELOG.md"), "manual edit\n").unwrap();
+    assert_scoped_lint(None, "manual edit\n");
+
+    git::commit_all(root, "commit manual changelog edit");
+    let candidate_with_changelog = git::head(root);
+    let local_rejection = lint(None);
+    git::run(root, &["switch", "main"]);
+    let ci_rejection = lint(Some(&candidate_with_changelog));
+    for rejected in [local_rejection, ci_rejection] {
+        assert!(!rejected.status.success(), "{rejected:?}");
+        assert!(
+            String::from_utf8_lossy(&rejected.stdout)
+                .contains("Changeset modifies the changelog (CHANGELOG.md)"),
+            "{rejected:?}"
+        );
+    }
+    assert!(!manifest.exists(), "the guard must stop the lint runner");
+}
+
 fn homeboy(home: &Path, configure: impl FnOnce(&mut Command)) -> Output {
     let mut command = Command::new(homeboy_bin());
     configure(&mut command);

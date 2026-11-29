@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [3.58.0] - 2026-11-29
+
+### Added
+- add baseline comparison report to fixture workload matrix
+
 ## [3.57.9] - 2026-11-29
 
 ### Fixed

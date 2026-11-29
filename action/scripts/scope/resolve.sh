@@ -10,6 +10,7 @@
 #   GITHUB_EVENT_NAME  — pull_request, schedule, workflow_dispatch, push
 #   BASE_SHA           — PR base commit (from github.event.pull_request.base.sha)
 #   PR_HEAD_REPO       — full_name of PR head repo (fork detection)
+#   PR_HEAD_SHA        — PR head commit used for lint's committed file scope
 #   GITHUB_REPOSITORY  — full_name of the base repo
 #   SCOPE_INPUT        — auto | changed | full (default: auto)
 #
@@ -96,6 +97,12 @@ if [ "${SCOPE_CONTEXT}" = "pr" ] || [ "${SCOPE_INPUT}" = "changed" ]; then
       fi
       if [ "${SCOPE_INPUT}" != "full" ]; then
         SCOPE_MODE="changed"
+        # A shallow synthetic merge checkout may not have the PR parent or
+        # its ancestry. Fetch it without replacing the checkout lint will run on.
+        if [ "${SCOPE_CONTEXT}" = "pr" ] && [ -n "${PR_HEAD_SHA:-}" ] &&
+          ! git merge-base "${SCOPE_BASE_REF}" "${PR_HEAD_SHA}" >/dev/null 2>&1; then
+          git fetch --no-tags origin "${PR_HEAD_SHA}"
+        fi
       fi
     else
       echo "::warning::Could not find merge base — falling back to full scope"

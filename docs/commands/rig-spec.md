@@ -48,6 +48,7 @@ touching component checkouts.
 | `fuzz_workloads` | object | No | Rig-owned out-of-tree fuzz workloads keyed by extension ID. |
 | `workloads` | object | No | Rig-owned out-of-tree workloads for any extension-declared workload kind, keyed by kind slug and then by extension ID. See [`workloads`](#workloads). |
 | `bench_profiles` | object | No | Named benchmark scenario profiles keyed by profile name. |
+| `bench_setting_presets` | object | No | Named bundles of benchmark setting overrides. |
 | `app_launcher` | object | No | Optional desktop launcher wrapper config. |
 
 ## Disposable Rigs
@@ -808,6 +809,8 @@ Rig specs can pin benchmark dispatch for `homeboy bench --rig <id>`.
 | `bench_workloads` | object | Out-of-tree workloads keyed by extension ID. |
 | `trace_workloads` | object | Out-of-tree trace workloads keyed by extension ID. |
 | `bench_profiles` | object | Named scenario lists used by `homeboy bench --profile <name>`. |
+| `bench_setting_presets` | object | Named string setting maps used by `homeboy bench --preset <name>`. |
+| `bench.accepted_settings` | array | Setting keys owned by the rig, in addition to keys declared by the benchmark extension. |
 
 When `homeboy bench --scenario <id>` selects scenarios and every selected scenario has a `bench.scenario_check_groups` entry, Homeboy runs `bench.check_groups` plus those scenario-specific groups instead of the full `rig check`. Runs without selected scenarios, or with an unmapped selected scenario, preserve the full rig check.
 
@@ -858,6 +861,34 @@ Workload paths support `~`, `${env.NAME}`, `${components.<id>.path}`, and `${pac
   }
 }
 ```
+
+### Bench setting presets
+
+```json
+{
+  "bench": {
+    "default_component": "fixture",
+    "accepted_settings": ["bench_env"]
+  },
+  "bench_setting_presets": {
+    "smoke-lane": {
+      "bench_env.FIXTURE_ROOT": "${components.fixture.path}/fixtures",
+      "bench_env.LANE_FILTER": "smoke"
+    }
+  }
+}
+```
+
+Select the bundle with `homeboy bench --rig <id> --preset smoke-lane`. A preset
+supplies settings, not scenario IDs; combine it with `--profile` when needed.
+Values use the standard rig substitutions, including `${components.<id>.path}`,
+`${env.NAME}`, and `${package.root}`. Explicit `--setting` and `--setting-json`
+flags override the preset.
+
+For offline `rig lint`, declare preset keys (or their dotted-key roots) in
+`bench.accepted_settings` unless the keys already appear in the rig's benchmark
+component settings. Lint also reports presets whose values all match the
+rig-declared component defaults.
 
 ## `app_launcher`
 

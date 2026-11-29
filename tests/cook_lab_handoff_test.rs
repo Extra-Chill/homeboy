@@ -246,6 +246,73 @@ fn explicit_wait_and_runner_owned_cooks_return_terminal_failure() {
 }
 
 #[test]
+fn admission_failure_persists_failed_cook_root() {
+    for base in ["nonexistent-cook-base", "refs/heads/nonexistent-cook-base"] {
+        let cook_id = "admission-failure";
+        let context = HermeticTestContext::new();
+        let (_checkout_guard, checkout) =
+            homeboy_core::test_support::shared_committed_git_repo_fixture(cook_id);
+        let (_handle, destination) = native_task_worktree(&context, cook_id, &checkout, "cook");
+        let mut command = context.command(TestBinary::HomeboyFixture);
+        command.env("GITHUB_ACTIONS", "true").args([
+            "--wait",
+            "--placement",
+            "local",
+            "agent-task",
+            "cook",
+            "--run-id",
+            cook_id,
+            "--repo",
+            cook_id,
+            "--backend",
+            "fixture",
+            "--prompt",
+            "must not reach provider execution",
+            "--base",
+            base,
+            "--cwd",
+            destination.to_str().unwrap(),
+            "--to-worktree",
+            destination.to_str().unwrap(),
+            "--verify",
+            "false",
+            "--max-attempts",
+            "1",
+            "--no-finalize",
+        ]);
+        let output = bounded_output(command);
+        assert!(!output.status.success(), "{cook_id}: {output:?}");
+        let store = AgentTaskLifecycleStore::new(context.path_roots());
+        let observation = store.open_observation_initialized().unwrap();
+        // --wait observes the step exit; terminal delivery separately settles
+        // the root. Wait for that durable write, not just the process exit.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let root = loop {
+            let root = observation.get_run(cook_id).unwrap();
+            if let Some(root) = root.filter(|row| row.status != "running") {
+                break root;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "root did not settle for {base}: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(
+            root.metadata_json["agent_task_run"]["state"], "failed",
+            "{cook_id}"
+        );
+        assert_eq!(root.status, "fail", "{cook_id}");
+        assert!(
+            store.read_cook_index(cook_id).is_err(),
+            "{cook_id} materialized"
+        );
+    }
+}
+
+#[test]
 fn cook_id_is_reserved_for_the_daemon_step() {
     let context = HermeticTestContext::new();
     let mut command = context.command(TestBinary::HomeboyFixture);

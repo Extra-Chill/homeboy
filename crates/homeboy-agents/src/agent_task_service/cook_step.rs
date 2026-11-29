@@ -367,7 +367,7 @@ fn cook_terminal_reason(run: &homeboy_control_plane_contract::ControlPlaneRun) -
 /// durable record exists.
 fn workflow_cook_progress(cook_id: &str) -> Option<Value> {
     let record = workflow_cook_record(cook_id).ok()?;
-    let state = agent_task_lifecycle::CookRunState::of(&record).execution_state;
+    let state = record.state();
     Some(json!({
         "run_id": record.run_id,
         "state": state,

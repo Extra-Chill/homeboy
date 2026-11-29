@@ -135,7 +135,7 @@ pub(super) fn cook_recover_command_with_prefix(
 pub fn cook_recovery_command_prefix(run_id: &str) -> String {
     let decision = agent_task_lifecycle::exact_record(run_id)
         .ok()
-        .and_then(|record| cook_recovery_placement_decision(&record));
+        .and_then(|record| recorded_placement_decision(&record));
     cook_recovery_command_prefix_for_decision(decision.as_ref())
 }
 
@@ -145,11 +145,30 @@ pub fn cook_recovery_command_prefix(run_id: &str) -> String {
 pub fn cook_recovery_command_prefix_for_record(
     record: &agent_task_lifecycle::AgentTaskRunRecord,
 ) -> String {
-    let decision = cook_recovery_placement_decision(record);
+    let decision = recorded_placement_decision(record);
     cook_recovery_command_prefix_for_decision(decision.as_ref())
 }
 
-pub(super) fn cook_recovery_placement_decision(
+/// Read recovery placement without treating a provisional submission stamp as
+/// the real placement of a historical Lab replacement attempt.
+pub fn cook_recovery_placement_decision(
+    record: &agent_task_lifecycle::AgentTaskRunRecord,
+) -> Option<homeboy_lab_contract::ExecutionPlacementDecision> {
+    let recorded = recorded_placement_decision(record);
+    if recorded.as_ref().is_some_and(|decision| {
+        !decision.is_submission_stamp() || decision.override_authorization.authorized
+    }) {
+        return recorded;
+    }
+    record.metadata["cook_id"]
+        .as_str()
+        .and_then(|cook_id| super::load_recipe(cook_id).ok())
+        .as_ref()
+        .and_then(super::cook_pre_execution::recipe_attempt_dispatch_placement)
+        .or(recorded)
+}
+
+fn recorded_placement_decision(
     record: &agent_task_lifecycle::AgentTaskRunRecord,
 ) -> Option<homeboy_lab_contract::ExecutionPlacementDecision> {
     serde_json::from_value(record.metadata["execution_placement_decision"].clone()).ok()

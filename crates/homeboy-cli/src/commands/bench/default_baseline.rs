@@ -107,6 +107,7 @@ pub(super) fn default_baseline_notice(metadata: &BenchDefaultBaselineExpansion) 
 
 pub(super) fn maybe_expand_default_baseline(
     args: &BenchRunArgs,
+    dry_run: bool,
 ) -> homeboy::core::Result<Option<DefaultBaselineExpansion>> {
     if args.rig.len() != 1 {
         return Ok(None);
@@ -116,11 +117,12 @@ pub(super) fn maybe_expand_default_baseline(
     }
 
     let candidate = &args.rig[0];
-    let candidate_spec = rig::RigSourceContext::load_for_invocation_at(
-        &super::bench_config_root()?,
-        candidate,
-        args.comp.path.as_deref(),
-    )?
+    let root = super::bench_config_root()?;
+    let candidate_spec = if dry_run {
+        rig::RigSourceContext::load_for_invocation(&root, candidate)?
+    } else {
+        rig::RigSourceContext::load_for_invocation_at(&root, candidate, args.comp.path.as_deref())?
+    }
     .spec;
     if args.comp.id().is_none()
         && candidate_spec

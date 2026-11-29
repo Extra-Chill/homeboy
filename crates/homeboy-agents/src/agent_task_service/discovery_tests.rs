@@ -25,7 +25,7 @@ fn record(id: &str, state: &str, submitted_at: &str, metadata: Value) -> AgentTa
 }
 
 #[test]
-fn mission_discovery_uses_status_attempt_outcome() {
+fn mission_discovery_uses_stored_root_outcome() {
     with_isolated_home(|_| {
         let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment().unwrap();
         for state in ["failed", "running", "succeeded"] {
@@ -34,7 +34,7 @@ fn mission_discovery_uses_status_attempt_outcome() {
             store
                 .write_record(&record(
                     &mission,
-                    "succeeded",
+                    "running",
                     "2026-01-01T00:00:00Z",
                     json!({}),
                 ))
@@ -56,6 +56,10 @@ fn mission_discovery_uses_status_attempt_outcome() {
                 .unwrap();
             }
             store.record_cook_attempt(&mission, 1, &attempt).unwrap();
+            if expected.is_terminal() {
+                agent_task_lifecycle::settle_cook_root_in_store(&store, &mission, &attempt)
+                    .unwrap();
+            }
             let page = discover_runs_page(
                 AgentTaskDiscoveryFilter::All,
                 AgentTaskDiscoveryPageOptions {
@@ -118,11 +122,6 @@ fn terminal_transition_settles_cook_observations_and_span() {
                     )
                     .unwrap();
                 }
-            }
-            let observation = store.open_observation_initialized().unwrap();
-            for id in [&cook, &attempt] {
-                // Cook-owned rows wait for the Cook terminal.
-                assert_eq!(observation.get_run(id).unwrap().unwrap().status, "running");
             }
             agent_task_lifecycle::record_cook_terminal_result_in_store(
                 &store,

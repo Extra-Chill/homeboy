@@ -162,33 +162,16 @@ fn build_untracked_hint(path: &str, untracked_count: usize) -> Option<String> {
     ))
 }
 
-/// Get file paths changed between a ref and HEAD.
+/// Get file paths changed between a ref and HEAD, including working-tree edits.
 ///
 /// This core-owned entrypoint serializes shallow-clone deepening for linked
 /// worktrees. Engine primitives retain their standalone implementation for
 /// isolated callers that cannot depend on core.
 pub fn get_files_changed_since(path: &str, git_ref: &str) -> Result<Vec<String>> {
-    ensure_ancestry_for_ref(path, git_ref)?;
-    let output = execute_git(
-        path,
-        &[
-            "diff",
-            "--name-only",
-            "--diff-filter=ACMR",
-            &format!("{git_ref}...HEAD"),
-        ],
-    )
-    .map_err(|error| Error::git_command_failed(error.to_string()))?;
-    if !output.status.success() {
-        return Err(Error::git_command_failed(format!(
-            "git diff {git_ref}...HEAD failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-
-    let mut files: std::collections::BTreeSet<String> = parse_changed_since_output(&output.stdout)
-        .into_iter()
-        .collect();
+    let mut files: std::collections::BTreeSet<String> =
+        get_committed_files_changed_between(path, git_ref, "HEAD")?
+            .into_iter()
+            .collect();
     files.extend(get_working_tree_files_for_changed_since(path)?);
     // A file the branch added but the working tree deleted is no longer part
     // of the change set: scoping a gate to it selects a path that cannot run
@@ -201,6 +184,40 @@ pub fn get_files_changed_since(path: &str, git_ref: &str) -> Result<Vec<String>>
     Ok(files.into_iter().collect())
 }
 
+/// Get the committed, lintable paths in `base...head`, without consulting the worktree.
+pub fn get_committed_files_changed_between(
+    path: &str,
+    base: &str,
+    head: &str,
+) -> Result<Vec<String>> {
+    ensure_ancestry_for_ref(path, base, head)?;
+    let range = format!("{base}...{head}");
+    let output = execute_git(
+        path,
+        &[
+            "diff",
+            "--name-only",
+            "-z",
+            "--diff-filter=ACMR",
+            "--end-of-options",
+            &range,
+            "--",
+        ],
+    )
+    .map_err(|error| Error::git_command_failed(error.to_string()))?;
+    if !output.status.success() {
+        return Err(Error::git_command_failed(format!(
+            "git diff {range} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .split_terminator('\0')
+        .map(str::to_owned)
+        .collect())
+}
+
 /// Ensure a ref's merge base with HEAD is reachable, then return it.
 ///
 /// Handles shallow CI clones by progressively deepening the repository
@@ -210,7 +227,7 @@ pub fn get_files_changed_since(path: &str, git_ref: &str) -> Result<Vec<String>>
 /// behavior should treat the error as a signal to skip changed-since scoping
 /// rather than aborting.
 pub fn resolve_merge_base(path: &str, git_ref: &str) -> Result<String> {
-    ensure_ancestry_for_ref(path, git_ref)?;
+    ensure_ancestry_for_ref(path, git_ref, "HEAD")?;
 
     let output = execute_git(path, &["merge-base", git_ref, "HEAD"])
         .map_err(|e| Error::git_command_failed(e.to_string()))?;
@@ -233,8 +250,8 @@ pub fn resolve_merge_base(path: &str, git_ref: &str) -> Result<String> {
     Ok(merge_base)
 }
 
-fn ensure_ancestry_for_ref(path: &str, git_ref: &str) -> Result<()> {
-    if has_merge_base(path, git_ref) {
+fn ensure_ancestry_for_ref(path: &str, git_ref: &str, head: &str) -> Result<()> {
+    if has_merge_base(path, git_ref, head) {
         return Ok(());
     }
 
@@ -258,7 +275,7 @@ fn ensure_ancestry_for_ref(path: &str, git_ref: &str) -> Result<()> {
                 &[],
                 deadline,
             );
-            if fetched.is_ok() && has_merge_base(path, git_ref) {
+            if fetched.is_ok() && has_merge_base(path, git_ref, head) {
                 return Ok(());
             }
         }
@@ -283,7 +300,7 @@ fn ensure_ancestry_for_ref(path: &str, git_ref: &str) -> Result<()> {
             &[],
             deadline,
         )?;
-        if has_merge_base(path, git_ref) {
+        if has_merge_base(path, git_ref, head) {
             eprintln!("Merge base found after deepening by {depth} commits");
             return Ok(());
         }
@@ -296,7 +313,7 @@ fn ensure_ancestry_for_ref(path: &str, git_ref: &str) -> Result<()> {
         &[],
         deadline,
     )?;
-    if has_merge_base(path, git_ref) {
+    if has_merge_base(path, git_ref, head) {
         eprintln!("Merge base found after full unshallow");
         Ok(())
     } else {
@@ -346,8 +363,8 @@ fn is_shallow_repo(path: &str) -> bool {
         .is_some_and(|output| String::from_utf8_lossy(&output.stdout).trim() == "true")
 }
 
-fn has_merge_base(path: &str, git_ref: &str) -> bool {
-    execute_git(path, &["merge-base", git_ref, "HEAD"])
+fn has_merge_base(path: &str, git_ref: &str, head: &str) -> bool {
+    execute_git(path, &["merge-base", "--end-of-options", git_ref, head])
         .ok()
         .is_some_and(|output| output.status.success())
 }
@@ -358,7 +375,8 @@ fn get_working_tree_files_for_changed_since(path: &str) -> Result<Vec<String>> {
     for args in [
         vec!["diff", "--name-only", "--diff-filter=ACMR"],
         vec!["diff", "--cached", "--name-only", "--diff-filter=ACMR"],
-        vec!["ls-files", "--others", "--exclude-standard"],
+        // Match the repository-relative paths emitted by git diff.
+        vec!["ls-files", "--others", "--exclude-standard", "--full-name"],
     ] {
         let output = execute_git(path, &args)
             .map_err(|error| Error::git_command_failed(error.to_string()))?;
@@ -721,6 +739,26 @@ mod tests {
         let files = get_files_changed_since(path, "main").expect("changed files");
 
         assert_eq!(files, vec!["tests/NewTest.php", "tests/kept.php"]);
+    }
+
+    #[test]
+    fn get_files_changed_since_includes_nested_untracked_and_modified_files() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().to_str().unwrap();
+        init_repo_with_initial_commit(path);
+        let component = dir.path().join("sub");
+        fs::create_dir(&component).unwrap();
+        fs::write(component.join("tracked.php"), "<?php\n").unwrap();
+        git(path, &["add", "sub/tracked.php"]);
+        git(path, &["commit", "-qm", "base component"]);
+
+        fs::write(component.join("tracked.php"), "<?php\n// modified\n").unwrap();
+        fs::write(component.join("new.php"), "<?php\n").unwrap();
+
+        let files =
+            get_files_changed_since(component.to_str().unwrap(), "HEAD").expect("changed files");
+
+        assert_eq!(files, vec!["sub/new.php", "sub/tracked.php"]);
     }
 
     #[test]

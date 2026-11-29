@@ -61,6 +61,7 @@ mod lifecycle {
             trace_experiments: HashMap::new(),
             trace_guardrails: Vec::new(),
             bench_profiles: HashMap::new(),
+            bench_setting_presets: Default::default(),
             fuzz_profiles: HashMap::new(),
         }
     }
