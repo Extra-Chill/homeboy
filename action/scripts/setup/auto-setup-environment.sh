@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
 
-# Auto-setup development environment based on extension type.
-# Runs composer install for PHP projects, npm install for Node projects.
+# Prepare the component once the runtimes are on PATH.
+#
+# Platform wiring (shivammathur/setup-php, actions/setup-node, corepack) is
+# handled by action.yml composite steps. Dependency policy is not this
+# script's: which package manager runs, with which flags, is decided by Homeboy
+# core and the component's extensions (`homeboy component setup`), never by
+# shell literals here.
 #
 # Reads:
-#   PORTABLE_EXTENSION — extension id (wordpress, rust, node)
-#   PORTABLE_PHP       — resolved php version (may be empty)
-#   PORTABLE_NODE      — resolved node version (may be empty)
-#   AUTO_SETUP         — "true" (default) or "false" to skip
-#
-# PHP and Node binary setup is handled by action.yml composite steps
-# (shivammathur/setup-php and actions/setup-node). This script handles
-# dependency installation that those actions don't cover.
+#   PORTABLE_EXTENSION    — primary extension id (wordpress, rust, nodejs)
+#   COMPONENT_DIR         — directory containing homeboy.json (default ".")
+#   AUTO_SETUP            — "true" (default) or "false" to skip
+#   WP_CODEBOX_SOURCE_SHA — WP Codebox commit an earlier setup resolved
 
 set -euo pipefail
 
@@ -21,22 +22,13 @@ if [ "${AUTO_SETUP:-true}" = "false" ]; then
 fi
 
 EXTENSION="${PORTABLE_EXTENSION:-}"
-
-# ── Composer install (PHP projects) ──
-
-if [ -f "composer.json" ]; then
-  if [ ! -d "vendor" ] || [ "composer.json" -nt "vendor/autoload.php" ] 2>/dev/null; then
-    echo "Installing Composer dependencies..."
-    composer install --no-interaction --prefer-dist --no-progress 2>&1
-    echo "Composer dependencies installed"
-  else
-    echo "Composer vendor/ is up to date, skipping install"
-  fi
-fi
+COMPONENT_DIR="${COMPONENT_DIR:-.}"
 
 # ── Extension setup ──
+# Extension installation ran the extension's setup before PHP/Node existed on
+# the runner. Run it again now that they do.
 
-if [ -n "${EXTENSION}" ] && command -v homeboy &>/dev/null; then
+if [ -n "${EXTENSION}" ]; then
   echo "Setting up Homeboy extension dependencies (${EXTENSION})..."
   # Extension installation may already have resolved a moving WP Codebox ref.
   # Reuse that commit when setup runs again so checkout and provenance agree.
@@ -47,26 +39,11 @@ if [ -n "${EXTENSION}" ] && command -v homeboy &>/dev/null; then
   fi
 fi
 
-# ── npm install (Node projects) ──
+# ── Component dependencies ──
+# Core installs through the providers the component and its extensions
+# declare. A component without one is a no-op.
 
-if [ -f "package.json" ] && [ -n "${PORTABLE_NODE:-}" ]; then
-  if [ ! -d "node_modules" ]; then
-    echo "Installing Node dependencies..."
-    if [ -f "package-lock.json" ]; then
-      npm ci --no-audit --no-fund 2>&1
-    elif [ -f "pnpm-lock.yaml" ]; then
-      # The "Enable declared package manager" step puts the component's pinned
-      # pnpm on PATH. `npx pnpm` would fetch whatever pnpm is latest instead.
-      pnpm install --frozen-lockfile 2>&1
-    elif [ -f "yarn.lock" ]; then
-      yarn install --frozen-lockfile 2>&1
-    else
-      npm install --no-audit --no-fund 2>&1
-    fi
-    echo "Node dependencies installed"
-  else
-    echo "node_modules/ exists, skipping install"
-  fi
-fi
+echo "Installing component dependencies (${COMPONENT_DIR})..."
+homeboy component setup --path "${COMPONENT_DIR}" 2>&1
 
 echo "Auto-setup complete"

@@ -127,7 +127,7 @@ inputs:
 
   # ── Environment setup ──
   auto-setup:
-    description: 'Auto-install PHP/Composer/Node dependencies based on extension type. Set false to handle setup yourself.'
+    description: 'Re-run extension setup and install component dependencies through `homeboy component setup` once PHP/Node are on PATH. Set false to handle setup yourself.'
     required: false
     default: 'true'
   php-version:
@@ -597,9 +597,13 @@ runs:
       if: inputs.auto-setup == 'true' && steps.resolve-commands.outputs.has-test == 'true' && steps.read-config.outputs.portable-extension == 'rust'
       uses: taiki-e/install-action@nextest
 
+    # Dependency policy (which package manager, which flags) is owned by core
+    # and the component's extensions; the action only wires the platform.
     - name: Auto-setup environment
       if: steps.provisioning.outputs.reuse != 'true' && inputs.prepare-only != 'true' && inputs.auto-setup == 'true'
       shell: bash
+      env:
+        COMPONENT_DIR: ${{ steps.read-config.outputs.component-dir }}
       run: HOMEBOY_ACTION_SETUP_TIMEOUT_SECONDS="${{ inputs.setup-timeout-seconds }}" bash ${{ github.action_path }}/scripts/core/run-setup-with-timeout.sh 'auto-setup environment' -- bash ${{ github.action_path }}/scripts/setup/auto-setup-environment.sh
 
     - name: Record provisioning for reuse
