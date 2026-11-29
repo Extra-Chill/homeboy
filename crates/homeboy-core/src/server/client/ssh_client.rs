@@ -639,6 +639,66 @@ impl SshClient {
         self.execute_ssh_with_timeout(&effective, None, timeout)
     }
 
+    /// Read binary command output through an observer, with bounded diagnostic
+    /// capture and an invocation-owned process tree. The observer can request
+    /// early termination (for example, when a download exceeds its byte cap).
+    pub fn stream_read_with_timeout(
+        &self,
+        command: &str,
+        timeout: Duration,
+        observer: Option<homeboy_engine_primitives::command::StreamChunkObserver>,
+        mut stop: impl FnMut() -> bool,
+    ) -> std::io::Result<homeboy_engine_primitives::command::SupervisedCommandOutput> {
+        use homeboy_engine_primitives::command::{
+            wait_with_bounded_output_supervised_with_progress_owned, ExecutionOwner,
+        };
+
+        let effective = self.prepend_env(command);
+        let mut child = if self.is_local {
+            let mut child = Command::new("sh");
+            child.args(["-c", &effective]);
+            child
+        } else {
+            let mut child = Command::new("ssh");
+            // Preserve explicitly managed authentication sessions. Otherwise
+            // own the connection and do not create a persistent SSH master.
+            child.args(self.build_ssh_args_with_multiplexing(
+                Some(&wrap_owned_remote_command(&effective)),
+                false,
+                self.auth.is_none(),
+            ));
+            child
+        };
+        child
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let (signals_at_entry, _) = crate::server::process_cleanup::termination_signals();
+        crate::server::process_cleanup::install_termination_observer();
+        let mut cancelled = || {
+            stop()
+                || crate::server::process_cleanup::termination_signals().0 != signals_at_entry
+                || crate::foreground_wait::stop_requested().is_some()
+        };
+        if cancelled() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "interrupted by caller",
+            ));
+        }
+        let mut owner = ExecutionOwner::spawn(&mut child)?;
+        wait_with_bounded_output_supervised_with_progress_owned(
+            &mut owner,
+            4096,
+            timeout,
+            None,
+            Duration::from_secs(10),
+            observer,
+            cancelled,
+            |_| Ok(()),
+        )
+    }
+
     /// Execute with this client's environment delivered over stdin instead of
     /// interpolated into the remote command argv.
     ///

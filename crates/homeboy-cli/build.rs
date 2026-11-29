@@ -15,9 +15,9 @@ fn main() {
     collect_md_files(&docs_root, &docs_root, &mut doc_paths);
     doc_paths.sort();
 
-    for path in &doc_paths {
-        println!("cargo:rerun-if-changed={}", path.display());
-    }
+    // Watch the directory so additions and deletions also invalidate the
+    // generated index. Use a package-relative path across gate checkouts.
+    println!("cargo:rerun-if-changed=../../docs");
 
     let generated = generate_docs_rs(&docs_root, &doc_paths);
 

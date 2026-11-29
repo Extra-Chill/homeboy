@@ -635,6 +635,66 @@ exit 1
 }
 
 #[test]
+fn changed_since_baseline_reuses_installed_dependencies() {
+    homeboy_core::test_support::with_isolated_home(|home| {
+        let source = tempfile::tempdir().unwrap();
+        let root = source.path();
+        git(root, &["init", "-q"]);
+        git(root, &["config", "user.email", "homeboy@example.com"]);
+        git(root, &["config", "user.name", "Homeboy Test"]);
+        std::fs::write(root.join(".gitignore"), "/installed/\n").unwrap();
+        std::fs::write(root.join("fixture.lock"), "locked\n").unwrap();
+        std::fs::write(root.join("legacy.php"), "<?php // base\n").unwrap();
+        std::fs::write(
+            root.join("homeboy.json"),
+            r#"{"id":"fixture","deps":{
+                "schema":"homeboy-extension/dependency-adapter-manifest/v1",
+                "id":"fixture", "version":1, "ecosystem":"fixture",
+                "project_signals":{"root_files":["fixture.lock"]},
+                "lockfile_priority":["fixture.lock"],
+                "package_managers":[{
+                    "id":"fixture", "selection":{"priority":1,"default":true},
+                    "commands":{"install":{"command":"false"}},
+                    "outputs":[{"kind":"directory","path":"installed"}]
+                }]
+            }}"#,
+        )
+        .unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "base"]);
+        git(root, &["branch", "baseline"]);
+        std::fs::write(root.join("legacy.php"), "<?php // candidate\n").unwrap();
+        git(root, &["commit", "-qam", "candidate"]);
+        std::fs::create_dir(root.join("installed")).unwrap();
+        std::fs::write(root.join("installed/dependency"), "installed\n").unwrap();
+
+        let component = routed_lint_component(
+            home.path(),
+            root,
+            r#"#!/bin/sh
+printf '[]' > "$HOMEBOY_LINT_FINDINGS_FILE"
+test -f "$HOMEBOY_COMPONENT_PATH/installed/dependency" || exit 2
+"#,
+        );
+        let mut args = lint_args();
+        args.changed_since = Some("baseline".into());
+        args.precomputed_changed_files = Some(vec!["legacy.php".into()]);
+        let run =
+            || run_main_lint_workflow(&component, root, args.clone(), &RunDir::create().unwrap());
+        let result = run().expect("comparison checkout should reuse the candidate install");
+        assert_eq!((result.status.as_str(), result.exit_code), ("passed", 0));
+        assert!(result.baseline_provenance.unwrap().compared);
+
+        // A different lockfile forces the baseline installer, which is set to fail.
+        std::fs::write(root.join("fixture.lock"), "different\n").unwrap();
+        let error = run().expect_err("mismatched dependencies must not be reused");
+        assert_eq!(error.code, homeboy_core::ErrorCode::DependencyStepFailed);
+        assert!(error.message.contains("changed-since baseline checkout"));
+        assert!(error.message.contains("install exited with code"));
+    });
+}
+
+#[test]
 fn invalid_git_base_measurement_fails_even_with_clean_candidate() {
     homeboy_core::test_support::with_isolated_home(|home| {
         let source = tempfile::tempdir().expect("source dir");

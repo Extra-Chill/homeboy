@@ -18,7 +18,9 @@ use super::utils::args::{
     BaselineArgs, ChangedScopeArgs, ExtensionOverrideArgs, LintSniffArgs, PositionalComponentArgs,
     SettingArgs,
 };
-use super::utils::response::actionable_metadata_value_for_run_ref;
+use super::utils::response::{
+    actionable_metadata_value_for_run_ref, attach_portable_review_error_run,
+};
 use super::CmdResult;
 use crate::command_contract::{LabCommandContract, LINT_LAB_LABEL};
 use crate::core::observation::{ObservedWorkflowRunner, WorkflowObservationAdapter};
@@ -239,13 +241,22 @@ pub fn run(args: LintArgs) -> CmdResult<LintCommandOutput> {
         let scratch_succeeded = workflow
             .as_ref()
             .is_ok_and(|workflow| workflow.exit_code == 0);
-        let workflow = runner.finish_with_scratch_outcome(
-            active_observation,
-            workflow,
-            scratch_succeeded,
-            |active, workflow| finish_lint_observation(active, &observation, workflow),
-            |active, error| finish_lint_observation_error(active, &observation, error),
-        )?;
+        let workflow = runner
+            .finish_with_scratch_outcome(
+                active_observation,
+                workflow,
+                scratch_succeeded,
+                |active, workflow| finish_lint_observation(active, &observation, workflow),
+                |active, error| finish_lint_observation_error(active, &observation, error),
+            )
+            .map_err(|error| {
+                attach_portable_review_error_run(
+                    error,
+                    args.release_readiness_source.is_some(),
+                    run_id.as_deref(),
+                    "lint",
+                )
+            })?;
 
         let (mut output, exit_code) = report::from_main_workflow(workflow);
         attach_lint_actionable(&mut output, run_id);
@@ -316,13 +327,22 @@ pub fn run(args: LintArgs) -> CmdResult<LintCommandOutput> {
     let scratch_succeeded = workflow
         .as_ref()
         .is_ok_and(|workflow| workflow.exit_code == 0);
-    let workflow = runner.finish_with_scratch_outcome(
-        active_observation,
-        workflow,
-        scratch_succeeded,
-        |active, workflow| finish_lint_observation(active, &observation, workflow),
-        |active, error| finish_lint_observation_error(active, &observation, error),
-    )?;
+    let workflow = runner
+        .finish_with_scratch_outcome(
+            active_observation,
+            workflow,
+            scratch_succeeded,
+            |active, workflow| finish_lint_observation(active, &observation, workflow),
+            |active, error| finish_lint_observation_error(active, &observation, error),
+        )
+        .map_err(|error| {
+            attach_portable_review_error_run(
+                error,
+                args.release_readiness_source.is_some(),
+                run_id.as_deref(),
+                "lint",
+            )
+        })?;
 
     let (mut output, exit_code) = report::from_main_workflow_with_ci_context(
         workflow,
@@ -498,15 +518,9 @@ fn run_fix(
     component_label: String,
     settings: Vec<(String, serde_json::Value)>,
 ) -> CmdResult<LintCommandOutput> {
-    let selected_files = if args.changed.changed_only {
-        let changes = git::get_uncommitted_changes(&ctx.component.local_path)?;
-        let mut files = Vec::new();
-        files.extend(changes.staged);
-        files.extend(changes.unstaged);
-        files.extend(changes.untracked);
-        Some(files)
-    } else {
-        None
+    let selected_files = match args.changed.resolve()? {
+        None if args.changed.changed_only => Some(git::get_dirty_files(&ctx.component.local_path)?),
+        resolved => resolved,
     };
 
     let run = run_lint_fix(LintFixRequest {

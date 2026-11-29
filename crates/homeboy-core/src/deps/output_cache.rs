@@ -34,28 +34,8 @@ impl OutputCache {
         plan: &DependencyProviderHydrationPlan,
         environment: &[(String, String)],
     ) -> Option<Self> {
-        if plan.cache_key_files.is_empty() || plan.outputs.is_empty() {
-            return None;
-        }
-        let outputs = plan
-            .outputs
-            .iter()
-            .map(|output| {
-                let path = PathBuf::from(&output.path);
-                path.components()
-                    .all(|component| matches!(component, Component::Normal(_)))
-                    .then_some(path)
-            })
-            .collect::<Option<Vec<_>>>()?;
-        let key_files = plan
-            .cache_key_files
-            .iter()
-            .map(|path| {
-                let name = path.file_name()?.to_string_lossy().into_owned();
-                let digest = homeboy_engine_primitives::content_hash::sha256_file(path).ok()?;
-                Some((name, digest))
-            })
-            .collect::<Option<Vec<_>>>()?;
+        let outputs = output_paths(plan)?;
+        let key_files = key_file_digests(plan)?;
         let identity = serde_json::to_vec(&(
             CACHE_SCHEMA,
             &plan.provider_id,
@@ -129,26 +109,8 @@ impl OutputCache {
         if is_expired(last_used(&self.entry)) {
             let _ = remove_path(&self.entry);
         }
-        if !self.entry.is_dir()
-            || self
-                .outputs
-                .iter()
-                .any(|output| install_root.join(output).symlink_metadata().is_ok())
-        {
+        if !self.entry.is_dir() || !copy_outputs(&self.entry, install_root, &self.outputs) {
             return false;
-        }
-        for output in &self.outputs {
-            let target = install_root.join(output);
-            let copied = target
-                .parent()
-                .is_some_and(|parent| std::fs::create_dir_all(parent).is_ok())
-                && copy_preserving(&self.entry.join(output), &target);
-            if !copied {
-                for output in &self.outputs {
-                    let _ = remove_path(&install_root.join(output));
-                }
-                return false;
-            }
         }
         let _ = std::fs::write(self.entry.join(LAST_USED), b"");
         true
@@ -197,7 +159,7 @@ impl OutputCache {
             })
             .map(|entry| (last_used(&entry.path()), entry.path()))
             .collect::<Vec<_>>();
-        entries.sort_by(|left, right| right.0.cmp(&left.0));
+        entries.sort_by_key(|entry| std::cmp::Reverse(entry.0));
         for (index, (used, path)) in entries.into_iter().enumerate() {
             if index < MAX_ENTRIES && !is_expired(used) {
                 continue;
@@ -209,6 +171,66 @@ impl OutputCache {
             }
         }
     }
+}
+
+pub(super) fn output_paths(plan: &DependencyProviderHydrationPlan) -> Option<Vec<PathBuf>> {
+    if plan.outputs.is_empty() {
+        return None;
+    }
+    plan.outputs
+        .iter()
+        .map(|output| {
+            let path = PathBuf::from(&output.path);
+            path.components()
+                .all(|component| matches!(component, Component::Normal(_)))
+                .then_some(path)
+        })
+        .collect()
+}
+
+pub(super) fn key_file_digests(
+    plan: &DependencyProviderHydrationPlan,
+) -> Option<Vec<(String, String)>> {
+    if plan.cache_key_files.is_empty() {
+        return None;
+    }
+    plan.cache_key_files
+        .iter()
+        .map(|path| {
+            let name = path.file_name()?.to_string_lossy().into_owned();
+            let digest = homeboy_engine_primitives::content_hash::sha256_file(path).ok()?;
+            Some((name, digest))
+        })
+        .collect()
+}
+
+/// Do not merge with existing outputs or write through a symlinked parent.
+pub(super) fn copy_outputs(source: &Path, target: &Path, outputs: &[PathBuf]) -> bool {
+    if outputs.iter().any(|output| {
+        target.join(output).symlink_metadata().is_ok()
+            || output.ancestors().skip(1).any(|parent| {
+                target
+                    .join(parent)
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.is_symlink())
+            })
+    }) {
+        return false;
+    }
+    for output in outputs {
+        let destination = target.join(output);
+        let copied = destination
+            .parent()
+            .is_some_and(|parent| fs::create_dir_all(parent).is_ok())
+            && copy_preserving(&source.join(output), &destination);
+        if !copied {
+            for output in outputs {
+                let _ = remove_path(&target.join(output));
+            }
+            return false;
+        }
+    }
+    true
 }
 
 fn last_used(path: &Path) -> Option<std::time::SystemTime> {

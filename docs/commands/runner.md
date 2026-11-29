@@ -148,8 +148,19 @@ summary evidence produced by the runner command. JSON summary files are echoed i
 the structured `runner.exec` response under `structured_summaries`, with the run
 id, runner id, command, declared path, and promoted artifact id/path so LLM
 workflows can consume the compact result without spelunking remote stdout or
-artifact directories. See
-[Artifact loop for runner and matrix workflows](../operations/artifact-loop-runner-matrix.md)
+artifact directories.
+
+For SSH-backed runners, these declarations (and `--artifact-dir`) copy directories
+recursively. Select only the output you need, not the workspace root. Each
+path is checked on the runner before copying: at most 256 MiB of apparent file
+data and 10,000 entries (including directories). The preflight uses the read-only probe deadline
+(15 seconds by default); the copy has its own 120-second deadline and stops on
+SIGINT or SIGTERM. SSH-backed promotion requires `python3` and `tar` on the
+runner and accepts regular files and directories, not symlinks, repeated hard
+links, or special files. Transfer scratch is discarded after promotion; only
+recorded artifacts are retained.
+
+See [Artifact loop for runner and matrix workflows](../operations/artifact-loop-runner-matrix.md)
 for static HTML and matrix examples, plus proposed attach/promote command shapes
 for successful runner jobs that produced files but registered zero artifacts.
 
