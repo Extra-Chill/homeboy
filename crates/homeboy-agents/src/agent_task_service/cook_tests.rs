@@ -1039,7 +1039,7 @@ fn verified_unchanged_attempt_ends_as_no_changes_with_the_provider_message() {
         let observed = cook_observation_in_store(&test_lifecycle_store(), cook_id)
             .expect("observe terminal Cook");
         assert_eq!(
-            agent_task_lifecycle::CookRunState::of(&observed).execution_state,
+            observed.state(),
             homeboy_lifecycle_contract::RunExecutionState::PartialFailure
         );
     });
@@ -1564,9 +1564,9 @@ fn delivery_of(run_id: &str) -> crate::agent_task_service::CookDelivery {
     .expect("cook delivery record")
 }
 
-/// Observation rows wait for verification and terminal disposition.
+/// The root waits for terminal disposition; the attempt reports its own state.
 #[test]
-fn agent_task_cook_rows_wait_for_verification_and_terminal_disposition() {
+fn cook_root_waits_for_terminal_disposition_without_masking_attempt_state() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let cook_id = "cook-observation-verification";
         let run_id = "cook-observation-verification-attempt-1";
@@ -1597,11 +1597,12 @@ fn agent_task_cook_rows_wait_for_verification_and_terminal_disposition() {
                         "verification_pending"
                     );
                     let observation = store.open_observation_initialized().unwrap();
-                    for id in [cook_id, run_id] {
-                        let row = observation.get_run(id).unwrap().unwrap();
-                        assert_eq!(row.status, "running");
-                        assert!(row.finished_at.is_none());
-                    }
+                    let root = observation.get_run(cook_id).unwrap().unwrap();
+                    assert_eq!(root.status, "running");
+                    assert!(root.finished_at.is_none());
+                    let attempt = observation.get_run(run_id).unwrap().unwrap();
+                    assert_eq!(attempt.status, "fail");
+                    assert!(attempt.finished_at.is_some());
                     assert!(observation.phase_spans(cook_id).unwrap().spans.is_empty());
                     agent_task_lifecycle::record_promotion(
                         id,
@@ -9808,6 +9809,12 @@ fn cook_observation_agrees_across_real_stores_without_mutation() {
             store
                 .mutate_record(run_id, |record| {
                     record.metadata["cook_id"] = serde_json::json!(options.identity.cook_id);
+                    // Readers see the outcome already persisted by the writer (#19398).
+                    record.set_state_for_test(if success {
+                        RunExecutionState::Succeeded
+                    } else {
+                        RunExecutionState::CandidateRecoverable
+                    });
                     crate::agent_task_service::set_cook_delivery_artifact_for_test(
                         &mut record.metadata,
                         "/promotion",
@@ -9891,8 +9898,7 @@ fn cook_observation_agrees_across_real_stores_without_mutation() {
                 assert_eq!(observed.run_id, *run_id);
                 assert_eq!(canonical.run.as_str(), run_id);
                 assert_eq!(
-                    agent_task_lifecycle::CookRunState::of(&observed).execution_state
-                        == homeboy_lifecycle_contract::RunExecutionState::Succeeded,
+                    observed.state() == homeboy_lifecycle_contract::RunExecutionState::Succeeded,
                     success,
                     "{name}"
                 );
@@ -10488,21 +10494,26 @@ fn post_agent_failure_recovers_existing_candidate_through_gates_and_publication(
         recipe.gate_policy["verify"] =
             serde_json::json!(["test \"$(cat tracked.txt)\" = promoted"]);
         recipes.persist_recipe(&recipe).unwrap();
-        // Simulate the old controller labelling a stop after apply as a
-        // pre-execution failure, despite retaining the harvested candidate.
+        // A transport error after provider work must preserve the candidate
+        // and persist its recoverable outcome before status reads the record.
         store
             .mutate_record(run_id, |record| {
-                record.metadata["pre_execution_failure"] = serde_json::json!({
-                    "phase": "transport_dispatch",
-                    "message": "gate launch failed after the agent ran",
-                    "retryable": true,
-                });
+                record.set_state_for_test(RunExecutionState::Failed);
                 true
             })
             .unwrap();
-        let mut legacy_record = store.read_record(run_id).unwrap();
-        legacy_record.set_state_for_test(RunExecutionState::Failed);
-        let status = crate::orchestration::project_in_store(&store, &legacy_record).unwrap();
+        agent_task_lifecycle::record_pre_execution_failure_in_store(
+            &store,
+            run_id,
+            &options.identity.initial_plan,
+            "transport_dispatch",
+            &Error::internal_unexpected("gate launch failed after the agent ran")
+                .with_retryable(true),
+        )
+        .unwrap();
+        let record = store.read_record(run_id).unwrap();
+        assert_eq!(record.state(), RunExecutionState::CandidateRecoverable);
+        let status = crate::orchestration::project_in_store(&store, &record).unwrap();
         assert_eq!(status.phase.as_deref(), Some("candidate_recoverable"));
 
         let plan = crate::agent_task_service::plan_cook_recovery(run_id).unwrap();

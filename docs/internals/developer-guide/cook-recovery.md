@@ -24,33 +24,16 @@ classifying separately. When you add a recovery path, add it to
 
 ## Durable Cook state
 
-`agent_task_lifecycle/cook_run_state.rs` owns Cook state writes. The internal
-persisted state contains only the execution phase and replay receipts, not a
-cached verdict. `CookRunState::of(record)` prefers that phase, then classifies
-current observation evidence, continuation ownership, fencing and liveness on
-top. Records without persisted state seed the phase from their execution state;
-remove that migration fallback after all retained records have been rewritten.
+A Cook root's stored execution state is its outcome. Transferring custody to
+an attempt does not complete the root. A terminal Cook exit commits the outcome,
+and a report from an older attempt cannot settle the root after a successor is
+registered. Agent-task observation rows map their own stored state to a status;
+they do not consult the Cook index or attempt metadata to override it.
 
-The lifecycle store adapts terminalization, harvest, regate/recover, cancellation
-and requeue at the shared revision-fenced commit boundary. Phase transitions
-are validated against the stored execution phase, never an evidence-refined
-read view. The phase and receipts commit atomically with the lifecycle changes.
-`apply(event, key)` rejects illegal edges and key reuse for different events;
-replaying an event/key is a no-op even after later events. Store adapters use
-the next run revision as the per-run key. Unfenced test fixtures seed rather
-than transition state.
-
-Cook observations can refine provider success to `CandidateRecoverable` when
-verification or finalization is incomplete, or to success when publication
-receipts supersede older failure snapshots. That read-only refinement is passed
-to the same classifier, not persisted as a competing phase. It cannot erase or
-replace replay receipts. Thus persisted and legacy records use the same verdict
-classification and observations never manufacture lifecycle transitions.
-
-Ordinary record JSON omits both persisted state and transient observation facts,
-preserving command output contracts. The private durable field requires an
-authority token only the state module can create. The write-ownership guard
-covers transient phase refinements too.
+`CookRunState::of(record)` uses the stored state and adds continuation phase,
+liveness and action eligibility. Delivery receipts and terminal labels can
+explain the result but do not replace the stored state. Existing rows are not
+backfilled.
 
 ## Steps
 
