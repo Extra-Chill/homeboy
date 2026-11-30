@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.509.4] - 2026-11-30
+
+### Fixed
+- pin RUSTUP_TOOLCHAIN to the cached gate toolchain
+
 ## [0.509.3] - 2026-11-30
 
 ### Fixed
