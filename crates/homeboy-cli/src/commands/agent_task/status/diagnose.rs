@@ -570,8 +570,14 @@ pub(super) fn project_gate_failure(value: &mut Value, failure: Option<Value>, ru
         },
     );
     if value.get("summary").is_some() {
+        let failed_tests = failure["failed_tests"]
+            .as_array()
+            .map(|ids| ids.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+            .filter(|ids| !ids.is_empty())
+            .map(|ids| format!("; failed tests: {}", ids.join(", ")))
+            .unwrap_or_default();
         value["summary"] = json!(format!(
-            "gate {}: {}; artifact: {}",
+            "gate {}: {}{failed_tests}; artifact: {}",
             failure["gate"].as_str().unwrap_or("unknown"),
             failure["error_code"]
                 .as_str()

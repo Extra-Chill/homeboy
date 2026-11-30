@@ -1321,6 +1321,54 @@ mod tests;
 mod gate_failure_projection_tests {
     use super::*;
 
+    /// A gate that is itself a nested `homeboy review test` names its failing
+    /// test, strips ANSI escapes, and is named by its command rather than the
+    /// materialized hash file name (#19585).
+    #[test]
+    fn nested_review_envelope_names_failing_test() {
+        let failing = "motion-hold.test.ts > freezes the reference on the carousel slide";
+        let passing = (1..=200)
+            .map(|n| format!("\u{1b}[32m✓\u{1b}[39m src/adapters/case-{n}.test.ts"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let envelope = json!({"success": false, "data": {
+            "passed": false, "status": "failed", "component": "data-liberation-agent",
+            "exit_code": 1,
+            "failure": {"phase": "test", "category": "findings", "summary": "Tests 1 failed | 3999 passed"},
+            "test_counts": {"total": 4000, "passed": 3999, "failed": 1, "skipped": 0},
+            "test_runtime_evidence": {"status": "complete", "failed_test_ids": [failing]},
+            "raw_output": {"stdout_tail": passing, "stderr_tail": "", "truncated": true,
+                "stdout_seen_bytes": 1072579},
+        }});
+        let command = "homeboy review test data-liberation-agent";
+        let report = json!({"deterministic_gates": [{
+            "id": "gate-1", "status": "failed",
+            "label": format!("1-verify-{}.txt", "f2b0ce9a".repeat(8)),
+            "command": command, "exit_code": 1, "termination": "completed",
+            "stdout": serde_json::to_string_pretty(&envelope).unwrap(),
+        }]});
+        let failure = agent_task_service::gate_failure_projection(&report);
+        let mut status_value = json!({"run": "run"});
+        let mut diagnose_value = json!({"summary": "deterministic gates rejected the candidate"});
+        project_gate_failure(&mut status_value, failure.clone(), "run");
+        project_gate_failure(&mut diagnose_value, failure, "run");
+        let status_value = compact_control_plane_status(status_value);
+        assert_eq!(status_value["failure"], diagnose_value["failure"]);
+        let failure = &status_value["failure"];
+        assert_eq!(failure["gate"], command);
+        assert!(!failure["gate"].as_str().unwrap().contains(".txt"));
+        assert_eq!(failure["failed_tests"], json!([failing]));
+        assert_eq!(failure["test_counts"]["failed"], 1);
+        let tail = failure["output_tail"].as_str().unwrap();
+        assert!(tail.contains(failing), "{tail}");
+        assert!(tail.contains("1 failed | 3999 passed"), "{tail}");
+        for escape in ["\\^[", "^[", "\\u001b", "\u{1b}", "stdout_seen_bytes"] {
+            assert!(!tail.contains(escape), "{escape} in {tail}");
+        }
+        let summary = diagnose_value["summary"].as_str().unwrap();
+        assert!(summary.contains(failing), "{summary}");
+    }
+
     #[test]
     fn status_and_diagnose_failure_table() {
         for (status, private, termination, expected_action) in [
