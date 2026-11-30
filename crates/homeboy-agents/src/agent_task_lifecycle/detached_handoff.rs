@@ -44,6 +44,14 @@ impl DetachedHandoff {
     pub fn child_identity(&self) -> Option<&ProcessStartIdentity> {
         self.child.as_ref()?.start_identity.as_ref()
     }
+
+    /// The child attempt that holds this handoff's custody: the materialized
+    /// attempt, or the one reserved while it materializes.
+    pub fn child_attempt_run_id(&self) -> Option<&str> {
+        self.attempt_run_id
+            .as_deref()
+            .or(self.materializing_attempt_run_id.as_deref())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

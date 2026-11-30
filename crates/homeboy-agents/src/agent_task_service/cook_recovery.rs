@@ -1681,6 +1681,17 @@ fn recover_cook_once(
         ));
     }
     let mut plan = plan_cook_recovery(id)?;
+    // A handoff parent cancelled after its child already harvested a candidate
+    // fences every finalization boundary of that candidate. Hand custody to the
+    // child first, or every step below re-enters the same refusal (#19561).
+    if !preflight
+        && agent_task_lifecycle::reopen_cancelled_detached_cook_handoff_for_candidate_in_store(
+            &agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?,
+            &plan.cook_id,
+        )?
+    {
+        plan = plan_cook_recovery(id)?;
+    }
     if !preflight
         && plan.step == CookRecoveryStep::Reconcile
         && removed_runner_attempt(&plan.run_id)
