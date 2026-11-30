@@ -6159,9 +6159,11 @@ fn recover_finalizes_the_candidate_of_a_child_whose_handoff_parent_was_cancelled
             record.set_state_for_test(RunExecutionState::Cancelled);
         })
         .unwrap();
-        assert!(store
+        // The child already ran, so the parent's cancellation does not fence
+        // it (#19621); recovery still persists the redirect below.
+        store
             .require_detached_cook_handoff_fence_open(cook_id)
-            .is_err());
+            .unwrap();
 
         let (report, exit) = crate::agent_task_service::recover_cook(
             cook_id,

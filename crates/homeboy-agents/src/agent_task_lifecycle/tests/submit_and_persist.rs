@@ -695,6 +695,63 @@ fn cancelled_parent_closes_every_first_attempt_admission_gate() {
     .is_err());
 }
 
+/// #19621: a reconciler cancelled the handoff parent while its reserved child
+/// was already running on Lab. The child's success must not be fenced as a
+/// pre-materialization cancellation, and its publication redirects the handoff.
+#[test]
+fn cancelled_parent_does_not_fence_a_reserved_child_that_already_ran() {
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    let cook_id = "cook-cancelled-parent-ran-child";
+    let attempt_id = "cook-cancelled-parent-ran-child-attempt-1";
+    record_detached_cook_handoff_parent_in_store(&store, cook_id).expect("persist parent");
+    reserve_detached_cook_handoff_materialization_in_store(&store, cook_id, attempt_id)
+        .expect("reserve child");
+    store
+        .submit_plan_with_runtime_admission(
+            &AgentTaskPlan::new("ran-child", Vec::new()),
+            attempt_id,
+            |_| Ok(json!({})),
+        )
+        .expect("submit child");
+    store
+        .mutate_record(attempt_id, |record| {
+            set_run_state(record, RunExecutionState::Succeeded);
+            true
+        })
+        .expect("child succeeded");
+    // Exact (reconciler) cancellation of the parent writes no mission fence.
+    store
+        .mutate_record(cook_id, |record| {
+            set_run_state(record, RunExecutionState::Cancelled);
+            true
+        })
+        .expect("cancel parent");
+
+    require_detached_cook_handoff_fence_open_in_store(&store, cook_id)
+        .expect("a child that already ran is not fenced by its cancelled parent");
+
+    record_cook_attempt_in_store(&store, cook_id, 1, attempt_id).expect("publish child");
+    let parent = store.read_record(cook_id).expect("read parent");
+    assert_eq!(
+        parent.detached_admission(),
+        Some(&DetachedAdmission::Materialized)
+    );
+    assert_eq!(
+        parent.detached_handoff().unwrap().attempt_run_id.as_deref(),
+        Some(attempt_id)
+    );
+    assert!(
+        !cancel_reserved_detached_cook_handoff_attempt_if_cancelled_in_store(&store, cook_id)
+            .expect("replay parent cancellation"),
+        "parent cancellation no longer reaches the materialized child"
+    );
+    assert_eq!(
+        store.read_record(attempt_id).unwrap().state(),
+        RunExecutionState::Succeeded
+    );
+}
+
 #[test]
 fn replacement_launcher_reclaims_a_dead_pre_supervisor_owner() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
