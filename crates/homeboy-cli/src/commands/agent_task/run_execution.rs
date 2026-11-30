@@ -1086,6 +1086,14 @@ pub(crate) fn compile_cook_plan(
             serde_json::json!(!crate::commands::skip_deps_hydration());
     }
     record_cook_goal(&mut plan, args.goal.as_deref());
+    // A deferred destination records it once materialized.
+    if let Some(workspace) = requested_workspace.as_deref() {
+        agent_task_service::record_cook_candidate_commit(
+            &mut plan,
+            Path::new(workspace),
+            args.commit_message.as_deref(),
+        );
+    }
     if !args.provider_evidence_inputs.is_empty() {
         for task in &mut plan.tasks {
             if !task.executor.config.is_object() {

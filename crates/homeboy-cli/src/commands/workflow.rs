@@ -25,9 +25,13 @@ use super::CmdResult;
 use super::runs::workflow::{exit_code, watch_instance};
 
 mod ab;
+mod status;
 pub(crate) use ab::render_summary as render_ab_summary;
 
 #[derive(Args)]
+#[command(
+    after_help = "Observe an instance (a fanout or cook-batch included) with `homeboy workflow status <instance>`: its state, each child Cook id with its state and phase, any candidate or PR, and the next action."
+)]
 pub struct WorkflowArgs {
     #[command(subcommand)]
     command: WorkflowCommand,
@@ -44,6 +48,12 @@ enum WorkflowCommand {
     /// previous outputs, max_iterations and optional stop_unchanged. A changed file definition ends the chain; --resume-from continues it.
     /// The same definition and inputs return the existing instance
     Run(RunArgs),
+    /// Show an instance's state, each child Cook id with its state and phase,
+    /// its candidate or PR, and the next action
+    Status {
+        /// Instance id (`wf-...`)
+        instance: String,
+    },
     /// Cancel an instance and every step it is running, or stop a registered cadence
     Cancel {
         #[arg(long)]
@@ -160,6 +170,7 @@ pub fn run(args: WorkflowArgs) -> CmdResult<Value> {
             ))
         }
         WorkflowCommand::Run(run) => run_workflow(run),
+        WorkflowCommand::Status { instance } => status::run(&instance),
         WorkflowCommand::Ab(args) => ab::run(args),
         WorkflowCommand::AbStep(args) => ab::step(args),
         WorkflowCommand::Cancel {
@@ -430,7 +441,7 @@ fn admit_with_resume(
         client.workflow(&instance)?
     };
     view["submission"] = json!({ "disposition": disposition, "source": source });
-    view["status_command"] = json!(format!("homeboy runs show {instance}"));
+    view["status_command"] = json!(format!("homeboy workflow status {instance}"));
     view["cancel_command"] = json!(format!("homeboy workflow cancel {instance}"));
     let code = if wait { exit_code(&view) } else { 0 };
     Ok((view, code))
@@ -445,7 +456,7 @@ fn submission_outcome_unknown(mut error: Error, instance: &str) -> Error {
     }
     error.details["instance"] = json!(instance);
     error.with_hint(format!(
-        "The workflow may have been admitted. Check `homeboy runs show {instance}`, or re-run the same command: it reuses instance `{instance}` instead of starting another."
+        "The workflow may have been admitted. Check `homeboy workflow status {instance}`, or re-run the same command: it reuses instance `{instance}` instead of starting another."
     ))
 }
 
@@ -717,7 +728,9 @@ fn run_on_runner(
     data["remote_exit_code"] = json!(remote_exit);
     data["runner"] = json!(runner);
     data["status_command"] = json!(match data["instance"].as_str() {
-        Some(instance) => format!("homeboy runner exec {runner} -- homeboy runs show {instance}"),
+        Some(instance) => {
+            format!("homeboy runner exec {runner} -- homeboy workflow status {instance}")
+        }
         None => format!("homeboy runner exec {runner} -- homeboy workflow list"),
     });
     let code = envelope_exit_code(&data, output.status.code());

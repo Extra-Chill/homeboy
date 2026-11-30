@@ -5796,6 +5796,7 @@ mod tests {
             &worktree,
             &base,
             &resource.run_id,
+            None,
         )
         .unwrap()
         .unwrap();

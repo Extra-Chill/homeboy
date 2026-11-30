@@ -309,6 +309,7 @@ pub fn build_dispatch_plan_with_provider_requirements(
                     workspace_target.as_ref(),
                     &repo,
                 ),
+                candidate_commit: None,
             },
             component_contracts: component_contracts.clone(),
             policy: AgentTaskPolicy {

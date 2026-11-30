@@ -812,7 +812,7 @@ fn committed_fixture_candidate(
     git_output(root, &["commit", "-qm", "base"]).unwrap();
     let base = git_output(root, &["rev-parse", "HEAD"]).unwrap();
     std::fs::write(root.join("candidate.txt"), "new\n").unwrap();
-    crate::agent_task_scheduler::candidate_from_workspace(root, &base, run_id)
+    crate::agent_task_scheduler::candidate_from_workspace(root, &base, run_id, None)
         .unwrap()
         .unwrap()
 }

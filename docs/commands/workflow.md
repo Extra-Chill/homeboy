@@ -3,6 +3,7 @@
 ```text
 homeboy workflow validate <file|id|->
 homeboy workflow run <file|id|-> [--input NAME=VALUE]... [--instance NAME] [--resume-from INSTANCE] [--on RUNNER] [--wait]
+homeboy workflow status <instance>
 homeboy runs show <instance>
 homeboy runs watch <instance> [--interval 2s] [--timeout 5m | --forever]
 homeboy workflow cancel <instance|cadence-workflow-id>
@@ -12,6 +13,8 @@ homeboy workflow list
 homeboy runs list --kind workflow
 homeboy [--placement auto|lab|lab-or-local|local] workflow ab <component|path> --base <ref> --candidate <ref> --run <command> --compare <path-or-glob>... [--instance NAME] [--wait]
 ```
+
+`workflow status` is the compact view of one instance, read from the same snapshot as `runs show`: the instance state, each child Cook id (a fanout or cook-batch child, or a `cook` step's run) with its state and phase, its candidate or pull request, and the next action. `workflow run` and `agent-task fanout cook-batch --run-plan` name it as their `status_command`.
 
 A workflow pre-defines multi-step and repeating agent work and runs it mechanically: steps run in dependency order, and gates decide which step runs next. The definition format is `homeboy/workflow/v1` (JSON).
 

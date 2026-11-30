@@ -6,6 +6,7 @@ pub use super::agent_task_aggregate::{
 
 mod artifacts;
 pub mod bench_matrix_provider;
+mod candidate_commit;
 mod capabilities;
 mod command_policy;
 mod executor;
@@ -30,6 +31,7 @@ pub use artifacts::{
     AgentTaskArtifact, AgentTaskArtifactDeclaration, AgentTaskDiagnostic, AgentTaskEvidenceRef,
     AgentTaskFollowUp, AgentTaskTypedArtifact,
 };
+pub use candidate_commit::{goal_headline, tracker_issue_title, AgentTaskCandidateCommit};
 pub use capabilities::{
     AgentTaskCapabilityEvidence, AgentTaskCapabilityRequirements,
     AGENT_TASK_CAPABILITY_EVIDENCE_SCHEMA, AGENT_TASK_CAPABILITY_REQUIREMENTS_SCHEMA,

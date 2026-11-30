@@ -451,11 +451,20 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
         let candidate_sha = if merged.is_empty() {
             head
         } else {
+            // The checkout's own configured identity, as for a harvested candidate.
+            let identity = crate::agent_task::AgentTaskCandidateCommit::resolve(
+                Path::new(path),
+                None,
+                None,
+                None,
+            );
+            let name = format!("user.name={}", identity.author_name);
+            let email = format!("user.email={}", identity.author_email);
             let mut args = vec![
                 "-c",
-                "user.name=Homeboy",
+                name.as_str(),
                 "-c",
-                "user.email=homeboy@localhost",
+                email.as_str(),
                 "commit-tree",
                 tree_sha.as_str(),
                 "-p",

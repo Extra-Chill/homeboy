@@ -237,6 +237,10 @@ pub struct AgentTaskWorkspace {
     pub attempt: Option<AgentTaskAttemptWorkspace>,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub materialization: Value,
+    /// Author and message of the candidate commit harvest writes, resolved on
+    /// the controller in the destination checkout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_commit: Option<super::AgentTaskCandidateCommit>,
 }
 
 impl Default for AgentTaskWorkspace {
@@ -253,6 +257,7 @@ impl Default for AgentTaskWorkspace {
             cleanup: None,
             attempt: None,
             materialization: Value::Null,
+            candidate_commit: None,
         }
     }
 }
