@@ -128,23 +128,62 @@ esac
         report.disposition = CookDisposition::InFlight;
         let mut exit_code = 0;
         let mut sleeps = 0;
-        let successor = settle_awaiting_ci(
+        // In production the driver settles CI inside the terminal
+        // continuation pass that claimed the published attempt, so this
+        // process is a live continuation owner while it hands red CI back
+        // (#19651).
+        recipes
+            .enqueue_terminal_continuation(cook_id, &first)
+            .unwrap();
+        let detached: Arc<dyn AgentTaskCookAttemptDispatcher> =
+            Arc::new(AcceptedDetachedAttemptDispatcher);
+        let mut successor = None;
+        let job = crate::agent_task_service::run_terminal_cook_continuation(
             &recipes,
-            &mut report,
-            &mut exit_code,
-            CookCiWait {
-                source: &checks,
-                cadence: CookCiPollCadence {
-                    interval: Duration::from_secs(60),
-                    max_polls: 5,
-                },
-                sleep: &mut |_| sleeps += 1,
-                dispatch_retry: &dispatch_ci_retry_through_recovery,
+            cook_id,
+            &first,
+            &|_| Ok(Some(detached.clone())),
+            |_, _| {
+                let owner = store.read_record(&first)?;
+                assert!(
+                    crate::agent_task_service::live_cook_continuation(&owner).is_some(),
+                    "the pass holds a live continuation claim while it settles CI"
+                );
+                successor = settle_awaiting_ci(
+                    &recipes,
+                    &mut report,
+                    &mut exit_code,
+                    CookCiWait {
+                        source: &checks,
+                        cadence: CookCiPollCadence {
+                            interval: Duration::from_secs(60),
+                            max_polls: 5,
+                        },
+                        sleep: &mut |_| sleeps += 1,
+                        dispatch_retry: &dispatch_ci_retry_through_recovery,
+                    },
+                )?;
+                Ok((exit_code, report.disposition, None))
             },
-        )
-        .unwrap();
+            Value::Null,
+            Value::Null,
+        );
         let receipt = cook_ci_status_in(&recipes, cook_id).unwrap().unwrap();
         let successor = successor.unwrap_or_else(|| panic!("{receipt:#}"));
+        // The hand-back completed the published attempt's continuation, so
+        // the worker job completes instead of failing on the in-flight exit.
+        match job {
+            Ok(crate::agent_task_service::WorkJobStep::Complete(result)) => {
+                assert_eq!(result["exit_code"], 75, "{result:#}");
+            }
+            Ok(_) => panic!("the worker job keeps supervising a handed-over continuation"),
+            Err(error) => panic!("the worker job failed: {error:?}"),
+        }
+        assert_eq!(
+            crate::agent_task_service::continuation_state_in_store(&recipes, cook_id, &first)
+                .unwrap(),
+            crate::agent_task_service::CookContinuationState::Completed
+        );
 
         // The cancelled check was re-run and re-polled; it consumed no attempt.
         assert_eq!(checks.reruns.load(Ordering::SeqCst), 1);
