@@ -247,16 +247,14 @@ impl AgentTaskLifecycleStore {
             }
             fs::create_dir_all(lock_path.parent().expect("lifecycle lock parent"))
                 .map_err(|error| Error::internal_io(error.to_string(), None))?;
-            let mut file = fs::OpenOptions::new()
+            let file = fs::OpenOptions::new()
                 .create(true)
                 .truncate(false)
                 .read(true)
                 .write(true)
                 .open(&lock_path)
                 .map_err(|error| Error::internal_io(error.to_string(), None))?;
-            let label = "lifecycle mutation";
-            homeboy_core::config::lock_exclusive_bounded(&file, &lock_path, "lifecycle", label)?;
-            homeboy_core::config::write_lock_owner(&mut file, label)?;
+            homeboy_core::config::lock_exclusive_bounded(&file, &lock_path, "lifecycle mutation")?;
             paths.borrow_mut().push(lock_path);
             let _guard = LifecycleLockGuard { _file: file };
             operation()
