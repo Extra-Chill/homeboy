@@ -551,11 +551,15 @@ pub(crate) fn has_pending(
     lifecycle: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
     cook_id: &str,
 ) -> bool {
+    !unconsumed(lifecycle, cook_id).is_empty()
+}
+
+/// The Cook's operator feedback no provider attempt has consumed.
+pub(crate) fn unconsumed(
+    lifecycle: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
+    cook_id: &str,
+) -> Vec<CookFeedback> {
     CookFeedbackStore::new(lifecycle.data_root())
-        .list(cook_id)
-        .is_ok_and(|items| {
-            items
-                .iter()
-                .any(|item| item.state == FeedbackState::Pending)
-        })
+        .pending(cook_id)
+        .unwrap_or_default()
 }

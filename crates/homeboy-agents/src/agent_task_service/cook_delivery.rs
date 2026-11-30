@@ -260,6 +260,10 @@ pub enum CookDeliveryBlockerCode {
     PublishRefused,
     #[serde(rename = "review_form.incomplete")]
     ReviewFormIncomplete,
+    /// Operator feedback for the Cook is still pending, so the candidate is
+    /// not the feedback result and must not publish as one.
+    #[serde(rename = "cook_feedback.unconsumed")]
+    FeedbackUnconsumed,
     Policy,
     Cancelled,
     /// The candidate's gate verdict stopped delivery.
@@ -275,6 +279,7 @@ impl CookDeliveryBlockerCode {
             Self::ForeignCommits => "foreign_commits",
             Self::PublishRefused => "publish_refused",
             Self::ReviewFormIncomplete => "review_form.incomplete",
+            Self::FeedbackUnconsumed => "cook_feedback.unconsumed",
             Self::Policy => "policy",
             Self::Cancelled => "cancelled",
         }
@@ -549,9 +554,10 @@ impl CookDelivery {
                 recoverable,
                 Some(CookStatus::Gate(GateVerdict::GateEnvironmentUnavailable)),
             ),
-            (CookDeliveryState::Blocked, Some(Code::ReviewFormIncomplete)) => {
-                (recoverable, Some(CookStatus::CandidateRecoverable))
-            }
+            (
+                CookDeliveryState::Blocked,
+                Some(Code::ReviewFormIncomplete | Code::FeedbackUnconsumed),
+            ) => (recoverable, Some(CookStatus::CandidateRecoverable)),
             (CookDeliveryState::Blocked, Some(Code::PublishRefused)) => {
                 (None, Some(CookStatus::FinalizationFailed))
             }
@@ -1214,12 +1220,61 @@ fn compare_failed_gates_to_verified_base(
 /// Publish a green candidate (commit, push, PR) on the base its gates
 /// verified. `--no-finalize` stops before any effect. A base that moved since
 /// is the PR's mergeability question, judged by the forge and its CI (#17675).
+/// A candidate settles as the Cook's result only once every operator finding
+/// reached a provider attempt. Feedback recorded after this attempt was
+/// dispatched is still pending here; publishing would present a candidate
+/// that never saw it as the feedback result (#19591).
+fn refuse_unconsumed_feedback(
+    ctx: &mut CookDeliveryContext<'_, '_>,
+) -> Result<Option<AgentTaskRunResult<AgentTaskCookReport>>> {
+    let pending = crate::agent_task_feedback::unconsumed(ctx.lifecycle_store, ctx.cook_id);
+    if pending.is_empty() {
+        return Ok(None);
+    }
+    let keys = pending
+        .iter()
+        .map(|feedback| format!("`{}`", feedback.idempotency_key))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let message = format!(
+        "feedback {keys} not consumed by any attempt; the green candidate was kept and not published as the feedback result"
+    );
+    (ctx.lifecycle_store).record_cook_delivery_blocker(
+        ctx.run_id,
+        CookDeliveryBlocker {
+            code: CookDeliveryBlockerCode::FeedbackUnconsumed,
+            message: message.clone(),
+            paths: Vec::new(),
+            next_action: Some(super::cook_recovery::unconsumed_feedback_next_action(
+                ctx.lifecycle_store,
+                ctx.cook_id,
+            )),
+            cause: None,
+            evidence: RECORDED_BLOCKER_EVIDENCE.to_string(),
+            output: None,
+        },
+    )?;
+    let stop_reason = format!(
+        "{}: {message}",
+        CookDeliveryBlockerCode::FeedbackUnconsumed.as_str()
+    );
+    Ok(Some(ctx.report(
+        CookStatus::CandidateRecoverable,
+        None,
+        Some(&stop_reason),
+        1,
+    )))
+}
+
 pub(super) fn ensure_published(
     ctx: &mut CookDeliveryContext<'_, '_>,
     promotion: AgentTaskPromotionReport,
 ) -> Result<AgentTaskRunResult<AgentTaskCookReport>> {
     let (lifecycle_store, options) = (ctx.lifecycle_store, ctx.options);
     let run_id = ctx.run_id;
+    if let Some(report) = refuse_unconsumed_feedback(ctx)? {
+        return Ok(report);
+    }
     if options.finalization.no_finalize {
         return Ok(ctx.report(
             CookStatus::GreenNoFinalize,
@@ -1349,6 +1404,94 @@ mod step_tests {
             assert_eq!(report.value.status.as_str(), "green_no_finalize");
             assert_eq!(report.exit_code, 0);
             assert!(report.value.finalization.is_none());
+        });
+    }
+
+    /// Feedback recorded after the attempt was dispatched never reached its
+    /// provider, so its green candidate must not publish as the result (#19591).
+    #[test]
+    fn ensure_published_refuses_while_operator_feedback_is_pending() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let store = CookRecipeStore::from_current_data_root().expect("recipe store");
+            let lifecycle_store =
+                AgentTaskLifecycleStore::from_environment().expect("lifecycle store");
+            let mut options = compile_options("delivery-pending-feedback");
+            options.finalization.no_finalize = false;
+            let cook_id = options.identity.cook_id.clone();
+            let run_id = options.identity.initial_run_id.clone();
+            let mut record = crate::agent_task_lifecycle::AgentTaskRunRecord::new_queued(
+                run_id.clone(),
+                "plan".to_string(),
+                lifecycle_store
+                    .controller_plan_path(&run_id)
+                    .display()
+                    .to_string(),
+                "2026-11-30T00:00:00Z".to_string(),
+            );
+            record.metadata = serde_json::json!({ "cook_id": cook_id });
+            crate::agent_task_service::set_cook_delivery_artifact_for_test(
+                &mut record.metadata,
+                "/promotion",
+                serde_json::to_value(promotion(&run_id)).expect("promotion"),
+            );
+            lifecycle_store
+                .write_record(&record)
+                .expect("attempt record");
+            crate::agent_task_feedback::CookFeedbackStore::new(lifecycle_store.data_root())
+                .submit(
+                    &cook_id,
+                    "candidate-a",
+                    "reviewer",
+                    "cli",
+                    "Merge origin/main into this branch",
+                    "feedback-merge-main",
+                )
+                .expect("feedback");
+            let mut side_effects = CookSideEffects::for_test(
+                |_, _, _| unreachable!("publication does not promote"),
+                |_, _, _, _| unreachable!("pending feedback must not finalize"),
+            );
+            let mut attempts = Vec::new();
+
+            let report = ensure_published(
+                &mut CookDeliveryContext {
+                    store: &store,
+                    lifecycle_store: &lifecycle_store,
+                    options: &options,
+                    side_effects: &mut side_effects,
+                    observer: None,
+                    cook_id: &cook_id,
+                    run_id: &run_id,
+                    attempt: 1,
+                    attempts: &mut attempts,
+                },
+                promotion(&run_id),
+            )
+            .expect("refused publication");
+
+            assert_eq!(report.value.status, CookStatus::CandidateRecoverable);
+            assert_eq!(report.exit_code, 1);
+            assert!(report.value.finalization.is_none());
+            let delivery = CookDelivery::from_run_metadata(
+                &lifecycle_store
+                    .read_record(&run_id)
+                    .expect("record")
+                    .metadata,
+            )
+            .expect("delivery");
+            let blocker = delivery.blocker.expect("blocker");
+            assert_eq!(blocker.code, CookDeliveryBlockerCode::FeedbackUnconsumed);
+            assert!(
+                blocker
+                    .message
+                    .contains("feedback `feedback-merge-main` not consumed by any attempt"),
+                "{}",
+                blocker.message
+            );
+            assert!(blocker
+                .next_action
+                .as_deref()
+                .is_some_and(|action| action.starts_with("homeboy agent-task")));
         });
     }
 }

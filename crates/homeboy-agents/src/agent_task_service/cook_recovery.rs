@@ -1367,6 +1367,30 @@ pub fn published_feedback_admission(id: &str) -> Result<()> {
 
 const REVIEW_REWORK_BUDGET_SPENT: &str = "cook_feedback.review_rework_budget";
 
+/// The legal command that runs a Cook's unconsumed feedback: `recover` while
+/// the Cook's review rework has budget, else a new Cook adopting its PR.
+pub(super) fn unconsumed_feedback_next_action(
+    store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    cook_id: &str,
+) -> String {
+    let recover = format!(
+        "homeboy agent-task recover {}",
+        homeboy_core::error::posix_quote_arg(cook_id)
+    );
+    let Ok(recipe) =
+        super::cook_recipe::CookRecipeStore::for_lifecycle_store(store).load_recipe(cook_id)
+    else {
+        return recover;
+    };
+    match published_feedback_decision(store, &recipe, false) {
+        Err(error) if is_review_rework_budget_spent(&error) => error.details["tried"][0]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or(recover),
+        _ => recover,
+    }
+}
+
 /// Whether `error` is the admission decision's refusal because the owning
 /// Cook's review rework has spent its attempt budget, so a new Cook may adopt
 /// the PR. Any other refusal (closed PR, GitHub unreachable) is not a handoff.
