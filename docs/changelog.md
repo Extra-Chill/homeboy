@@ -4,6 +4,13 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.509.3] - 2026-11-30
+
+### Fixed
+- record release tag commit SHA as release artifact source_commit
+- hash component env into the build cache key instead of disabling reuse
+- include working-tree edits in local review lint --changed-since
+
 ## [0.509.2] - 2026-11-30
 
 ### Changed
