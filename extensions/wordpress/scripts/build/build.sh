@@ -43,10 +43,14 @@ remove_staging_tree() {
 # developer's checkout still needs swapped back to dev dependencies.
 DEV_DEPS_PENDING_RESTORE=0
 
-# Cleanup on exit. Staging is removed unconditionally; dev dependencies are
-# restored only when a build failed after replacing them.
+# Cleanup on exit. Set-aside frontend outputs go back into the checkout before
+# staging is removed unconditionally; dev dependencies are restored only when a
+# build failed after replacing them.
 cleanup() {
     local exit_code=$?
+    if [ "${FRONTEND_OUTPUTS_SET_ASIDE:-0}" = "1" ]; then
+        restore_frontend_outputs || true
+    fi
     remove_staging_tree
     if [ "$DEV_DEPS_PENDING_RESTORE" = "1" ]; then
         restore_dev_deps || true
@@ -578,18 +582,53 @@ apply_local_workspace_overrides() {
         _ "$LOCAL_WORKSPACE_DEPS_HELPER" "$(pwd)"
 }
 
-# Run a frontend build and record every file it created or updated, wherever
-# it landed in the package (per-block outputs such as inc/Blocks/Foo/build/
-# included). Dependency and VCS trees are pruned; build exclusions apply later
-# at staging. Use change time so that copies preserving mtime are still seen.
-# The manifest is relative to the component even for nested package builds.
+# Whether untracked build/ and dist/ outputs are set aside in staging and must
+# be put back into the checkout.
+FRONTEND_OUTPUTS_SET_ASIDE=0
+
+# Start the frontend lifecycle (dependency install, its `prepare`, and every
+# build) for a Git checkout. Untracked files under build/ or dist/ directories
+# are moved to staging first, so the lifecycle writes each output afresh:
+# bundlers skip rewriting unchanged files (webpack's compareBeforeEmit), and an
+# output left untouched would look like a stale local file. The marker is taken
+# before dependency install so outputs that `prepare` writes count too.
+begin_frontend_lifecycle() {
+    [ "$PACKAGE_FROM_GIT" = "1" ] || return 0
+    FRONTEND_COMPONENT_ROOT="$(pwd)"
+    local aside="${STAGING_ROOT}/frontend-outputs-aside" path
+    mkdir -p "$aside" || exit 1
+    while IFS= read -r -d '' path; do
+        case "/${path%/}/" in
+            */node_modules/* | */vendor/* | */.git/*) continue ;;
+            */build/* | */dist/*) ;;
+            *) continue ;;
+        esac
+        path="${path%/}"
+        mkdir -p "${aside}/$(dirname "$path")" || exit 1
+        FRONTEND_OUTPUTS_SET_ASIDE=1
+        mv "$path" "${aside}/${path}" || exit 1
+    done < <(git ls-files -z --others --directory --no-empty-directory -- .)
+    touch "${STAGING_ROOT}/frontend-start" || exit 1
+}
+
+# Put back set-aside files the lifecycle did not write again. They are not
+# build outputs of this run, so they stay out of the package.
+restore_frontend_outputs() {
+    [ "${FRONTEND_OUTPUTS_SET_ASIDE:-0}" = "1" ] || return 0
+    FRONTEND_OUTPUTS_SET_ASIDE=0
+    rsync -a --ignore-existing "${STAGING_ROOT}/frontend-outputs-aside/" "${FRONTEND_COMPONENT_ROOT}/"
+}
+
+# Run a frontend build and record every file the frontend lifecycle created or
+# updated so far, wherever it landed in the package (per-block outputs such as
+# inc/Blocks/Foo/build/ included). Dependency and VCS trees are pruned; build
+# exclusions apply later at staging. Use change time so that copies preserving
+# mtime are still seen. The manifest is relative to the component even for
+# nested package builds.
 run_frontend_build() {
     local prefix="$1"
     shift
     local marker="${STAGING_ROOT}/frontend-start"
-    if [ "$PACKAGE_FROM_GIT" = "1" ]; then
-        touch "$marker" || exit 1
-    fi
     npm run build "$@" 2>&1 || return 1
 
     if [ "$PACKAGE_FROM_GIT" = "1" ]; then
@@ -1425,8 +1464,11 @@ validate_build() {
     return 0
 }
 
-# List block.json script/style references to build output (`file:` paths
-# under a build/ or dist/ directory) that are missing from the staged package.
+# List block build output the staged package lacks: block.json script/style
+# references (`file:` paths under a build/ or dist/ directory), and PHP block
+# registrations whose path literal points into build/ or dist/ (for example
+# register_block_type( __DIR__ . '/build/blocks/foo' )). A PHP path is found
+# relative to the plugin root or to the registering file.
 missing_block_assets() {
     # shellcheck disable=SC2016
     "$WORDPRESS_TOOLING_PHP_BIN" -r '
@@ -1438,7 +1480,35 @@ missing_block_assets() {
             fn ( $file ) => ! ( $file->isDir() && in_array( $file->getFilename(), [ "node_modules", "vendor", ".git" ], true ) )
         ) );
         $missing = [];
+        $output_dir = fn ( array $parts ) => in_array( "build", $parts, true ) || in_array( "dist", $parts, true );
         foreach ( $dirs as $file ) {
+            if ( "php" === $file->getExtension() ) {
+                $php_dir = substr( $file->getPath(), strlen( $root ) + 1 );
+                $php_file = ( "" === $php_dir ? "" : $php_dir . "/" ) . $file->getFilename();
+                preg_match_all(
+                    "/\\b(?:register_block_type(?:_from_metadata)?|wp_register_block_metadata_collection|wp_register_block_types_from_metadata_collection)\\s*\\(([^;]*)/",
+                    (string) file_get_contents( $file->getPathname() ),
+                    $calls
+                );
+                foreach ( $calls[1] as $args ) {
+                    preg_match_all( "/\x27([^\x27]*)\x27|\"([^\"]*)\"/", $args, $literals, PREG_SET_ORDER );
+                    foreach ( $literals as $literal ) {
+                        $parts = array_values( array_filter(
+                            explode( "/", $literal[2] ?? $literal[1] ),
+                            fn ( $part ) => "" !== $part && "." !== $part
+                        ) );
+                        if ( ! $output_dir( $parts ) || in_array( "..", $parts, true ) ) {
+                            continue;
+                        }
+                        $path = implode( "/", $parts );
+                        if ( ! file_exists( $root . "/" . $path )
+                            && ! file_exists( $root . "/" . ( "" === $php_dir ? "" : $php_dir . "/" ) . $path ) ) {
+                            $missing[ $path ] = "registered by " . $php_file;
+                        }
+                    }
+                }
+                continue;
+            }
             if ( "block.json" !== $file->getFilename() ) {
                 continue;
             }
@@ -1463,20 +1533,19 @@ missing_block_assets() {
                             $parts[] = $part;
                         }
                     }
-                    $dir_parts = array_slice( $parts, 0, -1 );
-                    if ( ! in_array( "build", $dir_parts, true ) && ! in_array( "dist", $dir_parts, true ) ) {
+                    if ( ! $output_dir( array_slice( $parts, 0, -1 ) ) ) {
                         continue;
                     }
                     $path = implode( "/", $parts );
                     if ( ! file_exists( $root . "/" . $path ) ) {
-                        $missing[ $path ] = $block_dir . "/block.json";
+                        $missing[ $path ] = "referenced by " . $block_dir . "/block.json";
                     }
                 }
             }
         }
         ksort( $missing );
-        foreach ( $missing as $path => $block_json ) {
-            echo $path, " (referenced by ", $block_json, ")\n";
+        foreach ( $missing as $path => $source ) {
+            echo $path, " (", $source, ")\n";
         }
     ' "$1"
 }
@@ -1611,12 +1680,14 @@ build_project() {
     fi
 
     clean_previous_builds
+    begin_frontend_lifecycle
     build_frontend_assets
     if should_build_nested_packages; then
         build_nested_packages
     else
         print_status "Skipping nested package builds (build_nested_packages disabled)"
     fi
+    restore_frontend_outputs || exit 1
     install_production_deps
     copy_project_files
 
