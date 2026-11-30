@@ -189,6 +189,7 @@
     "test:phpstan-dependency-signature-shadowing": "bash tests/phpstan-dependency-signature-shadowing-smoke.sh",
     "test:phpstan-dependency-class-registration": "bash tests/phpstan-dependency-class-registration-smoke.sh",
     "test:build-before-production-prune": "bash scripts/build/build-before-production-prune-smoke.sh",
+    "test:build-frontend-prepare": "bash scripts/build/build-frontend-prepare-smoke.sh",
     "test:wp-codebox-bench-bootstrap-steps": "node tests/wp-codebox-bench-bootstrap-steps-smoke.js",
     "test:wp-codebox-bench-prepare-steps": "node tests/wp-codebox-bench-prepare-steps-smoke.js",
     "test:build-package-artifacts": "bash scripts/build/build-package-artifacts-smoke.sh",

@@ -479,8 +479,11 @@ PHP syntax is checked once, in parallel, over the staged files that ship
 the build; lint findings do not.
 
 A staged `block.json` whose script or style `file:` reference points into a
-`build/` or `dist/` directory must find that file in the package. A missing one
-is reported as missing frontend assets, which fails release packaging, and
+`build/` or `dist/` directory must find that file in the package, and so must a
+PHP block registration whose path literal points there (for example
+`register_block_type( __DIR__ . '/build/blocks/foo' )`), relative to the plugin
+root or the registering file. Paths built from variables are not checked. A
+missing one is reported as missing frontend assets, which fails release packaging, and
 fails the build outright under `HOMEBOY_REQUIRE_FRONTEND=1`.
 
 Composer runs once with `--no-dev` for the artifact. In a persistent checkout
@@ -490,10 +493,14 @@ checkout, the restore is skipped.
 
 In a Git checkout, the default package starts with the working copies of
 Git-tracked files. Untracked files are not picked up, whether ignored or not.
-The build also includes the production `vendor/` install and every file a
-successful frontend build creates or updates anywhere in its package directory
-(for example per-block `inc/Blocks/Foo/build/`), skipping `node_modules/`,
-`vendor/`, and `.git/`, subject to the usual packaging exclusions. The defaults
+The build also includes the production `vendor/` install and every file the
+frontend lifecycle (dependency install with its `prepare` script, then a
+successful build) creates or updates anywhere in its package directory (for
+example per-block `inc/Blocks/Foo/build/`), skipping `node_modules/`,
+`vendor/`, and `.git/`, subject to the usual packaging exclusions. Untracked
+files under `build/` or `dist/` directories are moved aside for the lifecycle so
+bundlers that skip unchanged files still write them afresh; files the lifecycle
+does not write again are put back in the checkout and stay out of the package. The defaults
 still exclude root `/dist/`. Git is required to detect checkouts; a standalone source
 export without Git metadata still uses exclude-only staging.
 
