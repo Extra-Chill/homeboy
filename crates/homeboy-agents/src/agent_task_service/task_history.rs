@@ -153,6 +153,71 @@ pub fn resolve_published_cook_id(pr_url: &str) -> Result<Option<String>> {
     Ok(cook)
 }
 
+/// Error detail naming the in-flight Cook that already owns a task URL.
+pub const CONCURRENT_TASK_COOK_DETAIL: &str = "concurrent_task_cook";
+/// The Cook flag that admits an intentional second Cook for one task URL.
+pub const ALLOW_CONCURRENT_TASK_FLAG: &str = "--allow-concurrent-task";
+
+/// The newest in-flight Cook admitted for `task_url`, other than
+/// `own_cook_id`. Terminal Cooks, including a `candidate_recoverable` Cook
+/// with no live owner, do not count (#19372).
+pub fn in_flight_cook_for_task_url(
+    task_url: &str,
+    own_cook_id: Option<&str>,
+) -> Result<Option<Value>> {
+    let query = task_url.trim();
+    if query.is_empty() {
+        return Ok(None);
+    }
+    let recipes = CookRecipeStore::from_current_data_root()?;
+    let lifecycle = AgentTaskLifecycleStore::from_environment()?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut found = None;
+    walk_history(None, |record, _| {
+        let cook = cook_id(&record).to_owned();
+        if own_cook_id == Some(cook.as_str())
+            || seen.contains(&cook)
+            || is_fixture_runner_record(&record)
+            || !same_task_url(history_task_url(&record, &recipes).as_deref(), query)
+        {
+            return false;
+        }
+        found = super::super::cook_admission_key::in_flight_cook(&recipes, &lifecycle, &cook);
+        seen.insert(cook);
+        found.is_some()
+    })?;
+    Ok(found)
+}
+
+/// Refuse a fresh Cook while another Cook for the same task URL is in flight.
+/// The error names the in-flight Cook and how to follow or cancel it.
+pub fn refuse_concurrent_task_cook(task_url: &str, own_cook_id: Option<&str>) -> Result<()> {
+    let Some(mut existing) = in_flight_cook_for_task_url(task_url, own_cook_id)? else {
+        return Ok(());
+    };
+    let cook = existing["cook_id"].as_str().unwrap_or_default().to_string();
+    existing["task_url"] = Value::String(task_url.trim().to_string());
+    existing["status_command"] = Value::String(format!("homeboy agent-task status {cook}"));
+    existing["cancel_command"] = Value::String(format!("homeboy agent-task cancel {cook}"));
+    existing["override_flag"] = Value::String(ALLOW_CONCURRENT_TASK_FLAG.to_string());
+    let mut error = Error::validation_invalid_argument(
+        "task_url",
+        format!(
+            "Cook `{cook}` is already in flight for this task URL; follow it with `homeboy agent-task status {cook}`, cancel it with `homeboy agent-task cancel {cook}`, or pass {ALLOW_CONCURRENT_TASK_FLAG} to admit a second Cook"
+        ),
+        Some(task_url.trim().to_string()),
+        None,
+    );
+    error.details[CONCURRENT_TASK_COOK_DETAIL] = existing;
+    Err(error)
+}
+
+/// Task URLs name the same task when their paths match, ignoring query,
+/// fragment, trailing slash and case.
+fn same_task_url(recorded: Option<&str>, query: &str) -> bool {
+    recorded.is_some_and(|recorded| pr_url_path(recorded).eq_ignore_ascii_case(pr_url_path(query)))
+}
+
 pub fn is_github_pull_request_url(url: &str) -> bool {
     use crate::agent_task_source_snapshot::{task_source_kind, TaskSourceKind};
     task_source_kind(url) == Some(TaskSourceKind::PullRequest)

@@ -531,6 +531,17 @@ submission with the same key admits nothing and returns that Cook's `cook_id`,
 The check and claim run under one durable per-key lock held through admission,
 so concurrent submitters admit exactly one Cook.
 
+#### One In-Flight Cook Per Task URL
+
+`cook --task-url <url>` refuses to admit a second Cook while another Cook for
+the same task URL is in flight. The validation error's
+`details.concurrent_task_cook` names that Cook's `cook_id`, `run_id`, `status`,
+`phase`, `status_command` and `cancel_command`. Task URLs match ignoring query,
+fragment, trailing slash and case. Terminal Cooks (succeeded, failed, cancelled,
+or `candidate_recoverable` with no live owner) do not block a fresh Cook. Pass
+`--allow-concurrent-task` to admit an intentional second Cook. Fanout workflow
+Cook steps own their per-item identity and are not checked.
+
 #### Independent Acceptance
 
 `cook --require-acceptance --acceptance-authority <authority> --acceptance-policy <policy>`
