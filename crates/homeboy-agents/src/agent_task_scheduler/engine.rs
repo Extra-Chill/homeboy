@@ -982,6 +982,10 @@ impl AgentTaskScheduler {
                     cancellation: task_cancellation.clone(),
                     lifecycle_store: self.durable_lifecycle_store().ok().cloned(),
                     provider_capacity_key: scheduled.capacity_key.clone(),
+                    cook_attempt_scratch: request
+                        .metadata
+                        .get("cook_workspace_identity")
+                        .map(|_| scratch.path.clone()),
                 };
 
                 // Assemble live operator context at the shared provider boundary,

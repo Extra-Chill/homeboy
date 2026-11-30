@@ -37,6 +37,7 @@ pub(crate) mod artifact_finalization;
 mod capacity_readiness;
 mod catalog;
 pub(crate) mod command_runner;
+mod cook_environment;
 pub mod discovery;
 mod dispatchability;
 mod executor;
@@ -59,6 +60,8 @@ mod workspace_types;
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) const TOOL_CALL_IN_FLIGHT: &str = "agent_task.provider_tool_call_in_flight";
 
 pub(crate) const CARGO_CACHE_UNAVAILABLE: &str = "agent_task.cargo_cache_unavailable";
 

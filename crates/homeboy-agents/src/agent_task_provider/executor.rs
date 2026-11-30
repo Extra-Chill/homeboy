@@ -898,6 +898,7 @@ mod tests {
                 cancellation: Default::default(),
                 lifecycle_store: None,
                 provider_capacity_key: Some("missing-binding".to_string()),
+                cook_attempt_scratch: None,
             },
         );
 
@@ -1031,6 +1032,7 @@ mod tests {
             cancellation: Default::default(),
             lifecycle_store: None,
             provider_capacity_key: None,
+            cook_attempt_scratch: None,
         };
 
         let (_, path, error) = materialize_executor_request_at_root(

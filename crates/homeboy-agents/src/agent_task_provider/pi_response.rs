@@ -6,6 +6,50 @@ use std::path::Path;
 
 use serde_json::Value;
 
+pub(super) fn pending_tool(
+    artifacts: &Path,
+    task_id: &str,
+) -> Option<(String, chrono::DateTime<chrono::FixedOffset>)> {
+    let file = std::fs::File::open(super::pi::session_path(artifacts, task_id)).ok()?;
+    let mut pending = Vec::new();
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        let Ok(entry) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if entry["type"] != "message" {
+            continue;
+        }
+        let message = &entry["message"];
+        match message["role"].as_str() {
+            Some("assistant") => {
+                pending.clear();
+                let Some(started_at) = entry["timestamp"]
+                    .as_str()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                else {
+                    continue;
+                };
+                for call in message["content"].as_array().into_iter().flatten() {
+                    if call["type"] != "toolCall" {
+                        continue;
+                    }
+                    if let (Some(id), Some(name)) = (call["id"].as_str(), call["name"].as_str()) {
+                        let command = call["arguments"]["command"].as_str().unwrap_or(name);
+                        pending.push((id.to_string(), command.to_string(), started_at));
+                    }
+                }
+            }
+            Some("toolResult") => pending.retain(|(id, _, _)| message["toolCallId"] != id.as_str()),
+            Some("user") => pending.clear(),
+            _ => {}
+        }
+    }
+    pending
+        .into_iter()
+        .next()
+        .map(|(_, command, started_at)| (command, started_at))
+}
+
 pub(crate) fn served_models(reader: impl BufRead) -> Vec<String> {
     let mut models = Vec::new();
     for line in reader.lines().map_while(Result::ok) {
@@ -36,20 +80,7 @@ pub(crate) fn served_models(reader: impl BufRead) -> Vec<String> {
 }
 
 pub(crate) fn session_served_models(artifacts: &Path, task_id: &str) -> Vec<String> {
-    // Match the Pi adapter's safeFileSegment and exact --session path. Never
-    // scan arbitrary artifacts or accept a path from the agent's outputs.
-    let mut safe = String::new();
-    for ch in task_id.chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
-            safe.push(ch);
-        } else if !safe.ends_with('-') {
-            safe.push('-');
-        }
-    }
-    let safe = safe.trim_matches('-');
-    let safe = if safe.is_empty() { "agent-task" } else { safe };
-    let path = artifacts.join(format!("{safe}-pi-session.jsonl"));
-    std::fs::File::open(path)
+    std::fs::File::open(super::pi::session_path(artifacts, task_id))
         .map(|file| served_models(BufReader::new(file)))
         .unwrap_or_default()
 }

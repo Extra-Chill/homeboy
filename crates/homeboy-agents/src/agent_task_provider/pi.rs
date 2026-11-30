@@ -87,6 +87,10 @@ fn safe_segment(text: &str) -> String {
     }
 }
 
+pub(super) fn session_path(artifacts: &Path, task_id: &str) -> std::path::PathBuf {
+    artifacts.join(format!("{}-pi-session.jsonl", safe_segment(task_id)))
+}
+
 fn declarations(request: &Value) -> Vec<Value> {
     let direct = request["output_declarations"]
         .as_array()
@@ -121,17 +125,15 @@ pub(super) fn args(
     mut args: Vec<String>,
 ) -> Result<Vec<String>, String> {
     let config = &request["executor"]["config"];
-    let task = safe_segment(request["task_id"].as_str().unwrap_or_default());
+    let task_id = request["task_id"].as_str().unwrap_or_default();
+    let task = safe_segment(task_id);
     if artifacts.as_os_str().is_empty() {
         args.push("--no-session".into());
     } else {
         std::fs::create_dir_all(artifacts).map_err(|e| e.to_string())?;
         args.extend([
             "--session".into(),
-            artifacts
-                .join(format!("{task}-pi-session.jsonl"))
-                .display()
-                .to_string(),
+            session_path(artifacts, task_id).display().to_string(),
         ]);
     }
     if let Some(model) = config["model"]

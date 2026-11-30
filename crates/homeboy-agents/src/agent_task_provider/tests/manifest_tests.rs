@@ -89,6 +89,7 @@ fn workspace_permission_root_capability_serializes_the_exact_task_workspace() {
             cancellation: Default::default(),
             lifecycle_store: None,
             provider_capacity_key: None,
+            cook_attempt_scratch: None,
         },
     );
     assert_eq!(
@@ -592,6 +593,7 @@ printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","stopReason
             cancellation: Default::default(),
             lifecycle_store: None,
             provider_capacity_key: None,
+            cook_attempt_scratch: None,
         },
     );
     assert_eq!(

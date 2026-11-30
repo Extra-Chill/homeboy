@@ -998,7 +998,8 @@ pub(super) fn classification_next_actions(
         // A wall-clock timeout can still have left a complete candidate patch,
         // so review comes before spending another attempt.
         AgentTaskFailureClassification::Timeout
-        | AgentTaskFailureClassification::ProviderTimeoutNoProgress => {
+        | AgentTaskFailureClassification::ProviderTimeoutNoProgress
+        | AgentTaskFailureClassification::ProviderTimeoutToolCallInFlight => {
             let mut actions = vec![failure_evidence, review];
             actions.extend(retry);
             actions

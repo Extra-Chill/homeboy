@@ -348,9 +348,18 @@ The same submission also states the resolved wall-clock budget of one provider
 execution, e.g.
 `cook: provider timeout: 1200s per provider execution (override with --timeout-ms)`.
 It defaults to 1200000 ms (20 min) and is overridden per run with `--timeout-ms`.
-A provider still running at that deadline is cancelled and the attempt is
-classified `timeout`, so a task has to be sized against this number rather than
-discovered to exceed it.
+A provider still running at its deadline is cancelled. When the Pi session
+records an outstanding tool call, a timeout without a recoverable candidate
+reports `provider_timeout_tool_call_in_flight` with the command excerpt and
+elapsed time. Long tool calls remain subject to the existing attempt budget;
+there is no new per-tool deadline.
+
+Cook's Pi process gets private `HOME` and `TMPDIR` directories under its
+controller scratch allocation. Pi, Git, GitHub CLI, and Rust tooling get
+explicit configuration paths rather than relying on the original home. This
+keeps searches rooted at `~/` out of shared workspaces but does not sandbox
+absolute paths. Executor stdout and stderr log captures keep their most recent
+16 KiB.
 
 ### Command Policy
 

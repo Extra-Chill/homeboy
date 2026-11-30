@@ -292,7 +292,11 @@ pub(super) fn diagnostic_priority(item: &CollectedDiagnostic) -> (u8, u8, u8) {
     let class = item.class.to_ascii_lowercase();
     let text = format!("{} {}", item.class, item.message).to_ascii_lowercase();
     // Typed build skew explains every downstream continuation failure.
-    let priority = if recorded_verdict || class == RUNNER_VERSION_SKEW_CLASS {
+    let priority = if (item.source == "diagnostics"
+        && class == "agent_task.provider_tool_call_in_flight")
+        || recorded_verdict
+        || class == RUNNER_VERSION_SKEW_CLASS
+    {
         0
     } else if item.source == "hydrated_process_stream" && class == "provider.process_stream" {
         // An unparsed stream tail is whatever the provider printed last,
