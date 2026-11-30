@@ -132,6 +132,9 @@ fn converge(
         }
         return Ok(record);
     }
+    if settle_materialized_root(store, &record)? {
+        record = agent_task_lifecycle::exact_record_in_store(store, run_id)?;
+    }
     if record.state().is_terminal() {
         return rooted_status(store, run_id, true);
     }
@@ -269,7 +272,7 @@ impl ReconcileEvidence {
 /// A root whose detached handoff materialized stays live while its attempt
 /// holds custody, so it settles here, from its attempt's terminal state,
 /// instead of being reaped as a dead owner (#19515).
-fn settle_materialized_root(store: &LifecycleStore, record: &AgentTaskRunRecord) -> Result<()> {
+fn settle_materialized_root(store: &LifecycleStore, record: &AgentTaskRunRecord) -> Result<bool> {
     let Some(attempt_run_id) = record
         .detached_handoff()
         .filter(|handoff| {
@@ -277,16 +280,16 @@ fn settle_materialized_root(store: &LifecycleStore, record: &AgentTaskRunRecord)
         })
         .and_then(|handoff| handoff.attempt_run_id.as_deref())
     else {
-        return Ok(());
+        return Ok(false);
     };
-    if !record.state().is_terminal()
+    let settles = !record.state().is_terminal()
         && store
             .read_record(attempt_run_id)
-            .is_ok_and(|attempt| attempt.state().is_terminal())
-    {
+            .is_ok_and(|attempt| attempt.state().is_terminal());
+    if settles {
         agent_task_lifecycle::settle_cook_root_in_store(store, &record.run_id, attempt_run_id)?;
     }
-    Ok(())
+    Ok(settles)
 }
 
 /// A queued or pre-spawn attempt has no runner pid by design. While a
@@ -739,10 +742,13 @@ pub(crate) fn reconcile_run_in_store(
     // authoritative read, and the expiry or cancellation that follows are one
     // answer about one run.
     let resolved_run_ids = agent_task_lifecycle::reconcile_scope_run_ids_in_store(store, run_id)?;
-    let runs = resolved_run_ids
+    // Attempts first: a materialized Cook alias settles from them.
+    let mut runs = resolved_run_ids
         .iter()
+        .rev()
         .map(|resolved| reconcile_exact_run(store, resolved, dry_run))
         .collect::<Result<Vec<_>>>()?;
+    runs.reverse();
     let count = |actions: &[&str]| {
         runs.iter()
             .filter(|run| actions.contains(&run.action))
