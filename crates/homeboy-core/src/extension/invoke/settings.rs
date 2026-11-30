@@ -14,62 +14,51 @@ pub(super) fn serialize_settings(settings: &HashMap<String, serde_json::Value>) 
 
 const VALIDATION_DEPENDENCIES_KEY: &str = "validation_dependencies";
 
-/// Overlay the checkout's own `validation_dependencies` declaration onto the
+/// Merge the checkout's own `validation_dependencies` declaration into the
 /// component/project extension settings.
 ///
 /// The checkout being validated owns its validation dependencies: a worktree or
 /// PR branch that adds `validation_dependencies` to its `homeboy.json` must be
-/// able to prove that change before merge (#17066). Extension settings resolved
-/// from the registered primary checkout — or a top-level manifest key, which is
-/// not part of any extension's settings — would otherwise silently win or be
-/// dropped. An extension-scoped declaration (`extensions.<id>` or
-/// `extensions.<id>.settings`) wins over the component-scoped top-level key.
+/// able to prove that change before merge (#17066). The checkout declaration is
+/// read with the same parser the hygiene recipe uses
+/// (`hygiene::validation_dependency_ids`, which unions the top-level and every
+/// per-extension declaration), so the hygiene recipe and the actual run agree.
+/// The result is the union of the registered component config and the checkout
+/// declaration — neither silently overrides the other.
 /// `--setting`/`--setting-json` overrides are applied later and still win.
 pub(super) fn overlay_checkout_validation_dependencies(
     checkout_path: &Path,
-    extension_id: &str,
     extension_settings: &[(String, serde_json::Value)],
 ) -> Result<Vec<(String, serde_json::Value)>> {
     let mut settings = extension_settings.to_vec();
-    let Some(declared) = checkout_validation_dependencies(checkout_path, extension_id)? else {
+    let declared = homeboy_core::hygiene::validation_dependency_ids(checkout_path)?;
+    if declared.is_empty() {
         return Ok(settings);
+    }
+
+    let mut merged = match settings
+        .iter()
+        .rev()
+        .find(|(key, _)| key == VALIDATION_DEPENDENCIES_KEY)
+        .map(|(_, value)| value)
+    {
+        Some(value) if !value.is_null() => {
+            homeboy_core::hygiene::validation_dependency_ids_from_value(value)?
+        }
+        _ => Vec::new(),
     };
+    for id in declared {
+        if !merged.contains(&id) {
+            merged.push(id);
+        }
+    }
+
     settings.retain(|(key, _)| key != VALIDATION_DEPENDENCIES_KEY);
-    settings.push((VALIDATION_DEPENDENCIES_KEY.to_string(), declared));
+    settings.push((
+        VALIDATION_DEPENDENCIES_KEY.to_string(),
+        serde_json::Value::from(merged),
+    ));
     Ok(settings)
-}
-
-fn checkout_validation_dependencies(
-    checkout_path: &Path,
-    extension_id: &str,
-) -> Result<Option<serde_json::Value>> {
-    let manifest_path = checkout_path.join("homeboy.json");
-    let Ok(content) = std::fs::read_to_string(&manifest_path) else {
-        return Ok(None);
-    };
-    let manifest: serde_json::Value = serde_json::from_str(&content).map_err(|error| {
-        Error::validation_invalid_argument(
-            "homeboy.json",
-            format!("failed to parse {}: {error}", manifest_path.display()),
-            None,
-            None,
-        )
-    })?;
-
-    let extension = manifest
-        .get("extensions")
-        .and_then(|extensions| extensions.get(extension_id));
-    let declared = extension
-        .and_then(|extension| extension.get(VALIDATION_DEPENDENCIES_KEY))
-        .or_else(|| {
-            extension
-                .and_then(|extension| extension.get("settings"))
-                .and_then(|settings| settings.get(VALIDATION_DEPENDENCIES_KEY))
-        })
-        .or_else(|| manifest.get(VALIDATION_DEPENDENCIES_KEY))
-        .filter(|value| !value.is_null())
-        .cloned();
-    Ok(declared)
 }
 
 pub(crate) fn build_settings_json(
@@ -175,8 +164,7 @@ mod tests {
             std::fs::write(checkout.path().join("homeboy.json"), manifest).expect("manifest");
         }
         let settings =
-            overlay_checkout_validation_dependencies(checkout.path(), "wordpress", registered)
-                .expect("overlay");
+            overlay_checkout_validation_dependencies(checkout.path(), registered).expect("overlay");
         let json = build_settings_json(&[], &settings, &[], &[]).expect("settings json");
         serde_json::from_str(&json).expect("parse")
     }
@@ -192,31 +180,36 @@ mod tests {
     }
 
     #[test]
-    fn checkout_top_level_validation_dependencies_reach_extension_settings() {
+    fn checkout_top_level_validation_dependencies_merge_with_registered_config() {
         let parsed = overlay(
             Some(
-                r#"{"id":"studio","validation_dependencies":["data-machine","extrachill-analytics"]}"#,
+                r#"{"id":"studio","validation_dependencies":["data-machine","extrachill-analytics","primary"]}"#,
             ),
             &registered(),
         );
         assert_eq!(
             parsed["validation_dependencies"],
-            serde_json::json!(["data-machine", "extrachill-analytics"])
+            serde_json::json!(["primary", "data-machine", "extrachill-analytics"])
         );
         assert_eq!(parsed["other"], serde_json::json!("kept"));
     }
 
     #[test]
-    fn checkout_extension_scoped_declaration_wins_over_top_level() {
-        let parsed = overlay(
-            Some(
-                r#"{"validation_dependencies":["top"],"extensions":{"wordpress":{"settings":{"validation_dependencies":["scoped"]}},"other":{"validation_dependencies":["ignored"]}}}"#,
-            ),
-            &[],
-        );
+    fn checkout_declarations_match_hygiene_parser() {
+        let manifest = r#"{"validation_dependencies":["top"],"extensions":{"wordpress":{"settings":{"validation_dependencies":["scoped"]}},"other":{"validation_dependencies":["sibling"]}}}"#;
+        let parsed = overlay(Some(manifest), &[]);
         assert_eq!(
             parsed["validation_dependencies"],
-            serde_json::json!(["scoped"])
+            serde_json::json!(["scoped", "sibling", "top"])
+        );
+
+        let checkout = tempfile::tempdir().expect("checkout");
+        std::fs::write(checkout.path().join("homeboy.json"), manifest).expect("manifest");
+        let hygiene_ids =
+            homeboy_core::hygiene::validation_dependency_ids(checkout.path()).expect("ids");
+        assert_eq!(
+            parsed["validation_dependencies"],
+            serde_json::json!(hygiene_ids)
         );
     }
 
@@ -242,8 +235,8 @@ mod tests {
             r#"{"validation_dependencies":["declared"]}"#,
         )
         .expect("manifest");
-        let settings = overlay_checkout_validation_dependencies(checkout.path(), "wordpress", &[])
-            .expect("overlay");
+        let settings =
+            overlay_checkout_validation_dependencies(checkout.path(), &[]).expect("overlay");
         let json = build_settings_json(
             &[],
             &settings,

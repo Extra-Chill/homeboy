@@ -42,7 +42,6 @@ pub(crate) fn prepare_capability_run(
     )?;
     let extension_settings = super::settings::overlay_checkout_validation_dependencies(
         Path::new(shellexpand::tilde(&execution.component.local_path).as_ref()),
-        &execution.extension_id,
         &execution.settings,
     )?;
     let settings_json = build_settings_json(
