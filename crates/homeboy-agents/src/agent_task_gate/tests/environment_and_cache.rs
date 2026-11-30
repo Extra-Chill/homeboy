@@ -1461,6 +1461,11 @@ fn rust_gate_cache_hydrates_once_coordinates_waiters_and_separates_identities() 
             .expect("isolated RUSTUP_HOME")
     ));
     assert_eq!(
+        repeated.values.get("RUSTUP_TOOLCHAIN").map(String::as_str),
+        Some("1.95.0-test"),
+        "rustup proxies select the cached toolchain without a rustup default"
+    );
+    assert_eq!(
         repeated.report.rust_cache.expect("hit evidence").state,
         "hit"
     );
