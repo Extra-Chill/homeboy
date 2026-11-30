@@ -1599,7 +1599,9 @@ impl CliRuntime {
             }
         }
 
-        if let Err(err) = guard_cook_runtime_compatibility(&cli, &normalized) {
+        if let Err(err) = guard_cook_runtime_compatibility(&cli, &normalized)
+            .and_then(|()| reject_invalid_cook_batch(&cli))
+        {
             output_runtime::emit_json_result_for_identity(
                 Err(err),
                 output_file.as_deref(),
@@ -2054,6 +2056,23 @@ fn run_config_read_fast_path(args: &[String]) -> Option<std::process::ExitCode> 
         &output::CommandIdentity::with_operation("config", "show"),
     );
     Some(std::process::ExitCode::from(exit_code_to_u8(exit_code)))
+}
+
+/// A cook-batch whose inputs are statically invalid fails here, before
+/// placement preflight can wait on Lab readiness (#19557).
+fn reject_invalid_cook_batch(cli: &Cli) -> homeboy::core::Result<()> {
+    match &cli.command {
+        Commands::AgentTask(crate::commands::agent_task::AgentTaskArgs {
+            command:
+                crate::commands::agent_task::AgentTaskCommand::Fanout(
+                    crate::commands::agent_task::AgentTaskFanoutArgs {
+                        command:
+                            crate::commands::agent_task::AgentTaskFanoutCommand::CookBatch(batch),
+                    },
+                ),
+        }) => crate::commands::agent_task::cook_batch::validate_static(batch),
+        _ => Ok(()),
+    }
 }
 
 /// Durable Cook must not create a recipe under a runtime that the existing

@@ -843,7 +843,11 @@ steps and admits that workflow on the local daemon:
 - **`prepare`** runs `homeboy agent-task batch-prepare`. It resolves the base
   branch and its commit once, names each child's branch
   (`<prefix>/issue-<number>-<repo>`) and worktree, renders each child's prompt
-  from `--prompt-template` (the issue URL when no template is given), and, when
+  from `--prompt-template` (the issue URL when no template is given; its
+  variables are `{issue_url}`, `{issue_ref}`, `{repo}`, `{branch}`, and
+  `{worktree}`, and any other `{name}` or `{{...}}` reference is rejected,
+  together with the compiled workflow plan, before placement preflight or any
+  Lab handoff), and, when
   the children are placed on Lab, transfers the base commit to that runner
   once. Every child at that commit then installs it from the runner's git object
   cache instead of shipping its own bundle (#15677); the step output reports
