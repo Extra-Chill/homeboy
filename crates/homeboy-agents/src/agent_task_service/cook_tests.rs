@@ -4487,6 +4487,99 @@ fn baseline_admission_records_failure_set_and_reuses_base_observation() {
     });
 }
 
+/// Admission's base run of a gate answers the candidate comparison of that
+/// gate: a candidate failure the recorded red base explains is neither re-run
+/// nor replayed on the base (#19672).
+#[test]
+fn candidate_failure_resolves_from_the_admission_baseline_without_retry_or_replay() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let mut fixture = CandidateAdoptionFixture::new("baseline-reuse", 1, 0, true, None);
+        let counter = fixture.source.parent().unwrap().join("baseline-counter");
+        fixture.options.workspace.source_worktree_path = Some(fixture.source.clone());
+        fixture.options.gates.hydrate_dependencies = false;
+        fixture.options.gates.gate_environment.hydrate_dependencies = false;
+        let command = format!(
+            "echo run >> '{}'; printf 'test A ... FAILED\\n'; exit 1",
+            counter.display()
+        );
+        fixture.options.gates.verify = vec![command.clone()];
+        let base = git_output(&fixture.source, &["rev-parse", "HEAD"]).unwrap();
+        let store = homeboy_core::observation::store::ObservationStore::open_initialized_at(
+            fixture.source.parent().unwrap().join("baseline.sqlite"),
+        )
+        .unwrap();
+        let runs = || std::fs::read_to_string(&counter).unwrap().lines().count();
+        let admission =
+            super::super::cook_baseline::admit_base_gates(&fixture.options, &store, &base).unwrap();
+        assert_eq!(admission[0]["status"], "baseline_red");
+        assert_eq!(runs(), 1);
+
+        let repro = fixture.options.gates.repro.clone();
+        let explains = {
+            let database = store.database_path().to_path_buf();
+            let (base, repro) = (base.clone(), repro.clone());
+            Box::new(move |gate: &crate::agent_task_gate::AgentTaskGateReport| {
+                let store =
+                    homeboy_core::observation::store::ObservationStore::open_initialized_at(
+                        &database,
+                    )
+                    .unwrap();
+                super::super::recorded_base_explains_failure(&store, gate, &base, &repro)
+            })
+        };
+        let gate = crate::agent_task_gate::with_recorded_base_failure(explains, || {
+            crate::agent_task_gate::run_gate_command_with_supervision(
+                &fixture.source,
+                1,
+                &command,
+                crate::agent_task_gate::AgentTaskGateVisibility::Visible,
+                crate::agent_task_gate::AgentTaskGateRevealPolicy::FullEvidence,
+                None,
+                None,
+                &fixture.options.gates.gate_environment,
+                &[],
+            )
+        })
+        .unwrap();
+        assert_eq!(
+            gate.status,
+            crate::agent_task_gate::AgentTaskGateStatus::Failed
+        );
+        assert_eq!(runs(), 2, "an explained candidate failure is not re-run");
+
+        let mut gates = vec![gate];
+        super::super::compare_gate_failures(
+            &store,
+            &mut gates,
+            1,
+            &repro,
+            &fixture.source,
+            &base,
+            std::time::Duration::from_secs(30),
+            None,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(runs(), 2, "the recorded base is not replayed");
+        assert_eq!(
+            gates[0].status,
+            crate::agent_task_gate::AgentTaskGateStatus::AcceptedInheritedFailure,
+            "{:#?}",
+            gates[0]
+        );
+        let comparison = gates[0].baseline_comparison.as_ref().unwrap();
+        assert_eq!(
+            comparison.result,
+            crate::agent_task_gate::AgentTaskGateDifferentialResult::BaselineRed
+        );
+        assert!(comparison
+            .diagnostic
+            .as_deref()
+            .unwrap()
+            .contains("reused recorded baseline"));
+    });
+}
+
 #[test]
 fn adoption_compares_immutable_baseline_failures() {
     use crate::agent_task_gate::AgentTaskGateDifferentialResult::BaselineRed;

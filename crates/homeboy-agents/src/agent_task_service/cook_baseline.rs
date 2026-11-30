@@ -866,7 +866,7 @@ pub(crate) fn admit_base_gates_observed(
                     let payload = serde_json::to_value(&facts)
                         .map_err(|error| Error::internal_unexpected(error.to_string()))?;
                     if facts.comparable() {
-                        let gate_key = baseline_record_key(&gate, base_sha, component.as_deref())?;
+                        let gate_key = baseline_record_key(&gate, base_sha)?;
                         store.put_coordination_record(
                             BASELINE_RECORDS,
                             &gate_key,
@@ -963,27 +963,93 @@ fn lock_base_gate_observed(
     Ok(())
 }
 
-fn baseline_record_key(
-    gate: &AgentTaskGateReport,
-    base_sha: &str,
-    component_id: Option<&str>,
-) -> Result<String> {
-    // Lab offload metadata is unique per gate run and is observation context,
-    // not a gate input; keying on it would make every record unreachable.
-    let mut policy = replay_gate_policy(&gate.environment, component_id);
-    policy
-        .variables
-        .remove(homeboy_core::observation::context::LAB_OFFLOAD_METADATA_ENV);
-    let inputs = serde_json::json!([
-        base_sha,
-        gate.invocation()?.identity_digest()?,
-        policy,
-        gate.environment.package_artifacts,
-    ]);
+/// Variables the executing placement resolves for every gate rather than the
+/// gate declaring them: Lab offload metadata, the runner-hosted marker, and the
+/// runner's tool `PATH` and browser cache. They differ between the admission
+/// run and the candidate run of one gate (another runner, another runtime),
+/// so they are observation context, not gate inputs (#16604, #19672).
+const PLACEMENT_RESOLVED_VARIABLES: &[&str] = &[
+    homeboy_core::observation::context::LAB_OFFLOAD_METADATA_ENV,
+    homeboy_runner_contract::RUNNER_HOSTED_EXEC_ENV,
+    "PATH",
+    "PLAYWRIGHT_BROWSERS_PATH",
+];
+
+/// The one key a base observation of a gate is recorded and looked up under.
+/// Admission writes it from its base run and candidate comparison reads it
+/// from the candidate run, so it holds only what both runs share: the gate
+/// invocation, the base, and the gate's declared inputs. Placement (runner,
+/// environment mode, cache and scratch evidence) and per-run context are
+/// excluded, or no admission record is ever reused (#19672).
+fn baseline_record_key(gate: &AgentTaskGateReport, base_sha: &str) -> Result<String> {
+    let environment = &gate.environment;
+    let variables: std::collections::BTreeMap<_, _> = environment
+        .inherited
+        .iter()
+        .filter(|variable| !PLACEMENT_RESOLVED_VARIABLES.contains(&variable.name.as_str()))
+        .map(|variable| (variable.name.as_str(), variable.value.as_str()))
+        .collect();
+    let mut secrets = environment.declared_secret_env.clone();
+    secrets.sort();
+    let extension_inputs: Vec<_> = environment
+        .extension_inputs
+        .iter()
+        .map(|input| (&input.id, &input.identity))
+        .collect();
+    let inputs = serde_json::json!({
+        "base_sha": base_sha,
+        "invocation": gate.invocation()?.identity_digest()?,
+        "component_cwd": environment.component_cwd,
+        "variables": variables,
+        "secrets": secrets,
+        "extension_inputs": extension_inputs,
+        "data_inputs": environment.data_inputs,
+        "package_artifacts": environment.package_artifacts,
+    });
     Ok(format!(
         "{:x}",
         Sha256::digest(inputs.to_string().as_bytes())
     ))
+}
+
+/// The comparable base observation recorded for `gate`, with its key.
+fn recorded_baseline(
+    store: &ObservationStore,
+    gate: &AgentTaskGateReport,
+    base_sha: &str,
+) -> Result<Option<(String, BaselineFacts)>> {
+    let key = baseline_record_key(gate, base_sha)?;
+    let Some(record) = store.coordination_record(BASELINE_RECORDS, &key)? else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_value::<BaselineFacts>(record.payload)
+        .ok()
+        .filter(|facts| {
+            facts.comparable() && facts.package_artifacts == gate.environment.package_artifacts
+        })
+        .map(|facts| (key, facts)))
+}
+
+/// Whether a recorded red base observation of `gate` fully explains its
+/// failure, so re-running the candidate cannot change the verdict.
+pub(crate) fn recorded_base_explains_failure(
+    store: &ObservationStore,
+    gate: &AgentTaskGateReport,
+    base_sha: &str,
+    repro: &[String],
+) -> bool {
+    if !awaits_base_comparison(gate, repro) {
+        return false;
+    }
+    let Ok(Some((key, facts))) = recorded_baseline(store, gate, base_sha) else {
+        return false;
+    };
+    if facts.status != AgentTaskGateStatus::Failed {
+        return false;
+    }
+    let mut comparison = gate.clone();
+    facts.apply(&mut comparison, base_sha, Some(key));
+    comparison.status == AgentTaskGateStatus::AcceptedInheritedFailure
 }
 
 /// A failed gate the immutable base may explain. A repro gate is declared to
@@ -1063,30 +1129,23 @@ pub(crate) fn compare_gate_failures(
         {
             continue;
         }
-        let key = baseline_record_key(gate, base_sha, component_id)?;
-        if let Some(record) = store.coordination_record(BASELINE_RECORDS, &key)? {
-            if let Ok(facts) = serde_json::from_value::<BaselineFacts>(record.payload) {
-                if facts.comparable()
-                    && facts.package_artifacts == gate.environment.package_artifacts
-                {
-                    let mut comparison = gate.clone();
-                    facts.apply(
-                        &mut comparison,
-                        base_sha,
-                        Some(format!("reused recorded baseline {key}")),
-                    );
-                    // A cached regression still needs the bounded two-sided
-                    // probe. Do not let its receipt skip that work below.
-                    if comparison
-                        .baseline_comparison
-                        .as_ref()
-                        .is_some_and(|result| result.matches_candidate_failure)
-                    {
-                        *gate = comparison;
-                        compared += 1;
-                        checkpoint(compared, unresolved)?;
-                    }
-                }
+        let started = std::time::Instant::now();
+        // A base already observed red for this gate answers the comparison:
+        // compare the failure identities against the recorded facts directly,
+        // with no base replay and no bounded retry. A recorded green base
+        // still takes the two-sided probe below, since only a replay can tell
+        // a flaky candidate failure from a regression.
+        if let Some((key, facts)) = recorded_baseline(store, gate, base_sha)? {
+            if facts.status == AgentTaskGateStatus::Failed {
+                facts.apply(
+                    gate,
+                    base_sha,
+                    Some(format!("reused recorded baseline {key}")),
+                );
+                homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+                    .record_ok("gate.baseline_reuse", started.elapsed());
+                compared += 1;
+                checkpoint(compared, unresolved)?;
             }
         }
     }
@@ -1292,7 +1351,7 @@ pub(crate) fn compare_gate_failures(
                             }
                         }
                     }
-                    let key = baseline_record_key(gate, base_sha, component_id)?;
+                    let key = baseline_record_key(gate, base_sha)?;
                     let payload = serde_json::to_value(&facts).map_err(|error| {
                         Error::internal_io(
                             error.to_string(),
@@ -2420,22 +2479,28 @@ mod tests {
         );
     }
 
-    /// Production gates each carry a unique Lab offload context; the record key
-    /// must ignore it, or no baseline record is ever reused (#16604).
+    /// Admission and the candidate run one gate on different runners, with
+    /// unique Lab offload context and runner-resolved `PATH`; the record key
+    /// must ignore that placement, or no baseline record is ever reused
+    /// (#16604, #19672). Declared gate inputs still separate records.
     #[test]
-    fn baseline_record_key_ignores_lab_offload_context_but_not_gate_inputs() {
-        let gate = |offload: &str, path: &str| {
+    fn baseline_record_key_ignores_placement_context_but_not_gate_inputs() {
+        let gate = |offload: &str, path: &str, runner: &str, declared: &str| {
+            let variable = |name: &str, value: &str| {
+                crate::agent_task_gate::AgentTaskGateEnvironmentVariable {
+                    name: name.to_string(),
+                    value: value.to_string(),
+                }
+            };
             let environment = AgentTaskGateEnvironment {
+                lab_runner: Some(runner.to_string()),
                 inherited: vec![
-                    crate::agent_task_gate::AgentTaskGateEnvironmentVariable {
-                        name: homeboy_core::observation::context::LAB_OFFLOAD_METADATA_ENV
-                            .to_string(),
-                        value: offload.to_string(),
-                    },
-                    crate::agent_task_gate::AgentTaskGateEnvironmentVariable {
-                        name: "PATH".to_string(),
-                        value: path.to_string(),
-                    },
+                    variable(
+                        homeboy_core::observation::context::LAB_OFFLOAD_METADATA_ENV,
+                        offload,
+                    ),
+                    variable("PATH", path),
+                    variable("RUST_LOG", declared),
                 ],
                 ..AgentTaskGateEnvironment::default()
             };
@@ -2452,16 +2517,19 @@ mod tests {
             )
         };
         let key = |gate: &crate::agent_task_gate::AgentTaskGateReport, base: &str| {
-            baseline_record_key(gate, base, Some("component")).expect("key")
+            baseline_record_key(gate, base).expect("key")
         };
-        let first = gate("{\"run\":1}", "/usr/bin");
+        let first = gate("{\"run\":1}", "/usr/bin", "runner-a", "info");
         assert_eq!(
             key(&first, "base"),
-            key(&gate("{\"run\":2}", "/usr/bin"), "base")
+            key(&gate("{\"run\":2}", "/opt/bin", "runner-b", "info"), "base")
         );
         assert_ne!(
             key(&first, "base"),
-            key(&gate("{\"run\":1}", "/opt/bin"), "base")
+            key(
+                &gate("{\"run\":1}", "/usr/bin", "runner-a", "debug"),
+                "base"
+            )
         );
         assert_ne!(key(&first, "base"), key(&first, "moved"));
     }

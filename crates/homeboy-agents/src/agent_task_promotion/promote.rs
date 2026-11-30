@@ -2016,6 +2016,27 @@ pub(super) fn retain_committed_changes_artifact(
     Ok(Some(PathBuf::from(projection.path)))
 }
 
+/// A candidate gate failure the verified base was already observed to have,
+/// read from the same baseline records the base comparison reuses.
+fn recorded_base_failure(
+    observation_store: &homeboy_core::observation::ObservationStore,
+    base_sha: &str,
+    repro: &[String],
+) -> crate::agent_task_gate::RecordedBaseFailure {
+    let database = observation_store.database_path().to_path_buf();
+    let base_sha = base_sha.to_string();
+    let repro = repro.to_vec();
+    Box::new(move |gate| {
+        homeboy_core::observation::ObservationStore::open_initialized_at(&database).is_ok_and(
+            |store| {
+                crate::agent_task_service::recorded_base_explains_failure(
+                    &store, gate, &base_sha, &repro,
+                )
+            },
+        )
+    })
+}
+
 fn run_promotion_gates(
     options: &AgentTaskPromotionRequest,
     worktree_path: &Path,
@@ -2038,7 +2059,7 @@ fn run_promotion_gates(
         } else {
             None
         };
-        let result =
+        let run_inner = || {
             crate::agent_task_gate::verdict::with_data_root(observation_store.data_root(), || {
                 run_promotion_gates_inner(
                     options,
@@ -2049,10 +2070,18 @@ fn run_promotion_gates(
                     observation_store,
                 )
             })
-            .map(|mut gates| {
-                gates.apply_input_source_labels(&options.gates.input_sources);
-                gates
-            });
+        };
+        let result = match comparison_base_sha {
+            Some(base_sha) => crate::agent_task_gate::with_recorded_base_failure(
+                recorded_base_failure(observation_store, base_sha, &options.gates.repro),
+                run_inner,
+            ),
+            None => run_inner(),
+        }
+        .map(|mut gates| {
+            gates.apply_input_source_labels(&options.gates.input_sources);
+            gates
+        });
         if result
             .as_ref()
             .map_or(true, |gates| gates.status.gate_failed())
