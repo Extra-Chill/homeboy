@@ -4,6 +4,15 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.512.5] - 2026-11-30
+
+### Fixed
+- keep unknown single-brace text in cook-batch prompt templates
+- tell the agent its session is not the gate environment
+- Cook readers say why a gate failed
+- link the provider session transcript as executor evidence
+- plan a new release for an explicit --bump with no source changes
+
 ## [0.512.4] - 2026-11-30
 
 ### Fixed
