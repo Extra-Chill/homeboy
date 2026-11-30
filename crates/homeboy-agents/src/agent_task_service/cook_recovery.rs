@@ -1767,7 +1767,13 @@ fn recover_cook_once(
             }
         }
     }
-    if let Some(ci) = super::cook_ci::cook_ci_status(id)? {
+    // Pending feedback is a newer instruction than any CI verdict, so it goes
+    // to the planner below instead of ending recovery at the CI receipt.
+    let lifecycle = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
+    let ci_receipt = super::cook_ci::cook_ci_status(id)?.filter(|ci| {
+        !crate::agent_task_feedback::has_pending(&lifecycle, ci["cook_id"].as_str().unwrap_or(id))
+    });
+    if let Some(ci) = ci_receipt {
         if corrected_gates.is_some() {
             return Err(Error::validation_invalid_argument(
                 "verify",
