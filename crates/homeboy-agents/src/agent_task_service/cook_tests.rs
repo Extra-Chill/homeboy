@@ -11937,6 +11937,81 @@ fn supervision_stopped_gate_is_regated_once_and_ends_as_unavailable_verification
     });
 }
 
+/// #19522: a gate whose Homeboy runner reports an infrastructure failure
+/// (exit 2, `failure.category: infrastructure`) never judged the candidate.
+/// Re-running the agent cannot change that, so the Cook schedules no further
+/// provider attempt even though the immutable base passed the same gate. It
+/// ends recoverable and unfenced, names `recover --regate`, and the re-gate
+/// is admitted at once.
+#[cfg(unix)]
+#[test]
+fn gate_infrastructure_failure_stops_retries_and_admits_regate() {
+    with_corrected_gate_failure(false, |mut options, _| {
+        let cook_id = options.identity.cook_id.clone();
+        let run_id = options.identity.initial_run_id.clone();
+        persist_deferred_fixture(&run_id);
+        options.retry_policy.max_attempts = 3;
+        // Green on the base, a Homeboy runner infrastructure failure on the
+        // candidate: the comparison-checkout shape of the issue.
+        options.gates.verify = vec![concat!(
+            "test \"$(cat tracked.txt)\" = promoted || exit 0; ",
+            "echo '{\"success\":false,\"exit_code\":2,\"data\":{\"passed\":false,\"status\":\"failed\",\"exit_code\":2,",
+            "\"failure\":{\"phase\":\"lint\",\"category\":\"infrastructure\",\"summary\":\"lint runner infrastructure failure (exit 2)\"}}}'; ",
+            "exit 2"
+        )
+        .to_string()];
+        let recipes = CookRecipeStore::from_current_data_root().unwrap();
+        let mut recipe = recipes.load_recipe(&cook_id).unwrap();
+        recipe.gate_policy = serde_json::to_value(&options.gates).unwrap();
+        recipe.retry_budget["max_attempts"] = serde_json::json!(3);
+        recipes.persist_recipe(&recipe).unwrap();
+        let store = test_lifecycle_store();
+        let recipe_store = CookRecipeStore::from_current_data_root().unwrap();
+        let runtime = CookRuntime::with_finalizer(
+            Arc::new(UnusedExecutor),
+            &recipe_store,
+            &store,
+            |_, _, _, _| panic!("an infrastructure-failed gate must not publish"),
+            &noop_cook_progress_observer,
+        );
+        let result =
+            CookService::run(options, runtime.replay_keeping_recorded_transport()).unwrap();
+        assert_eq!(result.value.attempts.len(), 1, "{:#?}", result.value);
+        assert!(
+            result.value.attempts[0]
+                .feedback
+                .as_ref()
+                .is_some_and(|feedback| feedback.follow_up_request.is_none()),
+            "{:#?}",
+            result.value
+        );
+        assert_ne!(result.exit_code, 0);
+        let reason = result.value.stop_reason.as_deref().unwrap_or_default();
+        assert!(
+            reason.contains(&format!("homeboy agent-task recover {cook_id} --regate")),
+            "{reason}"
+        );
+        let record = store.read_record(&run_id).unwrap();
+        let state = agent_task_lifecycle::CookRunState::of(&record);
+        assert_eq!(
+            state.phase,
+            agent_task_lifecycle::CookRunPhase::CandidateRecoverable,
+            "{state:?}"
+        );
+        assert!(state.allows_regate(), "{state:?}");
+        assert!(store
+            .read_cook_index(&cook_id)
+            .map_or(true, |index| index.cancellation_fence.is_none()));
+
+        let (preview, exit) = recover_regate(&run_id, true);
+        assert_eq!(exit, 0, "{preview:#?}");
+        assert_eq!(
+            preview.step,
+            crate::agent_task_service::CookRecoveryStep::Regate
+        );
+    });
+}
+
 /// #18556: a candidate whose gate supervision killed for no progress plans
 /// `regate` on a plain `recover`. `recover --regate` with the no-progress
 /// window disabled re-runs the same silent gate to green and publishes the

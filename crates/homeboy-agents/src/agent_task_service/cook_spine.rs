@@ -2758,7 +2758,7 @@ pub(super) fn run_cook_spine(
                 });
                 let stop_reason = match environment_failure {
                     Some(failure) => format!(
-                        "stop: environment; gate `{}`: {}. Candidate preserved. After fixing the environment run `homeboy agent-task recover {cook_id}` to re-gate, or `homeboy agent-task recover {cook_id} --candidate-ref HEAD` from the local candidate worktree.",
+                        "stop: environment; gate `{}`: {}. Candidate preserved. After fixing the environment run `homeboy agent-task recover {cook_id} --regate` to re-gate, or `homeboy agent-task recover {cook_id} --candidate-ref HEAD` from the local candidate worktree.",
                         failure.gate_id, failure.summary
                     ),
                     None => gate_environment_unavailable_stop_reason(&promotion, &cook_id),
