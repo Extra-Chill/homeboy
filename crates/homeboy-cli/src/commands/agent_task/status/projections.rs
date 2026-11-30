@@ -222,14 +222,6 @@ pub(super) fn compact_control_plane_status(value: Value) -> Value {
     let actions = value
         .pointer("/action_eligibility/actions")
         .and_then(Value::as_array);
-    let available = actions
-        .map(|items| {
-            items
-                .iter()
-                .filter(|action| action["availability"] == "available")
-                .count()
-        })
-        .unwrap_or_default();
     let next_action = value
         .pointer("/next_action/command")
         .and_then(Value::as_str)
@@ -281,6 +273,17 @@ pub(super) fn compact_control_plane_status(value: Value) -> Value {
                 json!([])
             }
         });
+    // The count describes the listed actions, so it can never disagree with
+    // the list it summarizes (#19592).
+    let available = selected_action
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter(|action| action["availability"] == "available")
+                .count()
+        })
+        .unwrap_or_default();
     let blocker = bounded_control_plane_value(value.get("blocker").unwrap_or(&Value::Null));
     let blocker = if let Some(message) = value.pointer("/blocker/message").and_then(Value::as_str) {
         let mut blocker = blocker;
