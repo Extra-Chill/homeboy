@@ -578,7 +578,9 @@ fn render_cook_summary(payload: &Value) -> Option<String> {
     let primary_failure = payload
         .get("primary_failure")
         .filter(|value| value.is_object());
-    let mut lines = vec!["Agent task cook".to_string()];
+    // The run id leads the report on its own line so a caller can capture the
+    // handle it just started with `head -n1` (#18059).
+    let mut lines = vec![run_id.to_string(), "Agent task cook".to_string()];
     if let Some(failure) = primary_failure {
         lines.push(format!(
             "Primary failure: provider {} {} failed during {} (exit {})",
@@ -2286,7 +2288,9 @@ mod tests {
 
         let summary = render_agent_task_summary(AgentTaskSummaryKind::Cook, &payload).unwrap();
 
-        assert!(summary.starts_with("Agent task cook\nRun: homeboy-4345\nStatus: succeeded"));
+        assert_eq!(summary.lines().next(), Some("homeboy-4345"));
+        assert!(summary
+            .starts_with("homeboy-4345\nAgent task cook\nRun: homeboy-4345\nStatus: succeeded"));
         assert!(summary.contains("Tasks planned: 1\n"));
         assert!(summary.contains("Tasks attempted: 1\n"));
         assert!(summary.contains("Patch candidates: 1 non-empty / 0 empty\n"));
@@ -2414,7 +2418,7 @@ mod tests {
         let summary = render_agent_task_summary(AgentTaskSummaryKind::Cook, &payload).unwrap();
 
         assert!(summary.starts_with(
-            "Agent task cook\nPrimary failure: provider dmc resolve failed during transport_dispatcher_prepare (exit 1)\nProvider stderr: DMC standalone identity does not provide tracker ownership.\nNext: homeboy agent-task diagnose agent-task-provider-failure --full\nRun: agent-task-provider-failure"
+            "agent-task-provider-failure\nAgent task cook\nPrimary failure: provider dmc resolve failed during transport_dispatcher_prepare (exit 1)\nProvider stderr: DMC standalone identity does not provide tracker ownership.\nNext: homeboy agent-task diagnose agent-task-provider-failure --full\nRun: agent-task-provider-failure"
         ));
         assert_eq!(summary.matches("Next:").count(), 1);
 

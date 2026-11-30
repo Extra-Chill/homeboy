@@ -1052,6 +1052,12 @@ promotes the selected patch into the target worktree, runs deterministic gates,
 retries red gates within the configured budget, then commits, pushes, and opens or
 updates a PR.
 
+The human-readable result starts with the run id alone on its first line
+(for example `agent-task-<uuid>`), and the JSON result carries the same id as a
+top-level `run_id` in `data`. To find Cooks for a task later, use
+`homeboy runs list --kind agent-task --task-url <url>` or
+`homeboy agent-task history --task-url <url>`.
+
 Use `--draft-pr` to retain that verified commit/push/PR workflow while creating a
 draft PR. A retry updates an existing PR but preserves its observed draft or ready
 state; after acceptance evidence is attached, use `homeboy git pr ready <component>
