@@ -4,6 +4,13 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.511.7] - 2026-11-30
+
+### Fixed
+- classify commits by conventional-commit header, not subject prefix
+- preserve existing candidates when a Cook mission or workflow is cancelled
+- validate --verify-file programs at Cook admission, not only on the runner
+
 ## [0.511.6] - 2026-11-30
 
 ### Fixed
