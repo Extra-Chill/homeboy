@@ -213,6 +213,14 @@ impl CookFeedbackStore {
         Ok(self.load(cook_id)?.feedback)
     }
 
+    fn pending(&self, cook_id: &str) -> Result<Vec<CookFeedback>> {
+        Ok(self
+            .list(cook_id)?
+            .into_iter()
+            .filter(|item| item.state == FeedbackState::Pending)
+            .collect())
+    }
+
     /// Prepare matching findings without acknowledging provider consumption.
     /// Candidate mismatches are still made explicit as stale under the same
     /// lock, while matching findings remain pending across a restart.
@@ -442,10 +450,21 @@ pub fn candidate_sha(record: &AgentTaskRunRecord) -> Option<String> {
         .map(|candidate| candidate.candidate_sha)
 }
 
+/// Task metadata carrying the controller's pending feedback to a detached
+/// engine, whose own data root holds none of the Cook's feedback. The
+/// controller owns acknowledgment of what it handed over.
+pub(crate) const HANDOFF_METADATA_KEY: &str = "cook_feedback_handoff";
+
 pub(crate) fn prepare_request(
     request: &mut crate::agent_task::AgentTaskRequest,
     context: &crate::agent_task_schedule::AgentTaskExecutionContext,
 ) -> Result<Option<(CookFeedbackStore, String, Vec<CookFeedback>)>> {
+    if let Some(handoff) = request.metadata.get(HANDOFF_METADATA_KEY) {
+        let pending: Vec<CookFeedback> = serde_json::from_value(handoff.clone())
+            .map_err(|error| Error::validation_invalid_json(error, None, None))?;
+        project(request, &pending);
+        return Ok(None);
+    }
     let (Some(lifecycle), Some(run_id)) = (&context.lifecycle_store, &context.run_id) else {
         return Ok(None);
     };
@@ -454,11 +473,32 @@ pub(crate) fn prepare_request(
         return Ok(None);
     };
     let store = CookFeedbackStore::new(lifecycle.data_root());
-    let pending = store
-        .list(cook_id)?
-        .into_iter()
-        .filter(|item| item.state == FeedbackState::Pending)
-        .collect::<Vec<_>>();
+    let pending = store.pending(cook_id)?;
+    project(request, &pending);
+    Ok(Some((store, cook_id.to_string(), pending)))
+}
+
+/// Hand the Cook's pending feedback to a detached dispatcher in the plan's
+/// task metadata. The caller acknowledges the returned findings once the
+/// handoff is accepted; a rejected handoff leaves them pending.
+pub(crate) fn hand_off_for_detached_dispatch(
+    plan: &mut crate::agent_task_schedule::AgentTaskPlan,
+    lifecycle: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
+    cook_id: &str,
+) -> Result<(CookFeedbackStore, Vec<CookFeedback>)> {
+    let store = CookFeedbackStore::new(lifecycle.data_root());
+    let pending = store.pending(cook_id)?;
+    if !pending.is_empty() {
+        let handoff = serde_json::to_value(&pending)
+            .map_err(|error| Error::internal_json(error.to_string(), None))?;
+        for request in &mut plan.tasks {
+            request.metadata[HANDOFF_METADATA_KEY] = handoff.clone();
+        }
+    }
+    Ok((store, pending))
+}
+
+fn project(request: &mut crate::agent_task::AgentTaskRequest, pending: &[CookFeedback]) {
     crate::agent_task_prompt_template::merge_homeboy_facts(
         request,
         serde_json::json!({ "cook_feedback": pending }),
@@ -472,7 +512,6 @@ pub(crate) fn prepare_request(
             crate::agent_task_prompt_template::PromptPurpose::Feedback,
         );
     }
-    Ok(Some((store, cook_id.to_string(), pending)))
 }
 
 /// Whether the Cook has operator feedback no provider attempt has consumed.

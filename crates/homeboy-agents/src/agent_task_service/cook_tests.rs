@@ -3995,6 +3995,99 @@ fn run_concurrent_first_cooks_recipe_creator_fixture() -> String {
     creator_options.identity.initial_run_id
 }
 
+/// Detached dispatcher that accepts the attempt and keeps the plan it was
+/// handed, as the Lab receives it.
+#[derive(Debug)]
+struct PlanCapturingDetachedDispatcher {
+    plans: Arc<Mutex<Vec<AgentTaskPlan>>>,
+}
+
+impl AgentTaskCookAttemptDispatcher for PlanCapturingDetachedDispatcher {
+    fn durable_recipe(&self) -> Result<Value> {
+        Ok(serde_json::json!({ "kind": "test-plan-capturing-detached" }))
+    }
+
+    fn dispatch_attempt(
+        &self,
+        plan: AgentTaskPlan,
+        run_id: &str,
+        baseline: Option<&DerivedCookBaselineCapability>,
+    ) -> Result<()> {
+        self.plans.lock().expect("plans").push(plan.clone());
+        AcceptedDetachedAttemptDispatcher.dispatch_attempt(plan, run_id, baseline)
+    }
+}
+
+/// A detached engine (Lab) reads its own data root, which holds none of the
+/// Cook's operator feedback. The controller hands pending feedback over in the
+/// dispatched plan and acknowledges it once the handoff is accepted; the
+/// executing engine projects the handed-off findings for its provider.
+#[test]
+fn detached_dispatch_carries_pending_operator_feedback_to_the_executing_engine() {
+    use crate::agent_task_feedback::{CookFeedbackStore, FeedbackState};
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let cook_id = "cook-detached-feedback";
+        let plans = Arc::new(Mutex::new(Vec::new()));
+        let options = batch_cook_options(
+            cook_id,
+            Arc::new(PlanCapturingDetachedDispatcher {
+                plans: Arc::clone(&plans),
+            }),
+        );
+        let run_id = options.identity.initial_run_id.clone();
+        let feedback = CookFeedbackStore::new(test_lifecycle_store().data_root());
+        feedback
+            .submit(
+                cook_id,
+                "reviewed",
+                "operator",
+                "review",
+                "rebase onto main",
+                "k1",
+            )
+            .unwrap();
+
+        run_cook(CookContext {
+            side_effects: Some(CookSideEffects::new(|_, _, _, _| Ok(serde_json::json!({})))),
+            ..CookContext::new(options, Arc::new(UnusedExecutor))
+        })
+        .expect("the attempt is handed off");
+
+        let mut request = plans.lock().unwrap()[0].tasks[0].clone();
+        assert_eq!(
+            request.metadata["cook_feedback_handoff"][0]["text"],
+            "rebase onto main"
+        );
+        let consumed = feedback.list(cook_id).unwrap();
+        assert_eq!(consumed[0].state, FeedbackState::Consumed);
+        assert_eq!(
+            consumed[0].consumed_by_attempt_id.as_deref(),
+            Some(run_id.as_str())
+        );
+
+        let remote = homeboy_core::test_support::HermeticTestContext::new();
+        let context = crate::agent_task_schedule::AgentTaskExecutionContext {
+            plan_id: cook_id.to_string(),
+            run_id: Some(run_id),
+            attempt: 1,
+            cancellation: Default::default(),
+            lifecycle_store: Some(AgentTaskLifecycleStore::new(remote.path_roots())),
+            provider_capacity_key: None,
+            cook_attempt_scratch: None,
+        };
+        assert!(
+            crate::agent_task_feedback::prepare_request(&mut request, &context)
+                .unwrap()
+                .is_none(),
+            "the controller owns acknowledgment of handed-off feedback"
+        );
+        assert_eq!(
+            request.inputs["homeboy"]["cook_feedback"][0]["text"],
+            "rebase onto main"
+        );
+    });
+}
+
 /// with no operator template declared, every Cook
 /// projection together leaves the model-visible prompt exactly the operator's
 /// prompt; the facts travel as structured request data.

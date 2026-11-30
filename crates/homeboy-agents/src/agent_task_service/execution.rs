@@ -2751,6 +2751,16 @@ pub(super) fn cook_retry_plans_match(expected: &AgentTaskPlan, observed: &AgentT
     }
     for (expected_task, observed_task) in expected.tasks.iter().zip(&mut normalized.tasks) {
         normalize_dispatch_workspace_rebinding(expected_task, observed_task);
+        // Feedback handed to a detached engine is dispatch evidence, not work.
+        let handoff = crate::agent_task_feedback::HANDOFF_METADATA_KEY;
+        if expected_task.metadata.get(handoff).is_none() {
+            if let Some(metadata) = observed_task.metadata.as_object_mut() {
+                metadata.remove(handoff);
+                if metadata.is_empty() && expected_task.metadata.is_null() {
+                    observed_task.metadata = Value::Null;
+                }
+            }
+        }
         let expected_identity = expected_task.metadata.get("cook_workspace_identity");
         if observed_task.metadata.get("cook_workspace_identity") == expected_identity {
             continue;
