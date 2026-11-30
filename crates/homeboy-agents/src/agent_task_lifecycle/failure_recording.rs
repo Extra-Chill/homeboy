@@ -482,9 +482,14 @@ fn harvest_git_workspace_candidate(
     let Ok(base) = git_output(&root, &["rev-parse", "HEAD"]) else {
         return;
     };
-    outcome.candidate = crate::agent_task_scheduler::candidate_from_workspace(&root, &base, run_id)
-        .ok()
-        .flatten();
+    outcome.candidate = crate::agent_task_scheduler::candidate_from_workspace(
+        &root,
+        &base,
+        run_id,
+        task.workspace.candidate_commit.as_ref(),
+    )
+    .ok()
+    .flatten();
 }
 
 fn git_output(root: &Path, args: &[&str]) -> Result<String> {
@@ -1425,6 +1430,7 @@ fn synthetic_remote_dispatch_plan(
                         "runner_id": failure.identity.runner_id,
                         "remote_workspace": failure.remote_workspace,
                     }),
+                    candidate_commit: None,
                 },
                 component_contracts: Vec::new(),
                 policy: AgentTaskPolicy::default(),

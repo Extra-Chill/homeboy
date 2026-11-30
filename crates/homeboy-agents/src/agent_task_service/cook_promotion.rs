@@ -4685,7 +4685,7 @@ pub fn candidate_publication_title(
     if operator.is_none()
         && agent.is_none()
         && tracker.is_none()
-        && goal.and_then(super::cook::goal_headline).is_none()
+        && goal.and_then(crate::agent_task::goal_headline).is_none()
     {
         return Err(Error::validation_invalid_argument(
             "candidate",
@@ -4710,15 +4710,7 @@ fn tracker_publication_title(plan: &crate::agent_task_scheduler::AgentTaskPlan) 
         .tasks
         .iter()
         .find_map(|task| task.workspace.task_url.as_deref())?;
-    let output = std::process::Command::new("gh")
-        .args(["issue", "view", url, "--json", "title"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let value: Value = serde_json::from_slice(&output.stdout).ok()?;
-    value["title"].as_str().map(str::to_owned)
+    crate::agent_task::tracker_issue_title(url)
 }
 
 fn publication_framing(plan: &crate::agent_task_scheduler::AgentTaskPlan) -> String {
@@ -4726,7 +4718,7 @@ fn publication_framing(plan: &crate::agent_task_scheduler::AgentTaskPlan) -> Str
         .or_else(|| {
             plan.metadata["cook_goal"]
                 .as_str()
-                .and_then(super::cook::goal_headline)
+                .and_then(crate::agent_task::goal_headline)
                 .map(str::to_owned)
         })
         .unwrap_or_else(|| "Deliver candidate changes".to_string())
