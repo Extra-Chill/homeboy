@@ -10,7 +10,8 @@ use homeboy_control_plane_contract::{
 use serde_json::Value;
 
 use super::cook_delivery::gate_name;
-use super::{CookDelivery, CookDeliveryArtifacts};
+use super::CookDelivery;
+use crate::agent_task_gate::AgentTaskGateStatus;
 use crate::agent_task_lifecycle::{
     legal_actions, AgentTaskLifecycleStore, AgentTaskRunRecord, CookRunState,
 };
@@ -275,9 +276,12 @@ fn summary_gates(
     let Some(delivery) = delivery else {
         return Vec::new();
     };
-    let artifacts = CookDeliveryArtifacts::from_run_metadata(&record.metadata);
-    let raw_gates: Vec<&Value> = artifacts
-        .promotion
+    // Resolve an externalized report: the raw artifact is then only a
+    // payload reference with no gates in it.
+    let promotion = super::recorded_promotion_report(&record.metadata)
+        .ok()
+        .flatten();
+    let raw_gates: Vec<&Value> = promotion
         .as_ref()
         .and_then(|promotion| {
             promotion
@@ -307,6 +311,10 @@ fn summary_gates(
                     .and_then(|state| state.as_str().map(str::to_string))
                     .unwrap_or_else(|| "unknown".to_string()),
                 failing_tests: raw.map(|raw| failing_tests(raw)).unwrap_or_default(),
+                reason: gate
+                    .summary
+                    .clone()
+                    .filter(|_| gate.state != AgentTaskGateStatus::Succeeded),
                 bench_compare: raw.and_then(|raw| bench_compare(raw)),
                 name,
             }
