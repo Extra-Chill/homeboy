@@ -16719,13 +16719,10 @@ esac
                     .contains(&format!("homeboy agent-task cook --task-url {PR}")),
                 "{error:?}"
             );
-            assert!(super::super::super::is_review_rework_budget_spent(&error));
-            // `cook --task-url <PR>` asks the same decision and admits a new Cook.
+            // `cook --task-url <PR>` asks the same decision.
             let admission = super::super::super::published_feedback_admission(cook_id)
                 .expect_err("the shared decision refuses too");
-            assert!(super::super::super::is_review_rework_budget_spent(
-                &admission
-            ));
+            assert_eq!(admission.message, error.message);
             let feedback = crate::agent_task_feedback::CookFeedbackStore::from_current_data_root()
                 .unwrap()
                 .list(cook_id)

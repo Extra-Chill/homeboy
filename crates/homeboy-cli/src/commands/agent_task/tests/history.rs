@@ -120,126 +120,189 @@ fn history_and_status_find_a_detached_publication_beyond_the_first_storage_page(
     });
 }
 
+/// `cook --task-url <owned PR>` gives one answer per owner state: a new Cook
+/// once the owner can be succeeded, otherwise the one next step that works
+/// (#19475).
 #[test]
-fn cook_refuses_an_owned_pr_until_its_owner_can_be_succeeded() {
-    with_isolated_home(|home| {
-        // The owning Cook's PR is open on GitHub.
-        let bin = home.path().join("open-pr-gh-bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        homeboy_test_support::write_executable(
-            &bin.join("gh"),
-            "#!/bin/sh\ncase \"$*\" in 'pr view '*' --json state') echo '{\"state\":\"OPEN\"}' ;; *) exit 1 ;; esac\n",
-            0o755,
-        )
-        .unwrap();
-        let _gh = homeboy::core::test_support::EnvVarGuard::set(
-            "PATH",
-            format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
-        );
-        // `--attempts 1`, spent by the publishing attempt: a review rework
-        // still has its own budget, so the PR routes to cook-feedback.
-        homeboy::agents::agent_task_service::CookRecipeStore::from_current_data_root()
-            .unwrap()
-            .persist_recipe(&homeboy::agents::agent_task_service::AgentTaskCookRecipe {
-                schema: homeboy::agents::agent_task_service::COOK_RECIPE_SCHEMA.to_string(),
-                cook_id: "owning-cook".to_string(),
-                attempts: vec![
+fn cook_on_an_owned_pr_admits_or_names_the_one_next_step() {
+    // (owning Cook root state, review rework budget spent, expected refusal)
+    let cases: [(Option<RunExecutionState>, bool, Option<&[&str]>); 5] = [
+        (
+            Some(RunExecutionState::Running),
+            false,
+            Some(&["homeboy agent-task cook-feedback owning-cook --file feedback.md"]),
+        ),
+        (
+            None,
+            false,
+            Some(&["homeboy agent-task cook-feedback owning-cook --file feedback.md"]),
+        ),
+        (
+            Some(RunExecutionState::Running),
+            true,
+            Some(&[
+                "homeboy agent-task status owning-cook --watch",
+                "homeboy agent-task cook --task-url https://github.com/Extra-Chill/blocks-engine/pull/6023",
+            ]),
+        ),
+        (Some(RunExecutionState::Succeeded), false, None),
+        (Some(RunExecutionState::Succeeded), true, None),
+    ];
+    for (root, spent, refusal) in cases {
+        let case = format!("root={root:?} spent={spent}");
+        with_isolated_home(|home| {
+            let _gh = seed_owned_pr(home, root, spent);
+            let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment().unwrap();
+            let before = store.read_records().unwrap().len();
+            let task = format!("{PR_URL}#discussion");
+            for preview in [false, true] {
+                let mut argv = vec![
+                    "homeboy",
+                    "agent-task",
+                    "cook",
+                    "--task-url",
+                    &task,
+                    "--prompt",
+                    "Address the review",
+                ];
+                if preview {
+                    argv.push("--preview");
+                }
+                let Commands::AgentTask(args) = Cli::try_parse_from(argv).unwrap().command else {
+                    panic!("expected agent-task");
+                };
+                let result = crate::commands::agent_task::run(args);
+                match refusal {
+                    Some(expected) => {
+                        let error = result.expect_err(&case);
+                        for needle in expected {
+                            assert!(error.message.contains(needle), "{case}: {error:?}");
+                        }
+                        assert_eq!(store.read_records().unwrap().len(), before, "{case}");
+                    }
+                    // Admitted: a preview may still stop later, but never on
+                    // the PR's ownership.
+                    None if preview => {
+                        if let Err(error) = result {
+                            assert!(
+                                !error.message.contains("belongs to Cook"),
+                                "{case}: {error:?}"
+                            );
+                            assert!(
+                                !error.message.contains("attempt budget"),
+                                "{case}: {error:?}"
+                            );
+                        }
+                    }
+                    None => {}
+                }
+                if refusal.is_none() {
+                    break;
+                }
+            }
+        });
+    }
+}
+
+/// Seed Cook `owning-cook` (`--attempts 1`) whose attempt 1 published
+/// `PR_URL` and whose PR is open. `spent` adds a failed review rework that
+/// uses the post-publication budget; `root` is the Cook's own record state.
+fn seed_owned_pr(
+    home: &tempfile::TempDir,
+    root: Option<RunExecutionState>,
+    spent: bool,
+) -> homeboy::core::test_support::EnvVarGuard {
+    let bin = home.path().join("open-pr-gh-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    homeboy_test_support::write_executable(
+        &bin.join("gh"),
+        "#!/bin/sh\ncase \"$*\" in 'pr view '*' --json state') echo '{\"state\":\"OPEN\"}' ;; *) exit 1 ;; esac\n",
+        0o755,
+    )
+    .unwrap();
+    let gh = homeboy::core::test_support::EnvVarGuard::set(
+        "PATH",
+        format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+    );
+    let mut attempts = vec![("owning-attempt", 1)];
+    if spent {
+        attempts.push(("owning-rework", 2));
+    }
+    homeboy::agents::agent_task_service::CookRecipeStore::from_current_data_root()
+        .unwrap()
+        .persist_recipe(&homeboy::agents::agent_task_service::AgentTaskCookRecipe {
+            schema: homeboy::agents::agent_task_service::COOK_RECIPE_SCHEMA.to_string(),
+            cook_id: "owning-cook".to_string(),
+            attempts: attempts
+                .iter()
+                .map(|(run_id, attempt)| {
                     homeboy::agents::agent_task_service::AgentTaskCookRecipeAttempt {
-                        attempt: 1,
-                        run_id: "owning-attempt".to_string(),
+                        attempt: *attempt,
+                        run_id: run_id.to_string(),
                         plan: test_plan(),
                         lineage: None,
-                    },
-                ],
-                promotion_transport: json!({}),
-                gate_policy: json!({}),
-                retry_budget: json!({"max_attempts": 1}),
-                finalization: json!({}),
-                source_refs: Vec::new(),
-                runtime_generation: "test".to_string(),
-                sensitive_mappings: Vec::new(),
-                harvest_context:
-                    homeboy::agents::agent_task_scheduler::HarvestExecutionContext::from_current_process()
-                        .unwrap(),
-                defaulted_gate_runner: false,
-                preacceptance_fallback: None,
-            })
-            .unwrap();
-        persist_cook_run(
-            "owning-attempt",
-            "owning-cook",
-            ISSUE_URL,
-            "2026-11-18T00:00:00Z",
-            RunExecutionState::Succeeded,
-            json!({}),
-            Some("aaa111"),
-        );
-        let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment().unwrap();
-        store
-            .record_cook_attempt("owning-cook", 1, "owning-attempt")
-            .unwrap();
-        agent_task_lifecycle::record_cook_finalization_in_store(
-            &store,
-            "owning-attempt",
-            json!({"status": "review_ready", "pr_url": PR_URL}),
-        )
+                    }
+                })
+                .collect(),
+            promotion_transport: json!({}),
+            gate_policy: json!({}),
+            retry_budget: json!({"max_attempts": 1}),
+            finalization: json!({}),
+            source_refs: Vec::new(),
+            runtime_generation: "test".to_string(),
+            sensitive_mappings: Vec::new(),
+            harvest_context:
+                homeboy::agents::agent_task_scheduler::HarvestExecutionContext::from_current_process()
+                    .unwrap(),
+            defaulted_gate_runner: false,
+            preacceptance_fallback: None,
+        })
         .unwrap();
-        let before = store.read_records().unwrap().len();
-        let task = format!("{PR_URL}#discussion");
-        for preview in [false, true] {
-            let mut argv = vec![
-                "homeboy",
-                "agent-task",
-                "cook",
-                "--task-url",
-                &task,
-                "--prompt",
-                "Address the review",
-            ];
-            if preview {
-                argv.push("--preview");
-            }
-            let Commands::AgentTask(args) = Cli::try_parse_from(argv).unwrap().command else {
-                panic!("expected agent-task");
-            };
-            let error = crate::commands::agent_task::run(args).unwrap_err();
-            assert!(
-                error
-                    .message
-                    .contains("homeboy agent-task cook-feedback owning-cook --file feedback.md"),
-                "{error:?}"
-            );
-        }
-        assert_eq!(store.read_records().unwrap().len(), before);
-
-        // Once the owning Cook is durably terminal with no live driver, a new
-        // Cook succeeds it on the PR (a workflow item keeps its own Cook).
+    persist_cook_run(
+        "owning-attempt",
+        "owning-cook",
+        ISSUE_URL,
+        "2026-11-18T00:00:00Z",
+        RunExecutionState::Succeeded,
+        json!({}),
+        Some("aaa111"),
+    );
+    let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment().unwrap();
+    store
+        .record_cook_attempt("owning-cook", 1, "owning-attempt")
+        .unwrap();
+    agent_task_lifecycle::record_cook_finalization_in_store(
+        &store,
+        "owning-attempt",
+        json!({"status": "review_ready", "pr_url": PR_URL}),
+    )
+    .unwrap();
+    if spent {
         persist_cook_run(
+            "owning-rework",
             "owning-cook",
-            "owning-cook",
-            ISSUE_URL,
-            "2026-11-18T00:00:00Z",
-            RunExecutionState::Succeeded,
+            PR_URL,
+            "2026-11-18T02:00:00Z",
+            RunExecutionState::Failed,
             json!({}),
             None,
         );
-        let argv = [
-            "homeboy",
-            "agent-task",
-            "cook",
-            "--task-url",
-            &task,
-            "--prompt",
-            "Address the review",
-            "--preview",
-        ];
-        let Commands::AgentTask(args) = Cli::try_parse_from(argv).unwrap().command else {
-            panic!("expected agent-task");
-        };
-        if let Err(error) = crate::commands::agent_task::run(args) {
-            assert!(!error.message.contains("belongs to Cook"), "{error:?}");
-        }
-    });
+        store
+            .record_cook_attempt("owning-cook", 2, "owning-rework")
+            .unwrap();
+    }
+    if let Some(state) = root {
+        persist_cook_run(
+            "owning-cook",
+            "owning-cook",
+            ISSUE_URL,
+            "2026-11-18T00:00:00Z",
+            state,
+            json!({}),
+            None,
+        );
+    }
+    gh
 }
 
 #[test]

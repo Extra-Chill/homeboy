@@ -1365,14 +1365,37 @@ pub fn published_feedback_admission(id: &str) -> Result<()> {
     published_feedback_decision(&store, &recipe, true).map(|_| ())
 }
 
-const REVIEW_REWORK_BUDGET_SPENT: &str = "cook_feedback.review_rework_budget";
-
-/// Whether `error` is the admission decision's refusal because the owning
-/// Cook's review rework has spent its attempt budget, so a new Cook may adopt
-/// the PR. Any other refusal (closed PR, GitHub unreachable) is not a handoff.
-pub fn is_review_rework_budget_spent(error: &Error) -> bool {
-    error.details["field"] == REVIEW_REWORK_BUDGET_SPENT
+/// The one admission decision for `agent-task cook --task-url <PR>` when a
+/// Cook already published that PR.
+///
+/// A new Cook is admitted when the task is not a PR, nobody published it, or
+/// the owning Cook can be succeeded (terminal, no live driver): it takes over
+/// the destination and publishes to the PR. While the owner is live the
+/// rework belongs to it, so the refusal is whatever [`published_feedback_admission`]
+/// says: the `cook-feedback` command when it can take the rework, otherwise
+/// its own refusal (spent budget, closed PR, GitHub unreachable).
+pub fn owned_pr_rework_admission(task_url: &str) -> Result<()> {
+    if !super::is_github_pull_request_url(task_url) {
+        return Ok(());
+    }
+    let Some(cook_id) = super::resolve_published_cook_id(task_url)? else {
+        return Ok(());
+    };
+    if crate::agent_task_promotion::cook_can_be_succeeded(&cook_id) {
+        return Ok(());
+    }
+    published_feedback_admission(&cook_id)?;
+    let cook = homeboy_core::error::posix_quote_arg(&cook_id);
+    let command = format!("homeboy agent-task cook-feedback {cook} --file feedback.md");
+    Err(Error::validation_invalid_argument(
+        "task-url",
+        format!("This PR belongs to Cook {cook_id}. Save your rework instructions to feedback.md, then continue the owning Cook with `{command}`."),
+        Some(task_url.to_string()),
+        Some(vec![command]),
+    ))
 }
+
+const REVIEW_REWORK_BUDGET_SPENT: &str = "cook_feedback.review_rework_budget";
 
 /// The candidate review feedback binds to by default: the head the Cook's
 /// latest publication pushed to its PR, never a superseded attempt's
@@ -1425,13 +1448,30 @@ fn published_feedback_decision(
             "homeboy agent-task cook --task-url {}",
             homeboy_core::error::posix_quote_arg(url)
         );
+        // A new Cook can take the PR over only once this one can be
+        // succeeded; until then, name the wait before the command.
+        if crate::agent_task_promotion::cook_can_be_succeeded(&recipe.cook_id) {
+            return Err(Error::validation_invalid_argument(
+                REVIEW_REWORK_BUDGET_SPENT,
+                format!(
+                    "The review rework of {url} has used its attempt budget. Rework the PR with a new Cook on its existing head branch: `{command}`."
+                ),
+                Some(recipe.cook_id.clone()),
+                Some(vec![command]),
+            ));
+        }
+        let watch = format!(
+            "homeboy agent-task status {} --watch",
+            homeboy_core::error::posix_quote_arg(&recipe.cook_id)
+        );
         return Err(Error::validation_invalid_argument(
             REVIEW_REWORK_BUDGET_SPENT,
             format!(
-                "The review rework of {url} has used its attempt budget. Rework the PR with a new Cook on its existing head branch: `{command}`."
+                "The review rework of {url} has used its attempt budget, and Cook {} has not finished. Wait for it with `{watch}`, then rework the PR with a new Cook on its existing head branch: `{command}`.",
+                recipe.cook_id
             ),
             Some(recipe.cook_id.clone()),
-            Some(vec![command]),
+            Some(vec![watch, command]),
         ));
     }
     if live_probes {
