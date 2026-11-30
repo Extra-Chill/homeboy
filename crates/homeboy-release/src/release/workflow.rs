@@ -233,7 +233,7 @@ fn run_command_with_workspace_inner(
                 },
             )?;
             super::preflight_identity::revalidate(&component, &readiness.source)?;
-            super::executor::package_preflight::run_package_preflight(&component.local_path)?;
+            super::executor::package_preflight::run_package_preflight(&component)?;
         }
         return run_recover(roots, &input, recovery_owner_run_ref).map(
             |(result, workspace, exit_code)| {

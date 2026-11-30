@@ -320,6 +320,7 @@ fn agent_task_failure_classifications() -> Vec<String> {
         AgentTaskFailureClassification::Transient,
         AgentTaskFailureClassification::Timeout,
         AgentTaskFailureClassification::ProviderTimeoutNoProgress,
+        AgentTaskFailureClassification::ProviderTimeoutToolCallInFlight,
         AgentTaskFailureClassification::ProviderRequestRejected,
         AgentTaskFailureClassification::Stalled,
         AgentTaskFailureClassification::RateLimited,

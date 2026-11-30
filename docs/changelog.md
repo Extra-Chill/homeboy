@@ -4,6 +4,18 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.509.1] - 2026-11-29
+
+### Changed
+- drop duplicate fuzz result envelope and source fuzz schema IDs from core contract export
+
+### Fixed
+- attribute lifecycle lock contention and keep retries typed
+- prefer verified release assets for version-pinned deploys
+- preaccept Lab before provisioning a worktree
+- bind rig offload to the selected installed source
+- distinguish successful commands from passed tests
+
 ## [0.509.0] - 2026-11-29
 
 ### Added

@@ -72,6 +72,7 @@ fn detached_handoff_authority_table() {
         (Running, Some(&reserved), true, Complete("a1"), true),
         (Running, Some(&reserved), true, Fail("gone"), true),
         (Cancelled, Some(&supervised), true, Expire("lapsed"), false),
+        (Running, Some(&materialized), true, Reserve("a2"), true),
         (Succeeded, Some(&materialized), false, Reserve("a2"), true),
         (Succeeded, Some(&materialized), false, Complete("a1"), false),
         (Failed, Some(&failed), false, Claim("l2"), true),

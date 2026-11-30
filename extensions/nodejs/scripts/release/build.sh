@@ -18,6 +18,22 @@ fi
 source "$(dirname "${BASH_SOURCE[0]}")/../lib/project-scripts.sh"
 homeboy_project_ensure_workspace_dependencies
 
+# Resolve declared local_workspace_dependencies (build, pack, install) exactly as
+# `homeboy build` does, so checkout-external `file:` deps that release preflight
+# accepted are actually installed before packaging. Release payloads carry the
+# component's extension settings under `.config`. No-op when nothing is declared.
+RELEASE_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+EXTENSIONS_COLLECTION_DIR="$(cd "${RELEASE_SCRIPT_DIR}/../../.." && pwd)"
+# shellcheck source=../../../scripts/lib/local-workspace-install.sh
+source "${EXTENSIONS_COLLECTION_DIR}/scripts/lib/local-workspace-install.sh"
+LOCAL_WORKSPACE_SETTINGS_JSON=$(printf '%s' "${HOMEBOY_SETTINGS_JSON:-}" | jq -c 'try (.config // {} | if type == "object" then . else {} end) catch {}' 2>/dev/null || true)
+[[ -n "${LOCAL_WORKSPACE_SETTINGS_JSON}" ]] || LOCAL_WORKSPACE_SETTINGS_JSON='{}'
+if ! HOMEBOY_SETTINGS_JSON="${LOCAL_WORKSPACE_SETTINGS_JSON}" \
+  homeboy_apply_local_workspace_install "$(pwd)" "${EXTENSIONS_COLLECTION_DIR}" >&2; then
+  echo "A declared local_workspace_dependencies override failed to build/pack/install" >&2
+  exit 1
+fi
+
 PACKAGE_NAME=$(node -e "console.log(require('./package.json').name || '')" 2>/dev/null)
 PACKAGE_VERSION=$(node -e "console.log(require('./package.json').version || '')" 2>/dev/null)
 RELEASE_PACKAGE_SCRIPT=""

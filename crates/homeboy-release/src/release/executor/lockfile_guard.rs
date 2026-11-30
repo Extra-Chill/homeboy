@@ -23,7 +23,9 @@
 
 use std::path::{Component as PathComponent, Path, PathBuf};
 
+use homeboy_core::component::Component;
 use homeboy_core::error::{Error, Result};
+use homeboy_core::extension::resolve::extract_component_extension_settings;
 use homeboy_core::git;
 
 /// Manifest / lockfile pairing for a single package ecosystem. The first
@@ -83,11 +85,87 @@ pub(crate) fn guard_committed_lockfiles(component_root: &Path) -> Result<()> {
     Err(missing_lockfile_error(&offenders))
 }
 
+/// Extension setting naming checkout-external workspace packages the component
+/// build/release package step resolves itself (build, pack, install) instead
+/// of relying on a raw `file:` link.
+const LOCAL_WORKSPACE_DEPENDENCIES_SETTING: &str = "local_workspace_dependencies";
+
+/// A `local_workspace_dependencies` declaration resolved to the absolute path
+/// the extension build helper packs (`path`, joined with `package_dir` when set).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeclaredLocalWorkspaceDependency {
+    name: String,
+    path: PathBuf,
+}
+
+/// Collect `extensions.<ext>.settings.local_workspace_dependencies` entries for
+/// the component. Paths are relative to the component root, matching how the
+/// shared `local-workspace-deps.sh` helper resolves them for the consumer.
+/// Malformed entries are ignored here; the extension helper reports them when
+/// packaging runs, and an ignored entry simply does not allow anything.
+pub(crate) fn declared_local_workspace_dependencies(
+    component: &Component,
+) -> Vec<DeclaredLocalWorkspaceDependency> {
+    let component_root = Path::new(&component.local_path);
+    let mut extension_ids: Vec<&String> = component
+        .extensions
+        .as_ref()
+        .map(|extensions| extensions.keys().collect())
+        .unwrap_or_default();
+    extension_ids.sort();
+
+    let mut declared = Vec::new();
+    for extension_id in extension_ids {
+        let settings = extract_component_extension_settings(component, extension_id);
+        let Some(entries) = settings
+            .iter()
+            .find(|(key, _)| key == LOCAL_WORKSPACE_DEPENDENCIES_SETTING)
+            .and_then(|(_, value)| value.as_array())
+        else {
+            continue;
+        };
+        for entry in entries {
+            let field = |key: &str| {
+                entry
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+            };
+            let (Some(name), Some(path)) = (field("name"), field("path")) else {
+                continue;
+            };
+            let mut resolved = resolve_file_dependency_path(component_root, path);
+            if let Some(package_dir) = field("package_dir") {
+                resolved = normalize_path(&resolved.join(package_dir));
+            }
+            declared.push(DeclaredLocalWorkspaceDependency {
+                name: name.to_string(),
+                path: resolved,
+            });
+        }
+    }
+    declared
+}
+
 /// Inspect npm-family manifests for `file:` dependencies that cannot be
 /// reproduced from the component checkout used by release packaging.
-pub(crate) fn guard_local_file_dependencies(component_root: &Path) -> Result<()> {
+///
+/// A checkout-external `file:` dependency is allowed only when `declared`
+/// contains an entry with the same package name whose path resolves to the same
+/// target: release packaging resolves those through the extension's
+/// `local_workspace_dependencies` build/pack/install step, like build does.
+pub(crate) fn guard_local_file_dependencies(
+    component_root: &Path,
+    declared: &[DeclaredLocalWorkspaceDependency],
+) -> Result<()> {
     let mut offenders = Vec::new();
-    collect_local_file_dependency_offenders(component_root, component_root, &mut offenders);
+    collect_local_file_dependency_offenders(
+        component_root,
+        component_root,
+        declared,
+        &mut offenders,
+    );
 
     if offenders.is_empty() {
         return Ok(());
@@ -145,6 +223,7 @@ fn collect_unlocked_manifests(
 fn collect_local_file_dependency_offenders(
     component_root: &Path,
     dir: &Path,
+    declared: &[DeclaredLocalWorkspaceDependency],
     offenders: &mut Vec<LocalFileDependency>,
 ) {
     let entries = match std::fs::read_dir(dir) {
@@ -165,7 +244,7 @@ fn collect_local_file_dependency_offenders(
             if SKIP_DIRS.contains(&name.as_ref()) {
                 continue;
             }
-            collect_local_file_dependency_offenders(component_root, &path, offenders);
+            collect_local_file_dependency_offenders(component_root, &path, declared, offenders);
             continue;
         }
 
@@ -173,7 +252,11 @@ fn collect_local_file_dependency_offenders(
             continue;
         }
 
-        offenders.extend(local_file_dependency_offenders(component_root, &path));
+        offenders.extend(local_file_dependency_offenders(
+            component_root,
+            &path,
+            declared,
+        ));
     }
 }
 
@@ -195,6 +278,7 @@ enum LocalFileDependencyProblem {
 fn local_file_dependency_offenders(
     component_root: &Path,
     manifest_path: &Path,
+    declared: &[DeclaredLocalWorkspaceDependency],
 ) -> Vec<LocalFileDependency> {
     let contents = match std::fs::read_to_string(manifest_path) {
         Ok(contents) => contents,
@@ -229,7 +313,9 @@ fn local_file_dependency_offenders(
             let resolved = resolve_file_dependency_path(manifest_dir, local_path);
             let problem = if !resolved.exists() {
                 Some(LocalFileDependencyProblem::Missing)
-            } else if !path_is_inside(component_root, &resolved) {
+            } else if !path_is_inside(component_root, &resolved)
+                && !is_declared_local_workspace_dependency(declared, package, &resolved)
+            {
                 Some(LocalFileDependencyProblem::OutsideCheckout)
             } else {
                 None
@@ -274,6 +360,22 @@ fn normalize_path(path: &Path) -> PathBuf {
         }
     }
     normalized
+}
+
+fn is_declared_local_workspace_dependency(
+    declared: &[DeclaredLocalWorkspaceDependency],
+    package: &str,
+    resolved: &Path,
+) -> bool {
+    declared
+        .iter()
+        .any(|entry| entry.name == package && same_path(&entry.path, resolved))
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    let a = std::fs::canonicalize(a).unwrap_or_else(|_| normalize_path(a));
+    let b = std::fs::canonicalize(b).unwrap_or_else(|_| normalize_path(b));
+    a == b
 }
 
 fn path_is_inside(root: &Path, path: &Path) -> bool {
@@ -461,7 +563,7 @@ fn local_file_dependency_error(offenders: &[LocalFileDependency]) -> Error {
 
     let hints = vec![
         "Use a published package version for releaseable dependencies.".to_string(),
-        "If this is an intentional workspace release, configure the dependency through the workspace release path instead of a checkout-external file: path.".to_string(),
+        "If this is an intentional workspace dependency, declare it in extensions.<extension>.settings.local_workspace_dependencies as {\"name\", \"path\"} with the same package name and a path (relative to the component root) that resolves to the same target.".to_string(),
     ];
 
     // Surface the remediation guidance in the message body too (not just hints)
@@ -619,7 +721,7 @@ mod tests {
             "package.json",
             r#"{ "dependencies": { "@org/ui": "file:./packages/ui" } }"#,
         );
-        guard_local_file_dependencies(&root).expect("in-checkout file dep is reproducible");
+        guard_local_file_dependencies(&root, &[]).expect("in-checkout file dep is reproducible");
 
         write(
             &root,
@@ -627,7 +729,7 @@ mod tests {
             r#"{ "dependencies": { "@org/ui": "file:../missing-ui" } }"#,
         );
         let err =
-            guard_local_file_dependencies(&root).expect_err("missing file dep blocks release");
+            guard_local_file_dependencies(&root, &[]).expect_err("missing file dep blocks release");
         assert!(err.message.contains("@org/ui@file:../missing-ui"));
         assert!(err.message.contains("missing target"));
 
@@ -636,13 +738,140 @@ mod tests {
             "package.json",
             r#"{ "dependencies": { "@automattic/agenttic-ui": "file:../agenttic/packages/agenttic-ui" } }"#,
         );
-        let err = guard_local_file_dependencies(&root)
+        let err = guard_local_file_dependencies(&root, &[])
             .expect_err("checkout-external file dep blocks release");
         assert!(err
             .message
             .contains("@automattic/agenttic-ui@file:../agenttic/packages/agenttic-ui"));
         assert!(err.message.contains("outside component checkout"));
         assert!(err.message.contains("published package version"));
+    }
+
+    fn component_declaring(root: &Path, entries: serde_json::Value) -> Component {
+        use homeboy_core::component::ScopedExtensionConfig;
+        Component {
+            id: "events".to_string(),
+            local_path: root.to_string_lossy().to_string(),
+            extensions: Some(std::collections::HashMap::from([(
+                "wordpress".to_string(),
+                ScopedExtensionConfig {
+                    version: None,
+                    settings: std::collections::HashMap::from([(
+                        LOCAL_WORKSPACE_DEPENDENCIES_SETTING.to_string(),
+                        entries,
+                    )]),
+                },
+            )])),
+            ..Component::default()
+        }
+    }
+
+    fn guard_declared(root: &Path, entries: serde_json::Value) -> Result<()> {
+        let declared = declared_local_workspace_dependencies(&component_declaring(root, entries));
+        guard_local_file_dependencies(root, &declared)
+    }
+
+    /// Monorepo shape from homeboy#19582: `plugins/events` depends on
+    /// `file:../../packages/{tokens,components}` outside the component checkout.
+    fn monorepo_component(temp: &Path) -> PathBuf {
+        let root = temp.join("plugins/events");
+        std::fs::create_dir_all(&root).expect("component dir");
+        std::fs::create_dir_all(temp.join("packages/tokens")).expect("tokens dir");
+        std::fs::create_dir_all(temp.join("packages/components")).expect("components dir");
+        write(
+            &root,
+            "package.json",
+            r#"{ "dependencies": {
+                "@extrachill/tokens": "file:../../packages/tokens",
+                "@extrachill/components": "file:../../packages/components"
+            } }"#,
+        );
+        root
+    }
+
+    #[test]
+    fn local_file_dependency_guard_allows_declared_local_workspace_dependencies() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = monorepo_component(temp.path());
+
+        guard_declared(
+            &root,
+            serde_json::json!([
+                { "name": "@extrachill/tokens", "path": "../../packages/tokens" },
+                { "name": "@extrachill/components", "path": "../../packages/components/" }
+            ]),
+        )
+        .expect("declared name + matching path is resolved by release packaging");
+
+        // `path` + `package_dir` resolves to the same packed target.
+        guard_declared(
+            &root,
+            serde_json::json!([
+                { "name": "@extrachill/tokens", "path": "../..", "package_dir": "packages/tokens" },
+                { "name": "@extrachill/components", "path": "../../packages/components" }
+            ]),
+        )
+        .expect("path joined with package_dir matches the file: target");
+    }
+
+    #[test]
+    fn local_file_dependency_guard_blocks_undeclared_local_workspace_dependencies() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = monorepo_component(temp.path());
+
+        let err = guard_declared(
+            &root,
+            serde_json::json!([
+                { "name": "@extrachill/tokens", "path": "../../packages/tokens" }
+            ]),
+        )
+        .expect_err("undeclared checkout-external file dep blocks release");
+        assert!(err
+            .message
+            .contains("@extrachill/components@file:../../packages/components"));
+        assert!(err.message.contains("outside component checkout"));
+        assert!(!err.message.contains("@extrachill/tokens@"));
+        assert!(err.message.contains("local_workspace_dependencies"));
+    }
+
+    #[test]
+    fn local_file_dependency_guard_blocks_declared_name_with_mismatched_path() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = monorepo_component(temp.path());
+
+        let err = guard_declared(
+            &root,
+            serde_json::json!([
+                { "name": "@extrachill/tokens", "path": "../../packages/components" },
+                { "name": "@extrachill/components", "path": "../../packages/components" }
+            ]),
+        )
+        .expect_err("declared name with a different target blocks release");
+        assert!(err
+            .message
+            .contains("@extrachill/tokens@file:../../packages/tokens"));
+        assert!(err.message.contains("outside component checkout"));
+        assert!(!err.message.contains("@extrachill/components@"));
+    }
+
+    #[test]
+    fn local_file_dependency_guard_blocks_declared_missing_target() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = monorepo_component(temp.path());
+        std::fs::remove_dir_all(temp.path().join("packages/tokens")).expect("remove tokens");
+
+        let err = guard_declared(
+            &root,
+            serde_json::json!([
+                { "name": "@extrachill/tokens", "path": "../../packages/tokens" },
+                { "name": "@extrachill/components", "path": "../../packages/components" }
+            ]),
+        )
+        .expect_err("declared but missing target still blocks release");
+        assert!(err
+            .message
+            .contains("@extrachill/tokens@file:../../packages/tokens"));
+        assert!(err.message.contains("missing target"));
     }
 
     #[test]

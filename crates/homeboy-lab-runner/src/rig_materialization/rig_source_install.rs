@@ -205,6 +205,7 @@ fn selection_error(rig_id: &str, metadata: &RigSourceMetadata, reason: &str) -> 
 }
 
 pub(super) fn installed_rig_path_from_stdout(
+    runner_id: &str,
     stdout: &str,
     rig_id: &str,
     expected_spec: Option<&str>,
@@ -223,6 +224,25 @@ pub(super) fn installed_rig_path_from_stdout(
         .and_then(|installed| installed["path"].as_str())
         .filter(|path| !path.trim().is_empty());
     if let Some(expected) = expected_spec {
+        // Runners older than the spec-digest receipt report the install
+        // without `spec_sha256`; that is a runner version gap, not a mismatch.
+        if let Some(receipt) = receipt.filter(|_| path.is_some()) {
+            if receipt
+                .get("spec_sha256")
+                .is_none_or(|value| value.is_null())
+            {
+                return Err(Error::runner_capability_missing(
+                    runner_id,
+                    format!("verify installed spec for rig `{rig_id}`"),
+                    vec!["rig_install_spec_sha256".to_string()],
+                    Vec::new(),
+                )
+                .with_hint(format!(
+                    "Upgrade the runner's Homeboy so `rig install` reports `spec_sha256`: homeboy runner refresh-homeboy {}",
+                    shell_arg(runner_id)
+                )));
+            }
+        }
         if path.is_none()
             || receipt.and_then(|installed| installed["spec_sha256"].as_str()) != Some(expected)
         {

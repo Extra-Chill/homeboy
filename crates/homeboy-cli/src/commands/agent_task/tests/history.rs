@@ -284,3 +284,86 @@ fn history_returns_issue_cook_and_pr_task_rework_newest_first_with_outcomes() {
         assert_eq!(body["resource"]["entries"], page["entries"]);
     });
 }
+
+fn cook_args(extra: &[&str]) -> crate::commands::agent_task::AgentTaskCookArgs {
+    let argv = ["homeboy", "agent-task", "cook", "--task-url", ISSUE_URL]
+        .into_iter()
+        .chain(extra.iter().copied());
+    let Commands::AgentTask(args) = Cli::try_parse_from(argv).unwrap().command else {
+        panic!("expected agent-task");
+    };
+    match args.command {
+        crate::commands::agent_task::AgentTaskCommand::Cook(cook) => *cook,
+        _ => panic!("expected cook"),
+    }
+}
+
+/// A second Cook for a task URL with a Cook in flight is refused and names
+/// that Cook; the override flag, a workflow step and the Cook itself pass
+/// (#19372).
+#[test]
+fn cook_refuses_a_second_cook_while_one_is_in_flight_for_the_task_url() {
+    with_isolated_home(|_| {
+        persist_cook_run(
+            "inflight-cook",
+            "inflight-cook",
+            ISSUE_URL,
+            "2026-11-18T00:00:00Z",
+            RunExecutionState::Queued,
+            json!({}),
+            None,
+        );
+        let refuse = crate::commands::agent_task::run_execution::refuse_concurrent_task_cook;
+        let error = refuse(&cook_args(&[])).unwrap_err();
+        let detail = &error.details["concurrent_task_cook"];
+        assert_eq!(detail["cook_id"], "inflight-cook", "{error:?}");
+        assert_eq!(detail["phase"], "queued", "{error:?}");
+        assert_eq!(
+            detail["status_command"],
+            "homeboy agent-task status inflight-cook"
+        );
+        assert_eq!(
+            detail["cancel_command"],
+            "homeboy agent-task cancel inflight-cook"
+        );
+        assert!(error.message.contains("--allow-concurrent-task"));
+        // A trailing slash or fragment names the same task.
+        let alias = format!("{ISSUE_URL}/#top");
+        assert!(
+            homeboy::agents::agent_task_service::refuse_concurrent_task_cook(&alias, None).is_err()
+        );
+
+        refuse(&cook_args(&["--allow-concurrent-task"])).expect("override admits");
+        refuse(&cook_args(&["--workflow-instance", "workflow-1"])).expect("workflow step admits");
+        refuse(&cook_args(&["--run-id", "inflight-cook"])).expect("own Cook re-enters");
+        homeboy::agents::agent_task_service::refuse_concurrent_task_cook(
+            "https://github.com/Extra-Chill/blocks-engine/issues/6001",
+            None,
+        )
+        .expect("another task admits");
+    });
+}
+
+#[test]
+fn cook_admits_a_fresh_cook_when_the_prior_task_cook_is_terminal() {
+    with_isolated_home(|_| {
+        for (run, state) in [
+            ("succeeded-cook", RunExecutionState::Succeeded),
+            ("failed-cook", RunExecutionState::Failed),
+            ("cancelled-cook", RunExecutionState::Cancelled),
+            ("recoverable-cook", RunExecutionState::CandidateRecoverable),
+        ] {
+            persist_cook_run(
+                run,
+                run,
+                ISSUE_URL,
+                "2026-11-18T00:00:00Z",
+                state,
+                json!({}),
+                None,
+            );
+        }
+        crate::commands::agent_task::run_execution::refuse_concurrent_task_cook(&cook_args(&[]))
+            .expect("terminal Cooks do not block");
+    });
+}

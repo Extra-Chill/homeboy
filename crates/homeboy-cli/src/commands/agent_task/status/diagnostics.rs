@@ -292,7 +292,11 @@ pub(super) fn diagnostic_priority(item: &CollectedDiagnostic) -> (u8, u8, u8) {
     let class = item.class.to_ascii_lowercase();
     let text = format!("{} {}", item.class, item.message).to_ascii_lowercase();
     // Typed build skew explains every downstream continuation failure.
-    let priority = if recorded_verdict || class == RUNNER_VERSION_SKEW_CLASS {
+    let priority = if (item.source == "diagnostics"
+        && class == "agent_task.provider_tool_call_in_flight")
+        || recorded_verdict
+        || class == RUNNER_VERSION_SKEW_CLASS
+    {
         0
     } else if item.source == "hydrated_process_stream" && class == "provider.process_stream" {
         // An unparsed stream tail is whatever the provider printed last,
@@ -867,6 +871,43 @@ pub(super) fn attach_lab_admission_wait(
             );
             value["next_commands"] = json!([command]);
         }
+    }
+}
+
+/// What a non-terminal Cook is doing before its provider starts (#19554):
+/// readiness probes, baseline gate admission (or another Cook's base-gate
+/// lock), Lab source materialization, or any other controller startup phase.
+/// A more specific wait already attached (Lab admission, local pressure,
+/// operator) keeps its `waiting_for`; the structured `wait` is still shown.
+pub(super) fn attach_pre_provider_wait(value: &mut Value, record: &AgentTaskRunRecord) {
+    let Some(wait) = agent_task_service::cook_pre_provider_wait(record) else {
+        return;
+    };
+    if value["waiting_for"].is_null() {
+        value["waiting_for"] = wait["waiting_for"].clone();
+    }
+    value["wait"] = json!({
+        "phase": wait["phase"],
+        "since": wait["since"],
+        "elapsed_ms": wait["elapsed_ms"],
+        "detail": wait["detail"],
+    });
+    for key in ["runner_id", "command", "holder", "gate_index", "gate_count"] {
+        if let Some(field) = wait.get(key).filter(|field| !field.is_null()) {
+            value["wait"][key] = field.clone();
+        }
+    }
+    value["wait"]["waiting_for"] = wait["waiting_for"].clone();
+}
+
+/// The bound runner job's latest heartbeat (#19554). A Lab-dispatched record
+/// keeps its last controller phase; the runner heartbeat shows it is alive.
+pub(super) fn attach_runner_heartbeat(value: &mut Value, record: &AgentTaskRunRecord) {
+    let Ok(store) = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment() else {
+        return;
+    };
+    if let Some(heartbeat) = agent_task_service::cook_runner_heartbeat_in_store(&store, record) {
+        value["runner_heartbeat"] = heartbeat;
     }
 }
 

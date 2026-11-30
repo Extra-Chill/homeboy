@@ -348,9 +348,18 @@ The same submission also states the resolved wall-clock budget of one provider
 execution, e.g.
 `cook: provider timeout: 1200s per provider execution (override with --timeout-ms)`.
 It defaults to 1200000 ms (20 min) and is overridden per run with `--timeout-ms`.
-A provider still running at that deadline is cancelled and the attempt is
-classified `timeout`, so a task has to be sized against this number rather than
-discovered to exceed it.
+A provider still running at its deadline is cancelled. When the Pi session
+records an outstanding tool call, a timeout without a recoverable candidate
+reports `provider_timeout_tool_call_in_flight` with the command excerpt and
+elapsed time. Long tool calls remain subject to the existing attempt budget;
+there is no new per-tool deadline.
+
+Cook's Pi process gets private `HOME` and `TMPDIR` directories under its
+controller scratch allocation. Pi, Git, GitHub CLI, and Rust tooling get
+explicit configuration paths rather than relying on the original home. This
+keeps searches rooted at `~/` out of shared workspaces but does not sandbox
+absolute paths. Executor stdout and stderr log captures keep their most recent
+16 KiB.
 
 ### Command Policy
 
@@ -530,6 +539,17 @@ submission with the same key admits nothing and returns that Cook's `cook_id`,
 `latest_run_id` and status. Once the Cook is terminal, the key is free again.
 The check and claim run under one durable per-key lock held through admission,
 so concurrent submitters admit exactly one Cook.
+
+#### One In-Flight Cook Per Task URL
+
+`cook --task-url <url>` refuses to admit a second Cook while another Cook for
+the same task URL is in flight. The validation error's
+`details.concurrent_task_cook` names that Cook's `cook_id`, `run_id`, `status`,
+`phase`, `status_command` and `cancel_command`. Task URLs match ignoring query,
+fragment, trailing slash and case. Terminal Cooks (succeeded, failed, cancelled,
+or `candidate_recoverable` with no live owner) do not block a fresh Cook. Pass
+`--allow-concurrent-task` to admit an intentional second Cook. Fanout workflow
+Cook steps own their per-item identity and are not checked.
 
 #### Independent Acceptance
 

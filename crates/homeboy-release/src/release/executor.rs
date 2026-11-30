@@ -1579,8 +1579,12 @@ mod tests {
             homeboy_core::extension::catalog::save_manifest(&package)
                 .expect("save package extension");
 
-            package_preflight::run_package_preflight(&component.path().to_string_lossy())
-                .expect("package guards");
+            package_preflight::run_package_preflight(&Component {
+                id: "fixture".to_string(),
+                local_path: component.path().to_string_lossy().to_string(),
+                ..Component::default()
+            })
+            .expect("package guards");
 
             assert!(!payload_out.exists());
             assert!(!source_env_out.exists());
@@ -1619,8 +1623,12 @@ mod tests {
             homeboy_core::extension::catalog::save_manifest(&package)
                 .expect("save package extension");
 
-            package_preflight::run_package_preflight(&component.to_string_lossy())
-                .expect("package guards");
+            package_preflight::run_package_preflight(&Component {
+                id: "fixture".to_string(),
+                local_path: component.to_string_lossy().to_string(),
+                ..Component::default()
+            })
+            .expect("package guards");
             assert!(!component.join("build").exists());
         });
     }

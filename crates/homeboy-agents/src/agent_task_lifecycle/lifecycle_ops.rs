@@ -891,8 +891,10 @@ pub fn require_detached_cook_handoff_fence_open_in_store(
 ) -> Result<()> {
     let cook_id = sanitize_run_id(cook_id);
     match lifecycle_store.read_record(&cook_id) {
+        // After materialization the Cook index's mission fence governs.
         Ok(record)
             if record.detached_handoff().is_some()
+                && record.detached_admission() != Some(&DetachedAdmission::Materialized)
                 && record.state() == RunExecutionState::Cancelled =>
         {
             Err(Error::validation_invalid_argument(
@@ -1285,7 +1287,10 @@ pub fn detached_cook_admission_is_live(
             detached_process_is_live(handoff.child.as_ref(), handoff, now)
         }
         DetachedAdmission::PreSupervisor => detached_cook_launcher_is_live(record, now),
-        _ => false,
+        // Custody moved to the attempt; the root's own step exits by design
+        // and the root settles from its attempt, never by reaping (#19515).
+        DetachedAdmission::Materialized => !record.state().is_terminal(),
+        DetachedAdmission::Failed { .. } => false,
     }
 }
 

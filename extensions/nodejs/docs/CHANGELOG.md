@@ -2,6 +2,11 @@
 
 All notable changes to the **nodejs** extension will be documented in this file.
 
+## [3.9.18] - 2026-11-30
+
+### Fixed
+- allow declared local_workspace_dependencies in file: dependency preflight
+
 ## [3.9.17] - 2026-11-29
 
 ### Fixed

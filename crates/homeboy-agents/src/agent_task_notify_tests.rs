@@ -1367,6 +1367,70 @@ fn base_drift_fact_names_how_far_the_gated_base_is_behind() {
     );
 }
 
+/// #19370: a Cook that published its PR announces `Completed` with the PR
+/// link even when its attempt record was left at `candidate_recoverable`, and
+/// base drift stays a fact on the completed notification.
+#[test]
+fn published_cook_announces_completed_and_keeps_the_base_drift_fact() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        for behind_by in [0_u64, 5] {
+            let finalization = json!({
+                "status": "review_ready",
+                "pr_number": 1862,
+                "pr_url": "https://github.com/Extra-Chill/extrachill/pull/1862",
+                "gate_results": [
+                    {"name": "lint", "status": "passed"},
+                    {"name": "test", "status": "passed"}
+                ],
+                "publication_intent": {"target": {
+                    "base": "main",
+                    "verified_base_sha": "fef1e29be4c1aaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "publication_base_sha": "693009d07d01bbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "publication_base_behind_by": behind_by,
+                }},
+            });
+            let run_id = format!("run-published-{behind_by}");
+            let plan = crate::agent_task_scheduler::AgentTaskPlan::new("notify-plan", Vec::new());
+            crate::agent_task_lifecycle::submit_plan(&plan, Some(&run_id)).expect("run");
+            test_lifecycle_store()
+                .mutate_record(&run_id, |record| {
+                    record.set_state_for_test(
+                        homeboy_lifecycle_contract::RunExecutionState::CandidateRecoverable,
+                    );
+                    crate::agent_task_service::set_cook_delivery_artifact_for_test(
+                        &mut record.metadata,
+                        "/finalization",
+                        finalization.clone(),
+                    );
+                    true
+                })
+                .expect("seed published attempt");
+
+            let mut report = report("review_ready", Some(finalization));
+            report.latest_run_id = Some(run_id);
+            let payload = terminal_payload(&report, None, 0);
+            assert_eq!(payload.kind, NotifyEventKind::Completed, "{behind_by}");
+            assert!(
+                payload.facts.iter().all(|fact| fact.label != "Stop reason"),
+                "{behind_by}"
+            );
+            assert!(payload
+                .links
+                .iter()
+                .any(|link| link.url.ends_with("/pull/1862")));
+            let base = payload.facts.iter().find(|fact| fact.label == "Base");
+            if behind_by > 0 {
+                assert_eq!(
+                    base.map(|fact| fact.value.as_str()),
+                    Some("base_behind_by: 5 (gated fef1e29be4c1, main tip 693009d07d01)")
+                );
+            } else {
+                assert!(base.is_none());
+            }
+        }
+    });
+}
+
 /// #18817: the terminal notification carries the same versioned
 /// `cook_summary` every Cook read surface emits, with `why_no_pr` whenever no
 /// pull request exists.

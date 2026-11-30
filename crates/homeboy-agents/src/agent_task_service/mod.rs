@@ -36,8 +36,13 @@ pub use cook_attempt_workspace::{
     gate_cook_base, gate_cook_target_branch, rebased_gate_base, AttemptWorkspaceNotAtBase,
 };
 mod cook_baseline;
+mod cook_pre_provider_wait;
 pub(crate) use cook_baseline::{
     awaits_base_comparison, compare_gate_failures, compare_gate_failures_to_verified_base,
+};
+pub use cook_pre_provider_wait::{
+    cook_pre_provider_wait, cook_pre_provider_wait_at, cook_pre_provider_wait_line,
+    cook_runner_heartbeat_in_store, cook_runner_heartbeat_line,
 };
 mod cook_budget;
 mod cook_delivery;

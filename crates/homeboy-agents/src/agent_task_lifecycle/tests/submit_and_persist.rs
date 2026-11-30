@@ -1815,6 +1815,15 @@ fn detached_handoff_siblings_attach_supervision_and_enforce_admission_guards() {
         fenced.details["problem"],
         "detached Cook handoff was cancelled before its attempt could materialize"
     );
+
+    // Once materialized, a cancelled root no longer fences its attempt.
+    seeded
+        .mutate_record(handoff_cook_id, |record| {
+            record.detached_handoff_for_test().admission = DetachedAdmission::Materialized;
+            true
+        })
+        .unwrap();
+    require_detached_cook_handoff_fence_open_in_store(&seeded, handoff_cook_id).unwrap();
 }
 
 /// The authority fixture used by the run-outcome rooting proof.
