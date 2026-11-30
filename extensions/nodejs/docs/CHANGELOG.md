@@ -2,6 +2,11 @@
 
 All notable changes to the **nodejs** extension will be documented in this file.
 
+## [3.9.20] - 2026-11-30
+
+### Fixed
+- install all local workspace dependency overrides in one npm install
+
 ## [3.9.19] - 2026-11-30
 
 ### Fixed
