@@ -465,12 +465,16 @@ pub(super) fn homeboy_gate_diagnostic(stdout: &str, stderr: &str) -> Option<Stri
 
 /// Exit 2 alone is not portable evidence of infrastructure failure (for
 /// example, test runners use it too). Require Homeboy's structured error
-/// envelope so an ordinary tool failure remains candidate feedback.
+/// envelope, or a Homeboy runner result whose own verdict is an
+/// infrastructure failure (`failure.category: infrastructure` or
+/// `harness_error`, such as a `--changed-since` comparison checkout that
+/// could not be measured), so an ordinary tool failure remains candidate
+/// feedback.
 ///
 /// Returns the setup error itself (the envelope's message, else its summary,
 /// else its failure digest, else its code) so the gate failure names what
 /// broke instead of pointing at a digest the operator has to dig out.
-pub(super) fn homeboy_gate_setup_failure(
+pub(crate) fn homeboy_gate_setup_failure(
     exit_code: i32,
     stdout: &str,
     stderr: &str,
@@ -480,11 +484,6 @@ pub(super) fn homeboy_gate_setup_failure(
     }
     [stdout, stderr].into_iter().find_map(|stream| {
         let result = serde_json::from_str::<serde_json::Value>(stream.trim()).ok()?;
-        if result.get("success") != Some(&serde_json::Value::Bool(false)) {
-            return None;
-        }
-        let error = result.get("diagnostics").or_else(|| result.get("error"))?;
-        let code = error.get("code").and_then(serde_json::Value::as_str)?;
         let text = |value: Option<&serde_json::Value>| {
             value
                 .and_then(serde_json::Value::as_str)
@@ -492,6 +491,27 @@ pub(super) fn homeboy_gate_setup_failure(
                 .filter(|text| !text.is_empty())
                 .map(str::to_string)
         };
+        let data = result
+            .get("data")
+            .filter(|data| data.is_object())
+            .unwrap_or(&result);
+        if data
+            .pointer("/failure/category")
+            .and_then(serde_json::Value::as_str)
+            == Some("infrastructure")
+            || data.get("harness_error") == Some(&serde_json::Value::Bool(true))
+        {
+            return Some(
+                text(data.pointer("/failure/summary"))
+                    .or_else(|| text(data.pointer("/phase/summary")))
+                    .unwrap_or_else(|| "Homeboy runner infrastructure failure".to_string()),
+            );
+        }
+        if result.get("success") != Some(&serde_json::Value::Bool(false)) {
+            return None;
+        }
+        let error = result.get("diagnostics").or_else(|| result.get("error"))?;
+        let code = error.get("code").and_then(serde_json::Value::as_str)?;
         Some(
             text(error.get("message"))
                 .or_else(|| text(result.get("summary")))
