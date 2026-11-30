@@ -1049,6 +1049,15 @@ impl AgentTaskRunRecord {
         self.detached_handoff().map(|handoff| &handoff.admission)
     }
 
+    /// The daemon-owned admission this detached root was created from.
+    pub fn unmaterialized_admission(&self) -> Option<&UnmaterializedAdmission> {
+        self.detached_handoff()?.unmaterialized.as_ref()
+    }
+
+    pub(crate) fn unmaterialized_admission_mut(&mut self) -> Option<&mut UnmaterializedAdmission> {
+        self.detached_handoff.as_mut()?.unmaterialized.as_mut()
+    }
+
     pub(crate) fn set_detached_handoff(&mut self, handoff: Option<DetachedHandoff>) {
         self.detached_handoff = handoff;
     }
@@ -1057,6 +1066,24 @@ impl AgentTaskRunRecord {
     pub fn detached_handoff_for_test(&mut self) -> &mut DetachedHandoff {
         self.detached_handoff
             .get_or_insert_with(|| DetachedHandoff::new(DetachedAdmission::PreSupervisor))
+    }
+
+    /// Make this record an unmaterialized admission root in `state`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_unmaterialized_admission_for_test(
+        &mut self,
+        state: UnmaterializedAdmissionState,
+        reason: &str,
+        binding: Value,
+    ) {
+        let handoff = self.detached_handoff_for_test();
+        handoff.admission = DetachedAdmission::Unmaterialized;
+        handoff.unmaterialized = Some(UnmaterializedAdmission {
+            state,
+            requested_state: state,
+            reason: reason.to_string(),
+            binding,
+        });
     }
 
     #[cfg(any(test, feature = "test-support"))]

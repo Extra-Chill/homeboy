@@ -1,11 +1,17 @@
 use chrono::{DateTime, Utc};
 use homeboy_core::process::ProcessStartIdentity;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// Local admission owned by the Cook root. The root's run ID is the Cook ID.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DetachedHandoff {
     pub admission: DetachedAdmission,
+    /// The daemon-owned admission this root was created from. It outlives the
+    /// [`DetachedAdmission::Unmaterialized`] phase: a failed or cancelled root
+    /// is relaunched from its binding, and status keeps its last sub-state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmaterialized: Option<UnmaterializedAdmission>,
     pub launcher_id: Option<String>,
     pub launcher: Option<super::run_owner::ProcessOwner>,
     pub child: Option<super::run_owner::ProcessOwner>,
@@ -19,6 +25,7 @@ impl DetachedHandoff {
     pub fn new(admission: DetachedAdmission) -> Self {
         Self {
             admission,
+            unmaterialized: None,
             launcher_id: None,
             launcher: None,
             child: None,
@@ -51,6 +58,81 @@ impl DetachedHandoff {
         self.attempt_run_id
             .as_deref()
             .or(self.materializing_attempt_run_id.as_deref())
+    }
+
+    /// Why this handoff stopped or is waiting: its failure, otherwise the
+    /// reason its unmaterialized admission last recorded.
+    pub fn reason(&self) -> Option<&str> {
+        self.admission.reason().or_else(|| {
+            self.unmaterialized
+                .as_ref()
+                .map(|admission| admission.reason.as_str())
+        })
+    }
+}
+
+/// A Cook admitted to the daemon queue before any attempt exists. The binding
+/// is the immutable request; `state` and `reason` change only through the
+/// lifecycle transitions that own the admission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnmaterializedAdmission {
+    pub state: UnmaterializedAdmissionState,
+    /// The queue state the admission enters once its inputs are published.
+    pub requested_state: UnmaterializedAdmissionState,
+    pub reason: String,
+    pub binding: Value,
+}
+
+impl UnmaterializedAdmission {
+    /// The Lab runner the binding pinned, when one was selected.
+    pub fn runner_ref(&self) -> Option<&str> {
+        self.binding["placement"]["runner_ref"].as_str()
+    }
+
+    /// The recorded admission inputs, when the binding carries them.
+    pub fn inputs(&self) -> Option<&Value> {
+        self.binding
+            .get("admission_inputs")
+            .filter(|inputs| inputs.is_object())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnmaterializedAdmissionState {
+    /// Input bytes are staged but not yet published; invisible to runners.
+    PreparingInputs,
+    Queued,
+    BlockedRunnerUnavailable,
+    BlockedRunnerStale,
+    /// An attempt is reserved and materializing.
+    Materializing,
+}
+
+impl UnmaterializedAdmissionState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PreparingInputs => "preparing_inputs",
+            Self::Queued => "queued",
+            Self::BlockedRunnerUnavailable => "blocked_runner_unavailable",
+            Self::BlockedRunnerStale => "blocked_runner_stale",
+            Self::Materializing => "materializing",
+        }
+    }
+
+    /// A state a caller may request at admission: queued or runner-blocked.
+    pub fn parse_requested(state: &str) -> Option<Self> {
+        match state {
+            "queued" => Some(Self::Queued),
+            "blocked_runner_unavailable" => Some(Self::BlockedRunnerUnavailable),
+            "blocked_runner_stale" => Some(Self::BlockedRunnerStale),
+            _ => None,
+        }
+    }
+
+    /// Waiting in the daemon queue, before any attempt has been reserved.
+    pub fn is_waiting(self) -> bool {
+        !matches!(self, Self::Materializing)
     }
 }
 

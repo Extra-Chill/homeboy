@@ -2020,7 +2020,7 @@ mod tests {
             );
             let persisted =
                 agent_task_lifecycle::exact_record("pinned-pressure").expect("durable admission");
-            let admission = &persisted.metadata["unmaterialized_cook_admission"];
+            let admission = &serde_json::to_value(persisted.unmaterialized_admission()).unwrap();
             assert_eq!(admission["requested_state"], "queued");
             assert_eq!(
                 admission["binding"]["placement"]["runner_ref"],

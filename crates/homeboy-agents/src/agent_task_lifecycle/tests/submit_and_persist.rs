@@ -406,22 +406,17 @@ fn unmaterialized_cook_admission_is_typed_secret_free_and_idempotent() {
 
     assert_eq!(first.run_id, replay.run_id);
     assert_eq!(
-        replay.metadata["unmaterialized_cook_admission"]["state"],
+        serde_json::to_value(replay.unmaterialized_admission()).unwrap()["state"],
         "blocked_runner_stale"
     );
     assert_eq!(
-        replay.metadata["unmaterialized_cook_admission"]["binding"]["placement"]["local_fallback"],
+        serde_json::to_value(replay.unmaterialized_admission()).unwrap()["binding"]["placement"]
+            ["local_fallback"],
         false
     );
     assert!(detached_cook_admission_is_live(&replay, chrono::Utc::now()));
     let serialized = serde_json::to_string(&replay).expect("serialize admission");
     assert!(!serialized.contains("must-redact"), "{serialized}");
-    for command in ["status", "watch", "cancel", "resume"] {
-        assert!(replay.metadata["unmaterialized_cook_admission"]["commands"][command].is_string());
-    }
-    assert!(replay.metadata["unmaterialized_cook_admission"]["commands"]
-        .get("run")
-        .is_none());
 }
 
 #[test]
@@ -449,15 +444,17 @@ fn queued_cook_placement_update_preserves_binding_identity_and_refuses_execution
             .expect("local placement update");
     assert_eq!(updated.run_id, cook_id);
     assert_eq!(
-        updated.metadata["unmaterialized_cook_admission"]["binding"]["request_ref"],
+        serde_json::to_value(updated.unmaterialized_admission()).unwrap()["binding"]["request_ref"],
         "request-1"
     );
     assert_eq!(
-        updated.metadata["unmaterialized_cook_admission"]["binding"]["placement"]["requested"],
+        serde_json::to_value(updated.unmaterialized_admission()).unwrap()["binding"]["placement"]
+            ["requested"],
         "local"
     );
     assert!(
-        updated.metadata["unmaterialized_cook_admission"]["binding"]["admission_inputs"]["argv"]
+        serde_json::to_value(updated.unmaterialized_admission()).unwrap()["binding"]
+            ["admission_inputs"]["argv"]
             .as_array()
             .expect("argv")
             .iter()
@@ -883,7 +880,7 @@ fn scoped_resume_rearms_backoff_but_preserves_terminal_and_materializing_owners(
 
         let blocked = rearm_unmaterialized_cook_admission("resume-blocked").unwrap();
         assert_eq!(
-            blocked.metadata["unmaterialized_cook_admission"]["reason"],
+            serde_json::to_value(blocked.unmaterialized_admission()).unwrap()["reason"],
             "explicit scoped resume requested"
         );
         let materializing = rearm_unmaterialized_cook_admission("resume-materializing").unwrap();
@@ -898,7 +895,7 @@ fn scoped_resume_rearms_backoff_but_preserves_terminal_and_materializing_owners(
         let terminal = rearm_unmaterialized_cook_admission("resume-terminal").unwrap();
         assert_eq!(terminal.state(), RunExecutionState::Cancelled);
         assert_eq!(
-            terminal.metadata["unmaterialized_cook_admission"]["reason"],
+            serde_json::to_value(terminal.unmaterialized_admission()).unwrap()["reason"],
             "waiting"
         );
     });

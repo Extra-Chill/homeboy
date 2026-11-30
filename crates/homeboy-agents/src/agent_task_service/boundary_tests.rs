@@ -316,15 +316,20 @@ fn execution_step_staging_committed_and_rename_before_binding_recover_same_initi
             let store = test_lifecycle_store();
             let subject = "publication-boundary";
             assert_eq!(
-                store.read_record(subject).unwrap().metadata["unmaterialized_cook_admission"]
-                    ["state"],
+                serde_json::to_value(
+                    store
+                        .read_record(subject)
+                        .unwrap()
+                        .unmaterialized_admission()
+                )
+                .unwrap()["state"],
                 "preparing_inputs"
             );
             execute_and_assert_one_initial_attempt(subject);
             let record = store.read_record(subject).unwrap();
             assert_eq!(
-                record.metadata["unmaterialized_cook_admission"]["binding"]["input_publication"]
-                    ["state"],
+                serde_json::to_value(record.unmaterialized_admission()).unwrap()["binding"]
+                    ["input_publication"]["state"],
                 "published"
             );
             assert!(!store

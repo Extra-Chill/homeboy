@@ -1090,10 +1090,11 @@ mod tests {
                 let metadata = record.metadata.as_object_mut().expect("metadata");
                 metadata.remove("runner_pid");
                 metadata.remove("runner_process_start_identity");
-                record.detached_handoff_for_test().admission =
-                    agent_task_lifecycle::DetachedAdmission::Unmaterialized;
-                record.metadata["unmaterialized_cook_admission"] =
-                    serde_json::json!({ "state": "queued" });
+                record.set_unmaterialized_admission_for_test(
+                    agent_task_lifecycle::UnmaterializedAdmissionState::Queued,
+                    "",
+                    serde_json::json!({}),
+                );
                 record.metadata["execution_scheduling"] =
                     serde_json::json!({ "current_intent_id": "intent-1" });
             })
@@ -1124,10 +1125,11 @@ mod tests {
             agent_task_lifecycle::submit_plan(&plan, Some(cook_id)).expect("parent");
             agent_task_lifecycle::mark_running(cook_id).expect("launcher owns the parent");
             agent_task_lifecycle::rewrite_record_for_test(cook_id, |record| {
-                record.detached_handoff_for_test().admission =
-                    agent_task_lifecycle::DetachedAdmission::Unmaterialized;
-                record.metadata["unmaterialized_cook_admission"] =
-                    serde_json::json!({ "state": "queued" });
+                record.set_unmaterialized_admission_for_test(
+                    agent_task_lifecycle::UnmaterializedAdmissionState::Queued,
+                    "",
+                    serde_json::json!({}),
+                );
                 record.metadata["execution_scheduling"] =
                     serde_json::json!({ "current_intent_id": "intent-1" });
             })

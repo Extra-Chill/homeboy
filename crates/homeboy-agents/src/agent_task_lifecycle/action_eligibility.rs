@@ -194,8 +194,7 @@ fn placement_update_availability(
     record: &AgentTaskRunRecord,
     state: &CookRunState,
 ) -> (ControlPlaneActionAvailability, String) {
-    let admission = &record.metadata["unmaterialized_cook_admission"];
-    if state.phase != CookRunPhase::Queued || !admission.is_object() {
+    if state.phase != CookRunPhase::Queued || !super::is_unmaterialized_cook_admission(record) {
         return unavailable("placement updates require a queued unmaterialized Cook admission");
     }
     if record.metadata["provider_executions"]
@@ -306,13 +305,7 @@ fn resume_availability(
                     "runner-owned transport proxy must be continued by its owning runner; use the runner-scoped agent-task run command instead of resume"
                 });
             }
-            if let Some(admission) = record.metadata.get("unmaterialized_cook_admission") {
-                let state = admission["state"].as_str().unwrap_or("queued");
-                if state == "exhausted" {
-                    return unavailable(
-                        "bounded admission retry budget is exhausted; create a new retry after remediation",
-                    );
-                }
+            if super::is_unmaterialized_cook_admission(record) {
                 return available(
                     "unmaterialized Cook admission can be explicitly rearmed after remediation and revalidates runner eligibility",
                 );
@@ -673,9 +666,11 @@ mod tests {
     #[test]
     fn unmaterialized_cook_resume_is_projected_as_idempotent() {
         let mut record = record(RunExecutionState::Queued);
-        record.metadata["unmaterialized_cook_admission"] = serde_json::json!({
-            "state": "blocked_runner_unavailable",
-        });
+        record.set_unmaterialized_admission_for_test(
+            super::super::UnmaterializedAdmissionState::BlockedRunnerUnavailable,
+            "",
+            serde_json::json!({}),
+        );
         let report = lifecycle_action_eligibility(&record, None);
         let resume = report
             .actions
@@ -741,12 +736,17 @@ mod tests {
     }
 
     #[test]
-    fn unmaterialized_metadata_does_not_bypass_resume_safety_preconditions() {
+    fn unmaterialized_admission_does_not_bypass_resume_safety_preconditions() {
+        let stale = |record: &mut AgentTaskRunRecord| {
+            record.set_unmaterialized_admission_for_test(
+                super::super::UnmaterializedAdmissionState::BlockedRunnerStale,
+                "",
+                serde_json::json!({}),
+            )
+        };
         for state in [RunExecutionState::Cancelled, RunExecutionState::Succeeded] {
             let mut record = record(state);
-            record.metadata["unmaterialized_cook_admission"] = serde_json::json!({
-                "state": "blocked_runner_stale",
-            });
+            stale(&mut record);
             assert_eq!(
                 decision(
                     &lifecycle_action_eligibility(&record, None),
@@ -757,9 +757,7 @@ mod tests {
         }
 
         let mut running = record(RunExecutionState::Running);
-        running.metadata["unmaterialized_cook_admission"] = serde_json::json!({
-            "state": "blocked_runner_stale",
-        });
+        stale(&mut running);
         running.metadata["runner_pid"] = serde_json::json!(std::process::id());
         assert_eq!(
             decision(
@@ -768,32 +766,21 @@ mod tests {
             ),
             ControlPlaneActionAvailability::Unavailable
         );
-
-        let mut exhausted = record(RunExecutionState::Queued);
-        exhausted.metadata["unmaterialized_cook_admission"] = serde_json::json!({
-            "state": "exhausted",
-        });
-        assert_eq!(
-            decision(
-                &lifecycle_action_eligibility(&exhausted, None),
-                ControlPlaneAction::Recover
-            ),
-            ControlPlaneActionAvailability::Unavailable
-        );
     }
 
     #[test]
-    fn exhausted_unmaterialized_cook_retry_requires_a_fresh_cook() {
+    fn failed_unmaterialized_cook_retry_requires_a_fresh_cook() {
         let mut record = record(RunExecutionState::Failed);
-        record.metadata["unmaterialized_cook_admission"] = serde_json::json!({
-            "state": "exhausted",
-            "binding": {
+        record.set_unmaterialized_admission_for_test(
+            super::super::UnmaterializedAdmissionState::Queued,
+            "",
+            serde_json::json!({
                 "admission_inputs": {
                     "cook_id": "run",
                     "argv": ["agent-task", "cook", "--run-id", "run"]
                 }
-            }
-        });
+            }),
+        );
 
         let report =
             lifecycle_action_eligibility(&record, Some(&AgentTaskPlan::new("empty", vec![])));
@@ -807,10 +794,11 @@ mod tests {
     #[test]
     fn placement_update_is_available_only_before_execution_ownership() {
         let mut record = record(RunExecutionState::Queued);
-        record.metadata["unmaterialized_cook_admission"] = serde_json::json!({
-            "state": "blocked_runner_unavailable",
-            "binding": { "admission_inputs": { "argv": ["homeboy"] } },
-        });
+        record.set_unmaterialized_admission_for_test(
+            super::super::UnmaterializedAdmissionState::BlockedRunnerUnavailable,
+            "",
+            serde_json::json!({ "admission_inputs": { "argv": ["homeboy"] } }),
+        );
         assert_eq!(
             decision(
                 &lifecycle_action_eligibility(&record, None),

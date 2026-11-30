@@ -3751,7 +3751,7 @@ fn execution_step_recovers_preparing_inputs_after_crash_before_and_after_publish
                 cook_id, binding, state, "waiting",
             )
             .expect("accepted binding");
-            let admission = &prepared.metadata["unmaterialized_cook_admission"];
+            let admission = &serde_json::to_value(prepared.unmaterialized_admission()).unwrap();
             assert_eq!(admission["state"], "preparing_inputs");
             assert_eq!(prepared.run_id, cook_id);
             let root = admission_inputs_storage_root(cook_id).expect("published root");
@@ -3763,7 +3763,7 @@ fn execution_step_recovers_preparing_inputs_after_crash_before_and_after_publish
             }
             execute_admission_fixture(cook_id);
             let recovered = agent_task_lifecycle::exact_record(cook_id).expect("recovered");
-            let admission = &recovered.metadata["unmaterialized_cook_admission"];
+            let admission = &serde_json::to_value(recovered.unmaterialized_admission()).unwrap();
             assert_eq!(admission["state"], state);
             assert_eq!(
                 admission["binding"]["input_publication"]["state"],
@@ -4041,8 +4041,8 @@ fn execution_step_corrupt_published_inputs_preserve_staging_and_never_dispatch()
             std::fs::copy(&path, published.join(path.file_name().unwrap())).unwrap();
         }
         let record = agent_task_lifecycle::exact_record(cook_id).unwrap();
-        let prompt = record.metadata["unmaterialized_cook_admission"]["binding"]
-            ["admission_inputs"]["input_refs"][0]["path"]
+        let prompt = record.unmaterialized_admission().unwrap().binding["admission_inputs"]
+            ["input_refs"][0]["path"]
             .as_str()
             .unwrap();
         std::fs::write(prompt, "corrupt mission").unwrap();

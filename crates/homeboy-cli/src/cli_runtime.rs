@@ -3491,7 +3491,7 @@ fn controller_owned_unmaterialized_resume(cli: &Cli) -> bool {
     };
     crate::agents::agent_task_lifecycle::exact_record(&args.id).is_ok_and(|record| {
         !record.state().is_terminal()
-            && record.metadata["unmaterialized_cook_admission"].is_object()
+            && crate::agents::agent_task_lifecycle::is_unmaterialized_cook_admission(&record)
     })
 }
 
@@ -4817,8 +4817,8 @@ mod tests {
             let record = crate::agents::agent_task_lifecycle::exact_record(run_id)
                 .expect("controller-owned admission");
             assert_eq!(
-                record.metadata["unmaterialized_cook_admission"]["binding"]["placement"]
-                    ["local_fallback"],
+                serde_json::to_value(record.unmaterialized_admission()).unwrap()["binding"]
+                    ["placement"]["local_fallback"],
                 false
             );
         });

@@ -777,8 +777,8 @@ fn discovery_identity(record: &AgentTaskRunRecord) -> DiscoveryIdentity {
         .and_then(|task| task.workspace.task_url.clone())
         .or_else(|| first_task.and_then(task_source_url));
     let binding = record
-        .metadata
-        .pointer("/unmaterialized_cook_admission/binding");
+        .unmaterialized_admission()
+        .map(|admission| &admission.binding);
     DiscoveryIdentity {
         repo: plan_repo.or_else(|| {
             binding
@@ -1037,8 +1037,10 @@ pub(crate) fn controller_upgrade_admission_for_records(
 
 fn is_unmaterialized_runtime_convergence_blocker(record: &AgentTaskRunRecord) -> bool {
     record.tasks.is_empty()
-        && agent_task_lifecycle::is_unmaterialized_cook_admission(record)
-        && record.metadata["unmaterialized_cook_admission"]["state"] == "blocked_runner_stale"
+        && record.unmaterialized_admission().is_some_and(|admission| {
+            admission.state
+                == agent_task_lifecycle::UnmaterializedAdmissionState::BlockedRunnerStale
+        })
 }
 
 struct AgentTaskControllerUpgradeAdmissionProvider;

@@ -1142,7 +1142,7 @@ pub fn recovers_as_run(id: &str) -> Result<bool> {
         return Ok(false);
     };
     let terminal_admission = record.state().is_terminal()
-        && record.metadata["unmaterialized_cook_admission"].is_object();
+        && agent_task_lifecycle::is_unmaterialized_cook_admission(&record);
     Ok(!terminal_admission && cook_recovery_delegation(id).is_none())
 }
 
@@ -3581,8 +3581,8 @@ mod tests {
                 homeboy_lifecycle_contract::RunExecutionState::Queued
             );
             let inputs = |record: &agent_task_lifecycle::AgentTaskRunRecord, id: &str| {
-                let mut inputs = record.metadata["unmaterialized_cook_admission"]["binding"]
-                    ["admission_inputs"]
+                let mut inputs = serde_json::to_value(record.unmaterialized_admission()).unwrap()
+                    ["binding"]["admission_inputs"]
                     .clone();
                 inputs["cook_id"] = Value::Null;
                 for argument in inputs["argv"].as_array_mut().unwrap() {
@@ -3595,7 +3595,7 @@ mod tests {
             assert_eq!(inputs(&relaunch, &relaunch_id), inputs(&source, cook_id));
             assert_eq!(
                 super::super::prepare_admission_arguments(
-                    &relaunch.metadata["unmaterialized_cook_admission"]["binding"],
+                    &serde_json::to_value(relaunch.unmaterialized_admission()).unwrap()["binding"],
                     &relaunch_id,
                 )
                 .unwrap()
@@ -3941,7 +3941,8 @@ mod tests {
             );
             assert_eq!(requeued.metadata["recovered_from"]["run_id"], cook_id);
             assert_eq!(
-                requeued.metadata["unmaterialized_cook_admission"]["binding"]["notification"],
+                serde_json::to_value(requeued.unmaterialized_admission()).unwrap()["binding"]
+                    ["notification"],
                 serde_json::json!({"route": "github-issue:18845"}),
                 "the requeued Cook keeps the notification route"
             );
