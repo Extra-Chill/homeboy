@@ -1113,6 +1113,7 @@ pub(crate) fn apply_cook_handoff_event(
                 handoff.attempt_run_id = Some(attempt_run_id.to_owned());
                 handoff.materializing_attempt_run_id = None;
                 let mut prepared = record.clone();
+                release_launcher_ownership(&mut prepared);
                 prepared.set_detached_handoff(Some(handoff));
                 prepared.updated_at = Some(now_timestamp());
                 return Some(AgentTaskTransition::Advance {
@@ -1146,8 +1147,10 @@ pub(crate) fn apply_cook_handoff_event(
                     Admit(_, job_id) => {
                         handoff.admission = DetachedAdmission::StepAdmitted;
                         handoff.supervisor_job_id = Some(job_id.to_owned());
+                        release_launcher_ownership(&mut prepared);
                     }
                     Supervise(_, pid, identity, job_id) => {
+                        release_launcher_ownership(&mut prepared);
                         handoff.admission = DetachedAdmission::Supervising;
                         handoff.child = Some(ProcessOwner {
                             pid,
@@ -1160,6 +1163,7 @@ pub(crate) fn apply_cook_handoff_event(
                             && handoff.admission != DetachedAdmission::Materialized =>
                     {
                         handoff.materializing_attempt_run_id = Some(attempt_run_id.to_owned());
+                        release_launcher_ownership(&mut prepared);
                         if let Some(admission) = prepared
                             .metadata
                             .get_mut("unmaterialized_cook_admission")
@@ -1247,6 +1251,81 @@ pub(crate) fn apply_cook_handoff_event(
     Err(error)
 }
 
+/// A handoff transfer moves custody to the supervisor or child attempt it
+/// records. The process that ran the parent until then (the launcher or the
+/// admission step) is no longer its owner, so its pid stops being evidence
+/// about the parent's liveness (#19561).
+fn release_launcher_ownership(parent: &mut AgentTaskRunRecord) {
+    if let Some(metadata) = parent.metadata.as_object_mut() {
+        metadata.remove("runner_pid");
+        metadata.remove("runner_process_start_identity");
+    }
+}
+
+/// Return custody of a reconciler-cancelled handoff parent to the child attempt
+/// that already holds a harvested candidate (#19561).
+///
+/// The pre-materialization fence refuses every boundary of a Cook whose
+/// handoff parent was cancelled before its attempt published. When the child
+/// materialized anyway and produced a candidate, that refusal only discards
+/// finished work, and every recovery step would re-enter it. Recording the
+/// child as the materialized attempt hands the decision to the Cook index's
+/// mission fence, as for any materialized Cook; an operator-fenced mission
+/// stays retired. Returns whether the parent was reopened.
+pub fn reopen_cancelled_detached_cook_handoff_for_candidate_in_store(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    cook_id: &str,
+) -> Result<bool> {
+    let cook_id = sanitize_run_id(cook_id);
+    lifecycle_store.with_store_lock(|| {
+        let Ok(parent) = lifecycle_store.read_record(&cook_id) else {
+            return Ok(false);
+        };
+        let index = lifecycle_store.read_cook_index(&cook_id).ok();
+        let Some(handoff) = parent.detached_handoff() else {
+            return Ok(false);
+        };
+        if parent.state() != RunExecutionState::Cancelled
+            || handoff.admission == DetachedAdmission::Materialized
+            || index
+                .as_ref()
+                .is_some_and(|index| index.cancellation_fence.is_some())
+        {
+            return Ok(false);
+        }
+        let Some(child_run_id) = handoff
+            .child_attempt_run_id()
+            .map(str::to_owned)
+            .or_else(|| index.map(|index| index.latest_run_id))
+            .filter(|run_id| run_id != &cook_id)
+        else {
+            return Ok(false);
+        };
+        if !lifecycle_store
+            .read_record(&child_run_id)
+            .is_ok_and(|child| child.has_harvested_candidate())
+        {
+            return Ok(false);
+        }
+        let reopened = lifecycle_store.mutate_record_locked_without_terminal_projection(
+            &cook_id,
+            |parent| {
+                let Some(mut handoff) = parent.detached_handoff().cloned() else {
+                    return false;
+                };
+                handoff.admission = DetachedAdmission::Materialized;
+                handoff.attempt_run_id = Some(child_run_id.clone());
+                handoff.materializing_attempt_run_id = None;
+                parent.set_detached_handoff(Some(handoff));
+                release_launcher_ownership(parent);
+                parent.updated_at = Some(now_timestamp());
+                true
+            },
+        )?;
+        Ok(reopened.is_some())
+    })
+}
+
 /// A detached Cook parent is admission state, never an executable queued plan.
 /// A terminal root that never handed off still reports its pending admission.
 pub fn has_pending_detached_cook_handoff(record: &AgentTaskRunRecord) -> bool {
@@ -1265,6 +1344,12 @@ pub fn detached_cook_admission_is_live(
     let Some(handoff) = record.detached_handoff() else {
         return false;
     };
+    // A reserved child attempt holds custody from reservation on, exactly as a
+    // materialized one does: the launcher exits by design and the root settles
+    // from its attempt, never by reaping a dead launcher pid (#19561).
+    if handoff.materializing_attempt_run_id.is_some() {
+        return !record.state().is_terminal();
+    }
     match handoff.admission {
         DetachedAdmission::Supervising | DetachedAdmission::StepAdmitted => true,
         DetachedAdmission::Unmaterialized => {
@@ -1279,7 +1364,6 @@ pub fn detached_cook_admission_is_live(
                                 | "blocked_runner_unavailable"
                                 | "blocked_runner_stale"
                                 | "replaying"
-                                | "materializing"
                         )
                     })
         }

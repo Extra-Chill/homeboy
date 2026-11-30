@@ -5981,6 +5981,105 @@ fn cook_recovery_operator_feedback_reaches_dispatch_and_survives_pre_execution_f
 }
 
 #[test]
+fn recover_finalizes_the_candidate_of_a_child_whose_handoff_parent_was_cancelled() {
+    use crate::agent_task_service::{CookRecoveryPerformer, CookRecoveryReport, CookRecoveryStep};
+    struct Recovery;
+    impl CookRecoveryPerformer for Recovery {
+        fn admit_step(
+            &self,
+            report: &CookRecoveryReport,
+            _: &crate::agent_task_service::CookRecoveryOverrides,
+        ) -> Result<Option<Value>> {
+            // Every finalization boundary of the Cook spine rechecks this fence.
+            test_lifecycle_store().require_detached_cook_handoff_fence_open(&report.cook_id)?;
+            crate::agent_task_service::prepare_admitted_recovery_continuation(&report.run_id)?;
+            Ok(Some(serde_json::json!({"status": "admitted"})))
+        }
+        fn preflight_continue_cook(&self, _: &str, _: bool) -> Result<(Value, i32)> {
+            Ok((serde_json::json!({"status": "preflight"}), 0))
+        }
+        fn retry(&self, _: &str) -> Result<(Value, i32)> {
+            unreachable!("the child's candidate is finalized, not replaced")
+        }
+        fn reconcile(&self, _: &str) -> Result<(Value, i32)> {
+            unreachable!()
+        }
+        fn adopt(&self, _: &str, _: &str) -> Result<(Value, i32)> {
+            unreachable!()
+        }
+    }
+    homeboy_core::test_support::with_isolated_home(|home| {
+        let store = test_lifecycle_store();
+        let cook_id = "cook-cancelled-handoff-candidate";
+        let options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
+        let attempt = options.identity.initial_run_id.clone();
+        agent_task_lifecycle::record_detached_cook_handoff_parent_in_store(&store, cook_id)
+            .unwrap();
+        persist_initial_recipe(&options).unwrap();
+        super::super::materialize_initial_cook_attempt(&options).unwrap();
+        seed_candidate_commit_aggregate(
+            &attempt,
+            &options.identity.initial_plan,
+            &home.path().join("candidate-repo"),
+        );
+        agent_task_lifecycle::rewrite_record_for_test(&attempt, |record| {
+            record.set_state_for_test(RunExecutionState::Failed);
+        })
+        .unwrap();
+        // The reconciler cancelled the parent while its child was still
+        // materializing, so the handoff never redirected to the attempt.
+        agent_task_lifecycle::rewrite_record_for_test(cook_id, |record| {
+            let handoff = record.detached_handoff_for_test();
+            handoff.admission = agent_task_lifecycle::DetachedAdmission::Unmaterialized;
+            handoff.attempt_run_id = None;
+            handoff.materializing_attempt_run_id = Some(attempt.clone());
+            record.set_state_for_test(RunExecutionState::Cancelled);
+        })
+        .unwrap();
+        assert!(store
+            .require_detached_cook_handoff_fence_open(cook_id)
+            .is_err());
+
+        let (report, exit) = crate::agent_task_service::recover_cook(
+            cook_id,
+            crate::agent_task_service::CookRecoveryRequest {
+                preflight: true,
+                ..Default::default()
+            },
+            &Recovery,
+        )
+        .unwrap();
+        assert_eq!(exit, 0, "{report:?}");
+        assert!(!report.step.is_none(), "{report:?}");
+
+        let (report, exit) =
+            crate::agent_task_service::recover_cook(cook_id, Default::default(), &Recovery)
+                .unwrap();
+        assert_eq!(exit, 0, "{report:?}");
+        assert!(
+            matches!(
+                report.step,
+                CookRecoveryStep::Continue | CookRecoveryStep::Rearm
+            ),
+            "{report:?}"
+        );
+        assert_eq!(report.run_id, attempt);
+        assert_eq!(report.status, "admitted", "{report:?}");
+        let parent = store.read_record(cook_id).unwrap();
+        assert_eq!(
+            parent.detached_admission(),
+            Some(&agent_task_lifecycle::DetachedAdmission::Materialized)
+        );
+        assert_eq!(
+            parent
+                .detached_handoff()
+                .and_then(|handoff| handoff.attempt_run_id.as_deref()),
+            Some(attempt.as_str())
+        );
+    });
+}
+
+#[test]
 fn recover_removed_runner_settles_and_dispatches_in_one_call() {
     use crate::agent_task_service::{CookRecoveryPerformer, CookRecoveryStep};
     struct Recovery;

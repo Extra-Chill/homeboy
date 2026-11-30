@@ -269,16 +269,14 @@ impl ReconcileEvidence {
     }
 }
 
-/// A root whose detached handoff materialized stays live while its attempt
-/// holds custody, so it settles here, from its attempt's terminal state,
-/// instead of being reaped as a dead owner (#19515).
+/// A root whose detached handoff reserved or materialized its attempt stays
+/// live while that attempt holds custody, so it settles here, from its
+/// attempt's terminal state, instead of being reaped as a dead owner (#19515,
+/// #19561).
 fn settle_materialized_root(store: &LifecycleStore, record: &AgentTaskRunRecord) -> Result<bool> {
     let Some(attempt_run_id) = record
         .detached_handoff()
-        .filter(|handoff| {
-            handoff.admission == agent_task_lifecycle::DetachedAdmission::Materialized
-        })
-        .and_then(|handoff| handoff.attempt_run_id.as_deref())
+        .and_then(agent_task_lifecycle::DetachedHandoff::child_attempt_run_id)
     else {
         return Ok(false);
     };
@@ -1112,6 +1110,63 @@ mod tests {
                     chrono::Utc::now()
                 ),
                 ReconcileVerdict::Requeue
+            );
+        });
+    }
+
+    #[test]
+    fn reconcile_keeps_a_handoff_parent_whose_child_attempt_is_live_after_its_launcher_exits() {
+        with_isolated_home(|_| {
+            let store = test_lifecycle_store();
+            let cook_id = "handoff-parent-dead-launcher";
+            let child_id = "handoff-parent-dead-launcher-attempt-1";
+            let plan = AgentTaskPlan::new("handoff-parent-plan", Vec::new());
+            agent_task_lifecycle::submit_plan(&plan, Some(cook_id)).expect("parent");
+            agent_task_lifecycle::mark_running(cook_id).expect("launcher owns the parent");
+            agent_task_lifecycle::rewrite_record_for_test(cook_id, |record| {
+                record.detached_handoff_for_test().admission =
+                    agent_task_lifecycle::DetachedAdmission::Unmaterialized;
+                record.metadata["unmaterialized_cook_admission"] =
+                    serde_json::json!({ "state": "queued" });
+                record.metadata["execution_scheduling"] =
+                    serde_json::json!({ "current_intent_id": "intent-1" });
+            })
+            .expect("admitted handoff parent");
+            agent_task_lifecycle::submit_plan(&plan, Some(child_id)).expect("child");
+            agent_task_lifecycle::mark_running(child_id).expect("live child attempt");
+            agent_task_lifecycle::reserve_detached_cook_handoff_materialization_in_store(
+                &store, cook_id, child_id,
+            )
+            .expect("handoff transfers custody to the child");
+            let transferred = store.read_record(cook_id).expect("transferred parent");
+            assert!(
+                transferred.owner_pid().is_none(),
+                "the handoff transfer releases the launcher's ownership"
+            );
+
+            // A row written before the transfer released it still names the
+            // exited launcher; the live child, not that pid, decides liveness.
+            agent_task_lifecycle::rewrite_record_for_test(cook_id, |record| {
+                record.metadata["runner_pid"] = serde_json::json!(999_999u32);
+            })
+            .expect("dead launcher pid");
+            let parent = store.read_record(cook_id).expect("parent");
+            assert_eq!(parent.stale_running_reason(), None);
+
+            let report = reconcile_stale_active_runs(false).expect("fleet sweep");
+            assert!(
+                report
+                    .runs
+                    .iter()
+                    .all(|run| run.run_id != cook_id || run.action != "reconciled"),
+                "{report:?}"
+            );
+            let retained = store.read_record(cook_id).expect("retained parent");
+            assert_eq!(retained.state(), RunExecutionState::Running);
+            assert!(retained.metadata.get("reconciliation").is_none());
+            assert_eq!(
+                store.read_record(child_id).expect("child").state(),
+                RunExecutionState::Running
             );
         });
     }
