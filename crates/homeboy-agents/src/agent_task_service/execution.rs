@@ -2561,19 +2561,6 @@ fn retryable_cook_attempt(
     if !source_is_retryable {
         return Ok(None);
     }
-    let max_attempts = recipe
-        .retry_budget
-        .get("max_attempts")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|value| u32::try_from(value).ok())
-        .ok_or_else(|| {
-            Error::validation_invalid_argument(
-                "cook_recipe.retry_budget.max_attempts",
-                "durable Cook recipe is missing a valid max_attempts budget",
-                Some(cook_id.to_string()),
-                None,
-            )
-        })?;
     let next_attempt = recipe
         .attempts
         .iter()
@@ -2589,7 +2576,9 @@ fn retryable_cook_attempt(
                 None,
             )
         })?;
-    if next_attempt > max_attempts {
+    if next_attempt
+        > super::cook_recovery::cook_attempt_limit(lifecycle_store, &recipe, next_attempt)?
+    {
         return Err(Error::validation_invalid_argument(
             "cook_recipe.retry_budget.max_attempts",
             "manual retry would exceed the durable Cook attempt budget",

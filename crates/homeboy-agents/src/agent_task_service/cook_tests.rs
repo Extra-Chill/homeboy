@@ -16366,3 +16366,242 @@ fn concurrent_submits_with_one_admission_key_admit_exactly_one_cook() {
         assert_eq!(dispatches.load(Ordering::SeqCst), 2);
     });
 }
+
+/// #19543: review feedback on a published Cook through the public
+/// `submit_cook_feedback` lifecycle API.
+mod published_review_feedback {
+    use super::*;
+
+    const PR: &str = "https://github.com/example/fixture/pull/7";
+
+    /// A `gh` that reports the published PR open and refuses anything else.
+    fn open_pr_gh(home: &tempfile::TempDir) -> homeboy_core::test_support::EnvVarGuard {
+        let bin = home.path().join("fake-gh-bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        homeboy_test_support::write_executable(
+            &bin.join("gh"),
+            r#"#!/bin/sh
+case "$*" in
+  'pr view '*' --json state') echo '{"state":"OPEN"}' ;;
+  *) printf 'unexpected gh call: %s\n' "$*" >&2; exit 1 ;;
+esac
+"#,
+            0o755,
+        )
+        .unwrap();
+        homeboy_core::test_support::EnvVarGuard::set(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+        )
+    }
+
+    fn succeed(run_id: &str) {
+        agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
+            record.set_state_for_test(RunExecutionState::Succeeded);
+            record.lifecycle.execution.state = record.state().into();
+        })
+        .unwrap();
+    }
+
+    fn publish(run_id: &str, head: &str) {
+        succeed(run_id);
+        agent_task_lifecycle::record_cook_finalization_in_store(
+            &test_lifecycle_store(),
+            run_id,
+            serde_json::json!({
+                "status": "draft_published",
+                "pr_url": PR,
+                "publication_proof": {"binding": {"remote_sha": head}},
+            }),
+        )
+        .unwrap();
+    }
+
+    fn cook(cook_id: &str, max_attempts: u32) -> String {
+        let mut options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
+        options.identity.initial_run_id = format!("{cook_id}-attempt-1");
+        options.retry_policy.max_attempts = max_attempts;
+        persist_initial_recipe(&options).unwrap();
+        super::super::super::materialize_initial_cook_attempt(&options).unwrap();
+        options.identity.initial_run_id
+    }
+
+    fn submission(cook_id: &str, text: &str) -> super::super::super::CookFeedbackSubmission {
+        super::super::super::CookFeedbackSubmission {
+            cook_id: cook_id.to_string(),
+            candidate: None,
+            author: "reviewer".to_string(),
+            source: "review".to_string(),
+            text: text.to_string(),
+            idempotency_key: None,
+        }
+    }
+
+    /// Reserve the Cook's next attempt from `source` the way an earlier
+    /// review did, leaving no feedback pending.
+    fn earlier_rework(cook_id: &str, source: &str) -> String {
+        let store =
+            crate::agent_task_feedback::CookFeedbackStore::from_current_data_root().unwrap();
+        let (earlier, _) = store
+            .submit(
+                cook_id,
+                "earlier",
+                "reviewer",
+                "review",
+                "Earlier review",
+                "earlier",
+            )
+            .unwrap();
+        let successor = super::super::super::retry(source, Default::default())
+            .unwrap()
+            .record
+            .run_id;
+        store
+            .acknowledge_attempt(cook_id, &[earlier], Some(&successor))
+            .unwrap();
+        successor
+    }
+
+    #[test]
+    fn published_cook_with_exhausted_budget_admits_a_review_rework() {
+        homeboy_core::test_support::with_isolated_home(|home| {
+            let _gh = open_pr_gh(home);
+            let cook_id = "cook-19543-exhausted";
+            // `--attempts 1`, spent by the attempt that published the PR.
+            let source = cook(cook_id, 1);
+            publish(&source, "54b806b");
+
+            let result =
+                super::super::super::submit_cook_feedback(submission(cook_id, "Fix the review"))
+                    .expect("a published Cook takes review feedback on a fresh budget");
+
+            let successor = result["run_id"].as_str().expect("continuation run ID");
+            assert_ne!(successor, source);
+            assert_eq!(result["created"], true);
+            let recipe = load_recipe(cook_id).unwrap();
+            assert_eq!(recipe.attempts.len(), 2);
+            assert_eq!(recipe.attempts[1].attempt, 2);
+            assert_eq!(recipe.attempts[1].run_id, successor);
+            let plan = &recipe.attempts[1].plan.tasks[0];
+            assert_eq!(plan.inputs["cook_loop"]["operator_feedback"], true);
+            assert_eq!(plan.workspace.task_url.as_deref(), Some(PR));
+            let feedback = crate::agent_task_feedback::CookFeedbackStore::from_current_data_root()
+                .unwrap()
+                .list(cook_id)
+                .unwrap();
+            assert_eq!(feedback.len(), 1);
+            assert_eq!(
+                feedback[0].state,
+                crate::agent_task_feedback::FeedbackState::Pending
+            );
+        });
+    }
+
+    #[test]
+    fn default_candidate_is_the_published_head_not_a_superseded_attempt() {
+        homeboy_core::test_support::with_isolated_home(|home| {
+            let _gh = open_pr_gh(home);
+            let cook_id = "cook-19543-candidate";
+            let first = cook(cook_id, 3);
+            // Attempt 1 left a candidate that attempt 2 superseded.
+            let mut superseded = promotion(&first);
+            superseded
+                .candidate
+                .as_mut()
+                .expect("fixture candidate")
+                .candidate_sha = "183c791".to_string();
+            test_lifecycle_store()
+                .record_promotion(&first, serde_json::to_value(superseded).unwrap())
+                .unwrap();
+            succeed(&first);
+            let published = earlier_rework(cook_id, &first);
+            publish(&published, "54b806b");
+
+            let result =
+                super::super::super::submit_cook_feedback(submission(cook_id, "Rework the PR"))
+                    .expect("feedback lands on the published Cook");
+
+            assert_eq!(result["feedback"]["candidate_sha"], "54b806b");
+            assert_ne!(result["run_id"], published.as_str());
+        });
+    }
+
+    #[test]
+    fn feedback_no_continuation_consumes_is_refused_not_queued() {
+        homeboy_core::test_support::with_isolated_home(|home| {
+            let _gh = open_pr_gh(home);
+            let cook_id = "cook-19543-unconsumed";
+            let source = cook(cook_id, 3);
+            publish(&source, "54b806b");
+            // A rework attempt already dispatched its provider, so it can
+            // never read feedback submitted now.
+            let live = earlier_rework(cook_id, &source);
+            agent_task_lifecycle::rewrite_record_for_test(&live, |record| {
+                record.set_state_for_test(RunExecutionState::Running);
+                record.lifecycle.execution.state = record.state().into();
+            })
+            .unwrap();
+
+            let error =
+                super::super::super::submit_cook_feedback(submission(cook_id, "Late review"))
+                    .expect_err("feedback nothing consumes is refused");
+
+            assert!(
+                error.message.contains("no continuation can consume it"),
+                "{error:?}"
+            );
+            let feedback = crate::agent_task_feedback::CookFeedbackStore::from_current_data_root()
+                .unwrap()
+                .list(cook_id)
+                .unwrap();
+            assert!(
+                feedback
+                    .iter()
+                    .all(|item| item.state != crate::agent_task_feedback::FeedbackState::Pending),
+                "{feedback:?}"
+            );
+            assert_eq!(load_recipe(cook_id).unwrap().attempts.len(), 2);
+        });
+    }
+
+    #[test]
+    fn exhausted_review_rework_refuses_with_the_pr_rework_command() {
+        homeboy_core::test_support::with_isolated_home(|home| {
+            let _gh = open_pr_gh(home);
+            let cook_id = "cook-19543-rework-exhausted";
+            let source = cook(cook_id, 1);
+            publish(&source, "54b806b");
+            let rework = earlier_rework(cook_id, &source);
+            agent_task_lifecycle::rewrite_record_for_test(&rework, |record| {
+                record.set_state_for_test(RunExecutionState::Failed);
+                record.lifecycle.execution.state = record.state().into();
+            })
+            .unwrap();
+
+            let error =
+                super::super::super::submit_cook_feedback(submission(cook_id, "Another review"))
+                    .expect_err("the rework's own budget is spent");
+
+            assert!(
+                error
+                    .message
+                    .contains(&format!("homeboy agent-task cook --task-url {PR}")),
+                "{error:?}"
+            );
+            assert!(super::super::super::is_review_rework_budget_spent(&error));
+            // `cook --task-url <PR>` asks the same decision and admits a new Cook.
+            let admission = super::super::super::published_feedback_admission(cook_id)
+                .expect_err("the shared decision refuses too");
+            assert!(super::super::super::is_review_rework_budget_spent(
+                &admission
+            ));
+            let feedback = crate::agent_task_feedback::CookFeedbackStore::from_current_data_root()
+                .unwrap()
+                .list(cook_id)
+                .unwrap();
+            assert!(feedback
+                .iter()
+                .all(|item| item.state != crate::agent_task_feedback::FeedbackState::Pending));
+        });
+    }
+}

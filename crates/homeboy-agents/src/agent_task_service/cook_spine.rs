@@ -1061,7 +1061,12 @@ pub(super) fn run_cook_spine(
         .find(|attempt| attempt.run_id == run_id)
         .map(|attempt| attempt.attempt)
         .unwrap_or(1);
-    let attempt_limit = max_attempts;
+    // A review rework after a publication runs on its own attempt budget.
+    let attempt_limit = max_attempts.saturating_add(super::cook_recovery::review_rework_base(
+        lifecycle_store,
+        &recipe,
+        first_attempt,
+    )?);
     let mut attempt = first_attempt;
     while attempt <= attempt_limit {
         // Attempt boundary. Checked before any provider work is dispatched, so
@@ -2062,7 +2067,7 @@ pub(super) fn run_cook_spine(
                 });
                 let replace_semantic_attempt =
                     phase == PreArtifactInterruptionPhase::BeforeProviderStart;
-                if !replace_semantic_attempt && attempt >= max_attempts {
+                if !replace_semantic_attempt && attempt >= attempt_limit {
                     publish_latest_incomplete_draft(&options, lifecycle_store)?;
                     return Ok(pre_artifact_interruption_report(stores,
                         cook_id,

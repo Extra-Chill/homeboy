@@ -114,9 +114,14 @@ pub(crate) fn validate_cook_request_with_provenance(
     validate_cook_request(args, provenance, cook_title_policy(args))
 }
 
+/// Route an owned PR to its Cook's `cook-feedback` while that Cook can take
+/// feedback. Once its review rework has spent its budget, a new Cook adopts
+/// the PR through PR-URL rework. Any other refusal is surfaced as-is. Both
+/// commands ask the same `published_feedback_admission` decision.
 fn refuse_owned_pr_task(task_url: Option<&str>) -> homeboy::core::Result<()> {
     use homeboy::agents::agent_task_service::{
-        is_github_pull_request_url, resolve_published_cook_id,
+        is_github_pull_request_url, is_review_rework_budget_spent, published_feedback_admission,
+        resolve_published_cook_id,
     };
     let Some(url) = task_url.filter(|url| is_github_pull_request_url(url)) else {
         return Ok(());
@@ -124,6 +129,11 @@ fn refuse_owned_pr_task(task_url: Option<&str>) -> homeboy::core::Result<()> {
     let Some(cook_id) = resolve_published_cook_id(url)? else {
         return Ok(());
     };
+    match published_feedback_admission(&cook_id) {
+        Ok(()) => {}
+        Err(error) if is_review_rework_budget_spent(&error) => return Ok(()),
+        Err(error) => return Err(error),
+    }
     let cook = homeboy::core::error::posix_quote_arg(&cook_id);
     let command = format!("homeboy agent-task cook-feedback {cook} --file feedback.md");
     Err(homeboy::core::Error::validation_invalid_argument(

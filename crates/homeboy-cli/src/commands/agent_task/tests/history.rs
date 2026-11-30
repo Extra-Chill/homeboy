@@ -122,7 +122,49 @@ fn history_and_status_find_a_detached_publication_beyond_the_first_storage_page(
 
 #[test]
 fn cook_refuses_an_owned_pr_before_creating_a_new_run() {
-    with_isolated_home(|_| {
+    with_isolated_home(|home| {
+        // The owning Cook's PR is open on GitHub.
+        let bin = home.path().join("open-pr-gh-bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        homeboy_test_support::write_executable(
+            &bin.join("gh"),
+            "#!/bin/sh\ncase \"$*\" in 'pr view '*' --json state') echo '{\"state\":\"OPEN\"}' ;; *) exit 1 ;; esac\n",
+            0o755,
+        )
+        .unwrap();
+        let _gh = homeboy::core::test_support::EnvVarGuard::set(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+        );
+        // `--attempts 1`, spent by the publishing attempt: a review rework
+        // still has its own budget, so the PR routes to cook-feedback.
+        homeboy::agents::agent_task_service::CookRecipeStore::from_current_data_root()
+            .unwrap()
+            .persist_recipe(&homeboy::agents::agent_task_service::AgentTaskCookRecipe {
+                schema: homeboy::agents::agent_task_service::COOK_RECIPE_SCHEMA.to_string(),
+                cook_id: "owning-cook".to_string(),
+                attempts: vec![
+                    homeboy::agents::agent_task_service::AgentTaskCookRecipeAttempt {
+                        attempt: 1,
+                        run_id: "owning-attempt".to_string(),
+                        plan: test_plan(),
+                        lineage: None,
+                    },
+                ],
+                promotion_transport: json!({}),
+                gate_policy: json!({}),
+                retry_budget: json!({"max_attempts": 1}),
+                finalization: json!({}),
+                source_refs: Vec::new(),
+                runtime_generation: "test".to_string(),
+                sensitive_mappings: Vec::new(),
+                harvest_context:
+                    homeboy::agents::agent_task_scheduler::HarvestExecutionContext::from_current_process()
+                        .unwrap(),
+                defaulted_gate_runner: false,
+                preacceptance_fallback: None,
+            })
+            .unwrap();
         persist_cook_run(
             "owning-attempt",
             "owning-cook",
