@@ -60,8 +60,7 @@ fn project_action_eligibility(
     };
     let resume = resume_availability(record, state);
     let placement_update = placement_update_availability(record, state);
-    let retry = retry_availability(record, state, plan, roots)
-        .unwrap_or_else(|error| indeterminate(error.message));
+    let retry = retry_availability(record, state, plan, roots);
     let reconcile = reconcile_availability(record, state);
 
     ControlPlaneActionEligibilityReport {
@@ -333,28 +332,14 @@ fn resume_availability(
     }
 }
 
-/// Mutation admission uses the same decision as the projection, but
-/// propagates transient failures instead of treating them as refusals.
-pub(crate) fn retry_action_unavailability(
-    record: &AgentTaskRunRecord,
-) -> homeboy_core::Result<Option<String>> {
-    let jobs = super::run_owner::SupervisorJobs::default();
-    let state = CookRunState::of_at(record, chrono::Utc::now(), &jobs);
-    let (availability, reason) = retry_availability(record, &state, None, None)?;
-    Ok((availability == ControlPlaneActionAvailability::Unavailable).then_some(reason))
-}
-
 fn retry_availability(
     record: &AgentTaskRunRecord,
     state: &CookRunState,
     plan: Option<&AgentTaskPlan>,
     roots: Option<&homeboy_core::paths::PathRoots>,
-) -> homeboy_core::Result<(ControlPlaneActionAvailability, String)> {
-    // The projection can render a transient error as indeterminate; admission
-    // must receive the original error and roll back its transaction.
-    let refusal = |reason: &str| Ok(unavailable(reason));
+) -> (ControlPlaneActionAvailability, String) {
     if resource_guard_blocks_replay(record, state) {
-        return refusal(
+        return unavailable(
             "runner resource guard stopped this attempt; retry would hit the same guard",
         );
     }
@@ -362,19 +347,17 @@ fn retry_availability(
     // Let durable Cook admission decide that case, not generic run eligibility.
     let terminal_cook = state.terminal && record.metadata["cook_id"].is_string();
     if !state.retryable && !terminal_cook {
-        return refusal("retry requires a failed, cancelled, or partial-failure run");
+        return unavailable("retry requires a failed, cancelled, or partial-failure run");
     }
     if record.acceptance.as_ref().is_some_and(|acceptance| {
         acceptance.repair_attempts > 1
             || (acceptance.repair_attempts > 0
                 && acceptance.verdict != super::AgentTaskAcceptanceVerdict::Rejected)
     }) {
-        return refusal("acceptance rejection repair budget is exhausted for this lineage");
+        return unavailable("acceptance rejection repair budget is exhausted for this lineage");
     }
     if super::is_unmaterialized_cook_admission(record) {
-        return Ok(unavailable(
-            super::unmaterialized_cook_retry_error(record).message,
-        ));
+        return unavailable(super::unmaterialized_cook_retry_error(record).message);
     }
     if record.metadata["cook_id"].is_string() {
         // The projection reads the same installation the record came from.
@@ -387,26 +370,25 @@ fn retry_availability(
         });
         match admission {
             Ok(crate::agent_task_service::RetryProjectionAdmission::DurableCook) => {
-                return Ok(available(
+                return available(
                 "durable Cook retry is admitted; runtime admission will be revalidated before execution",
-            ))
+            )
             }
             Ok(crate::agent_task_service::RetryProjectionAdmission::GenericLifecycle) if !state.retryable => {
-                return refusal("generic retry requires a failed, cancelled, or partial-failure run");
+                return unavailable("generic retry requires a failed, cancelled, or partial-failure run");
             }
             Ok(crate::agent_task_service::RetryProjectionAdmission::GenericLifecycle) => {
-                return Ok(available(
+                return available(
                     "generic lifecycle retry is admitted; runtime admission will be revalidated before execution",
-                ))
+                )
             }
-            Err(error) if error.retryable == Some(true) => return Err(error),
-            Err(error) => return Ok(unavailable(format!(
+            Err(error) => return unavailable(format!(
                 "durable Cook retry is unavailable: {}; inspect this exact attempt with: homeboy agent-task status {}",
                 error.message, record.run_id
-            ))),
+            )),
         }
     }
-    Ok(match plan {
+    match plan {
         Some(plan) if super::plan_has_retry_materialization_identity(plan) => {
             indeterminate(
                 "durable plan is materializable; retry lineage and runtime admission require store preflight",
@@ -414,7 +396,7 @@ fn retry_availability(
         }
         Some(_) => unavailable("durable plan lacks retry materialization identity"),
         None => indeterminate("durable plan was unavailable to the eligibility projection"),
-    })
+    }
 }
 
 #[cfg(test)]

@@ -388,12 +388,7 @@ fn lock_capacity_ledger(ledger: &Path) -> Result<File> {
                 Some("open capacity reservation lock".to_string()),
             )
         })?;
-    crate::config::lock_exclusive_bounded(
-        &lock,
-        &lock_path,
-        "capacity reservation",
-        "lock capacity reservation ledger",
-    )?;
+    crate::config::lock_exclusive_bounded(&lock, &lock_path, "lock capacity reservation ledger")?;
     Ok(lock)
 }
 
