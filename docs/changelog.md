@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.511.3] - 2026-11-30
+
+### Fixed
+- admit a new Cook on an owned PR once its owner can be succeeded
+- build the workspace tree from the checkout's own index
+
 ## [0.511.2] - 2026-11-30
 
 ### Fixed
