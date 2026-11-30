@@ -1088,6 +1088,57 @@ fn cook_recovery_blocks_a_repeated_non_progressing_step_on_every_surface() {
     });
 }
 
+/// A retry whose control-plane action lost its own effect lease before any
+/// provider work ran.
+struct LeaseConflictRetry(std::sync::atomic::AtomicUsize);
+
+impl crate::agent_task_service::CookRecoveryPerformer for LeaseConflictRetry {
+    fn retry(&self, _: &str) -> Result<(Value, i32)> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(homeboy_core::Error::validation_invalid_argument(
+            "action",
+            "Invalid argument 'lease_fence': control-plane effect lease is stale or terminal",
+            None,
+            None,
+        ))
+    }
+    fn preflight_continue_cook(&self, _: &str, _: bool) -> Result<(Value, i32)> {
+        panic!("recovery performs, it does not preflight")
+    }
+    fn reconcile(&self, _: &str) -> Result<(Value, i32)> {
+        panic!("must not reconcile")
+    }
+    fn adopt(&self, _: &str, _: &str) -> Result<(Value, i32)> {
+        panic!("must not adopt")
+    }
+}
+
+/// #19556: a step that failed on its own action's lease conflict leaves the
+/// Cook recoverable. The next `recover` performs the step again instead of
+/// reporting it as a repeated, non-progressing failure.
+#[test]
+fn cook_recovery_retries_a_step_that_failed_on_a_lease_conflict() {
+    use crate::agent_task_service::CookRecoveryStep;
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let options = retryable_pre_provider_cook("cook-recover-lease-conflict", 3);
+        let cook = &options.identity.cook_id;
+        let performer = LeaseConflictRetry(Default::default());
+        for attempt in 1..=2 {
+            let (report, exit) =
+                crate::agent_task_service::recover_cook(cook, Default::default(), &performer)
+                    .unwrap();
+            assert_eq!(exit, 1, "{report:#?}");
+            assert_eq!(report.step, CookRecoveryStep::Retry, "{report:#?}");
+            assert_eq!(
+                performer.0.load(std::sync::atomic::Ordering::SeqCst),
+                attempt
+            );
+        }
+        let plan = crate::agent_task_service::plan_cook_recovery(cook).unwrap();
+        assert_eq!(plan.step, CookRecoveryStep::Retry, "{plan:#?}");
+    });
+}
+
 /// A second gate Homeboy added to the declared verify gate, whose failure
 /// carries `status` and the given evidence.
 fn push_added_gate(

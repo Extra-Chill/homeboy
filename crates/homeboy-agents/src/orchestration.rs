@@ -1958,8 +1958,8 @@ impl OrchestrationService<LifecycleStoreLookup> {
                 request,
                 &accepted_at,
             )?;
-            observation
-                .terminalize_control_plane_effect(
+            let recovered = observation
+                .terminalize_finished_control_plane_effect(
                     &request.effect_id,
                     lease.lease_fence,
                     &ControlPlaneEffectTerminal {
@@ -1976,7 +1976,12 @@ impl OrchestrationService<LifecycleStoreLookup> {
                         },
                     },
                 )
-                .map_err(map_lifecycle_error)?;
+                .map_err(map_lifecycle_error)?
+                .terminal
+                .ok_or_else(|| {
+                    ControlPlaneError::unavailable("terminal action effect has no acknowledgement")
+                })?
+                .acknowledgement;
             ensure_action_events_in_store(
                 &self.lookup.store,
                 &record,
@@ -2380,8 +2385,10 @@ impl OrchestrationService<LifecycleStoreLookup> {
             result,
             message,
         };
-        observation
-            .terminalize_control_plane_effect(
+        // A lease starved of renewals while the action ran still records this
+        // owner's finished result instead of failing the step (#19556).
+        let result = observation
+            .terminalize_finished_control_plane_effect(
                 &request.effect_id,
                 lease.lease_fence,
                 &ControlPlaneEffectTerminal {
@@ -2398,7 +2405,12 @@ impl OrchestrationService<LifecycleStoreLookup> {
                     },
                 },
             )
-            .map_err(map_lifecycle_error)?;
+            .map_err(map_lifecycle_error)?
+            .terminal
+            .ok_or_else(|| {
+                ControlPlaneError::unavailable("terminal action effect has no acknowledgement")
+            })?
+            .acknowledgement;
         ensure_action_events_in_store(
             &self.lookup.store,
             &record,

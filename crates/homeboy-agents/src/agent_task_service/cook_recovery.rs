@@ -2622,9 +2622,14 @@ fn record_recovery_progress(
 ) {
     // Contention is transient, not evidence that the step cannot progress;
     // nor is a client that was signalled or outlived its admission bound
-    // before its gates ran (#18042).
+    // before its gates ran (#18042); nor is an action that lost its own
+    // control-plane effect lease before recording its result (#19556).
     if report.failure.as_ref().is_some_and(|failure| {
-        failure["code"] == STORE_BUSY_CODE || failure["details"]["foreground_wait"].is_object()
+        failure["code"] == STORE_BUSY_CODE
+            || failure["details"]["foreground_wait"].is_object()
+            || failure["message"]
+                .as_str()
+                .is_some_and(homeboy_core::observation::is_control_plane_lease_conflict_message)
     }) {
         return;
     }
