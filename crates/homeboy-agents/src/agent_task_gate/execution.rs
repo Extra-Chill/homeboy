@@ -847,6 +847,12 @@ pub(super) fn run_gate_argv_local(
             super::test_evidence::adapter_test_results(text.lines())
                 .is_some_and(|counts| counts.total == 0)
         });
+        if visibility != AgentTaskGateVisibility::Private && exit_code == 0 && !zero_tests {
+            report.test_artifacts = std::mem::take(&mut collector.artifacts)
+                .into_iter()
+                .filter(super::phases::GateTestArtifact::is_outcome)
+                .collect();
+        }
         if (exit_code != 0 || zero_tests) && visibility != AgentTaskGateVisibility::Private {
             report.test_artifacts = std::mem::take(&mut collector.artifacts);
             let diagnostics = report

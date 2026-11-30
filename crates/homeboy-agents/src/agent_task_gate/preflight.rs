@@ -65,6 +65,7 @@ pub(crate) fn preflight_verify_gate_options(cwd: &Path, gates: &VerifyGateOption
         && gates.gate_environment.extension_inputs.is_empty()
         && gates.gate_environment.data_inputs.is_empty()
         && gates.gate_environment.requirements == AgentTaskGateRequirements::default()
+        && gates.self_review.is_none()
     {
         return Ok(());
     }
@@ -113,6 +114,10 @@ pub(crate) fn preflight_verify_gate_options(cwd: &Path, gates: &VerifyGateOption
             )
             .map_err(|error| gate_target_preflight_error(cwd, &gate, &probe, error))?;
         }
+    }
+    // The reviewer runs at the gates' own placement, not per declared runner.
+    if let Some(policy) = &gates.self_review {
+        policy.preflight(cwd, gates)?;
     }
     Ok(())
 }

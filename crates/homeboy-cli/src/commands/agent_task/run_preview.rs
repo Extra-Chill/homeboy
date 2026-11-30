@@ -153,6 +153,12 @@ pub(crate) fn preview_cook(
                 .cloned(),
             gate_workspace,
         )?);
+    if args.self_review.self_review.is_some() {
+        record_preview_phase(&mut progress, "self_review_preflight");
+        with_preview_heartbeat(&mut progress, "self_review_preflight", || {
+            preview_self_review_preflight(&args, &placement)
+        })?;
+    }
     record_preview_phase(&mut progress, "provider_preflight");
 
     // Preview binds evidence to the same resolved workspace, but only projects
@@ -252,7 +258,17 @@ pub(crate) fn preview_cook(
 }
 
 pub(super) fn preflight_cook_gates(args: &AgentTaskCookArgs) -> homeboy::core::Result<()> {
+    let (mut gates, workspace) = cook_preflight_gates(args)?;
+    preflight_resolved_cook_gates(&mut gates, &workspace)
+}
+
+/// The gate policy and workspace Cook admission preflights, self-review
+/// included.
+fn cook_preflight_gates(
+    args: &AgentTaskCookArgs,
+) -> homeboy::core::Result<(homeboy::agents::agent_task_gate::VerifyGateOptions, PathBuf)> {
     let mut gates: homeboy::agents::agent_task_gate::VerifyGateOptions = args.gates.clone().into();
+    args.self_review.apply_to(&mut gates);
     let workspace = cook_gate_preflight_workspace(args)?;
     gates.gate_environment.component_cwd = args
         .repository_identity
@@ -263,7 +279,23 @@ pub(super) fn preflight_cook_gates(args: &AgentTaskCookArgs) -> homeboy::core::R
         homeboy::agents::agent_task_service::admitted_component_id(
             args.repository_identity.as_ref(),
         );
-    preflight_resolved_cook_gates(&mut gates, &workspace)
+    Ok((gates, workspace))
+}
+
+/// Preview defers gate preflight to submission, except the reviewer: one
+/// that cannot run at the Cook's placement is refused here (#19613).
+fn preview_self_review_preflight(
+    args: &AgentTaskCookArgs,
+    placement: &Value,
+) -> homeboy::core::Result<()> {
+    let (mut gates, workspace) = cook_preflight_gates(args)?;
+    if placement["selected"] == "lab" {
+        gates.gate_environment.lab_runner = placement["selected_runner"]
+            .as_str()
+            .map(str::to_owned)
+            .or(gates.gate_environment.lab_runner);
+    }
+    gates.preflight_self_review(&workspace)
 }
 
 pub(super) fn cook_gate_preflight_workspace(

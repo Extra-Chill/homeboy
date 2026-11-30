@@ -750,6 +750,7 @@ fn admit_cook_spine(
         && options.gates.gate_package_artifacts.is_empty()
         && options.gates.gate_environment.extension_inputs.is_empty()
         && options.gates.gate_environment.data_inputs.is_empty()
+        && options.gates.self_review.is_none()
     {
         Ok(())
     } else {

@@ -1,7 +1,9 @@
 //! Opt-in Cook self-review (#19588).
 //!
 //! A Cook that declares a reviewer extension runs the shared `review ai`
-//! service against its green candidate before publication. Only a completed
+//! command against its green candidate before publication, as a gate command
+//! at the Cook's gate placement (#19613). A reviewer that cannot run there is
+//! refused at admission. Only a completed
 //! review with a `block` verdict blocks; it becomes gate feedback for the next
 //! attempt. A skipped, failed, timed-out or invalid review is recorded and never
 //! blocks. Homeboy authors no rubric: the request carries the repository's own
@@ -10,9 +12,9 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use homeboy_core::engine::execution_context::{self, ResolveOptions};
 use homeboy_core::finding::HomeboyFinding;
 use homeboy_core::git::run_git;
+use homeboy_core::{Error, Result};
 use homeboy_review::review::ai::{self, AiReviewExecution, AiReviewVerdict};
 use serde::{Deserialize, Serialize};
 
@@ -20,8 +22,10 @@ use crate::agent_task_cook_loop::{
     AgentTaskCookLoopFailureDiagnostic, AgentTaskCookLoopGateFailure,
 };
 use crate::agent_task_gate::{
-    AgentTaskGateDiagnosticProducer, AgentTaskGateFailureClassification, AgentTaskGateRevealPolicy,
-    AgentTaskGateVisibility,
+    preflight_gate_toolchains, run_gate_command_with_supervision, AgentTaskGateDiagnosticProducer,
+    AgentTaskGateEnvironmentPolicy, AgentTaskGateFailureClassification, AgentTaskGateReport,
+    AgentTaskGateRevealPolicy, AgentTaskGateToolchainRequirement, AgentTaskGateVisibility,
+    VerifyGateOptions,
 };
 
 pub const AGENT_TASK_SELF_REVIEW_SCHEMA: &str = "homeboy/agent-task-self-review/v1";
@@ -196,34 +200,147 @@ impl AgentTaskSelfReview {
     }
 }
 
+/// Bound on the task text carried on the reviewer's command line, below the
+/// per-argument limit of the shell the gate runs it through.
+const MAX_TASK_BYTES: usize = 32 * 1024;
+/// Time the gate gets beyond the reviewer's own budget for placement setup
+/// (candidate materialization, extension linking) and reporting.
+const GATE_SETUP_ALLOWANCE: Duration = Duration::from_secs(300);
+
+impl AgentTaskSelfReviewPolicy {
+    /// The Cook's own gate environment (placement included) with the reviewer
+    /// linked into it. A reviewer needs no dependency hydration.
+    fn gate_environment(&self, gates: &VerifyGateOptions) -> AgentTaskGateEnvironmentPolicy {
+        let mut environment = gates.gate_environment.clone();
+        environment.hydrate_dependencies = false;
+        environment.hydrate_rust_cache = false;
+        if !environment.named_extensions.contains(&self.extension) {
+            environment.named_extensions.push(self.extension.clone());
+        }
+        environment
+    }
+
+    /// `homeboy review ai` arguments selecting this reviewer for the component
+    /// at `path`, relative to the repository root the gate runs from.
+    fn review_ai_args(&self, component_id: Option<&str>, path: &str) -> Vec<String> {
+        let mut args = ["--placement", "local", "review", "ai"]
+            .map(str::to_string)
+            .to_vec();
+        args.extend(component_id.map(str::to_string));
+        args.extend([
+            "--path".to_string(),
+            path.to_string(),
+            "--extension".to_string(),
+            self.extension.clone(),
+        ]);
+        args
+    }
+
+    /// Refuse a reviewer that cannot run at the gates' placement, before any
+    /// work: the same `review ai` resolution, run with `--preflight-only` in
+    /// the environment the review will run in (#19613).
+    pub(crate) fn preflight(&self, root: &Path, gates: &VerifyGateOptions) -> Result<()> {
+        let environment = self.gate_environment(gates);
+        let path = environment
+            .component_cwd
+            .clone()
+            .filter(|path| !path.is_empty())
+            .unwrap_or_else(|| ".".to_string());
+        let mut probe_arguments = self.review_ai_args(environment.component_id(), &path);
+        probe_arguments.push("--preflight-only".to_string());
+        let probe = AgentTaskGateToolchainRequirement {
+            command: "homeboy".to_string(),
+            resolve_only: false,
+            probe_arguments,
+        };
+        preflight_gate_toolchains(
+            root,
+            &environment,
+            std::slice::from_ref(&probe),
+            &[],
+            None,
+            gates.gate_timeout(),
+        )
+        .map_err(|cause| self.unavailable(&environment, &probe, cause))
+    }
+
+    fn unavailable(
+        &self,
+        environment: &AgentTaskGateEnvironmentPolicy,
+        probe: &AgentTaskGateToolchainRequirement,
+        cause: Error,
+    ) -> Error {
+        // A probe the Lab transport never ran says nothing about the reviewer.
+        if crate::agent_task_gate::placement::is_lab_gate_transport_failure(&cause) {
+            return cause;
+        }
+        let placement = environment
+            .lab_runner
+            .as_deref()
+            .map(|runner| format!("Lab runner `{runner}`"))
+            .unwrap_or_else(|| "this host".to_string());
+        let message = cause
+            .details
+            .pointer("/diagnostic/message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(&cause.message);
+        let remediation = format!(
+            "Install the reviewer extension `{}` with its provider and authentication on {placement}, or drop --self-review, then retry Cook.",
+            self.extension
+        );
+        let mut error = Error::validation_invalid_argument(
+            "self-review",
+            format!(
+                "self-review extension `{}` cannot run at the Cook's placement ({placement}): `{} {}` failed: {message}. {remediation}",
+                self.extension,
+                probe.command,
+                probe.probe_arguments.join(" "),
+            ),
+            Some(self.extension.clone()),
+            None,
+        );
+        error.retryable = Some(false);
+        error.details = serde_json::json!({
+            "failure_classification": "self_review_unavailable",
+            "extension": self.extension,
+            "lab_runner": environment.lab_runner,
+            "probe": {"command": probe.command, "arguments": probe.probe_arguments},
+            "remediation": remediation,
+            "cause": {"code": cause.code.as_str(), "message": message, "details": cause.details},
+        });
+        error
+    }
+}
+
 /// Review `candidate_sha` of the repository at `repository` with the declared
-/// reviewer. The candidate is checked out detached in a temporary worktree, so
-/// the review sees exactly the committed candidate. Every failure to review is
-/// returned as non-blocking evidence, never as an error.
+/// reviewer. The candidate is checked out detached in a temporary worktree,
+/// and `review ai` runs on it as a gate command: at the gates' placement,
+/// through the runner path their deterministic gates use. Every failure to
+/// review is returned as non-blocking evidence, never as an error.
 pub fn review_candidate(
     policy: &AgentTaskSelfReviewPolicy,
+    gates: &VerifyGateOptions,
     component_id: Option<&str>,
     repository: &Path,
-    candidate_sha: &str,
-    base: &str,
+    candidate: (&str, &str),
     task: Option<&str>,
 ) -> AgentTaskSelfReview {
-    match run_review(policy, component_id, repository, candidate_sha, base, task) {
+    match run_review(policy, gates, component_id, repository, candidate, task) {
         Ok(review) => review,
         Err(error) => {
-            AgentTaskSelfReview::infrastructure_failure(policy, candidate_sha, error.message)
+            AgentTaskSelfReview::infrastructure_failure(policy, candidate.0, error.message)
         }
     }
 }
 
 fn run_review(
     policy: &AgentTaskSelfReviewPolicy,
+    gates: &VerifyGateOptions,
     component_id: Option<&str>,
     repository: &Path,
-    candidate_sha: &str,
-    base: &str,
+    (candidate_sha, base): (&str, &str),
     task: Option<&str>,
-) -> homeboy_core::Result<AgentTaskSelfReview> {
+) -> Result<AgentTaskSelfReview> {
     let root = PathBuf::from(
         run_git(repository, &["rev-parse", "--show-toplevel"], "self-review")?.trim(),
     );
@@ -234,36 +351,115 @@ fn run_review(
                 .ok()
                 .and_then(|root| path.strip_prefix(root).ok().map(Path::to_path_buf))
         })
-        .unwrap_or_default();
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let base = run_git(repository, &["rev-parse", "--verify", base], "self-review")?
+        .trim()
+        .to_string();
     let checkout = CandidateCheckout::add(&root, candidate_sha)?;
-    let context = execution_context::resolve(&ResolveOptions {
-        component_id: component_id.map(str::to_string),
-        path_override: Some(
-            checkout
-                .path
-                .join(component_dir)
-                .to_string_lossy()
-                .into_owned(),
-        ),
-        extension_overrides: vec![policy.extension.clone()],
-        ..Default::default()
-    })?;
-    let result = ai::run(
-        &context,
-        base,
-        task,
-        Duration::from_secs(policy.timeout_seconds),
+    let mut args = policy.review_ai_args(component_id, &component_dir.to_string_lossy());
+    args.extend([
+        "--changed-since".to_string(),
+        base.clone(),
+        "--ai-timeout-seconds".to_string(),
+        policy.timeout_seconds.to_string(),
+    ]);
+    if let Some(task) = task.filter(|task| !task.trim().is_empty()) {
+        args.extend(["--task".to_string(), bounded_task(task)]);
+    }
+    // `HOMEBOY_LINT_BASE` makes a Lab placement materialize the candidate
+    // with its base commit, which `review ai` diffs against.
+    let command = format!(
+        "HOMEBOY_LINT_BASE={base} homeboy {}",
+        homeboy_engine_primitives::shell::quote_args(&args)
+    );
+    let mut supervision = gates.declared_supervision();
+    supervision.timeout = Duration::from_secs(policy.timeout_seconds) + GATE_SETUP_ALLOWANCE;
+    // A reviewer may think silently for its whole budget.
+    supervision.no_progress_timeout = supervision.timeout;
+    let report = run_gate_command_with_supervision(
+        &checkout.path,
+        0,
+        &command,
+        AgentTaskGateVisibility::Visible,
+        AgentTaskGateRevealPolicy::FullEvidence,
+        None,
+        Some(&supervision),
+        &policy.gate_environment(gates),
+        &[],
     )?;
+    let outcome = report
+        .test_artifacts
+        .iter()
+        .find(|artifact| artifact.reference == ai::GATE_ARTIFACT_REFERENCE)
+        .and_then(|artifact| serde_json::from_str::<ai::AiReviewOutcome>(&artifact.contents).ok());
+    let Some(outcome) = outcome else {
+        return Ok(AgentTaskSelfReview::infrastructure_failure(
+            policy,
+            candidate_sha,
+            no_outcome_reason(&report),
+        ));
+    };
+    if outcome.head_sha != candidate_sha {
+        return Ok(AgentTaskSelfReview::infrastructure_failure(
+            policy,
+            candidate_sha,
+            format!(
+                "review ai reviewed {}, not the candidate {candidate_sha}",
+                outcome.head_sha
+            ),
+        ));
+    }
     Ok(AgentTaskSelfReview {
         schema: self_review_schema(),
-        reviewer: result.provider,
+        reviewer: outcome.provider,
         candidate_sha: candidate_sha.to_string(),
-        execution: result.execution,
-        verdict: result.verdict,
-        findings: result.findings,
-        reason: result.reason,
-        duration_ms: result.duration_ms,
+        execution: outcome.execution,
+        verdict: outcome.verdict,
+        findings: outcome.findings,
+        reason: outcome.reason,
+        duration_ms: outcome.duration_ms,
     })
+}
+
+/// Why a reviewer gate produced no outcome, from the gate's own evidence.
+fn no_outcome_reason(report: &AgentTaskGateReport) -> String {
+    let detail = report
+        .failure_evidence
+        .as_ref()
+        .map(|evidence| evidence.summary.trim().to_string())
+        .filter(|summary| !summary.is_empty())
+        .unwrap_or_else(|| {
+            report
+                .stderr
+                .lines()
+                .rev()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        });
+    let placement = report
+        .environment
+        .lab_runner
+        .as_deref()
+        .map(|runner| format!(" on Lab runner `{runner}`"))
+        .unwrap_or_default();
+    format!(
+        "review ai{placement} produced no outcome (exit {}): {detail}",
+        report.exit_code
+    )
+}
+
+fn bounded_task(task: &str) -> String {
+    if task.len() <= MAX_TASK_BYTES {
+        return task.to_string();
+    }
+    let mut end = MAX_TASK_BYTES;
+    while !task.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n[task truncated]", &task[..end])
 }
 
 /// A detached worktree at the candidate, removed on drop.
@@ -274,9 +470,9 @@ struct CandidateCheckout {
 }
 
 impl CandidateCheckout {
-    fn add(repository: &Path, sha: &str) -> homeboy_core::Result<Self> {
+    fn add(repository: &Path, sha: &str) -> Result<Self> {
         let root = tempfile::tempdir().map_err(|error| {
-            homeboy_core::Error::internal_io(error.to_string(), Some("self_review".to_string()))
+            Error::internal_io(error.to_string(), Some("self_review".to_string()))
         })?;
         let path = root.path().join("candidate");
         let target = path.to_string_lossy().into_owned();

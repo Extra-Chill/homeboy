@@ -848,6 +848,7 @@ impl From<VerifyGateArgs> for VerifyGateOptions {
                 component_cwd: None,
                 extension_inputs: args.gate_extension_inputs,
                 extension_sources: Vec::new(),
+                named_extensions: Vec::new(),
                 data_inputs: args.gate_inputs,
             },
             gate_toolchains: args

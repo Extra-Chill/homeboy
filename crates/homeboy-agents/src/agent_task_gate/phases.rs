@@ -16,6 +16,10 @@ const MAX_PHASE_NAME_LEN: usize = 64;
 const MAX_MARKER_LINE_BYTES: usize = 256;
 const ARTIFACT_MARKER_PREFIX: &str = "homeboy-gate-test-artifact ";
 const MAX_ARTIFACT_LINE_BYTES: usize = 4 * 1024 * 1024;
+/// Artifacts under this reference prefix are the gate's own outcome, which
+/// its caller reads on success as well as failure (Cook self-review's
+/// `review ai` outcome). Other artifacts are failure diagnosis only.
+pub const GATE_OUTCOME_ARTIFACT_PREFIX: &str = "homeboy://gate-outcome/";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GateTestArtifact {
@@ -24,6 +28,10 @@ pub struct GateTestArtifact {
 }
 
 impl GateTestArtifact {
+    pub(crate) fn is_outcome(&self) -> bool {
+        self.reference.starts_with(GATE_OUTCOME_ARTIFACT_PREFIX)
+    }
+
     /// Extension-neutral diagnosis contract: JSON artifacts may supply short
     /// top-level cause/message/detail/reason/summary/remediation strings.
     /// Never scrape log text.

@@ -201,6 +201,14 @@ pub struct ReviewAiArgs {
     pub settings: super::utils::args::SettingArgs,
     #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..=3600))]
     pub ai_timeout_seconds: u64,
+    /// Task the candidate is judged against, carried in the request rubric.
+    #[arg(long, value_name = "TEXT")]
+    pub task: Option<String>,
+    /// Resolve the component and its one reviewer, then exit without
+    /// reviewing. Cook runs this at its placement before any work so a
+    /// reviewer that cannot run there is refused at admission.
+    #[arg(long)]
+    pub preflight_only: bool,
 }
 
 const REVIEW_SCOPED_LAB_UNSUPPORTED_REASON: &str = "Scoped review runs stay local because their lint and test substeps use changed-file scopes that are not represented consistently in the current Lab portability contract yet.";
@@ -498,6 +506,24 @@ fn dispatch_review_plan_step(
     }
 }
 
+/// Inside a deterministic gate (Cook self-review), stream the review outcome
+/// as the gate's artifact handoff: the gate keeps only a bounded stdout tail,
+/// and the final JSON report carries raw provider streams.
+fn hand_off_ai_outcome(result: &review::ai::AiReviewResult) {
+    if std::env::var("HOMEBOY_GATE_ARTIFACT_HANDOFF").as_deref() != Ok("1") {
+        return;
+    }
+    if let Ok(contents) = serde_json::to_string(&result.outcome()) {
+        println!(
+            "homeboy-gate-test-artifact {}",
+            serde_json::json!({
+                "reference": review::ai::GATE_ARTIFACT_REFERENCE,
+                "contents": contents,
+            })
+        );
+    }
+}
+
 pub fn run(mut args: ReviewArgs) -> CmdResult<Value> {
     match args.command.take() {
         Some(ReviewCommand::Ai(child)) => {
@@ -512,6 +538,13 @@ pub fn run(mut args: ReviewArgs) -> CmdResult<Value> {
                 settings_json_overrides: child.settings.setting_json.clone(),
                 ..Default::default()
             })?;
+            if child.preflight_only {
+                let provider = review::ai::preflight(&ctx)?;
+                return Ok((
+                    serde_json::json!({"command": "review ai", "preflight": {"component_id": ctx.component_id, "provider": provider}}),
+                    0,
+                ));
+            }
             let base = child
                 .changed
                 .changed_since()
@@ -530,7 +563,7 @@ pub fn run(mut args: ReviewArgs) -> CmdResult<Value> {
             let result = match review::ai::run(
                 &ctx,
                 base,
-                None,
+                child.task.as_deref(),
                 Duration::from_secs(child.ai_timeout_seconds),
             ) {
                 Ok(result) => result,
@@ -539,6 +572,7 @@ pub fn run(mut args: ReviewArgs) -> CmdResult<Value> {
                     return Err(error);
                 }
             };
+            hand_off_ai_outcome(&result);
             let code = result.command_exit();
             let mut artifact = review::build_artifact(
                 &ctx.component_id,
