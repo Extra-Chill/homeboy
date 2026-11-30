@@ -1099,6 +1099,53 @@ Finalization never marks an existing draft PR ready, with or without
 `--draft-pr`: reworking a draft PR leaves it draft. Draft to ready is an explicit
 operator action (`homeboy git pr ready`).
 
+### Verifying against the PR's CI suite (`--verify-ci`)
+
+For a repository whose pull requests run a full CI suite (homeboy is one),
+`--verify-ci` is the recommended setup. Keep only fast local gates and let the
+PR's required checks decide whether the Cook is done:
+
+```bash
+homeboy agent-task cook \
+  --repo homeboy \
+  --task-url https://github.com/Extra-Chill/homeboy/issues/16691 \
+  --verify 'cargo fmt --all -- --check' \
+  --verify 'cargo check --workspace --all-targets --locked' \
+  --verify-ci \
+  --max-attempts 3 \
+  --prompt @task.md
+```
+
+The Cook then needs no operator:
+
+- After it publishes the PR, the Cook reports `awaiting_ci`, and its driver
+  polls the PR's required checks once a minute.
+- **Green checks** settle the Cook as `review_ready`. A merged PR also settles
+  it as `review_ready`, and the normal Cook notification fires.
+- **A red required check** goes back to the agent. The failing checks are
+  recorded as Cook feedback: each check's name, its URL and a bounded excerpt
+  of its log. The next attempt is dispatched on the same PR branch, so its
+  candidate updates the PR. The receipt reads `ci_retrying` and names the
+  successor attempt.
+  - This happens only while `--max-attempts` has budget left. Once the budget
+    is spent, the Cook settles as `gate_failed`.
+- **Cancelled or timed-out checks** do not consume an attempt. They are
+  re-run and polled again, up to two re-runs per PR head. If they still don't
+  pass, the Cook settles as `failed`.
+- **A conflicting PR** settles the Cook as `gate_failed`. **A PR closed
+  without merging** settles it as `blocked`.
+
+The CI receipt is visible in three places: `agent-task status`,
+`agent-task diagnose` (as `verify_ci`) and `runs dossier` (as
+`cook.verify_ci`). Each one advertises only the actions that are legal next:
+
+- While the Cook is `awaiting_ci`, watching it is the only action.
+- While it is `ci_retrying`, you follow the successor attempt.
+- A settled red receipt offers `agent-task recover`.
+
+See [CI-deferred Cook verification](../cook-ci-verification.md) for how the
+receipt is computed.
+
 ### Task source snapshot
 
 When `--task-url` names a GitHub issue or pull request, Cook reads it once at

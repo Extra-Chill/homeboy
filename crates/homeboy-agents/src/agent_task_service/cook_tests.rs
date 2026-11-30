@@ -10644,6 +10644,9 @@ mod candidate_continuation;
 #[path = "cook_tests/self_review.rs"]
 mod self_review;
 
+#[path = "cook_tests/verify_ci.rs"]
+mod verify_ci;
+
 fn with_corrected_gate_candidate(
     test: impl FnOnce(CookRequest, PathBuf, AgentTaskPromotionReport),
 ) {

@@ -524,15 +524,31 @@ pub(super) fn run_cook_with_runtime(
                 }
             }
         }
-        if let Err(error) = super::cook_ci::settle_awaiting_ci(
+        // Red required CI goes back to the agent: the next attempt is
+        // dispatched on the same PR branch, and the attempt boundary
+        // announces it as the normal Cook retry notification.
+        match super::cook_ci::settle_awaiting_ci(
             store,
             &mut result.value,
             &mut result.exit_code,
-            &homeboy_core::git::cook_ci::GithubCookCi,
-            super::cook_ci::CookCiPollCadence::DEFAULT,
-            &mut std::thread::sleep,
+            super::cook_ci::CookCiWait {
+                source: &homeboy_core::git::cook_ci::GithubCookCi,
+                cadence: super::cook_ci::CookCiPollCadence::DEFAULT,
+                sleep: &mut std::thread::sleep,
+                dispatch_retry: &super::cook_ci::dispatch_ci_retry_through_recovery,
+            },
         ) {
-            homeboy_core::log_status!("agent-task", "Cook CI polling failed: {}", error);
+            Ok(Some(successor)) => {
+                homeboy_core::log_status!(
+                    "agent-task",
+                    "Required CI failed; dispatched attempt {} with the failing checks as feedback",
+                    successor
+                );
+            }
+            Ok(None) => {}
+            Err(error) => {
+                homeboy_core::log_status!("agent-task", "Cook CI polling failed: {}", error);
+            }
         }
         super::cook_promotion::bind_report_to_stores(
             &mut result.value,

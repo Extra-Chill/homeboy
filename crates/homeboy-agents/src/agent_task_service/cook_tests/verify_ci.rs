@@ -1,0 +1,220 @@
+//! `--verify-ci` end to end through the lifecycle API: red required CI goes
+//! back to the agent as a follow-up attempt; infrastructure outcomes re-run.
+use super::*;
+use crate::agent_task_service::cook_ci::{
+    cook_ci_status_in, dispatch_ci_retry_through_recovery, save, settle_awaiting_ci,
+    CookCiPollCadence, CookCiWait,
+};
+use homeboy_core::git::cook_ci::{CookCiSource, CookPrState};
+
+/// A fake GitHub check source: one scripted check state per poll (the last
+/// repeats), a readable failure log, and a record of re-run requests.
+struct FakeChecks {
+    states: Mutex<Vec<&'static str>>,
+    reruns: AtomicUsize,
+}
+
+impl CookCiSource for FakeChecks {
+    fn pull(&self, _: &str) -> Result<CookPrState> {
+        Ok(CookPrState {
+            state: "open".into(),
+            mergeable: Some(true),
+            mergeable_state: "clean".into(),
+            base_ref: "main".into(),
+            head_sha: "head-1".into(),
+            merged: false,
+        })
+    }
+    fn checks(&self, _: &str) -> Result<(String, Vec<Value>)> {
+        let mut states = self.states.lock().unwrap();
+        let state = if states.len() > 1 {
+            states.remove(0)
+        } else {
+            states[0]
+        };
+        Ok((
+            "head-1".into(),
+            vec![serde_json::json!({
+                "name": "cargo test",
+                "state": state,
+                "link": "https://github.com/example/fixture/actions/runs/1/job/2",
+                "id": 2,
+                "app": "github-actions",
+            })],
+        ))
+    }
+    fn log_excerpt(&self, _: &str, check: &Value) -> Result<Option<String>> {
+        assert_eq!(check["name"], "cargo test");
+        Ok(Some(
+            "thread 'seeded_red' panicked: assertion `left == right` failed".into(),
+        ))
+    }
+    fn rerun(&self, _: &str, checks: &[Value]) -> Result<()> {
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0]["state"], "CANCELLED");
+        self.reruns.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[test]
+fn verify_ci_red_check_dispatches_a_feedback_attempt_and_cancelled_check_repolls() {
+    homeboy_core::test_support::with_isolated_home(|home| {
+        // Recovery confirms the published PR is still open before it admits
+        // a revision on its branch.
+        let bin = home.path().join("fake-gh-bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        homeboy_test_support::write_executable(
+            &bin.join("gh"),
+            r#"#!/bin/sh
+case "$*" in
+  *'--json state') echo '{"state":"OPEN"}' ;;
+  *) printf 'unexpected gh call: %s\n' "$*" >&2; exit 1 ;;
+esac
+"#,
+            0o755,
+        )
+        .unwrap();
+        let _path = homeboy_core::test_support::EnvVarGuard::set(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+        );
+        let cook_id = "cook-verify-ci-red";
+        let pr = "https://github.com/example/fixture/pull/1";
+        let mut options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
+        options.retry_policy.max_attempts = 2;
+        options.gates.verify_ci = true;
+        persist_initial_recipe(&options).unwrap();
+        crate::agent_task_service::cook_pre_execution::materialize_initial_cook_attempt(&options)
+            .unwrap();
+        let first = options.identity.initial_run_id.clone();
+        agent_task_lifecycle::rewrite_record_for_test(&first, |record| {
+            record.set_state_for_test(RunExecutionState::Succeeded);
+            record.lifecycle.execution.state = record.state().into();
+        })
+        .unwrap();
+        let store = test_lifecycle_store();
+        let worktree = home.path().join("published-worktree");
+        store
+            .record_promotion(
+                &first,
+                serde_json::to_value(promotion_with_existing_path(&first, &worktree)).unwrap(),
+            )
+            .unwrap();
+        agent_task_lifecycle::record_cook_finalization_in_store(
+            &store,
+            &first,
+            serde_json::json!({"status": "draft_published", "pr_url": pr}),
+        )
+        .unwrap();
+        // The receipt publication writes for a `--verify-ci` Cook.
+        let recipes = CookRecipeStore::for_lifecycle_store(&store);
+        save(
+            &recipes,
+            cook_id,
+            &serde_json::json!({"cook_id": cook_id, "pr_url": pr, "status": "awaiting_ci"}),
+        )
+        .unwrap();
+
+        let checks = FakeChecks {
+            states: Mutex::new(vec!["CANCELLED", "FAILURE"]),
+            reruns: AtomicUsize::new(0),
+        };
+        let mut report = crate::agent_task_notify::terminal_attempt_report(
+            cook_id,
+            &first,
+            CookStatus::AwaitingCi,
+        );
+        report.disposition = CookDisposition::InFlight;
+        let mut exit_code = 0;
+        let mut sleeps = 0;
+        let successor = settle_awaiting_ci(
+            &recipes,
+            &mut report,
+            &mut exit_code,
+            CookCiWait {
+                source: &checks,
+                cadence: CookCiPollCadence {
+                    interval: Duration::from_secs(60),
+                    max_polls: 5,
+                },
+                sleep: &mut |_| sleeps += 1,
+                dispatch_retry: &dispatch_ci_retry_through_recovery,
+            },
+        )
+        .unwrap();
+        let receipt = cook_ci_status_in(&recipes, cook_id).unwrap().unwrap();
+        let successor = successor.unwrap_or_else(|| panic!("{receipt:#}"));
+
+        // The cancelled check was re-run and re-polled; it consumed no attempt.
+        assert_eq!(checks.reruns.load(Ordering::SeqCst), 1);
+        assert_eq!(sleeps, 1, "the re-run is followed by one more poll");
+        let recipe = load_recipe(cook_id).unwrap();
+        assert_eq!(
+            recipe.attempts.len(),
+            2,
+            "only the red check consumed an attempt"
+        );
+        assert_eq!(recipe.attempts[1].run_id, successor);
+
+        // The red check went back to the agent on the same PR.
+        assert_eq!(report.status, CookStatus::Queued);
+        assert_eq!(report.disposition, CookDisposition::InFlight);
+        assert!(report
+            .stop_reason
+            .as_deref()
+            .unwrap()
+            .contains(successor.as_str()));
+        let receipt = cook_ci_status_in(&recipes, cook_id).unwrap().unwrap();
+        assert_eq!(receipt["status"], "ci_retrying");
+        assert_eq!(receipt["successor_run_id"], successor.as_str());
+        let successor_record = store.read_record(&successor).unwrap();
+        assert_eq!(successor_record.metadata["cook_attempt"], 2);
+        let plan = store.read_controller_plan(&successor).unwrap();
+        assert_eq!(plan.tasks[0].inputs["cook_loop"]["operator_feedback"], true);
+        assert_eq!(plan.tasks[0].workspace.task_url.as_deref(), Some(pr));
+
+        // The feedback the follow-up attempt receives at dispatch names the
+        // failing check, its URL and its log excerpt.
+        let feedback = crate::agent_task_feedback::CookFeedbackStore::new(store.data_root())
+            .list(cook_id)
+            .unwrap();
+        let [item] = feedback.as_slice() else {
+            panic!("one CI feedback item: {feedback:?}");
+        };
+        assert_eq!(
+            item.state,
+            crate::agent_task_feedback::FeedbackState::Pending
+        );
+        assert_eq!(item.source, "ci");
+        assert_eq!(item.candidate_sha, "head-1");
+        assert!(item.text.contains("cargo test"), "{}", item.text);
+        assert!(item
+            .text
+            .contains("https://github.com/example/fixture/actions/runs/1/job/2"));
+        assert!(item.text.contains("thread 'seeded_red' panicked"));
+
+        // Re-entering the driver does not dispatch a second attempt.
+        let mut again = crate::agent_task_notify::terminal_attempt_report(
+            cook_id,
+            &first,
+            CookStatus::AwaitingCi,
+        );
+        again.disposition = CookDisposition::InFlight;
+        let redispatched = settle_awaiting_ci(
+            &recipes,
+            &mut again,
+            &mut exit_code,
+            CookCiWait {
+                source: &checks,
+                cadence: CookCiPollCadence::DEFAULT,
+                sleep: &mut |_| panic!("a handed-back receipt is not polled again"),
+                dispatch_retry: &|_| panic!("the follow-up attempt is already dispatched"),
+            },
+        )
+        .unwrap();
+        assert_eq!(redispatched, None);
+        assert_eq!(again.status, CookStatus::Queued);
+        assert_eq!(load_recipe(cook_id).unwrap().attempts.len(), 2);
+    });
+}

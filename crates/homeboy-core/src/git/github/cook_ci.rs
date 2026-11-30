@@ -39,6 +39,62 @@ impl CookPrState {
 pub trait CookCiSource {
     fn pull(&self, pr_url: &str) -> Result<CookPrState>;
     fn checks(&self, pr_url: &str) -> Result<(String, Vec<Value>)>;
+    /// Tail of a failing check's log, when the transport can read it. The
+    /// excerpt is what the next Cook attempt receives as CI feedback.
+    fn log_excerpt(&self, _pr_url: &str, _check: &Value) -> Result<Option<String>> {
+        Ok(None)
+    }
+    /// Re-run checks that ended for infrastructure reasons (cancelled, timed
+    /// out). These outcomes say nothing about the candidate.
+    fn rerun(&self, _pr_url: &str, _checks: &[Value]) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Lines and bytes of a failing check's log kept as CI feedback.
+pub const LOG_EXCERPT_MAX_LINES: usize = 60;
+pub const LOG_EXCERPT_MAX_BYTES: usize = 6_000;
+
+/// The bounded tail of `log`, with GitHub Actions timestamps stripped.
+pub fn log_excerpt_tail(log: &str) -> Option<String> {
+    let lines = log
+        .lines()
+        .map(|line| {
+            // `2026-01-01T00:00:00.0000000Z message`
+            match line.split_once(' ') {
+                Some((stamp, rest)) if stamp.len() >= 20 && stamp.ends_with('Z') => rest,
+                _ => line,
+            }
+            .trim_end()
+        })
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>();
+    let start = lines.len().saturating_sub(LOG_EXCERPT_MAX_LINES);
+    let mut excerpt = lines[start..].join("\n");
+    if excerpt.len() > LOG_EXCERPT_MAX_BYTES {
+        let mut cut = excerpt.len() - LOG_EXCERPT_MAX_BYTES;
+        while !excerpt.is_char_boundary(cut) {
+            cut += 1;
+        }
+        excerpt = excerpt[cut..].to_string();
+    }
+    Some(excerpt).filter(|excerpt| !excerpt.trim().is_empty())
+}
+
+/// Whether a check state is an infrastructure outcome rather than a verdict.
+pub fn is_infrastructure_state(state: &str) -> bool {
+    matches!(
+        state.to_ascii_uppercase().as_str(),
+        "CANCELLED" | "TIMED_OUT" | "STARTUP_FAILURE"
+    )
+}
+
+/// Whether a check state is a red verdict on the candidate.
+pub fn is_failure_state(state: &str) -> bool {
+    matches!(
+        state.to_ascii_uppercase().as_str(),
+        "FAILURE" | "ERROR" | "ACTION_REQUIRED"
+    )
 }
 
 /// `(host, owner, repo, number)` of a GitHub pull request URL.
@@ -61,7 +117,45 @@ fn parse_pr_url(pr_url: &str) -> Result<(String, String, String, String)> {
 }
 
 pub struct GithubCookCi;
+
+impl GithubCookCi {
+    fn client(pr_url: &str) -> Result<(GhClient, String)> {
+        let (host, owner, repo, _) = parse_pr_url(pr_url)?;
+        let client = GhClient::from_repo_arg(&format!("{host}/{owner}/{repo}"))?;
+        Ok((client, format!("repos/{owner}/{repo}")))
+    }
+}
+
 impl CookCiSource for GithubCookCi {
+    fn log_excerpt(&self, pr_url: &str, check: &Value) -> Result<Option<String>> {
+        // A GitHub Actions check run id is its job id.
+        let Some(id) = check["id"]
+            .as_u64()
+            .filter(|_| check["app"] == "github-actions")
+        else {
+            return Ok(None);
+        };
+        let (client, repo) = Self::client(pr_url)?;
+        let log = client.api_bytes(&format!("{repo}/actions/jobs/{id}/logs"))?;
+        Ok(log_excerpt_tail(&String::from_utf8_lossy(&log)))
+    }
+
+    fn rerun(&self, pr_url: &str, checks: &[Value]) -> Result<()> {
+        let (client, repo) = Self::client(pr_url)?;
+        for check in checks {
+            let Some(id) = check["id"].as_u64() else {
+                continue;
+            };
+            let path = if check["app"] == "github-actions" {
+                format!("{repo}/actions/jobs/{id}/rerun")
+            } else {
+                format!("{repo}/check-runs/{id}/rerequest")
+            };
+            client.run(&["api".into(), "--method".into(), "POST".into(), path])?;
+        }
+        Ok(())
+    }
+
     fn pull(&self, pr_url: &str) -> Result<CookPrState> {
         let (host, owner, repo, number) = parse_pr_url(pr_url)?;
         let client = GhClient::from_repo_arg(&format!("{host}/{owner}/{repo}"))?;
@@ -143,7 +237,20 @@ impl CookCiSource for GithubCookCi {
                 .as_array()
                 .ok_or_else(|| Error::internal_unexpected("missing check runs"))?;
             for run in runs {
-                checks.push(serde_json::json!({"name":run["name"], "state": if run["status"] == "completed" { &run["conclusion"] } else { &run["status"] }, "link":run["html_url"]}));
+                let summary = [&run["output"]["title"], &run["output"]["summary"]]
+                    .into_iter()
+                    .filter_map(Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                checks.push(serde_json::json!({
+                    "name": run["name"],
+                    "state": if run["status"] == "completed" { &run["conclusion"] } else { &run["status"] },
+                    "link": run["html_url"],
+                    "id": run["id"],
+                    "app": run["app"]["slug"],
+                    "summary": summary,
+                }));
             }
             if runs.len() < 100 {
                 break;
@@ -217,20 +324,34 @@ pub fn poll_cook_ci(source: &dyn CookCiSource, pr_url: &str) -> Result<CookCiEvi
             )],
         ));
     }
-    let (head_sha, checks) = source.checks(pr_url)?;
+    let (head_sha, mut checks) = source.checks(pr_url)?;
     let mut failed = Vec::new();
     let mut infra = false;
     let mut pending = checks.is_empty();
-    for check in &checks {
+    for check in &mut checks {
         let state = check["state"].as_str().unwrap_or("").to_ascii_uppercase();
         match state.as_str() {
             "SUCCESS" | "NEUTRAL" | "SKIPPED" => {}
-            "CANCELLED" | "TIMED_OUT" | "STARTUP_FAILURE" => infra = true,
-            "FAILURE" | "ERROR" | "ACTION_REQUIRED" => failed.push(format!(
-                "{}: {}",
-                check["name"].as_str().unwrap_or("unknown"),
-                check["link"].as_str().unwrap_or("")
-            )),
+            state if is_infrastructure_state(state) => infra = true,
+            state if is_failure_state(state) => {
+                failed.push(format!(
+                    "{}: {}",
+                    check["name"].as_str().unwrap_or("unknown"),
+                    check["link"].as_str().unwrap_or("")
+                ));
+                // The log is feedback, not classification: an unreadable log
+                // still leaves the check red.
+                let excerpt = source
+                    .log_excerpt(pr_url, check)
+                    .unwrap_or_else(|error| {
+                        crate::log_status!("agent-task", "CI log read failed: {}", error);
+                        None
+                    })
+                    .or_else(|| check["summary"].as_str().and_then(log_excerpt_tail));
+                if let Some(excerpt) = excerpt {
+                    check["log_excerpt"] = Value::String(excerpt);
+                }
+            }
             _ => pending = true,
         }
     }
@@ -383,5 +504,38 @@ mod tests {
             poll_cook_ci(&Computing(source), "pr").unwrap().status,
             "verified"
         );
+    }
+    #[test]
+    fn cook_ci_failing_check_carries_a_bounded_log_excerpt() {
+        struct Logged;
+        impl CookCiSource for Logged {
+            fn pull(&self, _: &str) -> Result<CookPrState> {
+                Ok(open_pr())
+            }
+            fn checks(&self, _: &str) -> Result<(String, Vec<Value>)> {
+                Ok((
+                    "head".into(),
+                    vec![
+                        serde_json::json!({"name":"test","state":"FAILURE","link":"https://ci/1"}),
+                        serde_json::json!({"name":"lint","state":"FAILURE","summary":"2 lint errors"}),
+                    ],
+                ))
+            }
+            fn log_excerpt(&self, _: &str, check: &Value) -> Result<Option<String>> {
+                Ok((check["name"] == "test")
+                    .then(|| log_excerpt_tail("2026-01-01T00:00:00.0000000Z assertion failed"))
+                    .flatten())
+            }
+        }
+        let evidence = poll_cook_ci(&Logged, "pr").unwrap();
+        assert_eq!(evidence.status, "ci_gate_failed");
+        assert_eq!(evidence.checks[0]["log_excerpt"], "assertion failed");
+        assert_eq!(evidence.checks[1]["log_excerpt"], "2 lint errors");
+
+        let long = (0..500).map(|n| format!("line {n}")).collect::<Vec<_>>();
+        let tail = log_excerpt_tail(&long.join("\n")).unwrap();
+        assert_eq!(tail.lines().count(), LOG_EXCERPT_MAX_LINES);
+        assert!(tail.ends_with("line 499"));
+        assert!(log_excerpt_tail("\n  \n").is_none());
     }
 }
