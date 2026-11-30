@@ -33,6 +33,10 @@ async function main() {
 		printHelp();
 		process.exit(options.help ? 0 : 1);
 	}
+	if (options.compareTo && !options.run) {
+		process.stderr.write('Error: --compare-to requires --run; without --run every fixture is not_run and there is nothing to compare.\n');
+		process.exit(1);
+	}
 
 	const outputDirectory = path.resolve(options.outputDirectory || path.join(process.cwd(), 'artifacts', 'fixture-workload-matrix'));
 	// Load the baseline before writing anything so it may live in the output directory.
@@ -235,7 +239,7 @@ function camelCase(value) {
 }
 
 function printHelp() {
-	process.stdout.write(`Usage: node scripts/fixture-workload-matrix.mjs --fixture-root <path> --command-args <template> [options]\n\nOptions:\n  --output-directory <path>          Directory for matrix artifacts and WP Codebox recipe.\n  --entrypoint <file>                Fixture entry file name. Default: index.html.\n  --max-depth <number>               Discovery depth below fixture root. Default: 2.\n  --batch-size <number>              Matrix batch size. Default: all fixtures in one batch, ${DEFAULT_RUN_BATCH_SIZE} with --run.\n  --wordpress-version <ver>          WP Codebox WordPress runtime version. Default: latest.\n  --playground-artifacts-directory   Mounted artifact directory inside WP Codebox.\n  --extra-plugins <json>             Extra plugin input array passed through to WP Codebox.\n  --plugin-activations <json>        Plugin activation inputs as strings or step objects.\n  --workload-step <json>             Complete workload step template with {{ fixture_id }} and {{ artifact_path }} placeholders.\n  --command <name>                   Workload command. Default: wordpress.wp-cli.\n  --command-args <template>          Workload command args template.\n  --wp-codebox-bin <path>            WP Codebox CLI binary for --run.\n  --run                              Execute the generated recipe with WP Codebox.\n  --compare-to <path>                Baseline matrix output directory, result JSON, or cli-run.json. Writes comparison.json and comparison.md next to summary.json.\n`);
+	process.stdout.write(`Usage: node scripts/fixture-workload-matrix.mjs --fixture-root <path> --command-args <template> [options]\n\nOptions:\n  --output-directory <path>          Directory for matrix artifacts and WP Codebox recipe.\n  --entrypoint <file>                Fixture entry file name. Default: index.html.\n  --max-depth <number>               Discovery depth below fixture root. Default: 2.\n  --batch-size <number>              Matrix batch size. Default: all fixtures in one batch, ${DEFAULT_RUN_BATCH_SIZE} with --run.\n  --wordpress-version <ver>          WP Codebox WordPress runtime version. Default: latest.\n  --playground-artifacts-directory   Mounted artifact directory inside WP Codebox.\n  --extra-plugins <json>             Extra plugin input array passed through to WP Codebox.\n  --plugin-activations <json>        Plugin activation inputs as strings or step objects.\n  --workload-step <json>             Complete workload step template with {{ fixture_id }} and {{ artifact_path }} placeholders.\n  --command <name>                   Workload command. Default: wordpress.wp-cli.\n  --command-args <template>          Workload command args template.\n  --wp-codebox-bin <path>            WP Codebox CLI binary for --run.\n  --run                              Execute the generated recipe with WP Codebox.\n  --compare-to <path>                Baseline matrix output directory, result JSON, or cli-run.json. Requires --run. Writes comparison.json and comparison.md next to summary.json.\n`);
 }
 
 main().catch((error) => {

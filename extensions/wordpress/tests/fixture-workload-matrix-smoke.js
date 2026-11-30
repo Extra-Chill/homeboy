@@ -3,6 +3,7 @@
 /* eslint-disable no-console */
 
 const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -242,6 +243,30 @@ async function main() {
 		assert.match(comparison.human_summary, /resolved: 2, new: 1, persistent: 1/);
 		assert.match(comparison.human_summary, /`layout_gap`: 2 → 0 \(-2\)/);
 
+		// Finding identity reuses diagnosticDedupeKey, so finding counts always reconcile with diagnostic_count,
+		// even when the same locator+reason is reported under a different kind or when a packet has no dedupe key.
+		const kindDriftBaseline = normalizeFixtureWorkloadMatrixResult({
+			matrix,
+			results: [{ fixture_id: 'beta-case', status: 'failed', diagnostics: [
+				{ kind: 'style_drift', selector: '.c', reason: 'Drift.' },
+				{ kind: 'opaque', message: 'No locator.' },
+			] }],
+		});
+		const kindDriftCurrent = normalizeFixtureWorkloadMatrixResult({
+			matrix,
+			results: [{ fixture_id: 'beta-case', status: 'failed', diagnostics: [
+				{ kind: 'layout_gap', selector: '.c', reason: 'Drift.' },
+				{ kind: 'opaque', message: 'No locator.' },
+				{ kind: 'asset_missing', selector: '.d', reason: 'Missing asset.' },
+			] }],
+		});
+		const kindDrift = compareFixtureWorkloadMatrixResults({ baseline: kindDriftBaseline, current: kindDriftCurrent });
+		assert.equal(kindDrift.findings.persistent_count, 1);
+		assert.equal(kindDrift.findings.resolved_count + kindDrift.findings.persistent_count, kindDrift.totals.diagnostic_count.baseline);
+		assert.equal(kindDrift.findings.new_count + kindDrift.findings.persistent_count, kindDrift.totals.diagnostic_count.current);
+		assert.equal(comparison.findings.resolved_count + comparison.findings.persistent_count, comparison.totals.diagnostic_count.baseline);
+		assert.equal(comparison.findings.new_count + comparison.findings.persistent_count, comparison.totals.diagnostic_count.current);
+
 		const baselineDirectory = path.join(root, 'baseline-artifacts');
 		writeFixtureWorkloadMatrixResultArtifacts({ outputDirectory: baselineDirectory, matrix, result: baselineResult });
 		const loaded = loadFixtureWorkloadMatrixResult(baselineDirectory);
@@ -251,6 +276,17 @@ async function main() {
 		assert.equal(comparisonWritten.artifact_refs.length, 2);
 		assert.equal(readJson(path.join(baselineDirectory, 'comparison.json')).findings.new_count, 1);
 		assert.match(fs.readFileSync(path.join(baselineDirectory, 'comparison.md'), 'utf8'), /Fixture matrix comparison/);
+
+		const cliOutputDirectory = path.join(root, 'cli-compare-without-run');
+		const cli = spawnSync(process.execPath, [
+			path.join(__dirname, '..', 'scripts', 'fixture-workload-matrix.mjs'),
+			'--fixture-root', root,
+			'--output-directory', cliOutputDirectory,
+			'--compare-to', baselineDirectory,
+		], { encoding: 'utf8' });
+		assert.equal(cli.status, 1);
+		assert.match(cli.stderr, /--compare-to requires --run/);
+		assert.equal(fs.existsSync(cliOutputDirectory), false);
 
 		const sourceText = fs.readFileSync(path.join(__dirname, '..', 'lib', 'fixture-workload-matrix.js'), 'utf8');
 		assert.doesNotMatch(sourceText, /Static Site|static-site|static_site|\bssi\b|\bSSI\b|parser repair|importer|invalid_block|dropped_images|runtime_target_gap/);
