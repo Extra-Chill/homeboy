@@ -2032,5 +2032,34 @@ mod tests {
             )
             .expect("normalize refined")
         );
+
+        // The route may also pick a different Lab runner than the mission did.
+        let mut other_runner = refined.runner.clone().expect("refined runner");
+        other_runner.runner_id = "homeboy-lab-2".to_string();
+        let rerouted = ExecutionPlacementDecision::new(
+            refined.policy_id.clone(),
+            refined.policy_revision.clone(),
+            refined.identity.clone(),
+            refined.requested,
+            refined.required,
+            refined.selected,
+            Some(other_runner),
+            refined.fallback.clone(),
+            refined.override_authorization.clone(),
+        );
+        let mut record = lifecycle_store.read_record(run_id).expect("read record");
+        record.metadata["execution_placement_inherited"]["decision_id"] =
+            serde_json::json!(refined.decision_id);
+        lifecycle_store
+            .commit_record(&mut record)
+            .expect("commit inherited marker");
+        assert!(
+            agent_task_lifecycle::normalize_missing_execution_placement_decision_in_store(
+                &lifecycle_store,
+                run_id,
+                &rerouted,
+            )
+            .expect("normalize rerouted")
+        );
     }
 }

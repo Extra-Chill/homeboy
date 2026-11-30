@@ -322,7 +322,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
             "original_decision": decision,
             "resolved_runner": runner_id,
             "runner_readiness": runner_readiness,
-            "controller_resource_state": diagnose_controller_resources(),
+            "controller_resource_state": lab_cook.then(diagnose_controller_resources),
             "implicit_local_fallback": if lab_cook { Some(false) } else { None },
         },
         "lab_snapshot_failure": lab_snapshot_failure,
@@ -452,18 +452,6 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         value["recovery_attempt"] = step;
     }
     preserve_controller_owner_placement_with_prefix(&mut value, run_id, &recovery_prefix);
-    if let Some(actions) = value
-        .pointer_mut(&format!("/{ACTIONABLE_METADATA_KEY}/next_actions"))
-        .and_then(Value::as_array_mut)
-    {
-        for action in actions {
-            let delta = action
-                .pointer("/action/evidence/placement_delta")
-                .cloned()
-                .unwrap_or_else(|| json!({ "requested": "unchanged", "resolved": "unchanged" }));
-            action["placement_delta"] = delta;
-        }
-    }
     // Placement is an observation: an unreadable control-plane projection
     // reports `pending` rather than failing the diagnosis.
     value["placement"] = crate::commands::run_placement::placement(

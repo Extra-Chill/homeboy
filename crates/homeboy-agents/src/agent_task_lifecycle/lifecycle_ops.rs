@@ -1479,16 +1479,19 @@ pub fn normalize_missing_execution_placement_decision_in_store(
     // A Cook attempt inherits its mission's routed decision at
     // materialization. The route that actually dispatches the attempt owns the
     // authoritative decision for this execution, so it supersedes the inherited
-    // one — but never by loosening a Lab requirement onto the controller.
+    // one (for example, by selecting a different Lab runner) — but never by
+    // downgrading a Lab placement onto the controller.
     let inherited = record.metadata["execution_placement_inherited"]["decision_id"]
         .as_str()
         .is_some_and(|id| id == persisted.decision_id);
+    let persisted_lab = persisted.selected
+        == homeboy_lab_contract::EffectiveExecutionPlacement::Lab
+        || persisted.required == homeboy_lab_contract::ExecutionPlacementRequirement::Lab;
+    let lab_to_local_downgrade = persisted_lab
+        && decision.selected == homeboy_lab_contract::EffectiveExecutionPlacement::Local;
     let reason = if persisted.is_submission_stamp() {
         "durable run carried a submission-derived placement decision"
-    } else if inherited
-        && homeboy_core::parsed_command_preflight::PlacementDirective::from(decision)
-            == homeboy_core::parsed_command_preflight::PlacementDirective::from(&persisted)
-    {
+    } else if inherited && !lab_to_local_downgrade {
         "durable run carried a placement decision inherited from its Cook mission"
     } else {
         return Ok(false);

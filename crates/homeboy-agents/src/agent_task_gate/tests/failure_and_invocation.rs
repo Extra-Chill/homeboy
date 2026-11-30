@@ -1392,6 +1392,31 @@ fn cook_cargo_gates_skip_fmt_and_reuse_check_without_seeding() {
                     Path::new(home).join(".cargo"),
                 )
             });
+            // The fmt gate runs the host rustup proxy directly; keep its
+            // toolchain selection reachable after HOME is isolated.
+            let _rustup_home = std::env::var_os("RUSTUP_HOME").is_none().then(|| {
+                let home = option_env!("HOME").or(option_env!("USERPROFILE")).unwrap();
+                homeboy_core::test_support::EnvVarGuard::set(
+                    "RUSTUP_HOME",
+                    Path::new(home).join(".rustup"),
+                )
+            });
+            // The fixture workspace has no rust-toolchain.toml, so the rustup
+            // proxy needs this repository's pinned channel when no default is
+            // configured on the host.
+            let _rustup_toolchain = std::env::var_os("RUSTUP_TOOLCHAIN").is_none().then(|| {
+                let pin = fs::read_to_string(
+                    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rust-toolchain.toml"),
+                )
+                .unwrap();
+                let channel = pin
+                    .lines()
+                    .find_map(|line| line.trim().strip_prefix("channel"))
+                    .and_then(|rest| rest.split('"').nth(1))
+                    .unwrap()
+                    .to_string();
+                homeboy_core::test_support::EnvVarGuard::set("RUSTUP_TOOLCHAIN", channel)
+            });
             configure_fixture_cargo_capacity();
             let temp = tempfile::tempdir().unwrap();
             let modified = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
