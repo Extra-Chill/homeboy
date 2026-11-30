@@ -356,7 +356,7 @@ pub fn execute_delegated_action(
         },
     };
     let acknowledgement = store
-        .terminalize_control_plane_effect(&request.effect_id, lease.lease_fence, &terminal)
+        .terminalize_finished_control_plane_effect(&request.effect_id, lease.lease_fence, &terminal)
         .map_err(map_store_error)?
         .terminal
         .ok_or_else(|| {

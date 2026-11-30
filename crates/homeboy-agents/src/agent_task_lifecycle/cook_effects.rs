@@ -284,39 +284,12 @@ fn terminalize(
         },
     };
     // The effect is content-addressed: a concurrent owner or crash recovery may
-    // terminalize it between the read above and this write. That is success.
-    let Err(error) = db.terminalize_control_plane_effect(effect, fence, &terminal) else {
-        return Ok(());
-    };
-    if db
-        .control_plane_effect_status(effect)?
-        .is_some_and(|status| status.terminal.is_some())
-    {
-        return Ok(());
-    }
-    // The lease went stale while the operation ran (its heartbeat lost the
-    // fence, e.g. across a daemon restart), so the effect was fenced into
-    // recovery. This owner holds the operation's durable result, which is
-    // exactly the evidence recovery may record: take a fresh recovery lease
-    // and terminalize under it instead of stranding the finished operation
-    // behind a non-terminal claim (#19549). A live competing owner keeps its
-    // lease and this owner reports the stale fence.
-    let now = deadline(Duration::ZERO);
-    let Some(recovered) = db.claim_control_plane_effect_recovery_by_id(
-        effect,
-        "cook",
-        &now,
-        &deadline(RECOVERY_TERMINALIZATION_LEASE),
-    )?
-    else {
-        return Err(error);
-    };
-    db.terminalize_control_plane_effect(effect, recovered.lease_fence, &terminal)?;
+    // terminalize it between the read above and this write, which is success.
+    // A lease that went stale while the operation ran (#19549) still records
+    // this owner's finished result; only a live competing owner keeps it.
+    db.terminalize_finished_control_plane_effect(effect, fence, &terminal)?;
     Ok(())
 }
-
-/// Lease taken only to record an already-finished operation's result.
-const RECOVERY_TERMINALIZATION_LEASE: Duration = Duration::from_secs(60);
 
 pub fn complete_cook_operation_in_store(
     store: &AgentTaskLifecycleStore,

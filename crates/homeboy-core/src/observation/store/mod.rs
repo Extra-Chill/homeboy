@@ -41,7 +41,8 @@ pub use artifacts::{
     BoundedArtifactProjection,
 };
 pub use control_plane_actions::{
-    ControlPlaneEffectAdmission, ControlPlaneEffectStatus, ControlPlaneResourceProjection,
+    is_control_plane_lease_conflict_message, ControlPlaneEffectAdmission, ControlPlaneEffectStatus,
+    ControlPlaneResourceProjection,
 };
 pub use control_plane_events::{
     PreparedControlPlaneEventAppend, CONTROL_PLANE_EVENT_RETENTION_LIMIT,

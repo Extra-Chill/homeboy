@@ -58,6 +58,25 @@ pub(super) const RESOURCE_PROJECTION_QUERY: &str = "SELECT r.resource_id, r.vers
 /// every alias of the resource type (#17760).
 pub(super) const RESOURCE_ALIASES_QUERY: &str = "SELECT alias FROM control_plane_resource_aliases INDEXED BY idx_control_plane_resource_aliases_target WHERE resource_type = ?1 AND resource_id = ?2 ORDER BY alias";
 
+const STALE_LEASE_MESSAGE: &str = "control-plane effect lease is stale or terminal";
+
+fn stale_lease_error(effect_id: &EffectId) -> Error {
+    Error::validation_invalid_argument(
+        "lease_fence",
+        STALE_LEASE_MESSAGE,
+        Some(effect_id.0.clone()),
+        None,
+    )
+}
+
+/// Whether a reported failure is a control-plane effect lease conflict: the
+/// owner of one action lost its lease before it recorded the result. That is
+/// a fact about the action's outbox ownership, not about the resource the
+/// action acted on, so callers treat it as transient.
+pub fn is_control_plane_lease_conflict_message(message: &str) -> bool {
+    message.contains(STALE_LEASE_MESSAGE)
+}
+
 impl ObservationStore {
     /// Repair the pre-release migration state where an already-recorded schema
     /// version omitted the resource authority tables. Normal initialization
@@ -579,12 +598,7 @@ impl ObservationStore {
                 params![effect_id.0, lease_fence, encoded, audit, serde_json::to_string(&terminal.acknowledgement).map_err(|e| Error::internal_json(e.to_string(), None))?, terminal.completed_at],
             ).map_err(sqlite_error("terminalize control-plane effect"))?;
             if changed != 1 {
-                return Err(Error::validation_invalid_argument(
-                    "lease_fence",
-                    "control-plane effect lease is stale or terminal",
-                    Some(effect_id.0.clone()),
-                    None,
-                ));
+                return Err(stale_lease_error(effect_id));
             }
             self.effect_status(effect_id)?.ok_or_else(|| {
                 Error::internal_unexpected("terminal control-plane effect was not readable")
@@ -595,6 +609,60 @@ impl ObservationStore {
                 self.connection
                     .execute_batch("COMMIT")
                     .map_err(sqlite_error("commit control-plane effect terminalization"))?;
+                Ok(value)
+            }
+            Err(error) => {
+                let _ = self.connection.execute_batch("ROLLBACK");
+                Err(error)
+            }
+        }
+    }
+
+    /// Record the result of an effect whose owner finished the work under
+    /// `lease_fence`. A lease that merely expired while the owner worked (for
+    /// example while concurrent writers starved its heartbeat) was fenced into
+    /// recovery without anyone reclaiming it, so the finished owner still holds
+    /// the only evidence and records it (#19556). An effect that is already
+    /// terminal keeps its first fact and is returned unchanged. Only a
+    /// competing owner that took a newer fence keeps the effect; this owner
+    /// then gets the stale-lease error.
+    pub fn terminalize_finished_control_plane_effect(
+        &self,
+        effect_id: &EffectId,
+        lease_fence: u64,
+        terminal: &ControlPlaneEffectTerminal,
+    ) -> Result<ControlPlaneEffectStatus> {
+        self.connection
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(sqlite_error(
+                "begin finished control-plane effect terminalization",
+            ))?;
+        let result = (|| {
+            let encoded = serde_json::to_string(terminal)
+                .map_err(|e| Error::internal_json(e.to_string(), None))?;
+            let audit = serde_json::to_string(&terminal.audit)
+                .map_err(|e| Error::internal_json(e.to_string(), None))?;
+            let acknowledgement = serde_json::to_string(&terminal.acknowledgement)
+                .map_err(|e| Error::internal_json(e.to_string(), None))?;
+            let changed = self.connection.execute(
+                "UPDATE control_plane_action_claims SET state = 'completed', outbox_state = 'terminal', terminal_json = ?3, audit_json = ?4, acknowledgement_json = ?5, completed_at = ?6 WHERE effect_id = ?1 AND lease_fence = ?2 AND outbox_state IN ('leased', 'recovery_required')",
+                params![effect_id.0, lease_fence, encoded, audit, acknowledgement, terminal.completed_at],
+            ).map_err(sqlite_error("terminalize finished control-plane effect"))?;
+            let status = self.effect_status(effect_id)?.ok_or_else(|| {
+                Error::internal_unexpected("terminal control-plane effect was not readable")
+            })?;
+            if changed == 1 || status.terminal.is_some() {
+                return Ok(status);
+            }
+            Err(stale_lease_error(effect_id))
+        })();
+        match result {
+            Ok(value) => {
+                self.connection
+                    .execute_batch("COMMIT")
+                    .map_err(sqlite_error(
+                        "commit finished control-plane effect terminalization",
+                    ))?;
                 Ok(value)
             }
             Err(error) => {
@@ -1015,6 +1083,108 @@ mod tests {
             .unwrap();
         assert_eq!(terminalized.state, ControlPlaneEffectState::Terminal);
         assert_eq!(terminalized.terminal, Some(terminal));
+    }
+
+    /// #19556: an owner whose lease expired while it worked records its
+    /// finished result; a competing owner's newer fence keeps the effect, and
+    /// an already-terminal effect keeps its first fact.
+    #[test]
+    fn finished_owner_records_its_result_across_an_expired_lease() {
+        let directory = tempfile::tempdir().unwrap();
+        let store =
+            ObservationStore::open_initialized_at(directory.path().join("store.sqlite")).unwrap();
+        store.connection.execute("INSERT INTO runs(id, kind, started_at, status) VALUES ('run-1', 'deploy', 'now', 'running')", []).unwrap();
+        seed_agent_task_resource(&store, "run-1", "now");
+        let terminal = |marker: &str| {
+            let run = RunId::new("run-1").unwrap();
+            let acknowledgement = ControlPlaneActionAcknowledgement {
+                schema: CONTROL_PLANE_ACTION_ACKNOWLEDGEMENT_SCHEMA.to_string(),
+                acknowledgement: marker.to_string(),
+                run: run.clone(),
+                action: ControlPlaneAction::Retry,
+                idempotency_key: marker.to_string(),
+                actor: "test".to_string(),
+                accepted_at: "2026-01-01T00:00:00Z".to_string(),
+                completed_at: "2026-01-01T00:01:00Z".to_string(),
+                outcome: ControlPlaneActionOutcome::Succeeded,
+                resource: ControlPlaneRun::new(run),
+                result: ControlPlaneActionPayload::empty(),
+                message: None,
+            };
+            ControlPlaneEffectTerminal {
+                schema: CONTROL_PLANE_EFFECT_TERMINAL_SCHEMA.to_string(),
+                completed_at: acknowledgement.completed_at.clone(),
+                acknowledgement,
+                audit: ControlPlaneEffectAudit {
+                    schema: CONTROL_PLANE_EFFECT_AUDIT_SCHEMA.to_string(),
+                    observed_at: "2026-01-01T00:01:00Z".to_string(),
+                    evidence: serde_json::json!({}),
+                },
+            }
+        };
+        for (effect, competing) in [("effect-expired", false), ("effect-competed", true)] {
+            let intent = action_intent(
+                "run-1",
+                effect,
+                ControlPlaneAction::Retry,
+                None,
+                &"d".repeat(64),
+            );
+            store
+                .enqueue_control_plane_action_intent(
+                    &intent,
+                    "agent_task_run",
+                    &homeboy_engine_primitives::content_hash::sha256_hex(effect.as_bytes()),
+                    admit_eligible,
+                )
+                .unwrap();
+            let owner = store
+                .lease_control_plane_effect_by_id(
+                    &intent.effect_id,
+                    "owner",
+                    "2026-01-01T00:00:01Z",
+                    "2026-01-01T00:00:31Z",
+                )
+                .unwrap()
+                .unwrap();
+            // A concurrent writer fences the starved lease into recovery.
+            store
+                .expire_control_plane_effect_leases("2026-01-01T00:00:40Z")
+                .unwrap();
+            if competing {
+                store
+                    .claim_control_plane_effect_recovery_by_id(
+                        &intent.effect_id,
+                        "competitor",
+                        "2026-01-01T00:00:41Z",
+                        "2026-01-01T00:01:11Z",
+                    )
+                    .unwrap()
+                    .unwrap();
+            }
+            let recorded = store.terminalize_finished_control_plane_effect(
+                &intent.effect_id,
+                owner.lease_fence,
+                &terminal("owner"),
+            );
+            if competing {
+                let error = recorded.expect_err("a competing owner keeps the effect");
+                assert_eq!(error.details["field"], "lease_fence");
+                assert!(is_control_plane_lease_conflict_message(&error.message));
+                continue;
+            }
+            let recorded = recorded.unwrap();
+            assert_eq!(recorded.state, ControlPlaneEffectState::Terminal);
+            assert_eq!(recorded.terminal, Some(terminal("owner")));
+            let replayed = store
+                .terminalize_finished_control_plane_effect(
+                    &intent.effect_id,
+                    owner.lease_fence,
+                    &terminal("late"),
+                )
+                .unwrap();
+            assert_eq!(replayed.terminal, Some(terminal("owner")));
+        }
     }
 
     #[test]
