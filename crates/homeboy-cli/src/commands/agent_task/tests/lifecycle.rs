@@ -442,10 +442,17 @@ fn continuation_lost_to_runner_build_skew_diagnoses_as_version_skew() {
                 "message": "terminal Cook continuation exited with status 1",
                 "details": {},
             });
-            record.metadata["cook_continuation"] = json!({
-                "state": "failed",
-                "diagnostic": "Invalid argument 'provenance_transport': cannot safely bound child provenance environment: child build `homeboy 0.465.1+3bc87452` does not support provenance references from runner build `homeboy 0.465.6+4b7c87df`",
-            });
+            record.set_cook_continuation_for_test(Some(agent_task_lifecycle::CookContinuation {
+                work: Some(agent_task_lifecycle::CookContinuationWork {
+                    cook_id: "cook-build-skew".into(),
+                    stage: agent_task_lifecycle::CookContinuationStage::Failed {
+                        diagnostic: "Invalid argument 'provenance_transport': cannot safely bound child provenance environment: child build `homeboy 0.465.1+3bc87452` does not support provenance references from runner build `homeboy 0.465.6+4b7c87df`".into(),
+                    },
+                    retries: 0,
+                    generation: 0,
+                }),
+                scheduler: None,
+            }));
         })
         .expect("record continuation failure");
 

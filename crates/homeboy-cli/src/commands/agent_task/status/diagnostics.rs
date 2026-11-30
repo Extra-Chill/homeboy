@@ -530,7 +530,8 @@ pub(super) fn lab_staging_root_cause(record: &AgentTaskRunRecord) -> Option<Coll
 pub(super) const RUNNER_VERSION_SKEW_CLASS: &str = "runner.version_skew";
 
 /// Find the runner's provenance build-skew refusal anywhere the run retained
-/// it: collected diagnostics, the durable record, or the runner job snapshot.
+/// it: collected diagnostics, the durable record and its Cook continuation,
+/// or the runner job snapshot.
 ///
 /// Records written before the refusal was typed carry it only as text, while
 /// the Cook's own failure reads `internal.unexpected: terminal Cook
@@ -550,6 +551,11 @@ pub(super) fn provenance_build_skew_root_cause(
                 .or_else(|| ProvenanceBuildSkew::parse(&item.data.to_string()))
         })
         .or_else(|| ProvenanceBuildSkew::parse(&record.metadata.to_string()))
+        .or_else(|| {
+            serde_json::to_string(&record.cook_continuation())
+                .ok()
+                .and_then(|continuation| ProvenanceBuildSkew::parse(&continuation))
+        })
         .or_else(|| {
             serde_json::to_string(runner_probe)
                 .ok()

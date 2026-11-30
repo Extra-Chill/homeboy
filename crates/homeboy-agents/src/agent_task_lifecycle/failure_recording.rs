@@ -1766,7 +1766,7 @@ fn terminal_artifact_projection_is_verified_with(
 /// ambiently, an otherwise-complete candidate is reported as unprojected purely
 /// because the controller-owned bytes were looked for under the wrong home
 /// (#7505, #12618, #12619) — and here that verdict is not merely cosmetic: the
-/// caller turns it into a `cook_continuation_scheduler` status that suppresses
+/// caller turns it into a Cook continuation scheduler status that suppresses
 /// the terminal continuation enqueue.
 ///
 /// This is the initializing counterpart of

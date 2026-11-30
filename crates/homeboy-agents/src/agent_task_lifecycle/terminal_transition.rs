@@ -103,6 +103,8 @@ pub enum AgentTaskAdvance {
     ReleaseLabHandoff,
     /// Mark an unaccepted Lab handoff expired on a run already cancelled.
     ExpireLabHandoff,
+    /// Change the Cook continuation without changing run state.
+    CookContinuation,
 }
 
 impl AgentTaskAdvance {
@@ -117,6 +119,7 @@ impl AgentTaskAdvance {
             Self::BindLabHandoff => "bind_lab_handoff",
             Self::ReleaseLabHandoff => "release_lab_handoff",
             Self::ExpireLabHandoff => "expire_lab_handoff",
+            Self::CookContinuation => "cook_continuation",
         }
     }
 
@@ -141,6 +144,11 @@ impl AgentTaskAdvance {
         if prepared.detached_handoff() != stored.detached_handoff() && self != Self::DetachedHandoff
         {
             return Some("this transition cannot change detached admission");
+        }
+        if prepared.cook_continuation() != stored.cook_continuation()
+            && self != Self::CookContinuation
+        {
+            return Some("this transition cannot change the Cook continuation");
         }
         match self {
             Self::Submit => None,
@@ -199,6 +207,9 @@ impl AgentTaskAdvance {
                 || prepared.state() != stored.state()
                 || handoff_state(prepared) != Some(AgentTaskLabHandoffState::Expired))
             .then_some("only a cancelled run's Lab handoff can expire"),
+            Self::CookContinuation => ownership_change(stored, prepared)
+                .is_some()
+                .then_some("a Cook continuation change cannot change run state or ownership"),
         }
     }
 }
@@ -342,6 +353,7 @@ impl AgentTaskTransition {
                 let mut record = *prepared;
                 record.preserve_execution_custody_from(Some(&stored));
                 record.set_detached_handoff(stored.detached_handoff().cloned());
+                record.set_cook_continuation(stored.cook_continuation().cloned());
                 Ok((
                     keep_committed_cancellation(&stored, record),
                     Some(*aggregate),
@@ -357,6 +369,7 @@ impl AgentTaskTransition {
                 let mut record = *prepared;
                 record.preserve_execution_custody_from(Some(&stored));
                 record.set_detached_handoff(stored.detached_handoff().cloned());
+                record.set_cook_continuation(stored.cook_continuation().cloned());
                 Ok((
                     keep_committed_cancellation(&stored, record),
                     stored_aggregate,
@@ -364,7 +377,11 @@ impl AgentTaskTransition {
             }
             Self::Annotate { prepared } => {
                 validate_identity(&prepared, &stored, "an annotation")?;
-                if let Some(field) = ownership_change(&stored, &prepared) {
+                let field = ownership_change(&stored, &prepared).or_else(|| {
+                    (prepared.cook_continuation() != stored.cook_continuation())
+                        .then_some("the Cook continuation")
+                });
+                if let Some(field) = field {
                     return Err(illegal_transition(
                         &stored,
                         prepared.state(),

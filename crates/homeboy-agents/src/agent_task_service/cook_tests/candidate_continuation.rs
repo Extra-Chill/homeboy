@@ -497,7 +497,12 @@ fn lab_gate_terminal_continuation_records_runner_only_path_failure() {
         );
         let error = result.expect_err("a non-zero Cook report must retain its cause");
         assert_eq!(error.message, cause);
-        assert_eq!(record.metadata["cook_continuation"]["diagnostic"], cause);
+        assert_eq!(
+            record.cook_continuation_work().map(|work| &work.stage),
+            Some(&agent_task_lifecycle::CookContinuationStage::Failed {
+                diagnostic: cause.to_string()
+            })
+        );
     });
 }
 
@@ -527,10 +532,7 @@ fn live_continuation_is_visible_and_recovery_leaves_its_claim_untouched() {
             format!("homeboy agent-task status {cook} --watch")
         );
         let after = store.read_record(run).unwrap();
-        assert_eq!(
-            before.metadata["cook_continuation"],
-            after.metadata["cook_continuation"]
-        );
+        assert_eq!(before.cook_continuation(), after.cook_continuation());
         assert_eq!(
             before.metadata["cook_delivery"],
             after.metadata["cook_delivery"]
@@ -584,10 +586,13 @@ fn refused_publication_ends_the_terminal_continuation_without_regating() {
         assert_eq!(exit, 1);
         assert_eq!(backend.create_count, 0);
         let record = store.read_record(run_id).unwrap();
-        let continuation = &record.metadata["cook_continuation"];
-        assert_eq!(continuation["state"], "failed", "{continuation:#}");
-        assert_eq!(continuation["generation"], 0, "{continuation:#}");
-        let diagnostic = continuation["diagnostic"].as_str().unwrap();
+        let continuation = record.cook_continuation_work().unwrap();
+        assert_eq!(continuation.generation, 0, "{continuation:?}");
+        let agent_task_lifecycle::CookContinuationStage::Failed { diagnostic } =
+            &continuation.stage
+        else {
+            panic!("{continuation:?}");
+        };
         assert!(
             diagnostic.starts_with("publish_refused: ")
                 && diagnostic.contains("publication refused:"),
@@ -728,7 +733,7 @@ fn wedge(case: WedgedCook, options: &CookRequest) {
                     "/promotions",
                     serde_json::json!([]),
                 );
-                record.ensure_metadata_object().remove("cook_continuation");
+                record.set_cook_continuation_for_test(None);
             })
             .unwrap();
         }

@@ -6916,7 +6916,7 @@ fn recover_takes_over_abandoned_continuation_claims() {
         }
     }
     // The claim owner pid no longer exists.
-    let (owner, claimed_at) = (u32::MAX, agent_task_lifecycle::now_timestamp());
+    let owner = u32::MAX;
     {
         homeboy_core::test_support::with_isolated_home(|_| {
             let options = retryable_pre_provider_cook("abandoned-continuation", 1);
@@ -6930,10 +6930,13 @@ fn recover_takes_over_abandoned_continuation_claims() {
             agent_task_lifecycle::rewrite_record_for_test(
                 &options.identity.initial_run_id,
                 |record| {
-                    record.metadata["cook_continuation"]["state"] = serde_json::json!("claimed");
-                    record.metadata["cook_continuation"]["owner_pid"] = serde_json::json!(owner);
-                    record.metadata["cook_continuation"]["claimed_at"] =
-                        serde_json::json!(claimed_at);
+                    let mut continuation = record.cook_continuation().cloned().unwrap();
+                    continuation.work.as_mut().unwrap().stage =
+                        agent_task_lifecycle::CookContinuationStage::Claimed {
+                            claim_identity: "abandoned".into(),
+                            owner_pid: owner,
+                        };
+                    record.set_cook_continuation_for_test(Some(continuation));
                 },
             )
             .unwrap();
@@ -7763,12 +7766,13 @@ fn terminal_lab_cook_provider_result_queues_continuation_without_status_or_resum
             assert!(interrupted
                 .message
                 .contains("interrupted before WorkJob submission"));
-            assert_eq!(
+            assert!(matches!(
                 agent_task_lifecycle::exact_record(run_id)
                     .expect("pending after interruption")
-                    .metadata["cook_continuation"]["state"],
-                "pending"
-            );
+                    .cook_continuation_work()
+                    .map(|work| &work.stage),
+                Some(agent_task_lifecycle::CookContinuationStage::Pending { .. })
+            ));
             let accepted_before_ack = std::cell::Cell::new(0);
             let lost_ack = homeboy_core::daemon::orchestration::drain_work_intents_with(|intent| {
                 assert_eq!(intent.run_id, run_id);
@@ -7930,7 +7934,10 @@ fn terminal_attempt_driven_by_a_running_continuation_does_not_schedule_a_competi
                     |_| panic!("the running continuation owns this Cook; no competing job"),
                 )
                 .expect("terminal projection under a running owner succeeds");
-            assert_eq!(second.metadata["cook_continuation"]["state"], "pending");
+            assert!(matches!(
+                second.cook_continuation_work().map(|work| &work.stage),
+                Some(agent_task_lifecycle::CookContinuationStage::Pending { .. })
+            ));
 
             // Once the owner settles, the pending result is still reachable.
             owner.complete().expect("owner completes");

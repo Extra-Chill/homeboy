@@ -158,9 +158,7 @@ decisional controller_job_cancellation
 decisional cook_admission_key
 decisional cook_attempt
 decisional cook_attempt_workspace_identity
-decisional cook_continuation
 decisional cook_continuation_admission
-decisional cook_continuation_scheduler
 decisional cook_continuation_workspace
 decisional cook_delivery
 decisional cook_dispatch_acceptance_receipts

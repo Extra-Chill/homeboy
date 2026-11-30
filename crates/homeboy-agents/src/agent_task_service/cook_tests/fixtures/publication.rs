@@ -445,12 +445,13 @@ pub(super) fn exercise_real_git_base_advance(conflicting: bool, rewritten: bool)
         .unwrap();
         let terminal_continuation = agent_task_lifecycle::reconcile_status(run_id)
             .unwrap()
-            .metadata
-            .get("cook_continuation")
+            .cook_continuation_work()
             .cloned();
-        assert_eq!(
-            terminal_continuation.as_ref().map(|value| &value["state"]),
-            Some(&serde_json::json!("pending")),
+        assert!(
+            matches!(
+                terminal_continuation.as_ref().map(|work| &work.stage),
+                Some(agent_task_lifecycle::CookContinuationStage::Pending { .. })
+            ),
             "the terminal attempt queues its own continuation"
         );
         let finalized = Arc::new(std::sync::Mutex::new(Vec::new()));

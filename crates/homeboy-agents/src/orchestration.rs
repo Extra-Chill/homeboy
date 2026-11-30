@@ -4201,12 +4201,13 @@ fn project_summary_fields(
     if crate::agent_task_lifecycle::CookRunState::of(record).phase
         == crate::agent_task_lifecycle::CookRunPhase::Continuing
     {
-        let continuation = &record.metadata["cook_continuation"];
+        let owner_pid = crate::agent_task_service::live_cook_continuation(record)
+            .and_then(crate::agent_task_lifecycle::CookContinuationWork::owner_pid);
         resource.state = ControlPlaneState::Running;
         resource.phase = Some("publishing".to_string());
         resource.owner = Some(ControlPlaneOwner {
             kind: "cook_continuation".to_string(),
-            id: continuation["owner_pid"].to_string(),
+            id: owner_pid.map_or_else(|| "null".to_string(), |pid| pid.to_string()),
         });
         resource.blocker = None;
     }
@@ -10481,23 +10482,16 @@ mod tests {
     /// step other than `none` never coexists with an empty report.
     #[test]
     fn candidate_recoverable_status_never_names_recover_with_empty_actions() {
-        let live_continuation = json!({
-            "state": "claimed",
-            "owner_pid": std::process::id(),
-        });
-        for (label, extra) in [
-            ("plain", json!({})),
-            ("fenced", json!({})),
-            (
-                "continuing",
-                json!({"cook_continuation": live_continuation}),
-            ),
-        ] {
+        for label in ["plain", "fenced", "continuing"] {
             let mut record = record(AGENT_TASK_RUN);
             record.set_state_for_test(RunExecutionState::CandidateRecoverable);
             record.metadata["cook_id"] = json!("candidate-cook");
-            for (key, value) in extra.as_object().unwrap() {
-                record.metadata[key] = value.clone();
+            if label == "continuing" {
+                record.set_cook_continuation_for_test(Some(
+                    crate::agent_task_lifecycle::CookContinuation::claimed_by_this_process_for_test(
+                        "candidate-cook",
+                    ),
+                ));
             }
             let fence = (label == "fenced").then(|| json!({"reason": "cancelled"}));
             let state = crate::agent_task_lifecycle::CookRunState::of(&record)

@@ -350,10 +350,10 @@ fn metadata_key_scanner_cases() {
             &["foo/bar"],
         ),
         (
-            r#"const LIFECYCLE_CONTINUATION_KEY: &str = "cook_continuation";
-                metadata.insert(keys::LIFECYCLE_CONTINUATION_KEY.to_string(), value);
+            r#"const EXAMPLE_KEY: &str = "const_named_key";
+                metadata.insert(keys::EXAMPLE_KEY.to_string(), value);
                 const UNUSED_KEY: &str = "not_in_metadata";"#,
-            &["cook_continuation"],
+            &["const_named_key"],
         ),
         (
             r##"record.ensure_metadata_object().insert(r#"handoff"#.to_string(), value);"##,

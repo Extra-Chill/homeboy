@@ -1921,7 +1921,8 @@ fn recover_cook_once(
                 status: "in_flight".into(),
                 step: CookRecoveryStep::none(format!(
                     "Continuation owner pid {} is in flight; homeboy agent-task status {} --watch",
-                    owner["owner_pid"], plan.cook_id
+                    owner.owner_pid().unwrap_or_default(),
+                    plan.cook_id
                 )),
                 preflight,
                 overrides: None,
@@ -2975,12 +2976,13 @@ mod tests {
             assert!(step(status, |_| {}).is_none(), "{status}");
         }
         // In flight is the run state's verdict, not the label's.
-        let continuing = lifecycle_record(
+        let mut continuing = lifecycle_record(
             homeboy_lifecycle_contract::RunExecutionState::CandidateRecoverable,
-            serde_json::json!({
-                "cook_continuation": { "state": "claimed", "owner_pid": std::process::id() },
-            }),
+            serde_json::json!({}),
         );
+        continuing.set_cook_continuation_for_test(Some(
+            agent_task_lifecycle::CookContinuation::claimed_by_this_process_for_test("cook"),
+        ));
         assert!(step("in_flight", |inputs| {
             inputs.run_state = Some(agent_task_lifecycle::CookRunState::of(&continuing));
         })
@@ -3520,8 +3522,9 @@ mod tests {
 
         // A live continuation must not advertise another execution.
         let mut live = record.clone();
-        live.metadata["cook_continuation"] =
-            serde_json::json!({ "state": "claimed", "owner_pid": std::process::id() });
+        live.set_cook_continuation_for_test(Some(
+            agent_task_lifecycle::CookContinuation::claimed_by_this_process_for_test("cook"),
+        ));
         let (status_step, recover_step) = status_and_recover_steps(&live, |_| {});
         assert!(status_step.is_none(), "{status_step:?}");
         assert_eq!(recover_step, status_step);

@@ -6251,8 +6251,12 @@ mod tests {
                 };
                 replay();
                 let record = homeboy_agents::agent_task_lifecycle::exact_record(run_id).unwrap();
-                assert_eq!(record.metadata["cook_continuation"]["state"], "pending");
-                assert_eq!(record.metadata["cook_continuation"]["cook_id"], cook_id);
+                let work = record.cook_continuation_work().expect("continuation work");
+                assert!(matches!(
+                    work.stage,
+                    homeboy_agents::agent_task_lifecycle::CookContinuationStage::Pending { .. }
+                ));
+                assert_eq!(work.cook_id, *cook_id);
                 replay();
                 let scheduled = std::cell::Cell::new(0);
                 homeboy_core::daemon::orchestration::drain_work_intents_with(|intent| {

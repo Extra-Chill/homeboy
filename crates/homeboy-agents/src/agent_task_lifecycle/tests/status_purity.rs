@@ -91,15 +91,21 @@ fn reconcile_apply_owns_the_transitions_status_does_not_perform() {
             "purity-cook-succeeded-attempt",
             "purity-cook-recoverable-attempt",
         ] {
-            assert!(
-                store.read_record(run_id).unwrap().metadata["cook_continuation_scheduler"]
-                    .is_null()
-            );
+            assert!(store
+                .read_record(run_id)
+                .unwrap()
+                .cook_continuation()
+                .is_none());
             crate::agent_task_service::reconcile_run(run_id, false).expect("reconcile cook");
-            assert_eq!(
-                store.read_record(run_id).unwrap().metadata["cook_continuation_scheduler"]
-                    ["status"],
-                "queued",
+            assert!(
+                matches!(
+                    store
+                        .read_record(run_id)
+                        .unwrap()
+                        .cook_continuation_work()
+                        .map(|work| &work.stage),
+                    Some(crate::agent_task_lifecycle::CookContinuationStage::Pending { .. })
+                ),
                 "{run_id}"
             );
         }
