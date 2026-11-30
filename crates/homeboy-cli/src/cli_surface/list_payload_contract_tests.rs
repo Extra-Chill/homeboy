@@ -30,6 +30,10 @@ const ENTITY_LIST_COMMANDS: &[&str] = &[
 /// `list` subcommands deliberately left on their own payload shape.
 const EXEMPT_LIST_COMMANDS: &[(&str, &str)] = &[
     (
+        "agent-task list",
+        "shares the schema-versioned `runs list --kind agent-task` discovery page",
+    ),
+    (
         "agent-task prompts list",
         "schema-versioned prompt-store report with prompt_dir",
     ),

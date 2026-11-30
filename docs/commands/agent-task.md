@@ -139,6 +139,7 @@ publication.
 | `retry <run-id>` | Submit a fresh durable run from an existing run's plan. A stopped Cook is recovered with `recover <cook-or-attempt-id>`, which owns the Cook's next-attempt provider-route overrides; `retry <cook-id> --run` performs the Cook's recovery step through `recover`. Any other retry of a Cook ID, or of a superseded attempt ID, resolves to the Cook's latest durable attempt and names it; a non-retryable latest attempt is refused with its state. |
 | `prompts save\|list\|show\|remove` | Manage markdown prompts in Homeboy-owned storage. |
 | `history --task-url <url> [--limit N] [--cursor C]` | Attempt history as data: every Cook and attempt for the task URL, newest first, read from the durable run store (`homeboy/agent-task-history/v1`). |
+| `list [--task-url <url>] [--status <state>] [--limit N]` | Recent agent-task runs, newest first, with run id, state, component, task URL, and submission time. Same query and validation as `runs list --kind agent-task` (`homeboy/agent-task-discovery-page/v1`). |
 
 `agent-task history --task-url <url>` returns one entry per Cook record (`kind: "cook"`) and attempt (`kind: "attempt"`) with `cook_id`, `run_id`, `admitted_at`, `finished_at`, `state`, `outcome` (the terminal outcome kind, else the lifecycle state), `failure_class`, `candidate_head_sha`, `pr_url`, and a `summary` bounded to 280 characters. A PR URL also matches the Cook that published that PR, so `--task-url <pr>` returns the original Cook and every PR-task rework of it; cap rework from this count rather than from tracker comments. Detached Cooks are included, and only matching records count toward the page limit. `next_cursor` is present only when more matches remain; otherwise `search_status` is `complete`. Daemon clients read the same page over `GET /v1/control-plane/task-history?task_url=<url>[&limit=N][&cursor=C]`.
 
@@ -1051,6 +1052,11 @@ not an operator-facing workflow.
 promotes the selected patch into the target worktree, runs deterministic gates,
 retries red gates within the configured budget, then commits, pushes, and opens or
 updates a PR.
+
+The human-readable result starts with the run id alone on its first line
+(for example `agent-task-<uuid>`), and the JSON result carries the same id as a
+top-level `run_id` in `data`. To find Cooks for a task later, use
+`homeboy agent-task list --task-url <url>`.
 
 Use `--draft-pr` to retain that verified commit/push/PR workflow while creating a
 draft PR. A retry updates an existing PR but preserves its observed draft or ready

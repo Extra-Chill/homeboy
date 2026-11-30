@@ -13,6 +13,7 @@ pub(crate) enum AgentTaskSummaryKind {
     Review,
     Providers,
     Capacity,
+    List,
 }
 
 pub(crate) fn agent_task_summary_kind(args: &AgentTaskArgs) -> Option<AgentTaskSummaryKind> {
@@ -23,6 +24,7 @@ pub(crate) fn agent_task_summary_kind(args: &AgentTaskArgs) -> Option<AgentTaskS
         AgentTaskCommand::Review(_) => Some(AgentTaskSummaryKind::Review),
         AgentTaskCommand::Providers(_) => Some(AgentTaskSummaryKind::Providers),
         AgentTaskCommand::Capacity(_) => Some(AgentTaskSummaryKind::Capacity),
+        AgentTaskCommand::List(_) => Some(AgentTaskSummaryKind::List),
         _ => None,
     }
 }
@@ -39,6 +41,7 @@ pub(crate) fn render_agent_task_summary(
         AgentTaskSummaryKind::Review => render_review_summary(payload),
         AgentTaskSummaryKind::Providers => render_providers_summary(payload),
         AgentTaskSummaryKind::Capacity => render_capacity_summary(payload),
+        AgentTaskSummaryKind::List => super::agent_task::list::render_summary(payload),
     };
     summary.map(|mut summary| {
         if matches!(
@@ -578,7 +581,9 @@ fn render_cook_summary(payload: &Value) -> Option<String> {
     let primary_failure = payload
         .get("primary_failure")
         .filter(|value| value.is_object());
-    let mut lines = vec!["Agent task cook".to_string()];
+    // The run id leads the report on its own line so a caller can capture the
+    // handle it just started with `head -n1` (#18059).
+    let mut lines = vec![run_id.to_string(), "Agent task cook".to_string()];
     if let Some(failure) = primary_failure {
         lines.push(format!(
             "Primary failure: provider {} {} failed during {} (exit {})",
@@ -2286,7 +2291,9 @@ mod tests {
 
         let summary = render_agent_task_summary(AgentTaskSummaryKind::Cook, &payload).unwrap();
 
-        assert!(summary.starts_with("Agent task cook\nRun: homeboy-4345\nStatus: succeeded"));
+        assert_eq!(summary.lines().next(), Some("homeboy-4345"));
+        assert!(summary
+            .starts_with("homeboy-4345\nAgent task cook\nRun: homeboy-4345\nStatus: succeeded"));
         assert!(summary.contains("Tasks planned: 1\n"));
         assert!(summary.contains("Tasks attempted: 1\n"));
         assert!(summary.contains("Patch candidates: 1 non-empty / 0 empty\n"));
@@ -2414,7 +2421,7 @@ mod tests {
         let summary = render_agent_task_summary(AgentTaskSummaryKind::Cook, &payload).unwrap();
 
         assert!(summary.starts_with(
-            "Agent task cook\nPrimary failure: provider dmc resolve failed during transport_dispatcher_prepare (exit 1)\nProvider stderr: DMC standalone identity does not provide tracker ownership.\nNext: homeboy agent-task diagnose agent-task-provider-failure --full\nRun: agent-task-provider-failure"
+            "agent-task-provider-failure\nAgent task cook\nPrimary failure: provider dmc resolve failed during transport_dispatcher_prepare (exit 1)\nProvider stderr: DMC standalone identity does not provide tracker ownership.\nNext: homeboy agent-task diagnose agent-task-provider-failure --full\nRun: agent-task-provider-failure"
         ));
         assert_eq!(summary.matches("Next:").count(), 1);
 

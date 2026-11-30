@@ -26,6 +26,7 @@ pub(crate) mod feedback;
 pub(crate) mod gate_contract;
 pub(crate) mod history;
 pub mod landing;
+pub(crate) mod list;
 pub mod prompts;
 pub(crate) mod provider_evidence;
 pub(crate) mod recover;
@@ -47,9 +48,9 @@ pub use args::{
     AgentTaskCapacityArgs, AgentTaskCommand, AgentTaskCookArgs, AgentTaskDoctorArgs,
     AgentTaskFanoutArgs, AgentTaskFanoutCommand, AgentTaskFanoutCookBatchArgs, CancelArgs,
     ContractArgs, ContractFormat, CookFeedbackArgs, DiagnoseArgs, FinalizePrArgs, HistoryArgs,
-    PlacementUpdateArgs, PromotionProviderArgs, ProvidersArgs, RecoverArgs, RetainedArtifactsArgs,
-    RetainedArtifactsCommand, RetryArgs, ReviewArgs, RunPlanArgs, StatusArgs, ValidatePlanArgs,
-    VerifyGateArgs,
+    ListArgs, PlacementUpdateArgs, PromotionProviderArgs, ProvidersArgs, RecoverArgs,
+    RetainedArtifactsArgs, RetainedArtifactsCommand, RetryArgs, ReviewArgs, RunPlanArgs,
+    StatusArgs, ValidatePlanArgs, VerifyGateArgs,
 };
 
 /// Shallow-merge rotation route overrides over the materialized base config,
@@ -353,6 +354,7 @@ pub(crate) fn run_with_cook_progress_and_provenance(
                     provenance,
                 },
             )
+            .map(|(value, exit_code)| (with_top_level_cook_run_id(value), exit_code))
         }
         AgentTaskCommand::CookFeedback(args) => feedback::feedback(args),
         AgentTaskCommand::BatchLand(args) => landing::land(args),
@@ -391,6 +393,7 @@ pub(crate) fn run_with_cook_progress_and_provenance(
             Ok((value, 0))
         }
         AgentTaskCommand::History(args) => history::history(args),
+        AgentTaskCommand::List(args) => list::list(args),
         AgentTaskCommand::Reconcile(args) => status::reconcile_run(args),
         AgentTaskCommand::RetainedArtifacts(args) => retained_artifacts::run(args),
         AgentTaskCommand::Diagnose(diagnose_args) => status::diagnose(diagnose_args),
@@ -639,6 +642,19 @@ mod progress_tests {
     };
 
     #[test]
+    fn cook_json_names_its_run_id_at_the_top_level() {
+        let continuation =
+            serde_json::json!({"latest_run_id": "agent-task-1", "status": "in_flight"});
+        let value = super::with_top_level_cook_run_id(continuation);
+        assert_eq!(value["run_id"], "agent-task-1");
+        let explicit = serde_json::json!({"run_id": "run-a", "latest_run_id": "run-b"});
+        assert_eq!(
+            super::with_top_level_cook_run_id(explicit)["run_id"],
+            "run-a"
+        );
+    }
+
+    #[test]
     fn non_tty_cook_progress_includes_durable_reconnect_commands() {
         // The formatter is the non-TTY client contract: callers can reconnect
         // after an interrupted observation without guessing the run identity.
@@ -805,6 +821,33 @@ mod progress_tests {
             );
         }
     }
+}
+
+/// Every Cook submission result names its run at the top level as `run_id`,
+/// so callers never dig through `latest_run_id` or nested provider state to
+/// learn what they just started (#18059). An existing `run_id` is kept.
+pub(crate) fn with_top_level_cook_run_id(mut value: Value) -> Value {
+    let Value::Object(report) = &mut value else {
+        return value;
+    };
+    if report.get("run_id").and_then(Value::as_str).is_some() {
+        return value;
+    }
+    let run_id = report
+        .get("latest_run_id")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            report
+                .get("provider")
+                .and_then(|provider| provider.get("run_id"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| report.get("cook_id").and_then(Value::as_str))
+        .map(str::to_string);
+    if let Some(run_id) = run_id.filter(|run_id| !run_id.is_empty()) {
+        report.insert("run_id".to_string(), Value::String(run_id));
+    }
+    value
 }
 
 pub(crate) fn command_json_value<T: Serialize>(value: T) -> homeboy::core::Result<Value> {
