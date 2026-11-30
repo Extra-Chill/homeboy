@@ -200,6 +200,21 @@ impl GitHubRepo {
         }
     }
 
+    /// GitHub REST API URL for a repository-relative path (e.g. `git/ref/tags/v1`).
+    fn repo_api_url(&self, path: &str) -> String {
+        if self.host == "github.com" {
+            format!(
+                "https://api.github.com/repos/{}/{}/{}",
+                self.owner, self.repo, path
+            )
+        } else {
+            format!(
+                "https://{}/api/v3/repos/{}/{}/{}",
+                self.host, self.owner, self.repo, path
+            )
+        }
+    }
+
     /// The GitHub Releases API URL for the repository's latest release.
     fn latest_release_api_url(&self) -> String {
         if self.host == "github.com" {
@@ -640,11 +655,105 @@ fn resolve_release_asset_metadata(
             .and_then(Value::as_str)
             .map(ToString::to_string),
         tag: release_tag.to_string(),
-        commit: release
-            .get("target_commitish")
-            .and_then(Value::as_str)
-            .map(ToString::to_string),
+        commit: Some(resolve_tag_commit_sha(
+            github,
+            github_config,
+            release_tag,
+            auth_token,
+        )?),
     })
+}
+
+/// Maximum annotated-tag chain length followed before giving up. Tags of tags
+/// are legal but rare; the bound only guards against a malformed response loop.
+const MAX_TAG_PEEL_DEPTH: usize = 8;
+
+/// Resolve a release tag to the exact commit SHA it points at.
+///
+/// A release's `target_commitish` is frequently a branch name (`main`) or
+/// empty, so it cannot identify the artifact's source commit. The tag ref is
+/// authoritative: lightweight tags point straight at a commit, annotated tags
+/// are peeled through `git/tags/<sha>` until a commit is reached.
+fn resolve_tag_commit_sha(
+    github: &GitHubRepo,
+    github_config: &GithubConfig,
+    tag: &str,
+    auth_token: &str,
+) -> Result<String> {
+    let mut url = github.repo_api_url(&format!("git/ref/tags/{}", tag));
+    for _ in 0..=MAX_TAG_PEEL_DEPTH {
+        let bytes = match fetch_raw_content(
+            &url,
+            Some(auth_token),
+            github_command_env(github, github_config),
+        )? {
+            FetchOutcome::Found(bytes) => bytes,
+            FetchOutcome::NotFound => {
+                return Err(Error::validation_invalid_argument(
+                    "releaseTag",
+                    format!("GitHub tag '{}' could not be resolved to a commit", tag),
+                    Some(url),
+                    None,
+                ));
+            }
+        };
+        let (object_type, sha) = parse_git_object_pointer(&bytes, &url)?;
+        match object_type.as_str() {
+            "commit" => return Ok(sha),
+            "tag" => url = github.repo_api_url(&format!("git/tags/{}", sha)),
+            other => {
+                return Err(Error::validation_invalid_argument(
+                    "releaseTag",
+                    format!(
+                        "GitHub tag '{}' points at a {} object, not a commit",
+                        tag, other
+                    ),
+                    Some(url),
+                    None,
+                ));
+            }
+        }
+    }
+    Err(Error::validation_invalid_argument(
+        "releaseTag",
+        format!(
+            "GitHub tag '{}' exceeded {} annotated-tag levels without reaching a commit",
+            tag, MAX_TAG_PEEL_DEPTH
+        ),
+        Some(url),
+        None,
+    ))
+}
+
+/// Read the `object.{type,sha}` pointer from a git ref or annotated tag response.
+fn parse_git_object_pointer(bytes: &[u8], url: &str) -> Result<(String, String)> {
+    let value: Value = serde_json::from_slice(bytes).map_err(|error| {
+        Error::internal_json(
+            format!(
+                "Failed to parse git object metadata from {}: {}",
+                url, error
+            ),
+            Some("resolve release tag commit".to_string()),
+        )
+    })?;
+    let object = value.get("object");
+    let object_type = object
+        .and_then(|object| object.get("type"))
+        .and_then(Value::as_str);
+    let sha = object
+        .and_then(|object| object.get("sha"))
+        .and_then(Value::as_str);
+    match (object_type, sha) {
+        (Some(object_type), Some(sha))
+            if matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            Ok((object_type.to_string(), sha.to_ascii_lowercase()))
+        }
+        _ => Err(Error::internal_json(
+            format!("Git object metadata from {} has no valid object sha", url),
+            Some("resolve release tag commit".to_string()),
+        )),
+    }
 }
 
 // =============================================================================
@@ -2586,6 +2695,55 @@ mod tests {
             .expect_err("no homeboy.json anywhere must fail");
 
         assert!(error.message.contains("has no homeboy.json at tag"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_tag_commit_resolves_lightweight_and_peels_annotated_tags() {
+        let _lock = crate::test_support::env_lock();
+        let bin_dir = tempfile::tempdir().expect("bin dir");
+        let commit = "1111111111111111111111111111111111111111";
+        let tag_object = "2222222222222222222222222222222222222222";
+        let lightweight = format!(r#"{{"object":{{"type":"commit","sha":"{commit}"}}}}"#);
+        let annotated = format!(r#"{{"object":{{"type":"tag","sha":"{tag_object}"}}}}"#);
+        let peeled = format!(r#"{{"object":{{"type":"commit","sha":"{commit}"}}}}"#);
+        write_fake_curl_body_status(
+            bin_dir.path(),
+            &[
+                ("git/ref/tags/v1.0.0", &lightweight, 200),
+                ("git/ref/tags/v2.0.0", &annotated, 200),
+                (&format!("git/tags/{tag_object}"), &peeled, 200),
+                (
+                    "git/ref/tags/v3.0.0",
+                    r#"{"object":{"type":"blob","sha":"3333333333333333333333333333333333333333"}}"#,
+                    200,
+                ),
+                (
+                    "git/ref/tags/v4.0.0",
+                    r#"{"object":{"type":"commit","sha":"main"}}"#,
+                    200,
+                ),
+            ],
+        );
+        let _path = crate::test_support::EnvVarGuard::set("PATH", prefixed_path(bin_dir.path()));
+        let github = GitHubRepo {
+            host: "github.com".to_string(),
+            owner: "Extra-Chill-Test".to_string(),
+            repo: "tag-commit-fixture".to_string(),
+        };
+        let config = GithubConfig::default();
+
+        assert_eq!(
+            resolve_tag_commit_sha(&github, &config, "v1.0.0", "token").unwrap(),
+            commit
+        );
+        assert_eq!(
+            resolve_tag_commit_sha(&github, &config, "v2.0.0", "token").unwrap(),
+            commit
+        );
+        assert!(resolve_tag_commit_sha(&github, &config, "v3.0.0", "token").is_err());
+        assert!(resolve_tag_commit_sha(&github, &config, "v4.0.0", "token").is_err());
+        assert!(resolve_tag_commit_sha(&github, &config, "missing", "token").is_err());
     }
 
     #[cfg(unix)]

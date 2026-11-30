@@ -4223,6 +4223,7 @@ mod tests {
             );
             let release_bytes = std::fs::read(&release_artifact_path).expect("release bytes");
             let digest = crate::sha256_file(&release_artifact_path).expect("sha");
+            const TAG_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
             let metadata = serde_json::json!({
                 "tag_name": "v1.7.0",
                 "assets": [{
@@ -4238,10 +4239,12 @@ mod tests {
                     "#!/bin/sh\ncat >/dev/null\nwhile [ \"$#\" -gt 0 ]; do\n  \
                      case \"$1\" in\n    \
                      -o) cp '{}' \"$2\"; exit $? ;;\n    \
-                     */releases/tags/v1.7.0) printf '%s' '{}'; exit 0 ;;\n  \
+                     */releases/tags/v1.7.0) printf '%s' '{}'; exit 0 ;;\n    \
+                     */git/ref/tags/v1.7.0) printf '%s\\n200' '{{\"object\":{{\"type\":\"commit\",\"sha\":\"{}\"}}}}'; exit 0 ;;\n  \
                      esac\n  shift\ndone\nexit 22\n",
                     release_artifact_path.display(),
                     metadata,
+                    TAG_COMMIT,
                 ),
             );
 
@@ -4287,6 +4290,7 @@ mod tests {
             let release = &releases["plugin"];
             assert_eq!(release.sha256, digest);
             assert_eq!(release.path, default_release["plugin"].path);
+            assert_eq!(release.commit.as_deref(), Some(TAG_COMMIT));
 
             // A version match alone does not make an ambient ZIP reusable.
             let unbound_component = Component {
