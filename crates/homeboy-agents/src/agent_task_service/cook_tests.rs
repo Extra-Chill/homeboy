@@ -16658,6 +16658,32 @@ esac
     }
 
     #[test]
+    fn review_feedback_after_green_ci_dispatches_a_rework() {
+        homeboy_core::test_support::with_isolated_home(|home| {
+            let _gh = open_pr_gh(home);
+            let cook_id = "cook-feedback-after-green-ci";
+            let source = cook(cook_id, 1);
+            publish(&source, "54b806b");
+            // `--verify-ci` settled the published PR green before review.
+            crate::agent_task_service::cook_ci::save(
+                &CookRecipeStore::for_lifecycle_store(&test_lifecycle_store()),
+                cook_id,
+                &serde_json::json!({"cook_id": cook_id, "pr_url": PR, "status": "completed"}),
+            )
+            .unwrap();
+
+            let result =
+                super::super::super::submit_cook_feedback(submission(cook_id, "Fix the review"))
+                    .expect("review feedback after green CI dispatches a rework");
+
+            let successor = result["run_id"].as_str().expect("continuation run ID");
+            let recipe = load_recipe(cook_id).unwrap();
+            assert_eq!(recipe.attempts.len(), 2);
+            assert_eq!(recipe.attempts[1].run_id, successor);
+        });
+    }
+
+    #[test]
     fn feedback_no_continuation_consumes_is_refused_not_queued() {
         homeboy_core::test_support::with_isolated_home(|home| {
             let _gh = open_pr_gh(home);

@@ -162,12 +162,18 @@ fn admit_continuation(cook_id: &str) -> Result<(String, Value)> {
     let parameters = serde_json::from_value(serde_json::json!({}))
         .map_err(|error| Error::internal_json(error.to_string(), None))?;
     let (recovery, exit_code) = crate::recovery_action::execute(cook_id, parameters)?;
+    // Only a step that dispatched a continuation consumes the feedback.
+    let dispatched = matches!(
+        recovery["step"]["kind"].as_str(),
+        Some("retry" | "continue" | "rearm")
+    );
     let run_id = recovery["run_id"].as_str().map(str::to_string);
     match run_id {
-        Some(run_id) if exit_code == 0 => Ok((run_id, recovery)),
+        Some(run_id) if exit_code == 0 && dispatched => Ok((run_id, recovery)),
         _ => {
             let message = recovery["failure"]["message"]
                 .as_str()
+                .or_else(|| recovery["step"]["reason"].as_str())
                 .unwrap_or("Recovery did not admit a continuation")
                 .to_string();
             Err(refusal(cook_id, message, recovery))
