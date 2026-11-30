@@ -4,6 +4,15 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.511.4] - 2026-11-30
+
+### Changed
+- pin rustup toolchain for cargo fmt gate fixture and fix pid-file race
+
+### Fixed
+- Lab promotion gates materialize the candidate commit
+- use the hygiene validation_dependencies parser for checkout settings
+
 ## [0.511.3] - 2026-11-30
 
 ### Fixed
