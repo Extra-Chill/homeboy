@@ -4,6 +4,13 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.512.1] - 2026-11-30
+
+### Fixed
+- render accepted inherited gate failures in Cook PR Verification
+- Wave 8.5: Cook continuation as one typed record field, each fact stored once
+- classify declared Cook policy failures in diagnose and honor their legal action set
+
 ## [0.512.0] - 2026-11-30
 
 ### Added
