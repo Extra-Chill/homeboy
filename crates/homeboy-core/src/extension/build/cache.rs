@@ -1,7 +1,7 @@
 //! Shared content-addressed package artifacts. Failure to identify inputs disables reuse.
 use super::*;
 use sha2::Digest;
-use std::{fs, process::Command};
+use std::{collections::BTreeMap, fs, process::Command};
 
 fn output(path: &Path, program: &str, args: &[&str]) -> Option<Vec<u8>> {
     let result = Command::new(program)
@@ -37,8 +37,16 @@ pub fn validate_graph(component: &Component) -> Result<()> {
 /// and artifact layout. Deploy-target bindings (remote paths, owners, hooks,
 /// provenance) never reach the build, and callers carry different projections
 /// of them, so including them would split one package across several keys.
+/// Environment overrides are build inputs; source lifetime is execution
+/// metadata and stays out of the key.
 fn build_inputs(component: &Component) -> serde_json::Value {
+    let env: BTreeMap<&String, &String> = component
+        .env
+        .iter()
+        .filter(|(name, _)| name.as_str() != "HOMEBOY_BUILD_SOURCE_DISPOSABLE")
+        .collect();
     serde_json::json!({
+        "env": env,
         "id": component.id,
         "build_artifact": component.build_artifact,
         "build_command": component.build_command,
@@ -57,15 +65,7 @@ pub fn content_key(component: &Component) -> Option<String> {
 
 fn key(component: &Component, trail: &mut Vec<PathBuf>) -> Option<String> {
     let root = fs::canonicalize(&component.local_path).ok()?;
-    // Source lifetime is execution metadata, not a build input. All other
-    // component environment overrides still disable reuse conservatively.
-    if trail.contains(&root)
-        || !component.artifact_inputs.is_empty()
-        || component
-            .env
-            .keys()
-            .any(|name| name != "HOMEBOY_BUILD_SOURCE_DISPOSABLE")
-    {
+    if trail.contains(&root) || !component.artifact_inputs.is_empty() {
         return None;
     }
     let dirty = output(
