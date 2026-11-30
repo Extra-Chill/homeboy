@@ -107,8 +107,15 @@ fn disposable_overlapping_dependencies_build_once_and_reuse_content_cache() {
             fs::write(dir.join(".gitignore"), "build/\n").unwrap();
             // A second execution in the same tree fails: this catches duplicate
             // scheduling even when a dirty tree has disabled the cache.
+            // A shared dependency with an env override must stay cacheable
+            // for every consumer: env is hashed, not a reason to skip reuse.
+            let env = if id == "tokens" {
+                serde_json::json!({"FIXTURE_LINT_COMMAND":"true"})
+            } else {
+                serde_json::json!({})
+            };
             fs::write(dir.join("homeboy.json"), serde_json::json!({
-                "id":id,"build_artifact": if matches!(id, "tokens" | "components") { None } else { Some("build/package.txt") },
+                "id":id,"env":env,"build_artifact": if matches!(id, "tokens" | "components") { None } else { Some("build/package.txt") },
                 "extensions":{"cache-fixture":{"workspace":deps}},
                 "scripts":{"build":["test ! -e build/count && mkdir -p build && echo run > build/count && echo artifact > build/package.txt"]}
             }).to_string()).unwrap();
@@ -142,7 +149,18 @@ fn disposable_overlapping_dependencies_build_once_and_reuse_content_cache() {
         community
             .env
             .insert("CUSTOM_BUILD_INPUT".into(), "1".into());
-        assert!(cache::content_key(&community).is_none());
+        let env_key = cache::content_key(&community).expect("env is hashed, not skipped");
+        assert_ne!(env_key, original_key);
+        assert_eq!(
+            cache::content_key(&community).as_deref(),
+            Some(env_key.as_str())
+        );
+        community
+            .env
+            .insert("CUSTOM_BUILD_INPUT".into(), "2".into());
+        let changed_key = cache::content_key(&community).expect("changed env key");
+        assert_ne!(changed_key, env_key);
+        assert_ne!(changed_key, original_key);
         community.env.remove("CUSTOM_BUILD_INPUT");
         std::env::set_var("HOMEBOY_BUILD_SOURCE_DISPOSABLE", "1");
         for id in ["community", "studio"] {
