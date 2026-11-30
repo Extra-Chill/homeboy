@@ -3927,14 +3927,18 @@ fn materialize_generic_detached_lab_handoff(
 ) -> homeboy::core::Result<GenericDetachedLabHandoff> {
     let run_id =
         explicit_run_id(args).unwrap_or_else(|| format!("lab-offload-{}", uuid::Uuid::new_v4()));
-    let canonical_root = source_path.canonicalize().map_err(|error| {
-        Error::validation_invalid_argument(
-            "workspace",
-            "detached Lab handoff could not canonicalize its source workspace",
-            Some(source_path.display().to_string()),
-            Some(vec![error.to_string()]),
-        )
-    })?;
+    // Replay the whole checkout so a monorepo component keeps its siblings;
+    // the stage restores the component directory as the remote cwd.
+    let canonical_root = homeboy::runner::lab_offload_workspace_root(source_path)
+        .canonicalize()
+        .map_err(|error| {
+            Error::validation_invalid_argument(
+                "workspace",
+                "detached Lab handoff could not canonicalize its source workspace",
+                Some(source_path.display().to_string()),
+                Some(vec![error.to_string()]),
+            )
+        })?;
     let runner_id = placement_decision.runner.as_ref().ok_or_else(|| {
         Error::validation_invalid_argument(
             "runner",
@@ -4273,7 +4277,15 @@ fn retry_handoff_for_reserved_plan(
     normalized_args: &[String],
 ) -> homeboy::core::Result<AgentTaskRetryHandoff> {
     if let Some(replay) = generic_lab_command_replay(&plan)? {
-        let primary_workspace = PathBuf::from(&replay.materialization.canonical_root);
+        let canonical_root = PathBuf::from(&replay.materialization.canonical_root);
+        // The replay artifact is the checkout root; a monorepo component
+        // retry must still start in the component directory it named.
+        let primary_workspace =
+            source_path_for_generic_detached_lab_handoff(&replay.normalized_args)
+                .ok()
+                .and_then(|path| path.canonicalize().ok())
+                .filter(|path| path.starts_with(&canonical_root))
+                .unwrap_or(canonical_root);
         return Ok(AgentTaskRetryHandoff {
             args: replay.normalized_args,
             run_id: record.run_id.clone(),

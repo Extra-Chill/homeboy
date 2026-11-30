@@ -135,6 +135,7 @@ pub(crate) fn run_runner_resident_lab_offload(
         runner_status,
         source_path,
         remote_cwd: runner_workspace_root.to_string(),
+        execution_cwd: runner_workspace_root.to_string(),
         command: command.clone(),
         remote_command: command,
         accepted_extension_settings: Vec::new(),

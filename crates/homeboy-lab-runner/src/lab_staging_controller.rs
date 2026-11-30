@@ -1832,6 +1832,13 @@ fn hydration_metadata_from_record(record: &Value) -> Value {
 }
 
 impl DurableLabWorkspaceStage {
+    fn execution_cwd(&self) -> &str {
+        // Older receipts used the workspace root for both paths.
+        self.stage["execution_cwd"]
+            .as_str()
+            .unwrap_or(&self.remote_cwd)
+    }
+
     fn validate(
         &self,
         request: &LabStagingExecutionRequest,
@@ -1848,6 +1855,10 @@ impl DurableLabWorkspaceStage {
         )? || self.remote_cwd.trim().is_empty()
             || self.source_snapshot_id.trim().is_empty()
             || self.workspace_id != self.remote_cwd
+            || !crate::staged_workspace::cwd_within_workspace(
+                self.execution_cwd(),
+                &self.remote_cwd,
+            )
             || self
                 .stage
                 .pointer("/source_snapshot/workspace_snapshot_identity")
@@ -3783,7 +3794,7 @@ impl LabStagingStageOperations for ProductionLabStagingOperations {
                     homeboy_core::runner_job_execution_context::RunnerJobExecutionContext::local(
                         homeboy_path,
                     ),
-                cwd: Some(workspace.payload.remote_cwd.clone()),
+                cwd: Some(workspace.payload.execution_cwd().to_string()),
                 command: dispatch_command,
                 env,
                 secret_env_names: secret_handoff.secret_env_names.clone(),

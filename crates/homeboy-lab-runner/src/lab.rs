@@ -29,7 +29,7 @@ mod fallback;
 pub(crate) mod offload;
 pub(crate) mod secrets;
 mod trace_fetch_refs;
-mod workspace_plan;
+pub(crate) mod workspace_plan;
 
 pub use super::lab_selection::LabRunnerSelectionSource;
 pub use offload::{

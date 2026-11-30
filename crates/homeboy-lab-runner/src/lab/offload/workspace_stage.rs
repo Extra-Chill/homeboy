@@ -23,6 +23,7 @@ pub(crate) struct LabOffloadWorkspaceStage {
     pub(crate) changed_since_preflight: LabOffloadChangedSincePreflight,
     pub(crate) synced: RunnerWorkspaceSyncOutput,
     pub(crate) remote_cwd: String,
+    pub(crate) execution_cwd: String,
     pub(crate) workspace_mapping: Vec<LabWorkspaceMappingEntry>,
     pub(crate) path_materialization_plan: PathMaterializationPlan,
     pub(crate) source_snapshot: SourceSnapshot,
@@ -66,6 +67,7 @@ pub(crate) fn durable_workspace_stage_projection(
 ) -> serde_json::Value {
     serde_json::json!({
         "remote_cwd": stage.remote_cwd,
+        "execution_cwd": stage.execution_cwd,
         "sync_mode": stage.sync_mode,
         "sync": stage.synced,
         "changed_since": {
@@ -191,10 +193,13 @@ fn prepare_lab_offload_workspace_stage_inner(
     preferred_attempt_run_id: Option<&str>,
     control: &crate::workspace::WorkspaceControl,
 ) -> Result<LabOffloadWorkspaceStage> {
+    let requested_cwd = source_path;
+    let workspace_root = crate::lab::workspace_plan::lab_offload_workspace_root(requested_cwd);
+    let source_path = workspace_root.as_path();
     let mut sync_mode =
         lab_workspace_sync_mode(contract.workspace_mode_policy, lifecycle_args, source_path)?;
     let mut changed_since_preflight = if sync_mode == RunnerWorkspaceSyncMode::Git {
-        prepare_git_lab_offload_changed_since(lifecycle_args, source_path)?
+        prepare_git_lab_offload_changed_since(lifecycle_args, requested_cwd)?
     } else {
         preflight_lab_offload_changed_since(lifecycle_args, sync_mode)?
     };
@@ -337,6 +342,17 @@ fn prepare_lab_offload_workspace_stage_inner(
         .unwrap_or_else(|| sync_mode.as_str())
         .to_string();
     let remote_cwd = synced.remote_path.clone();
+    let execution_cwd = requested_cwd
+        .canonicalize()
+        .and_then(|cwd| {
+            let root = source_path.canonicalize()?;
+            Ok(cwd.strip_prefix(root).ok().map(Path::to_path_buf))
+        })
+        .ok()
+        .flatten()
+        .filter(|subpath| !subpath.as_os_str().is_empty())
+        .map(|subpath| Path::new(&remote_cwd).join(subpath).display().to_string())
+        .unwrap_or_else(|| remote_cwd.clone());
     let completed_primary = serde_json::json!({"runner_id": runner_id, "remote_path": remote_cwd, "workspace_ref": synced.workspace_ref, "status": "materialized"});
     let mut completed_extras = serde_json::Value::Null;
     (|| -> Result<LabOffloadWorkspaceStage> {
@@ -402,8 +418,7 @@ fn prepare_lab_offload_workspace_stage_inner(
                 .build(),
         );
 
-        let at_file_specs =
-            lab_at_file_specs(&offload_args, Path::new(&synced.local_path), &remote_cwd)?;
+        let at_file_specs = lab_at_file_specs(&offload_args, requested_cwd, &remote_cwd)?;
         control.checkpoint()?;
         materialize_lab_at_files_on_runner(runner_id, &at_file_specs)?;
         if !at_file_specs.is_empty() {
@@ -744,7 +759,7 @@ fn prepare_lab_offload_workspace_stage_inner(
         let command = build_lab_offload_remote_command(
             command_prefix_argv,
             &remapped_args,
-            &remote_cwd,
+            &execution_cwd,
             &path_remaps,
             remote_output_file.as_deref(),
             &runner_command_plan,
@@ -763,6 +778,7 @@ fn prepare_lab_offload_workspace_stage_inner(
             changed_since_preflight,
             synced,
             remote_cwd,
+            execution_cwd,
             workspace_mapping,
             path_materialization_plan,
             source_snapshot,
@@ -3358,6 +3374,113 @@ mod tests {
             assert_eq!(
                 git_output(Path::new(&stage.remote_cwd), &["rev-parse", "HEAD"]),
                 git_output(source.path(), &["rev-parse", "HEAD"])
+            );
+        });
+    }
+
+    #[test]
+    fn monorepo_subdirectory_path_stages_checkout_root_and_runs_in_component_once() {
+        if crate::test_support::isolated_process() {
+            return;
+        }
+        crate::test_support::with_isolated_home(|_| {
+            let source = tempfile::tempdir().expect("monorepo checkout");
+            let runner_root = tempfile::tempdir().expect("runner workspace root");
+            let component = source.path().join("plugins/extrachill-shop");
+            std::fs::create_dir_all(&component).expect("component dir");
+            std::fs::create_dir_all(source.path().join("packages/components"))
+                .expect("sibling package dir");
+            std::fs::write(component.join("plugin.php"), "<?php\n").expect("component file");
+            std::fs::write(source.path().join("packages/components/index.js"), "\n")
+                .expect("sibling file");
+            git(source.path(), &["init"]);
+            git(source.path(), &["config", "user.email", "test@example.com"]);
+            git(source.path(), &["config", "user.name", "Test User"]);
+            git(source.path(), &["add", "."]);
+            git(source.path(), &["commit", "-m", "base"]);
+
+            crate::create(
+                &format!(
+                    r#"{{"id":"lab-monorepo-subdir","kind":"local","workspace_root":"{}"}}"#,
+                    runner_root.path().display()
+                ),
+                false,
+            )
+            .expect("create runner");
+            let args = vec![
+                "homeboy".to_string(),
+                "review".to_string(),
+                "test".to_string(),
+                "extrachill-shop".to_string(),
+                "--path".to_string(),
+                component.display().to_string(),
+            ];
+            let request = LabOffloadRequest {
+                normalized_args: &args,
+                explicit_runner: Some("lab-monorepo-subdir"),
+                ..LabOffloadRequest::for_test(&args)
+            };
+            let contract = LabOffloadCommand {
+                required_extensions: Vec::new(),
+                required_capabilities: Vec::new(),
+                workload: None,
+                ..homeboy_core::lab_routing::lab_offload_command_from_contract(
+                    homeboy_core::lab_contract::LabCommandContract::portable(
+                        "review test",
+                        None,
+                        false,
+                        &[],
+                    ),
+                    Vec::new(),
+                )
+            };
+            let runner_workspace_root = runner_root.path().display().to_string();
+            let stage = prepare_lab_offload_workspace_stage(
+                &request,
+                contract.clone(),
+                crate::lab_plan::base_lab_plan(Some(&contract)),
+                "lab-monorepo-subdir",
+                &component,
+                &["homeboy".to_string()],
+                Some(&runner_workspace_root),
+                None,
+                &args,
+                None,
+            )
+            .expect("monorepo subdirectory stage");
+
+            let workspace = Path::new(&stage.remote_cwd);
+            let expected_cwd = workspace.join("plugins/extrachill-shop");
+            assert_eq!(stage.execution_cwd, expected_cwd.display().to_string());
+            assert!(expected_cwd.join("plugin.php").is_file());
+            assert!(
+                Path::new(&stage.execution_cwd)
+                    .join("../../packages/components/index.js")
+                    .is_file(),
+                "sibling monorepo paths must resolve from the remote cwd"
+            );
+            assert!(!stage
+                .execution_cwd
+                .contains("plugins/extrachill-shop/plugins/extrachill-shop"));
+            assert!(stage
+                .command
+                .windows(2)
+                .any(|pair| pair[0] == "--path" && pair[1] == stage.execution_cwd));
+            assert_eq!(
+                stage.source_snapshot.local_path.as_deref(),
+                Some(
+                    source
+                        .path()
+                        .canonicalize()
+                        .unwrap()
+                        .display()
+                        .to_string()
+                        .as_str()
+                )
+            );
+            assert_eq!(
+                durable_workspace_stage_projection(&stage)["execution_cwd"],
+                stage.execution_cwd
             );
         });
     }
