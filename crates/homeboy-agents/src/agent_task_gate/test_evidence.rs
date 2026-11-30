@@ -41,19 +41,21 @@ impl AgentTaskGateReport {
                 ignored: None,
             })
         });
+        let counted = counts.map(
+            |counts| match (counts.passed, counts.failed, counts.ignored) {
+                (_, 1.., _) => Failed,
+                (1.., 0, _) => Passed,
+                (0, 0, Some(1..)) => Skipped,
+                _ => Unknown,
+            },
+        );
+        // Parsed pass/fail counts outrank text heuristics: a stray
+        // `Skipped:` line must not demote 500 passed / 0 failed.
         let outcome = self
             .test_execution_outcome
+            .or_else(|| counted.filter(|outcome| *outcome != Unknown))
             .or_else(|| lines().filter_map(reported_non_execution).next())
-            .or_else(|| {
-                counts.map(
-                    |counts| match (counts.passed, counts.failed, counts.ignored) {
-                        (_, 1.., _) => Failed,
-                        (1.., 0, _) => Passed,
-                        (0, 0, Some(1..)) => Skipped,
-                        _ => Unknown,
-                    },
-                )
-            });
+            .or(counted);
         GateTestEvidence { outcome, counts }
     }
 }

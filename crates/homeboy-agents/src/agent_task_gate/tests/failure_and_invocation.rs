@@ -1765,7 +1765,7 @@ fn declared_candidate_and_baseline_replay_identical_argv_deadline_and_outcomes()
     for (exit_code, outcome) in [
         (
             0,
-            homeboy_engine_primitives::test_execution::TestExecutionOutcome::Unknown,
+            homeboy_engine_primitives::test_execution::TestExecutionOutcome::Passed,
         ),
         (
             7,
@@ -1855,4 +1855,26 @@ fn declared_supervised_stops_retain_their_typed_outcome() {
         assert_eq!(report.termination, termination, "{variable}");
         assert_eq!(report.test_execution_outcome, Some(outcome), "{variable}");
     }
+}
+
+#[test]
+fn parsed_test_counts_outrank_skip_text_heuristics() {
+    use homeboy_engine_primitives::test_execution::TestExecutionOutcome;
+    let temp = tempfile::tempdir().unwrap();
+    for command in [
+        "echo 'Skipped: flaky_fixture'; echo 'test result: ok. 500 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s'",
+        "echo 'skipping network tests'; echo '[test-results] Total: 500, Passed: 500, Failed: 0, Skipped: 0' >&2",
+    ] {
+        let report = run_gate_command(temp.path(), 1, command).unwrap();
+        assert_eq!(
+            report.test_evidence().outcome,
+            Some(TestExecutionOutcome::Passed),
+            "{command}"
+        );
+    }
+    let report = run_gate_command(temp.path(), 1, "echo 'skipping network tests'").unwrap();
+    assert_eq!(
+        report.test_evidence().outcome,
+        Some(TestExecutionOutcome::Skipped)
+    );
 }
