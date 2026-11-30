@@ -204,7 +204,18 @@ fn compact_review(value: Value, full: bool) -> Value {
         .map(|gates| {
             gates
                 .iter()
-                .map(|gate| compact_fields(gate, &["name", "status", "exit_code", "command"]))
+                .map(|gate| {
+                    let mut compact =
+                        compact_fields(gate, &["id", "name", "status", "exit_code", "command"]);
+                    // The same bounded excerpt `diagnose` reports as
+                    // `gate_failure_outputs`, so a failed gate says why here too.
+                    if let Some(output) =
+                        homeboy::agents::agent_task_service::gate_failure_excerpt_from_value(gate)
+                    {
+                        compact["failure_output"] = Value::String(output);
+                    }
+                    compact
+                })
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
@@ -2370,6 +2381,12 @@ mod tests {
                                     "exit_code": 0,
                                     "command": ["cargo", "test"],
                                     "stdout": "large duplicate evidence"
+                                }, {
+                                    "id": "verify-1",
+                                    "status": "failed",
+                                    "exit_code": 1,
+                                    "command": "composer test",
+                                    "stderr": "authoring_parity blocker"
                                 }]
                             }
                         }))
@@ -2392,6 +2409,12 @@ mod tests {
             Some(3)
         );
         assert_eq!(value["gates"][0]["name"], "cargo test");
+        assert!(value["gates"][0].get("failure_output").is_none());
+        let failed = value["gates"][1]["failure_output"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(failed.contains("authoring_parity blocker"), "{failed}");
+        assert_eq!(value["gates"][1]["id"], "verify-1");
         assert!(value.get("record").is_none());
         assert!(value.get("logs").is_none());
         assert!(value.get("artifacts").is_none());

@@ -28,6 +28,9 @@ pub const COOK_SUMMARY_ATTEMPT_MAX_CHARS: usize = 256;
 /// Bound on the characters of `why_no_pr`.
 pub const COOK_SUMMARY_REASON_MAX_CHARS: usize = 512;
 
+/// Character bound of one gate's `reason`.
+pub const COOK_SUMMARY_GATE_REASON_MAX_CHARS: usize = 256;
+
 /// Bound on the task items the summary's delivery accounting reports.
 pub const COOK_SUMMARY_DELIVERY_LIMIT: usize = 16;
 
@@ -45,6 +48,11 @@ pub struct CookSummaryGate {
     pub name: String,
     pub state: String,
     pub failing_tests: Vec<String>,
+    /// Why a gate that did not succeed failed, skipped or never ran: the
+    /// gate's own bounded summary. The full excerpt is `diagnose`'s
+    /// `gate_failure_outputs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// Present only on a bench compare gate (`--verify-bench`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bench_compare: Option<CookSummaryBenchCompare>,
@@ -186,6 +194,10 @@ impl CookSummary {
         }
         for gate in &mut self.gates {
             gate.failing_tests.truncate(COOK_SUMMARY_FAILING_TEST_LIMIT);
+            gate.reason = gate
+                .reason
+                .as_deref()
+                .map(|reason| truncated(reason, COOK_SUMMARY_GATE_REASON_MAX_CHARS));
         }
         // Undelivered items are the accounting's point: keep them first.
         self.delivery.sort_by_key(CookDeliveryItem::is_delivered);
@@ -211,6 +223,13 @@ impl CookSummary {
                 .is_some_and(CookDeliveryItem::is_delivered)
             {
                 self.delivery.pop();
+            } else if let Some(gate) = self
+                .gates
+                .iter_mut()
+                .rev()
+                .find(|gate| gate.reason.is_some())
+            {
+                gate.reason = None;
             } else if self.gates.pop().is_none() && self.delivery.pop().is_none() {
                 break;
             }
@@ -257,6 +276,11 @@ impl CookSummary {
                 .gates
                 .iter()
                 .any(|gate| gate.failing_tests.len() > COOK_SUMMARY_FAILING_TEST_LIMIT)
+            || self.gates.iter().any(|gate| {
+                gate.reason.as_ref().is_some_and(|reason| {
+                    reason.chars().count() > COOK_SUMMARY_GATE_REASON_MAX_CHARS
+                })
+            })
         {
             return Err("cook summary exceeds its gate bounds".to_string());
         }
@@ -273,13 +297,14 @@ impl CookSummary {
 }
 
 fn bounded_text(text: &str) -> String {
-    if text.chars().count() <= COOK_SUMMARY_DELIVERY_TEXT_MAX_CHARS {
+    truncated(text, COOK_SUMMARY_DELIVERY_TEXT_MAX_CHARS)
+}
+
+fn truncated(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
         return text.to_string();
     }
-    let kept: String = text
-        .chars()
-        .take(COOK_SUMMARY_DELIVERY_TEXT_MAX_CHARS - 3)
-        .collect();
+    let kept: String = text.chars().take(max_chars - 3).collect();
     format!("{kept}...")
 }
 
@@ -300,6 +325,7 @@ mod tests {
                 name: "cargo test".to_string(),
                 state: "failed".to_string(),
                 failing_tests: vec!["a::b".to_string()],
+                reason: Some("1 test failed".to_string()),
                 bench_compare: None,
             }],
             attempts: vec!["attempt 1: abc · gates cargo test=failed · discarded".to_string()],
@@ -353,6 +379,7 @@ mod tests {
                 failing_tests: (0..COOK_SUMMARY_FAILING_TEST_LIMIT)
                     .map(|test| format!("suite::module::case_{test}_{}", "y".repeat(40)))
                     .collect(),
+                reason: Some("z".repeat(10_000)),
                 bench_compare: None,
             })
             .collect();

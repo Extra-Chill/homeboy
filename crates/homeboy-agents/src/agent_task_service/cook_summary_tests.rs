@@ -60,6 +60,7 @@ fn gate_failure_names_failing_tests_and_why_no_pr() {
     assert_eq!(summary.gates[0].name, "cargo-test");
     assert_eq!(summary.gates[0].state, "failed");
     assert_eq!(summary.gates[0].failing_tests, vec!["a::one", "b::two"]);
+    assert!(summary.gates[0].reason.is_some(), "a failed gate names why");
     assert_eq!(summary.pr_url, None);
     let why = summary.why_no_pr.expect("why_no_pr");
     assert!(
@@ -91,6 +92,10 @@ fn published_run_reports_pr_url_without_a_reason() {
     assert_eq!(summary.head_sha.as_deref(), Some("remote-sha"));
     assert_eq!(summary.gates[0].state, "succeeded");
     assert!(summary.gates[0].failing_tests.is_empty());
+    assert_eq!(
+        summary.gates[0].reason, None,
+        "a passing gate carries no reason"
+    );
 }
 
 #[test]
