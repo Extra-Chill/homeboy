@@ -176,7 +176,7 @@ pub(crate) struct CookRecoveryInputs<'a> {
     pub disconnected_runner: bool,
     /// Another controller holds the Cook's kernel driver lock right now.
     pub live_driver: bool,
-    /// A promotion operation claim is still `running`.
+    /// A live owner still holds the attempt's running promotion claim.
     pub blocking_claim: bool,
     /// Retry (or continuation) admission accepted this attempt.
     pub retry_admitted: bool,

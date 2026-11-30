@@ -5278,8 +5278,13 @@ pub(crate) fn cook_failure_context_with_probe_policy(
         .operation_claim(record_run_id, &format!("promote:{record_run_id}"))
         .ok()
         .flatten();
+    // Only a promotion claim a live owner still holds blocks recovery. A
+    // running claim whose lease went stale has no owner to reconcile with;
+    // the persisted promotion decides the step, so a gated candidate
+    // publishes instead of settling as a durable failure (#19549).
     let blocking_claim = promotion_claim.as_ref().and_then(|claim| {
-        (claim.state == agent_task_lifecycle::ClaimState::Running)
+        claim
+            .is_held()
             .then(|| serde_json::to_value(claim).unwrap_or(Value::Null))
     });
     let promotion_diagnostic = promotion_claim
