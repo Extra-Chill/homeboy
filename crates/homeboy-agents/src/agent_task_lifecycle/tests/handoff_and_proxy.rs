@@ -3033,3 +3033,29 @@ fn status_projects_only_usable_unique_artifact_refs() {
         .collect();
     assert_eq!(kinds, vec!["patch", "transcript"]);
 }
+
+/// A follow-up of an attempt that produced no candidate records its source run
+/// with a null tree. Retrying it keeps the attempt's own workspace instead of
+/// refusing for missing patch identity, which left a published Cook with no
+/// continuation for operator feedback.
+#[test]
+fn retry_of_follow_up_from_candidateless_attempt_keeps_its_workspace() {
+    with_isolated_home(|_| {
+        let mut plan = test_plan();
+        plan.tasks[0].workspace.root = Some("/work/cook".to_string());
+        plan.tasks[0].inputs = serde_json::json!({ "cook_loop": { "artifact_provenance": {
+            "source_run_id": "no-change-attempt",
+            "source_task_id": "task-a",
+            "source_candidate_tree_sha": null,
+        }}});
+        let source = submit_plan(&plan, Some("follow-up-source")).expect("source submitted");
+
+        let replacement = retry(&source.run_id, Some("follow-up-retry")).expect("retry admitted");
+
+        let retried = load_plan(&replacement.run_id).expect("retry plan");
+        assert_eq!(
+            retried.tasks[0].workspace.root.as_deref(),
+            Some("/work/cook")
+        );
+    });
+}

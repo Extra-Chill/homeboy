@@ -72,6 +72,12 @@ pub(super) fn restore_follow_up_cook_candidate_workspace_in_root(
                 None,
             )
         })?;
+    // A follow-up of an attempt that produced no candidate records its source
+    // run with a null tree: there is no prior candidate to restore, so the
+    // attempt keeps its own workspace.
+    if provenance.get("source_candidate_tree_sha") == Some(&Value::Null) {
+        return Ok(());
+    }
     let source_run_id = provenance
         .get("source_run_id")
         .and_then(Value::as_str)
