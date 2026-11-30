@@ -2196,21 +2196,28 @@ mod tests {
                     after.state().is_terminal()
                         && after.metadata["runner_handoff"].get("state").is_none()
                 );
+                let continuation = after.cook_continuation().cloned();
                 assert!(
                     matches!(
-                        after.metadata["cook_continuation"]["state"].as_str(),
-                        Some("pending" | "submitted")
+                        continuation
+                            .as_ref()
+                            .and_then(|c| c.work.as_ref())
+                            .map(|w| &w.stage),
+                        Some(agent_task_lifecycle::CookContinuationStage::Pending { .. })
                     ),
-                    "{:?}",
-                    after.metadata
+                    "{continuation:?}"
                 );
-                assert!(after.metadata.get("cook_continuation_scheduler").is_some());
-                let continuation = after.metadata["cook_continuation"].clone();
+                // The failed submission handed the work to no consumer job.
+                assert_eq!(
+                    continuation.as_ref().and_then(|c| c.scheduler.as_ref()),
+                    None
+                );
                 reconcile_stale_active_runs(false).expect("repeat tick");
                 assert_eq!(
                     agent_task_lifecycle::exact_record(run_id)
                         .expect("replayed")
-                        .metadata["cook_continuation"],
+                        .cook_continuation()
+                        .cloned(),
                     continuation
                 );
             } else {
@@ -2218,7 +2225,7 @@ mod tests {
                     !after.state().is_terminal()
                         && after.metadata["runner_handoff"].get("state").is_none()
                 );
-                assert!(after.metadata.get("cook_continuation").is_none());
+                assert!(after.cook_continuation().is_none());
                 assert!(after.metadata.get("cancel_reason").is_none());
                 assert_eq!(after.state(), before.state());
             }

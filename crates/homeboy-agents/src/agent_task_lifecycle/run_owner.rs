@@ -236,14 +236,6 @@ pub(crate) fn detached_process_liveness(owner: Option<RunOwner>) -> Option<bool>
     }
 }
 
-pub(crate) fn continuation_owner_expired(value: &Value) -> bool {
-    value["owner_pid"].as_u64().is_some_and(|pid| {
-        u32::try_from(pid).map_or(true, |pid| {
-            run_owner_liveness(&RunOwner::process(pid)) != OwnerLiveness::Live
-        })
-    })
-}
-
 fn supervisor_step_job_id(record: &AgentTaskRunRecord) -> Option<&str> {
     match record.execution_supervisor()? {
         ExecutionSupervisor::Supervising {

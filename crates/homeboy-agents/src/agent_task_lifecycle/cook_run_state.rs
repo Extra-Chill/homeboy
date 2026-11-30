@@ -1081,15 +1081,14 @@ mod tests {
             assert!(!classified.fenced);
         }
 
-        let continuing = CookRunState::of(&record(
+        let mut continuing = record(
             RunExecutionState::CandidateRecoverable,
-            serde_json::json!({
-                "cook_continuation": {
-                    "state": "claimed",
-                    "owner_pid": std::process::id(),
-                },
-            }),
+            serde_json::json!({}),
+        );
+        continuing.set_cook_continuation_for_test(Some(
+            super::super::CookContinuation::claimed_by_this_process_for_test("cook"),
         ));
+        let continuing = CookRunState::of(&continuing);
         assert_eq!(continuing.phase, P::Continuing);
         assert_eq!(continuing.status, CookRunStatus::Cook(CookStatus::InFlight));
         assert!(!continuing.allows(A::Recover));

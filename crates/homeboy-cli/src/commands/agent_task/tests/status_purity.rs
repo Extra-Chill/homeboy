@@ -77,12 +77,13 @@ fn agent_task_status_leaves_record_revision_events_and_work_intents_unchanged() 
         })
         .expect("reconcile --apply");
         assert_eq!(exit, 0);
-        assert_eq!(
+        assert!(matches!(
             store
                 .read_record("purity-cook-recoverable-attempt")
                 .unwrap()
-                .metadata["cook_continuation_scheduler"]["status"],
-            "queued"
-        );
+                .cook_continuation_work()
+                .map(|work| &work.stage),
+            Some(homeboy::agents::agent_task_lifecycle::CookContinuationStage::Pending { .. })
+        ));
     });
 }
