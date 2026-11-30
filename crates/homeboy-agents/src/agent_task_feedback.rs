@@ -450,36 +450,51 @@ pub fn candidate_sha(record: &AgentTaskRunRecord) -> Option<String> {
         .map(|candidate| candidate.candidate_sha)
 }
 
-/// Task metadata carrying the controller's pending feedback to a detached
-/// engine, whose own data root holds none of the Cook's feedback. The
-/// controller owns acknowledgment of what it handed over.
-pub(crate) const HANDOFF_METADATA_KEY: &str = "cook_feedback_handoff";
+/// The request's projected feedback facts (`homeboy.cook_feedback`).
+pub(crate) fn projected(request: &crate::agent_task::AgentTaskRequest) -> Option<&Value> {
+    request
+        .inputs
+        .get(crate::agent_task_prompt_template::HOMEBOY_CONTEXT_INPUT_KEY)?
+        .get("cook_feedback")
+}
 
 pub(crate) fn prepare_request(
     request: &mut crate::agent_task::AgentTaskRequest,
     context: &crate::agent_task_schedule::AgentTaskExecutionContext,
 ) -> Result<Option<(CookFeedbackStore, String, Vec<CookFeedback>)>> {
-    if let Some(handoff) = request.metadata.get(HANDOFF_METADATA_KEY) {
-        let pending: Vec<CookFeedback> = serde_json::from_value(handoff.clone())
-            .map_err(|error| Error::validation_invalid_json(error, None, None))?;
-        project(request, &pending);
-        return Ok(None);
+    let local = match (&context.lifecycle_store, &context.run_id) {
+        (Some(lifecycle), Some(run_id)) => lifecycle.read_record(run_id)?.metadata["cook_id"]
+            .as_str()
+            .map(|cook_id| {
+                let store = CookFeedbackStore::new(lifecycle.data_root());
+                store
+                    .pending(cook_id)
+                    .map(|pending| (store, cook_id.to_string(), pending))
+            })
+            .transpose()?,
+        _ => None,
+    };
+    // A detached engine's store holds none of the Cook's feedback; the
+    // controller handed it over in the request and owns its acknowledgment.
+    let handed_off = projected(request)
+        .and_then(|facts| serde_json::from_value::<Vec<CookFeedback>>(facts.clone()).ok())
+        .filter(|handed_off| !handed_off.is_empty());
+    match local {
+        Some((store, cook_id, pending)) if !pending.is_empty() || handed_off.is_none() => {
+            project(request, &pending);
+            Ok(Some((store, cook_id, pending)))
+        }
+        _ => {
+            if let Some(handed_off) = handed_off {
+                project(request, &handed_off);
+            }
+            Ok(None)
+        }
     }
-    let (Some(lifecycle), Some(run_id)) = (&context.lifecycle_store, &context.run_id) else {
-        return Ok(None);
-    };
-    let record = lifecycle.read_record(run_id)?;
-    let Some(cook_id) = record.metadata["cook_id"].as_str() else {
-        return Ok(None);
-    };
-    let store = CookFeedbackStore::new(lifecycle.data_root());
-    let pending = store.pending(cook_id)?;
-    project(request, &pending);
-    Ok(Some((store, cook_id.to_string(), pending)))
 }
 
-/// Hand the Cook's pending feedback to a detached dispatcher in the plan's
-/// task metadata. The caller acknowledges the returned findings once the
+/// Hand the Cook's pending feedback to a detached dispatcher as the request's
+/// feedback facts. The caller acknowledges the returned findings once the
 /// handoff is accepted; a rejected handoff leaves them pending.
 pub(crate) fn hand_off_for_detached_dispatch(
     plan: &mut crate::agent_task_schedule::AgentTaskPlan,
@@ -489,10 +504,11 @@ pub(crate) fn hand_off_for_detached_dispatch(
     let store = CookFeedbackStore::new(lifecycle.data_root());
     let pending = store.pending(cook_id)?;
     if !pending.is_empty() {
-        let handoff = serde_json::to_value(&pending)
-            .map_err(|error| Error::internal_json(error.to_string(), None))?;
         for request in &mut plan.tasks {
-            request.metadata[HANDOFF_METADATA_KEY] = handoff.clone();
+            crate::agent_task_prompt_template::merge_homeboy_facts(
+                request,
+                serde_json::json!({ "cook_feedback": pending }),
+            );
         }
     }
     Ok((store, pending))

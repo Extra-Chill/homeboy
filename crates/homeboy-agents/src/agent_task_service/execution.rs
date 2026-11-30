@@ -2751,16 +2751,7 @@ pub(super) fn cook_retry_plans_match(expected: &AgentTaskPlan, observed: &AgentT
     }
     for (expected_task, observed_task) in expected.tasks.iter().zip(&mut normalized.tasks) {
         normalize_dispatch_workspace_rebinding(expected_task, observed_task);
-        // Feedback handed to a detached engine is dispatch evidence, not work.
-        let handoff = crate::agent_task_feedback::HANDOFF_METADATA_KEY;
-        if expected_task.metadata.get(handoff).is_none() {
-            if let Some(metadata) = observed_task.metadata.as_object_mut() {
-                metadata.remove(handoff);
-                if metadata.is_empty() && expected_task.metadata.is_null() {
-                    observed_task.metadata = Value::Null;
-                }
-            }
-        }
+        normalize_handed_off_feedback(expected_task, observed_task);
         let expected_identity = expected_task.metadata.get("cook_workspace_identity");
         if observed_task.metadata.get("cook_workspace_identity") == expected_identity {
             continue;
@@ -2848,6 +2839,28 @@ fn normalize_dispatch_workspace_rebinding(
     }
     if metadata.is_empty() && expected.metadata.is_null() {
         observed.metadata = Value::Null;
+    }
+}
+
+/// Feedback the controller handed to a detached engine in the dispatched
+/// request (`homeboy.cook_feedback`) is dispatch evidence, not work.
+fn normalize_handed_off_feedback(expected: &AgentTaskRequest, observed: &mut AgentTaskRequest) {
+    if crate::agent_task_feedback::projected(expected).is_some() {
+        return;
+    }
+    let key = crate::agent_task_prompt_template::HOMEBOY_CONTEXT_INPUT_KEY;
+    let Some(inputs) = observed.inputs.as_object_mut() else {
+        return;
+    };
+    let Some(facts) = inputs.get_mut(key).and_then(Value::as_object_mut) else {
+        return;
+    };
+    facts.remove("cook_feedback");
+    if facts.is_empty() && expected.inputs.get(key).is_none() {
+        inputs.remove(key);
+        if inputs.is_empty() && expected.inputs.is_null() {
+            observed.inputs = Value::Null;
+        }
     }
 }
 

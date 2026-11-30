@@ -4035,6 +4035,12 @@ fn detached_dispatch_carries_pending_operator_feedback_to_the_executing_engine()
             }),
         );
         let run_id = options.identity.initial_run_id.clone();
+        let mut config = homeboy_core::defaults::load_config();
+        config.agent_task.prompt_templates.insert(
+            "feedback".to_string(),
+            "Address the operator feedback.".to_string(),
+        );
+        homeboy_core::defaults::save_config(&config).unwrap();
         let feedback = CookFeedbackStore::new(test_lifecycle_store().data_root());
         feedback
             .submit(
@@ -4055,9 +4061,15 @@ fn detached_dispatch_carries_pending_operator_feedback_to_the_executing_engine()
 
         let mut request = plans.lock().unwrap()[0].tasks[0].clone();
         assert_eq!(
-            request.metadata["cook_feedback_handoff"][0]["text"],
+            request.inputs["homeboy"]["cook_feedback"][0]["text"],
             "rebase onto main"
         );
+        // Retry admission still recognizes the dispatched plan as the recipe's.
+        let recipe = super::super::load_recipe(cook_id).unwrap();
+        assert!(super::super::execution::cook_retry_plans_match(
+            &recipe.attempts[0].plan,
+            &agent_task_lifecycle::load_plan(&run_id).unwrap(),
+        ));
         let consumed = feedback.list(cook_id).unwrap();
         assert_eq!(consumed[0].state, FeedbackState::Consumed);
         assert_eq!(
@@ -4065,13 +4077,18 @@ fn detached_dispatch_carries_pending_operator_feedback_to_the_executing_engine()
             Some(run_id.as_str())
         );
 
+        // The Lab submits the handed-off plan into its own store.
         let remote = homeboy_core::test_support::HermeticTestContext::new();
+        let remote_store = AgentTaskLifecycleStore::new(remote.path_roots());
+        let remote_plan = AgentTaskPlan::new(cook_id, vec![request.clone()]);
+        agent_task_lifecycle::submit_plan_in_store(&remote_store, &remote_plan, Some(&run_id))
+            .unwrap();
         let context = crate::agent_task_schedule::AgentTaskExecutionContext {
             plan_id: cook_id.to_string(),
             run_id: Some(run_id),
             attempt: 1,
             cancellation: Default::default(),
-            lifecycle_store: Some(AgentTaskLifecycleStore::new(remote.path_roots())),
+            lifecycle_store: Some(remote_store),
             provider_capacity_key: None,
             cook_attempt_scratch: None,
         };
@@ -4081,6 +4098,9 @@ fn detached_dispatch_carries_pending_operator_feedback_to_the_executing_engine()
                 .is_none(),
             "the controller owns acknowledgment of handed-off feedback"
         );
+        assert!(request
+            .instructions
+            .ends_with("Address the operator feedback."));
         assert_eq!(
             request.inputs["homeboy"]["cook_feedback"][0]["text"],
             "rebase onto main"
