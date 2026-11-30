@@ -40,6 +40,7 @@
       "cd .. && bash nodejs/tests/playwright-utility-smoke.sh",
       "bash ../tests/nodejs-deps-provider-smoke.sh",
       "bash scripts/lint/lint-fix-results-smoke.sh",
+      "bash scripts/lint/lint-dependency-install-smoke.sh",
       "bash scripts/lint/nodejs-lint-findings-sidecar-smoke.sh",
       "bash scripts/lint/typecheck-ci-command-smoke.sh",
       "bash scripts/test/nodejs-changed-scope-smoke.sh",
