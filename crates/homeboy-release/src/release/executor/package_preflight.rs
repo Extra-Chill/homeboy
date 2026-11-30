@@ -17,10 +17,11 @@ use self::build_ignore::BuildIgnore;
 /// Run the package guards that must complete before release preparation mutates
 /// the checkout. The versioned package itself is built once by the final
 /// `package` step, after the release commit exists.
-pub(crate) fn run_package_preflight(component_local_path: &str) -> Result<()> {
-    let component_path = Path::new(component_local_path);
+pub(crate) fn run_package_preflight(component: &Component) -> Result<()> {
+    let component_path = Path::new(&component.local_path);
     super::lockfile_guard::guard_committed_lockfiles(component_path)?;
-    super::lockfile_guard::guard_local_file_dependencies(component_path)
+    let declared = super::lockfile_guard::declared_local_workspace_dependencies(component);
+    super::lockfile_guard::guard_local_file_dependencies(component_path, &declared)
 }
 
 /// Whether the package-completeness structure assertion should run.
