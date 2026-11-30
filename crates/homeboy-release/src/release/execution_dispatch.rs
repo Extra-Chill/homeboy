@@ -51,7 +51,7 @@ pub(super) fn execute_release_plan_step(
             Ok(Some(run_changelog_bootstrap_preflight(step, context)))
         }
         "preflight.package" => Ok(Some(
-            executor::package_preflight::run_package_preflight(&context.component.local_path)
+            executor::package_preflight::run_package_preflight(context.component)
                 .map(|_| {
                     executor::step_success(
                         "preflight.package",
