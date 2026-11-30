@@ -341,7 +341,26 @@ const PORTABLE_CONFIG_FILE: &str = "homeboy.json";
 /// Collect the declared `validation_dependencies` extension IDs from a portable
 /// homeboy.json manifest. Pure single-machine manifest parsing (no runner) — a
 /// component's validation deps are the same whether or not a runner is present.
+/// Structured (object) entries are not ids and are skipped here; callers that
+/// forward the declaration to an extension use [`validation_dependency_entries`].
 pub fn validation_dependency_ids(local_path: &Path) -> Result<Vec<String>> {
+    let mut ids: Vec<String> = validation_dependency_entries(local_path)?
+        .iter()
+        .filter_map(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .collect();
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
+}
+
+/// Collect the raw `validation_dependencies` entries (strings and structured
+/// objects) a portable homeboy.json manifest declares, in declaration order and
+/// without deduplication. Declarations are read from the top level, every
+/// `extensions.<id>`, and every `extensions.<id>.settings`.
+pub fn validation_dependency_entries(local_path: &Path) -> Result<Vec<serde_json::Value>> {
     let manifest_path = local_path.join(PORTABLE_CONFIG_FILE);
     let Ok(content) = fs::read_to_string(&manifest_path) else {
         return Ok(Vec::new());
@@ -355,15 +374,15 @@ pub fn validation_dependency_ids(local_path: &Path) -> Result<Vec<String>> {
         )
     })?;
 
-    let mut ids = Vec::new();
+    let mut entries = Vec::new();
 
     // A top-level `validation_dependencies` key is the component-scoped
     // declaration (as reported by `component show`); it must be forwarded into
     // the recipe just like the `--setting-json` override, otherwise a `--path`
     // review that changes only the checkout location silently drops the
-    // dependency (#9926). `collect_validation_dependency_ids` looks up the key
-    // on the object it is given, so pass the manifest root.
-    collect_validation_dependency_ids(&manifest, &mut ids);
+    // dependency (#9926). `collect_validation_dependency_entries` looks up the
+    // key on the object it is given, so pass the manifest root.
+    collect_validation_dependency_entries(&manifest, &mut entries);
 
     // Per-extension declarations, at the extension level or under its settings.
     if let Some(extensions) = manifest
@@ -371,34 +390,26 @@ pub fn validation_dependency_ids(local_path: &Path) -> Result<Vec<String>> {
         .and_then(|value| value.as_object())
     {
         for extension in extensions.values() {
-            collect_validation_dependency_ids(extension, &mut ids);
+            collect_validation_dependency_entries(extension, &mut entries);
             if let Some(settings) = extension.get("settings") {
-                collect_validation_dependency_ids(settings, &mut ids);
+                collect_validation_dependency_entries(settings, &mut entries);
             }
         }
     }
 
-    ids.sort();
-    ids.dedup();
-    Ok(ids)
+    Ok(entries)
 }
 
-fn collect_validation_dependency_ids(value: &serde_json::Value, ids: &mut Vec<String>) {
-    let Some(dependencies) = value
+fn collect_validation_dependency_entries(
+    value: &serde_json::Value,
+    entries: &mut Vec<serde_json::Value>,
+) {
+    if let Some(dependencies) = value
         .get("validation_dependencies")
         .and_then(|value| value.as_array())
-    else {
-        return;
-    };
-
-    ids.extend(
-        dependencies
-            .iter()
-            .filter_map(|value| value.as_str())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string),
-    );
+    {
+        entries.extend(dependencies.iter().cloned());
+    }
 }
 
 pub fn resolve_validation_dependency_path(source_path: &Path, dependency: &str) -> Result<PathBuf> {
