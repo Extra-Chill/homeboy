@@ -109,3 +109,79 @@ fn concurrent_completion_of_a_leased_effect_is_idempotent() {
         );
     }
 }
+
+/// #19549: an owner whose lease went stale while the operation ran (its
+/// effect fenced into recovery, e.g. across a daemon restart) records its
+/// finished result under a fresh lease instead of stranding the claim
+/// non-terminal. A fenced claim is no longer held, so recovery does not wait
+/// on it; only a live competing owner keeps the operation.
+#[test]
+fn stale_operation_lease_is_retaken_to_record_the_finished_result() {
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    let lease = std::time::Duration::from_secs(30);
+    let result = json!({"sha": "gated-candidate"});
+    for (name, failed, competing_owner, recorded) in [
+        ("completes", false, false, Some(ClaimState::Completed)),
+        ("fails", true, false, Some(ClaimState::Failed)),
+        ("competing owner keeps it", false, true, None),
+    ] {
+        let run = format!("stale-cook-effect-{}", name.replace(' ', "-"));
+        store
+            .submit_plan_with_runtime_admission(&test_plan(), &run, |_| Ok(json!({})))
+            .unwrap();
+        let ClaimOutcome::Acquired(owner) =
+            claim_cook_operation_in_store(&store, &run, "promote", lease).unwrap()
+        else {
+            panic!("{name}: owner");
+        };
+        assert!(
+            store
+                .operation_claim(&run, "promote")
+                .unwrap()
+                .unwrap()
+                .is_held(),
+            "{name}"
+        );
+        store
+            .open_observation_initialized()
+            .unwrap()
+            .expire_control_plane_effect_leases("9999-12-31T00:00:00Z")
+            .unwrap();
+        assert!(
+            !store
+                .operation_claim(&run, "promote")
+                .unwrap()
+                .unwrap()
+                .is_held(),
+            "{name}: a fenced claim has no live owner"
+        );
+        let competitor = competing_owner.then(|| {
+            let ClaimOutcome::Acquired(competitor) =
+                claim_cook_operation_in_store(&store, &run, "promote", lease).unwrap()
+            else {
+                panic!("{name}: recovery owner");
+            };
+            competitor
+        });
+        let outcome = if failed {
+            owner.fail(result.clone())
+        } else {
+            owner.complete(result.clone())
+        };
+        let claim = store.operation_claim(&run, "promote").unwrap().unwrap();
+        match recorded {
+            Some(state) => {
+                outcome.unwrap_or_else(|error| panic!("{name}: {error}"));
+                assert_eq!(claim.state, state, "{name}");
+                assert_eq!(claim.result, Some(result.clone()), "{name}");
+            }
+            None => {
+                let error = outcome.expect_err("a live competing owner keeps the lease");
+                assert_eq!(error.details["field"], "lease_fence", "{name}");
+                assert!(claim.is_held(), "{name}");
+            }
+        }
+        drop(competitor);
+    }
+}

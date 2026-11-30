@@ -5,6 +5,7 @@ use std::process::Command;
 #[cfg(test)]
 use super::attempt_workspace::prepare_attempt_workspace;
 use super::*;
+use crate::agent_task::AgentTaskCandidateCommit;
 
 /// Ref namespace that pins harvested candidates against garbage collection.
 pub(crate) const CANDIDATE_REF_PREFIX: &str = "refs/homeboy/candidates/";
@@ -14,8 +15,9 @@ pub(crate) const CANDIDATE_REF_PREFIX: &str = "refs/homeboy/candidates/";
 /// HEADs are retained as a second parent after the task's required parent.
 ///
 /// The tree is built in a temporary index so the provider's index is never
-/// written (#13448). Identity and dates are fixed (the date is the parent's
-/// committer date), so the same tree on the same parent is the same sha. A
+/// written (#13448). The identity and message are the ones the request
+/// carries and the date is the parent's committer date, so the same tree on
+/// the same parent is the same sha. A
 /// tree equal to the base tree is `NoChanges`: no candidate is recorded.
 #[cfg(test)]
 fn harvest_candidate_commit(
@@ -75,6 +77,7 @@ fn harvest_candidate_commit_with_bundle(
         return Ok(());
     };
     let run_id = running.run_id.as_deref().unwrap_or("unrecorded-run");
+    let commit = running.request.workspace.candidate_commit.as_ref();
     let feedback = (running.request.metadata["cook_loop"]["kind"] == "deterministic-gate-feedback")
         .then(|| {
             serde_json::json!({
@@ -106,12 +109,13 @@ fn harvest_candidate_commit_with_bundle(
             base,
             run_id,
             feedback.as_ref().map(|_| base),
+            commit,
         )?;
         attempt_root
     } else if let Some(source_root) = reaped_attempt_source_root(running, attempt_root)? {
         // The attempt checkout was reaped (#15980). Its committed change set
         // survives in the durable source workspace, so harvest it from there.
-        outcome.candidate = candidate_from_committed_head(source_root, base, run_id)?;
+        outcome.candidate = candidate_from_committed_head(source_root, base, run_id, commit)?;
         harvested_from_source = outcome.candidate.is_some();
         source_root
     } else {
@@ -275,6 +279,7 @@ fn candidate_from_committed_head(
     root: &Path,
     base: &str,
     run_id: &str,
+    commit: Option<&AgentTaskCandidateCommit>,
 ) -> Result<Option<crate::agent_task::AgentTaskCandidate>, HarvestError> {
     let (head, rebased) = harvest_head(root, base)?;
     let tree = git_output(root, &["rev-parse", &format!("{head}^{{tree}}")])?;
@@ -282,7 +287,13 @@ fn candidate_from_committed_head(
         return Ok(None);
     }
     let candidate_sha = if rebased {
-        write_candidate_commit(root, &tree, &[base.to_string(), head.clone()], &head)?
+        write_candidate_commit(
+            root,
+            &tree,
+            &[base.to_string(), head.clone()],
+            &head,
+            commit,
+        )?
     } else {
         head
     };
@@ -299,8 +310,9 @@ pub(crate) fn candidate_from_workspace(
     root: &Path,
     base: &str,
     run_id: &str,
+    commit: Option<&AgentTaskCandidateCommit>,
 ) -> Result<Option<crate::agent_task::AgentTaskCandidate>, HarvestError> {
-    candidate_from_workspace_with_parent(root, base, run_id, None)
+    candidate_from_workspace_with_parent(root, base, run_id, None, commit)
 }
 
 fn candidate_from_workspace_with_parent(
@@ -308,6 +320,7 @@ fn candidate_from_workspace_with_parent(
     base: &str,
     run_id: &str,
     parent: Option<&str>,
+    commit: Option<&AgentTaskCandidateCommit>,
 ) -> Result<Option<crate::agent_task::AgentTaskCandidate>, HarvestError> {
     if !git_is_repository(root)? {
         return Ok(None);
@@ -350,9 +363,9 @@ fn candidate_from_workspace_with_parent(
     // A clean committed destination is already an immutable candidate; do not
     // manufacture an empty child commit merely because the provider was a no-op.
     if parent.is_none() && tree == git_output(root, &["rev-parse", "HEAD^{tree}"])? {
-        return candidate_from_committed_head(root, base, run_id);
+        return candidate_from_committed_head(root, base, run_id, commit);
     }
-    let candidate_sha = write_candidate_commit(root, &tree, &parents, &head)?;
+    let candidate_sha = write_candidate_commit(root, &tree, &parents, &head, commit)?;
     pin_candidate_ref(root, run_id, &candidate_sha)?;
     Ok(Some(crate::agent_task::AgentTaskCandidate {
         base_sha: base.to_string(),
@@ -361,30 +374,38 @@ fn candidate_from_workspace_with_parent(
     }))
 }
 
+/// The commit is authored under the identity and task-derived message the
+/// request carries; a request without one keeps Homeboy's fallback identity.
 fn write_candidate_commit(
     root: &Path,
     tree: &str,
     parents: &[String],
     head: &str,
+    commit: Option<&AgentTaskCandidateCommit>,
 ) -> Result<String, HarvestError> {
+    let fallback;
+    let commit = match commit {
+        Some(commit) => commit,
+        None => {
+            fallback = AgentTaskCandidateCommit::default();
+            &fallback
+        }
+    };
     let date = format!(
         "@{} +0000",
         git_output(root, &["log", "-1", "--format=%ct", head])?
     );
-    let identity_env: &[(&str, &str)] = &[
-        ("GIT_AUTHOR_NAME", "Homeboy"),
-        ("GIT_AUTHOR_EMAIL", "homeboy@localhost"),
+    let mut identity_env = commit.identity_env().to_vec();
+    identity_env.extend([
         ("GIT_AUTHOR_DATE", date.as_str()),
-        ("GIT_COMMITTER_NAME", "Homeboy"),
-        ("GIT_COMMITTER_EMAIL", "homeboy@localhost"),
         ("GIT_COMMITTER_DATE", date.as_str()),
-    ];
+    ]);
     let mut commit_args = vec!["-c", "commit.gpgSign=false", "commit-tree", tree];
     for parent in parents {
         commit_args.extend(["-p", parent.as_str()]);
     }
-    commit_args.extend(["-m", "homeboy: cook candidate"]);
-    git_output_with_env(root, &commit_args, identity_env)
+    commit_args.extend(["-m", commit.message.as_str()]);
+    git_output_with_env(root, &commit_args, &identity_env)
 }
 
 /// A deadline can interrupt an otherwise valid workspace diff before the
@@ -2196,19 +2217,20 @@ mod committed_harvest_tests {
                 std::fs::write(workspace.join("uncommitted.txt"), "agent work\n").unwrap();
             }
             let result = if case == "clean_rebase" {
-                candidate_from_committed_head(&workspace, &base, "rebase-test")
+                candidate_from_committed_head(&workspace, &base, "rebase-test", None)
             } else {
                 candidate_from_workspace_with_parent(
                     &workspace,
                     &base,
                     "rebase-test",
                     (case == "feedback_rebase").then_some(base.as_str()),
+                    None,
                 )
             };
             if case == "orphan" {
                 assert!(matches!(result, Err(HarvestError::UnrelatedHead { .. })));
                 assert!(matches!(
-                    candidate_from_committed_head(&workspace, &base, "orphan-test"),
+                    candidate_from_committed_head(&workspace, &base, "orphan-test", None),
                     Err(HarvestError::UnrelatedHead { .. })
                 ));
                 continue;
@@ -2299,6 +2321,48 @@ mod committed_harvest_tests {
                 &["show", &format!("{}:new.txt", candidate.candidate_sha)]
             ),
             "untracked"
+        );
+    }
+
+    /// #19525: the candidate commit carries the destination checkout's
+    /// configured identity and a subject from the task goal, recorded on the
+    /// controller and carried on the request, not `Homeboy <homeboy@localhost>`.
+    #[test]
+    fn candidate_commit_uses_destination_identity_and_task_message() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (workspace, base) = candidate_attempt_repo(temp.path());
+        let destination = temp.path().join("destination");
+        std::fs::create_dir(&destination).unwrap();
+        git(&destination, &["init", "--quiet"]);
+        git(&destination, &["config", "user.name", "Operator Person"]);
+        git(
+            &destination,
+            &["config", "user.email", "operator@example.test"],
+        );
+        std::fs::write(workspace.join("file.txt"), "agent change\n").unwrap();
+        let running = committed_harvest_running_task(temp.path(), &workspace, None, base);
+        let mut plan = AgentTaskPlan::new("identity-plan", vec![running.request.clone()]);
+        plan.metadata = serde_json::json!({"cook_goal": "# Fix the widget sizing\n\nDetails..."});
+        crate::agent_task_service::record_cook_candidate_commit(&mut plan, &destination, Some(""));
+        // The request crosses to the runner as JSON.
+        let carried: AgentTaskRequest =
+            serde_json::from_value(serde_json::to_value(&plan.tasks[0]).unwrap()).unwrap();
+        let mut running = running;
+        running.request = carried;
+
+        let candidate = harvested_candidate(&running).expect("candidate");
+
+        assert_eq!(
+            git(
+                &workspace,
+                &[
+                    "show",
+                    "-s",
+                    "--format=%an <%ae>|%cn <%ce>|%B",
+                    &candidate.candidate_sha
+                ]
+            ),
+            "Operator Person <operator@example.test>|Operator Person <operator@example.test>|Fix the widget sizing"
         );
     }
 

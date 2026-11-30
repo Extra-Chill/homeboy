@@ -4912,9 +4912,13 @@ mod tests {
     fn controller_loss_reaps_the_release_mutation_process_group() {
         let temp = tempfile::tempdir().expect("tempdir");
         let pid_file = temp.path().join("upload-child.pid");
+        // Publish the pid atomically: `>` creates the file before `echo`
+        // writes it, so a poll on existence alone could read it empty.
+        let staged_pid_file = temp.path().join("upload-child.pid.tmp");
         let script = format!(
-            "trap '' TERM; sh -c 'trap \"\" TERM; while :; do :; done' & echo $! > {}; wait",
-            crate::shell::quote_path(&pid_file.display().to_string())
+            "trap '' TERM; sh -c 'trap \"\" TERM; while :; do :; done' & echo $! > {staged}; mv {staged} {}; wait",
+            crate::shell::quote_path(&pid_file.display().to_string()),
+            staged = crate::shell::quote_path(&staged_pid_file.display().to_string()),
         );
         let mut command = Command::new("sh");
         command.args(["-c", &script]);

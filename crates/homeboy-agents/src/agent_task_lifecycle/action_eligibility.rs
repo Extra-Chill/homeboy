@@ -345,6 +345,9 @@ fn retry_availability(
     }
     // A terminal Cook can also reserve a revision for operator feedback.
     // Let durable Cook admission decide that case, not generic run eligibility.
+    if state.fenced {
+        return unavailable("Cook mission was cancelled; retries are not admitted");
+    }
     let terminal_cook = state.terminal && record.metadata["cook_id"].is_string();
     if !state.retryable && !terminal_cook {
         return unavailable("retry requires a failed, cancelled, or partial-failure run");

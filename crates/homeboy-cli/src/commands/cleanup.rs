@@ -193,11 +193,10 @@ pub fn run(args: CleanupArgs, placement: homeboy::cli_surface::Placement) -> Cmd
         Some(CleanupCommand::Artifacts(args)) => {
             let options = ArtifactCleanupOptions {
                 path: args.path,
-                scope: if args.all_worktrees {
-                    ArtifactCleanupScope::RepositoryWorktrees
-                } else {
-                    ArtifactCleanupScope::ExactCheckout
-                },
+                scope: args
+                    .all_worktrees
+                    .then_some(ArtifactCleanupScope::RepositoryWorktrees)
+                    .unwrap_or_default(),
                 apply: args.apply,
                 self_artifacts: args.self_artifacts,
                 temp_roots: args.temp_root,
@@ -1187,7 +1186,7 @@ fn retained_storage_filesystem_inventory_for(
             "The root directory's own metadata and filesystem allocation granularity can leave a small reconciliation difference.",
             "Symlinks are measured as links and are not followed.",
             "`reconciliation` balances the data root only. `managed/external` entries — including the config root — are measured and listed but are deliberately excluded from those totals, because they are not part of the data-root walk they would be reconciled against.",
-            "The config root is eligible for `top_level` when neither root contains the other; roots that merely share a filesystem occupy disjoint inodes and are not double-counted.",
+            "The config root is probed as a separate volume. It is omitted from `top_level` only when it contains, or is contained by, the data root; roots that merely share a filesystem occupy disjoint inodes and are not double-counted.",
         ],
     })
 }

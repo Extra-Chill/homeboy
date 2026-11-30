@@ -318,15 +318,7 @@ pub(super) fn group_commits_for_changelog(
     if entries_by_type.is_empty() {
         let fallback = commits
             .iter()
-            .find(|c| {
-                !matches!(
-                    c.category,
-                    git::CommitCategory::Docs
-                        | git::CommitCategory::Chore
-                        | git::CommitCategory::Merge
-                        | git::CommitCategory::Release
-                )
-            })
+            .find(|c| c.category.bump().is_some())
             .map(format_changelog_entry)
             .unwrap_or_else(|| "Internal improvements".to_string());
 
@@ -556,6 +548,46 @@ mod tests {
         assert_eq!(
             entries["added"],
             vec!["bound runner inspection latency with a reconcile-free view"]
+        );
+    }
+
+    #[test]
+    fn group_commits_for_changelog_omits_non_release_types() {
+        use CommitCategory::*;
+        let commits: Vec<_> = [
+            ("feat: a", Feature),
+            ("fix: b", Fix),
+            ("perf: c", Perf),
+            ("refactor: d", Refactor),
+            ("revert: e", Revert),
+            ("docs: f", Docs),
+            ("chore: g", Chore),
+            ("test: h", Test),
+            ("ci: i", Ci),
+            ("build: j", Build),
+            ("style: k", Style),
+            ("Fixture matrix: l", Other),
+        ]
+        .into_iter()
+        .map(|(subject, category)| commit(subject, category))
+        .collect();
+
+        let mut entries: Vec<_> = group_commits_for_changelog(&commits).into_iter().collect();
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec![
+                ("added".to_string(), vec!["a".to_string()]),
+                (
+                    "changed".to_string(),
+                    vec![
+                        "c".to_string(),
+                        "d".to_string(),
+                        "Fixture matrix: l".to_string()
+                    ]
+                ),
+                ("fixed".to_string(), vec!["b".to_string(), "e".to_string()]),
+            ]
         );
     }
 

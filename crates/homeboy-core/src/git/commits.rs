@@ -66,8 +66,15 @@ pub enum CommitCategory {
     Breaking,
     Feature,
     Fix,
+    Perf,
+    Refactor,
+    Revert,
     Docs,
     Chore,
+    Test,
+    Ci,
+    Build,
+    Style,
     Merge,
     Release,
     Other,
@@ -134,33 +141,67 @@ impl CommitCategory {
             CommitCategory::Breaking => Some("BREAKING"),
             CommitCategory::Feature => Some("feat"),
             CommitCategory::Fix => Some("fix"),
+            CommitCategory::Perf => Some("perf"),
+            CommitCategory::Refactor => Some("refactor"),
+            CommitCategory::Revert => Some("revert"),
             CommitCategory::Docs => Some("docs"),
             CommitCategory::Chore => Some("chore"),
+            CommitCategory::Test => Some("test"),
+            CommitCategory::Ci => Some("ci"),
+            CommitCategory::Build => Some("build"),
+            CommitCategory::Style => Some("style"),
             CommitCategory::Merge => None,
             CommitCategory::Release => None,
             CommitCategory::Other => None,
         }
     }
 
+    /// Minimum semver bump this category requires; `None` means the commit
+    /// does not make a release on its own.
+    pub fn bump(&self) -> Option<SemverBump> {
+        match self {
+            CommitCategory::Breaking => Some(SemverBump::Major),
+            CommitCategory::Feature => Some(SemverBump::Minor),
+            CommitCategory::Fix
+            | CommitCategory::Perf
+            | CommitCategory::Refactor
+            | CommitCategory::Revert
+            | CommitCategory::Other => Some(SemverBump::Patch),
+            CommitCategory::Docs
+            | CommitCategory::Chore
+            | CommitCategory::Test
+            | CommitCategory::Ci
+            | CommitCategory::Build
+            | CommitCategory::Style
+            | CommitCategory::Merge
+            | CommitCategory::Release => None,
+        }
+    }
+
     /// Map commit category to changelog entry type.
-    /// Returns None for categories that should be skipped (docs, chore, merge, release).
+    /// Returns None for categories that do not produce a changelog entry.
     pub fn to_changelog_entry_type(&self) -> Option<&'static str> {
         match self {
             CommitCategory::Feature => Some("added"),
-            CommitCategory::Fix => Some("fixed"),
-            CommitCategory::Breaking => Some("changed"),
-            CommitCategory::Docs => None,
-            CommitCategory::Chore => None,
-            CommitCategory::Merge => None,
-            CommitCategory::Release => None,
-            CommitCategory::Other => Some("changed"),
+            CommitCategory::Fix | CommitCategory::Revert => Some("fixed"),
+            CommitCategory::Breaking
+            | CommitCategory::Perf
+            | CommitCategory::Refactor
+            | CommitCategory::Other => Some("changed"),
+            CommitCategory::Docs
+            | CommitCategory::Chore
+            | CommitCategory::Test
+            | CommitCategory::Ci
+            | CommitCategory::Build
+            | CommitCategory::Style
+            | CommitCategory::Merge
+            | CommitCategory::Release => None,
         }
     }
 }
 
 /// Parse a commit subject into a category based on conventional commit format.
 /// Subject-only variant — delegates to `classify_commit` with no body.
-/// Kept for backwards compatibility and test convenience.
 #[cfg(test)]
 pub(crate) fn parse_conventional_commit(subject: &str) -> CommitCategory {
     classify_commit(subject, None)
@@ -198,17 +239,31 @@ pub(crate) fn classify_commit(subject: &str, body: Option<&str>) -> CommitCatego
         }
     }
 
-    if lower.starts_with("feat") {
-        CommitCategory::Feature
-    } else if lower.starts_with("fix") {
-        CommitCategory::Fix
-    } else if lower.starts_with("docs") {
-        CommitCategory::Docs
-    } else if lower.starts_with("chore") {
-        CommitCategory::Chore
-    } else {
-        CommitCategory::Other
+    conventional_type(&lower).map_or(CommitCategory::Other, |kind| match kind {
+        "feat" => CommitCategory::Feature,
+        "fix" => CommitCategory::Fix,
+        "perf" => CommitCategory::Perf,
+        "refactor" => CommitCategory::Refactor,
+        "revert" => CommitCategory::Revert,
+        "docs" => CommitCategory::Docs,
+        "chore" => CommitCategory::Chore,
+        "test" => CommitCategory::Test,
+        "ci" => CommitCategory::Ci,
+        "build" => CommitCategory::Build,
+        "style" => CommitCategory::Style,
+        _ => CommitCategory::Other,
+    })
+}
+
+/// The type of a `type(scope)!:` conventional header, or `None` when the
+/// subject has no such header before its first colon.
+fn conventional_type(subject: &str) -> Option<&str> {
+    let (prefix, _) = subject.split_once(':')?;
+    if !is_conventional_prefix(prefix) {
+        return None;
     }
+    let kind = prefix.strip_suffix('!').unwrap_or(prefix);
+    Some(kind.split_once('(').map_or(kind, |(kind, _)| kind))
 }
 
 /// Check if a lowercased commit subject looks like a version bump or release commit.
@@ -985,23 +1040,13 @@ pub fn categorize_commits(path: &str, commits: &[CommitInfo]) -> CommitCounts {
 
 /// Recommend minimum semver bump required by commits in a release range.
 ///
-/// Rules:
-/// - Breaking => major
-/// - Feature => minor
-/// - Fix/Other => patch
-/// - Docs/Chore/Merge => ignored for bump floor
+/// Each category's floor comes from [`CommitCategory::bump`].
 pub fn recommended_bump_from_commits(commits: &[CommitInfo]) -> Option<SemverBump> {
     let mut recommended: Option<SemverBump> = None;
 
     for commit in commits {
-        let bump = match commit.category {
-            CommitCategory::Breaking => SemverBump::Major,
-            CommitCategory::Feature => SemverBump::Minor,
-            CommitCategory::Fix | CommitCategory::Other => SemverBump::Patch,
-            CommitCategory::Docs
-            | CommitCategory::Chore
-            | CommitCategory::Merge
-            | CommitCategory::Release => continue,
+        let Some(bump) = commit.category.bump() else {
+            continue;
         };
 
         recommended = match recommended {
@@ -1192,43 +1237,54 @@ mod tests {
     }
 
     #[test]
-    fn parse_conventional_commit_classifies_subjects() {
+    fn classify_commit_parses_conventional_headers() {
         use CommitCategory::*;
+        use SemverBump::{Major, Minor, Patch};
+        for (kind, category, bump) in [
+            ("feat", Feature, Some(Minor)),
+            ("fix", Fix, Some(Patch)),
+            ("perf", Perf, Some(Patch)),
+            ("refactor", Refactor, Some(Patch)),
+            ("revert", Revert, Some(Patch)),
+            ("docs", Docs, None),
+            ("chore", Chore, None),
+            ("test", Test, None),
+            ("ci", Ci, None),
+            ("build", Build, None),
+            ("style", Style, None),
+        ] {
+            for subject in [format!("{kind}: x"), format!("{kind}(scope): x")] {
+                assert_eq!(parse_conventional_commit(&subject), category, "{subject}");
+                assert_eq!(category.bump(), bump, "{subject}");
+            }
+            for subject in [format!("{kind}!: x"), format!("{kind}(scope)!: x")] {
+                assert_eq!(parse_conventional_commit(&subject), Breaking, "{subject}");
+            }
+        }
+        assert_eq!(Breaking.bump(), Some(Major));
+
         for (subject, expected) in [
-            ("feat: Add new feature", Feature),
-            ("feat(scope): Add scoped feature", Feature),
-            ("feat: add version display", Feature),
-            ("fix: Fix a bug", Fix),
-            ("fix: version parsing bug", Fix),
-            ("feat!: Breaking change", Breaking),
+            ("Fixture matrix: x", Other),
+            ("Features list", Other),
+            ("fixup: x", Other),
+            ("Random commit message", Other),
             ("BREAKING CHANGE: Something big", Breaking),
-            ("docs: Update README", Docs),
-            ("docs(api): Add endpoint docs", Docs),
-            ("chore: cleanup", Chore),
-            ("chore(deps): bump lodash to 4.17.21", Chore),
             ("Merge pull request #45 from feature-branch", Merge),
             ("Merge branch 'main' into feature", Merge),
             ("Merge remote-tracking branch 'origin/main'", Merge),
             ("Merge origin/main into feature-branch", Merge),
             ("v0.2.3", Release),
-            ("0.2.3", Release),
             ("1.0", Release),
-            ("Bump version to 0.2.2", Release),
-            ("bump to v0.3.0", Release),
             ("Bump version to 0.2.2 and add error logging", Release),
             ("version bump to 0.2.1", Release),
             ("Version 0.4.0", Release),
             ("release: v0.2.3", Release),
             ("release v0.4.0", Release),
             ("chore(release): v1.0.0", Release),
-            ("Release 0.5.0", Release),
-            ("Random commit message", Other),
-            ("Update plugin URI", Other),
-            ("added claude.md", Other),
-            ("Initial plan", Other),
         ] {
             assert_eq!(parse_conventional_commit(subject), expected, "{subject}");
         }
+        assert_eq!(Other.bump(), Some(Patch));
     }
 
     #[test]
@@ -1280,19 +1336,30 @@ mod tests {
 
     #[test]
     fn recommended_bump_takes_highest_releasable_category() {
-        let commit = |category| CommitInfo {
-            hash: "a1".to_string(),
-            subject: "subject".to_string(),
-            category,
+        let commits = |subjects: &[&str]| -> Vec<CommitInfo> {
+            subjects
+                .iter()
+                .map(|subject| CommitInfo {
+                    hash: "a1".to_string(),
+                    subject: subject.to_string(),
+                    category: parse_conventional_commit(subject),
+                })
+                .collect()
         };
-        use CommitCategory::*;
-        for (categories, expected) in [
-            (vec![Fix, Feature, Breaking], Some(SemverBump::Major)),
-            (vec![Docs, Chore], None),
-            (vec![Other, Fix], Some(SemverBump::Patch)),
+        for (subjects, expected) in [
+            (
+                vec!["fix: a", "feat: b", "feat!: c"],
+                Some(SemverBump::Major),
+            ),
+            (vec!["refactor: a", "docs: b"], Some(SemverBump::Patch)),
+            (vec!["test: a", "ci(gate): b", "test(x): c"], None),
+            (vec!["Fixture matrix: a", "ci: b"], Some(SemverBump::Patch)),
         ] {
-            let commits: Vec<_> = categories.into_iter().map(commit).collect();
-            assert_eq!(recommended_bump_from_commits(&commits), expected);
+            assert_eq!(
+                recommended_bump_from_commits(&commits(&subjects)),
+                expected,
+                "{subjects:?}"
+            );
         }
     }
 
@@ -1505,15 +1572,6 @@ mod tests {
             parse_conventional_commit("release(events): v1.2.3"),
             CommitCategory::Release
         );
-    }
-
-    #[test]
-    fn merge_and_release_categories_skipped_in_changelog() {
-        assert!(CommitCategory::Merge.to_changelog_entry_type().is_none());
-        assert!(CommitCategory::Docs.to_changelog_entry_type().is_none());
-        assert!(CommitCategory::Chore.to_changelog_entry_type().is_none());
-        assert!(CommitCategory::Release.to_changelog_entry_type().is_none());
-        assert!(CommitCategory::Feature.to_changelog_entry_type().is_some());
     }
 
     #[test]

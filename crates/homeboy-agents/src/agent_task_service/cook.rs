@@ -1557,7 +1557,7 @@ pub(super) fn draft_title(
         .flatten()
         .map(str::trim)
         .find(|title| !title.is_empty())
-        .or_else(|| goal.and_then(goal_headline))
+        .or_else(|| goal.and_then(crate::agent_task::goal_headline))
         .unwrap_or("Deliver candidate changes");
     match title_policy {
         crate::agent_task_review_dossier::PrTitlePolicy::ConventionalCommit
@@ -1567,16 +1567,6 @@ pub(super) fn draft_title(
         }
         _ => title.to_string(),
     }
-}
-
-/// The goal's first non-empty line, stripped of Markdown heading marks, when it
-/// is short enough to read as a title. A `--goal` is often a full prompt.
-pub(super) fn goal_headline(goal: &str) -> Option<&str> {
-    const MAX_TITLE_CHARS: usize = 100;
-    goal.lines()
-        .map(|line| line.trim().trim_start_matches('#').trim())
-        .find(|line| !line.is_empty())
-        .filter(|line| line.chars().count() <= MAX_TITLE_CHARS)
 }
 
 #[cfg(test)]

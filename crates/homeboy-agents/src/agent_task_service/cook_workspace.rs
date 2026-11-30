@@ -1229,6 +1229,11 @@ pub(super) fn materialize_pending_cook_workspace(
     // persistence. Capture and persist this immutable boundary before Cook can
     // admit or dispatch the materialized destination.
     pin_cook_workspace_base_at(options, &target)?;
+    record_cook_candidate_commit(
+        &mut options.identity.initial_plan,
+        &target,
+        Some(options.finalization.commit_message.as_str()),
+    );
     for task in &mut options.identity.initial_plan.tasks {
         task.workspace.root = Some(target.display().to_string());
         task.metadata["cook_workspace_identity"] =
@@ -1443,6 +1448,27 @@ pub(super) fn cook_remote_identity(url: &str) -> Option<String> {
             path.to_ascii_lowercase()
         )
     })
+}
+
+/// Record on every task the author and message its candidate commit is written
+/// under: the identity configured in `destination` (the controller's checkout)
+/// and a subject derived from the task. The request carries it to the runner,
+/// so harvest there writes the same commit.
+pub fn record_cook_candidate_commit(
+    plan: &mut AgentTaskPlan,
+    destination: &Path,
+    explicit_message: Option<&str>,
+) {
+    let goal = plan.metadata["cook_goal"].as_str().map(str::to_string);
+    for task in &mut plan.tasks {
+        task.workspace.candidate_commit =
+            Some(crate::agent_task::AgentTaskCandidateCommit::resolve(
+                destination,
+                explicit_message,
+                goal.as_deref(),
+                task.workspace.task_url.as_deref(),
+            ));
+    }
 }
 
 /// Bind component-relative execution and gate evidence through the same resolver

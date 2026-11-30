@@ -54,7 +54,7 @@ use std::time::{Duration, Instant};
 
 use crate::agent_task_gate::AgentTaskGateStatus;
 use crate::agent_task_lifecycle::{
-    canonical_control_plane_identities, cook_cancellation_fence, lifecycle_action_eligibility,
+    canonical_control_plane_identities, cook_cancellation_fence,
     lifecycle_action_eligibility_with_roots, now_timestamp, AgentTaskLifecycleStore,
     AgentTaskRunRecord, CanonicalControlPlaneIdentities,
 };
@@ -2111,10 +2111,13 @@ impl OrchestrationService<LifecycleStoreLookup> {
                             ControlPlaneActionOutcome::AlreadySatisfied
                         },
                         resource,
-                        cancel_result_payload(result),
+                        mission_cancel_result_payload(
+                            &self.lookup.store,
+                            requested_id.as_str(),
+                            result,
+                        ),
                         Some(if fenced {
-                            "mission fenced; recoverable candidates retired (evidence preserved)"
-                                .to_string()
+                            "mission fenced; existing candidates preserved".to_string()
                         } else if retired {
                             "attempt cancelled; mission continues".to_string()
                         } else if verifying {
@@ -2175,7 +2178,11 @@ impl OrchestrationService<LifecycleStoreLookup> {
                             (
                                 outcome,
                                 project_in_store(&self.lookup.store, &observed)?,
-                                cancel_result_payload(result),
+                                mission_cancel_result_payload(
+                                    &self.lookup.store,
+                                    requested_id.as_str(),
+                                    result,
+                                ),
                                 message,
                             )
                         }
@@ -2650,8 +2657,8 @@ pub(crate) fn project_in_store(
     project_record(record, None, fence.as_ref())
 }
 
-/// Only a Cook ID closes the mission. An exact attempt cancellation may retire
-/// that attempt's candidate, but must preserve candidates on other attempts.
+/// Only a Cook ID closes the mission, and closing it keeps every candidate.
+/// Only an exact attempt cancellation retires that attempt's candidate.
 fn prepare_targeted_cancellation(
     store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
     requested_id: &str,
@@ -2659,8 +2666,9 @@ fn prepare_targeted_cancellation(
     reason: Option<&str>,
 ) -> homeboy_core::error::Result<()> {
     crate::agent_task_lifecycle::fence_cook_mission_in_store(store, requested_id, reason)?;
-    if store.read_record(&record.run_id)?.state()
-        == homeboy_lifecycle_contract::RunExecutionState::CandidateRecoverable
+    if requested_id == record.run_id
+        && store.read_record(&record.run_id)?.state()
+            == homeboy_lifecycle_contract::RunExecutionState::CandidateRecoverable
     {
         crate::agent_task_lifecycle::cancel_run_in_store(store, &record.run_id, reason)?;
     }
@@ -2686,17 +2694,22 @@ fn action_unavailability(
     eligibility_unavailability(record, action, fenced)
 }
 
-/// The lifecycle eligibility verdict for `action`: fenced missions refuse every
-/// action, otherwise the run's eligibility report decides.
+/// The lifecycle eligibility verdict for `action`: a fenced mission refuses
+/// every action except reaching a candidate it preserved; otherwise the run's
+/// eligibility report decides.
 fn eligibility_unavailability(
     record: &AgentTaskRunRecord,
     action: ControlPlaneAction,
     fenced: bool,
 ) -> Option<String> {
-    if fenced {
-        return Some("Cook mission is fenced; its candidate is retired".into());
+    if fenced
+        && !crate::agent_task_lifecycle::CookRunState::of(record)
+            .with_cook_index_fence(true)
+            .allows(ControlPlaneAction::Recover)
+    {
+        return Some("Cook mission is cancelled; no new attempts are admitted".into());
     }
-    let report = lifecycle_action_eligibility(record, None);
+    let report = lifecycle_action_eligibility_with_roots(record, None, None, fenced);
     let eligibility = report
         .actions
         .into_iter()
@@ -3633,7 +3646,20 @@ fn cancel_result_for_record(
         waited_seconds: waited.as_secs(),
         poll_count,
         observation_error,
+        preserved_candidates: Vec::new(),
     }
+}
+
+/// A Cook-ID cancellation reports every candidate the fenced mission kept and
+/// the command that reaches it; any other target reports none.
+fn mission_cancel_result_payload(
+    store: &AgentTaskLifecycleStore,
+    requested_id: &str,
+    mut result: ControlPlaneCancelResult,
+) -> ControlPlaneActionPayload {
+    result.preserved_candidates =
+        crate::agent_task_lifecycle::preserved_cook_candidates_in_store(store, requested_id);
+    cancel_result_payload(result)
 }
 
 fn cancel_result_payload(result: ControlPlaneCancelResult) -> ControlPlaneActionPayload {
@@ -4210,7 +4236,13 @@ fn project_summary_fields(
         });
         resource.blocker = None;
     }
-    if let Some(fence) = fence {
+    // A candidate the mission already produced keeps its own state: the fence
+    // stops future work, not the regate and publication path.
+    let preserved_candidate = fence.is_some()
+        && crate::agent_task_lifecycle::CookRunState::of(record)
+            .with_cook_index_fence(true)
+            .allows(ControlPlaneAction::Recover);
+    if let Some(fence) = fence.filter(|_| !preserved_candidate) {
         // The classifier's `fenced` fact; the public projection keeps its
         // historical `cancelled` label for a fenced mission.
         resource.state = ControlPlaneState::Cancelled;
@@ -9142,13 +9174,20 @@ mod tests {
                     .is_ok());
                     return;
                 }
-                assert!(cancelled.message.as_deref().unwrap().contains("retired"));
-                let projected =
-                    super::project_in_store(&store, &store.read_record(&attempt_id).unwrap())
-                        .unwrap();
-                assert_eq!(projected.state, ControlPlaneState::Cancelled);
-                assert_eq!(projected.recovery.as_ref().unwrap().step, "none");
-                assert!(projected.blocker.unwrap().message.contains("operator stop"));
+                // Closing the mission keeps the candidate and names its path.
+                assert!(cancelled.message.as_deref().unwrap().contains("preserved"));
+                assert_eq!(
+                    cancelled.result.data["preserved_candidates"][0]["run_id"],
+                    attempt_id.as_str()
+                );
+                assert_eq!(
+                    cancelled.result.data["preserved_candidates"][0]["recover_command"],
+                    format!("homeboy agent-task recover {attempt_id} --regate")
+                );
+                assert_eq!(
+                    store.read_record(&attempt_id).unwrap().state(),
+                    RunExecutionState::CandidateRecoverable
+                );
                 let fence = store
                     .read_cook_index(&cook_id)
                     .expect("index")
@@ -10504,16 +10543,15 @@ mod tests {
                 .with_cook_index_fence(fence.is_some());
             let legal = crate::agent_task_lifecycle::legal_actions(&state);
             let projected = project_record(&record, None, fence.as_ref()).expect("projection");
-            if fence.is_some() {
-                assert_eq!(projected.state, ControlPlaneState::Cancelled);
-            }
             let actions = projected.action_eligibility.expect("report").actions;
             let recovery = projected.recovery.expect("Cook recovery projection");
             if fence.is_some() {
-                assert!(actions
-                    .iter()
-                    .all(|a| a.availability == ControlPlaneActionAvailability::Unavailable));
-                assert_eq!(recovery.step, "none");
+                // A cancelled mission keeps the candidate it already produced
+                // reachable through recover, and admits no retry.
+                assert_eq!(projected.state, ControlPlaneState::CandidateRecoverable);
+                assert!(state.allows(ControlPlaneAction::Recover));
+                assert!(actions.iter().any(|a| a.action == ControlPlaneAction::Retry
+                    && a.availability == ControlPlaneActionAvailability::Unavailable));
             }
             assert_eq!(
                 actions

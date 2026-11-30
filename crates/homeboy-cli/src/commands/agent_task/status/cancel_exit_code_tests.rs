@@ -10,6 +10,7 @@ fn unconverged_accepted_cancellation_maps_to_timeout() {
         waited_seconds: 15,
         poll_count: 15,
         observation_error: None,
+        preserved_candidates: Vec::new(),
     };
     let payload = homeboy_control_plane_contract::ControlPlaneActionPayload {
         schema: homeboy_control_plane_contract::CONTROL_PLANE_CANCEL_RESULT_SCHEMA.to_string(),

@@ -12,7 +12,7 @@
 //!   `--max-concurrency` at a time, and its `join` decides the batch outcome.
 //!
 //! Status, per-child progress, and cancellation are the workflow's own
-//! (`homeboy runs show <instance>` / `homeboy workflow cancel <instance>`).
+//! (`homeboy workflow status <instance>` / `homeboy workflow cancel <instance>`).
 //! `homeboy agent-task status|diagnose <instance>` rolls every declared child
 //! up from those same records: its run and verdict, or `never_started` with
 //! the reason it never got a run record.
@@ -681,7 +681,7 @@ pub(crate) fn batch_status_view(view: &Value) -> Value {
         "children_total": children.len(),
         "never_started": never_started,
         "children": children,
-        "workflow_command": format!("homeboy runs show {instance}"),
+        "workflow_command": format!("homeboy workflow status {instance}"),
     });
     if cook["items"].as_array().map_or(true, Vec::is_empty) {
         rollup["children_reason"] = json!(if terminal {
