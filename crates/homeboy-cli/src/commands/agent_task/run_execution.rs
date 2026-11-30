@@ -118,48 +118,15 @@ pub(crate) fn validate_cook_request_with_provenance(
     validate_cook_request(args, provenance, cook_title_policy(args))
 }
 
-/// Admit a new Cook on an owned PR once the owning Cook can be succeeded
-/// (terminal, no live driver): it takes over the destination and publishes
-/// to the PR, so a caller such as a workflow item keeps its own Cook, gates
-/// and outcome. While the owner is still live, route the rework to its
-/// `cook-feedback` instead, unless its review rework has spent its budget.
-/// Any other refusal is surfaced as-is.
-fn refuse_owned_pr_task(task_url: Option<&str>) -> homeboy::core::Result<()> {
-    use homeboy::agents::agent_task_service::{
-        is_github_pull_request_url, is_review_rework_budget_spent, published_feedback_admission,
-        resolve_published_cook_id,
-    };
-    let Some(url) = task_url.filter(|url| is_github_pull_request_url(url)) else {
-        return Ok(());
-    };
-    let Some(cook_id) = resolve_published_cook_id(url)? else {
-        return Ok(());
-    };
-    if homeboy::agents::agent_task_promotion::cook_can_be_succeeded(&cook_id) {
-        return Ok(());
-    }
-    match published_feedback_admission(&cook_id) {
-        Ok(()) => {}
-        Err(error) if is_review_rework_budget_spent(&error) => return Ok(()),
-        Err(error) => return Err(error),
-    }
-    let cook = homeboy::core::error::posix_quote_arg(&cook_id);
-    let command = format!("homeboy agent-task cook-feedback {cook} --file feedback.md");
-    Err(homeboy::core::Error::validation_invalid_argument(
-        "task-url",
-        format!("This PR belongs to Cook {cook_id}. Save your rework instructions to feedback.md, then continue the owning Cook with `{command}`."),
-        Some(url.to_string()),
-        Some(vec![command]),
-    ))
-}
-
 fn validate_cook_request(
     args: &AgentTaskCookArgs,
     provenance: Option<&crate::cli_surface::CommandArgumentProvenance>,
     title_policy: PrTitlePolicy,
 ) -> homeboy::core::Result<()> {
     validate_cook_source_authority(args, provenance)?;
-    refuse_owned_pr_task(args.dispatch.task_url.as_deref())?;
+    if let Some(task_url) = args.dispatch.task_url.as_deref() {
+        homeboy::agents::agent_task_service::owned_pr_rework_admission(task_url)?;
+    }
     validate_cook_subjects(
         args.title.as_deref(),
         args.commit_message.as_deref(),

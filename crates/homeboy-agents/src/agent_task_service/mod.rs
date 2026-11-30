@@ -125,8 +125,8 @@ pub use cook_pre_execution::{recover_recipe_attempt, retryable_pre_execution_fai
 pub use cook_promotion::*;
 pub use cook_recipe::*;
 pub use cook_recovery::{
-    cook_recovery_delegation, ensure_recover_failure_contract, is_review_rework_budget_spent,
-    is_store_contention, is_store_contention_message, plan_cook_recovery,
+    cook_recovery_delegation, ensure_recover_failure_contract, is_store_contention,
+    is_store_contention_message, owned_pr_rework_admission, plan_cook_recovery,
     plan_cook_recovery_recorded, prepare_admitted_recovery_continuation,
     published_feedback_admission, published_feedback_candidate, recover_cook, recovers_as_run,
     with_store_contention_backoff, CookPublishRequest, CookRecoveryOverrides,
