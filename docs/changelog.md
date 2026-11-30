@@ -4,6 +4,16 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.512.0] - 2026-11-30
+
+### Added
+- add workflow status and give Cook candidate commits the configured identity
+
+### Fixed
+- stop Cook retries when a gate fails for infrastructure reasons
+- retake a stale effect lease and publish a gated candidate instead of reconciling it to durable failure
+- one owner decides whether a Cook-owned PR can be reworked by a new Cook
+
 ## [0.511.7] - 2026-11-30
 
 ### Fixed
