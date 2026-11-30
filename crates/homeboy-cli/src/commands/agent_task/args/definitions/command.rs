@@ -66,19 +66,6 @@ pub struct HistoryArgs {
     pub cursor: Option<String>,
 }
 
-#[derive(Args, Debug)]
-pub struct ListArgs {
-    /// Restrict to runs recorded for this task URL (issue or pull request).
-    #[arg(long)]
-    pub task_url: Option<String>,
-    /// Restrict to one lifecycle state: queued, running, succeeded, failed, or cancelled.
-    #[arg(long)]
-    pub status: Option<String>,
-    /// Maximum runs to return (capped at 100).
-    #[arg(long, default_value_t = 20)]
-    pub limit: i64,
-}
-
 #[derive(Subcommand, Debug)]
 pub enum AgentTaskCommand {
     /// Retrieve the canonical candidate into a clean git worktree.
@@ -140,9 +127,6 @@ pub enum AgentTaskCommand {
     /// List every Cook and attempt for a task URL from the durable run store,
     /// newest first, with outcome, failure class, candidate head and PR URL.
     History(HistoryArgs),
-    /// List recent agent-task runs, newest first, with id, status, component,
-    /// task URL, and start time. Shares the `runs list --kind agent-task` query.
-    List(ListArgs),
     /// Reconcile one durable agent-task run or explicit Cook group, or the whole
     /// active fleet with `--all`. This is a preview by default; use `--apply`
     /// only after reviewing the authoritative provider state. Success leaves

@@ -13,7 +13,6 @@ pub(crate) enum AgentTaskSummaryKind {
     Review,
     Providers,
     Capacity,
-    List,
 }
 
 pub(crate) fn agent_task_summary_kind(args: &AgentTaskArgs) -> Option<AgentTaskSummaryKind> {
@@ -24,7 +23,6 @@ pub(crate) fn agent_task_summary_kind(args: &AgentTaskArgs) -> Option<AgentTaskS
         AgentTaskCommand::Review(_) => Some(AgentTaskSummaryKind::Review),
         AgentTaskCommand::Providers(_) => Some(AgentTaskSummaryKind::Providers),
         AgentTaskCommand::Capacity(_) => Some(AgentTaskSummaryKind::Capacity),
-        AgentTaskCommand::List(_) => Some(AgentTaskSummaryKind::List),
         _ => None,
     }
 }
@@ -41,7 +39,6 @@ pub(crate) fn render_agent_task_summary(
         AgentTaskSummaryKind::Review => render_review_summary(payload),
         AgentTaskSummaryKind::Providers => render_providers_summary(payload),
         AgentTaskSummaryKind::Capacity => render_capacity_summary(payload),
-        AgentTaskSummaryKind::List => super::agent_task::list::render_summary(payload),
     };
     summary.map(|mut summary| {
         if matches!(

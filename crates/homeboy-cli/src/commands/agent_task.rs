@@ -26,7 +26,6 @@ pub(crate) mod feedback;
 pub(crate) mod gate_contract;
 pub(crate) mod history;
 pub mod landing;
-pub(crate) mod list;
 pub mod prompts;
 pub(crate) mod provider_evidence;
 pub(crate) mod recover;
@@ -48,9 +47,9 @@ pub use args::{
     AgentTaskCapacityArgs, AgentTaskCommand, AgentTaskCookArgs, AgentTaskDoctorArgs,
     AgentTaskFanoutArgs, AgentTaskFanoutCommand, AgentTaskFanoutCookBatchArgs, CancelArgs,
     ContractArgs, ContractFormat, CookFeedbackArgs, DiagnoseArgs, FinalizePrArgs, HistoryArgs,
-    ListArgs, PlacementUpdateArgs, PromotionProviderArgs, ProvidersArgs, RecoverArgs,
-    RetainedArtifactsArgs, RetainedArtifactsCommand, RetryArgs, ReviewArgs, RunPlanArgs,
-    StatusArgs, ValidatePlanArgs, VerifyGateArgs,
+    PlacementUpdateArgs, PromotionProviderArgs, ProvidersArgs, RecoverArgs, RetainedArtifactsArgs,
+    RetainedArtifactsCommand, RetryArgs, ReviewArgs, RunPlanArgs, StatusArgs, ValidatePlanArgs,
+    VerifyGateArgs,
 };
 
 /// Shallow-merge rotation route overrides over the materialized base config,
@@ -393,7 +392,6 @@ pub(crate) fn run_with_cook_progress_and_provenance(
             Ok((value, 0))
         }
         AgentTaskCommand::History(args) => history::history(args),
-        AgentTaskCommand::List(args) => list::list(args),
         AgentTaskCommand::Reconcile(args) => status::reconcile_run(args),
         AgentTaskCommand::RetainedArtifacts(args) => retained_artifacts::run(args),
         AgentTaskCommand::Diagnose(diagnose_args) => status::diagnose(diagnose_args),
