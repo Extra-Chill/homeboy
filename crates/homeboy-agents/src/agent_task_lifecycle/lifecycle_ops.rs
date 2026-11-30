@@ -3683,7 +3683,10 @@ pub fn record_cook_terminal_result_in_store(
                     .as_str()
                     .unwrap_or(&run_id)
                     .to_owned();
-                outcome = cook_terminal_state(record, status, exit_code);
+                outcome = super::cook_run_state::admitted_state(
+                    record,
+                    cook_terminal_state(record, status, exit_code),
+                );
                 let changed = crate::agent_task_service::CookOutcome::write(
                     &mut record.metadata,
                     Some(crate::agent_task_service::CookOutcome {
@@ -3794,6 +3797,7 @@ fn settle_cook_root_locked(
             if !root.state().can_transition_to(outcome) {
                 outcome = root.state();
             }
+            outcome = super::cook_run_state::admitted_state(root, outcome);
             if root.state() == outcome {
                 return false;
             }

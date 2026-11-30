@@ -7604,11 +7604,12 @@ fn cook_without_gate_and_finalizing_reports_actionable_gate_error() {
 
 /// One durable Cook record, four read surfaces, one verdict (#15885).
 ///
-/// The fixture is the production split from the issue: the lifecycle record
-/// says `succeeded` and its observation row says `pass` (or was marked
-/// `stale`), but the promoted candidate never verified, so the canonical
-/// control-plane state is `candidate_recoverable`. Every surface must report
-/// that state, and none may read the observation row as the verdict.
+/// The fixture is the production split from the issue: the observation row
+/// says `pass` (or was marked `stale`), but the promoted candidate never
+/// verified, so the lifecycle record and the canonical control-plane state are
+/// `candidate_recoverable` (#19665: the state is written, not overridden on
+/// read). Every surface must report that state, and none may read the
+/// observation row as the verdict.
 #[test]
 fn every_cook_read_surface_reports_the_same_canonical_verdict() {
     use crate::commands::runs::{runs_dossier_in_store, show_run_in_store, RunsOutput};
@@ -7619,7 +7620,7 @@ fn every_cook_read_surface_reports_the_same_canonical_verdict() {
             let run_id = "run-cli-unified-cook-verdict";
             agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).expect("persist attempt");
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-                record.set_state_for_test(RunExecutionState::Succeeded);
+                record.set_state_for_test(RunExecutionState::CandidateRecoverable);
                 homeboy_agents::agent_task_service::set_cook_delivery_artifact_for_test(
                     &mut record.metadata,
                     "/promotion",
@@ -7696,14 +7697,14 @@ fn every_cook_read_surface_reports_the_same_canonical_verdict() {
                 .any(|command| command.command == cook.next_action));
 
             // diagnose: same state, and it explains the stall instead of
-            // reporting "no root cause" for a `succeeded` record.
+            // reporting "no root cause".
             let (diagnosis, _) = diagnose(DiagnoseArgs {
                 run_id: run_id.to_string(),
                 full: false,
             })
             .expect("diagnose");
             assert_eq!(diagnosis["state"], "candidate_recoverable");
-            assert_eq!(diagnosis["record_state"], "succeeded");
+            assert_eq!(diagnosis["record_state"], "candidate_recoverable");
             assert_eq!(diagnosis["diagnosis_outcome"], "cook_state_explained");
             assert_eq!(diagnosis["cook_verdict"]["reason"], reason.as_str());
             assert_eq!(

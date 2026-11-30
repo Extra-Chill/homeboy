@@ -563,15 +563,7 @@ impl CookRunState {
         now: chrono::DateTime<chrono::Utc>,
         jobs: &SupervisorJobs,
     ) -> Self {
-        let execution_phase = match CookRunPhase::of_execution(record.state()) {
-            // A published pull request is the Cook's success receipt. A record
-            // a later projection left at `candidate_recoverable` after its
-            // publication committed still delivered its candidate (#19370).
-            CookRunPhase::CandidateRecoverable if delivery_published(record) => {
-                CookRunPhase::Succeeded
-            }
-            phase => phase,
-        };
+        let execution_phase = CookRunPhase::of_execution(record.state());
         // Delivery, fences and live owners refine the execution phase; they
         // are observations, not durable phase-transition facts.
         let liveness = classify_liveness(record, now, jobs);
@@ -683,6 +675,49 @@ pub enum CookRunTransitionError {
         from: CookRunPhase,
         event: CookRunEvent,
     },
+    /// Publication wrote the run's final state; nothing may lower it.
+    PublishedStateLowered { to: CookRunPhase },
+    /// A candidate awaiting its gates (`verification_pending`) has not
+    /// succeeded yet; its run stays recoverable until verification settles it.
+    VerificationPending,
+}
+
+/// Why delivery refuses moving `stored` to `next` (carrying `metadata`), or
+/// `None` when the move is allowed. Publication writes `Succeeded` once and no
+/// later writer lowers it (#19665); an unpublished candidate awaiting its gates
+/// is not committed as `Succeeded` (#14828). The commit boundary holds every
+/// state writer to this, so readers take `record.state()` as the answer.
+fn delivery_state_refusal(
+    stored: &AgentTaskRunRecord,
+    next: RunExecutionState,
+    metadata: &Value,
+) -> Option<CookRunTransitionError> {
+    if stored.state() == next {
+        return None;
+    }
+    if stored.state() == RunExecutionState::Succeeded && delivery_published(stored) {
+        return Some(CookRunTransitionError::PublishedStateLowered {
+            to: CookRunPhase::of_execution(next),
+        });
+    }
+    (next == RunExecutionState::Succeeded
+        && crate::agent_task_service::CookDelivery::from_run_metadata(metadata)
+            .is_some_and(|delivery| !delivery.published() && delivery.awaits_verification()))
+    .then_some(CookRunTransitionError::VerificationPending)
+}
+
+/// The state a projection writer commits when it would move `record` to
+/// `next`: `next`, or the record's own state when the commit boundary would
+/// refuse the move. Writers that also carry other facts ask this instead of
+/// failing the whole commit.
+pub(crate) fn admitted_state(
+    record: &AgentTaskRunRecord,
+    next: RunExecutionState,
+) -> RunExecutionState {
+    match delivery_state_refusal(record, next, &record.metadata) {
+        Some(_) => record.state(),
+        None => next,
+    }
 }
 
 /// Refuse a commit whose phase change is illegal, at the fenced commit
@@ -692,6 +727,19 @@ pub(crate) fn transition_record(
     record: &AgentTaskRunRecord,
     stored: Option<&AgentTaskRunRecord>,
 ) -> homeboy_core::Result<()> {
+    let refuse = |error: CookRunTransitionError| {
+        homeboy_core::Error::validation_invalid_argument(
+            "cook_run_state",
+            format!("Cook transition refused: {error:?}"),
+            Some(record.run_id.clone()),
+            None,
+        )
+    };
+    if let Some(error) =
+        stored.and_then(|stored| delivery_state_refusal(stored, record.state(), &record.metadata))
+    {
+        return Err(refuse(error));
+    }
     let phase = CookRunPhase::of_execution(record.state());
     let source = stored.map_or(phase, |stored| CookRunPhase::of_execution(stored.state()));
     let delivery_changed = stored.is_some_and(|stored| {
@@ -711,18 +759,10 @@ pub(crate) fn transition_record(
         }
     };
     source.transition(event).map(|_| ()).ok_or_else(|| {
-        homeboy_core::Error::validation_invalid_argument(
-            "cook_run_state",
-            format!(
-                "Cook transition refused: {:?}",
-                CookRunTransitionError::IllegalTransition {
-                    from: source,
-                    event
-                }
-            ),
-            Some(record.run_id.clone()),
-            None,
-        )
+        refuse(CookRunTransitionError::IllegalTransition {
+            from: source,
+            event,
+        })
     })
 }
 
@@ -1271,63 +1311,89 @@ mod tests {
         })
     }
 
-    /// #19370: a published Cook attempt that a later projection left at
-    /// `candidate_recoverable` is classified as succeeded, not recoverable.
+    /// #19665: publication writes `Succeeded` once. Every later writer that
+    /// would lower it is refused (a raw state write fails; a projection keeps
+    /// its facts and the published state), and status still reports
+    /// `Succeeded` from `record.state()` alone.
     #[test]
-    fn published_delivery_settles_a_candidate_recoverable_attempt_as_succeeded() {
-        use crate::agent_task_service::set_cook_delivery_artifact_for_test;
-        let mut metadata = serde_json::json!({ "cook_id": "cook" });
-        set_cook_delivery_artifact_for_test(
-            &mut metadata,
-            "/finalization",
-            published_finalization(),
-        );
-        let state = CookRunState::of(&record(RunExecutionState::CandidateRecoverable, metadata));
-        assert_eq!(state.phase, P::Succeeded);
-        assert!(!state.recoverable);
-
-        let unpublished = record(
-            RunExecutionState::CandidateRecoverable,
-            serde_json::json!({ "cook_id": "cook" }),
-        );
-        assert_eq!(
-            CookRunState::of(&unpublished).phase,
-            P::CandidateRecoverable
-        );
-    }
-
-    /// #19370: a delivery receipt on a published run left short of
-    /// `Succeeded` moves the durable record to `Succeeded`, even when the
-    /// receipt leaves the delivery unchanged.
-    #[test]
-    fn unchanged_published_delivery_receipt_settles_the_record() {
-        homeboy_core::test_support::with_isolated_home(|_| {
-            use crate::agent_task_service::set_cook_delivery_artifact_for_test;
-            let store = crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
-                .expect("store");
-            let plan = crate::agent_task_scheduler::AgentTaskPlan::new("plan", Vec::new());
-            super::super::submit_plan_in_store(&store, &plan, Some("run-published")).expect("run");
+    fn published_state_is_never_lowered_by_a_later_writer() {
+        use crate::agent_task_lifecycle::AgentTaskLifecycleStore;
+        type Writer = fn(&AgentTaskLifecycleStore, &str) -> homeboy_core::Result<()>;
+        fn raw(
+            store: &AgentTaskLifecycleStore,
+            run: &str,
+            to: RunExecutionState,
+        ) -> homeboy_core::Result<()> {
             store
-                .mutate_record("run-published", |record| {
-                    record.set_state_for_test(RunExecutionState::CandidateRecoverable);
-                    set_cook_delivery_artifact_for_test(
-                        &mut record.metadata,
-                        "/finalization",
-                        published_finalization(),
-                    );
+                .mutate_record(run, |record| {
+                    record.set_state_for_test(to);
                     true
                 })
-                .expect("seed published candidate_recoverable record");
+                .map(|_| ())
+        }
+        let writers: [(&str, Writer, bool); 4] = [
+            (
+                "candidate_recoverable write",
+                |s, r| raw(s, r, RunExecutionState::CandidateRecoverable),
+                false,
+            ),
+            (
+                "failed write",
+                |s, r| raw(s, r, RunExecutionState::Failed),
+                false,
+            ),
+            (
+                "partial_failure write",
+                |s, r| raw(s, r, RunExecutionState::PartialFailure),
+                false,
+            ),
+            (
+                "Cook terminal outcome",
+                |s, r| {
+                    super::super::record_cook_terminal_result_in_store(
+                        s,
+                        r,
+                        CookStatus::CandidateRecoverable,
+                        1,
+                    )
+                    .map(|_| ())
+                },
+                true,
+            ),
+        ];
+        for (name, writer, admitted) in writers {
+            homeboy_core::test_support::with_isolated_home(|_| {
+                let store = AgentTaskLifecycleStore::from_environment().expect("store");
+                let plan = crate::agent_task_scheduler::AgentTaskPlan::new("plan", Vec::new());
+                super::super::submit_plan_in_store(&store, &plan, Some("run-published"))
+                    .expect("run");
+                store
+                    .mutate_record("run-published", |record| {
+                        record.set_state_for_test(RunExecutionState::Running);
+                        record.metadata["cook_id"] = serde_json::json!("run-published");
+                        true
+                    })
+                    .expect("running Cook");
+                let published = super::super::record_cook_finalization_in_store(
+                    &store,
+                    "run-published",
+                    published_finalization(),
+                )
+                .expect("publish");
+                assert_eq!(published.state(), RunExecutionState::Succeeded, "{name}");
 
-            let record = super::super::record_cook_finalization_in_store(
-                &store,
-                "run-published",
-                published_finalization(),
-            )
-            .expect("record finalization");
-            assert_eq!(record.state(), RunExecutionState::Succeeded);
-            assert_eq!(CookRunState::of(&record).phase, P::Succeeded);
-        });
+                assert_eq!(writer(&store, "run-published").is_ok(), admitted, "{name}");
+
+                let record = store.read_record("run-published").expect("read");
+                assert_eq!(record.state(), RunExecutionState::Succeeded, "{name}");
+                assert_eq!(CookRunState::of(&record).phase, P::Succeeded, "{name}");
+                assert_eq!(
+                    crate::orchestration::run_state(&record),
+                    homeboy_control_plane_contract::ControlPlaneState::Succeeded,
+                    "{name}"
+                );
+            });
+        }
     }
 
     /// #19108: a candidate latched recoverable while a live owner still runs
