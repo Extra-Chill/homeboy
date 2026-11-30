@@ -449,6 +449,31 @@ pub fn evaluate_cook_loop(options: AgentTaskCookLoopOptions) -> AgentTaskCookLoo
     }
 }
 
+/// Turn a green report into a gate-fix attempt for a failure found after the
+/// deterministic gates passed, such as a blocking self-review (#19588). The
+/// failure travels the same gate-feedback path as a red gate. The report stays
+/// green when the attempt budget is spent.
+pub(crate) fn request_post_gate_fix(
+    options: &AgentTaskCookLoopOptions,
+    report: &mut AgentTaskCookLoopReport,
+    failure: AgentTaskCookLoopGateFailure,
+) {
+    if report.status != AgentTaskCookLoopStatus::GreenCompleted
+        || report.retry_budget_remaining == 0
+    {
+        return;
+    }
+    let failed_gates = vec![failure];
+    let progression = failure_progression(options, &failed_gates);
+    report.follow_up_request = Some(build_follow_up_request(
+        options,
+        &failed_gates,
+        &progression,
+    ));
+    report.failed_gates = failed_gates;
+    report.status = AgentTaskCookLoopStatus::RetryRequested;
+}
+
 fn classify_cook_loop_quality(
     report: &AgentTaskPromotionReport,
     intentional_no_change: bool,

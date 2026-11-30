@@ -40,6 +40,13 @@ pub enum AiReviewVerdict {
     Inconclusive,
 }
 
+/// Whether a review blocks its candidate for a caller that gates on it (Cook
+/// self-review): only a completed review with a `block` verdict does. Skips,
+/// failures and advisory verdicts never block.
+pub fn blocks(execution: AiReviewExecution, verdict: AiReviewVerdict) -> bool {
+    execution == AiReviewExecution::Completed && verdict == AiReviewVerdict::Block
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiReviewRequest {
     pub schema: String,
@@ -48,6 +55,26 @@ pub struct AiReviewRequest {
     pub base_sha: String,
     pub head_sha: String,
     pub settings: BTreeMap<String, Value>,
+    /// What the candidate is reviewed against: the repository's own rules and,
+    /// when a caller supplies one, the task the candidate implements.
+    #[serde(default, skip_serializing_if = "AiReviewRubric::is_empty")]
+    pub rubric: AiReviewRubric,
+}
+
+/// Review input owned by the repository and the caller, never by Homeboy:
+/// `repository_rules` is the candidate's root `AGENTS.md`, `task` the task text.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AiReviewRubric {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_rules: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+}
+
+impl AiReviewRubric {
+    pub fn is_empty(&self) -> bool {
+        self.repository_rules.is_none() && self.task.is_none()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -184,9 +211,22 @@ pub fn candidate(checkout: &Path, base: &str) -> Result<(String, String)> {
     Ok((base, head))
 }
 
+/// The candidate's root `AGENTS.md` at the reviewed head, when present.
+fn repository_rules(checkout: &Path, head_sha: &str) -> Option<String> {
+    git(checkout, &["show", &format!("{head_sha}:AGENTS.md")])
+        .ok()
+        .filter(|rules| !rules.is_empty())
+}
+
 /// Discover exactly one linked producer declaring the shared request/response.
-/// A private local extension is as valid as a published extension.
-pub fn run(context: &ExecutionContext, base: &str, timeout: Duration) -> Result<AiReviewResult> {
+/// A private local extension is as valid as a published extension. The
+/// request carries the repository's rules and the caller's `task`, if any.
+pub fn run(
+    context: &ExecutionContext,
+    base: &str,
+    task: Option<&str>,
+    timeout: Duration,
+) -> Result<AiReviewResult> {
     if timeout.is_zero() || timeout > Duration::from_secs(3600) {
         return Err(invalid("review timeout must be between 1 and 3600 seconds"));
     }
@@ -237,6 +277,7 @@ pub fn run(context: &ExecutionContext, base: &str, timeout: Duration) -> Result<
             "review producer script must be a regular file inside its installed extension",
         ));
     }
+    let repository_rules = repository_rules(&context.source_path, &head_sha);
     let request = AiReviewRequest {
         schema: REQUEST_SCHEMA.to_string(),
         component: context.component_id.clone(),
@@ -244,6 +285,13 @@ pub fn run(context: &ExecutionContext, base: &str, timeout: Duration) -> Result<
         base_sha,
         head_sha,
         settings,
+        rubric: AiReviewRubric {
+            repository_rules,
+            task: task
+                .map(str::trim)
+                .filter(|task| !task.is_empty())
+                .map(str::to_string),
+        },
     };
     let mut command = Command::new(script);
     command

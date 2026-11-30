@@ -42,6 +42,7 @@ pub(crate) mod agent_task_runtime_dependency_graph;
 pub mod agent_task_schedule;
 pub mod agent_task_scheduler;
 pub mod agent_task_secrets;
+pub mod agent_task_self_review;
 pub mod agent_task_service;
 pub mod agent_task_source_snapshot;
 pub mod agent_task_submission_service;

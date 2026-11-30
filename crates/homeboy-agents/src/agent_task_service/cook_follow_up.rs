@@ -574,15 +574,27 @@ pub(crate) fn dispatch_cook_follow_up(
             }
         }
     } else {
-        known_same_executor.then_some(true).or_else(|| {
-            cook_remediation_same_provider(
-                promotion,
-                aggregate,
-                plan,
-                durable_provider_executions.as_ref(),
-                &follow_up_request.executor,
-            )
-        })
+        // A blocking self-review of the candidate is gate remediation by the
+        // provider that produced it, like a failed gate (#19588).
+        known_same_executor
+            .then_some(true)
+            .or_else(|| {
+                super::cook_promotion::blocking_self_review(
+                    lifecycle_store,
+                    source_run_id,
+                    promotion,
+                )
+                .map(|_| true)
+            })
+            .or_else(|| {
+                cook_remediation_same_provider(
+                    promotion,
+                    aggregate,
+                    plan,
+                    durable_provider_executions.as_ref(),
+                    &follow_up_request.executor,
+                )
+            })
     };
     let Some(same_provider) = same_provider else {
         return Ok(CookFollowUpDispatch::PolicyFailure {

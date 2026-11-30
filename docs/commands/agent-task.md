@@ -301,6 +301,38 @@ summary warn that the declared gates do not prove the issue, and the review
 evidence records `repro: none`. This is a warning, not a refusal. A repro needs a
 controller-local source checkout.
 
+### Self-review
+
+`--self-review <extension>` opts a Cook into an AI review of its candidate
+before publication. The extension is an installed reviewer that implements the
+[`review ai`](review.md) producer contract. Each review is bounded to 600
+seconds. The choice is stored with the Cook recipe's gate policy
+(`gate_policy.self_review`), so retries and recovery keep it.
+
+```sh
+homeboy agent-task cook --issue https://github.com/org/repo/issues/12 \
+  --to-worktree project@fix-12 --verify 'cargo test -p project' \
+  --self-review my-reviewer
+```
+
+- The review runs after every deterministic gate passes and before commit,
+  push and PR. It sees the committed candidate in a detached checkout.
+- The request's `rubric` carries the task text (the task instructions plus any
+  operator feedback) and the repository's root `AGENTS.md` at the candidate.
+  Homeboy adds no rubric of its own.
+- Only a completed review with a `block` verdict blocks. Its findings become
+  gate feedback (gate id `self-review`) for the next attempt, within the
+  attempt budget. `pass`, `findings` and `inconclusive` verdicts publish.
+- When the budget is spent and a blocking review is still open, the candidate
+  publishes as a draft. The draft reason and the PR body's `Self-review` section
+  list the open findings.
+- A reviewer that is skipped, times out, fails or returns an invalid response
+  never blocks and never consumes an attempt. The failure is recorded and the
+  candidate publishes.
+- The reviewer, candidate SHA, verdict, execution and findings are recorded on
+  the attempt (`self_review`). They appear in the review dossier and in
+  `agent-task diagnose <run-id>`.
+
 ### Provider Execution Budgets
 
 Every agent-task plan serializes one `execution_budget` per task: total provider

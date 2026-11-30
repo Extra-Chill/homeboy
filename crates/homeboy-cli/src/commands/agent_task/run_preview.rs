@@ -573,6 +573,8 @@ pub(super) fn cook_preview_resolved_request(args: &AgentTaskCookArgs, placement:
             "finalize": !args.no_finalize,
             "draft": args.draft_pr || !args.repro.is_declared(),
             "state_policy": "New PRs open as draft unless the repro is verified; --draft-pr forces draft. Existing PRs keep their state.",
+            // Opt-in reviewer run before publication (#19588).
+            "self_review": args.self_review.self_review.clone(),
         },
         "notification_resolution": homeboy::core::notification_route::current_resolution(),
     })

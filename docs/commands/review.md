@@ -109,7 +109,9 @@ The extension uses the existing `contract_producers` manifest contract:
 
 The executable must resolve inside the installed package. It receives one JSON
 request on stdin: `schema`, `component`, absolute `checkout`, `base_sha`, `head_sha`
-and merged `settings` (manifest defaults → component → CLI). It emits JSON on
+and merged `settings` (manifest defaults → component → CLI). It may also carry an
+optional `rubric` with `repository_rules` (the candidate's root `AGENTS.md`) and
+`task` (the task text supplied by a caller such as Cook). It emits JSON on
 stdout with the response schema, matching `base_sha`/`head_sha`, `execution`
 (`completed|skipped|failed`), `verdict` (`pass|findings|block|inconclusive`),
 `findings` (standard `HomeboyFinding` records), optional `reason`, `provenance`
@@ -121,8 +123,8 @@ and drains descendants. Review-only execution currently uses the host where the
 private package is installed; invoke it on a managed runner after installing and
 authenticating the package there. Automatic private-package offload is not implied.
 
-The reusable service is `homeboy_review::review::ai::run`; Cook can consume the
-same candidate-bound result contract in a subsequent lifecycle integration.
+The reusable service is `homeboy_review::review::ai::run`. Cook uses it for
+opt-in self-review before publication (`agent-task cook --self-review`).
 
 The standalone quality commands now live under `review`:
 

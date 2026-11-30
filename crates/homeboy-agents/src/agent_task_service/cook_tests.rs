@@ -1478,6 +1478,15 @@ fn seed_moving_base_attempt(
     cook_id: &str,
     run_id: &str,
 ) -> (CookRequest, AgentTaskPromotionReport) {
+    seed_moving_base_attempt_with(cook_id, run_id, |_| {})
+}
+
+/// [`seed_moving_base_attempt`] with the recipe adjusted before it persists.
+fn seed_moving_base_attempt_with(
+    cook_id: &str,
+    run_id: &str,
+    configure: impl FnOnce(&mut CookRequest),
+) -> (CookRequest, AgentTaskPromotionReport) {
     use crate::agent_task::{AgentTaskOutcome, AgentTaskOutcomeStatus};
     use crate::agent_task_scheduler::{
         AgentTaskAggregate, AgentTaskAggregateTotals, AgentTaskProgressEvent,
@@ -1503,6 +1512,7 @@ fn seed_moving_base_attempt(
         ..Default::default()
     };
     options.workspace.to_worktree = "homeboy@8058".to_string();
+    configure(&mut options);
     persist_initial_recipe(&options).expect("persist moving-base recipe");
     agent_task_lifecycle::submit_plan(&options.identity.initial_plan, Some(run_id)).unwrap();
     agent_task_lifecycle::record_cook_attempt_in_store(
@@ -10418,6 +10428,9 @@ impl crate::agent_task_service::CookRecoveryPerformer for ReplacementOnlyRecover
 
 #[path = "cook_tests/candidate_continuation.rs"]
 mod candidate_continuation;
+
+#[path = "cook_tests/self_review.rs"]
+mod self_review;
 
 fn with_corrected_gate_candidate(
     test: impl FnOnce(CookRequest, PathBuf, AgentTaskPromotionReport),

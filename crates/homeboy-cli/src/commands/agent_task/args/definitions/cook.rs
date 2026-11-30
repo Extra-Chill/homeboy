@@ -68,6 +68,35 @@ pub struct CookOptionValues {
     pub gates: VerifyGateArgs,
     #[command(flatten)]
     pub repro: ReproGateArgs,
+    #[command(flatten)]
+    pub self_review: SelfReviewArgs,
+}
+
+/// Opt-in self-review (#19588): an installed `review ai` reviewer extension
+/// reviews the green candidate before publication.
+#[derive(Args, Debug, Clone, PartialEq, Default)]
+pub struct SelfReviewArgs {
+    /// Review each green candidate with this installed `review ai` extension
+    /// before publishing. The reviewer receives the task text and the
+    /// repository's root `AGENTS.md`. A `block` verdict feeds its findings to
+    /// the next attempt; with no attempt left the PR publishes as a draft
+    /// carrying them. A skipped, failed or timed-out review is recorded and
+    /// never blocks.
+    #[arg(long = "self-review", value_name = "EXTENSION")]
+    pub self_review: Option<String>,
+}
+
+impl SelfReviewArgs {
+    /// Declare the reviewer on a Cook gate policy, persisted with its recipe.
+    pub(crate) fn apply_to(&self, gates: &mut VerifyGateOptions) {
+        if let Some(extension) = &self.self_review {
+            gates.self_review = Some(
+                homeboy::agents::agent_task_self_review::AgentTaskSelfReviewPolicy::new(
+                    extension.clone(),
+                ),
+            );
+        }
+    }
 }
 
 /// Repro gates (#17653): commands that must fail on the Cook's base before
@@ -834,6 +863,8 @@ impl From<VerifyGateArgs> for VerifyGateOptions {
             gate_package_artifacts: args.gate_package_artifacts,
             gate_diagnostic_sidecars: Vec::new(),
             hydrate_dependencies: !crate::commands::skip_deps_hydration(),
+            // `--self-review` is Cook-only; see `SelfReviewArgs::apply_to`.
+            self_review: None,
         }
     }
 }
@@ -1114,6 +1145,7 @@ mod tests {
             ("gate-extension-input", r#"{"id":"extension","source":"/extension"}"#),
             ("gate-input", gate_input.as_str()),
             ("isolate-gate-home", "false"), ("isolate-gate-xdg", "false"),
+            ("self-review", "fixture-reviewer"),
         ].into_iter().collect::<BTreeMap<_, _>>();
         let command = CookOptionValues::augment_args(clap::Command::new("shared"));
         for cargo_target in ["gate-shared-cargo-target", "no-gate-shared-cargo-target"] {
