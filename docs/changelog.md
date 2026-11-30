@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.511.5] - 2026-11-30
+
+### Fixed
+- send preset and --setting values through one settings path
+- don't fence a Cook attempt that already ran behind a cancelled handoff parent
+
 ## [0.511.4] - 2026-11-30
 
 ### Changed

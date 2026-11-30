@@ -23,7 +23,7 @@ fn bench_preset_plans_and_runs_with_expanded_settings() {
                 "components": {"fixture": {
                     "path": component.path(),
                     "extensions": {"fixture-bench": {"settings": {
-                        "bench_env": {"BENCH_ENV_PROJECTION": "default"}
+                        "bench_env": {"BENCH_ENV_PROJECTION": "default", "BENCH_ENV_DEFAULT_ONLY": "kept"}
                     }}}
                 }},
                 "bench": {"default_component": "fixture", "accepted_settings": ["bench_env", "fixture_path"]},
@@ -57,7 +57,32 @@ fn bench_preset_plans_and_runs_with_expanded_settings() {
         assert_eq!(plan["variant"], "plan");
         let settings = &plan["payload"]["rigs"][0]["settings"];
         assert_eq!(settings["bench_env"]["BENCH_ENV_PROJECTION"], "present");
+        // The plan is the effective map, so component defaults appear too.
+        assert_eq!(settings["bench_env"]["BENCH_ENV_DEFAULT_ONLY"], "kept");
         assert_eq!(settings["fixture_path"], fixture_path.to_str().unwrap());
+        assert_eq!(plan["payload"]["rigs"][0]["component_id"], "fixture");
+
+        // `--setting a.b=x` builds the same shape with or without `--preset`.
+        let without_preset = [
+            "bench",
+            "--rig",
+            "fixture",
+            "--setting",
+            "bench_env.BENCH_ENV_PROJECTION=present",
+            "--dry-run",
+        ];
+        let (plain, _) = run(Invocation::try_parse_from(without_preset)
+            .expect("plain plan CLI")
+            .bench)
+        .expect("plain plan");
+        let plain = serde_json::to_value(plain).expect("serialize plain plan");
+        let plain_settings = &plain["payload"]["rigs"][0]["settings"];
+        assert_eq!(plain_settings["bench_env"], settings["bench_env"]);
+        assert!(plain_settings
+            .get("bench_env.BENCH_ENV_PROJECTION")
+            .is_none());
+        assert!(settings.get("bench_env.BENCH_ENV_PROJECTION").is_none());
+        assert!(plain_settings.get("fixture_path").is_none());
         assert!(!marker.exists(), "dry-run must not prepare the rig");
 
         let (output, exit) =
