@@ -1151,36 +1151,47 @@ pub fn plan_cook_recovery_recorded(id: &str) -> Result<CookRecoveryPlan> {
 fn plan_cook_recovery_with_probe_policy(id: &str, live_probes: bool) -> Result<CookRecoveryPlan> {
     let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
     if let Ok(record) = store.read_record(id) {
-        if agent_task_lifecycle::cook_cancellation_fence(&store, &record).is_some() {
-            return Ok(CookRecoveryPlan {
-                cook_id: record.metadata["cook_id"]
-                    .as_str()
-                    .unwrap_or(id)
-                    .to_string(),
-                run_id: record.run_id,
-                status: "cancelled".into(),
-                step: CookRecoveryStep::none(
-                    "The Cook mission was fenced; its candidate is retired.",
-                ),
-            });
+        if agent_task_lifecycle::cook_cancellation_fence(&store, &record).is_some()
+            && !preserved_fenced_candidate(&record)
+        {
+            return Ok(fenced_cook_recovery_plan(
+                record.metadata["cook_id"].as_str().unwrap_or(id),
+                record.run_id,
+            ));
         }
         if let Some(plan) = unmaterialized_cook_recovery_plan(&record) {
             return Ok(plan);
         }
     }
     if let Ok(index) = store.read_cook_index(id) {
-        if index.cancellation_fence.is_some() {
-            return Ok(CookRecoveryPlan {
-                cook_id: id.to_string(),
-                run_id: index.latest_run_id.clone(),
-                status: "cancelled".into(),
-                step: CookRecoveryStep::none(
-                    "The Cook mission was fenced; its candidate is retired.",
-                ),
-            });
+        if index.cancellation_fence.is_some()
+            && !store
+                .read_record(&index.latest_run_id)
+                .is_ok_and(|record| preserved_fenced_candidate(&record))
+        {
+            return Ok(fenced_cook_recovery_plan(id, index.latest_run_id));
         }
     }
     plan_cook_recovery_for_cook(id, live_probes)
+}
+
+/// A fenced mission still reaches a candidate it already produced: the
+/// fenced run state's own `Recover` verdict decides.
+fn preserved_fenced_candidate(record: &agent_task_lifecycle::AgentTaskRunRecord) -> bool {
+    agent_task_lifecycle::CookRunState::of(record)
+        .with_cook_index_fence(true)
+        .allows(homeboy_control_plane_contract::ControlPlaneAction::Recover)
+}
+
+fn fenced_cook_recovery_plan(cook_id: &str, run_id: String) -> CookRecoveryPlan {
+    CookRecoveryPlan {
+        cook_id: cook_id.to_string(),
+        run_id,
+        status: "cancelled".into(),
+        step: CookRecoveryStep::none(
+            "The Cook mission was cancelled; it admits no new attempt and holds no recoverable candidate.",
+        ),
+    }
 }
 
 /// A Cook that failed before materializing (its admission failed) has no
@@ -1850,11 +1861,15 @@ fn recover_cook_once(
             .read_cook_index(&plan.cook_id)
             .is_ok_and(|index| index.cancellation_fence.is_some());
         // Regate is admitted exactly when the run state's legal actions name
-        // it, the same projection `status` reads (#17976).
+        // it, the same projection `status` reads (#17976). A cancelled mission
+        // whose latest attempt settled unowned defers to the candidate's own
+        // fenced verdict below: cancellation preserves earlier candidates.
         let regate_legal = match agent_task_lifecycle::exact_record(&plan.run_id) {
-            Ok(record) => agent_task_lifecycle::CookRunState::of(&record)
-                .with_cook_index_fence(index_fenced)
-                .allows_regate(),
+            Ok(record) => {
+                let state = agent_task_lifecycle::CookRunState::of(&record)
+                    .with_cook_index_fence(index_fenced);
+                state.allows_regate() || (index_fenced && state.terminal && !state.live_owner)
+            }
             Err(_) => !index_fenced,
         };
         if !regate_legal || plan.step == CookRecoveryStep::Reconcile {

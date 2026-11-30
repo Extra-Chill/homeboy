@@ -628,11 +628,16 @@ fn cook_gate_supervision(
         }),
         is_cancelled: Arc::new({
             let gate_store = gate_store.clone();
-            move || {
+            let fenced = move || {
                 gate_store
                     .read_cook_index(&cook_id)
                     .is_ok_and(|index| index.cancellation_fence.is_some())
-            }
+            };
+            // A fence written while this gate runs cancels it. A fence that
+            // already closed the mission does not: regating a preserved
+            // candidate is the path that mission cancellation keeps open.
+            let fenced_at_start = fenced();
+            move || !fenced_at_start && fenced()
         }),
     }
 }

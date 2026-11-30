@@ -177,6 +177,10 @@ fn annotate_stored_record(
 ///
 /// The fence lives on the Cook index, which only a Cook alias owns; any other
 /// id is a no-op. Returns whether this call wrote the fence.
+///
+/// The fence stops future work only. Candidates that already exist keep their
+/// state and stay reachable through `recover --regate` and publication; see
+/// [`preserved_cook_candidates_in_store`].
 pub fn fence_cook_mission_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     cook_id: &str,
@@ -197,18 +201,40 @@ pub fn fence_cook_mission_in_store(
             fenced = true;
             true
         })?;
-        // Retire every retained candidate, not just the latest alias target.
-        // Keep delivery, aggregate and candidate artifacts intact for inspection.
-        // Attempts read the fence from the index; none carries a copy (#18827).
-        for attempt in lifecycle_store
-            .read_cook_index(&cook_id)
-            .map(|index| index.attempts)
-            .unwrap_or_default()
-        {
-            retire_candidate_in_store(lifecycle_store, &attempt.run_id)?;
-        }
         Ok(fenced)
     })
+}
+
+/// The candidates a fenced Cook mission keeps reachable, each with the command
+/// that regates or publishes it. Admission is the fenced run state's own
+/// `Recover` verdict, so this list and `recover --regate` cannot disagree.
+pub fn preserved_cook_candidates_in_store(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    cook_id: &str,
+) -> Vec<homeboy_control_plane_contract::ControlPlanePreservedCandidate> {
+    let Ok(index) = lifecycle_store.read_cook_index(cook_id) else {
+        return Vec::new();
+    };
+    index
+        .attempts
+        .iter()
+        .filter_map(|attempt| lifecycle_store.read_record(&attempt.run_id).ok())
+        .filter(|record| {
+            let state = CookRunState::of(record).with_cook_index_fence(true);
+            state.allows(homeboy_control_plane_contract::ControlPlaneAction::Recover)
+                && !super::cook_run_state::delivery_published(record)
+        })
+        .map(
+            |record| homeboy_control_plane_contract::ControlPlanePreservedCandidate {
+                recover_command: format!("homeboy agent-task recover {} --regate", record.run_id),
+                state: serde_json::to_value(record.state())
+                    .ok()
+                    .and_then(|value| value.as_str().map(str::to_owned))
+                    .unwrap_or_default(),
+                run_id: record.run_id,
+            },
+        )
+        .collect()
 }
 
 /// The only fence reader: the Cook index named by the record's `cook_id` (else
@@ -227,7 +253,8 @@ pub fn cook_cancellation_fence(
 }
 
 /// A retired candidate is just a `Cancelled` record; the reason lives on the
-/// mission fence or the cancellation request, so nothing else is written.
+/// cancellation request, so nothing else is written. Only an exact cancel of
+/// the candidate's own attempt retires it; a mission cancel never does.
 fn retire_candidate_in_store(store: &AgentTaskLifecycleStore, run_id: &str) -> Result<bool> {
     Ok(store
         .mutate_record_locked_without_terminal_projection(run_id, |record| {
@@ -1577,49 +1604,68 @@ mod tests {
         });
     }
 
+    /// Cancelling a Cook mission (as `workflow cancel` does for each fanout
+    /// child) stops future work but keeps an existing candidate recoverable
+    /// and regate-admissible (#19523).
     #[test]
-    fn mission_cancel_retires_older_candidate_and_suppresses_attention() {
+    fn mission_cancel_preserves_candidate_and_keeps_regate_admissible() {
         homeboy_core::test_support::with_isolated_home(|_| {
             let store = test_lifecycle_store();
-            let cook = "retire-old-candidate";
+            let cook = "preserve-candidate";
             for (attempt, id, state) in [
                 (
                     1,
-                    "retire-old-attempt-1",
+                    "preserve-candidate-attempt-1",
                     RunExecutionState::CandidateRecoverable,
                 ),
-                (2, "retire-old-attempt-2", RunExecutionState::Failed),
+                (2, "preserve-candidate-attempt-2", RunExecutionState::Failed),
             ] {
                 submit_plan(&AgentTaskPlan::new(id, Vec::new()), Some(id)).unwrap();
                 record_cook_attempt_in_store(&store, cook, attempt, id).unwrap();
                 store
                     .mutate_record(id, |record| {
                         set_run_state(record, state);
+                        record.metadata["cook_id"] = json!(cook);
                         record.metadata["candidate_evidence"] = json!("preserved");
                         true
                     })
                     .unwrap();
             }
-            cancel_run_in_store(&store, cook, Some("shipped in https://example.test/pr/1"))
-                .unwrap();
-            let retired = store.read_record("retire-old-attempt-1").unwrap();
-            assert_eq!(retired.state(), RunExecutionState::Cancelled);
-            assert_eq!(retired.metadata["candidate_evidence"], "preserved");
-            // The fence lives once, on the Cook index; the attempt carries no copy.
-            assert!(retired.metadata.get("candidate_retirement").is_none());
-            let fence = cook_cancellation_fence(&store, &retired).expect("index fence");
-            assert_eq!(fence["reason"], "shipped in https://example.test/pr/1");
-            assert!(fence["cancelled_at"].is_string());
-            assert!(!claim_cook_terminal_notification_in_store(&store, cook, "test").unwrap());
+            cancel_run_in_store(&store, cook, Some("workflow Cook step cancelled")).unwrap();
+
+            let candidate = store.read_record("preserve-candidate-attempt-1").unwrap();
+            assert_eq!(candidate.state(), RunExecutionState::CandidateRecoverable);
+            assert_eq!(candidate.metadata["candidate_evidence"], "preserved");
+            let fence = cook_cancellation_fence(&store, &candidate).expect("index fence");
+            assert_eq!(fence["reason"], "workflow Cook step cancelled");
+            let state = CookRunState::of(&candidate).with_cook_index_fence(true);
+            assert!(state.recoverable && state.allows_regate());
             let projection =
-                crate::orchestration::project_record(&retired, None, Some(&fence)).unwrap();
-            assert_eq!(projection.recovery.unwrap().step, "none");
+                crate::orchestration::project_record(&candidate, None, Some(&fence)).unwrap();
             assert_eq!(
                 projection.state,
-                homeboy_control_plane_contract::ControlPlaneState::Cancelled
+                homeboy_control_plane_contract::ControlPlaneState::CandidateRecoverable
             );
-            let recovery = crate::agent_task_service::plan_cook_recovery(cook).unwrap();
-            assert!(recovery.step.is_none());
+            // The cancel result names each preserved candidate and its command.
+            assert_eq!(
+                preserved_cook_candidates_in_store(&store, cook),
+                vec![
+                    homeboy_control_plane_contract::ControlPlanePreservedCandidate {
+                        run_id: "preserve-candidate-attempt-1".into(),
+                        state: "candidate_recoverable".into(),
+                        recover_command:
+                            "homeboy agent-task recover preserve-candidate-attempt-1 --regate"
+                                .into(),
+                    }
+                ]
+            );
+            // Future work stays closed: no new attempt and no attention.
+            let failed = store.read_record("preserve-candidate-attempt-2").unwrap();
+            assert!(!CookRunState::of(&failed)
+                .with_cook_index_fence(true)
+                .allows(homeboy_control_plane_contract::ControlPlaneAction::Recover));
+            assert!(crate::agent_task_service::ensure_cook_attempt_admitted(&store, cook).is_err());
+            assert!(!claim_cook_terminal_notification_in_store(&store, cook, "test").unwrap());
         });
     }
 
