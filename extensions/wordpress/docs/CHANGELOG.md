@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [3.58.5] - 2026-11-30
+
+### Fixed
+- package frontend outputs written by npm prepare or left unchanged on rebuild
+
 ## [3.58.4] - 2026-11-30
 
 ### Fixed
