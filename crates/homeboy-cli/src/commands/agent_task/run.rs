@@ -148,16 +148,119 @@ pub(super) fn changed_component_lint_gate(
     let mut gates = vec![];
     for component in components.iter().filter(|c| component_declares_lint(c)) {
         let path = component_gate_cwd(component)?;
-        // A failed diff (for example a missing base ref) is infrastructure
-        // failure, never evidence that a component has no changes.
-        gates.push(format!(
-            "if git diff --quiet --no-renames {} -- {}; then :; else changed=$?; if [ \"$changed\" -gt 1 ]; then exit \"$changed\"; fi; {} || exit $?; fi",
-            quote_args(&[base.to_string()]),
-            quote_args(&[format!(":(literal){path}")]),
-            component_lint_gate(&component.id, &path, base),
+        gates.push(changed_path_guarded_gate(
+            base,
+            &path,
+            &component_lint_gate(&component.id, &path, base),
         ));
     }
     Ok(format!("( {} )", gates.join("; ")))
+}
+
+/// Run `gate` only when `path` changed since `base`. A failed diff (for
+/// example a missing base ref) is infrastructure failure, never evidence that
+/// a component has no changes.
+fn changed_path_guarded_gate(base: &str, path: &str, gate: &str) -> String {
+    format!(
+        "if git diff --quiet --no-renames {} -- {}; then :; else changed=$?; if [ \"$changed\" -gt 1 ]; then exit \"$changed\"; fi; {} || exit $?; fi",
+        quote_args(&[base.to_string()]),
+        quote_args(&[format!(":(literal){path}")]),
+        gate,
+    )
+}
+
+/// Add a changed-component test gate for multi-component checkouts (#19565).
+/// Per-component CI tests every component a change touches, so Cook runs
+/// `homeboy review test` for each sibling that declares test support and
+/// changed since the Cook base. Components an explicit caller gate already
+/// tests are not run twice; single-component checkouts, retained gate
+/// contracts, and `--no-component-test-gate` add nothing.
+pub(super) fn apply_component_test_gate(
+    args: &mut AgentTaskCookArgs,
+    retained_gate_contract: bool,
+    component: Option<&homeboy::core::component::Component>,
+) -> homeboy::core::Result<()> {
+    let Some(component) = component else {
+        return Ok(());
+    };
+    if retained_gate_contract || args.gates.no_component_test_gate {
+        return Ok(());
+    }
+    let siblings = lint_components_in_checkout(
+        component,
+        homeboy::core::component::inventory::registered_base()?,
+    );
+    apply_component_test_gate_for_siblings(args, &siblings)
+}
+
+pub(super) fn apply_component_test_gate_for_siblings(
+    args: &mut AgentTaskCookArgs,
+    siblings: &[homeboy::core::component::Component],
+) -> homeboy::core::Result<()> {
+    if siblings.len() < 2 || args.gates.no_component_test_gate {
+        return Ok(());
+    }
+    let uncovered: Vec<_> = siblings
+        .iter()
+        .filter(|sibling| {
+            !args
+                .gates
+                .verify
+                .iter()
+                .chain(&args.gates.private_verify)
+                .any(|program| gate_runs_component_test(program, &sibling.id))
+        })
+        .filter(|sibling| component_declares_test(sibling))
+        .cloned()
+        .collect();
+    if uncovered.is_empty() {
+        return Ok(());
+    }
+    // Promotion binds this token to the harvested candidate's recorded base SHA.
+    let gate = changed_component_test_gate(&uncovered, "__HOMEBOY_COOK_BASE_SHA__")?;
+    args.gates.push_controller_verify(gate);
+    Ok(())
+}
+
+/// Whether a caller gate already runs `review test <id>` (or `homeboy test <id>`).
+pub(super) fn gate_runs_component_test(program: &str, component_id: &str) -> bool {
+    let tokens: Vec<&str> = program
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))
+        .map(|token| token.trim_matches(|c| c == '\'' || c == '"'))
+        .filter(|token| !token.is_empty())
+        .collect();
+    tokens.windows(3).any(|window| {
+        matches!(window[0], "review" | "homeboy")
+            && window[1] == "test"
+            && window[2] == component_id
+    })
+}
+
+/// Changed-component test loop, resolved in the candidate workspace with the
+/// same diff guard as the lint loop. Paths are repository-relative.
+pub(super) fn changed_component_test_gate(
+    components: &[homeboy::core::component::Component],
+    base: &str,
+) -> homeboy::core::Result<String> {
+    let mut gates = vec![];
+    for component in components {
+        let path = component_gate_cwd(component)?;
+        gates.push(changed_path_guarded_gate(
+            base,
+            &path,
+            &component_test_gate(&component.id, &path),
+        ));
+    }
+    Ok(format!("( {} )", gates.join("; ")))
+}
+
+/// The canonical per-component test gate, mirroring the component's CI job.
+pub(super) fn component_test_gate(component_id: &str, component_cwd: &str) -> String {
+    format!(
+        "homeboy --placement local review test {} --path {}",
+        quote_args(&[component_id.to_string()]),
+        quote_args(&[component_cwd.to_string()])
+    )
 }
 
 pub(super) fn component_gate_cwd(
@@ -172,12 +275,28 @@ pub(super) fn component_gate_cwd(
 /// metadata is not treated as a declaration: the Cook stays admissible and the
 /// gate is simply not inferred.
 pub(super) fn component_declares_lint(component: &homeboy::core::component::Component) -> bool {
-    use homeboy_extension_contract::ExtensionCapability;
-    component.has_script(ExtensionCapability::Lint)
+    component_declares_capability(
+        component,
+        homeboy_extension_contract::ExtensionCapability::Lint,
+    )
+}
+
+/// Test support is declared the same way as lint support.
+pub(super) fn component_declares_test(component: &homeboy::core::component::Component) -> bool {
+    component_declares_capability(
+        component,
+        homeboy_extension_contract::ExtensionCapability::Test,
+    )
+}
+
+fn component_declares_capability(
+    component: &homeboy::core::component::Component,
+    capability: homeboy_extension_contract::ExtensionCapability,
+) -> bool {
+    component.has_script(capability)
         || matches!(
             homeboy_core::extension::resolve::resolve_execution_context_if_available(
-                component,
-                ExtensionCapability::Lint,
+                component, capability,
             ),
             Ok(Some(_))
         )
