@@ -2308,6 +2308,14 @@ fn run_promotion_gates_inner(
     // executable projection this report describes.
     let candidate_setup = Vec::new();
     let lab_placement = options.gates.gate_environment.lab_runner.is_some();
+    // A Lab gate hydrates its own workspace, so it materializes the immutable
+    // candidate commit rather than the destination. Its HEAD is then the
+    // candidate, and `--changed-since <base>` sees base..candidate instead of
+    // a rebased candidate staged on top of the old PR head.
+    let gate_root = candidate_checkout
+        .as_ref()
+        .filter(|_| lab_placement)
+        .map_or(worktree_path, |checkout| checkout.path.as_path());
     let mut setup_attempts = Vec::new();
     let mut run_setup = || {
         homeboy_engine_primitives::phase_timing::PhaseTimer::current()
@@ -2519,7 +2527,7 @@ fn run_promotion_gates_inner(
                 error,
             )
         } else {
-            run_declared_promotion_test(options, worktree_path, 1, plan)?
+            run_declared_promotion_test(options, gate_root, 1, plan)?
         };
         if setup_error.is_some() {
             gate.setup = destination_gate_setup.clone();
@@ -2558,7 +2566,7 @@ fn run_promotion_gates_inner(
             );
             run_promotion_gate(
                 options,
-                worktree_path,
+                gate_root,
                 index,
                 command,
                 visibility,
@@ -2574,7 +2582,7 @@ fn run_promotion_gates_inner(
         }
         gate.cwd = Some(crate::agent_task_gate::AgentTaskGateCwdEvidence {
             requested: worktree_path.display().to_string(),
-            effective: worktree_path.display().to_string(),
+            effective: gate_root.display().to_string(),
         });
         deterministic_gates.push(gate);
     }
@@ -2781,6 +2789,11 @@ mod lab_gate_binding_tests {
                 report.gate_results[0].summary
             );
             assert!(unavailable.candidate_checkout.is_some());
+            // The Lab materializes the candidate commit, so `--changed-since`
+            // diffs base..candidate rather than the old HEAD plus the index.
+            let cwd = unavailable.cwd.as_ref().unwrap();
+            assert_eq!(cwd.requested, repo.display().to_string());
+            assert_ne!(cwd.effective, cwd.requested);
             assert_eq!(
                 report.gate_results[0].status,
                 homeboy_core::gate::HomeboyGateStatus::Blocked
