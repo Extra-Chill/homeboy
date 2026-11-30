@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.510.0] - 2026-11-30
+
+### Added
+- lead Cook output with its run id
+
+### Fixed
+- name the failing test when a Cook gate is a nested homeboy review
+
 ## [0.509.4] - 2026-11-30
 
 ### Fixed
