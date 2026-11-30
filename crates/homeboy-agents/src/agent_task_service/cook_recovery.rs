@@ -820,7 +820,9 @@ pub trait CookRecoveryPerformer {
     /// Every regate executes fresh gate jobs; it never replays a recorded gate
     /// receipt (#18315).
     fn regate(&self, run_id: &str, inputs: &CookRegateInputs) -> Result<(Value, i32)> {
-        if super::cook_promotion::persisted_promotion_for_attempt(run_id)?
+        let persisted = super::cook_promotion::persisted_promotion_for_attempt(run_id)?;
+        if persisted
+            .as_ref()
             .is_some_and(|promotion| promotion.applied_with_passing_verdict())
         {
             // Replacement commands for an already-green candidate would only
@@ -843,14 +845,42 @@ pub trait CookRecoveryPerformer {
                 None,
             )
         })?;
-        let gates = inputs.apply(
-            serde_json::from_value(recipe.gate_policy)
-                .map_err(|error| Error::internal_json(error.to_string(), None))?,
-        );
-        // A failing or unavailable regate is persisted as the latest gate run
-        // and returned here, so the report names the fresh gates (#18315).
-        let report =
-            super::cook_promotion::regate_candidate_gates(run_id, gates, inputs.authorization())?;
+        // A committed candidate whose gate dispatch failed before promotion
+        // persisted has no applied promotion to replay: promote it again from
+        // its recorded candidate with its recorded gates (#19427). Operator
+        // replacement commands then run through the normal regate below, so
+        // their proof records the operator authorization and the candidate is
+        // never presented as having passed its declared gates.
+        let stranded = if persisted.is_none() {
+            let recorded_gates = CookRegateInputs {
+                gates: None,
+                ..inputs.clone()
+            };
+            Some(super::cook_promotion::regate_stranded_candidate(
+                run_id,
+                |gates| recorded_gates.apply(gates),
+            )?)
+        } else {
+            None
+        };
+        let report = match stranded {
+            Some(promoted) if inputs.gates.is_none() || promoted.applied_with_passing_verdict() => {
+                promoted
+            }
+            _ => {
+                let gates = inputs.apply(
+                    serde_json::from_value(recipe.gate_policy)
+                        .map_err(|error| Error::internal_json(error.to_string(), None))?,
+                );
+                // A failing or unavailable regate is persisted as the latest gate run
+                // and returned here, so the report names the fresh gates (#18315).
+                super::cook_promotion::regate_candidate_gates(
+                    run_id,
+                    gates,
+                    inputs.authorization(),
+                )?
+            }
+        };
         let mut value = serde_json::to_value(&report)
             .map_err(|error| Error::internal_json(error.to_string(), None))?;
         if !report.finalization_eligible() {
@@ -1121,36 +1151,47 @@ pub fn plan_cook_recovery_recorded(id: &str) -> Result<CookRecoveryPlan> {
 fn plan_cook_recovery_with_probe_policy(id: &str, live_probes: bool) -> Result<CookRecoveryPlan> {
     let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
     if let Ok(record) = store.read_record(id) {
-        if agent_task_lifecycle::cook_cancellation_fence(&store, &record).is_some() {
-            return Ok(CookRecoveryPlan {
-                cook_id: record.metadata["cook_id"]
-                    .as_str()
-                    .unwrap_or(id)
-                    .to_string(),
-                run_id: record.run_id,
-                status: "cancelled".into(),
-                step: CookRecoveryStep::none(
-                    "The Cook mission was fenced; its candidate is retired.",
-                ),
-            });
+        if agent_task_lifecycle::cook_cancellation_fence(&store, &record).is_some()
+            && !preserved_fenced_candidate(&record)
+        {
+            return Ok(fenced_cook_recovery_plan(
+                record.metadata["cook_id"].as_str().unwrap_or(id),
+                record.run_id,
+            ));
         }
         if let Some(plan) = unmaterialized_cook_recovery_plan(&record) {
             return Ok(plan);
         }
     }
     if let Ok(index) = store.read_cook_index(id) {
-        if index.cancellation_fence.is_some() {
-            return Ok(CookRecoveryPlan {
-                cook_id: id.to_string(),
-                run_id: index.latest_run_id.clone(),
-                status: "cancelled".into(),
-                step: CookRecoveryStep::none(
-                    "The Cook mission was fenced; its candidate is retired.",
-                ),
-            });
+        if index.cancellation_fence.is_some()
+            && !store
+                .read_record(&index.latest_run_id)
+                .is_ok_and(|record| preserved_fenced_candidate(&record))
+        {
+            return Ok(fenced_cook_recovery_plan(id, index.latest_run_id));
         }
     }
     plan_cook_recovery_for_cook(id, live_probes)
+}
+
+/// A fenced mission still reaches a candidate it already produced: the
+/// fenced run state's own `Recover` verdict decides.
+fn preserved_fenced_candidate(record: &agent_task_lifecycle::AgentTaskRunRecord) -> bool {
+    agent_task_lifecycle::CookRunState::of(record)
+        .with_cook_index_fence(true)
+        .allows(homeboy_control_plane_contract::ControlPlaneAction::Recover)
+}
+
+fn fenced_cook_recovery_plan(cook_id: &str, run_id: String) -> CookRecoveryPlan {
+    CookRecoveryPlan {
+        cook_id: cook_id.to_string(),
+        run_id,
+        status: "cancelled".into(),
+        step: CookRecoveryStep::none(
+            "The Cook mission was cancelled; it admits no new attempt and holds no recoverable candidate.",
+        ),
+    }
 }
 
 /// A Cook that failed before materializing (its admission failed) has no
@@ -1737,7 +1778,13 @@ fn recover_cook_once(
             }
         }
     }
-    if let Some(ci) = super::cook_ci::cook_ci_status(id)? {
+    // Pending feedback is a newer instruction than any CI verdict, so it goes
+    // to the planner below instead of ending recovery at the CI receipt.
+    let lifecycle = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
+    let ci_receipt = super::cook_ci::cook_ci_status(id)?.filter(|ci| {
+        !crate::agent_task_feedback::has_pending(&lifecycle, ci["cook_id"].as_str().unwrap_or(id))
+    });
+    if let Some(ci) = ci_receipt {
         if corrected_gates.is_some() {
             return Err(Error::validation_invalid_argument(
                 "verify",
@@ -1814,11 +1861,15 @@ fn recover_cook_once(
             .read_cook_index(&plan.cook_id)
             .is_ok_and(|index| index.cancellation_fence.is_some());
         // Regate is admitted exactly when the run state's legal actions name
-        // it, the same projection `status` reads (#17976).
+        // it, the same projection `status` reads (#17976). A cancelled mission
+        // whose latest attempt settled unowned defers to the candidate's own
+        // fenced verdict below: cancellation preserves earlier candidates.
         let regate_legal = match agent_task_lifecycle::exact_record(&plan.run_id) {
-            Ok(record) => agent_task_lifecycle::CookRunState::of(&record)
-                .with_cook_index_fence(index_fenced)
-                .allows_regate(),
+            Ok(record) => {
+                let state = agent_task_lifecycle::CookRunState::of(&record)
+                    .with_cook_index_fence(index_fenced);
+                state.allows_regate() || (index_fenced && state.terminal && !state.live_owner)
+            }
             Err(_) => !index_fenced,
         };
         if !regate_legal || plan.step == CookRecoveryStep::Reconcile {
@@ -1872,10 +1923,14 @@ fn recover_cook_once(
                 if id != recipe.cook_id && id != attempt.run_id {
                     return false;
                 }
-                super::cook_promotion::persisted_promotion_for_attempt(&attempt.run_id)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|promotion| promotion.candidate.is_some())
+                match super::cook_promotion::persisted_promotion_for_attempt(&attempt.run_id) {
+                    Ok(Some(promotion)) => promotion.candidate.is_some(),
+                    // A committed candidate whose gate dispatch failed before
+                    // promotion persisted is still re-gateable (#19427).
+                    Ok(None) => agent_task_lifecycle::exact_record(&attempt.run_id)
+                        .is_ok_and(|record| record.candidate.is_some()),
+                    Err(_) => false,
+                }
             })
             .ok_or_else(|| {
                 Error::validation_invalid_argument(

@@ -255,6 +255,21 @@ pub struct ControlPlaneCancelResult {
     pub poll_count: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observation_error: Option<String>,
+    /// Candidates the cancelled Cook mission kept. Cancellation stops future
+    /// work; it never retires a candidate that already exists. Additive
+    /// within v1: older results omit it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preserved_candidates: Vec<ControlPlanePreservedCandidate>,
+}
+
+/// A candidate a cancelled Cook mission preserved, with the command that
+/// reaches it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ControlPlanePreservedCandidate {
+    pub run_id: String,
+    pub state: String,
+    pub recover_command: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -628,11 +628,16 @@ fn cook_gate_supervision(
         }),
         is_cancelled: Arc::new({
             let gate_store = gate_store.clone();
-            move || {
+            let fenced = move || {
                 gate_store
                     .read_cook_index(&cook_id)
                     .is_ok_and(|index| index.cancellation_fence.is_some())
-            }
+            };
+            // A fence written while this gate runs cancels it. A fence that
+            // already closed the mission does not: regating a preserved
+            // candidate is the path that mission cancellation keeps open.
+            let fenced_at_start = fenced();
+            move || !fenced_at_start && fenced()
         }),
     }
 }
@@ -6254,6 +6259,14 @@ fn delivered_candidate_facts(
         .ok()
         .flatten()
     else {
+        // A committed candidate whose gates never dispatched has nothing to
+        // re-run on the provider side: re-gate it (#19427).
+        if stranded_gate_candidate(record) {
+            return DeliveredCandidateFacts {
+                regate_ready: true,
+                ..DeliveredCandidateFacts::default()
+            };
+        }
         return DeliveredCandidateFacts::default();
     };
     let applied_gate_failure = applied_candidate_needs_replacement_gates(&promotion);
@@ -6279,6 +6292,83 @@ fn delivered_candidate_facts(
         regate_ready,
         verified_unpublished,
     }
+}
+
+/// Whether `record` holds a committed provider candidate whose promotion was
+/// never persisted because Lab gate dispatch or transport failed before any
+/// gate judged it (#19427). Such an attempt is re-gated, not re-armed.
+pub(crate) fn stranded_gate_candidate(record: &agent_task_lifecycle::AgentTaskRunRecord) -> bool {
+    record.candidate.is_some()
+        && recorded_promotion_report(&record.metadata)
+            .ok()
+            .flatten()
+            .is_none()
+        && record
+            .metadata
+            .get("cook_controller_failure")
+            .is_some_and(gate_non_execution_diagnostic)
+}
+
+/// Whether a recorded controller failure is a gate that never executed.
+fn gate_non_execution_diagnostic(diagnostic: &Value) -> bool {
+    let text = diagnostic.to_string();
+    text.contains("Lab gate transport did not produce verified passing evidence")
+        || text.contains("runner.lab_transport_failure")
+        || text.contains("RunnerLabTransportFailure")
+}
+
+/// Re-gate a committed candidate that has no persisted promotion (#19427).
+///
+/// The provider's candidate is durable but the gate dispatch failed before
+/// promotion recorded it, so there is no applied promotion to replay. This
+/// runs the attempt's promotion again from its recorded candidate, with the
+/// recorded gates (or the operator's regate replacements), and persists the
+/// result. No provider work is dispatched.
+pub(crate) fn regate_stranded_candidate(
+    run_id: &str,
+    apply_inputs: impl FnOnce(
+        crate::agent_task_gate::VerifyGateOptions,
+    ) -> crate::agent_task_gate::VerifyGateOptions,
+) -> Result<AgentTaskPromotionReport> {
+    let lifecycle_store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
+    let record = lifecycle_store.read_record(run_id)?;
+    if record.candidate.is_none() {
+        return Err(Error::validation_invalid_argument(
+            "regate",
+            "attempt has neither a persisted promotion nor a committed candidate to re-gate",
+            Some(run_id.to_string()),
+            None,
+        ));
+    }
+    let recipe = super::cook_recipe::load_recipe_for_attempt(run_id)?.ok_or_else(|| {
+        Error::validation_invalid_argument(
+            "regate",
+            "candidate has no recipe",
+            Some(run_id.to_string()),
+            None,
+        )
+    })?;
+    let attempt = recipe
+        .attempts
+        .iter()
+        .find(|attempt| attempt.run_id == run_id)
+        .ok_or_else(|| {
+            Error::validation_invalid_argument(
+                "cook_recipe.attempts",
+                "regate attempt is not declared by the durable cook recipe",
+                Some(run_id.to_string()),
+                None,
+            )
+        })?;
+    let mut options = super::cook_recipe::reconstruct_options_without_dispatcher(&recipe)?;
+    options.identity.initial_run_id = run_id.to_string();
+    options.identity.initial_plan = attempt.plan.clone();
+    options.gates = apply_inputs(options.gates);
+    super::cook_gate_setup::promote_with_operation_claim_in_store(
+        &lifecycle_store,
+        &options,
+        run_id,
+    )
 }
 
 /// Whether the attempt's applied candidate still has no passing verdict: its
