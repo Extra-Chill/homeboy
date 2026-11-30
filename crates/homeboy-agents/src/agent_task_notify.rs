@@ -422,12 +422,19 @@ fn terminal_payload(
     if cancelled {
         payload = payload.with_fact("Stop reason", "cancelled by operator");
     } else if kind == NotifyEventKind::NeedsAttention {
+        // Without a recorded reason, name the phase the Cook was observed in
+        // rather than a generic fallback (#19370).
+        let observed = metadata
+            .state
+            .as_ref()
+            .map(|state| format!("Cook stopped at {}", state.phase.as_str()));
         payload = payload.with_fact(
             "Stop reason",
             terminal_work::stop_reason(
                 report
                     .stop_reason
                     .as_deref()
+                    .or(observed.as_deref())
                     .unwrap_or("Cook stopped before completion"),
             ),
         );

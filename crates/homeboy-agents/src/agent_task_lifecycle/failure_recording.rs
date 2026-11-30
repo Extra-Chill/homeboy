@@ -2692,6 +2692,12 @@ pub(crate) fn apply_aggregate_to_record(
                 && record.metadata.get("cook_controller_failure").is_some()
             {
                 RunExecutionState::Failed
+            } else if terminal_state == RunExecutionState::CandidateRecoverable
+                && super::cook_run_state::delivery_published(record)
+            {
+                // The aggregate's retained candidate was already published;
+                // re-projecting it never un-delivers the Cook (#19370).
+                RunExecutionState::Succeeded
             } else {
                 terminal_state
             },
