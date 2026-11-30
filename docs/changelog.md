@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.512.2] - 2026-11-30
+
+### Fixed
+- hand the continuation claim over before the red-CI hand-back
+- refuse to publish a Cook candidate while operator feedback is unconsumed
+- keep Cook blocker and compact action count consistent with live recovery
+- preserve structured validation_dependencies entries in checkout overlay
+
 ## [0.512.1] - 2026-11-30
 
 ### Fixed
