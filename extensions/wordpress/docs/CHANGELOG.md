@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [3.58.3] - 2026-11-30
+
+### Fixed
+- package nested frontend build outputs and fail on missing block assets
+
 ## [3.58.2] - 2026-11-29
 
 ### Changed
