@@ -64,7 +64,7 @@ homeboy/agent-command-policy/v1 document: {error}"
     if managed_worktree {
         policy.deny.push(AgentCommandRule::with_reason(
             "git stash*",
-            "Git's stash stack is repository-global and unsafe for parallel managed worktrees; preserve changes with an operation-owned patch artifact",
+            "Git's stash stack is repository-global and unsafe for parallel managed worktrees: sibling attempts push and pop each other's work. To run a command against the unmodified base use `homeboy git baseline -- <command>`; to set changes aside use `homeboy git patch preserve <id>` / `homeboy git patch restore <id>`",
         ));
     }
 

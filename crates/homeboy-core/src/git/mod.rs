@@ -19,6 +19,7 @@ pub use mention_safety::neutralize_mentions;
 mod github_pr_comments;
 mod pr_merge_when_green;
 pub use pr_merge_when_green::{pr_merge_when_green, MergeHold, MergeWhenGreenOutput};
+mod baseline_run;
 mod github_types;
 mod operation_output;
 mod operations;
@@ -41,6 +42,7 @@ mod transport;
 #[cfg(test)]
 mod operation_tests;
 
+pub use baseline_run::{run_against_base, BaselineRunOutput};
 pub use changes::{
     base_advance_warning, discard_worktree_changes, get_committed_files_changed_between, get_diff,
     get_dirty_files, get_files_changed_since, get_range_diff, get_uncommitted_changes,

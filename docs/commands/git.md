@@ -8,7 +8,7 @@ homeboy git <COMMAND>
 
 Git operations for Homeboy components, worktrees, portable checkouts, and GitHub issue / pull request workflows.
 
-Most commands emit Homeboy's structured JSON envelope when appropriate. See the [JSON output contract](../architecture/output-system.md). Git JSON output includes a top-level `variant` discriminator for the public wrapper shape: `single`, `bulk`, `issue`, `pr`, `pr_refresh`, `find`, `policy`, or `land`. Some subcommands also accept `--json` for bulk input.
+Most commands emit Homeboy's structured JSON envelope when appropriate. See the [JSON output contract](../architecture/output-system.md). Git JSON output includes a top-level `variant` discriminator for the public wrapper shape: `single`, `bulk`, `issue`, `pr`, `pr_refresh`, `find`, `policy`, `land`, `patch`, `baseline`, or `subtree`. Some subcommands also accept `--json` for bulk input.
 
 Follow-up: git has many subcommand-specific payload shapes inside those wrappers; the current public contract tags the wrapper variants, and per-subcommand golden fixtures can be added incrementally where consumers need stricter fixtures.
 
@@ -169,6 +169,27 @@ The preserve command captures staged, unstaged, and untracked binary changes,
 records exact durable evidence beneath that worktree's Git directory, and then
 cleans the checkout. Restore verifies the recorded bytes and operation identity
 before applying only that worktree's patch.
+
+### Run a command against the unmodified base
+
+Compare behaviour against the baseline without `git stash`. Every worktree of
+a repository shares one stash stack, so `git stash && <test>; git stash pop` in
+a parallel worktree can push and pop a sibling's work:
+
+```bash
+homeboy git baseline [--base <ref>] [--path <path>] -- <command> [args...]
+```
+
+Homeboy checks `--base` (default `HEAD`, the unmodified base of a Cook attempt
+worktree) out into a throwaway detached worktree, runs the command from the same
+repository-relative directory as `--path`, captures the tail of stdout and
+stderr into a `baseline` JSON variant, and removes the checkout. The caller's
+working tree, index, and the stash stack are never touched. The command's exit
+code is Homeboy's exit code. Submodules and installed dependencies are not
+hydrated in the throwaway checkout.
+
+Cook managed worktrees deny `git stash*`; the denial names `homeboy git baseline`
+and `homeboy git patch` as the replacements.
 
 On conflict, Homeboy returns a failed result with git's stderr. Resolve conflicts manually, then re-run with `--continue` or `--abort`.
 

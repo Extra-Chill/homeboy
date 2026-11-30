@@ -212,6 +212,29 @@ enum GitCommand {
         #[command(subcommand)]
         command: PatchCommand,
     },
+    /// Run a command against the unmodified base without touching this
+    /// worktree, its index, or the repository-global stash.
+    ///
+    /// Checks `--base` (default `HEAD`, the base of a Cook attempt worktree)
+    /// out into a throwaway detached worktree, runs the command from the same
+    /// relative directory, and removes the checkout afterwards. Use this
+    /// instead of `git stash && <cmd>; git stash pop`, which shares one stash
+    /// stack with every sibling worktree. Exits with the command's exit code.
+    ///
+    /// Example: `homeboy git baseline -- cargo test -p my-crate --lib filter`
+    Baseline {
+        /// Base revision to run against. Defaults to `HEAD`.
+        #[arg(long, value_name = "REF")]
+        base: Option<String>,
+
+        /// Worktree (or directory inside it) whose base is exercised.
+        #[arg(long, value_name = "PATH")]
+        path: Option<String>,
+
+        /// Command and arguments to run against the base.
+        #[arg(last = true, required = true, value_name = "COMMAND")]
+        command: Vec<String>,
+    },
     /// Pull remote changes
     Pull {
         /// JSON input spec for bulk operations.
@@ -615,6 +638,20 @@ pub fn run(args: GitArgs) -> CmdResult<GitCommandOutput> {
                 git::preserve_worktree_patch(&path, &operation_id)?
             };
             Ok((GitCommandOutput::Patch(evidence), 0))
+        }
+        GitCommand::Baseline {
+            base,
+            path,
+            command,
+        } => {
+            let path = path
+                .map(std::path::PathBuf::from)
+                .map(Ok)
+                .unwrap_or_else(std::env::current_dir)
+                .map_err(|error| homeboy::core::Error::internal_io(error.to_string(), None))?;
+            let output = git::run_against_base(&path, base.as_deref(), &command)?;
+            let exit_code = output.exit_code;
+            Ok((GitCommandOutput::Baseline(output), exit_code))
         }
         GitCommand::Issue(args) => issue::run_issue(args),
         GitCommand::Pr(args) => pr::run_pr(args),

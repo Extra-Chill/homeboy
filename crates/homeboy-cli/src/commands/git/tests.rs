@@ -154,3 +154,42 @@ fn rev(dir: &Path, reference: &str) -> String {
     assert!(output.status.success());
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
+
+#[test]
+fn baseline_cli_runs_trailing_command_against_base_and_reports_its_exit_code() {
+    let root = tempfile::tempdir().expect("repository");
+    git(root.path(), &["init", "-q", "-b", "main"]);
+    git(root.path(), &["config", "user.email", "test@example.com"]);
+    git(root.path(), &["config", "user.name", "Test"]);
+    std::fs::write(root.path().join("file"), "base").expect("file");
+    git(root.path(), &["add", "."]);
+    git(root.path(), &["commit", "-qm", "base"]);
+    std::fs::write(root.path().join("file"), "candidate").expect("edit");
+    let path = root.path().display().to_string();
+
+    let cli = TestCli::try_parse_from([
+        "git",
+        "baseline",
+        "--path",
+        &path,
+        "--",
+        "grep",
+        "-q",
+        "candidate",
+        "file",
+    ])
+    .expect("CLI parse");
+    let (output, exit_code) = run(GitArgs {
+        command: cli.command,
+    })
+    .expect("baseline run");
+    assert_ne!(exit_code, 0, "base does not contain the candidate edit");
+    let value = serde_json::to_value(&output).expect("serialize");
+    assert_eq!(value["variant"], "baseline");
+    assert_eq!(value["command"][0], "grep");
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("file")).expect("file"),
+        "candidate"
+    );
+    assert!(TestCli::try_parse_from(["git", "baseline"]).is_err());
+}
