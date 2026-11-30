@@ -4,6 +4,18 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.511.0] - 2026-11-30
+
+### Added
+- hand red Cook CI back to the agent and resolve CI without an operator
+- homeboy git baseline runs a command against the base without git stash
+- opt-in Cook self-review before publishing
+
+### Fixed
+- hand operator feedback to detached attempt dispatch
+- give Cook review feedback a fresh attempt budget and one admission rule
+- keep a handed-off Cook parent live and let recover finalize its child's candidate
+
 ## [0.510.0] - 2026-11-30
 
 ### Added
