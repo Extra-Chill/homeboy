@@ -643,16 +643,21 @@ pub(super) fn run_single(
     run_component_with_rig_context(args, passthrough_args, rig_context.as_ref(), None, None)
 }
 
-fn run_component_with_rig_context(
+pub(super) struct ResolvedBenchContext {
+    pub(super) effective_id: String,
+    pub(super) path_override: Option<String>,
+    pub(super) ctx: execution_context::ExecutionContext,
+}
+
+/// Resolve the bench execution context for one component, sending the
+/// invocation settings (preset values already merged with `--setting` /
+/// `--setting-json`) through the single execution-context settings path.
+pub(super) fn resolve_bench_execution_context(
     args: &BenchRunArgs,
-    passthrough_args: &[String],
-    rig_context: Option<&RigBenchContext>,
+    rig_spec: Option<&RigSpec>,
+    setting_args: &super::SettingArgs,
     component_override: Option<String>,
-    shared_state_override: Option<PathBuf>,
-) -> CmdResult<BenchCommandOutput> {
-    let rig_spec = rig_context.map(|context| context.spec());
-    let rig_id = rig_context.map(|context| context.id.clone());
-    let mut rig_snapshot = rig_context.map(|context| context.snapshot.clone());
+) -> homeboy::core::Result<ResolvedBenchContext> {
     let default_component_id = rig_spec.and_then(|spec| {
         spec.bench
             .as_ref()
@@ -672,32 +677,42 @@ fn run_component_with_rig_context(
         .clone()
         .or_else(|| rig_spec.and_then(|spec| rig_component_path(spec, &effective_id)));
 
-    let component_override = rig_spec
-        .as_ref()
-        .and_then(|spec| rig_component_for_bench(spec, &effective_id));
+    let component_override = rig_spec.and_then(|spec| rig_component_for_bench(spec, &effective_id));
 
-    let setting_args = rig_context.map_or(&args.setting_args, |context| &context.settings);
-    let mut resolve_options = ResolveOptions::with_capability(
+    let mut resolve_options = ResolveOptions::with_capability_and_json(
         &effective_id,
         path_override.clone(),
         ExtensionCapability::Bench,
-        Vec::new(),
+        setting_args.setting.clone(),
+        setting_args.setting_json.clone(),
     );
-    if args.preset.is_none() {
-        resolve_options.settings_overrides = setting_args.setting.clone();
-        resolve_options.settings_json_overrides = setting_args.setting_json.clone();
-    }
     resolve_options.extension_overrides =
         super::effective_extension_overrides(&args.extension_override.extensions, rig_spec);
 
-    let mut ctx = execution_context::resolve_with_component(&resolve_options, component_override)?;
-    if args.preset.is_some() {
-        // Normalize dotted overrides on top of component defaults before the
-        // bench runner projects the typed bench_env object to process env.
-        let mut settings = ctx.settings.into_iter().collect();
-        super::presets::apply_overrides(&mut settings, setting_args);
-        ctx.settings = settings.into_iter().collect();
-    }
+    let ctx = execution_context::resolve_with_component(&resolve_options, component_override)?;
+    Ok(ResolvedBenchContext {
+        effective_id,
+        path_override,
+        ctx,
+    })
+}
+
+fn run_component_with_rig_context(
+    args: &BenchRunArgs,
+    passthrough_args: &[String],
+    rig_context: Option<&RigBenchContext>,
+    component_override: Option<String>,
+    shared_state_override: Option<PathBuf>,
+) -> CmdResult<BenchCommandOutput> {
+    let rig_spec = rig_context.map(|context| context.spec());
+    let rig_id = rig_context.map(|context| context.id.clone());
+    let mut rig_snapshot = rig_context.map(|context| context.snapshot.clone());
+    let setting_args = rig_context.map_or(&args.setting_args, |context| &context.settings);
+    let ResolvedBenchContext {
+        effective_id,
+        path_override,
+        ctx,
+    } = resolve_bench_execution_context(args, rig_spec, setting_args, component_override)?;
     super::warn_unknown_setting_keys(
         &ctx,
         setting_args,
@@ -745,11 +760,10 @@ fn run_component_with_rig_context(
     let selected_scenarios = selected_scenario_ids(args, rig_spec)?;
 
     if let Some(spec) = rig_spec {
+        // Keep the flat invocation keys available to rig pipeline
+        // interpolation, matching bench_prepare.
         let mut check_settings = ctx.resolved_settings().string_overrides();
-        if args.preset.is_some() {
-            // Keep the flat invocation keys available to rig pipeline interpolation.
-            check_settings.extend(bench_prepare_settings(setting_args));
-        }
+        check_settings.extend(bench_prepare_settings(setting_args));
         run_rig_workload_preflight(
             spec,
             ctx.extension_id.as_deref(),

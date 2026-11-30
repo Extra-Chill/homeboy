@@ -167,28 +167,95 @@ NODE
         return 0
     fi
 
-    local name source_path package_dir package_manager build_b64
+    # Build and pack every override first, then install all tarballs in ONE
+    # npm invocation. npm reifies the lockfile's ideal tree on every install,
+    # so installing overrides one at a time reverts each earlier override back
+    # to its lockfile `file:` link (homeboy#19629).
+    local stage
+    stage="$(mktemp -d "${TMPDIR:-/tmp}/homeboy-lwd.XXXXXX")"
+    local names=() tarballs=() sha256s=() evidence=()
+    local name source_path package_dir package_manager build_b64 index=0 dest tarball
     while IFS=$'\t' read -r name source_path package_dir package_manager build_b64; do
         [ -n "$name" ] || continue
-        if ! _homeboy_local_workspace_dep_one \
-            "$consumer_abs" "$name" "$source_path" "$package_dir" "$package_manager" "$build_b64"; then
+        index=$((index + 1))
+        dest="${stage}/${index}"
+        mkdir -p "$dest"
+        if ! _homeboy_local_workspace_dep_pack_one \
+            "$consumer_abs" "$name" "$source_path" "$package_dir" "$package_manager" "$build_b64" "$dest"; then
+            rm -rf "$stage"
             return 1
         fi
+        tarball="$(find "$dest" -maxdepth 1 -name '*.tgz' -type f 2>/dev/null | head -1)"
+        names+=("$name")
+        tarballs+=("$tarball")
+        sha256s+=("$(_homeboy_local_workspace_dep_sha256 < "$tarball")")
+        evidence+=("$(printf '"source":"%s","pack_dir":"%s","tarball":"%s"' \
+            "$_homeboy_lwd_source_abs" "$_homeboy_lwd_pack_abs" "$(basename "$tarball")")")
     done <<EOF
 $records
 EOF
 
+    if [ "${#names[@]}" -eq 0 ]; then
+        rm -rf "$stage"
+        return 0
+    fi
+
+    # Skip only when every override is already installed. A link back to the
+    # source has an identical package.json, so the installed path must also be
+    # a real directory.
+    local marker_dir="${consumer_abs}/node_modules/.homeboy-local-workspace-deps"
+    local i installed=1 installed_path
+    for i in "${!names[@]}"; do
+        installed_path="${consumer_abs}/node_modules/${names[$i]}"
+        if [ ! -d "$installed_path" ] || [ -L "$installed_path" ] \
+            || [ "$(cat "${marker_dir}/$(printf '%s' "${names[$i]}" | _homeboy_local_workspace_dep_sha256)" 2>/dev/null)" != "${sha256s[$i]}" ] \
+            || [ "$(tar -xOzf "${tarballs[$i]}" package/package.json | _homeboy_local_workspace_dep_sha256)" \
+                != "$(_homeboy_local_workspace_dep_sha256 < "${installed_path}/package.json" 2>/dev/null)" ]; then
+            installed=""
+            break
+        fi
+    done
+
+    if [ -n "$installed" ]; then
+        echo "[local-workspace-deps] consumer already has these tarballs installed: ${names[*]}"
+    else
+        # Install the built tarballs into the consumer as real packages. Peer deps
+        # (React, etc.) dedupe against the consumer's already-installed copy, which
+        # is the whole point — a live symlink would not dedupe.
+        local install_flags="--no-save ${HOMEBOY_LOCAL_WORKSPACE_DEP_NPM_FLAGS:---no-audit --no-fund}"
+        echo "[local-workspace-deps] installing built tarball into consumer for ${names[*]} (npm install $install_flags)"
+        if ! ( cd "$consumer_abs" && npm install "${tarballs[@]}" $install_flags ); then
+            echo "[local-workspace-deps] consumer install of built tarballs failed: ${names[*]}" >&2
+            rm -rf "$stage"
+            return 1
+        fi
+        mkdir -p "$marker_dir" || { rm -rf "$stage"; return 1; }
+        for i in "${!names[@]}"; do
+            printf '%s' "${sha256s[$i]}" > "${marker_dir}/$(printf '%s' "${names[$i]}" | _homeboy_local_workspace_dep_sha256)"
+        done
+    fi
+
+    # Structured evidence lines (mirror the package_artifacts manifest style).
+    for i in "${!names[@]}"; do
+        printf '{"type":"nodejs.local_workspace_dependency","name":"%s",%s,"sha256":"%s"}\n' \
+            "${names[$i]}" "${evidence[$i]}" "${sha256s[$i]}"
+    done
+
+    rm -rf "$stage"
     return 0
 }
 
-# Build + pack + install a single declared override. Internal helper.
-_homeboy_local_workspace_dep_one() {
+# Build + pack a single declared override into pack_dest; the caller installs
+# every packed tarball at once. Sets _homeboy_lwd_source_abs and
+# _homeboy_lwd_pack_abs for the evidence line. Internal helper.
+_homeboy_local_workspace_dep_pack_one() {
     local consumer_abs="$1"
     local name="$2"
     local source_path="$3"
     local package_dir="$4"
     local package_manager="$5"
     local build_b64="$6"
+    local pack_dest="$7"
 
     echo "[local-workspace-deps] Resolving '$name' from '$source_path'"
 
@@ -247,8 +314,7 @@ _homeboy_local_workspace_dep_one() {
 
     # A clean repository at one commit builds the same tarball every time, so
     # every consumer and pass at that commit reuses the first build.
-    local pack_dest cached="" cache_dir=""
-    pack_dest="$(mktemp -d "${TMPDIR:-/tmp}/homeboy-lwd.XXXXXX")"
+    local cached="" cache_dir=""
     if cache_dir="$(_homeboy_local_workspace_dep_cache_dir "$source_abs")"; then
         cached="${cache_dir}/$(printf '%s\n' "$name" "$pack_abs" "$pm" "$build_cmd" "$(node --version)" | _homeboy_local_workspace_dep_sha256)"
     fi
@@ -263,13 +329,11 @@ _homeboy_local_workspace_dep_one() {
     local lock_handle="" pack_lock_handle=""
     if ! homeboy_local_workspace_lock_acquire "$source_abs" lock_handle; then
         echo "[local-workspace-deps] '$name': could not acquire the build lock for $source_abs" >&2
-        rm -rf "$pack_dest"
         return 1
     fi
     if [ "$pack_abs" != "$source_abs" ] && ! homeboy_local_workspace_lock_acquire "$pack_abs" pack_lock_handle; then
         echo "[local-workspace-deps] '$name': could not acquire the build lock for $pack_abs" >&2
         homeboy_local_workspace_lock_release lock_handle
-        rm -rf "$pack_dest"
         return 1
     fi
     if [ -n "$cached" ] && [ -d "$cached" ]; then
@@ -278,7 +342,6 @@ _homeboy_local_workspace_dep_one() {
     elif ! _homeboy_local_workspace_dep_build_and_pack \
         "$name" "$source_abs" "$pack_abs" "$pm" "$build_cmd" "$pack_dest"; then
         homeboy_local_workspace_lock_release pack_lock_handle; homeboy_local_workspace_lock_release lock_handle
-        rm -rf "$pack_dest"
         return 1
     fi
 
@@ -287,7 +350,6 @@ _homeboy_local_workspace_dep_one() {
     if [ -z "$tarball" ] || [ ! -f "$tarball" ]; then
         echo "[local-workspace-deps] '$name': no tarball produced in $pack_dest" >&2
         homeboy_local_workspace_lock_release pack_lock_handle; homeboy_local_workspace_lock_release lock_handle
-        rm -rf "$pack_dest"
         return 1
     fi
     if [ -n "$cached" ] && [ ! -d "$cached" ]; then
@@ -296,33 +358,8 @@ _homeboy_local_workspace_dep_one() {
     fi
     homeboy_local_workspace_lock_release pack_lock_handle; homeboy_local_workspace_lock_release lock_handle
 
-    local sha256
-    sha256="$(_homeboy_local_workspace_dep_sha256 < "$tarball")"
-    local marker
-    marker="${consumer_abs}/node_modules/.homeboy-local-workspace-deps/$(printf '%s' "$name" | _homeboy_local_workspace_dep_sha256)"
-    if [ "$(cat "$marker" 2>/dev/null)" = "$sha256" ] \
-        && [ "$(tar -xOzf "$tarball" package/package.json | _homeboy_local_workspace_dep_sha256)" \
-            = "$(_homeboy_local_workspace_dep_sha256 < "${consumer_abs}/node_modules/${name}/package.json" 2>/dev/null)" ]; then
-        echo "[local-workspace-deps] '$name': consumer already has this tarball installed"
-    else
-        # Install the built tarball into the consumer as a real package. Peer deps
-        # (React, etc.) dedupe against the consumer's already-installed copy, which
-        # is the whole point — a live symlink would not dedupe.
-        local install_flags="--no-save ${HOMEBOY_LOCAL_WORKSPACE_DEP_NPM_FLAGS:---no-audit --no-fund}"
-        echo "[local-workspace-deps] '$name': installing built tarball into consumer (npm install $install_flags)"
-        if ! ( cd "$consumer_abs" && npm install "$tarball" $install_flags ); then
-            echo "[local-workspace-deps] '$name': consumer install of built tarball failed" >&2
-            rm -rf "$pack_dest"
-            return 1
-        fi
-        mkdir -p "$(dirname "$marker")" && printf '%s' "$sha256" > "$marker"
-    fi
-
-    # Structured evidence line (mirrors the package_artifacts manifest style).
-    printf '{"type":"nodejs.local_workspace_dependency","name":"%s","source":"%s","pack_dir":"%s","tarball":"%s","sha256":"%s"}\n' \
-        "$name" "$source_abs" "$pack_abs" "$(basename "$tarball")" "$sha256"
-
-    rm -rf "$pack_dest"
+    _homeboy_lwd_source_abs="$source_abs"
+    _homeboy_lwd_pack_abs="$pack_abs"
     return 0
 }
 

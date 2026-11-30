@@ -1606,8 +1606,14 @@ homeboy agent-task cancel "$run_id" --reason "not selected by controller"
 
 For a Cook, `cancel <attempt-run-id>` cancels only that attempt and reports
 `attempt cancelled; mission continues`. Earlier candidates remain available to
-`status` and `recover`. Use `cancel <cook-id>` to fence the whole
-mission and retire all retained candidates; its output reports `mission fenced`.
+`status` and `recover`. Use `cancel <cook-id>` (which `homeboy workflow
+cancel` does for each Cook step) to fence the whole mission: queued and
+in-flight attempts are cancelled and no new attempt, retry or follow-up is
+admitted, but candidates that already exist keep their state
+(`candidate_recoverable` or verified) and stay reachable through
+`homeboy agent-task recover <run-id> --regate` and publication. Its output
+reports `mission fenced`, and `preserved_candidates` lists each kept candidate
+with its recover command.
 
 `cancel` marks queued runs and stale-running records as `cancelled` in the
 durable lifecycle store. It refuses to claim live provider cancellation for an
