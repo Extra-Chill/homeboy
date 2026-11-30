@@ -437,7 +437,7 @@ fn run_dispatch_plan(
     };
     Ok(AgentTaskRunResult {
         value: dispatch_report(
-            record,
+            *record,
             outcome.aggregate,
             outcome.acknowledgement.queued,
             backend_selection,

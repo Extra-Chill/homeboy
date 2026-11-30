@@ -3182,6 +3182,13 @@ pub(super) fn run_pi_readiness_probe(
     env: &[(String, String)],
     timeout: Duration,
 ) -> Result<String, PiReadinessProbeError> {
+    // An exhausted budget never starts a probe: whether a fast child could
+    // finish before the first poll must not decide readiness.
+    if timeout.is_zero() {
+        return Err(PiReadinessProbeError::Interrupted(
+            "Pi readiness probe timed out".into(),
+        ));
+    }
     let started = Instant::now();
     let mut command = Command::new(program);
     command.arg(flag).env_clear().envs(env.iter().cloned());

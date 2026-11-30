@@ -376,10 +376,22 @@ fn declared_playwright_browsers_resolves_nodejs_extension_mapping() {
     assert_eq!(report.exit_code, 0, "{report:?}");
 }
 
+/// A worktree whose `tmp/` scratch fits the Unix socket path budget on every
+/// host, so the gate keeps its HOME under the worktree where the test reads
+/// the copied extensions. A long host `TMPDIR` (macOS, or an in-tree test
+/// root) would otherwise route the gate to a private scratch it deletes.
+fn socket_budget_worktree() -> tempfile::TempDir {
+    #[cfg(unix)]
+    let worktree = tempfile::tempdir_in("/tmp");
+    #[cfg(not(unix))]
+    let worktree = tempfile::tempdir();
+    worktree.expect("worktree")
+}
+
 #[test]
 fn isolated_gate_discovers_only_selected_extension_copies_with_replayable_provenance() {
     let _guard = env_mutex();
-    let worktree = tempfile::tempdir().expect("worktree");
+    let worktree = socket_budget_worktree();
     let ambient = tempfile::tempdir().expect("ambient home");
     let extensions = ambient.path().join(".config/homeboy/extensions");
     let selected = extensions.join("selected-fixture");
@@ -495,7 +507,7 @@ fn isolated_gate_discovers_only_selected_extension_copies_with_replayable_proven
 #[test]
 fn isolated_gate_resolves_a_symlinked_extension_root_with_source_provenance() {
     let _guard = env_mutex();
-    let worktree = tempfile::tempdir().expect("worktree");
+    let worktree = socket_budget_worktree();
     let source_root = tempfile::tempdir().expect("extension source root");
     let source = source_root.path().join("selected-fixture");
     let linked_root = tempfile::tempdir().expect("linked extension root");

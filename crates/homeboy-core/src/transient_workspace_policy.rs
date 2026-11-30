@@ -14,20 +14,22 @@ impl Default for TransientWorkspacePolicy {
 }
 
 impl TransientWorkspacePolicy {
+    /// The configured policy. `HOMEBOY_TRANSIENT_WORKSPACE_MARKERS`, when it
+    /// names any marker, is the complete marker set; otherwise the defaults
+    /// apply.
     pub(crate) fn current() -> Self {
-        let mut policy = Self::default();
-        if let Ok(raw) = std::env::var("HOMEBOY_TRANSIENT_WORKSPACE_MARKERS") {
-            for marker in raw
-                .split(',')
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-            {
-                if !policy.markers.iter().any(|existing| existing == marker) {
-                    policy.markers.push(marker.to_string());
-                }
-            }
+        let markers: Vec<String> = std::env::var("HOMEBOY_TRANSIENT_WORKSPACE_MARKERS")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .collect();
+        if markers.is_empty() {
+            Self::default()
+        } else {
+            Self { markers }
         }
-        policy
     }
 
     pub(crate) fn is_transient_path(&self, path: &Path) -> bool {

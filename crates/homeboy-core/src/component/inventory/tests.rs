@@ -60,9 +60,9 @@ fn with_home_override(new_home: &std::path::Path) -> HomeGuard {
     for name in crate::paths::HOMEBOY_ROOT_ENV_VARS {
         unsafe { std::env::remove_var(name) };
     }
-    // macOS tempdirs live under a path segment named `T`, which the production
-    // transient policy intentionally treats as temporary. Pin test fixtures to a
-    // private marker so stable checkouts under TempDir remain stable.
+    // macOS tempdirs live under `T` and checkouts may live under `/tmp`, both
+    // default transient markers. Replace the marker set with a private marker
+    // so fixture checkouts are stable wherever the fixture root lives.
     unsafe {
         std::env::set_var(
             "HOMEBOY_TRANSIENT_WORKSPACE_MARKERS",

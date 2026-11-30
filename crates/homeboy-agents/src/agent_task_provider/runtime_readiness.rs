@@ -1146,9 +1146,13 @@ mod tests {
         let root = tempfile::tempdir().expect("tempdir");
         let release = root.path().join("release");
         let probes = root.path().join("probes");
-        let (_fake, provider, mut config, _) = pi_fixture(
+        let (_fake, mut provider, mut config, _) = pi_fixture(
             "printf '%s\\n' \"$KEY\" >> \"$PROBES\"; n=0; while [ ! -f \"$RELEASE\" ] && [ $n -lt 12000 ]; do sleep 0.01; n=$((n+1)); done; printf 'test model\\n'",
         );
+        // Held probes wait for the release, and the remaining 60 then run four
+        // at a time. Give each probe the longest admitted budget so a loaded
+        // host finishing that queue late cannot turn a probe into a timeout.
+        provider.pi_readiness.timeout_ms = 120_000;
         config["runtime_env"] = json!({"RELEASE": release, "PROBES": probes});
         let cache = test_cache();
         std::thread::scope(|scope| {
@@ -1165,7 +1169,9 @@ mod tests {
                     );
                 });
             }
-            let deadline = Instant::now() + Duration::from_secs(10);
+            // A diagnostic bound only: registering 65 entries takes well under
+            // a second, so this never races a loaded host.
+            let deadline = Instant::now() + Duration::from_secs(60);
             loop {
                 let entries = cache
                     .shared

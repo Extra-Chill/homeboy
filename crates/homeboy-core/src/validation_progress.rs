@@ -448,7 +448,8 @@ mod tests {
 
     #[test]
     fn command_artifacts_retain_a_bounded_tail() {
-        let run_dir = RunDir::create().expect("run dir");
+        let dir = tempfile::tempdir().expect("test directory");
+        let run_dir = RunDir::from_existing(dir.path().to_path_buf()).expect("run dir");
         let marker = "failing::test_name";
         let contents = format!("{}\n{marker}", "x".repeat(COMMAND_ARTIFACT_MAX_BYTES));
 
@@ -461,12 +462,12 @@ mod tests {
         assert!(persisted.contains(marker));
         assert!(persisted.starts_with("[homeboy: retained final"));
         assert!(persisted.len() <= COMMAND_ARTIFACT_MAX_BYTES + 128);
-        run_dir.cleanup();
     }
 
     #[test]
     fn command_artifacts_redact_secret_values_before_persistence() {
-        let run_dir = RunDir::create().expect("run dir");
+        let dir = tempfile::tempdir().expect("test directory");
+        let run_dir = RunDir::from_existing(dir.path().to_path_buf()).expect("run dir");
         let secrets = "TOKEN=top-secret\nAuthorization: Bearer bearer-secret\nconnecting to postgres://app:database-secret@db.example.test/app";
 
         let artifact = write_command_artifact(&run_dir, 0, "stderr", secrets)
@@ -484,6 +485,5 @@ mod tests {
         assert!(persisted.contains("TOKEN=[REDACTED]"));
         assert!(persisted.contains("Bearer [REDACTED]"));
         assert!(persisted.contains("postgres://[REDACTED]@db.example.test/app"));
-        run_dir.cleanup();
     }
 }
