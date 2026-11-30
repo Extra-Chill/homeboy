@@ -2462,7 +2462,6 @@ mod tests {
             component_id: "fixture".to_string(),
             path_override: Some(temp.path().to_string_lossy().to_string()),
             dry_run: true,
-            bump_override: Some("patch".to_string()),
             ..Default::default()
         })
         .expect("dry-run already-at-head should return a skipped result");
@@ -2561,7 +2560,6 @@ mod tests {
         let (result, exit_code) = run_command(ReleaseCommandInput {
             component_id: "fixture".to_string(),
             path_override: Some(temp.path().to_string_lossy().to_string()),
-            bump_override: Some("patch".to_string()),
             ..Default::default()
         })
         .expect("apply path should return a failed preflight run, not bypass strictness");

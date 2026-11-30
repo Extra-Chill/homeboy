@@ -513,6 +513,8 @@ When Homeboy classifies the commit range as having no releasable commits (e.g. d
 
 A skipped release is **not** reported as success: the process exits with code `5` and the JSON envelope reports `success: false`, even though `data` still carries the full result payload. This lets operators and CI distinguish a no-op release from a real one. To force a release when the skip is intentional, re-run with `--bump` (the hint echoes the exact command, including flags like `--skip-checks`).
 
+An explicit `--bump` always plans a new release, even when HEAD is already the component's tagged release commit or no commits touch the component since its last tag. Use it to rebuild artifacts after a tooling fix. With no commits, the changelog gets the entry `Rebuilt with homeboy <version>; no source changes`. To repair the publish steps of the existing tag instead, use `--head`.
+
 ### CI-owned releases
 
 A component whose CI cuts its releases (the reusable homeboy-action release workflow, `Extra-Chill/homeboy-action/.github/workflows/release.yml`) declares it in `homeboy.json`:
