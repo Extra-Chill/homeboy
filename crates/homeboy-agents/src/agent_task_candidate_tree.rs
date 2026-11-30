@@ -71,10 +71,19 @@ pub(crate) fn current_workspace_candidate(
     })
 }
 
+/// The tree `git add --all` would commit in `root`, built in a private index
+/// so the checkout's own index is untouched. It starts from that index, not
+/// HEAD: a staged file the checkout tracks stays in the tree even when a local
+/// exclude (such as `info/exclude`) names it, as it does for Git itself.
 pub(crate) fn workspace_tree(root: &Path) -> Result<String> {
     let index = homeboy_core::git::private_index(root)?;
     let index_path = index.path().display().to_string();
-    git_with_index(root, &["read-tree", "HEAD"], &index_path)?;
+    let own_index = root.join(git(root, &["rev-parse", "--git-path", "index"])?);
+    if own_index.is_file() {
+        std::fs::copy(&own_index, index.path()).map_err(|error| invalid(&error.to_string()))?;
+    } else {
+        git_with_index(root, &["read-tree", "HEAD"], &index_path)?;
+    }
     git_with_index(root, &["add", "--all"], &index_path)?;
     git_with_index(root, &["write-tree"], &index_path)
 }
@@ -162,6 +171,23 @@ mod tests {
         );
         std::fs::write(temp.path().join("unrelated.txt"), "drift\n").unwrap();
         assert!(validate_gate_feedback_candidate_baseline(temp.path(), &baseline).is_err());
+    }
+
+    #[test]
+    fn workspace_tree_keeps_a_staged_file_a_local_exclude_names() {
+        // A candidate staged on an older HEAD tracks a file the checkout's
+        // `info/exclude` lists; the tree is still the candidate's tree.
+        let (temp, _) = candidate_repo();
+        let root = temp.path();
+        let exclude = root.join(git(root, &["rev-parse", "--git-path", "info/exclude"]).unwrap());
+        std::fs::write(exclude, "AGENTS.md\n").unwrap();
+        std::fs::write(root.join("AGENTS.md"), "context\n").unwrap();
+        git(root, &["add", "--force", "AGENTS.md"]).unwrap();
+
+        assert_eq!(
+            workspace_tree(root).unwrap(),
+            git(root, &["write-tree"]).unwrap()
+        );
     }
 
     #[test]
