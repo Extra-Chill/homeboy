@@ -64,6 +64,7 @@ mod cook_promotion;
 mod cook_recipe;
 /// Repro gates that must fail on the Cook base and pass on the candidate.
 mod cook_repro;
+mod cook_self_review;
 pub use cook_repro::{CookReproBaseEvidence, CookReproBaseResult};
 /// The one Cook recovery decision and its `agent-task recover` executor.
 mod cook_recovery;

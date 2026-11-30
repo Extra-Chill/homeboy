@@ -149,6 +149,10 @@ pub struct AgentTaskReviewDossier {
     /// Orchestrator-owned plain-text tails of failed deterministic gates.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed_gate_output: Vec<(String, String)>,
+    /// Opt-in Cook self-review of the published candidate (#19588): reviewer,
+    /// verdict, candidate SHA and findings, open ones included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_review: Option<crate::agent_task_self_review::AgentTaskSelfReview>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changed_public_contracts: Vec<AgentTaskPublicContract>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1247,6 +1251,9 @@ pub fn render_review_dossier(
             bullets(&files)
         ));
     }
+    if let Some(review) = dossier.self_review.as_ref() {
+        blocks.push(render_self_review(review));
+    }
     if !dossier.delivery.is_empty() {
         blocks.push(format!(
             "## Delivery\n{}",
@@ -1271,6 +1278,39 @@ pub fn render_review_dossier(
         blocks.push(render_source_relationships(&dossier.source_relationships));
     }
     blocks.join("\n\n") + "\n"
+}
+
+/// The self-review block: reviewer, candidate, verdict, then findings.
+fn render_self_review(review: &crate::agent_task_self_review::AgentTaskSelfReview) -> String {
+    let label = |value: serde_json::Result<serde_json::Value>| {
+        value
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_string))
+            .unwrap_or_default()
+    };
+    let mut lines = vec![format!(
+        "Reviewer `{}` on candidate `{}`: {} ({}).",
+        code(&review.reviewer),
+        code(&review.candidate_sha),
+        label(serde_json::to_value(review.verdict)),
+        label(serde_json::to_value(review.execution)),
+    )];
+    if let Some(reason) = review
+        .reason
+        .as_deref()
+        .filter(|reason| !reason.trim().is_empty())
+    {
+        lines.push(prose(reason.trim()));
+    }
+    let findings = review
+        .finding_lines()
+        .iter()
+        .map(|line| prose(line))
+        .collect::<Vec<_>>();
+    if !findings.is_empty() {
+        lines.push(bullets(&findings));
+    }
+    format!("## Self-review\n{}", lines.join("\n"))
 }
 
 fn render_manual_test_steps(dossier: &AgentTaskReviewDossier) -> Option<String> {
@@ -2685,6 +2725,7 @@ mod tests {
             }],
             overrides: Vec::new(),
             out_of_scope_changes: Vec::new(),
+            self_review: None,
             repro: None,
             delivery: Vec::new(),
             completion: None,
@@ -4152,5 +4193,26 @@ mod tests {
             assert_eq!(error.code.as_str(), "component.not_found");
             assert_eq!(error.details["id"], "unknown-component");
         });
+    }
+
+    #[test]
+    fn self_review_block_renders_verdict_and_open_findings() {
+        let review: crate::agent_task_self_review::AgentTaskSelfReview =
+            serde_json::from_value(serde_json::json!({
+                "reviewer": "fixture-reviewer/review",
+                "candidate_sha": "abc123",
+                "execution": "completed",
+                "verdict": "block",
+                "findings": [{"tool": "fixture", "severity": "error",
+                    "message": "Validate the caller", "file": "src/lib.rs", "line": 4}],
+            }))
+            .expect("self-review evidence");
+        let rendered = render_self_review(&review);
+        assert!(rendered.starts_with("## Self-review\n"), "{rendered}");
+        assert!(rendered.contains("block (completed)"), "{rendered}");
+        assert!(
+            rendered.contains("src/lib.rs:4 [error] Validate the caller"),
+            "{rendered}"
+        );
     }
 }

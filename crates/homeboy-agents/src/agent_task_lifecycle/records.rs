@@ -310,6 +310,9 @@ pub struct AgentTaskRunRecord {
     pub workspace_claim: Option<WorkspaceClaim>,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub metadata: Value,
+    /// Opt-in self-review evidence for this run's candidate (#19588).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_review: Option<crate::agent_task_self_review::AgentTaskSelfReview>,
     /// The latest Homeboy-harvested candidate commit of this run (#16303).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate: Option<crate::agent_task::AgentTaskCandidate>,
@@ -756,6 +759,7 @@ impl AgentTaskRunRecord {
             workspace_owner_lease: None,
             workspace_claim: None,
             metadata: Value::Null,
+            self_review: None,
             candidate: None,
             read_base: RecordReadBase::default(),
         }

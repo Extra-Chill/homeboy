@@ -2667,7 +2667,7 @@ pub(crate) fn finalize_or_load_cook_pr_with_backend<B: AgentTaskPrFinalizationBa
 /// The reviewer-visible gap that requires draft publication.
 /// Automatic finalization and `recover --preflight` read this one decision,
 /// so preflight never refuses a candidate `recover` publishes as a draft.
-fn draft_publication_gap(
+pub(super) fn draft_publication_gap(
     lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
     run_id: &str,
     promotion: &AgentTaskPromotionReport,
@@ -2705,6 +2705,15 @@ fn draft_publication_gap(
             None,
         ));
     }
+    // A blocking self-review still open when the attempt budget ran out
+    // publishes as a draft with its findings (#19588).
+    if let Some(review) = blocking_self_review(lifecycle_store, run_id, promotion) {
+        return Ok(Some(format!(
+            "Self-review by {} left {} blocking finding(s) open after the attempt budget",
+            review.reviewer,
+            review.findings.len()
+        )));
+    }
     let review_failure = if unverified || supplied_form {
         None
     } else {
@@ -2736,6 +2745,31 @@ fn draft_publication_gap(
             )
         })
     })
+}
+
+/// The run's self-review of exactly this promotion's candidate.
+fn recorded_self_review(
+    lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    run_id: &str,
+    promotion: &AgentTaskPromotionReport,
+) -> Option<crate::agent_task_self_review::AgentTaskSelfReview> {
+    let candidate_sha = promotion
+        .candidate
+        .as_ref()
+        .map(|candidate| candidate.candidate_sha.as_str());
+    lifecycle_store
+        .read_record(run_id)
+        .ok()?
+        .self_review
+        .filter(|review| review.reviews(candidate_sha))
+}
+
+pub(super) fn blocking_self_review(
+    lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    run_id: &str,
+    promotion: &AgentTaskPromotionReport,
+) -> Option<crate::agent_task_self_review::AgentTaskSelfReview> {
+    recorded_self_review(lifecycle_store, run_id, promotion).filter(|review| review.blocks())
 }
 
 pub(crate) fn finalize_or_load_cook_pr_with_backend_with_stores<
@@ -4071,6 +4105,7 @@ fn cook_review_dossier_with_stores_and_review_form(
                 )
             })
             .collect(),
+        self_review: recorded_self_review(lifecycle_store, successful_run_id, promotion),
         changed_public_contracts: Vec::new(),
         public_contract_evidence: None,
         verified_base: None,

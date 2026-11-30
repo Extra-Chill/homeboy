@@ -527,14 +527,18 @@ pub fn run(mut args: ReviewArgs) -> CmdResult<Value> {
                     changed_file_count: None,
                 })?);
             observation::emit_early_lifecycle(&review_observation);
-            let result =
-                match review::ai::run(&ctx, base, Duration::from_secs(child.ai_timeout_seconds)) {
-                    Ok(result) => result,
-                    Err(error) => {
-                        observation::finish_error(review_observation, &error);
-                        return Err(error);
-                    }
-                };
+            let result = match review::ai::run(
+                &ctx,
+                base,
+                None,
+                Duration::from_secs(child.ai_timeout_seconds),
+            ) {
+                Ok(result) => result,
+                Err(error) => {
+                    observation::finish_error(review_observation, &error);
+                    return Err(error);
+                }
+            };
             let code = result.command_exit();
             let mut artifact = review::build_artifact(
                 &ctx.component_id,
@@ -1086,7 +1090,12 @@ pub(crate) fn run_umbrella(args: ReviewArgs) -> CmdResult<ReviewCommandOutput> {
                 );
                 return Err(error);
             }
-            review::ai::run(&ctx, base, Duration::from_secs(args.ai_timeout_seconds))
+            review::ai::run(
+                &ctx,
+                base,
+                None,
+                Duration::from_secs(args.ai_timeout_seconds),
+            )
         })();
         let result = match reviewed {
             Ok(result) => result,

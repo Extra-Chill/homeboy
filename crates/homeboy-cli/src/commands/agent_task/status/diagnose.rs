@@ -353,6 +353,10 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
             value["gate_failure_outputs"] = json!(outputs);
         }
     }
+    // Opt-in self-review evidence for this run's candidate (#19588).
+    if let Some(review) = record.self_review.as_ref() {
+        value["self_review"] = json!(review);
+    }
     if let Some(projection) = lab_transport_failure_projection(&record, run_id) {
         value["lab_transport_failure"] = projection;
     }

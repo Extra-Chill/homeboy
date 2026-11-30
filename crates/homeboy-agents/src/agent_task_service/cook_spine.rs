@@ -2512,7 +2512,7 @@ pub(super) fn run_cook_spine(
             .cloned()
             .unwrap_or(Value::Null);
         let feedback_promotion = promotion.clone();
-        let feedback = evaluate_cook_loop(AgentTaskCookLoopOptions {
+        let loop_options = AgentTaskCookLoopOptions {
             source_request: source_request.clone(),
             promotion_report: feedback_promotion,
             attempt,
@@ -2527,7 +2527,30 @@ pub(super) fn run_cook_spine(
                 "intentional_no_change": intentional_no_change,
                 "pending_operator_feedback": crate::agent_task_feedback::has_pending(lifecycle_store, &cook_id),
             }),
-        });
+        };
+        let mut feedback = evaluate_cook_loop(loop_options.clone());
+        // Self-review runs once the gates pass and before publication (#19588).
+        // A blocking review is gate feedback for the next attempt; with the
+        // budget spent, the candidate publishes as a draft carrying it.
+        if feedback.status == AgentTaskCookLoopStatus::GreenCompleted
+            && !options.finalization.no_finalize
+            && !promotion.changed_files.is_empty()
+        {
+            if let Some(review) = super::cook_self_review::review_green_candidate(
+                &options,
+                lifecycle_store,
+                &run_id,
+                &promotion,
+            )? {
+                if review.blocks() {
+                    crate::agent_task_cook_loop::request_post_gate_fix(
+                        &loop_options,
+                        &mut feedback,
+                        review.gate_failure(&run_id),
+                    );
+                }
+            }
+        }
         let feedback_status = feedback.status;
         let follow_up_request = feedback.follow_up_request.clone();
         // An attempt without a candidate keeps the agent's own reason for the

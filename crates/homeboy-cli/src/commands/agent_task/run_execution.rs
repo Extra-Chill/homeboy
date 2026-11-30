@@ -684,6 +684,7 @@ pub(super) fn run_preflight_cook_execution(
         gates: {
             let mut gates = args.dispatch.cook.values.gates.into();
             args.dispatch.cook.values.repro.apply_to(&mut gates);
+            args.dispatch.cook.values.self_review.apply_to(&mut gates);
             gates
         },
         retry_policy: homeboy::agents::agent_task_service::CookRetryPolicy {
