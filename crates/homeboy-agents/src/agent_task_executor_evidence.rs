@@ -41,6 +41,9 @@ pub const PROVIDER_SESSION_EVIDENCE_KIND: &str = "provider-session";
 pub const RUNTIME_STDOUT_EVIDENCE_KIND: &str = "provider-runtime-stdout";
 pub const RUNTIME_STDERR_EVIDENCE_KIND: &str = "provider-runtime-stderr";
 pub const RUNTIME_PROGRESS_EVIDENCE_KIND: &str = "provider-runtime-progress";
+/// The agent's own session transcript (every tool call and its result), as
+/// the provider wrote it into the artifact root, e.g. `<task>-pi-session.jsonl`.
+pub const RUNTIME_TRANSCRIPT_EVIDENCE_KIND: &str = "provider-transcript";
 pub const RUNTIME_EVIDENCE_KIND: &str = "executor-runtime-evidence";
 
 /// File name for the persisted latest raw executor request.
@@ -134,6 +137,7 @@ fn link_runtime_evidence(
         "runtime_stdout": runtime_files.get(RUNTIME_STDOUT_EVIDENCE_KIND),
         "runtime_stderr": runtime_files.get(RUNTIME_STDERR_EVIDENCE_KIND),
         "runtime_progress": runtime_files.get(RUNTIME_PROGRESS_EVIDENCE_KIND),
+        "runtime_transcript": runtime_files.get(RUNTIME_TRANSCRIPT_EVIDENCE_KIND),
         // Adapter-normalized terminal provider error, redacted. Persisted at
         // execution time so read paths never need vendor knowledge (#13703).
         "structured_error": structured_error,
@@ -290,6 +294,8 @@ fn discover_runtime_files(root: &Path) -> BTreeMap<String, Vec<PathBuf>> {
             Some(RUNTIME_STDERR_EVIDENCE_KIND)
         } else if name.contains("progress") {
             Some(RUNTIME_PROGRESS_EVIDENCE_KIND)
+        } else if name.ends_with("-session.jsonl") {
+            Some(RUNTIME_TRANSCRIPT_EVIDENCE_KIND)
         } else {
             None
         };
@@ -544,6 +550,8 @@ mod tests {
             "{}\n",
         )
         .expect("write progress");
+        fs::write(request.artifacts_path.join("task-pi-session.jsonl"), "{}\n")
+            .expect("write transcript");
         let mut outcome = test_outcome();
         outcome.status = AgentTaskOutcomeStatus::Failed;
         outcome.metadata = json!({
@@ -558,6 +566,7 @@ mod tests {
             RUNTIME_STDOUT_EVIDENCE_KIND,
             RUNTIME_STDERR_EVIDENCE_KIND,
             RUNTIME_PROGRESS_EVIDENCE_KIND,
+            RUNTIME_TRANSCRIPT_EVIDENCE_KIND,
         ] {
             assert!(
                 outcome
