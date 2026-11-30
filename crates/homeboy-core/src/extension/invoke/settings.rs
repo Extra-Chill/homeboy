@@ -20,45 +20,72 @@ const VALIDATION_DEPENDENCIES_KEY: &str = "validation_dependencies";
 /// The checkout being validated owns its validation dependencies: a worktree or
 /// PR branch that adds `validation_dependencies` to its `homeboy.json` must be
 /// able to prove that change before merge (#17066). The checkout declaration is
-/// read with the same parser the hygiene recipe uses
-/// (`hygiene::validation_dependency_ids`, which unions the top-level and every
-/// per-extension declaration), so the hygiene recipe and the actual run agree.
-/// The result is the union of the registered component config and the checkout
-/// declaration — neither silently overrides the other.
-/// `--setting`/`--setting-json` overrides are applied later and still win.
+/// read with the same manifest reader the hygiene recipe uses
+/// (`hygiene::validation_dependency_entries`, which unions the top-level and
+/// every per-extension declaration), so the hygiene recipe and the actual run
+/// agree. Raw entries are merged: dependency strings and structured objects
+/// (for example `{"source_type":"wp.org","slug":"bbpress"}`) are both
+/// preserved and deduplicated by JSON value. The result is the union of the
+/// registered component config and the checkout declaration — neither silently
+/// overrides the other. `--setting`/`--setting-json` overrides are applied
+/// later and still win.
 pub(super) fn overlay_checkout_validation_dependencies(
     checkout_path: &Path,
     extension_settings: &[(String, serde_json::Value)],
 ) -> Result<Vec<(String, serde_json::Value)>> {
     let mut settings = extension_settings.to_vec();
-    let declared = homeboy_core::hygiene::validation_dependency_ids(checkout_path)?;
+    let declared = homeboy_core::hygiene::validation_dependency_entries(checkout_path)?;
     if declared.is_empty() {
         return Ok(settings);
     }
 
-    let mut merged = match settings
+    let registered = match settings
         .iter()
         .rev()
         .find(|(key, _)| key == VALIDATION_DEPENDENCIES_KEY)
         .map(|(_, value)| value)
     {
-        Some(value) if !value.is_null() => {
-            homeboy_core::hygiene::validation_dependency_ids_from_value(value)?
-        }
+        Some(value) if !value.is_null() => value
+            .as_array()
+            .ok_or_else(invalid_validation_dependencies)?
+            .clone(),
         _ => Vec::new(),
     };
-    for id in declared {
-        if !merged.contains(&id) {
-            merged.push(id);
+
+    let mut merged: Vec<serde_json::Value> = Vec::new();
+    for entry in registered.iter().chain(declared.iter()) {
+        let entry = normalize_validation_dependency_entry(entry)?;
+        if !merged.contains(&entry) {
+            merged.push(entry);
         }
     }
 
     settings.retain(|(key, _)| key != VALIDATION_DEPENDENCIES_KEY);
     settings.push((
         VALIDATION_DEPENDENCIES_KEY.to_string(),
-        serde_json::Value::from(merged),
+        serde_json::Value::Array(merged),
     ));
     Ok(settings)
+}
+
+/// A dependency entry is a nonempty (trimmed) string or a structured object.
+fn normalize_validation_dependency_entry(entry: &serde_json::Value) -> Result<serde_json::Value> {
+    match entry {
+        serde_json::Value::String(id) if !id.trim().is_empty() => {
+            Ok(serde_json::Value::String(id.trim().to_string()))
+        }
+        serde_json::Value::Object(_) => Ok(entry.clone()),
+        _ => Err(invalid_validation_dependencies()),
+    }
+}
+
+fn invalid_validation_dependencies() -> Error {
+    Error::validation_invalid_argument(
+        VALIDATION_DEPENDENCIES_KEY,
+        "expected an array of nonempty dependency strings or dependency objects; use [] for no dependencies",
+        None,
+        None,
+    )
 }
 
 pub(crate) fn build_settings_json(
@@ -198,19 +225,59 @@ mod tests {
     fn checkout_declarations_match_hygiene_parser() {
         let manifest = r#"{"validation_dependencies":["top"],"extensions":{"wordpress":{"settings":{"validation_dependencies":["scoped"]}},"other":{"validation_dependencies":["sibling"]}}}"#;
         let parsed = overlay(Some(manifest), &[]);
-        assert_eq!(
-            parsed["validation_dependencies"],
-            serde_json::json!(["scoped", "sibling", "top"])
-        );
+        let mut merged: Vec<String> = parsed["validation_dependencies"]
+            .as_array()
+            .expect("array")
+            .iter()
+            .map(|value| value.as_str().expect("string").to_string())
+            .collect();
+        merged.sort();
+        assert_eq!(merged, vec!["scoped", "sibling", "top"]);
 
         let checkout = tempfile::tempdir().expect("checkout");
         std::fs::write(checkout.path().join("homeboy.json"), manifest).expect("manifest");
         let hygiene_ids =
             homeboy_core::hygiene::validation_dependency_ids(checkout.path()).expect("ids");
+        assert_eq!(merged, hygiene_ids);
+    }
+
+    #[test]
+    fn structured_and_string_entries_merge_once_each() {
+        let manifest = r#"{"validation_dependencies":["data-machine",{"source_type":"wp.org","slug":"bbpress"}],"extensions":{"wordpress":{"settings":{"validation_dependencies":[{"source_type":"github","repo":"o/r","slug":"s","package_path":"p"},"primary"]}}}}"#;
+        let registered = vec![(
+            "validation_dependencies".to_string(),
+            serde_json::json!(["primary", {"source_type":"wp.org","slug":"bbpress"}]),
+        )];
+        let parsed = overlay(Some(manifest), &registered);
         assert_eq!(
             parsed["validation_dependencies"],
-            serde_json::json!(hygiene_ids)
+            serde_json::json!([
+                "primary",
+                {"source_type":"wp.org","slug":"bbpress"},
+                "data-machine",
+                {"source_type":"github","repo":"o/r","slug":"s","package_path":"p"}
+            ])
         );
+    }
+
+    #[test]
+    fn invalid_validation_dependency_entries_are_rejected() {
+        let checkout = tempfile::tempdir().expect("checkout");
+        std::fs::write(
+            checkout.path().join("homeboy.json"),
+            r#"{"validation_dependencies":["declared"]}"#,
+        )
+        .expect("manifest");
+        for value in [
+            serde_json::json!("declared"),
+            serde_json::json!([42]),
+            serde_json::json!([" "]),
+        ] {
+            let registered = vec![("validation_dependencies".to_string(), value)];
+            assert!(
+                overlay_checkout_validation_dependencies(checkout.path(), &registered).is_err()
+            );
+        }
     }
 
     #[test]
