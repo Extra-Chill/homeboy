@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [3.58.4] - 2026-11-30
+
+### Fixed
+- reuse diagnosticDedupeKey for baseline comparison identity
+
 ## [3.58.3] - 2026-11-30
 
 ### Fixed

@@ -660,7 +660,13 @@ pub(super) fn resume_cook_behind_foreign_promotion_claim(
         })
         .expect("seed verification-pending continuation");
 
-    let lease_window = std::time::Duration::from_millis(100);
+    // A live owner holds a lease no heartbeat delay under load can expire;
+    // only the dead owner needs a short lease that lapses after it drops.
+    let lease_window = if live_owner {
+        std::time::Duration::from_secs(60)
+    } else {
+        std::time::Duration::from_millis(100)
+    };
     let agent_task_lifecycle::ClaimOutcome::Acquired(owner) = lifecycle_store
         .claim_cook_operation(&run_id, &promotion_operation_key(&run_id), lease_window)
         .expect("seed promotion effect")

@@ -178,6 +178,8 @@ fn readiness_missing_executable_is_not_retryable() {
 #[cfg(unix)]
 #[test]
 fn bounded_readiness_classifies_fake_pi() {
+    // Probes inherit HOME; isolate it so no local Pi state is visible.
+    let _home = homeboy_core::test_support::HomeGuard::new();
     let fake = super::test_pi::FakePi::with_probes(
         "exit 1",
         "printf 'pi 1.0\\n'",

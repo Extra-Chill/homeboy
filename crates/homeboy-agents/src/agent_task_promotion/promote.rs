@@ -2103,6 +2103,46 @@ fn restore_failed_gate_workspace(root: &Path, snapshot: &str) -> Result<()> {
 mod failed_gate_workspace_tests {
     use super::*;
 
+    /// #19427: a gate whose Lab dispatch failed after the candidate was
+    /// applied is projected as unavailable, so promotion persists the
+    /// candidate instead of aborting; a candidate identity refusal still
+    /// propagates.
+    #[test]
+    fn gate_dispatch_transport_error_projects_unavailable_gate() {
+        let mut transport =
+            Error::validation_invalid_argument("at_file", "failed to upload file", None, None);
+        transport.message = format!(
+            "Lab gate transport did not produce verified passing evidence: {}",
+            transport.message
+        );
+        transport.retryable = Some(false);
+        let report = gate_dispatch_outcome(
+            Err(transport),
+            2,
+            vec!["cargo".into(), "test".into()],
+            AgentTaskGateVisibility::Visible,
+            AgentTaskGateRevealPolicy::FullEvidence,
+        )
+        .expect("a gate that never dispatched is not a promotion error");
+        assert_eq!(report.id, "gate-2");
+        assert_eq!(report.status, AgentTaskGateStatus::Unavailable);
+        assert!(report.failure_evidence.is_none());
+        assert_eq!(report.lab_receipt.as_ref().unwrap()["executed"], false);
+
+        let identity = Error::invalid_argument(
+            "gate.candidate",
+            "controller candidate changed during Lab gate execution",
+        );
+        assert!(gate_dispatch_outcome(
+            Err(identity),
+            1,
+            vec!["true".into()],
+            AgentTaskGateVisibility::Visible,
+            AgentTaskGateRevealPolicy::FullEvidence,
+        )
+        .is_err());
+    }
+
     #[test]
     fn gate_feedback_restore_preserves_preexisting_untracked_bytes_and_index() {
         let temp = tempfile::tempdir().unwrap();
@@ -2308,6 +2348,14 @@ fn run_promotion_gates_inner(
     // executable projection this report describes.
     let candidate_setup = Vec::new();
     let lab_placement = options.gates.gate_environment.lab_runner.is_some();
+    // A Lab gate hydrates its own workspace, so it materializes the immutable
+    // candidate commit rather than the destination. Its HEAD is then the
+    // candidate, and `--changed-since <base>` sees base..candidate instead of
+    // a rebased candidate staged on top of the old PR head.
+    let gate_root = candidate_checkout
+        .as_ref()
+        .filter(|_| lab_placement)
+        .map_or(worktree_path, |checkout| checkout.path.as_path());
     let mut setup_attempts = Vec::new();
     let mut run_setup = || {
         homeboy_engine_primitives::phase_timing::PhaseTimer::current()
@@ -2519,7 +2567,13 @@ fn run_promotion_gates_inner(
                 error,
             )
         } else {
-            run_declared_promotion_test(options, worktree_path, 1, plan)?
+            gate_dispatch_outcome(
+                run_declared_promotion_test(options, gate_root, 1, plan),
+                1,
+                vec!["declared-test-plan".to_string()],
+                AgentTaskGateVisibility::Visible,
+                AgentTaskGateRevealPolicy::FullEvidence,
+            )?
         };
         if setup_error.is_some() {
             gate.setup = destination_gate_setup.clone();
@@ -2556,14 +2610,20 @@ fn run_promotion_gates_inner(
                 Some(format!("gate-{index}")),
                 Some("starting deterministic gate".to_string()),
             );
-            run_promotion_gate(
-                options,
-                worktree_path,
+            gate_dispatch_outcome(
+                run_promotion_gate(
+                    options,
+                    gate_root,
+                    index,
+                    command,
+                    visibility,
+                    reveal_policy,
+                    observation_store,
+                ),
                 index,
-                command,
+                crate::agent_task_gate::legacy_gate_argv(command),
                 visibility,
                 reveal_policy,
-                observation_store,
             )?
         };
         if setup_error.is_some() {
@@ -2574,7 +2634,7 @@ fn run_promotion_gates_inner(
         }
         gate.cwd = Some(crate::agent_task_gate::AgentTaskGateCwdEvidence {
             requested: worktree_path.display().to_string(),
-            effective: worktree_path.display().to_string(),
+            effective: gate_root.display().to_string(),
         });
         deterministic_gates.push(gate);
     }
@@ -2626,6 +2686,61 @@ fn run_promotion_gates_inner(
         destination_gate_setup,
         candidate_checkout,
     })
+}
+
+/// Whether a gate execution error is a dispatch, transport or setup failure
+/// that never judged the candidate: a Lab transport failure (for example a
+/// private file upload the runner never received) or a gate typed unavailable.
+/// Controller-side `promotion.gate_setup` failures keep their bounded Cook
+/// promotion retry (#15364); a cancelled gate and a candidate identity refusal
+/// are not non-executions. All of those keep propagating (#19427).
+pub(crate) fn gate_error_did_not_execute(error: &Error) -> bool {
+    let disposition = error
+        .details
+        .get("gate_disposition")
+        .and_then(serde_json::Value::as_str);
+    if disposition == Some("cancelled") || promotion_cancellation()() {
+        return false;
+    }
+    error.code == homeboy_core::ErrorCode::RunnerLabTransportFailure
+        || error
+            .message
+            .starts_with("Lab gate transport did not produce verified passing evidence")
+        || disposition == Some("unavailable")
+}
+
+/// The candidate is already applied and checkpointed when a gate dispatches,
+/// so a gate that could not be dispatched is projected as `Unavailable`
+/// instead of aborting promotion. The promotion then persists with the
+/// candidate and `gate_environment_unavailable`, the shape `recover --regate`
+/// re-verifies without provider work (#19427).
+fn gate_dispatch_outcome(
+    result: Result<crate::agent_task_gate::AgentTaskGateReport>,
+    index: usize,
+    argv: Vec<String>,
+    visibility: AgentTaskGateVisibility,
+    reveal_policy: AgentTaskGateRevealPolicy,
+) -> Result<crate::agent_task_gate::AgentTaskGateReport> {
+    match result {
+        Err(error) if gate_error_did_not_execute(&error) => {
+            homeboy_core::log_status!(
+                "warn",
+                "gate-{} did not execute ({}); preserving the applied candidate with the gate unavailable",
+                index,
+                error.message
+            );
+            Ok(
+                crate::agent_task_gate::placement::gate_non_execution_report(
+                    index,
+                    argv,
+                    visibility,
+                    reveal_policy,
+                    &error,
+                ),
+            )
+        }
+        result => result,
+    }
 }
 
 fn bind_lab_gate_candidate_checkout(
@@ -2781,6 +2896,11 @@ mod lab_gate_binding_tests {
                 report.gate_results[0].summary
             );
             assert!(unavailable.candidate_checkout.is_some());
+            // The Lab materializes the candidate commit, so `--changed-since`
+            // diffs base..candidate rather than the old HEAD plus the index.
+            let cwd = unavailable.cwd.as_ref().unwrap();
+            assert_eq!(cwd.requested, repo.display().to_string());
+            assert_ne!(cwd.effective, cwd.requested);
             assert_eq!(
                 report.gate_results[0].status,
                 homeboy_core::gate::HomeboyGateStatus::Blocked

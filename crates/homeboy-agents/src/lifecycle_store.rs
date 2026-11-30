@@ -2067,10 +2067,6 @@ fn execution_step_process(intent_id: &str) -> Result<ExecutionStepProcess> {
     })
 }
 
-/// The single lifecycle write path. Every write bumps the run-level revision
-/// in the same statement as the row replacement. A [`RecordWriteFence::Revision`]
-/// makes it a compare-and-swap, and a typed transition additionally appends a
-/// `run.transitioned` event in the same transaction (#15718).
 /// A record write validated and projected against the stored row, ready to
 /// commit.
 struct PreparedRecordWrite {
@@ -2341,6 +2337,10 @@ fn prepare_record_write(
     }))
 }
 
+/// The single lifecycle write path. Every write bumps the run-level revision
+/// in the same statement as the row replacement. A [`RecordWriteFence::Revision`]
+/// makes it a compare-and-swap, and a typed transition additionally appends a
+/// `run.transitioned` event in the same transaction (#15718).
 pub(super) fn write_record_guarded(
     lifecycle_store: &AgentTaskLifecycleStore,
     record: &AgentTaskRunRecord,

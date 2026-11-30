@@ -410,21 +410,29 @@ function fixtureStatusChange(before, after) {
 }
 
 /**
- * Stable finding identity that ignores positional packet ids so the same issue matches across runs.
+ * Finding identity used for baseline comparison. Reuses the same key that dedupes diagnostic
+ * packets during normalization, so every normalized diagnostic maps to exactly one identity and
+ * resolved + persistent equals the baseline `diagnostic_count` while new + persistent equals the
+ * current `diagnostic_count`. Diagnostics without a dedupe key (no reason or locator) cannot be
+ * matched across runs, so they receive a side-unique identity and count as resolved or new.
  *
- * @param {Object} diagnostic Normalized diagnostic packet.
- * @return {string} Identity key.
+ * @param {Object[]} diagnostics Normalized diagnostic packets.
+ * @param {string}   side        `baseline` or `current`.
+ * @return {Map<string, Object>} Diagnostics keyed by identity.
  */
-function findingIdentity(diagnostic) {
-	const locator = firstString([diagnostic.selector, diagnostic.source_path, diagnostic.path]);
-	return [diagnostic.fixture_id || '', diagnostic.kind || 'diagnostic', locator, diagnostic.reason || '']
-		.map((value) => String(value || '').trim().toLowerCase())
-		.join('|');
+function diagnosticsByFindingIdentity(diagnostics, side) {
+	const byIdentity = new Map();
+	diagnostics.forEach((diagnostic, index) => {
+		const key = diagnosticDedupeKey(diagnostic);
+		const identity = key ? key.split('\u0000').join('|') : `unkeyed:${side}:${index}`;
+		byIdentity.set(byIdentity.has(identity) ? `${identity}#${index}` : identity, diagnostic);
+	});
+	return byIdentity;
 }
 
 function findingIdentityDiff(baselineDiagnostics, currentDiagnostics) {
-	const baselineByIdentity = new Map(baselineDiagnostics.map((diagnostic) => [findingIdentity(diagnostic), diagnostic]));
-	const currentByIdentity = new Map(currentDiagnostics.map((diagnostic) => [findingIdentity(diagnostic), diagnostic]));
+	const baselineByIdentity = diagnosticsByFindingIdentity(baselineDiagnostics, 'baseline');
+	const currentByIdentity = diagnosticsByFindingIdentity(currentDiagnostics, 'current');
 	const project = (identity, diagnostic) => ({
 		identity,
 		fixture_id: diagnostic.fixture_id || '',

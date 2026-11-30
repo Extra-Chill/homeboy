@@ -821,7 +821,9 @@ pub trait CookRecoveryPerformer {
     /// Every regate executes fresh gate jobs; it never replays a recorded gate
     /// receipt (#18315).
     fn regate(&self, run_id: &str, inputs: &CookRegateInputs) -> Result<(Value, i32)> {
-        if super::cook_promotion::persisted_promotion_for_attempt(run_id)?
+        let persisted = super::cook_promotion::persisted_promotion_for_attempt(run_id)?;
+        if persisted
+            .as_ref()
             .is_some_and(|promotion| promotion.applied_with_passing_verdict())
         {
             // Replacement commands for an already-green candidate would only
@@ -844,14 +846,42 @@ pub trait CookRecoveryPerformer {
                 None,
             )
         })?;
-        let gates = inputs.apply(
-            serde_json::from_value(recipe.gate_policy)
-                .map_err(|error| Error::internal_json(error.to_string(), None))?,
-        );
-        // A failing or unavailable regate is persisted as the latest gate run
-        // and returned here, so the report names the fresh gates (#18315).
-        let report =
-            super::cook_promotion::regate_candidate_gates(run_id, gates, inputs.authorization())?;
+        // A committed candidate whose gate dispatch failed before promotion
+        // persisted has no applied promotion to replay: promote it again from
+        // its recorded candidate with its recorded gates (#19427). Operator
+        // replacement commands then run through the normal regate below, so
+        // their proof records the operator authorization and the candidate is
+        // never presented as having passed its declared gates.
+        let stranded = if persisted.is_none() {
+            let recorded_gates = CookRegateInputs {
+                gates: None,
+                ..inputs.clone()
+            };
+            Some(super::cook_promotion::regate_stranded_candidate(
+                run_id,
+                |gates| recorded_gates.apply(gates),
+            )?)
+        } else {
+            None
+        };
+        let report = match stranded {
+            Some(promoted) if inputs.gates.is_none() || promoted.applied_with_passing_verdict() => {
+                promoted
+            }
+            _ => {
+                let gates = inputs.apply(
+                    serde_json::from_value(recipe.gate_policy)
+                        .map_err(|error| Error::internal_json(error.to_string(), None))?,
+                );
+                // A failing or unavailable regate is persisted as the latest gate run
+                // and returned here, so the report names the fresh gates (#18315).
+                super::cook_promotion::regate_candidate_gates(
+                    run_id,
+                    gates,
+                    inputs.authorization(),
+                )?
+            }
+        };
         let mut value = serde_json::to_value(&report)
             .map_err(|error| Error::internal_json(error.to_string(), None))?;
         if !report.finalization_eligible() {
@@ -1975,10 +2005,14 @@ fn plan_recovery_step(
                 if id != recipe.cook_id && id != attempt.run_id {
                     return false;
                 }
-                super::cook_promotion::persisted_promotion_for_attempt(&attempt.run_id)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|promotion| promotion.candidate.is_some())
+                match super::cook_promotion::persisted_promotion_for_attempt(&attempt.run_id) {
+                    Ok(Some(promotion)) => promotion.candidate.is_some(),
+                    // A committed candidate whose gate dispatch failed before
+                    // promotion persisted is still re-gateable (#19427).
+                    Ok(None) => agent_task_lifecycle::exact_record(&attempt.run_id)
+                        .is_ok_and(|record| record.candidate.is_some()),
+                    Err(_) => false,
+                }
             })
             .ok_or_else(|| {
                 Error::validation_invalid_argument(

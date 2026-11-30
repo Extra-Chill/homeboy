@@ -203,8 +203,14 @@ rig's [`bench_setting_presets`](rig-spec.md#bench-setting-presets). Use `--profi
 independently to select scenarios. Explicit `--setting` or `--setting-json`
 overrides take precedence over the bundle.
 
-Add `--dry-run` to print the expanded invocation settings as JSON for each
-selected rig, without running rig preparation, checks, or benchmarks. The plan
+Preset values and explicit overrides are merged first and then resolved through
+the same settings path as any other bench run, so `--setting bench_env.FOO=bar`
+merges into a component's `bench_env` defaults whether or not `--preset` is set.
+
+Add `--dry-run` to print the effective settings as JSON for each selected rig's
+default bench component: extension and component defaults with the preset and
+explicit overrides applied, without running rig preparation, checks, or
+benchmarks. The plan
 includes values expanded from environment variables, so avoid sharing it if
 those values are sensitive. For comparisons, each rig must define the named
 preset and can supply different values.

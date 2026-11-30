@@ -1817,11 +1817,13 @@ independent 500 ms budget; a timeout does not suppress the rest of the diagnosis
 
 After a failed Lab Cook handoff, `recovery_placement` shows the recorded
 placement decision and runner, plus bounded observations of runner readiness
-and controller load. An admitted retry on a connected runner includes a
-runner-pinned command; if the connection cannot be confirmed, diagnose points
-at runner inspection and repair without proposing local execution. Each
-structured next action reports its `placement_delta`. Neither a failed handoff
-nor a hot controller authorizes an implicit local retry.
+and controller load. Runner readiness and controller load are probed only for
+Lab-placed Cooks; other diagnoses report them as `null`. An admitted retry on a
+connected runner includes a runner-pinned command; if the connection cannot be
+confirmed, diagnose points at runner inspection and repair without proposing
+local execution. A retry action reports its placement change once, as
+`action.evidence.placement_delta`. Neither a failed handoff nor a hot
+controller authorizes an implicit local retry.
 
 The default diagnosis keeps bounded causal excerpts and artifact refs. Use
 `--full`, `runs evidence --kind <kind> --full`, or their `--output` forms

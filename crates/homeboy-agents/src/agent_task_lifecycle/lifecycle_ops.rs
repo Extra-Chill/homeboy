@@ -891,11 +891,14 @@ pub fn require_detached_cook_handoff_fence_open_in_store(
 ) -> Result<()> {
     let cook_id = sanitize_run_id(cook_id);
     match lifecycle_store.read_record(&cook_id) {
-        // After materialization the Cook index's mission fence governs.
+        // After materialization the Cook index's mission fence governs. A child
+        // that already ran its agent did materialize, whatever the parent says.
         Ok(record)
             if record.detached_handoff().is_some()
                 && record.detached_admission() != Some(&DetachedAdmission::Materialized)
-                && record.state() == RunExecutionState::Cancelled =>
+                && record.state() == RunExecutionState::Cancelled
+                && materialized_child_of_cancelled_handoff(lifecycle_store, &cook_id, &record)
+                    .is_none() =>
         {
             Err(Error::validation_invalid_argument(
                 "cook_id",
@@ -906,6 +909,46 @@ pub fn require_detached_cook_handoff_fence_open_in_store(
         }
         _ => Ok(()),
     }
+}
+
+/// The child attempt that materialized and ran even though its handoff parent
+/// was cancelled before the handoff redirected to it (#19561, #19621).
+///
+/// The parent's cancellation only fences an attempt that never got going. A
+/// child that already holds agent progress (provider work, a recorded outcome
+/// or a harvested candidate) has materialized; refusing its boundaries would
+/// only discard finished work. The answer is `None` when the mission carries
+/// an operator cancellation fence or the child itself was cancelled, so an
+/// operator's cancellation stays authoritative.
+pub(crate) fn materialized_child_of_cancelled_handoff(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    cook_id: &str,
+    parent: &AgentTaskRunRecord,
+) -> Option<String> {
+    let handoff = parent.detached_handoff()?;
+    if parent.state() != RunExecutionState::Cancelled
+        || handoff.admission == DetachedAdmission::Materialized
+    {
+        return None;
+    }
+    let index = lifecycle_store.read_cook_index(cook_id).ok();
+    if index
+        .as_ref()
+        .is_some_and(|index| index.cancellation_fence.is_some())
+    {
+        return None;
+    }
+    let child_run_id = handoff
+        .child_attempt_run_id()
+        .map(str::to_owned)
+        .or_else(|| index.map(|index| index.latest_run_id))
+        .filter(|run_id| run_id != cook_id)?;
+    lifecycle_store
+        .read_record(&child_run_id)
+        .is_ok_and(|child| {
+            child.state() != RunExecutionState::Cancelled && child.has_cook_agent_progress()
+        })
+        .then_some(child_run_id)
 }
 
 /// Atomically transfer a claimed handoff parent to its submitted supervisor.
@@ -1074,6 +1117,17 @@ pub(crate) fn cook_handoff_event_admits(
         }
         (_, Reserve(attempt_run_id)) if reserved.is_some() => reserved == Some(attempt_run_id),
         (Materialized, Reserve(_)) => true,
+        // A reserved child that already ran holds custody even after the
+        // parent was cancelled, so its publication still redirects the handoff.
+        (_, Complete(attempt_run_id))
+            if !live
+                && reserved == Some(attempt_run_id)
+                && materialized_child_of_cancelled_handoff(lifecycle_store, cook_id, record)
+                    .as_deref()
+                    == Some(attempt_run_id) =>
+        {
+            true
+        }
         (
             PreSupervisor | StepAdmitted | Supervising | ChildAttached | Unmaterialized,
             Reserve(_),
@@ -1263,12 +1317,10 @@ fn release_launcher_ownership(parent: &mut AgentTaskRunRecord) {
 }
 
 /// Return custody of a reconciler-cancelled handoff parent to the child attempt
-/// that already holds a harvested candidate (#19561).
+/// that already ran (#19561, #19621).
 ///
-/// The pre-materialization fence refuses every boundary of a Cook whose
-/// handoff parent was cancelled before its attempt published. When the child
-/// materialized anyway and produced a candidate, that refusal only discards
-/// finished work, and every recovery step would re-enter it. Recording the
+/// The child is decided by [`materialized_child_of_cancelled_handoff`]; the
+/// fence already lets it through, and recovery persists that answer. Recording the
 /// child as the materialized attempt hands the decision to the Cook index's
 /// mission fence, as for any materialized Cook; an operator-fenced mission
 /// stays retired. Returns whether the parent was reopened.
@@ -1281,32 +1333,11 @@ pub fn reopen_cancelled_detached_cook_handoff_for_candidate_in_store(
         let Ok(parent) = lifecycle_store.read_record(&cook_id) else {
             return Ok(false);
         };
-        let index = lifecycle_store.read_cook_index(&cook_id).ok();
-        let Some(handoff) = parent.detached_handoff() else {
-            return Ok(false);
-        };
-        if parent.state() != RunExecutionState::Cancelled
-            || handoff.admission == DetachedAdmission::Materialized
-            || index
-                .as_ref()
-                .is_some_and(|index| index.cancellation_fence.is_some())
-        {
-            return Ok(false);
-        }
-        let Some(child_run_id) = handoff
-            .child_attempt_run_id()
-            .map(str::to_owned)
-            .or_else(|| index.map(|index| index.latest_run_id))
-            .filter(|run_id| run_id != &cook_id)
+        let Some(child_run_id) =
+            materialized_child_of_cancelled_handoff(lifecycle_store, &cook_id, &parent)
         else {
             return Ok(false);
         };
-        if !lifecycle_store
-            .read_record(&child_run_id)
-            .is_ok_and(|child| child.has_harvested_candidate())
-        {
-            return Ok(false);
-        }
         let reopened = lifecycle_store.mutate_record_locked_without_terminal_projection(
             &cook_id,
             |parent| {
@@ -1568,16 +1599,19 @@ pub fn normalize_missing_execution_placement_decision_in_store(
     // A Cook attempt inherits its mission's routed decision at
     // materialization. The route that actually dispatches the attempt owns the
     // authoritative decision for this execution, so it supersedes the inherited
-    // one — but never by loosening a Lab requirement onto the controller.
+    // one (for example, by selecting a different Lab runner) — but never by
+    // downgrading a Lab placement onto the controller.
     let inherited = record.metadata["execution_placement_inherited"]["decision_id"]
         .as_str()
         .is_some_and(|id| id == persisted.decision_id);
+    let persisted_lab = persisted.selected
+        == homeboy_lab_contract::EffectiveExecutionPlacement::Lab
+        || persisted.required == homeboy_lab_contract::ExecutionPlacementRequirement::Lab;
+    let lab_to_local_downgrade = persisted_lab
+        && decision.selected == homeboy_lab_contract::EffectiveExecutionPlacement::Local;
     let reason = if persisted.is_submission_stamp() {
         "durable run carried a submission-derived placement decision"
-    } else if inherited
-        && homeboy_core::parsed_command_preflight::PlacementDirective::from(decision)
-            == homeboy_core::parsed_command_preflight::PlacementDirective::from(&persisted)
-    {
+    } else if inherited && !lab_to_local_downgrade {
         "durable run carried a placement decision inherited from its Cook mission"
     } else {
         return Ok(false);
