@@ -2390,6 +2390,7 @@ pub(super) fn options() -> AgentTaskPrFinalizationOptions {
             verified_commands: Vec::new(),
             cook_run: None,
             failed_gate_output: Vec::new(),
+            inherited_failures: Vec::new(),
             self_review: None,
             changed_public_contracts: Vec::new(),
             public_contract_evidence: None,

@@ -202,6 +202,18 @@ impl AgentTaskPromotionReport {
         })
     }
 
+    /// Visible gates on the published candidate that failed and reproduced the
+    /// same failure on the recorded base (#19642).
+    pub(crate) fn visible_inherited_failure_candidate_gates(
+        &self,
+    ) -> impl Iterator<Item = &AgentTaskGateReport> {
+        self.deterministic_gates.iter().filter(move |gate| {
+            gate.visibility == HomeboyGateVisibility::Visible
+                && gate.status == AgentTaskGateStatus::AcceptedInheritedFailure
+                && self.gate_candidate_identity_matches(gate)
+        })
+    }
+
     /// A command that explicitly reports no passed tests cannot prove a repro.
     pub fn has_visible_passed_gate_for_command(&self, command: &str) -> bool {
         use homeboy_engine_primitives::test_execution::TestExecutionOutcome;
