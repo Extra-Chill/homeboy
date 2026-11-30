@@ -129,10 +129,22 @@ fn lifecycle_admits(owner: &str, claimant: &str, succeed: bool) -> Option<bool> 
             return Some(false);
         }
     }
-    (succeed
-        && !crate::agent_task_service::cook_driver_is_live(owner).ok()?
-        && store.read_record(owner).ok()?.state().is_terminal())
-    .then_some(true)
+    (succeed && cook_can_be_succeeded(owner)).then_some(true)
+}
+
+/// A new Cook may take over `owner`'s destination and publication once the
+/// owner is durably terminal and no driver is live. An unreadable record
+/// proves nothing, so it admits nothing.
+pub fn cook_can_be_succeeded(owner: &str) -> bool {
+    let succeedable = || -> Option<bool> {
+        let store =
+            crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment().ok()?;
+        Some(
+            !crate::agent_task_service::cook_driver_is_live(owner).ok()?
+                && store.read_record(owner).ok()?.state().is_terminal(),
+        )
+    };
+    succeedable().unwrap_or(false)
 }
 
 fn admit(repo: &Path, claimant: Option<&str>, succeed: bool) -> Result<()> {
