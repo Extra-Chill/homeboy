@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.511.6] - 2026-11-30
+
+### Fixed
+- route review feedback past a settled CI receipt
+- regate Cook candidates whose gates never ran
+
 ## [0.511.5] - 2026-11-30
 
 ### Fixed
