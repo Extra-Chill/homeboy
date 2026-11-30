@@ -41,8 +41,17 @@ impl CookCiPollCadence {
 }
 
 /// Receipt field set when the driver stops waiting on a still-pending
-/// receipt. It names why; the next poll writes a fresh receipt without it.
+/// receipt. It names why. An on-demand poll (`recover`) that leaves the
+/// receipt pending keeps it; the driver's wait loop clears it when it resumes.
 const CI_WAIT_STOPPED_FIELD: &str = "wait_stopped";
+
+/// Receipt field naming why a `ci_retrying` receipt went back to the agent
+/// when the cause is not red CI.
+const CI_RETRY_CAUSE_FIELD: &str = "retry_cause";
+
+/// [`CI_RETRY_CAUSE_FIELD`] value for review feedback that arrived while the
+/// driver waited on CI.
+const REVIEW_FEEDBACK_CAUSE: &str = "review_feedback";
 
 pub fn cook_ci_status(id: &str) -> Result<Option<Value>> {
     cook_ci_status_in(&CookRecipeStore::from_current_data_root()?, id)
@@ -117,6 +126,11 @@ pub(crate) fn repoll_cook_ci_in(
         &evidence.status
     };
     let mut value = json!({"cook_id":cook_id, "pr_url":url, "status":status, "evidence":evidence});
+    if status == AWAITING_CI_PHASE {
+        if let Some(stopped) = receipt.get(CI_WAIT_STOPPED_FIELD) {
+            value[CI_WAIT_STOPPED_FIELD] = stopped.clone();
+        }
+    }
     match evidence.status.as_str() {
         "ci_infrastructure" => {
             let same_head = receipt["evidence"]["head_sha"] == evidence.head_sha.as_str();
@@ -243,12 +257,39 @@ fn ci_active(receipt: &Value) -> bool {
             .is_some_and(|checks| !checks.is_empty())
 }
 
+/// Whether a live Cook driver is in its CI wait for `cook_id`, so review
+/// feedback recorded now is picked up by that wait on its next poll instead
+/// of needing a continuation of its own. The receipt must still be pending
+/// with the driver polling it, the Cook's latest attempt must report the
+/// `awaiting_ci` phase, and the attempt's continuation claim or the Cook
+/// driver lock must have a live holder.
+pub(crate) fn driver_awaits_ci(store: &CookRecipeStore, cook_id: &str) -> Result<bool> {
+    let polling = cook_ci_status_in(store, cook_id)?.is_some_and(|receipt| {
+        receipt["status"] == AWAITING_CI_PHASE && receipt.get(CI_WAIT_STOPPED_FIELD).is_none()
+    });
+    if !polling {
+        return Ok(false);
+    }
+    let lifecycle = store.lifecycle_store();
+    let run_id = super::resolve_cook_continuation_run_id_in_store(store, &lifecycle, cook_id)?;
+    let Ok(record) = lifecycle.read_record(&run_id) else {
+        return Ok(false);
+    };
+    if record.metadata["cook_progress"]["phase"] != AWAITING_CI_PHASE {
+        return Ok(false);
+    }
+    Ok(super::live_cook_continuation(&record).is_some() || store.cook_driver_held(cook_id)?)
+}
+
 /// Re-poll an `awaiting_ci` receipt until it leaves `awaiting_ci` or the
 /// cadence ends the wait. Intervals back off from `interval` to
-/// `max_interval`. A failed poll (transport error, head moved mid-poll) is
-/// retried on the next tick and counts as idle. When the wait ends on a
-/// pending receipt, the receipt records why, so status offers `recover`.
-/// Returns the last persisted receipt.
+/// `max_interval`, and no sleep runs past the idle limit or the ceiling. A
+/// failed poll (transport error, head moved mid-poll) is retried on the next
+/// tick and counts as idle. When the wait ends on a pending receipt, the
+/// receipt records why, so status offers `recover`. Review feedback pending
+/// before a poll ends the wait: the receipt becomes `ci_retrying` so the
+/// caller dispatches the next attempt with it. Returns the last persisted
+/// receipt.
 pub(crate) fn await_cook_ci(
     store: &CookRecipeStore,
     cook_id: &str,
@@ -256,17 +297,36 @@ pub(crate) fn await_cook_ci(
     cadence: CookCiPollCadence,
     sleep: &mut dyn FnMut(Duration),
 ) -> Result<Option<Value>> {
-    let mut last = cook_ci_status_in(store, cook_id)?;
+    // The driver polls again, so the receipt no longer says it stopped.
+    let mut last = update_pending_receipt(store, cook_id, |receipt| {
+        receipt
+            .as_object_mut()
+            .is_some_and(|fields| fields.remove(CI_WAIT_STOPPED_FIELD).is_some())
+    })?;
+    let lifecycle = store.lifecycle_store();
     let (mut waited, mut idle) = (Duration::ZERO, Duration::ZERO);
     let mut interval = cadence.interval;
-    for poll in 0u32.. {
+    // The first poll is immediate; every later one follows a sleep.
+    let mut slept = true;
+    loop {
         if last
             .as_ref()
             .is_some_and(|receipt| receipt["status"] != AWAITING_CI_PHASE)
         {
             break;
         }
-        if poll > 0 {
+        if crate::agent_task_feedback::has_pending(&lifecycle, cook_id) {
+            return update_pending_receipt(store, cook_id, |receipt| {
+                receipt["status"] = json!(CI_RETRYING_STATUS);
+                receipt[CI_RETRY_CAUSE_FIELD] = json!(REVIEW_FEEDBACK_CAUSE);
+                receipt
+                    .as_object_mut()
+                    .map(|fields| fields.remove(CI_WAIT_STOPPED_FIELD));
+                true
+            })
+            .map(|marked| marked.or(last));
+        }
+        if !slept {
             let stopped = if waited >= cadence.ceiling {
                 Some(format!(
                     "required checks were still queued or running after {}, the CI wait ceiling",
@@ -281,13 +341,23 @@ pub(crate) fn await_cook_ci(
                 None
             };
             if let Some(reason) = stopped {
-                return mark_wait_stopped(store, cook_id, &reason).map(|marked| marked.or(last));
+                return update_pending_receipt(store, cook_id, |receipt| {
+                    receipt[CI_WAIT_STOPPED_FIELD] = json!(reason);
+                    true
+                })
+                .map(|marked| marked.or(last));
             }
-            sleep(interval);
-            waited += interval;
-            idle += interval;
+            let nap = interval
+                .min(cadence.ceiling - waited)
+                .min(cadence.idle_limit - idle);
+            sleep(nap);
+            waited += nap;
+            idle += nap;
             interval = (interval * 2).min(cadence.max_interval);
+            slept = true;
+            continue;
         }
+        slept = false;
         match repoll_cook_ci_in(store, cook_id, source) {
             Ok(Some(receipt)) => {
                 if ci_active(&receipt) {
@@ -308,12 +378,13 @@ fn minutes(duration: Duration) -> String {
     format!("{} minutes", duration.as_secs() / 60)
 }
 
-/// Record on a still-pending receipt why the driver stopped waiting. A
-/// receipt another controller owns or already settled is left alone.
-fn mark_wait_stopped(
+/// Apply `change` to a still-pending (`awaiting_ci`) receipt under the Cook
+/// driver lock, saving it when `change` reports a change. A receipt another
+/// controller owns or already settled is returned unchanged.
+fn update_pending_receipt(
     store: &CookRecipeStore,
     cook_id: &str,
-    reason: &str,
+    change: impl FnOnce(&mut Value) -> bool,
 ) -> Result<Option<Value>> {
     let Some(_driver) = store.try_acquire_cook_driver(cook_id)? else {
         return cook_ci_status_in(store, cook_id);
@@ -321,8 +392,7 @@ fn mark_wait_stopped(
     let Some(mut receipt) = cook_ci_status_in(store, cook_id)? else {
         return Ok(None);
     };
-    if receipt["status"] == AWAITING_CI_PHASE {
-        receipt[CI_WAIT_STOPPED_FIELD] = json!(reason);
+    if receipt["status"] == AWAITING_CI_PHASE && change(&mut receipt) {
         save(store, cook_id, &receipt)?;
     }
     Ok(Some(receipt))
@@ -389,6 +459,12 @@ pub(crate) fn ci_outcome(
     })
 }
 
+/// Whether a `ci_retrying` receipt went back to the agent for review feedback
+/// that arrived during the CI wait rather than for red CI.
+fn review_feedback_retry(receipt: &Value) -> bool {
+    receipt[CI_RETRY_CAUSE_FIELD] == REVIEW_FEEDBACK_CAUSE
+}
+
 /// The commands that are legal next for a CI receipt, as `status` advertises
 /// them. The driver polls `awaiting_ci` on its own, so watching is the only
 /// action until the driver stops waiting; then `recover` polls again. A red
@@ -428,7 +504,12 @@ pub fn cook_ci_reason(receipt: &Value) -> String {
             ),
         },
         CI_RETRYING_STATUS => format!(
-            "required CI failed on {pr}; the failing checks were handed back to the agent as feedback for the next attempt{}",
+            "{}{}",
+            if review_feedback_retry(receipt) {
+                format!("review feedback arrived while required checks on {pr} were pending; the Cook driver stopped waiting and handed the feedback to the next attempt")
+            } else {
+                format!("required CI failed on {pr}; the failing checks were handed back to the agent as feedback for the next attempt")
+            },
             receipt["successor_run_id"]
                 .as_str()
                 .map(|run| format!(" ({run})"))
@@ -441,7 +522,8 @@ pub fn cook_ci_reason(receipt: &Value) -> String {
     }
 }
 
-/// Dispatch of the next Cook attempt for red required CI. Returns the
+/// Dispatch of the next Cook attempt for red required CI or for review
+/// feedback that arrived during the CI wait. Returns the
 /// successor run id. Production routes it through the recovery planner, which
 /// turns the pending CI feedback into a retry on the published PR branch.
 pub(crate) type CookCiRetryDispatch<'a> = dyn Fn(&str) -> Result<String> + 'a;
@@ -476,8 +558,9 @@ pub(crate) struct CookCiWait<'a> {
 
 /// Drive an `awaiting_ci` Cook report to its CI outcome on a bounded cadence.
 /// On a settled outcome the report becomes terminal, so the driver's normal
-/// terminal path settles and announces it. Red CI within the attempt budget
-/// dispatches the next attempt and leaves the report in flight; the newly
+/// terminal path settles and announces it. Red CI within the attempt budget,
+/// or review feedback that arrives during the wait, dispatches the next
+/// attempt and leaves the report in flight; the newly
 /// dispatched successor run id is returned so the driver can announce the
 /// retry. Still pending: left unchanged.
 pub(crate) fn settle_awaiting_ci(
@@ -520,12 +603,29 @@ pub(crate) fn settle_awaiting_ci(
                 save(store, &report.cook_id, &receipt)?;
                 report.status = CookStatus::Queued;
                 report.disposition = CookDisposition::InFlight;
-                report.stop_reason = Some(format!(
-                    "Required CI failed: {}; attempt {successor} was dispatched on the same PR branch with the failing checks as feedback",
-                    feedback_lines(&receipt).unwrap_or_else(|| "no failing check reported".into())
-                ));
+                report.stop_reason = Some(if review_feedback_retry(&receipt) {
+                    format!("Review feedback arrived while required CI was pending; attempt {successor} was dispatched on the same PR branch with the feedback")
+                } else {
+                    format!(
+                        "Required CI failed: {}; attempt {successor} was dispatched on the same PR branch with the failing checks as feedback",
+                        feedback_lines(&receipt).unwrap_or_else(|| "no failing check reported".into())
+                    )
+                });
                 *exit_code = 75;
                 return Ok(dispatched);
+            }
+            // CI is still pending: the feedback waits for `recover`, which
+            // dispatches pending feedback ahead of any CI verdict.
+            Err(error) if review_feedback_retry(&receipt) => {
+                receipt["status"] = json!(AWAITING_CI_PHASE);
+                receipt
+                    .as_object_mut()
+                    .map(|fields| fields.remove(CI_RETRY_CAUSE_FIELD));
+                receipt[CI_WAIT_STOPPED_FIELD] = json!(format!(
+                    "review feedback arrived, but no attempt could be dispatched for it: {}",
+                    error.message
+                ));
+                save(store, &report.cook_id, &receipt)?;
             }
             Err(error) => {
                 receipt["status"] = json!("ci_gate_failed");
@@ -647,10 +747,11 @@ mod tests {
         })
         .unwrap()
         .unwrap();
-        assert_eq!(sleeps, [60, 120, 240], "intervals back off");
+        assert_eq!(sleeps, [60, 120, 120], "intervals back off up to the limit");
         assert_eq!(receipt["status"], "awaiting_ci");
         assert!(ci_outcome(&receipt).is_none());
-        assert!(cook_ci_reason(&receipt).contains("no required check was queued or running"));
+        assert!(cook_ci_reason(&receipt)
+            .contains("no required check was queued or running for 5 minutes"));
         assert_eq!(
             cook_ci_next_actions(&receipt),
             ["homeboy agent-task recover cook"]
@@ -667,13 +768,13 @@ mod tests {
         })
         .unwrap()
         .unwrap();
-        assert_eq!(sleeps, [60, 120, 240, 240, 240, 240, 240, 240, 240]);
+        assert_eq!(sleeps, [60, 120, 240, 240, 240, 240, 240, 240, 180]);
         let persisted = cook_ci_status_in(&store, "cook").unwrap().unwrap();
         assert_eq!(persisted, receipt);
         assert_eq!(receipt["status"], "awaiting_ci");
         let reason = cook_ci_reason(&receipt);
         assert!(
-            reason.contains("still queued or running after 31 minutes"),
+            reason.contains("still queued or running after 30 minutes"),
             "{reason}"
         );
         assert!(reason.contains("`recover` polls again"), "{reason}");
@@ -682,14 +783,39 @@ mod tests {
             ["homeboy agent-task recover cook"]
         );
 
-        // `recover` re-polls; a fresh receipt no longer says the wait stopped.
+        // A `recover` poll that finds CI still pending runs outside the
+        // driver's wait, so nothing polls afterwards: it keeps offering
+        // `recover`, never a watch on a driver that is gone.
         let source = Scripted::new(vec![(open_pr(), check("IN_PROGRESS"))]);
         let receipt = repoll_cook_ci_in(&store, "cook", &source).unwrap().unwrap();
-        assert!(receipt.get("wait_stopped").is_none());
+        assert_eq!(receipt["status"], "awaiting_ci");
+        assert!(receipt["wait_stopped"].is_string(), "{receipt:#}");
         assert_eq!(
             cook_ci_next_actions(&receipt),
+            ["homeboy agent-task recover cook"]
+        );
+        assert!(cook_ci_reason(&receipt).contains("stopped polling"));
+
+        // A driver that resumes the wait clears it: the driver polls again.
+        let source = Scripted::new(vec![(open_pr(), check("IN_PROGRESS"))]);
+        let mut resumed = cadence();
+        resumed.ceiling = Duration::from_secs(60);
+        let mut polled = Vec::new();
+        await_cook_ci(&store, "cook", &source, resumed, &mut |_| {
+            polled.push(cook_ci_status_in(&store, "cook").unwrap().unwrap())
+        })
+        .unwrap();
+        assert!(polled[0].get("wait_stopped").is_none(), "{:#}", polled[0]);
+        assert_eq!(
+            cook_ci_next_actions(&polled[0]),
             ["homeboy agent-task status cook --watch"]
         );
+
+        // A `recover` poll that settles the receipt drops it.
+        let source = Scripted::new(vec![(open_pr(), check("SUCCESS"))]);
+        let receipt = repoll_cook_ci_in(&store, "cook", &source).unwrap().unwrap();
+        assert_eq!(receipt["status"], "completed");
+        assert!(receipt.get("wait_stopped").is_none());
     }
 
     #[test]

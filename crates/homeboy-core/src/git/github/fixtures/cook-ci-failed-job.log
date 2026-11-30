@@ -28,6 +28,18 @@
 2026-11-30T18:24:40.8956105Z Secret source: Actions
 2026-11-30T18:24:40.8957246Z Cache mode: write
 2026-11-30T18:24:40.8958610Z Prepare workflow directory
+2026-11-30T18:24:41.1000000Z ##[group]Run if [ -z "${HOMEBOY_TOKEN:-}" ]; then
+2026-11-30T18:24:41.1000001Z [36;1mif [ -z "${HOMEBOY_TOKEN:-}" ]; then[0m
+2026-11-30T18:24:41.1000002Z [36;1m  echo "::error::HOMEBOY_TOKEN is not set; the PR comment cannot be posted"[0m
+2026-11-30T18:24:41.1000003Z [36;1m  exit 1[0m
+2026-11-30T18:24:41.1000004Z [36;1mfi[0m
+2026-11-30T18:24:41.1000005Z [36;1mif ! command -v homeboy >/dev/null; then[0m
+2026-11-30T18:24:41.1000006Z [36;1m  echo "::error title=Homeboy missing::homeboy is not on PATH"[0m
+2026-11-30T18:24:41.1000007Z [36;1m  exit 1[0m
+2026-11-30T18:24:41.1000008Z [36;1mfi[0m
+2026-11-30T18:24:41.1000009Z [36;1mecho "##[error]this step echoes an annotation in its own source"[0m
+2026-11-30T18:24:41.1000100Z shell: /usr/bin/bash -e {0}
+2026-11-30T18:24:41.1000200Z ##[endgroup]
 2026-11-30T18:36:24.3809139Z Homeboy phase heartbeat::command_execution running for 660s; run github://Extra-Chill/homeboy/actions/runs/46483088810#candidate.
 2026-11-30T18:37:24.4050274Z Homeboy phase heartbeat::command_execution running for 720s; run github://Extra-Chill/homeboy/actions/runs/46483088810#candidate.
 2026-11-30T18:38:24.4285240Z Homeboy phase heartbeat::command_execution running for 780s; run github://Extra-Chill/homeboy/actions/runs/46483088810#candidate.

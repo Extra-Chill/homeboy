@@ -15,8 +15,17 @@ stops on a pending receipt, the receipt stays `awaiting_ci`, its `wait_stopped`
 field and `reason` say why, and `next_actions` offers `recover`.
 `agent-task status COOK_ID` reads the
 durable CI receipt without network access and reports its `reason` and
-`next_actions`. `agent-task recover COOK_ID` polls once on demand. Recovery
-preflight does not poll.
+`next_actions`. `agent-task recover COOK_ID` polls once on demand. A `recover`
+poll that finds CI still pending keeps `wait_stopped`, because nothing polls
+after it, so `recover` stays the next action. Recovery preflight does not poll.
+
+Review feedback does not wait for CI. While the driver waits on CI,
+`agent-task cook-feedback` records the feedback instead of refusing it, and the
+driver checks for pending feedback before every poll. When it finds some, it
+stops waiting, the receipt becomes `ci_retrying` with `retry_cause:
+review_feedback`, and the next attempt is dispatched with the feedback on the
+published PR branch. Feedback is still refused while the Cook is doing provider
+or gate work.
 
 Required check names come from branch protection and branch rules when those
 are readable. Otherwise every reported check matters. Missing required checks
@@ -30,9 +39,12 @@ How each outcome settles:
 - **Red checks** are recorded as `ci_gate_failed`, with names and log URLs in
   `evidence.feedback` and a bounded failure excerpt on each failing check
   (`log_excerpt`). The excerpt keeps the lines that identify the failure, each
-  with a little context: failed tests and their captured output, panics, stack
-  overflows, compiler errors, `::error::` annotations and the test summary.
-  Repeated lines are kept once. A log with none of these yields its tail. The failing checks are handed back to the agent as Cook
+  with a little context. It fills its budget by priority: the test summary,
+  then failed tests and their captured output, then panics, stack overflows and
+  compiler errors, then `::error` / `##[error]` annotations at the start of a
+  line (workflow script source that echoes one is not an annotation). Repeated
+  lines are kept once. A log with none of these yields its tail. The failing
+  checks are handed back to the agent as Cook
   feedback. The receipt becomes `ci_retrying`, and the next attempt is
   dispatched through the recovery planner on the published PR branch.
   - This happens only while the attempt budget allows. When no further

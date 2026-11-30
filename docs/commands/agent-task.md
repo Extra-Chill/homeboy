@@ -1130,7 +1130,11 @@ homeboy agent-task cook \
 The Cook then needs no operator:
 
 - After it publishes the PR, the Cook reports `awaiting_ci`, and its driver
-  polls the PR's required checks once a minute.
+  polls the PR's required checks while they are queued or running, backing off
+  from one minute to five, for up to six hours.
+- **Review feedback** submitted with `agent-task cook-feedback` during the CI
+  wait is recorded. The driver stops waiting at its next poll and dispatches
+  the next attempt with the feedback.
 - **Green checks** settle the Cook as `review_ready`. A merged PR also settles
   it as `review_ready`, and the normal Cook notification fires.
 - **A red required check** goes back to the agent. The failing checks are
@@ -1150,7 +1154,9 @@ The CI receipt is visible in three places: `agent-task status`,
 `agent-task diagnose` (as `verify_ci`) and `runs dossier` (as
 `cook.verify_ci`). Each one advertises only the actions that are legal next:
 
-- While the Cook is `awaiting_ci`, watching it is the only action.
+- While the Cook is `awaiting_ci`, watching it is the only action. Once the
+  driver stops waiting on a still-pending receipt, `agent-task recover` polls
+  again.
 - While it is `ci_retrying`, you follow the successor attempt.
 - A settled red receipt offers `agent-task recover`.
 

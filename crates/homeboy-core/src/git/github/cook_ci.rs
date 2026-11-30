@@ -58,16 +58,33 @@ pub const LOG_EXCERPT_MAX_BYTES: usize = 6_000;
 /// Characters kept of one log line; JSON test events embed whole captures.
 const LOG_EXCERPT_MAX_LINE_CHARS: usize = 400;
 
-/// Why a log line identifies a failure, which decides its context window.
+/// Why a log line identifies a failure, which decides its context window and
+/// its claim on the excerpt budget: variants are listed most important first.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FailureLine {
     /// A failed test (`FAIL [`, `"event":"failed"`, `... FAILED`, `---- t stdout ----`):
     /// the lines after it are the test's captured panic or stdout.
     Test,
-    /// A panic, stack overflow, compiler diagnostic or `::error::` annotation.
+    /// A panic, stack overflow or compiler diagnostic.
     Diagnostic,
+    /// A workflow `::error` or `##[error]` annotation at the start of a line.
+    /// Workflow script source that merely echoes one is not an annotation.
+    Annotation,
     /// The run's verdict (`test result: FAILED`, `N passed; M failed`).
     Summary,
+}
+
+impl FailureLine {
+    /// Lines of context kept before and after a matched line.
+    fn context(self, line: &str) -> (usize, usize) {
+        match self {
+            // A JSON test event carries its captured output inline.
+            Self::Test if line.starts_with('{') => (0, 0),
+            Self::Test => (1, 8),
+            Self::Diagnostic => (2, 3),
+            Self::Annotation | Self::Summary => (0, 0),
+        }
+    }
 }
 
 fn classify_failure_line(line: &str) -> Option<FailureLine> {
@@ -87,13 +104,15 @@ fn classify_failure_line(line: &str) -> Option<FailureLine> {
     {
         return Some(FailureLine::Summary);
     }
-    let diagnostic = line.contains("panicked at")
+    if line.contains("panicked at")
         || line.contains("has overflowed its stack")
         || trimmed.starts_with("error[E")
         || trimmed.starts_with("error:")
-        || line.contains("::error::")
-        || line.contains("##[error]");
-    diagnostic.then_some(FailureLine::Diagnostic)
+    {
+        return Some(FailureLine::Diagnostic);
+    }
+    (trimmed.starts_with("::error") || trimmed.starts_with("##[error]"))
+        .then_some(FailureLine::Annotation)
 }
 
 /// A log line without its GitHub Actions timestamp, ANSI colors or trailing
@@ -126,12 +145,13 @@ fn normalize_log_line(line: &str) -> String {
 }
 
 /// The lines of `log` that identify the failure, each with a little context,
-/// within [`LOG_EXCERPT_MAX_LINES`] and [`LOG_EXCERPT_MAX_BYTES`]: failed
-/// tests with their captured output, panics, stack overflows, compiler
-/// errors, `::error::` annotations and the summary verdict. Repeated lines are
-/// kept once and skipped regions are marked `...`. A log with no such line
-/// yields its tail, because post-job cleanup is noise only when a failure
-/// line exists to show instead.
+/// within [`LOG_EXCERPT_MAX_LINES`] and [`LOG_EXCERPT_MAX_BYTES`]. The budget
+/// is filled by priority: the summary verdict first, then failed tests with
+/// their captured output, then panics, stack overflows and compiler errors,
+/// then workflow error annotations, so early noise cannot push a real failure
+/// out. The excerpt keeps log order; repeated lines are kept once and skipped
+/// regions are marked `...`. A log with no such line yields its tail, because
+/// post-job cleanup is noise only when a failure line exists to show instead.
 pub fn failure_log_excerpt(log: &str) -> Option<String> {
     let lines = log
         .lines()
@@ -145,63 +165,65 @@ pub fn failure_log_excerpt(log: &str) -> Option<String> {
     if classes.iter().all(Option::is_none) {
         return log_tail(&lines);
     }
-    // Context window per matched line; summaries are reserved budget so the
-    // verdict survives however many failures precede it.
+    let mut selected = std::collections::BTreeSet::new();
     // A repeated failure line (nextest replays `FAIL` in its summary) adds no
     // context of its own.
-    let mut keep = vec![false; lines.len()];
-    let mut summary = vec![false; lines.len()];
     let mut anchors = std::collections::HashSet::new();
-    for (index, class) in classes.iter().enumerate() {
-        if class.is_none() || !anchors.insert(lines[index].trim()) {
-            continue;
-        }
-        let (before, after) = match class {
-            // A JSON test event carries its captured output inline.
-            Some(FailureLine::Test) if lines[index].starts_with('{') => (0, 0),
-            Some(FailureLine::Test) => (1, 8),
-            Some(FailureLine::Diagnostic) => (2, 3),
-            Some(FailureLine::Summary) => {
-                summary[index] = true;
+    for tier in [
+        FailureLine::Summary,
+        FailureLine::Test,
+        FailureLine::Diagnostic,
+        FailureLine::Annotation,
+    ] {
+        for (index, _) in classes
+            .iter()
+            .enumerate()
+            .filter(|(_, class)| **class == Some(tier))
+        {
+            if !anchors.insert(lines[index].trim()) {
                 continue;
             }
-            None => continue,
-        };
-        let end = (index + after).min(lines.len() - 1);
-        keep[index.saturating_sub(before)..=end].fill(true);
+            let (before, after) = tier.context(&lines[index]);
+            let window = index.saturating_sub(before)..=(index + after).min(lines.len() - 1);
+            // The whole window when it fits, else the matched line alone.
+            for candidate in [window, index..=index] {
+                let mut grown = selected.clone();
+                grown.extend(candidate);
+                if fits_excerpt_budget(&render_excerpt(&lines, &grown)) {
+                    selected = grown;
+                    break;
+                }
+            }
+        }
     }
+    log_tail(&render_excerpt(&lines, &selected))
+}
+
+/// The selected lines in log order, each distinct line once, with `...`
+/// wherever lines were skipped between them.
+fn render_excerpt<'a>(
+    lines: &'a [String],
+    selected: &std::collections::BTreeSet<usize>,
+) -> Vec<&'a str> {
     let mut seen = std::collections::HashSet::new();
-    let mut unique = |index: usize| seen.insert(lines[index].trim());
-    let summaries = (0..lines.len())
-        .filter(|&index| summary[index] && unique(index))
-        .collect::<Vec<_>>();
-    let summary_bytes: usize = summaries.iter().map(|&i| lines[i].len() + 1).sum();
-    let mut excerpt: Vec<&str> = Vec::new();
-    let mut bytes = summary_bytes;
-    let mut previous = None;
-    for index in (0..lines.len()).filter(|&index| keep[index] && !summary[index]) {
-        if !unique(index) {
+    let mut excerpt = Vec::new();
+    let mut previous: Option<usize> = None;
+    for &index in selected {
+        if !seen.insert(lines[index].trim()) {
             continue;
         }
-        let gap = previous.is_some_and(|previous| index > previous + 1);
-        let needed = lines[index].len() + 1 + if gap { 4 } else { 0 };
-        let room = LOG_EXCERPT_MAX_LINES.saturating_sub(summaries.len() + usize::from(gap));
-        if excerpt.len() >= room || bytes + needed > LOG_EXCERPT_MAX_BYTES {
-            break;
-        }
-        if gap {
+        if previous.is_some_and(|previous| index > previous + 1) {
             excerpt.push("...");
         }
-        excerpt.push(&lines[index]);
-        bytes += needed;
+        excerpt.push(lines[index].as_str());
         previous = Some(index);
     }
-    if !excerpt.is_empty() && !summaries.is_empty() {
-        excerpt.push("...");
-    }
-    excerpt.extend(summaries.iter().map(|&index| lines[index].as_str()));
-    excerpt.truncate(LOG_EXCERPT_MAX_LINES);
-    log_tail(&excerpt)
+    excerpt
+}
+
+fn fits_excerpt_budget(excerpt: &[&str]) -> bool {
+    excerpt.len() <= LOG_EXCERPT_MAX_LINES
+        && excerpt.iter().map(|line| line.len() + 1).sum::<usize>() <= LOG_EXCERPT_MAX_BYTES + 1
 }
 
 /// The last [`LOG_EXCERPT_MAX_LINES`] lines within [`LOG_EXCERPT_MAX_BYTES`].
@@ -699,6 +721,9 @@ mod tests {
         assert!(!excerpt.contains("git config --local"), "{excerpt}");
         assert!(!excerpt.contains("Cleaning up orphan processes"));
         assert!(!excerpt.contains("HOMEBOY_FAILURE_DIGEST_FILE"));
+        // Workflow script source that echoes an annotation is not one.
+        assert!(!excerpt.contains("echo "), "{excerpt}");
+        assert!(excerpt.contains("##[error]Process completed with exit code 1."));
         assert!(!excerpt.contains('\u{1b}'));
         assert!(excerpt.lines().count() <= LOG_EXCERPT_MAX_LINES);
         assert!(excerpt.len() <= LOG_EXCERPT_MAX_BYTES);
@@ -711,5 +736,34 @@ mod tests {
             .map(|line| line.trim())
             .collect::<std::collections::HashSet<_>>();
         assert_eq!(unique.len(), lines.len(), "repeated lines are kept once");
+    }
+
+    /// Annotations ahead of the failure on a multi-failure log yield the
+    /// budget to failed tests and panics.
+    #[test]
+    fn cook_ci_failure_excerpt_fills_the_budget_by_priority() {
+        let mut log = (0..80)
+            .map(|n| format!("##[error]step {n} reported a problem"))
+            .collect::<Vec<_>>();
+        for test in ["alpha", "beta"] {
+            log.push(format!("        FAIL [   1.000s] crate tests::{test}"));
+            log.push(format!(
+                "    thread 'tests::{test}' panicked at src/lib.rs:1:1:"
+            ));
+            log.push(format!("    {test} went wrong"));
+        }
+        log.push("error[E0308]: mismatched types".into());
+        let excerpt = failure_log_excerpt(&log.join("\n")).unwrap();
+        for test in ["alpha", "beta"] {
+            assert!(
+                excerpt.contains(&format!("crate tests::{test}")),
+                "{excerpt}"
+            );
+            assert!(excerpt.contains(&format!("{test} went wrong")), "{excerpt}");
+        }
+        assert!(excerpt.contains("error[E0308]: mismatched types"));
+        assert!(excerpt.contains("##[error]step 0 reported a problem"));
+        assert!(!excerpt.contains("##[error]step 60 reported a problem"));
+        assert!(excerpt.lines().count() <= LOG_EXCERPT_MAX_LINES);
     }
 }
