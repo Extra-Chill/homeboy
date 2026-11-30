@@ -100,7 +100,8 @@ pub(super) fn guard_prepared_untagged_release(
 /// Generate changelog entries from the commits since the last tag.
 ///
 /// Returns an empty map when the changelog is already ahead of the latest tag
-/// or when an empty release is explicitly forced.
+/// or when a dependency refresh forces an empty release. An explicit bump with
+/// no commits records a "no source changes" rebuild entry instead.
 pub(super) fn generate_changelog_entries(
     component: &Component,
     component_id: &str,
@@ -110,6 +111,9 @@ pub(super) fn generate_changelog_entries(
     let (latest_tag, commits) = resolve_tag_and_commits(release_scope)?;
 
     if commits.is_empty() {
+        if options.bump_policy.bump_type_explicit {
+            return Ok(no_source_changes_entries());
+        }
         if options.bump_policy.force_empty_release {
             return Ok(std::collections::HashMap::new());
         }
@@ -174,6 +178,16 @@ pub(super) fn generate_changelog_entries(
     );
 
     Ok(entries)
+}
+
+/// Changelog entry for an explicit bump with no commits since the last tag:
+/// the release only rebuilds artifacts with the current tooling (#19599).
+fn no_source_changes_entries() -> std::collections::HashMap<String, Vec<String>> {
+    let version = homeboy_core::build_identity::current().version;
+    std::collections::HashMap::from([(
+        "changed".to_string(),
+        vec![format!("Rebuilt with homeboy {version}; no source changes")],
+    )])
 }
 
 fn read_changelog_for_release(

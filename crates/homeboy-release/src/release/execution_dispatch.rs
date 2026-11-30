@@ -1902,30 +1902,32 @@ mod tests {
 
     #[test]
     fn cleanup_runs_after_publish_failure_because_durable_artifacts_are_recoverable() {
-        let component = Component {
-            id: "fixture".to_string(),
-            local_path: "/tmp/fixture".to_string(),
-            ..Default::default()
-        };
-        let options = ReleaseOptions {
-            bump_type: "patch".to_string(),
-            ..Default::default()
-        };
-        let mut context = ReleaseExecutionContext {
-            component: &component,
-            extensions: &[],
-            component_id: "fixture",
-            options: &options,
-            roots: test_roots(),
-            state: ReleaseState::default(),
-            publish_failed: true,
-        };
-        let step = plan_step("cleanup");
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let component = Component {
+                id: "fixture".to_string(),
+                local_path: "/tmp/fixture".to_string(),
+                ..Default::default()
+            };
+            let options = ReleaseOptions {
+                bump_type: "patch".to_string(),
+                ..Default::default()
+            };
+            let mut context = ReleaseExecutionContext {
+                component: &component,
+                extensions: &[],
+                component_id: "fixture",
+                options: &options,
+                roots: test_roots(),
+                state: ReleaseState::default(),
+                publish_failed: true,
+            };
+            let step = plan_step("cleanup");
 
-        let result = execute_release_plan_step(&step, &mut context)
-            .expect("dispatch")
-            .expect("cleanup result");
-        assert_eq!(result.status, ReleaseStepStatus::Success);
+            let result = execute_release_plan_step(&step, &mut context)
+                .expect("dispatch")
+                .expect("cleanup result");
+            assert_eq!(result.status, ReleaseStepStatus::Success);
+        });
     }
 
     #[test]

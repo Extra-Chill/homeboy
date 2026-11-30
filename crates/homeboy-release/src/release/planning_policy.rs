@@ -11,7 +11,10 @@ pub(super) fn release_skip_plan(
     // Detect "release already exists at HEAD" before other skip reasons so a
     // forced re-run after a prior partial release surfaces a clear message
     // instead of a confusing next-version changelog contract error (#4316).
-    if let Some(tag) = release_already_at_head {
+    // An explicit `--bump` is the operator asking for a new release on top of
+    // the published one (e.g. rebuilding artifacts with fixed tooling, #19599);
+    // repairing the existing tag stays on `--head`.
+    if let Some(tag) = release_already_at_head.filter(|_| !options.bump_policy.bump_type_explicit) {
         return Some(skipped_release_plan(
             component_id,
             "release-already-at-head",
@@ -21,7 +24,7 @@ pub(super) fn release_skip_plan(
                  is checked out. No new tag, release commit, or GitHub Release is needed. \
                  To finish/repair publish steps for this tag, run: \
                  homeboy release {component_id} --head. \
-                 To make a new release on top, commit new work first.",
+                 To make a new release on top, commit new work or pass an explicit --bump.",
                 tag = tag,
                 component_id = component_id,
             ),
@@ -261,9 +264,8 @@ mod tests {
 
     #[test]
     fn skip_plan_detects_release_already_at_head_before_other_reasons() {
-        // Even when there are no releasable commits and a forced bump is set —
-        // exactly the state that produced the confusing next-version changelog
-        // contract error in issue #4316 — the planner should report
+        // A forced empty release that did not come from an explicit `--bump`
+        // (e.g. a re-run after a prior partial release, issue #4316) reports
         // "release-already-at-head" as the primary skip reason.
         let options = ReleaseOptions {
             skip_checks: true,

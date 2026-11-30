@@ -21,6 +21,8 @@ mod changelog_history;
 mod dependency_refresh;
 #[cfg(test)]
 mod dependency_refresh_tests;
+#[cfg(test)]
+mod forced_rebuild_tests;
 pub mod operation_record;
 mod orchestrator;
 mod package_recovery;
