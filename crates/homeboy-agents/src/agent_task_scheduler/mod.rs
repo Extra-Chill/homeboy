@@ -57,7 +57,9 @@ use candidate_adoption::{
 pub use engine::*;
 use engine::{ResourceWait, RunningTask, ScheduledTask};
 use harvest::mark_timeout_workspace_candidates_incomplete;
-pub(crate) use harvest::{candidate_from_workspace, git_output, HarvestError};
+pub(crate) use harvest::{
+    candidate_from_workspace, git_output, HarvestError, FOREIGN_STASH_POP_DIAGNOSTIC,
+};
 use harvest::{
     committed_harvest_failure, committed_harvest_preflight_outcome,
     harvest_candidate_commit_in_store,

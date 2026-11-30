@@ -782,6 +782,8 @@ mod tests {
             let denial = decision.denial().expect("stash denied");
             assert_eq!(denial.matched_pattern.as_deref(), Some("git stash*"));
             assert!(denial.reason.contains("repository-global"));
+            assert!(denial.reason.contains("homeboy git baseline --"));
+            assert!(policy.evaluate("git stash pop").denial().is_some());
         });
     }
 

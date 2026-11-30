@@ -19,6 +19,7 @@ pub use mention_safety::neutralize_mentions;
 mod github_pr_comments;
 mod pr_merge_when_green;
 pub use pr_merge_when_green::{pr_merge_when_green, MergeHold, MergeWhenGreenOutput};
+mod baseline_run;
 mod github_types;
 mod operation_output;
 mod operations;
@@ -35,12 +36,14 @@ mod primitives_query;
 pub mod push_transport;
 pub mod release_download;
 mod remote_tracking_authority;
+mod stash_guard;
 pub mod subtree;
 mod transport;
 
 #[cfg(test)]
 mod operation_tests;
 
+pub use baseline_run::{run_against_base, BaselineRunOutput};
 pub use changes::{
     base_advance_warning, discard_worktree_changes, get_committed_files_changed_between, get_diff,
     get_dirty_files, get_files_changed_since, get_range_diff, get_uncommitted_changes,
@@ -140,6 +143,9 @@ pub use push_transport::{
     DEFAULT_NON_INTERACTIVE_PUSH_TIMEOUT,
 };
 pub use remote_tracking_authority::with_remote_tracking_authority_until;
+pub use stash_guard::{
+    foreign_stash_pops, stash_entries, stash_subject_branch, ForeignStashPop, StashEntry,
+};
 pub use transport::{
     apply_configured_transport, git_transport_env, git_transport_env_for_command,
     git_transport_env_for_remote, git_transport_env_for_repo,
