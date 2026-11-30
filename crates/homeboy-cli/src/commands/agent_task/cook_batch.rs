@@ -55,7 +55,101 @@ pub(crate) fn fanout_with_placement(
     }
 }
 
+/// The variables `--prompt-template` substitutes, in `{name}` form. One owner
+/// for rendering, validation, and the error that lists them.
+const PROMPT_TEMPLATE_VARIABLES: [&str; 5] =
+    ["issue_url", "issue_ref", "repo", "branch", "worktree"];
+
+/// Reject a cook-batch whose inputs are statically invalid: its issues, its
+/// `--prompt-template` variables, its `--join`, and the compiled workflow plan.
+/// It reads only the invocation and local files, so the controller runs it
+/// before placement preflight or any Lab handoff and fails in seconds (#19557).
+pub(crate) fn validate_static(args: &AgentTaskFanoutCookBatchArgs) -> Result<()> {
+    let children = parse_issues(&args.issues)?;
+    if let Some(template) = &args.prompt_template {
+        validate_prompt_template(template)?;
+    }
+    if let CookBatchJoin::MinSucceeded(min) = args.join {
+        if min as usize > children.len() {
+            return Err(Error::validation_invalid_argument(
+                "join",
+                format!(
+                    "--join {min} needs more children than the {} issues given",
+                    children.len()
+                ),
+                Some(min.to_string()),
+                None,
+            ));
+        }
+    }
+    // The repository resolves later; its name does not change the plan's shape.
+    let mut planned = args.clone();
+    planned.repo.get_or_insert_with(|| "repo".to_string());
+    super::super::workflow::validate(&compile(&planned, Placement::Auto, None)?)
+}
+
+/// Reject a `--prompt-template` placeholder `batch-prepare` would not
+/// substitute, naming the variables it does.
+fn validate_prompt_template(template: &str) -> Result<()> {
+    let Some(unknown) = unknown_prompt_template_placeholder(template) else {
+        return Ok(());
+    };
+    let variables = PROMPT_TEMPLATE_VARIABLES
+        .iter()
+        .map(|name| format!("{{{name}}}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(Error::validation_invalid_argument(
+        "prompt-template",
+        format!(
+            "unknown prompt template variable `{unknown}`; --prompt-template substitutes {variables}"
+        ),
+        Some(template.to_string()),
+        Some(vec![format!(
+            "Use single braces, for example `Fix {{issue_url}} on {{branch}}`. Valid variables: {variables}."
+        )]),
+    ))
+}
+
+/// The first `{{...}}` reference or unknown `{name}` placeholder in `template`.
+fn unknown_prompt_template_placeholder(template: &str) -> Option<String> {
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        let after = &rest[start + 1..];
+        if let Some(inner) = after.strip_prefix('{') {
+            if let Some(end) = inner.find("}}") {
+                return Some(format!("{{{{{}}}}}", &inner[..end]));
+            }
+        } else if let Some(end) = after.find('}') {
+            let name = &after[..end];
+            let placeholder = name
+                .chars()
+                .next()
+                .is_some_and(|first| first.is_ascii_alphabetic())
+                && name
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-'));
+            if placeholder && !PROMPT_TEMPLATE_VARIABLES.contains(&name) {
+                return Some(format!("{{{name}}}"));
+            }
+        }
+        rest = after;
+    }
+    None
+}
+
+/// Substitute each `PROMPT_TEMPLATE_VARIABLES` entry with its value.
+fn render_prompt_template(template: &str, values: [&str; 5]) -> String {
+    PROMPT_TEMPLATE_VARIABLES
+        .iter()
+        .zip(values)
+        .fold(template.to_string(), |prompt, (name, value)| {
+            prompt.replace(&format!("{{{name}}}"), value)
+        })
+}
+
 fn cook_batch(mut args: AgentTaskFanoutCookBatchArgs, placement: Placement) -> CmdResult<Value> {
+    validate_static(&args)?;
     let children = parse_issues(&args.issues)?;
     let selection = match args.repo.as_deref() {
         Some(repo) => repo.to_string(),
@@ -99,19 +193,6 @@ fn cook_batch(mut args: AgentTaskFanoutCookBatchArgs, placement: Placement) -> C
     let mut repro = args.cook.repro.clone();
     repro.snapshot_file_inputs()?;
     homeboy::agents::agent_task_service::validate_reviewer_visible_gates(&repro.repro, None)?;
-    if let CookBatchJoin::MinSucceeded(min) = args.join {
-        if min as usize > children.len() {
-            return Err(Error::validation_invalid_argument(
-                "join",
-                format!(
-                    "--join {min} needs more children than the {} issues given",
-                    children.len()
-                ),
-                Some(min.to_string()),
-                None,
-            ));
-        }
-    }
     let (_, component) = super::run::cook_repository_names_for_selection(&selection)?;
     args.repo = Some(component.clone());
     let bundle_runner = match placement {
@@ -423,12 +504,10 @@ pub(super) fn batch_prepare(args: AgentTaskBatchPrepareArgs) -> CmdResult<Value>
             let worktree = native_handle_for_branch(&component, &branch)?;
             let prompt = match &args.prompt_template {
                 _ if issue_prompts.contains_key(&issue.key) => issue_prompts[&issue.key].clone(),
-                Some(template) => template
-                    .replace("{issue_url}", &issue.url)
-                    .replace("{issue_ref}", &issue.key)
-                    .replace("{repo}", &repository)
-                    .replace("{branch}", &branch)
-                    .replace("{worktree}", &worktree),
+                Some(template) => render_prompt_template(
+                    template,
+                    [&issue.url, &issue.key, &repository, &branch, &worktree],
+                ),
                 None => default_task_prompt(&issue.url),
             };
             Ok(json!({
@@ -1122,6 +1201,41 @@ mod tests {
             instance,
             definition.instance_id(&BTreeMap::new(), Some("again"))
         );
+    }
+
+    /// #19557: a bad `--prompt-template` reference fails statically, naming
+    /// the variables, and `--help` documents those variables.
+    #[test]
+    fn prompt_template_variables_are_validated_before_submission() {
+        let batch = |template: &str| {
+            let mut argv = vec!["--verify", "true", "--prompt-template", template];
+            argv.extend(ISSUES);
+            validate_static(&parse(&argv))
+        };
+        for bad in [
+            "Fix {{issue.url}}",
+            "Fix {{item.issue_url}}",
+            "Fix {issue.url}",
+        ] {
+            let error = batch(bad).unwrap_err().to_string();
+            assert!(
+                error.contains("unknown prompt template variable"),
+                "{error}"
+            );
+            for name in PROMPT_TEMPLATE_VARIABLES {
+                assert!(error.contains(&format!("{{{name}}}")), "{error}");
+            }
+        }
+        batch("Fix {issue_url} ({issue_ref}) in {repo} on {branch} at {worktree}; keep {} as is")
+            .expect("known variables validate");
+
+        let help = Cli::try_parse_from(["homeboy", "agent-task", "fanout", "cook-batch", "--help"])
+            .err()
+            .expect("--help exits")
+            .to_string();
+        for name in PROMPT_TEMPLATE_VARIABLES {
+            assert!(help.contains(&format!("{{{name}}}")), "{help}");
+        }
     }
 
     /// #17837: a per-child prompt file is snapshotted into the plan at
