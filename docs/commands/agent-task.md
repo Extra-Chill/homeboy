@@ -317,6 +317,13 @@ homeboy agent-task cook --issue https://github.com/org/repo/issues/12 \
 
 - The review runs after every deterministic gate passes and before commit,
   push and PR. It sees the committed candidate in a detached checkout.
+- The review runs where the `--verify` gates run, at the same placement and
+  through the same runner path (`homeboy review ai` as a gate command, with the
+  reviewer extension linked into the gate environment). For a Lab-placed Cook
+  the reviewer must be installed and authenticated on the runner.
+- Admission and `--preview` probe the reviewer at that placement
+  (`review ai --preflight-only`). A reviewer that cannot run there refuses the
+  Cook before any work (`self_review_unavailable`).
 - The request's `rubric` carries the task text (the task instructions plus any
   operator feedback) and the repository's root `AGENTS.md` at the candidate.
   Homeboy adds no rubric of its own.

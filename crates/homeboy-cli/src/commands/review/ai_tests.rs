@@ -55,6 +55,7 @@ import json, sys, time
 r=json.load(sys.stdin)
 mode=r['settings']['mode']
 if mode=='timeout': time.sleep(5)
+if mode=='task': assert r['rubric']['task']=='Fix the caller', r
 if mode=='overflow':
     sys.stdout.write('x'*5000000); sys.stdout.flush(); time.sleep(5)
 if mode=='invalid': print('invalid'); sys.exit(0)
@@ -182,5 +183,36 @@ fn ai_umbrella_attachment_keeps_deterministic_failures_and_renders_advisory_find
             .hints
             .iter()
             .any(|hint| hint.contains("diff cap")));
+    });
+}
+
+/// Cook self-review (#19613) runs `review ai --preflight-only` at its
+/// placement before any work, then the review with the Cook's task.
+#[test]
+fn ai_cli_preflight_resolves_the_reviewer_without_a_candidate_and_carries_the_task() {
+    homeboy_core::test_support::with_isolated_home(|home| {
+        let (repo, base, _) = fixture(home.path(), "task");
+        let probe = |extension: &str| {
+            let mut args = Cli::try_parse_from([
+                "review",
+                "ai",
+                "--path",
+                repo.to_str().unwrap(),
+                "--extension",
+                extension,
+                "--preflight-only",
+            ])
+            .unwrap()
+            .review;
+            args.project_effective_child_args().unwrap();
+            run(args)
+        };
+        let (output, code) = probe("fixture-review").unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(output["preflight"]["provider"], "fixture-review/review");
+        assert!(probe("missing-review").is_err());
+
+        let (output, _) = invoke(&repo, &base, &["--task", "Fix the caller"]).unwrap();
+        assert_eq!(output["ai"]["execution"], "completed", "{output:#}");
     });
 }

@@ -1,9 +1,11 @@
 use super::*;
 
 /// Extensions declared by the admitted component and by every portable
-/// `homeboy.json` in the executing checkout (#15383, #17569).
+/// `homeboy.json` in the executing checkout (#15383, #17569), plus the
+/// extensions the gate names by id.
 pub(super) fn declared_component_extension_ids(
     admitted_component_id: Option<&str>,
+    named_extensions: &[String],
     cwd: &Path,
 ) -> std::collections::BTreeSet<String> {
     let mut components = Vec::new();
@@ -46,6 +48,7 @@ pub(super) fn declared_component_extension_ids(
         .into_iter()
         .filter_map(|component| component.extensions)
         .flat_map(|linked| linked.into_keys())
+        .chain(named_extensions.iter().cloned())
         .collect()
 }
 
@@ -60,7 +63,11 @@ pub(super) fn with_controller_extension_sources(
     if !policy.isolate_home {
         return policy;
     }
-    for id in declared_component_extension_ids(policy.admitted_component_id.as_deref(), cwd) {
+    for id in declared_component_extension_ids(
+        policy.admitted_component_id.as_deref(),
+        &policy.named_extensions,
+        cwd,
+    ) {
         if policy.extension_inputs.iter().any(|input| input.id == id)
             || policy
                 .extension_sources

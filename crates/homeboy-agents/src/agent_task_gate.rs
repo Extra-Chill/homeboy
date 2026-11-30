@@ -320,6 +320,11 @@ pub struct AgentTaskGateEnvironmentPolicy {
     /// and revision through the ordinary extension install path (#17769).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extension_sources: Vec<AgentTaskGateExtensionSource>,
+    /// Extensions the gate command selects by id beyond its components'
+    /// declared ones (Cook self-review's reviewer). They are linked and
+    /// provisioned exactly like declared extensions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named_extensions: Vec<String>,
     #[serde(default)]
     pub data_inputs: Vec<data_inputs::GateInput>,
     #[serde(default)]
@@ -446,6 +451,7 @@ impl Default for AgentTaskGateEnvironmentPolicy {
             component_cwd: None,
             extension_inputs: Vec::new(),
             extension_sources: Vec::new(),
+            named_extensions: Vec::new(),
             data_inputs: Vec::new(),
             requirements: AgentTaskGateRequirements::default(),
         }
@@ -520,6 +526,17 @@ impl VerifyGateOptions {
     pub fn preflight(&self, workspace: &Path) -> Result<()> {
         let root = homeboy_core::git::repo_root(workspace);
         preflight::preflight_verify_gate_options(root.as_deref().unwrap_or(workspace), self)
+    }
+
+    /// Check that the declared self-review reviewer runs at the gates'
+    /// placement (#19613). Part of [`Self::preflight`]; Cook preview runs it
+    /// alone because it defers the rest of gate preflight to submission.
+    pub fn preflight_self_review(&self, workspace: &Path) -> Result<()> {
+        let Some(policy) = &self.self_review else {
+            return Ok(());
+        };
+        let root = homeboy_core::git::repo_root(workspace);
+        policy.preflight(root.as_deref().unwrap_or(workspace), self)
     }
 
     pub fn gate_timeout(&self) -> Duration {
@@ -1145,6 +1162,7 @@ impl AgentTaskGateEnvironment {
                 })
                 .collect(),
             extension_sources: Vec::new(),
+            named_extensions: Vec::new(),
         }
     }
 }

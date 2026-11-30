@@ -49,10 +49,10 @@ pub(super) fn review_green_candidate(
     );
     let review = review_candidate(
         policy,
+        &options.gates,
         super::cook_workspace::admitted_registration_id(options).as_deref(),
         std::path::Path::new(&repository),
-        candidate_sha,
-        &base,
+        (candidate_sha, &base),
         task.as_deref(),
     );
     homeboy_core::log_status!(

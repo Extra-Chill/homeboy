@@ -814,6 +814,7 @@ fn replacing_gate_environment_preserves_declared_variables_and_reports_policy() 
         component_cwd: None,
         extension_inputs: Vec::new(),
         extension_sources: Vec::new(),
+        named_extensions: Vec::new(),
         data_inputs: Vec::new(),
         requirements: AgentTaskGateRequirements::default(),
     };

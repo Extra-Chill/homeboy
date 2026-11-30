@@ -124,7 +124,10 @@ private package is installed; invoke it on a managed runner after installing and
 authenticating the package there. Automatic private-package offload is not implied.
 
 The reusable service is `homeboy_review::review::ai::run`. Cook uses it for
-opt-in self-review before publication (`agent-task cook --self-review`).
+opt-in self-review before publication (`agent-task cook --self-review`), running
+`review ai` as a gate command at the Cook's gate placement. `--task <text>`
+fills the rubric's `task`. `--preflight-only` resolves the reviewer without a
+candidate and exits non-zero when none can run on this host.
 
 The standalone quality commands now live under `review`:
 

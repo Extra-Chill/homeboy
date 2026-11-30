@@ -11,6 +11,7 @@ pub(super) struct SelectedGateEnvironment {
     pub(super) isolate_download_cache: bool,
     pub(super) admitted_component_id: Option<String>,
     pub(super) component_cwd: Option<String>,
+    pub(super) named_extensions: Vec<String>,
     /// Isolated HOME, when the policy isolates it.
     pub(super) isolated_home: Option<PathBuf>,
     pub(super) extension_sources: Vec<AgentTaskGateExtensionSource>,
@@ -207,7 +208,11 @@ impl SelectedGateEnvironment {
         let Some(home) = self.isolated_home.clone() else {
             return Ok(());
         };
-        let ids = declared_component_extension_ids(self.admitted_component_id.as_deref(), cwd);
+        let ids = declared_component_extension_ids(
+            self.admitted_component_id.as_deref(),
+            &self.named_extensions,
+            cwd,
+        );
         let Ok(host_extensions) = homeboy_core::paths::extensions() else {
             return Ok(());
         };

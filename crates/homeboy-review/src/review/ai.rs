@@ -110,7 +110,42 @@ pub struct AiReviewResult {
     pub duration_ms: u64,
 }
 
+/// Reference of the outcome a `review ai` run hands to an enclosing
+/// deterministic gate through its artifact handoff. The `gate-outcome`
+/// prefix makes the gate keep it on success, not only on failure.
+pub const GATE_ARTIFACT_REFERENCE: &str = "homeboy://gate-outcome/review-ai";
+
+/// The candidate-bound outcome of one review: what a caller that gates on the
+/// review (Cook self-review) records. Raw provider streams stay out of it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AiReviewOutcome {
+    pub provider: String,
+    pub base_sha: String,
+    pub head_sha: String,
+    pub execution: AiReviewExecution,
+    pub verdict: AiReviewVerdict,
+    #[serde(default)]
+    pub findings: Vec<HomeboyFinding>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub duration_ms: u64,
+}
+
 impl AiReviewResult {
+    pub fn outcome(&self) -> AiReviewOutcome {
+        AiReviewOutcome {
+            provider: self.provider.clone(),
+            base_sha: self.request.base_sha.clone(),
+            head_sha: self.request.head_sha.clone(),
+            execution: self.execution,
+            verdict: self.verdict,
+            findings: self.findings.clone(),
+            reason: self.reason.clone(),
+            duration_ms: self.duration_ms,
+        }
+    }
+
     /// Model concerns are advisory. Skips and execution failures are explicitly
     /// incomplete, never a successful review of this candidate.
     pub fn command_exit(&self) -> i32 {
@@ -218,19 +253,24 @@ fn repository_rules(checkout: &Path, head_sha: &str) -> Option<String> {
         .filter(|rules| !rules.is_empty())
 }
 
-/// Discover exactly one linked producer declaring the shared request/response.
-/// A private local extension is as valid as a published extension. The
-/// request carries the repository's rules and the caller's `task`, if any.
-pub fn run(
-    context: &ExecutionContext,
-    base: &str,
-    task: Option<&str>,
-    timeout: Duration,
-) -> Result<AiReviewResult> {
-    if timeout.is_zero() || timeout > Duration::from_secs(3600) {
-        return Err(invalid("review timeout must be between 1 and 3600 seconds"));
+/// The one linked producer a review invokes, resolved from the context.
+struct Provider {
+    extension_id: String,
+    script: std::path::PathBuf,
+    root: std::path::PathBuf,
+    producer: homeboy_extension_contract::extension_contract_producer::ExtensionContractProducer,
+    settings: BTreeMap<String, Value>,
+}
+
+impl Provider {
+    fn id(&self) -> String {
+        format!("{}/{}", self.extension_id, self.producer.id)
     }
-    let (base_sha, head_sha) = candidate(&context.source_path, base)?;
+}
+
+/// Discover exactly one linked producer declaring the shared request/response.
+/// A private local extension is as valid as a published extension.
+fn provider(context: &ExecutionContext) -> Result<Provider> {
     let mut providers = Vec::new();
     for (id, scoped) in context.component.extensions.as_ref().into_iter().flatten() {
         let manifest = load_extension(id)?;
@@ -277,6 +317,42 @@ pub fn run(
             "review producer script must be a regular file inside its installed extension",
         ));
     }
+    Ok(Provider {
+        extension_id,
+        script,
+        root,
+        producer,
+        settings,
+    })
+}
+
+/// Whether a reviewer can run in this context, without a candidate: the
+/// `<extension>/<producer>` id of the one producer a review would invoke.
+pub fn preflight(context: &ExecutionContext) -> Result<String> {
+    provider(context).map(|provider| provider.id())
+}
+
+/// Run the one linked reviewer against the committed candidate. The request
+/// carries the repository's rules and the caller's `task`, if any.
+pub fn run(
+    context: &ExecutionContext,
+    base: &str,
+    task: Option<&str>,
+    timeout: Duration,
+) -> Result<AiReviewResult> {
+    if timeout.is_zero() || timeout > Duration::from_secs(3600) {
+        return Err(invalid("review timeout must be between 1 and 3600 seconds"));
+    }
+    let (base_sha, head_sha) = candidate(&context.source_path, base)?;
+    let provider = provider(context)?;
+    let provider_id = provider.id();
+    let Provider {
+        script,
+        root,
+        producer,
+        settings,
+        ..
+    } = provider;
     let repository_rules = repository_rules(&context.source_path, &head_sha);
     let request = AiReviewRequest {
         schema: REQUEST_SCHEMA.to_string(),
@@ -316,7 +392,7 @@ pub fn run(
     }
     let mut result = AiReviewResult {
         request,
-        provider: format!("{extension_id}/{}", producer.id),
+        provider: provider_id,
         execution: AiReviewExecution::Failed,
         verdict: AiReviewVerdict::Inconclusive,
         findings: Vec::new(),
