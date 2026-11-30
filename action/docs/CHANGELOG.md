@@ -2,6 +2,11 @@
 
 All notable changes to Homeboy Action will be documented in this file.
 
+## [2.28.5] - 2026-11-30
+
+### Fixed
+- include working-tree edits in local review lint --changed-since
+
 ## [2.28.4] - 2026-11-29
 
 ### Fixed
