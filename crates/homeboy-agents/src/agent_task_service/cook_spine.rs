@@ -1288,6 +1288,20 @@ pub(super) fn run_cook_spine(
                         });
                     }
                 }
+                // A detached engine reads its own data root, which holds none
+                // of this Cook's operator feedback: hand it over in the plan.
+                let detached_feedback = options
+                    .provider_transport
+                    .attempt_dispatcher
+                    .as_ref()
+                    .map(|_| {
+                        crate::agent_task_feedback::hand_off_for_detached_dispatch(
+                            &mut dispatch_plan,
+                            lifecycle_store,
+                            &cook_id,
+                        )
+                    })
+                    .transpose()?;
                 // A controller-owned baseline replaces the admitted workspace
                 // for both local and detached dispatch. Attest that exact
                 // replacement before either path can persist or hand it off.
@@ -1324,6 +1338,11 @@ pub(super) fn run_cook_spine(
                     // dispatch hands nothing off, so its baseline is still
                     // dropped (and removed) here as before.
                     if dispatched.is_ok() {
+                        // An unacknowledged finding stays pending and is
+                        // handed to the next revision again; nothing is lost.
+                        if let Some((store, pending)) = &detached_feedback {
+                            let _ = store.acknowledge_attempt(&cook_id, pending, Some(&run_id));
+                        }
                         if let Some(baseline) = initial_baseline {
                             baseline.preserve_for_retry();
                         }
