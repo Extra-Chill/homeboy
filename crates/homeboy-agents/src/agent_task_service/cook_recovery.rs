@@ -896,7 +896,13 @@ pub trait CookRecoveryPerformer {
                                 .and_then(|status| status.as_str().map(str::to_string))
                                 .unwrap_or_default()
                         ),
-                        "next_command": format!("homeboy agent-task status {run_id}"),
+                        // A regate that deferred or timed out again never judged the
+                        // candidate; operator-supplied gates are its way forward (#19572).
+                        "next_command": if report.status.gate_deferred() {
+                            regate_recovery_command(run_id)
+                        } else {
+                            format!("homeboy agent-task status {run_id}")
+                        },
                     }),
                 );
             }

@@ -13331,6 +13331,43 @@ fn operator_verified_incomplete_cook_publishes_complete() {
             .metadata
             .get("operator_acceptance")
             .is_none());
+        // #19572: a gate that only timed out never judged the candidate. The
+        // refusal names the regate that replaces it with operator gates.
+        let mut timed_out = promotion.clone();
+        timed_out.status = AgentTaskPromotionStatus::Gate(GateVerdict::GateEnvironmentUnavailable);
+        timed_out.deterministic_gates[0].status =
+            crate::agent_task_gate::AgentTaskGateStatus::Unavailable;
+        timed_out.normalize_gate_outcome();
+        assert!(timed_out.status.gate_deferred());
+        agent_task_lifecycle::record_promotion(run_id, serde_json::to_value(&timed_out).unwrap())
+            .unwrap();
+        let error = super::super::cook_promotion::publish_operator_verified_cook_with(
+            run_id,
+            &request,
+            false,
+            &mut backend,
+        )
+        .unwrap_err();
+        assert!(
+            error.message.contains("--regate [--verify '<COMMAND>']"),
+            "{error:?}"
+        );
+        let partial = super::super::cook_promotion::publish_partial_cook_with(
+            run_id,
+            &crate::agent_task_service::CookPublishRequest {
+                partial: true,
+                ..Default::default()
+            },
+            false,
+            &mut backend,
+            &mut |args: &[&str]| panic!("unexpected tracker call {args:?}"),
+        )
+        .unwrap_err();
+        assert!(
+            partial.message.contains("--regate [--verify '<COMMAND>']"),
+            "{partial:?}"
+        );
+        assert!(!backend.created);
         agent_task_lifecycle::record_promotion(run_id, serde_json::to_value(&promotion).unwrap())
             .unwrap();
         let publish = |preflight, backend: &mut CaptureBackend| {
