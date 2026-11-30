@@ -723,25 +723,11 @@ pub(super) fn adopt_green_candidate_missing_review_form(
     cook_id: &str,
     review_executor: SharedAgentTaskExecutor,
 ) -> AdoptedMissingFormFixture {
-    adopt_green_candidate_missing_review_form_with_title(
-        temp,
-        cook_id,
-        review_executor,
-        "fix(cook): batch cook",
-    )
-}
-
-pub(super) fn adopt_green_candidate_missing_review_form_with_title(
-    temp: &std::path::Path,
-    cook_id: &str,
-    review_executor: SharedAgentTaskExecutor,
-    title: &str,
-) -> AdoptedMissingFormFixture {
     adopt_green_candidate_missing_review_form_with_scope(
         temp,
         cook_id,
         review_executor,
-        title,
+        "fix(cook): batch cook",
         None,
     )
 }

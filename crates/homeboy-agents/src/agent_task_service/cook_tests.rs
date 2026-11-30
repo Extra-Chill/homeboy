@@ -1803,8 +1803,7 @@ fn terminal_cook_finalizes_its_provisioned_destination_worktree() {
 mod publication;
 use publication::{
     adopt_green_candidate_missing_review_form,
-    adopt_green_candidate_missing_review_form_with_scope,
-    adopt_green_candidate_missing_review_form_with_title, exercise_real_git_base_advance,
+    adopt_green_candidate_missing_review_form_with_scope, exercise_real_git_base_advance,
     normal_cook_promotion_fixture, record_tracked_promotion_continuation,
     resume_cook_behind_foreign_promotion_claim, run_intentional_no_change_cook,
 };
@@ -1991,7 +1990,7 @@ impl AgentTaskExecutorAdapter for TimeoutReviewFormExecutor {
 }
 
 /// #17880: a form that fails only the title contract publishes a held draft
-/// in the agent's own words (as a conventional subject), without passing-gate logs or terminal escapes.
+/// in the agent's own words, under a conventional title, without passing-gate logs or terminal escapes.
 #[test]
 fn cook_invalid_review_form_draft_carries_the_agent_form_not_placeholders() {
     homeboy_core::test_support::with_isolated_home(|_| {
@@ -2030,6 +2029,19 @@ fn cook_invalid_review_form_draft_carries_the_agent_form_not_placeholders() {
         let mut promotion = fixture.backend.synthetic_gate_proof.clone().unwrap();
         promotion.deterministic_gates[0].stdout =
             "\u{1b}[32m✓\u{1b}[39m 412 tests passed https://linear.app/private".to_string();
+        // The form's prose title is not conventional, and no release type is
+        // synthesized for it (#19674): publication asks for `--title`.
+        let refused = finalize_or_load_cook_pr_with_backend(
+            &options,
+            &run_id,
+            &promotion,
+            &mut fixture.backend,
+        )
+        .expect_err("a non-conventional title must not be prefixed with `fix:`")
+        .to_string();
+        assert!(refused.contains("--title"), "{refused}");
+        options.finalization.title =
+            "fix(preview): keep categories when pulling without backup".to_string();
         let receipt = finalize_or_load_cook_pr_with_backend(
             &options,
             &run_id,
@@ -2039,10 +2051,9 @@ fn cook_invalid_review_form_draft_carries_the_agent_form_not_placeholders() {
         .expect("an invalid form still publishes the green candidate as a draft");
         assert_eq!(receipt["status"], "draft_published");
         assert!(fixture.backend.draft);
-        // Normalized to a conventional subject, which drives versioning (#17919).
         assert_eq!(
             fixture.backend.title,
-            "fix: Preview sites: keep categories when pulling without backup"
+            "fix(preview): keep categories when pulling without backup"
         );
         let body = &fixture.backend.body;
         assert!(
@@ -2098,13 +2109,12 @@ impl AgentTaskExecutorAdapter for SupervisedReviewTimeoutExecutor {
 fn cook_delivery_review_timeout_publishes_gate_green_candidate_marked_review_unavailable() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let temp = tempfile::tempdir().unwrap();
-        let fixture = adopt_green_candidate_missing_review_form_with_title(
+        let fixture = adopt_green_candidate_missing_review_form(
             temp.path(),
             "cook-17651-review-timeout",
             Arc::new(SupervisedReviewTimeoutExecutor),
-            "",
         );
-        assert_eq!(fixture.backend.title, "fix: Deliver candidate changes");
+        assert_eq!(fixture.backend.title, "fix(cook): batch cook");
         let result = fixture
             .result
             .expect("a review timeout must not end the Cook");

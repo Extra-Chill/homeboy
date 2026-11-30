@@ -3051,7 +3051,7 @@ fn cook_finalization_options_with_receipt(
             tracker_publication_title(&options.identity.initial_plan).as_deref(),
             options.identity.initial_plan.metadata["cook_goal"].as_str(),
             title_policy,
-        ))
+        )?)
     } else {
         Some(terminal_form_title(
             lifecycle_store,
@@ -4702,13 +4702,7 @@ pub fn candidate_publication_title(
             None,
         ));
     }
-    Ok(super::cook::draft_title(
-        operator,
-        agent,
-        tracker.as_deref(),
-        goal,
-        title_policy,
-    ))
+    super::cook::draft_title(operator, agent, tracker.as_deref(), goal, title_policy)
 }
 
 /// Resolve tracker framing only when a task URL is available. Tracker outages
