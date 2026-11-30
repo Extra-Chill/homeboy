@@ -54,7 +54,7 @@ pub use policy::{
     cleanup_policy_from_retention, resolve_cleanup_policy, CleanupPolicy, CleanupPolicyOverrides,
     CLEANUP_POLICY_SCHEMA, LEAKED_TEST_HOME_MAX_TOTAL_BYTES, LEAKED_TEST_HOME_MIN_AGE_HOURS,
     RUNNER_MIN_AGE_HOURS, RUNNER_WORKSPACE_APPLY_PASSES, RUNNER_WORKSPACE_DRY_RUN_PASSES,
-    RUNNER_WORKSPACE_PAGE_LIMIT,
+    RUNNER_WORKSPACE_PAGE_LIMIT, UNRECORDED_WORKTREE_MIN_IDLE_HOURS,
 };
 pub mod release_artifacts;
 pub use release_artifacts::{
@@ -1747,31 +1747,32 @@ fn cleanup_artifacts_in_worktrees_with_active(
                 None,
             ));
         }
+        // Worktrees are listed in path order, so a cursor whose worktree was
+        // removed since the last pass (for example by `task_worktrees`)
+        // resumes at the next path instead of refusing to advance.
         worktrees
             .iter()
-            .position(|worktree| worktree.path.to_string_lossy() == cursor.worktree)
-            .ok_or_else(|| {
-                Error::validation_invalid_argument(
-                    "cursor",
-                    "artifact cleanup cursor worktree is no longer in the selected repository",
-                    None,
-                    None,
-                )
-            })?
+            .position(|worktree| *worktree.path.to_string_lossy() >= *cursor.worktree)
+            .unwrap_or(worktrees.len())
     } else {
         0
+    };
+    let resumes_cursor_worktree = |cursor: &&ArtifactCleanupCursor| {
+        worktrees
+            .get(start)
+            .is_some_and(|worktree| cursor.worktree == worktree.path.to_string_lossy())
     };
     let measurement_checkpoint = options
         .cursor
         .as_ref()
-        .filter(|cursor| cursor.worktree == worktrees[start].path.to_string_lossy())
+        .filter(resumes_cursor_worktree)
         .filter(|cursor| cursor.measurement_ref.is_some() || cursor.measurement_checksum.is_some())
         .map(|cursor| load_artifact_measurement_checkpoint(&root, cursor))
         .transpose()?;
     let resumed_relative_path = options
         .cursor
         .as_ref()
-        .filter(|cursor| cursor.worktree == worktrees[start].path.to_string_lossy())
+        .filter(resumes_cursor_worktree)
         .and_then(|cursor| cursor.next_relative_path.clone());
     let total_worktree_count = worktrees.len();
     let worktrees = &worktrees[start..];
@@ -1789,7 +1790,26 @@ fn cleanup_artifacts_in_worktrees_with_active(
     let mut candidates = Vec::new();
     let mut skipped = Vec::new();
     let mut inspected_count = 0;
-    let mut scan_complete = inspection_limit.is_none() || !worktrees.is_empty();
+    // A cursor past the last worktree resumes into an empty, finished slice.
+    let mut scan_complete =
+        inspection_limit.is_none() || !worktrees.is_empty() || options.cursor.is_some();
+    let cleanup_run = options
+        .apply
+        .then(|| start_artifact_cleanup_run(&root, data_root))
+        .transpose()?;
+    let cleanup_run_ref = cleanup_run
+        .as_ref()
+        .map(|(_, run_id)| format!("homeboy://run/{run_id}"));
+    // A repository-wide apply reclaims each worktree's candidates as soon as
+    // that worktree is measured. A pass that reaches its deadline therefore
+    // keeps every byte it already freed, and its cursor resumes after the
+    // last processed path instead of discarding measured work (#19627).
+    let streams_removal =
+        options.apply && options.scope == ArtifactCleanupScope::RepositoryWorktrees;
+    let mut streamed = Vec::new();
+    let mut applied = Vec::new();
+    let mut failed = Vec::new();
+    let mut seen_artifacts = HashSet::new();
     // Durable pin references are resolved again at the apply boundary. The
     // full lifecycle-store read is deliberately excluded from inventory so a
     // bounded page cannot spend its entire deadline before its first cursor.
@@ -1868,7 +1888,23 @@ fn cleanup_artifacts_in_worktrees_with_active(
                 measurement,
             }) => {
                 inspected_count = inspected_count.saturating_add(worktree_inspected_count);
-                candidates.extend(worktree_candidates);
+                if let (true, Some((_, run_id))) = (streams_removal, cleanup_run.as_ref()) {
+                    let mut batch = worktree_candidates;
+                    retain_commonly_eligible_candidates(&mut batch, &mut skipped, options, &active);
+                    batch.retain(|candidate| {
+                        seen_artifacts.insert(canonical_or_owned(Path::new(&candidate.path)))
+                    });
+                    let (now_applied, now_failed, now_skipped) =
+                        apply_artifact_candidates(&batch, |candidate| {
+                            apply_artifact_candidate(candidate, &active, run_id)
+                        });
+                    applied.extend(now_applied);
+                    failed.extend(now_failed);
+                    skipped.extend(now_skipped);
+                    streamed.extend(batch);
+                } else {
+                    candidates.extend(worktree_candidates);
+                }
                 skipped.extend(worktree_skipped);
                 if !worktree_scan_complete {
                     scan_complete = false;
@@ -1923,7 +1959,6 @@ fn cleanup_artifacts_in_worktrees_with_active(
 
     // Several workspace roots can resolve to the same linked worktree. Count
     // each canonical artifact once before the global largest-first cap.
-    let mut seen_artifacts = HashSet::new();
     candidates
         .retain(|candidate| seen_artifacts.insert(canonical_or_owned(Path::new(&candidate.path))));
 
@@ -1935,14 +1970,7 @@ fn cleanup_artifacts_in_worktrees_with_active(
             .flatten(),
     );
 
-    let cleanup_run = options
-        .apply
-        .then(|| start_artifact_cleanup_run(&root, data_root))
-        .transpose()?;
-    let cleanup_run_ref = cleanup_run
-        .as_ref()
-        .map(|(_, run_id)| format!("homeboy://run/{run_id}"));
-    let (applied, failed, apply_skipped) = if options.apply {
+    let (now_applied, now_failed, apply_skipped) = if options.apply {
         let run_ref = cleanup_run
             .as_ref()
             .expect("apply cleanup has a provenance run")
@@ -1959,7 +1987,13 @@ fn cleanup_artifacts_in_worktrees_with_active(
     } else {
         (Vec::new(), Vec::new(), Vec::new())
     };
+    applied.extend(now_applied);
+    failed.extend(now_failed);
     skipped.extend(apply_skipped);
+    if !streamed.is_empty() {
+        candidates.extend(streamed);
+        order_and_limit_candidates(&mut candidates, options.sort, None);
+    }
 
     let estimated_bytes = candidates.iter().map(|row| row.size_bytes).sum();
     let reclaimed_bytes = applied.iter().map(applied_reclaimed_bytes).sum();
@@ -2680,6 +2714,13 @@ fn discover_worktrees(root: &Path) -> Result<Vec<WorktreeInfo>> {
             path: root.to_path_buf(),
         });
     }
+    // Path order is the cursor order: a resumed pass starts at the first path
+    // at or after the cursor's worktree.
+    worktrees.sort_by(|left, right| {
+        left.path
+            .to_string_lossy()
+            .cmp(&right.path.to_string_lossy())
+    });
     Ok(worktrees)
 }
 
@@ -3800,6 +3841,90 @@ mod tests {
 
             assert_eq!(ample.applied_count, 1, "an ample budget must reclaim");
             assert!(!artifact.exists(), "the reclaimed artifact must be gone");
+        });
+    }
+
+    /// A pass that stops on its deadline keeps the bytes it already freed, and
+    /// its cursor resumes after the last processed worktree (#19627). Before
+    /// this, removal waited for the whole inventory, so an expired budget
+    /// skipped every measured candidate and the next pass started over.
+    #[test]
+    fn deadline_bounded_apply_keeps_reclaimed_bytes_and_advances_its_cursor() {
+        crate::test_support::with_isolated_home(|_| {
+            let repo = git_repo();
+            let linked = TempDir::new().expect("linked parent");
+            let linked = linked.path().join("linked");
+            git(
+                repo.path(),
+                &["worktree", "add", "-b", "linked", &linked.to_string_lossy()],
+            );
+            let mut worktrees = vec![
+                WorktreeInfo {
+                    path: repo.path().to_path_buf(),
+                },
+                WorktreeInfo {
+                    path: linked.clone(),
+                },
+            ];
+            worktrees.sort_by(|left, right| {
+                left.path
+                    .to_string_lossy()
+                    .cmp(&right.path.to_string_lossy())
+            });
+            for worktree in &worktrees {
+                write_file(&worktree.path.join("target/debug/app"), "artifact");
+            }
+            let options = ArtifactCleanupOptions {
+                scope: ArtifactCleanupScope::RepositoryWorktrees,
+                apply: true,
+                ..ArtifactCleanupOptions::default()
+            };
+
+            let mut cursor: Option<ArtifactCleanupCursor> = None;
+            let mut partial_pass_reclaimed = false;
+            let mut finished = false;
+            for _ in 0..64 {
+                let page = cleanup_artifacts_in_worktrees(
+                    repo.path().to_path_buf(),
+                    worktrees.clone(),
+                    &ArtifactCleanupOptions {
+                        cursor: cursor.clone(),
+                        ..options.clone()
+                    },
+                    false,
+                    Vec::new(),
+                    ArtifactInventoryBounds {
+                        // Spent before the pass starts.
+                        deadline: Some(Instant::now()),
+                        ..ArtifactInventoryBounds::default()
+                    },
+                )
+                .expect("a deadline-bounded pass is not an error");
+                if page.scan_complete {
+                    finished = true;
+                    break;
+                }
+                if page.reclaimed_bytes > 0 {
+                    partial_pass_reclaimed = true;
+                    assert!(
+                        !worktrees[0].path.join("target").exists(),
+                        "bytes reclaimed by a partial pass stay reclaimed"
+                    );
+                }
+                let next = page.next_cursor.expect("a partial pass resumes");
+                assert_ne!(
+                    Some(serde_json::to_value(&next).unwrap()),
+                    cursor.as_ref().map(|c| serde_json::to_value(c).unwrap()),
+                    "every pass advances its cursor"
+                );
+                cursor = Some(next);
+            }
+
+            assert!(partial_pass_reclaimed, "a timed-out pass reclaimed bytes");
+            assert!(finished, "repeated passes finish the inventory");
+            for worktree in &worktrees {
+                assert!(!worktree.path.join("target").exists());
+            }
         });
     }
 

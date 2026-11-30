@@ -40,6 +40,8 @@ use super::runs::{runs_resources, RunsOutput, RunsResourcesArgs, RunsResourcesOu
 use super::utils::response::{CommandActionableMetadata, CommandNextAction, CommandNextActionKind};
 use super::CmdResult;
 
+#[cfg(test)]
+mod disk_reclaim_tests;
 mod storage_maintenance;
 pub(crate) use storage_maintenance::register_storage_maintenance;
 
@@ -4152,27 +4154,26 @@ fn repo_artifacts_category(
     let mut collected_roots =
         repo_artifact_roots(configured_roots, include_source_checkout, apply, limit);
     if let Some(cursor) = &cursor {
-        if collected_roots.roots.len() > 1 {
-            let cursor_root = PathBuf::from(&cursor.root);
-            collected_roots.roots.retain(|(_, options)| {
-                options
-                    .path
-                    .as_ref()
-                    .is_some_and(|path| path == &cursor_root)
-            });
-        }
-        if collected_roots.roots.len() != 1 {
-            return Err(homeboy::core::Error::validation_invalid_argument(
-                "cursor",
-                "artifact cleanup cursor does not match a configured cleanup root",
-                None,
-                None,
-            ));
-        }
+        // Resume at the cursor's root and continue through the roots after it
+        // in the same pass, so a finished root never sends the next pass back
+        // to the first one (#19627).
+        let cursor_root = PathBuf::from(&cursor.root);
+        let start = collected_roots
+            .roots
+            .iter()
+            .position(|(_, options)| options.path.as_ref() == Some(&cursor_root))
+            .ok_or_else(|| {
+                homeboy::core::Error::validation_invalid_argument(
+                    "cursor",
+                    "artifact cleanup cursor does not match a configured cleanup root",
+                    None,
+                    None,
+                )
+            })?;
+        collected_roots.roots.drain(..start);
         collected_roots.roots[0].1.cursor = Some(cursor.clone());
     }
-    apply_repo_artifact_scan_budget(&mut collected_roots.roots, deadline);
-    let mut output = cleanup_repo_artifact_roots(collected_roots.roots);
+    let mut output = cleanup_repo_artifact_roots(collected_roots.roots, deadline);
     output.diagnostics.extend(collected_roots.diagnostics);
     // Fall back to the source checkout when no configured root was scanned,
     // whether each one failed or was skipped as a non-git directory.
@@ -4182,9 +4183,8 @@ fn repo_artifacts_category(
             .iter()
             .all(|diagnostic| diagnostic.output.is_none())
     {
-        let mut source_roots = repo_artifact_roots(Vec::new(), true, apply, limit);
-        apply_repo_artifact_scan_budget(&mut source_roots.roots, deadline);
-        let source_output = cleanup_repo_artifact_roots(source_roots.roots);
+        let source_roots = repo_artifact_roots(Vec::new(), true, apply, limit);
+        let source_output = cleanup_repo_artifact_roots(source_roots.roots, deadline);
         output.candidate_count += source_output.candidate_count;
         output.applied_count += source_output.applied_count;
         output.skipped_count += source_output.skipped_count;
@@ -4306,8 +4306,12 @@ struct RepoArtifactRootCollection {
     diagnostics: Vec<RepoArtifactRootDiagnostic>,
 }
 
+/// Roots run in order against one shared deadline: each root may spend all of
+/// the time the roots before it left, and the first root that stops on the
+/// deadline ends the pass with its cursor.
 fn cleanup_repo_artifact_roots(
     roots: Vec<(&'static str, ArtifactCleanupOptions)>,
+    deadline: Option<SystemTime>,
 ) -> RepoArtifactRootsCleanup {
     let mut output = RepoArtifactRootsCleanup {
         diagnostics: Vec::new(),
@@ -4317,7 +4321,17 @@ fn cleanup_repo_artifact_roots(
         estimated_bytes: 0,
         reclaimed_bytes: 0,
     };
-    for (scope, options) in roots {
+    for (scope, mut options) in roots {
+        if let Some(deadline) = deadline {
+            // Leave the category enough headroom to serialize its result
+            // after the last root returns.
+            options.max_scan_duration = Some(
+                deadline
+                    .duration_since(SystemTime::now())
+                    .unwrap_or(Duration::ZERO)
+                    .saturating_sub(REPO_ARTIFACT_REPORTING_HEADROOM),
+            );
+        }
         match cleanup::cleanup_artifacts(options) {
             Ok(root_output) => {
                 let scan_complete = root_output.scan_complete;
@@ -4466,28 +4480,6 @@ fn runtime_tmp_scan_deadline(deadline: Option<SystemTime>) -> Option<Instant> {
         .unwrap_or(Duration::ZERO)
         .saturating_sub(RUNTIME_TMP_REPORTING_HEADROOM);
     Instant::now().checked_add(remaining)
-}
-
-fn apply_repo_artifact_scan_budget(
-    roots: &mut [(&'static str, ArtifactCleanupOptions)],
-    deadline: Option<SystemTime>,
-) {
-    let Some(deadline) = deadline else {
-        return;
-    };
-    if roots.is_empty() {
-        return;
-    }
-    // Leave the category enough headroom to serialize its result after the
-    // last root returns.
-    let remaining = deadline
-        .duration_since(SystemTime::now())
-        .unwrap_or(Duration::ZERO)
-        .saturating_sub(REPO_ARTIFACT_REPORTING_HEADROOM);
-    let per_root = remaining / u32::try_from(roots.len()).unwrap_or(u32::MAX).max(1);
-    for (_, options) in roots.iter_mut() {
-        options.max_scan_duration = Some(per_root);
-    }
 }
 
 /// Categories that executed and removed at least one resource.
@@ -5035,9 +5027,22 @@ fn cleanup_actionable(
             if reclaimed_by_daemon {
                 continue;
             }
+            // Name the outcome, what is known to remain, and the specialist
+            // that owns the category, so a timed-out pass is not read as a
+            // clean one (#19627).
             actionable.next_actions.push(
                 CommandNextAction::new(
-                    format!("resume {} cleanup", category.category.replace('_', " ")),
+                    format!(
+                        "resume {} cleanup ({}: {} measured remaining; specialist: {})",
+                        category.category.replace('_', " "),
+                        category.outcome,
+                        format_bytes(
+                            category
+                                .estimated_bytes
+                                .saturating_sub(category.reclaimed_bytes)
+                        ),
+                        category.specialist_command
+                    ),
                     category.continuation_command.clone(),
                 )
                 .with_kind(CommandNextActionKind::Repair),
@@ -7444,7 +7449,7 @@ mod tests {
             false,
             100,
         );
-        let output = cleanup_repo_artifact_roots(roots.roots);
+        let output = cleanup_repo_artifact_roots(roots.roots, None);
 
         assert_eq!(output.diagnostics.len(), 2);
         assert!(!output.diagnostics[0].success);

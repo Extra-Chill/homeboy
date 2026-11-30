@@ -836,27 +836,22 @@ pub fn remove(options: WorktreeRemoveOptions) -> Result<WorktreeRemoveOutput> {
 }
 
 pub fn cleanup(options: WorktreeCleanupOptions) -> Result<WorktreeCleanupOutput> {
-    let store = metadata_dir()?;
-    let mut output = cleanup_with_store_page(
-        WorktreeCleanupPageOptions {
-            cleanup: options.clone(),
-            limit: usize::MAX,
-            cursor: None,
-            deadline: None,
-        },
-        &store,
-    )?;
-    unrecorded::append_cleanup(&mut output, &options, &store, None)?;
-    Ok(output)
+    cleanup_page(WorktreeCleanupPageOptions {
+        cleanup: options,
+        limit: usize::MAX,
+        cursor: None,
+        deadline: None,
+    })
 }
 
+/// One bounded cleanup page: registry records first, then linked worktrees
+/// discovered from each source checkout's `git worktree list`, so worktrees
+/// with no Homeboy record are reclaimed by the same pass and cursor.
 pub fn cleanup_page(options: WorktreeCleanupPageOptions) -> Result<WorktreeCleanupOutput> {
     let store = metadata_dir()?;
-    let cleanup = options.cleanup.clone();
-    let deadline = options.deadline;
-    let mut output = cleanup_with_store_page(options, &store)?;
+    let mut output = cleanup_with_store_page(options.clone(), &store)?;
     if output.next_cursor.is_none() {
-        unrecorded::append_cleanup(&mut output, &cleanup, &store, deadline)?;
+        unrecorded::append_cleanup(&mut output, &options, &store)?;
     }
     Ok(output)
 }

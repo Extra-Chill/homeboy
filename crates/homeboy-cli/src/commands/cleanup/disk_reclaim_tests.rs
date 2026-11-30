@@ -1,0 +1,214 @@
+//! End-to-end proof that a bare `homeboy cleanup --apply` reclaims Homeboy
+//! scratch discovered from disk, not only what the registry recorded (#19627).
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, SystemTime};
+
+use homeboy::core::test_support::{with_isolated_home, write_component_registration};
+use serde_json::Value;
+
+use super::*;
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .args([
+            "-c",
+            "user.name=Homeboy Test",
+            "-c",
+            "user.email=homeboy@example.test",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {args:?} in {}: {}",
+        dir.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).to_string()
+}
+
+/// Age the files that record a worktree's `HEAD` movement, so the idle floor
+/// is met by fixture worktrees created a moment ago.
+fn backdate_worktree_activity(worktree: &Path) {
+    let old = SystemTime::now() - Duration::from_secs(30 * 86_400);
+    let git_dir = PathBuf::from(
+        git(
+            worktree,
+            &["rev-parse", "--path-format=absolute", "--git-dir"],
+        )
+        .trim(),
+    );
+    for path in [git_dir.join("HEAD"), git_dir.join("logs/HEAD")] {
+        if let Ok(file) = std::fs::File::open(&path) {
+            let _ = file.set_modified(old);
+        }
+    }
+}
+
+fn args(apply: bool) -> CleanupArgs {
+    CleanupArgs {
+        apply,
+        include: vec![
+            CleanupCategoryArg::RepoArtifacts,
+            CleanupCategoryArg::TaskWorktrees,
+        ],
+        exclude: Vec::new(),
+        include_untagged: false,
+        older_than_days: None,
+        runtime_tmp_managed_older_than_days: None,
+        limit: None,
+        full: true,
+        cursor: None,
+        command: None,
+    }
+}
+
+fn category<'a>(output: &'a Value, name: &str) -> &'a Value {
+    output["categories"]
+        .as_array()
+        .expect("categories")
+        .iter()
+        .find(|category| category["category"] == name)
+        .unwrap_or_else(|| panic!("{name} category missing: {output:#}"))
+}
+
+fn planned_worktrees(task_worktrees: &Value) -> Vec<PathBuf> {
+    task_worktrees["output"]["candidates"]
+        .as_array()
+        .expect("task worktree candidates")
+        .iter()
+        .filter_map(|candidate| candidate["record"]["worktree_path"].as_str())
+        .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path)))
+        .collect()
+}
+
+#[test]
+fn bare_cleanup_apply_reclaims_clean_pushed_unrecorded_worktrees_and_their_targets() {
+    with_isolated_home(|home| {
+        let base = std::fs::canonicalize(home.path()).unwrap().join("dev");
+        let remote = base.join("remote.git");
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&remote).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&remote, &["init", "--bare", "-b", "main"]);
+        git(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join(".gitignore"), "target/\n").unwrap();
+        git(&repo, &["add", ".gitignore"]);
+        git(&repo, &["commit", "-m", "initial"]);
+        git(
+            &repo,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        git(&repo, &["push", "-u", "origin", "main"]);
+
+        // Clean, pushed, and unknown to the task-worktree registry.
+        let clean = base.join("wt-clean");
+        git(
+            &repo,
+            &["worktree", "add", "-b", "clean", clean.to_str().unwrap()],
+        );
+        git(&clean, &["push", "-u", "origin", "clean"]);
+        let target = clean.join("target");
+        std::fs::create_dir_all(target.join("debug")).unwrap();
+        std::fs::write(
+            target.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        std::fs::write(target.join("debug/app"), vec![7u8; 64 * 1024]).unwrap();
+
+        // A commit no remote ref reaches.
+        let unpushed = base.join("wt-unpushed");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "unpushed",
+                unpushed.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(unpushed.join("work.txt"), "local only\n").unwrap();
+        git(&unpushed, &["add", "work.txt"]);
+        git(&unpushed, &["commit", "-m", "local work"]);
+
+        // Untracked, non-ignored work.
+        let dirty = base.join("wt-dirty");
+        git(
+            &repo,
+            &["worktree", "add", "-b", "dirty", dirty.to_str().unwrap()],
+        );
+        std::fs::write(dirty.join("notes.txt"), "uncommitted\n").unwrap();
+
+        // Clean and pushed, but touched inside the idle floor.
+        let fresh = base.join("wt-fresh");
+        git(
+            &repo,
+            &["worktree", "add", "-b", "fresh", fresh.to_str().unwrap()],
+        );
+        git(&fresh, &["push", "-u", "origin", "fresh"]);
+
+        // A worktree directory deleted outside Git leaves a stale entry.
+        let vanished = base.join("wt-vanished");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "vanished",
+                vanished.to_str().unwrap(),
+            ],
+        );
+        std::fs::remove_dir_all(&vanished).unwrap();
+
+        for worktree in [&clean, &unpushed, &dirty] {
+            backdate_worktree_activity(worktree);
+        }
+        write_component_registration(home.path(), "repo", &repo);
+
+        let plan = cleanup_inventory_with_deadline(args(false), None)
+            .expect("dry-run cleanup")
+            .output;
+        let artifacts = category(&plan, "repo_artifacts");
+        assert!(
+            artifacts["estimated_bytes"].as_u64().unwrap_or(0) >= 64 * 1024,
+            "repo_artifacts must count the clean worktree's target: {plan:#}"
+        );
+        let planned = planned_worktrees(category(&plan, "task_worktrees"));
+        assert_eq!(planned, vec![clean.clone()], "{plan:#}");
+        assert!(clean.exists(), "a dry run must not remove anything");
+
+        let applied = cleanup_inventory_with_deadline(args(true), None)
+            .expect("apply cleanup")
+            .output;
+        assert!(
+            category(&applied, "repo_artifacts")["reclaimed_bytes"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 64 * 1024,
+            "{applied:#}"
+        );
+        let task_worktrees = category(&applied, "task_worktrees");
+        assert_eq!(planned_worktrees(task_worktrees), vec![clean.clone()]);
+        assert!(task_worktrees["applied_count"].as_u64().unwrap_or(0) >= 1);
+        assert!(!clean.exists(), "{applied:#}");
+        assert!(unpushed.join("work.txt").exists());
+        assert!(dirty.join("notes.txt").exists());
+        assert!(
+            fresh.exists(),
+            "the idle floor keeps recently used worktrees"
+        );
+        let listing = git(&repo, &["worktree", "list", "--porcelain"]);
+        assert!(!listing.contains("wt-clean"), "{listing}");
+        assert!(!listing.contains("wt-vanished"), "apply prunes: {listing}");
+        assert!(listing.contains("wt-unpushed") && listing.contains("wt-dirty"));
+    });
+}

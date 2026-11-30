@@ -14,7 +14,10 @@
 //! - no stash entry was recorded on its branch or at its `HEAD`.
 //!
 //! `--force` never relaxes these checks: with no record there is no lifecycle
-//! owner whose authority could vouch for discarding work.
+//! owner whose authority could vouch for discarding work. The cleanup sweep
+//! additionally requires `HEAD` to be idle past
+//! [`crate::cleanup::UNRECORDED_WORKTREE_MIN_IDLE_HOURS`]; an explicit
+//! `worktree remove <path>` names its target and skips that floor.
 
 use super::reaping;
 use super::*;
@@ -32,6 +35,8 @@ pub(super) struct UnrecordedWorktree {
     pub head: String,
     /// Remote branch used for squash/rebase containment, when one resolves.
     pub default_remote_ref: Option<String>,
+    /// The worktree's private Git directory, whose files record activity.
+    pub git_dir: PathBuf,
 }
 
 /// Resolve `id` as a path to an existing linked Git worktree root. Returns
@@ -69,6 +74,7 @@ pub(super) fn discover(
         return Ok(None);
     };
     let toplevel = canonical_or_raw(Path::new(toplevel));
+    let git_dir_path = canonical_or_raw(Path::new(git_dir));
     if toplevel != worktree {
         // A subdirectory of a checkout is not a worktree handle.
         return Ok(None);
@@ -107,6 +113,7 @@ pub(super) fn discover(
         branch,
         head,
         default_remote_ref,
+        git_dir: git_dir_path,
     }))
 }
 
@@ -165,6 +172,19 @@ fn default_remote_ref_until(
 impl UnrecordedWorktree {
     fn is_primary(&self) -> bool {
         self.worktree == self.primary_checkout
+    }
+
+    /// Time since this worktree's `HEAD` last moved, read from `HEAD` and its
+    /// reflog. Read-only probes such as `git status` rewrite the index and
+    /// artifact cleanup rewrites the worktree root, so neither is evidence of
+    /// use. `None` when no timestamp is readable, which never passes an idle
+    /// floor.
+    fn idle_for(&self) -> Option<std::time::Duration> {
+        let newest = [self.git_dir.join("HEAD"), self.git_dir.join("logs/HEAD")]
+            .iter()
+            .filter_map(|path| fs::metadata(path).and_then(|meta| meta.modified()).ok())
+            .max()?;
+        Some(newest.elapsed().unwrap_or_default())
     }
 
     /// A synthetic record describing the unrecorded worktree, so status and
@@ -457,6 +477,15 @@ pub(super) fn remove(
         "git worktree remove",
         deadline,
     )?;
+    // Drop administrative entries left by worktree directories that were
+    // deleted outside Git. The removal above already succeeded, so a failed
+    // prune leaves only stale metadata Git reports as prunable.
+    let _ = run_inventory_git_until(
+        &unrecorded.primary_checkout,
+        &["worktree", "prune"],
+        "git worktree prune",
+        deadline,
+    );
     let record = unrecorded.synthetic_record(TaskWorktreeState::Removed);
     if let Some(data_root) = store_dir.parent() {
         reaping::append_reaping_audit_in_root(
@@ -497,17 +526,35 @@ pub(super) fn remove(
     }))
 }
 
+/// Cursor prefix for the unrecorded phase of a cleanup page. The remainder is
+/// the last worktree path the phase fully processed.
+pub(super) const UNRECORDED_CURSOR_PREFIX: &str = "unrecorded:";
+
+/// Append disk-discovered linked worktrees with no record to a cleanup page.
+///
+/// Paths are processed in sorted order. A page that reaches its deadline
+/// returns a cursor naming the last fully processed path, so the next page
+/// resumes after it instead of re-inspecting the same worktrees (#19627).
 pub(super) fn append_cleanup(
     output: &mut WorktreeCleanupOutput,
-    options: &WorktreeCleanupOptions,
+    page: &WorktreeCleanupPageOptions,
     store: &Path,
-    deadline: Option<std::time::Instant>,
 ) -> Result<()> {
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    let deadline = Some(deadline.map_or(end, |deadline| deadline.min(end)));
+    let options = &page.cleanup;
+    let deadline = page.deadline;
+    let resume_after = page
+        .cursor
+        .as_deref()
+        .and_then(|cursor| cursor.strip_prefix(UNRECORDED_CURSOR_PREFIX))
+        .map(PathBuf::from);
+    let mut last_processed = resume_after.clone();
+    let mut interrupted = false;
     for path in cleanup_candidates(store, deadline)? {
-        if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
-            output.continuation = Some("homeboy worktree cleanup".to_string());
+        if resume_after.as_ref().is_some_and(|after| path <= *after) {
+            continue;
+        }
+        if deadline_exhausted(deadline) {
+            interrupted = true;
             break;
         }
         eprintln!("Inspecting orphan worktree {}", path.display());
@@ -515,24 +562,47 @@ pub(super) fn append_cleanup(
         let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let probe = Some(deadline.map_or(end, |deadline| deadline.min(end)));
         let Some(orphan) = discover(&id, probe)? else {
+            last_processed = Some(path);
             continue;
         };
         let record = orphan.synthetic_record(TaskWorktreeState::Active);
         let safety = match orphan.safety_report(probe) {
             Ok(safety) => safety,
+            Err(_) if deadline_exhausted(deadline) => {
+                // An interrupted inspection is not a verdict; the next page
+                // inspects this path again.
+                interrupted = true;
+                break;
+            }
             Err(error) => {
                 output.skipped.push(WorktreeCleanupSkipped {
                     record,
                     safety: None,
                     reasons: vec![error.message],
                 });
+                last_processed = Some(path);
                 continue;
             }
         };
+        last_processed = Some(path);
         if !safety.safe {
             output.skipped.push(WorktreeCleanupSkipped {
                 record,
                 reasons: safety.reasons.clone(),
+                safety: Some(safety),
+            });
+            continue;
+        }
+        let min_idle = std::time::Duration::from_secs(
+            crate::cleanup::UNRECORDED_WORKTREE_MIN_IDLE_HOURS.saturating_mul(3600),
+        );
+        if orphan.idle_for().is_none_or(|idle| idle < min_idle) {
+            output.skipped.push(WorktreeCleanupSkipped {
+                record,
+                reasons: vec![format!(
+                    "worktree was active within the {}-hour idle floor",
+                    crate::cleanup::UNRECORDED_WORKTREE_MIN_IDLE_HOURS
+                )],
                 safety: Some(safety),
             });
             continue;
@@ -566,6 +636,16 @@ pub(super) fn append_cleanup(
                 }),
             }
         }
+    }
+    if interrupted {
+        let cursor = format!(
+            "{UNRECORDED_CURSOR_PREFIX}{}",
+            last_processed
+                .map(|path| path.display().to_string())
+                .unwrap_or_default()
+        );
+        output.continuation = Some(cleanup_continuation(page, Some(&cursor)));
+        output.next_cursor = Some(cursor);
     }
     output.counts.candidates = output.candidates.len();
     output.counts.removed = output.removed.len();
