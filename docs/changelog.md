@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.512.4] - 2026-11-30
+
+### Fixed
+- Cook self-review runs on the controller, so Lab-placed Cooks skip it silently
+- homeboy-agents lib tests overflow the stack and depend on the local environment
+
 ## [0.512.3] - 2026-11-30
 
 ### Fixed
