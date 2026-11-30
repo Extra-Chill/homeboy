@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.511.1] - 2026-11-30
+
+### Fixed
+- retry a follow-up of a candidateless attempt from its own workspace
+
 ## [0.511.0] - 2026-11-30
 
 ### Added
