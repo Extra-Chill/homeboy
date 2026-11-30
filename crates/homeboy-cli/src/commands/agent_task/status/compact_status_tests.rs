@@ -457,3 +457,23 @@ fn pre_provider_wait_does_not_replace_a_more_specific_waiting_for() {
     assert_eq!(value["waiting_for"], "lab_admission");
     assert_eq!(value["wait"]["waiting_for"], "gate_readiness_probe");
 }
+
+/// #19592: the compact count summarizes the listed actions; it never counts
+/// eligibility actions the compact list does not show.
+#[test]
+fn compact_action_count_matches_the_listed_actions() {
+    let compact = compact_control_plane_status(json!({
+        "schema": "homeboy/control-plane-run/v1",
+        "run": "retry-19592",
+        "state": "candidate_recoverable",
+        "action_eligibility": { "actions": [
+            { "action": "retry", "availability": "available" },
+            { "action": "resume", "availability": "available" }
+        ]},
+        "next_action": { "command": "homeboy agent-task retry retry-19592" },
+    }));
+    let actions = compact["action_eligibility"]["actions"].as_array().unwrap();
+    assert_eq!(actions.len(), 1, "{compact:#}");
+    assert_eq!(actions[0]["action"], "retry");
+    assert_eq!(compact["action_eligibility"]["available_action_count"], 1);
+}

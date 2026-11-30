@@ -1023,7 +1023,12 @@ fn deploy_failure_diagnostics(exit_code: i32, data: &Value) -> Option<CommandDia
 /// can erase it from the command envelope.
 /// The cause a Cook report declares outside `failure_context.diagnostic`:
 /// its bounded `primary_failure`, else the failure context's `reason_code`
-/// with the recovery it names.
+/// with the report's `stop_reason`.
+///
+/// The cause never carries the report's recovery projection (legal actions,
+/// recovery reason): this cause is persisted as a blocker, while the live
+/// recovery projection owns which actions are legal now. A frozen copy taken
+/// inside the pass contradicted `status` and `diagnose` later (#19592).
 fn cook_report_declared_cause(exit_code: i32, report: &Value) -> Option<CommandDiagnostics> {
     let context = report
         .get("failure_context")
@@ -1047,8 +1052,6 @@ fn cook_report_declared_cause(exit_code: i32, report: &Value) -> Option<CommandD
             "phase",
             "reason_code",
             "provider_executions_consumed",
-            "recovery_legal",
-            "recovery_reason",
         ] {
             if let Some(value) = context.get(field).filter(|value| !value.is_null()) {
                 details.insert(field.to_string(), value.clone());
@@ -1091,7 +1094,7 @@ fn cook_report_declared_cause(exit_code: i32, report: &Value) -> Option<CommandD
     let context = context?;
     let reason_code = nonempty(context.get("reason_code"))?;
     let status = nonempty(report.get("status")).unwrap_or_else(|| "failed".to_string());
-    let message = match nonempty(context.get("recovery_reason")) {
+    let message = match nonempty(report.get("stop_reason")) {
         Some(reason) => format!("Cook {status}: {reason_code}; {reason}"),
         None => format!("Cook {status}: {reason_code}"),
     };
@@ -2648,6 +2651,33 @@ mod tests {
             diagnostics.failure_digest.unwrap().next_actions[0].command,
             "homeboy agent-task status cook-attempt-1"
         );
+    }
+
+    /// #19592: a failed Cook pass's cause names the report's stop reason and
+    /// never freezes the pass's legal recovery actions into the persisted
+    /// blocker, which the live recovery projection owns.
+    #[test]
+    fn nested_cook_cause_names_the_stop_reason_not_a_recovery_snapshot() {
+        let report = json!({
+            "cook_id": "agent-task-19592",
+            "status": "policy_failure",
+            "stop_reason": "cook feedback requested retry without a follow-up request",
+            "failure_context": {
+                "lifecycle_state": "CandidateRecoverable",
+                "reason_code": "candidaterecoverable",
+                "phase": "provider",
+                "recovery_legal": true,
+                "recovery_reason": "Legal recovery actions for this Cook state: status, diagnose.",
+            },
+        });
+        let failure = nested_report_failure(1, &report).expect("declared cause");
+        let message = failure["message"].as_str().unwrap();
+        assert_eq!(
+            message,
+            "Cook policy_failure: candidaterecoverable; cook feedback requested retry without a follow-up request"
+        );
+        assert!(failure["details"].get("recovery_reason").is_none());
+        assert!(failure["details"].get("recovery_legal").is_none());
     }
 
     /// An upgrade whose controller and runners converged but one extension
