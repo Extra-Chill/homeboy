@@ -121,7 +121,7 @@ fn history_and_status_find_a_detached_publication_beyond_the_first_storage_page(
 }
 
 #[test]
-fn cook_refuses_an_owned_pr_before_creating_a_new_run() {
+fn cook_refuses_an_owned_pr_until_its_owner_can_be_succeeded() {
     with_isolated_home(|home| {
         // The owning Cook's PR is open on GitHub.
         let bin = home.path().join("open-pr-gh-bin");
@@ -211,6 +211,34 @@ fn cook_refuses_an_owned_pr_before_creating_a_new_run() {
             );
         }
         assert_eq!(store.read_records().unwrap().len(), before);
+
+        // Once the owning Cook is durably terminal with no live driver, a new
+        // Cook succeeds it on the PR (a workflow item keeps its own Cook).
+        persist_cook_run(
+            "owning-cook",
+            "owning-cook",
+            ISSUE_URL,
+            "2026-11-18T00:00:00Z",
+            RunExecutionState::Succeeded,
+            json!({}),
+            None,
+        );
+        let argv = [
+            "homeboy",
+            "agent-task",
+            "cook",
+            "--task-url",
+            &task,
+            "--prompt",
+            "Address the review",
+            "--preview",
+        ];
+        let Commands::AgentTask(args) = Cli::try_parse_from(argv).unwrap().command else {
+            panic!("expected agent-task");
+        };
+        if let Err(error) = crate::commands::agent_task::run(args) {
+            assert!(!error.message.contains("belongs to Cook"), "{error:?}");
+        }
     });
 }
 

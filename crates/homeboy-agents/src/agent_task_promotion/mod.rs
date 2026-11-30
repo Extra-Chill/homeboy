@@ -27,6 +27,7 @@ mod run_plan_projection;
 mod types;
 
 pub use apply::{apply_materialized_workspace_patch, preflight_managed_workspace};
+pub use destination::cook_can_be_succeeded;
 pub use fingerprint::{
     candidate_fingerprint, AgentTaskCandidateFingerprint, AgentTaskPromotionCandidate,
 };
