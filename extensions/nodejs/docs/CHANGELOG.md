@@ -2,6 +2,11 @@
 
 All notable changes to the **nodejs** extension will be documented in this file.
 
+## [3.9.19] - 2026-11-30
+
+### Fixed
+- install locked dependencies before linting checkouts without node_modules
+
 ## [3.9.18] - 2026-11-30
 
 ### Fixed
