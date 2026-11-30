@@ -48,6 +48,10 @@ pub struct CookVerdict {
     pub next_action: String,
     pub status_command: String,
     pub diagnose_command: String,
+    /// The `--verify-ci` receipt for the Cook, with its reason and legal next
+    /// actions, when the Cook verifies its pull request's required CI.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verify_ci: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -100,7 +104,11 @@ pub(crate) fn cook_verdict(run: &ControlPlaneRun) -> CookVerdict {
             state: gate.state.clone(),
         })
         .collect::<Vec<_>>();
-    CookVerdict {
+    let verify_ci = homeboy::agents::agent_task_service::cook_ci_status(&run_id)
+        .ok()
+        .flatten()
+        .map(crate::commands::agent_task::status::ci_receipt_status);
+    let mut verdict = CookVerdict {
         schema: COOK_VERDICT_SCHEMA,
         state: state_label(run.state),
         phase: run.phase.clone(),
@@ -119,7 +127,21 @@ pub(crate) fn cook_verdict(run: &ControlPlaneRun) -> CookVerdict {
         status_command: format!("homeboy agent-task status {}", posix_quote_arg(&run_id)),
         diagnose_command: format!("homeboy agent-task diagnose {}", posix_quote_arg(&run_id)),
         run_id,
+        verify_ci: None,
+    };
+    // A Cook waiting on required CI is driven by its own poller: its state,
+    // reason and only legal next action come from the CI receipt.
+    if let Some(ci) = verify_ci {
+        if ci["status"] == homeboy::agents::agent_task_service::AWAITING_CI_PHASE {
+            verdict.state = "awaiting_ci".to_string();
+            verdict.reason = ci["reason"].as_str().map(str::to_string);
+            if let Some(action) = ci["next_actions"][0].as_str() {
+                verdict.next_action = action.to_string();
+            }
+        }
+        verdict.verify_ci = Some(ci);
     }
+    verdict
 }
 
 /// The durable agent-task run an observation row records, if it records one.

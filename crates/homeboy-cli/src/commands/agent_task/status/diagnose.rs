@@ -484,6 +484,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
             value["placement"] = json!({"kind": "lab", "runner_id": runner});
         }
     }
+    attach_verify_ci(&mut value, run_id);
     // Whatever owns the summary, name where the gates spent their time.
     if let (Some(summary), Some(slowest)) = (
         value["summary"].as_str(),
@@ -492,6 +493,35 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         value["summary"] = json!(format!("{summary} (slowest gate phase: {slowest})"));
     }
     Ok((value, 0))
+}
+
+/// A `--verify-ci` Cook's CI receipt is part of its diagnosis. While CI is
+/// pending the driver polls it on its own, so watching is the only legal next
+/// action and no recovery is offered.
+fn attach_verify_ci(value: &mut Value, run_id: &str) {
+    let Ok(Some(ci)) = agent_task_service::cook_ci_status(run_id) else {
+        return;
+    };
+    let ci = super::ci_receipt_status(ci);
+    if ci["status"] == agent_task_service::AWAITING_CI_PHASE {
+        value["summary"] = json!(format!(
+            "awaiting_ci: {}",
+            ci["reason"].as_str().unwrap_or("")
+        ));
+        value["diagnosis_outcome"] = json!("cook_state_explained");
+        value["next_commands"] = ci["next_actions"].clone();
+        value["next_action_basis"] = json!(DIAGNOSE_ACTION_BASIS_DIAGNOSIS);
+        value
+            .as_object_mut()
+            .map(|object| object.remove("recovery_step"));
+        if let Some(actions) = value
+            .pointer_mut(&format!("/{ACTIONABLE_METADATA_KEY}/next_actions"))
+            .and_then(Value::as_array_mut)
+        {
+            actions.clear();
+        }
+    }
+    value["verify_ci"] = ci;
 }
 
 fn diagnose_runner_readiness(runner_id: &str) -> Value {

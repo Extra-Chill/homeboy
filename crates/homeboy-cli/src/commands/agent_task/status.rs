@@ -199,9 +199,30 @@ fn status_once(args: StatusArgs) -> CmdResult<Value> {
 fn status_without_feedback(args: StatusArgs) -> CmdResult<Value> {
     if !args.exact {
         if let Some(ci) = agent_task_service::cook_ci_status(&args.run_id)? {
-            return Ok((ci, 0));
+            // Red CI handed back to the agent is followed through the Cook's
+            // attempts; the receipt rides along as `ci`.
+            if ci["status"] != agent_task_service::CI_RETRYING_STATUS {
+                return Ok((ci_receipt_status(ci), 0));
+            }
+            let (mut value, code) = status_without_ci(args)?;
+            if value.is_object() {
+                value["ci"] = ci_receipt_status(ci);
+            }
+            return Ok((value, code));
         }
     }
+    status_without_ci(args)
+}
+
+/// A CI receipt as `status` reports it: why it is where it is and only the
+/// commands that are legal next.
+pub(crate) fn ci_receipt_status(mut ci: Value) -> Value {
+    ci["reason"] = json!(agent_task_service::cook_ci_reason(&ci));
+    ci["next_actions"] = json!(agent_task_service::cook_ci_next_actions(&ci));
+    ci
+}
+
+fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
     if let Some(recipe_only) = recipe_only_status(&args.run_id, args.exact)? {
         return Ok((recipe_only, 0));
     }

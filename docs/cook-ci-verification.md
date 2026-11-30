@@ -1,4 +1,4 @@
-# CI-deferred Cook verification (first slice)
+# CI-deferred Cook verification
 
 For local gate overlap warnings and queue-versus-execution timing, see
 [Cook gate overlap and timing](cook-gate-overlap.md).
@@ -7,22 +7,37 @@ Use `homeboy agent-task cook ... --verify 'cargo fmt --all --check' --verify-ci`
 The explicit local gates still have to pass; no full-suite gate needs to be
 supplied. CI mode requires PR publication (not `--no-finalize`).
 
-After publication the Cook reports `awaiting_ci`. `agent-task status COOK_ID`
-reads its durable CI receipt without network access. `agent-task recover COOK_ID`
-re-polls GitHub and persists the result; repeat while checks are pending.
-Recovery preflight does not poll. Branch protection and branch rules determine
-required check names when readable; otherwise every reported check matters.
-Missing required checks and an empty check set remain pending. Evidence is bound
-to the PR head SHA, and a concurrent head change refuses the poll.
+After publication the Cook reports `awaiting_ci`. The Cook driver re-polls
+GitHub once a minute, for up to an hour. `agent-task status COOK_ID` reads the
+durable CI receipt without network access and reports its `reason` and
+`next_actions`. `agent-task recover COOK_ID` polls once on demand. Recovery
+preflight does not poll.
 
-Green checks produce `completed` with verified evidence. Red checks produce
-`ci_gate_failed`, with names and log URLs in `evidence.feedback`. Cancellation,
-timeout, and startup failure produce `ci_infrastructure`, not candidate feedback.
-Transport failures leave the last receipt untouched.
+Required check names come from branch protection and branch rules when those
+are readable. Otherwise every reported check matters. Missing required checks
+and an empty check set count as pending. Evidence is bound to the PR head SHA,
+and a poll is refused if the head changes while it runs.
 
-This slice uses explicit recovery polling, not a background subscription.
-Automatic retry dispatch and pushing remediation attempts to the same PR branch,
-notifications, log excerpts, and integration of CI receipts into all dossier and
-control-plane projections are follow-ups. The receipt is not a replacement for
-pre-publication local gate evidence. CI supplies baseline/candidate attribution;
-Homeboy does not infer it from job names.
+How each outcome settles:
+
+- **Green checks** settle the receipt as `completed` with verified evidence,
+  and the Cook is `review_ready`.
+- **Red checks** are recorded as `ci_gate_failed`, with names and log URLs in
+  `evidence.feedback` and a bounded log tail on each failing check
+  (`log_excerpt`). The failing checks are handed back to the agent as Cook
+  feedback. The receipt becomes `ci_retrying`, and the next attempt is
+  dispatched through the recovery planner on the published PR branch.
+  - This happens only while the attempt budget allows. When no further
+    attempt is admitted, the receipt stays `ci_gate_failed`, `retry_refusal`
+    says why, and the Cook is `gate_failed`.
+- **Cancellation, timeout and startup failure** are infrastructure outcomes,
+  not candidate feedback, so they never consume an attempt. The affected checks
+  are re-run and polled again, up to two re-runs per head. After that the
+  receipt is `ci_infrastructure` and the Cook is `failed`.
+- **Transport failures** leave the last receipt untouched.
+
+A settled receipt fires the normal Cook terminal notification. A CI retry
+announces the next attempt the same way any Cook retry does.
+
+The receipt does not replace pre-publication local gate evidence. CI supplies
+the baseline/candidate attribution; Homeboy does not infer it from job names.

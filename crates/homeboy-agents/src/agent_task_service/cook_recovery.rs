@@ -1746,35 +1746,41 @@ fn recover_cook_once(
                 None,
             ));
         }
-        let ci = if preflight {
+        // A receipt already handed back to the agent is followed through its
+        // attempts; every other receipt is re-polled first.
+        let handed_back = ci["status"] == super::cook_ci::CI_RETRYING_STATUS;
+        let ci = if preflight || handed_back {
             ci
         } else {
             super::cook_ci::repoll_cook_ci(id)?.unwrap_or(ci)
         };
         let status = ci["status"].as_str().unwrap_or("awaiting_ci").to_owned();
-        let exit = i32::from(matches!(
-            status.as_str(),
-            "ci_gate_failed" | "ci_infrastructure" | "pr_closed"
-        ));
-        return Ok((
-            CookRecoveryReport {
-                schema: COOK_RECOVERY_SCHEMA,
-                cook_id: ci["cook_id"].as_str().unwrap_or(id).to_owned(),
-                run_id: id.to_owned(),
-                status,
-                step: CookRecoveryStep::None {
-                    reason: "CI verification poll; automatic retry dispatch is not yet supported"
-                        .into(),
+        // Red CI handed back to the agent is pending Cook feedback, so the
+        // planner below dispatches the next attempt on the PR branch.
+        if status != super::cook_ci::CI_RETRYING_STATUS {
+            let exit = i32::from(matches!(
+                status.as_str(),
+                "ci_gate_failed" | "ci_infrastructure" | "pr_closed"
+            ));
+            return Ok((
+                CookRecoveryReport {
+                    schema: COOK_RECOVERY_SCHEMA,
+                    cook_id: ci["cook_id"].as_str().unwrap_or(id).to_owned(),
+                    run_id: id.to_owned(),
+                    status,
+                    step: CookRecoveryStep::None {
+                        reason: super::cook_ci::cook_ci_reason(&ci),
+                    },
+                    preflight,
+                    overrides: None,
+                    regate: None,
+                    admission: None,
+                    result: Some(ci),
+                    failure: None,
                 },
-                preflight,
-                overrides: None,
-                regate: None,
-                admission: None,
-                result: Some(ci),
-                failure: None,
-            },
-            exit,
-        ));
+                exit,
+            ));
+        }
     }
     let mut plan = plan_cook_recovery(id)?;
     // A handoff parent cancelled after its child already harvested a candidate

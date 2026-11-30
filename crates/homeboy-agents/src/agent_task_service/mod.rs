@@ -19,7 +19,10 @@ mod cook_projections;
 mod cook_spine;
 mod cook_timeout;
 mod cook_workspace;
-pub use cook_ci::{cook_ci_status, repoll_cook_ci, AWAITING_CI_PHASE};
+pub use cook_ci::{
+    cook_ci_next_actions, cook_ci_reason, cook_ci_status, repoll_cook_ci, AWAITING_CI_PHASE,
+    CI_RETRYING_STATUS,
+};
 pub(crate) mod cook_activity;
 mod cook_admission_key;
 mod cook_adoption;
