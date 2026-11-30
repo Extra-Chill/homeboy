@@ -2047,6 +2047,7 @@ impl crate::agents::agent_task_service::WorkJobHandler for TerminalCookWorkHandl
                     "details": error.details,
                     "worker_log_tail": worker_log_tail,
                     "phase": "terminal_continuation",
+                    "deepest_cause": crate::agents::agent_task_service::terminal_continuation_declared_cause(error),
                 }),
             );
             // Recording is diagnostic evidence; it must never replace the

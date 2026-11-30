@@ -1049,6 +1049,7 @@ fn cook_report_declared_cause(exit_code: i32, report: &Value) -> Option<CommandD
             "provider_executions_consumed",
             "recovery_legal",
             "recovery_reason",
+            "legal_actions",
         ] {
             if let Some(value) = context.get(field).filter(|value| !value.is_null()) {
                 details.insert(field.to_string(), value.clone());

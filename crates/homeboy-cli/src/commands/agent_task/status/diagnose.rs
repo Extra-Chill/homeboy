@@ -194,6 +194,12 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     // failure is explained by its verdict, not reported as "no root cause".
     let verdict_reason = verdict.as_ref().and_then(|verdict| verdict.reason.clone());
     let (diagnosis_outcome, summary) = match (ranked_reasons.first(), verdict_reason) {
+        // An `internal.unexpected` root cause is a classification diagnose
+        // could not make; report it as such rather than as identified (#19593).
+        (Some(diagnostic), _) if diagnostic.class == UNCLASSIFIED_ROOT_CAUSE => (
+            "root_cause_unclassified",
+            format!("{}: {}", diagnostic.class, diagnostic.message),
+        ),
         (Some(diagnostic), _) => (
             "root_cause_identified",
             format!("{}: {}", diagnostic.class, diagnostic.message),
@@ -207,6 +213,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
             ),
         ),
     };
+    let declared_legal = ranked_reasons.first().and_then(declared_legal_set);
     let root_cause = ranked_reasons
         .first()
         .cloned()
@@ -440,6 +447,9 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
             current_lifecycle_diagnostic.is_some(),
         );
     }
+    if let Some(legal) = declared_legal.as_ref() {
+        enforce_declared_legal_set(&mut value, legal, &recovery_prefix, run_id);
+    }
     if let Some(step) = recovery_attempt {
         if step["state"] == "failed" {
             value["summary"] = json!(format!(
@@ -493,6 +503,124 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         value["summary"] = json!(format!("{summary} (slowest gate phase: {slowest})"));
     }
     Ok((value, 0))
+}
+
+const UNCLASSIFIED_ROOT_CAUSE: &str = "internal.unexpected";
+
+/// The legal recovery set a Cook policy failure declared for its own state.
+pub(super) struct DeclaredLegalSet {
+    state: Option<String>,
+    reason: Option<String>,
+    actions: Vec<(String, String)>,
+}
+
+/// Read the legal-action set the root cause's Cook pass declared, if any. The
+/// Cook owns which recovery actions are legal for its state; diagnose never
+/// offers an action outside that set.
+pub(super) fn declared_legal_set(root: &CollectedDiagnostic) -> Option<DeclaredLegalSet> {
+    let details = root.data.pointer("/failure/details")?;
+    let actions = details
+        .get("legal_actions")?
+        .as_array()?
+        .iter()
+        .filter_map(|action| {
+            Some((
+                action["action"].as_str()?.to_string(),
+                action["command"].as_str()?.to_string(),
+            ))
+        })
+        .collect::<Vec<_>>();
+    (!actions.is_empty()).then(|| DeclaredLegalSet {
+        state: details["reason_code"].as_str().map(str::to_string),
+        reason: details["recovery_reason"].as_str().map(str::to_string),
+        actions,
+    })
+}
+
+/// Restrict diagnose's next actions to the Cook's declared legal set. When
+/// that set has no forward action, name the dead end and point to the escape
+/// hatches (adopt the candidate, or retire the Cook) instead of `recover`.
+pub(super) fn enforce_declared_legal_set(
+    value: &mut Value,
+    legal: &DeclaredLegalSet,
+    prefix: &str,
+    run_id: &str,
+) {
+    let pointer = format!("/{ACTIONABLE_METADATA_KEY}/next_actions");
+    let current: Vec<CommandNextAction> = value
+        .pointer(&pointer)
+        .cloned()
+        .and_then(|actions| serde_json::from_value(actions).ok())
+        .unwrap_or_default();
+    let is_forward = |name: &str| !matches!(name, "status" | "diagnose");
+    let forward = legal
+        .actions
+        .iter()
+        .filter(|(name, _)| is_forward(name))
+        .collect::<Vec<_>>();
+    let mut actions = current
+        .into_iter()
+        .filter(|action| {
+            legal
+                .actions
+                .iter()
+                .any(|(_, command)| *command == action.command)
+        })
+        .collect::<Vec<_>>();
+    if forward.is_empty() {
+        let state = legal.state.as_deref().unwrap_or("this Cook state");
+        let reason = format!(
+            "no legal forward recovery action for `{state}` (legal: {}); `recover` cannot advance it",
+            legal
+                .actions
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        value["recovery_dead_end"] = json!({
+            "state": legal.state,
+            "reason": reason,
+            "declared_reason": legal.reason,
+            "legal_actions": legal.actions.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+            "escape_hatches": ["adopt", "retire"],
+        });
+        value["recovery_step"] = json!(CookRecoveryStep::None {
+            reason: reason.clone()
+        });
+        actions = vec![
+            CommandNextAction::new(
+                format!("{reason}; adopt the candidate into a clean worktree and publish it outside this Cook"),
+                format!(
+                    "{} --into <clean-worktree>",
+                    agent_task_service::cook_recovery_command_with_prefix(
+                        prefix,
+                        &["candidate", "checkout", run_id]
+                    )
+                ),
+            ),
+            CommandNextAction::new(
+                "retire this Cook",
+                agent_task_service::cook_recovery_command_with_prefix(prefix, &["cancel", run_id]),
+            ),
+        ];
+    } else if !actions.iter().any(|action| {
+        forward
+            .iter()
+            .any(|(_, command)| *command == action.command)
+    }) {
+        actions.extend(forward.iter().map(|(name, command)| {
+            CommandNextAction::new(
+                format!("{name}: legal recovery action for this Cook state"),
+                command.clone(),
+            )
+        }));
+    }
+    value["next_commands"] = json!(actions
+        .iter()
+        .map(|action| action.command.as_str())
+        .collect::<Vec<_>>());
+    value[ACTIONABLE_METADATA_KEY]["next_actions"] = json!(actions);
 }
 
 /// A `--verify-ci` Cook's CI receipt is part of its diagnosis. While CI is
