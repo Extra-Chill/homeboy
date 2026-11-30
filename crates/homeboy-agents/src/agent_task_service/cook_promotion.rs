@@ -628,11 +628,16 @@ fn cook_gate_supervision(
         }),
         is_cancelled: Arc::new({
             let gate_store = gate_store.clone();
-            move || {
+            let fenced = move || {
                 gate_store
                     .read_cook_index(&cook_id)
                     .is_ok_and(|index| index.cancellation_fence.is_some())
-            }
+            };
+            // A fence written while this gate runs cancels it. A fence that
+            // already closed the mission does not: regating a preserved
+            // candidate is the path that mission cancellation keeps open.
+            let fenced_at_start = fenced();
+            move || !fenced_at_start && fenced()
         }),
     }
 }
@@ -4105,6 +4110,9 @@ fn cook_review_dossier_with_stores_and_review_form(
                 )
             })
             .collect(),
+        inherited_failures: crate::agent_task_review_dossier::inherited_failures_from_promotion(
+            verification_promotion,
+        ),
         self_review: recorded_self_review(lifecycle_store, successful_run_id, promotion),
         changed_public_contracts: Vec::new(),
         public_contract_evidence: None,
@@ -4685,7 +4693,7 @@ pub fn candidate_publication_title(
     if operator.is_none()
         && agent.is_none()
         && tracker.is_none()
-        && goal.and_then(super::cook::goal_headline).is_none()
+        && goal.and_then(crate::agent_task::goal_headline).is_none()
     {
         return Err(Error::validation_invalid_argument(
             "candidate",
@@ -4710,15 +4718,7 @@ fn tracker_publication_title(plan: &crate::agent_task_scheduler::AgentTaskPlan) 
         .tasks
         .iter()
         .find_map(|task| task.workspace.task_url.as_deref())?;
-    let output = std::process::Command::new("gh")
-        .args(["issue", "view", url, "--json", "title"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let value: Value = serde_json::from_slice(&output.stdout).ok()?;
-    value["title"].as_str().map(str::to_owned)
+    crate::agent_task::tracker_issue_title(url)
 }
 
 fn publication_framing(plan: &crate::agent_task_scheduler::AgentTaskPlan) -> String {
@@ -4726,7 +4726,7 @@ fn publication_framing(plan: &crate::agent_task_scheduler::AgentTaskPlan) -> Str
         .or_else(|| {
             plan.metadata["cook_goal"]
                 .as_str()
-                .and_then(super::cook::goal_headline)
+                .and_then(crate::agent_task::goal_headline)
                 .map(str::to_owned)
         })
         .unwrap_or_else(|| "Deliver candidate changes".to_string())
@@ -5273,8 +5273,13 @@ pub(crate) fn cook_failure_context_with_probe_policy(
         .operation_claim(record_run_id, &format!("promote:{record_run_id}"))
         .ok()
         .flatten();
+    // Only a promotion claim a live owner still holds blocks recovery. A
+    // running claim whose lease went stale has no owner to reconcile with;
+    // the persisted promotion decides the step, so a gated candidate
+    // publishes instead of settling as a durable failure (#19549).
     let blocking_claim = promotion_claim.as_ref().and_then(|claim| {
-        (claim.state == agent_task_lifecycle::ClaimState::Running)
+        claim
+            .is_held()
             .then(|| serde_json::to_value(claim).unwrap_or(Value::Null))
     });
     let promotion_diagnostic = promotion_claim

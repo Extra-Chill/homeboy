@@ -4,6 +4,36 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.512.1] - 2026-11-30
+
+### Fixed
+- render accepted inherited gate failures in Cook PR Verification
+- Wave 8.5: Cook continuation as one typed record field, each fact stored once
+- classify declared Cook policy failures in diagnose and honor their legal action set
+
+## [0.512.0] - 2026-11-30
+
+### Added
+- add workflow status and give Cook candidate commits the configured identity
+
+### Fixed
+- stop Cook retries when a gate fails for infrastructure reasons
+- retake a stale effect lease and publish a gated candidate instead of reconciling it to durable failure
+- one owner decides whether a Cook-owned PR can be reworked by a new Cook
+
+## [0.511.7] - 2026-11-30
+
+### Fixed
+- classify commits by conventional-commit header, not subject prefix
+- preserve existing candidates when a Cook mission or workflow is cancelled
+- validate --verify-file programs at Cook admission, not only on the runner
+
+## [0.511.6] - 2026-11-30
+
+### Fixed
+- route review feedback past a settled CI receipt
+- regate Cook candidates whose gates never ran
+
 ## [0.511.5] - 2026-11-30
 
 ### Fixed

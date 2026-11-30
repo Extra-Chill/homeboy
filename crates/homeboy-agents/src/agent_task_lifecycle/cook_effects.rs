@@ -285,17 +285,38 @@ fn terminalize(
     };
     // The effect is content-addressed: a concurrent owner or crash recovery may
     // terminalize it between the read above and this write. That is success.
-    if let Err(error) = db.terminalize_control_plane_effect(effect, fence, &terminal) {
-        if db
-            .control_plane_effect_status(effect)?
-            .is_some_and(|status| status.terminal.is_some())
-        {
-            return Ok(());
-        }
-        return Err(error);
+    let Err(error) = db.terminalize_control_plane_effect(effect, fence, &terminal) else {
+        return Ok(());
+    };
+    if db
+        .control_plane_effect_status(effect)?
+        .is_some_and(|status| status.terminal.is_some())
+    {
+        return Ok(());
     }
+    // The lease went stale while the operation ran (its heartbeat lost the
+    // fence, e.g. across a daemon restart), so the effect was fenced into
+    // recovery. This owner holds the operation's durable result, which is
+    // exactly the evidence recovery may record: take a fresh recovery lease
+    // and terminalize under it instead of stranding the finished operation
+    // behind a non-terminal claim (#19549). A live competing owner keeps its
+    // lease and this owner reports the stale fence.
+    let now = deadline(Duration::ZERO);
+    let Some(recovered) = db.claim_control_plane_effect_recovery_by_id(
+        effect,
+        "cook",
+        &now,
+        &deadline(RECOVERY_TERMINALIZATION_LEASE),
+    )?
+    else {
+        return Err(error);
+    };
+    db.terminalize_control_plane_effect(effect, recovered.lease_fence, &terminal)?;
     Ok(())
 }
+
+/// Lease taken only to record an already-finished operation's result.
+const RECOVERY_TERMINALIZATION_LEASE: Duration = Duration::from_secs(60);
 
 pub fn complete_cook_operation_in_store(
     store: &AgentTaskLifecycleStore,
@@ -358,11 +379,17 @@ pub fn operation_lease_is_active_in_store(
     run: &str,
     operation: &str,
 ) -> Result<bool> {
-    Ok(
-        operation_claim_in_store(store, run, operation)?.is_some_and(|c| {
-            c.state == ClaimState::Running
-                && c.lease_deadline
-                    .is_some_and(|d| d > deadline(Duration::ZERO))
-        }),
-    )
+    Ok(operation_claim_in_store(store, run, operation)?.is_some_and(|claim| claim.is_held()))
+}
+
+impl OperationClaim {
+    /// A live owner still holds this running claim's lease. A running claim
+    /// whose lease expired (or was fenced into recovery) has no owner left.
+    pub fn is_held(&self) -> bool {
+        self.state == ClaimState::Running
+            && self
+                .lease_deadline
+                .as_ref()
+                .is_some_and(|d| *d > deadline(Duration::ZERO))
+    }
 }

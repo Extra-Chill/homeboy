@@ -12,7 +12,9 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::agent_task_lifecycle;
-use crate::agent_task_lifecycle::run_owner::continuation_owner_expired;
+use crate::agent_task_lifecycle::{
+    CookContinuation, CookContinuationScheduler, CookContinuationStage, CookContinuationWork,
+};
 use crate::agent_task_scheduler::{AgentTaskAggregate, AgentTaskPlan};
 use crate::agent_task_service::cook::{
     AgentTaskCookAttemptDispatcher, CookDisposition, CookFinalization, CookIdentity,
@@ -60,7 +62,6 @@ impl Drop for CookDriverGuard {
 }
 
 pub const COOK_RECIPE_SCHEMA: &str = "homeboy/agent-task-cook-recipe/v1";
-const CONTINUATION_SCHEMA: &str = "homeboy/agent-task-cook-continuation/v1";
 
 type TerminalCookScheduler = std::sync::Arc<dyn Fn(&Value) -> Result<Value> + Send + Sync>;
 
@@ -613,16 +614,9 @@ impl CookRecipeStore {
         )
     }
 
-    pub fn enqueue_continuation(
-        &self,
-        continuation: &AgentTaskCookContinuation,
-        rearm_failed: bool,
-    ) -> Result<bool> {
-        enqueue_lifecycle_continuation(self, continuation, rearm_failed)
-    }
-
+    /// Publish continuation work for a terminal attempt the recipe declares.
     pub fn enqueue_terminal_continuation(&self, cook_id: &str, run_id: &str) -> Result<bool> {
-        self.enqueue_terminal_continuation_with_recovery(cook_id, run_id, false)
+        enqueue_lifecycle_continuation(self, cook_id, run_id)
     }
 
     /// Make the terminal continuation a recovery `Continue` step names
@@ -644,24 +638,10 @@ impl CookRecipeStore {
         if !state.recoverable && state.phase != agent_task_lifecycle::CookRunPhase::Succeeded {
             return Ok(());
         }
-        if continuation_decision(
-            &record,
-            ContinuationEvent::Schedule {
-                stranded: false,
-                explicit_recovery: false,
-            },
-        ) != ContinuationDecision::Rearm
-        {
+        if continuation_state(record.cook_continuation_work()) != CookContinuationState::Absent {
             return Ok(());
         }
-        let continuation = AgentTaskCookContinuation {
-            schema: CONTINUATION_SCHEMA.to_string(),
-            key: format!("{cook_id}:{run_id}"),
-            cook_id: cook_id.to_string(),
-            run_id: run_id.to_string(),
-            retries: 0,
-        };
-        enqueue_lifecycle_continuation(self, &continuation, false)?;
+        enqueue_lifecycle_continuation(self, cook_id, run_id)?;
         Ok(())
     }
 
@@ -683,58 +663,18 @@ impl CookRecipeStore {
             if !lifecycle_store.record_exists(&attempt.run_id)? {
                 continue;
             }
-            lifecycle_store.mutate_record(&attempt.run_id, |record| {
-                let Some(mut value) = lifecycle_continuation(record).cloned() else {
-                    return false;
-                };
-                if !record.state().is_terminal()
-                    || lifecycle_continuation_state(Some(&value)) != CookContinuationState::Pending
-                {
-                    return false;
-                }
-                let now = agent_task_lifecycle::now_timestamp();
-                apply_continuation_decision(&mut value, ContinuationDecision::Complete);
-                value["settled_by"] = serde_json::json!("terminal_cook_pass");
-                record
-                    .ensure_metadata_object()
-                    .insert(LIFECYCLE_CONTINUATION_KEY.to_string(), value);
-                record.updated_at = Some(now);
-                true
+            lifecycle_store.advance_cook_continuation(&attempt.run_id, |record| {
+                record.state().is_terminal()
+                    && update_continuation_work(record, |work| {
+                        if !matches!(work.stage, CookContinuationStage::Pending { .. }) {
+                            return false;
+                        }
+                        apply_continuation_decision(work, ContinuationDecision::Complete);
+                        true
+                    })
             })?;
         }
         Ok(())
-    }
-
-    /// Publish continuation work for a terminal attempt. `rearm_failed` is the
-    /// single authority that re-opens an already failed continuation, so a
-    /// rearm and its controller-failure clear land in one record write.
-    fn enqueue_terminal_continuation_with_recovery(
-        &self,
-        cook_id: &str,
-        run_id: &str,
-        rearm_failed: bool,
-    ) -> Result<bool> {
-        let recipe = self.load_recipe(cook_id)?;
-        if !recipe
-            .attempts
-            .iter()
-            .any(|attempt| attempt.run_id == run_id)
-        {
-            return Err(Error::validation_invalid_argument(
-                "cook_recipe.attempts",
-                "terminal run is not declared by the durable cook recipe",
-                Some(run_id.to_string()),
-                None,
-            ));
-        }
-        let continuation = AgentTaskCookContinuation {
-            schema: CONTINUATION_SCHEMA.to_string(),
-            key: format!("{cook_id}:{run_id}"),
-            cook_id: cook_id.to_string(),
-            run_id: run_id.to_string(),
-            retries: 0,
-        };
-        self.enqueue_continuation(&continuation, rearm_failed)
     }
 
     pub fn claim_continuation_with_budget(&self, budget: usize) -> Result<CookContinuationClaim> {
@@ -876,15 +816,11 @@ struct AgentTaskCookRecipeSupersession {
 
 const SUPERSESSION_SCHEMA: &str = "homeboy/agent-task-cook-recipe-supersession/v1";
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
+/// The Cook attempt a continuation claim continues.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentTaskCookContinuation {
-    pub schema: String,
-    pub key: String,
     pub cook_id: String,
     pub run_id: String,
-    #[serde(default)]
-    pub retries: u32,
 }
 
 /// A continuation claim owned by exactly one lifecycle record. `claim_identity`
@@ -2086,12 +2022,9 @@ pub fn enqueue_terminal_continuation(cook_id: &str, run_id: &str) -> Result<bool
     default_store()?.enqueue_terminal_continuation(cook_id, run_id)
 }
 
-const LIFECYCLE_CONTINUATION_KEY: &str = "cook_continuation";
-const LIFECYCLE_CONTINUATION_SCHEMA: &str = "homeboy/agent-task-cook-continuation-lifecycle/v1";
 const MAX_CONTINUATION_RETRIES: u32 = 3;
 const CONTINUATION_RETRY_BACKOFF_BASE_SECS: i64 = 60;
 const CONTINUATION_RETRY_BACKOFF_MAX_SECS: i64 = 600;
-const CONTINUATION_RETRY_AT_KEY: &str = "next_attempt_at";
 
 /// Earliest time a scheduled consumer may reclaim a continuation after its
 /// `retries`-th retryable failure.
@@ -2102,20 +2035,25 @@ const CONTINUATION_RETRY_AT_KEY: &str = "next_attempt_at";
 /// transient condition (for example a Lab artifact projection that is still
 /// being harvested) left the Cook `candidate_recoverable` with a failed
 /// continuation and no PR (#15831). Explicit operator claims ignore it.
-fn continuation_retry_deadline(retries: u64) -> String {
-    let exponent = u32::try_from(retries.saturating_sub(1).min(8)).unwrap_or(8);
+fn continuation_retry_deadline(retries: u32) -> chrono::DateTime<chrono::Utc> {
+    let exponent = retries.saturating_sub(1).min(8);
     let seconds = CONTINUATION_RETRY_BACKOFF_BASE_SECS
         .saturating_mul(1_i64 << exponent)
         .min(CONTINUATION_RETRY_BACKOFF_MAX_SECS);
-    (chrono::Utc::now() + chrono::Duration::seconds(seconds)).to_rfc3339()
+    chrono::Utc::now() + chrono::Duration::seconds(seconds)
 }
 
-/// Time left before a scheduled consumer may reclaim this continuation. A
-/// malformed deadline fails open so it can never strand recoverable work.
-fn continuation_retry_wait(value: Option<&Value>) -> Option<Duration> {
-    let deadline = value?.get(CONTINUATION_RETRY_AT_KEY)?.as_str()?;
-    let deadline = chrono::DateTime::parse_from_rfc3339(deadline).ok()?;
-    (deadline.with_timezone(&chrono::Utc) - chrono::Utc::now())
+/// Time left before a scheduled consumer may reclaim this pending
+/// continuation.
+fn continuation_retry_wait(work: Option<&CookContinuationWork>) -> Option<Duration> {
+    let CookContinuationStage::Pending {
+        next_attempt_at: Some(deadline),
+        ..
+    } = &work?.stage
+    else {
+        return None;
+    };
+    (*deadline - chrono::Utc::now())
         .to_std()
         .ok()
         .filter(|wait| !wait.is_zero())
@@ -2156,19 +2094,19 @@ impl CookRecipeStore {
         let Ok(record) = lifecycle_store.read_record(run_id) else {
             return ScheduledContinuationGate::Ready;
         };
-        let value = lifecycle_continuation(&record);
+        let work = record.cook_continuation_work();
         let foreign_driver = self
             .foreign_cook_driver(cook_id)
             .map_or(true, |driver| driver.is_some());
-        match lifecycle_continuation_state(value) {
+        match continuation_state(work) {
             state @ (CookContinuationState::Completed | CookContinuationState::Failed) => {
                 ScheduledContinuationGate::Settled(state)
             }
             CookContinuationState::Absent => ScheduledContinuationGate::Ready,
-            _ if !lifecycle_continuation_claimable(value, foreign_driver) => {
+            _ if !continuation_claimable(work, foreign_driver) => {
                 ScheduledContinuationGate::HeldByLiveOwner
             }
-            _ => continuation_retry_wait(value).map_or(
+            _ => continuation_retry_wait(work).map_or(
                 ScheduledContinuationGate::Ready,
                 ScheduledContinuationGate::RetryAfter,
             ),
@@ -2193,13 +2131,9 @@ impl CookRecipeStore {
         let Ok(record) = self.lifecycle_store().read_record(run_id) else {
             return false;
         };
-        let value = lifecycle_continuation(&record);
-        let current_generation = value
-            .and_then(|value| value.get("generation"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        generation < current_generation
-            || lifecycle_continuation_state(value) == CookContinuationState::Completed
+        let work = record.cook_continuation_work();
+        generation < work.map_or(0, |work| work.generation)
+            || continuation_state(work) == CookContinuationState::Completed
     }
 }
 
@@ -2211,197 +2145,163 @@ enum LifecycleContinuationTransition<'a> {
     Fail(&'a str),
 }
 
-/// The existing claimed continuation is live only while its recorded owner lives.
-/// Readers use the same ownership evidence as continuation admission.
+/// The claimed continuation whose recorded owner still lives. Readers use the
+/// same ownership evidence as continuation admission.
 pub(crate) fn live_cook_continuation(
     record: &agent_task_lifecycle::AgentTaskRunRecord,
-) -> Option<&Value> {
-    let value = lifecycle_continuation(record)?;
-    (lifecycle_continuation_state(Some(value)) == CookContinuationState::Claimed
-        && !continuation_owner_expired(value))
-    .then_some(value)
+) -> Option<&CookContinuationWork> {
+    record
+        .cook_continuation_work()
+        .filter(|work| work.live_claim())
 }
 
 pub(crate) fn abandoned_cook_continuation(
     record: &agent_task_lifecycle::AgentTaskRunRecord,
 ) -> bool {
-    lifecycle_continuation(record).is_some_and(|value| {
-        lifecycle_continuation_state(Some(value)) == CookContinuationState::Claimed
-            && continuation_owner_expired(value)
-    })
+    record
+        .cook_continuation_work()
+        .is_some_and(CookContinuationWork::claim_abandoned)
 }
 
-/// A claim is abandoned only when its owner process is gone. Age alone is not
-/// evidence: gates and recovery legitimately hold a claim for longer than any
-/// fixed window, and taking over a live claim would admit two drivers.
-fn lifecycle_continuation(record: &agent_task_lifecycle::AgentTaskRunRecord) -> Option<&Value> {
-    record.metadata.get(LIFECYCLE_CONTINUATION_KEY)
+/// The observable state of a stored continuation.
+fn continuation_state(work: Option<&CookContinuationWork>) -> CookContinuationState {
+    match work.map(|work| &work.stage) {
+        None => CookContinuationState::Absent,
+        Some(CookContinuationStage::Pending { .. }) => CookContinuationState::Pending,
+        Some(CookContinuationStage::Claimed { .. }) => CookContinuationState::Claimed,
+        Some(CookContinuationStage::Completed) => CookContinuationState::Completed,
+        Some(CookContinuationStage::Failed { .. }) => CookContinuationState::Failed,
+    }
 }
 
-/// The one claimability rule shared by the daemon gate and the claim, so a
-/// supervisor never spawns a worker that cannot claim. A Cook another live
-/// controller drives is not claimable: its driver owns every transition and
-/// the continuation stays pending until that driver exits (#15566).
-fn lifecycle_continuation_claimable(value: Option<&Value>, foreign_driver: bool) -> bool {
+/// The one claimability rule shared by the daemon gate, the claim and the
+/// state observation, so a supervisor never spawns a worker that cannot
+/// claim. Pending work is claimable, and so is a claim whose owner is gone. A
+/// Cook another live controller drives is not claimable: its driver owns every
+/// transition and the continuation stays pending until that driver exits
+/// (#15566).
+fn continuation_claimable(work: Option<&CookContinuationWork>, foreign_driver: bool) -> bool {
     !foreign_driver
-        && match lifecycle_continuation_state(value) {
-            CookContinuationState::Pending => true,
-            CookContinuationState::Claimed => value.is_some_and(continuation_owner_expired),
+        && work.is_some_and(|work| match work.stage {
+            CookContinuationStage::Pending { .. } => true,
+            CookContinuationStage::Claimed { .. } => work.claim_abandoned(),
             _ => false,
-        }
+        })
 }
 
-fn continuation_from_lifecycle(value: &Value) -> Result<AgentTaskCookContinuation> {
-    let schema = value.get("schema").and_then(Value::as_str);
-    let cook_id = value.get("cook_id").and_then(Value::as_str);
-    let run_id = value.get("run_id").and_then(Value::as_str);
-    let key = value.get("key").and_then(Value::as_str);
-    if schema != Some(LIFECYCLE_CONTINUATION_SCHEMA)
-        || cook_id.is_none_or(str::is_empty)
-        || run_id.is_none_or(str::is_empty)
-        || key != Some(format!("{}:{}", cook_id.unwrap(), run_id.unwrap()).as_str())
-    {
-        return Err(Error::validation_invalid_argument(
-            "cook_continuation",
-            "malformed lifecycle-owned Cook continuation",
-            None,
-            None,
-        ));
+/// Change the stored continuation work in a
+/// [`agent_task_lifecycle::AgentTaskLifecycleStore::advance_cook_continuation`]
+/// decision. Returns whether `change` changed it.
+fn update_continuation_work(
+    record: &mut agent_task_lifecycle::AgentTaskRunRecord,
+    change: impl FnOnce(&mut CookContinuationWork) -> bool,
+) -> bool {
+    let mut continuation = record.cook_continuation().cloned().unwrap_or_default();
+    let Some(work) = continuation.work.as_mut() else {
+        return false;
+    };
+    if !change(work) {
+        return false;
     }
-    Ok(AgentTaskCookContinuation {
-        schema: CONTINUATION_SCHEMA.to_string(),
-        key: key.expect("validated key").to_string(),
-        cook_id: cook_id.expect("validated cook id").to_string(),
-        run_id: run_id.expect("validated run id").to_string(),
-        retries: value.get("retries").and_then(Value::as_u64).unwrap_or(0) as u32,
-    })
+    record.set_cook_continuation(Some(continuation));
+    true
 }
 
-fn lifecycle_continuation_state(value: Option<&Value>) -> CookContinuationState {
-    match value
-        .and_then(|value| value.get("state"))
-        .and_then(Value::as_str)
-    {
-        Some("pending") => CookContinuationState::Pending,
-        Some("claimed") => CookContinuationState::Claimed,
-        Some("failed") => CookContinuationState::Failed,
-        Some("completed") => CookContinuationState::Completed,
-        _ => CookContinuationState::Absent,
-    }
-}
-
-/// A pending, unclaimed continuation whose scheduler has no live job.
+/// A pending, unclaimed continuation whose scheduled job is no longer live.
 /// Observation only: never reconcile jobs from a status/diagnose read.
 pub(crate) fn stranded_continuation_job(
     store: &agent_task_lifecycle::AgentTaskLifecycleStore,
     record: &agent_task_lifecycle::AgentTaskRunRecord,
 ) -> Option<String> {
     let job = terminal_scheduler_job(store, record)?;
-    (continuation_decision(
-        record,
-        ContinuationEvent::Schedule {
-            stranded: true,
-            explicit_recovery: false,
-        },
-    ) == ContinuationDecision::Rearm
-        && lifecycle_continuation_state(lifecycle_continuation(record))
-            == CookContinuationState::Pending)
+    (continuation_state(record.cook_continuation_work()) == CookContinuationState::Pending)
         .then_some(job)
 }
 
+/// The scheduled consumer job, when the job store reports it finished.
 fn terminal_scheduler_job(
     store: &agent_task_lifecycle::AgentTaskLifecycleStore,
     record: &agent_task_lifecycle::AgentTaskRunRecord,
 ) -> Option<String> {
-    let job_id = record
-        .metadata
-        .pointer("/cook_continuation_scheduler/job_id")?
-        .as_str()?;
+    let Some(CookContinuationScheduler::Scheduled { job_id }) = record
+        .cook_continuation()
+        .and_then(|continuation| continuation.scheduler.as_ref())
+    else {
+        return None;
+    };
     let jobs =
         homeboy_core::api_jobs::JobStore::open_without_reconciliation(store.observation_db_path())
             .ok()?;
     let job = jobs.get(job_id.parse().ok()?).ok()?;
-    job.status.is_terminal().then(|| job_id.to_string())
+    job.status.is_terminal().then(|| job_id.clone())
 }
 
+/// Publish pending work for a terminal attempt with no continuation yet, or
+/// rearm pending work whose scheduled job finished without consuming it.
+/// Rearming stranded work spends the existing retry budget; only explicit
+/// operator recovery
+/// ([`claim_continuation_for_recovery_and_clear_failure_in_store`]) resets it.
 fn enqueue_lifecycle_continuation(
     recipe_store: &CookRecipeStore,
-    continuation: &AgentTaskCookContinuation,
-    rearm_failed: bool,
+    cook_id: &str,
+    run_id: &str,
 ) -> Result<bool> {
-    validate_continuation(continuation)?;
     let lifecycle_store = recipe_store.lifecycle_store();
-    let recipe = recipe_store.load_recipe(&continuation.cook_id)?;
+    let recipe = recipe_store.load_recipe(cook_id)?;
     if !recipe
         .attempts
         .iter()
-        .any(|attempt| attempt.run_id == continuation.run_id)
+        .any(|attempt| attempt.run_id == run_id)
     {
         return Err(Error::validation_invalid_argument(
             "cook_recipe.attempts",
             "terminal run is not declared by the durable cook recipe",
-            Some(continuation.run_id.clone()),
+            Some(run_id.to_string()),
             None,
         ));
     }
-    reconstruct_missing_attempt_record(&lifecycle_store, &recipe, &continuation.run_id)?;
+    reconstruct_missing_attempt_record(&lifecycle_store, &recipe, run_id)?;
+    let stranded_job =
+        terminal_scheduler_job(&lifecycle_store, &lifecycle_store.read_record(run_id)?);
     let mut enqueued = false;
-    let stranded_job = terminal_scheduler_job(
-        &lifecycle_store,
-        &lifecycle_store.read_record(&continuation.run_id)?,
-    );
-    lifecycle_store.mutate_record(&continuation.run_id, |record| {
-        let state = lifecycle_continuation_state(lifecycle_continuation(record));
-        // Automatic recovery spends the existing budget; only explicit operator
-        // recovery may reset it and clear the retained controller failure.
-        let stranded = matches!(state, CookContinuationState::Pending | CookContinuationState::Absent)
-            && stranded_job.as_deref().is_some_and(|job| {
-                record.metadata.pointer("/cook_continuation_scheduler/job_id").and_then(Value::as_str) == Some(job)
-            });
-        let rearming = rearm_failed || stranded;
-        if continuation_decision(record, ContinuationEvent::Schedule {
-            stranded, explicit_recovery: rearm_failed,
-        }) != ContinuationDecision::Rearm {
+    lifecycle_store.advance_cook_continuation(run_id, |record| {
+        let continuation = record.cook_continuation().cloned().unwrap_or_default();
+        let previous = continuation.work.as_ref();
+        // Scheduling never revives settled or claimed work; operator recovery
+        // owns that. The job read above may have been replaced since, so only
+        // the scheduled job that finished strands the work.
+        let stranded = match continuation_state(previous) {
+            CookContinuationState::Absent | CookContinuationState::Pending => {
+                stranded_job.as_deref().is_some_and(|job| {
+                    matches!(
+                        &continuation.scheduler,
+                        Some(CookContinuationScheduler::Scheduled { job_id }) if job_id == job
+                    )
+                })
+            }
+            _ => return false,
+        };
+        if previous.is_some() && !stranded {
             return false;
         }
-        let now = agent_task_lifecycle::now_timestamp();
-        let previous_generation = lifecycle_continuation(record)
-            .and_then(|value| value.get("generation"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let mut value = serde_json::json!({
-            "schema": LIFECYCLE_CONTINUATION_SCHEMA,
-            "key": continuation.key,
-            "cook_id": continuation.cook_id,
-            "run_id": continuation.run_id,
-            "state": "pending",
-            "retries": if rearm_failed { 0 } else { continuation.retries },
-            "generation": if rearm_failed { previous_generation.saturating_add(1) } else { previous_generation },
-            "enqueued_at": now,
-        });
-        if stranded && !rearm_failed {
-            // Read retries from the locked durable value, not the caller's
-            // potentially stale continuation snapshot.
-            value["retries"] = lifecycle_continuation(record)
-                .and_then(|value| value.get("retries"))
-                .cloned()
-                .unwrap_or(serde_json::json!(continuation.retries));
-            apply_continuation_decision(&mut value, ContinuationDecision::Retry);
+        let mut work = CookContinuationWork {
+            cook_id: cook_id.to_string(),
+            stage: CookContinuationStage::Pending {
+                next_attempt_at: None,
+                diagnostic: None,
+            },
+            retries: previous.map_or(0, |work| work.retries),
+            generation: previous.map_or(0, |work| work.generation),
+        };
+        if stranded {
+            apply_continuation_decision(&mut work, ContinuationDecision::Retry);
         }
-        if rearming {
-            record.ensure_metadata_object().remove("cook_continuation_scheduler");
-        }
-        if rearm_failed {
-            value["rearmed_at"] = serde_json::json!(agent_task_lifecycle::now_timestamp());
-            record
-                .ensure_metadata_object()
-                .remove("cook_controller_failure");
-        }
-        record
-            .ensure_metadata_object()
-            .insert(LIFECYCLE_CONTINUATION_KEY.to_string(), value);
-        record.updated_at = Some(agent_task_lifecycle::now_timestamp());
-        enqueued = record.metadata[LIFECYCLE_CONTINUATION_KEY]["state"] == "pending";
+        enqueued = matches!(work.stage, CookContinuationStage::Pending { .. });
+        // New or rearmed work is not yet handed to any consumer job.
+        record.set_cook_continuation(Some(CookContinuation {
+            work: Some(work),
+            scheduler: None,
+        }));
         true
     })?;
     Ok(enqueued)
@@ -2439,18 +2339,14 @@ fn claim_scheduled_lifecycle_continuation_for(
 ) -> Result<ScheduledContinuationClaim> {
     let lifecycle_store = recipe_store.lifecycle_store();
     if let Ok(record) = lifecycle_store.read_record(run_id) {
-        let value = lifecycle_continuation(&record);
-        if lifecycle_continuation_state(value) == CookContinuationState::Absent
-            && record.state().is_terminal()
-        {
+        let work = record.cook_continuation_work();
+        if work.is_none() && record.state().is_terminal() {
             // Validate recipe ownership through the same publication path used
             // by reconciliation before reconstructing the missing signal.
             recipe_store.enqueue_terminal_continuation(cook_id, run_id)?;
         }
-        if lifecycle_continuation_state(value) == CookContinuationState::Pending {
-            if let Some(wait) = continuation_retry_wait(value) {
-                return Ok(ScheduledContinuationClaim::RetryAfter(wait));
-            }
+        if let Some(wait) = continuation_retry_wait(work) {
+            return Ok(ScheduledContinuationClaim::RetryAfter(wait));
         }
     }
     Ok(
@@ -2459,27 +2355,6 @@ fn claim_scheduled_lifecycle_continuation_for(
             None => ScheduledContinuationClaim::Unavailable,
         },
     )
-}
-
-/// Terminalize a continuation whose durable value cannot be decoded, so the
-/// queue makes progress and the failure stays inspectable on the record.
-fn terminalize_malformed_continuation(
-    lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
-    run_id: &str,
-) -> Result<()> {
-    lifecycle_store.mutate_record(run_id, |record| {
-        let Some(mut value) = lifecycle_continuation(record).cloned() else {
-            return false;
-        };
-        value["state"] = serde_json::json!("failed");
-        value["diagnostic"] = serde_json::json!("malformed durable continuation");
-        record
-            .ensure_metadata_object()
-            .insert(LIFECYCLE_CONTINUATION_KEY.to_string(), value);
-        record.updated_at = Some(agent_task_lifecycle::now_timestamp());
-        true
-    })?;
-    Ok(())
 }
 
 /// Rebuild the authoritative lifecycle record for a Cook attempt whose record
@@ -2557,17 +2432,6 @@ fn reconstruct_missing_attempt_record(
     Ok(true)
 }
 
-/// A record is claimable when it is pending, or when it is still marked claimed
-/// by a process that is gone. This replaces the sidecar reclaim sweep: recovery
-/// is decided from the record itself at claim time.
-fn lifecycle_continuation_is_claimable(value: Option<&Value>) -> bool {
-    match lifecycle_continuation_state(value) {
-        CookContinuationState::Pending => true,
-        CookContinuationState::Claimed => value.is_some_and(continuation_owner_expired),
-        _ => false,
-    }
-}
-
 fn claim_lifecycle_continuation_with_budget(
     recipe_store: &CookRecipeStore,
     budget: usize,
@@ -2584,17 +2448,15 @@ fn claim_lifecycle_continuation_with_budget(
     let mut records = lifecycle_store.read_records()?;
     records.sort_by(|left, right| left.run_id.cmp(&right.run_id));
     for record in records {
-        if !lifecycle_continuation_is_claimable(lifecycle_continuation(&record)) {
-            continue;
-        }
+        let work = record.cook_continuation_work();
         // The queue scan is an automatic consumer: a backed-off retry is not
         // claimable until its deadline passes (#15831).
-        if lifecycle_continuation_state(lifecycle_continuation(&record))
-            == CookContinuationState::Pending
-            && continuation_retry_wait(lifecycle_continuation(&record)).is_some()
-        {
+        if !continuation_claimable(work, false) || continuation_retry_wait(work).is_some() {
             continue;
         }
+        let Some(work) = work else {
+            continue;
+        };
         if inspected >= budget {
             return Ok(CookContinuationClaim {
                 claim: None,
@@ -2603,20 +2465,11 @@ fn claim_lifecycle_continuation_with_budget(
             });
         }
         inspected += 1;
-        // One undecodable record must never poison the queue for every other
-        // Cook. Terminalize it with a diagnostic and keep scanning.
-        let continuation = match lifecycle_continuation(&record).map(continuation_from_lifecycle) {
-            Some(Ok(continuation)) => continuation,
-            _ => {
-                terminalize_malformed_continuation(&lifecycle_store, &record.run_id)?;
-                continue;
-            }
-        };
         if let Some(claim) = claim_lifecycle_record(
             &lifecycle_store,
             &recipe_store.data_root(),
-            &continuation.cook_id,
-            &continuation.run_id,
+            &work.cook_id,
+            &record.run_id,
         )? {
             return Ok(CookContinuationClaim {
                 claim: Some(claim),
@@ -2642,42 +2495,25 @@ fn claim_lifecycle_record(
         .foreign_cook_driver(cook_id)?
         .is_some();
     let claim_identity = format!("{}-{}", std::process::id(), Uuid::new_v4());
-    let mut claimed = None;
-    lifecycle_store.mutate_record(run_id, |record| {
-        let Some(value) = lifecycle_continuation(record).cloned() else {
-            return false;
-        };
-        let Ok(continuation) = continuation_from_lifecycle(&value) else {
-            return false;
-        };
-        if continuation.cook_id != cook_id || continuation.run_id != run_id {
-            return false;
-        }
-        if !lifecycle_continuation_claimable(Some(&value), foreign_driver) {
-            return false;
-        }
-        let dead_claim =
-            lifecycle_continuation_state(Some(&value)) == CookContinuationState::Claimed;
-        let mut value = value;
-        value["state"] = serde_json::json!("claimed");
-        if let Some(value) = value.as_object_mut() {
-            value.remove(CONTINUATION_RETRY_AT_KEY);
-        }
-        value["claim_identity"] = serde_json::json!(claim_identity);
-        value["owner_pid"] = serde_json::json!(std::process::id());
-        value["claimed_at"] = serde_json::json!(agent_task_lifecycle::now_timestamp());
-        if dead_claim {
-            value["recovered_dead_claim"] = serde_json::json!(true);
-        }
-        record
-            .ensure_metadata_object()
-            .insert(LIFECYCLE_CONTINUATION_KEY.to_string(), value);
-        record.updated_at = Some(agent_task_lifecycle::now_timestamp());
-        claimed = Some(continuation);
-        true
+    let mut claimed = false;
+    lifecycle_store.advance_cook_continuation(run_id, |record| {
+        update_continuation_work(record, |work| {
+            if work.cook_id != cook_id || !continuation_claimable(Some(work), foreign_driver) {
+                return false;
+            }
+            work.stage = CookContinuationStage::Claimed {
+                claim_identity: claim_identity.clone(),
+                owner_pid: std::process::id(),
+            };
+            claimed = true;
+            true
+        })
     })?;
-    Ok(claimed.map(|continuation| ClaimedCookContinuation {
-        continuation,
+    Ok(claimed.then(|| ClaimedCookContinuation {
+        continuation: AgentTaskCookContinuation {
+            cook_id: cook_id.to_string(),
+            run_id: run_id.to_string(),
+        },
         lifecycle_store: lifecycle_store.clone(),
         claim_identity,
         data_root: data_root.to_path_buf(),
@@ -2685,38 +2521,27 @@ fn claim_lifecycle_record(
     }))
 }
 
-/// Materialize a decision in the locked durable continuation. All retry
+/// Materialize a settlement in the locked durable continuation. All retry
 /// paths spend the same budget and advance the same generation.
-fn apply_continuation_decision(value: &mut Value, decision: ContinuationDecision) {
-    match decision {
-        ContinuationDecision::Complete => {
-            value["state"] = serde_json::json!("completed");
-            value["completed_at"] = serde_json::json!(agent_task_lifecycle::now_timestamp());
-        }
-        ContinuationDecision::Fail(reason) => {
-            value["state"] = serde_json::json!("failed");
-            value["diagnostic"] = serde_json::json!(reason);
-        }
+fn apply_continuation_decision(work: &mut CookContinuationWork, decision: ContinuationDecision) {
+    work.stage = match decision {
+        ContinuationDecision::Complete => CookContinuationStage::Completed,
+        ContinuationDecision::Fail(diagnostic) => CookContinuationStage::Failed { diagnostic },
         ContinuationDecision::Retry => {
-            let retries = value
-                .get("retries")
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                .saturating_add(1);
-            value["retries"] = serde_json::json!(retries);
-            value["generation"] =
-                serde_json::json!(value["generation"].as_u64().unwrap_or(0).saturating_add(1));
-            if retries > MAX_CONTINUATION_RETRIES as u64 {
-                value["state"] = serde_json::json!("failed");
-                value["diagnostic"] = serde_json::json!("cook continuation retry budget exhausted");
+            work.retries = work.retries.saturating_add(1);
+            work.generation = work.generation.saturating_add(1);
+            if work.retries > MAX_CONTINUATION_RETRIES {
+                CookContinuationStage::Failed {
+                    diagnostic: "cook continuation retry budget exhausted".to_string(),
+                }
             } else {
-                value["state"] = serde_json::json!("pending");
-                value[CONTINUATION_RETRY_AT_KEY] =
-                    serde_json::json!(continuation_retry_deadline(retries));
+                CookContinuationStage::Pending {
+                    next_attempt_at: Some(continuation_retry_deadline(work.retries)),
+                    diagnostic: None,
+                }
             }
         }
-        ContinuationDecision::Rearm | ContinuationDecision::Keep => {}
-    }
+    };
 }
 
 fn transition_lifecycle_continuation(
@@ -2726,54 +2551,47 @@ fn transition_lifecycle_continuation(
     transition: LifecycleContinuationTransition<'_>,
 ) -> Result<()> {
     let mut transitioned = false;
-    lifecycle_store.mutate_record(run_id, |record| {
-        let Some(mut value) = lifecycle_continuation(record).cloned() else {
-            return false;
-        };
-        if lifecycle_continuation_state(Some(&value)) != CookContinuationState::Claimed
-            || value.get("claim_identity").and_then(Value::as_str) != Some(claim_identity)
-        {
-            return false;
-        }
-        match transition {
-            LifecycleContinuationTransition::Complete => {
-                apply_continuation_decision(&mut value, ContinuationDecision::Complete);
+    lifecycle_store.advance_cook_continuation(run_id, |record| {
+        update_continuation_work(record, |work| {
+            if !matches!(
+                &work.stage,
+                CookContinuationStage::Claimed { claim_identity: held, .. } if held == claim_identity
+            ) {
+                return false;
             }
-            LifecycleContinuationTransition::Retry => {
-                apply_continuation_decision(&mut value, ContinuationDecision::Retry)
+            match transition {
+                LifecycleContinuationTransition::Complete => {
+                    apply_continuation_decision(work, ContinuationDecision::Complete);
+                }
+                LifecycleContinuationTransition::Retry => {
+                    apply_continuation_decision(work, ContinuationDecision::Retry);
+                }
+                LifecycleContinuationTransition::RetryWithDiagnostic(diagnostic) => {
+                    apply_continuation_decision(work, ContinuationDecision::Retry);
+                    // Abandoned workers are immediately claimable, unlike
+                    // spaced automatic retries of a completed pass.
+                    work.stage = match work.stage {
+                        CookContinuationStage::Failed { .. } => CookContinuationStage::Failed {
+                            diagnostic:
+                                "cook continuation retry budget exhausted after an abandoned worker"
+                                    .to_string(),
+                        },
+                        _ => CookContinuationStage::Pending {
+                            next_attempt_at: None,
+                            diagnostic: Some(diagnostic.to_string()),
+                        },
+                    };
+                }
+                LifecycleContinuationTransition::Fail(diagnostic) => {
+                    apply_continuation_decision(
+                        work,
+                        ContinuationDecision::Fail(diagnostic.to_owned()),
+                    );
+                }
             }
-            LifecycleContinuationTransition::RetryWithDiagnostic(diagnostic) => {
-                apply_continuation_decision(&mut value, ContinuationDecision::Retry);
-                // Abandoned workers are immediately claimable, unlike spaced
-                // automatic retries of a completed pass.
-                value
-                    .as_object_mut()
-                    .expect("continuation object")
-                    .remove(CONTINUATION_RETRY_AT_KEY);
-                value["diagnostic"] = if value["state"] == "failed" {
-                    serde_json::json!(
-                        "cook continuation retry budget exhausted after an abandoned worker"
-                    )
-                } else {
-                    serde_json::json!(diagnostic)
-                };
-            }
-            LifecycleContinuationTransition::Fail(diagnostic) => {
-                apply_continuation_decision(
-                    &mut value,
-                    ContinuationDecision::Fail(diagnostic.to_owned()),
-                );
-            }
-        }
-        let claim = value.as_object_mut().expect("continuation object");
-        claim.remove("owner_pid");
-        claim.remove("claim_identity");
-        record
-            .ensure_metadata_object()
-            .insert(LIFECYCLE_CONTINUATION_KEY.to_string(), value);
-        record.updated_at = Some(agent_task_lifecycle::now_timestamp());
-        transitioned = true;
-        true
+            transitioned = true;
+            true
+        })
     })?;
     if transitioned {
         Ok(())
@@ -2790,8 +2608,8 @@ pub struct CookContinuationClaim {
     pub limit_reached: bool,
 }
 
-/// Claim one valid continuation after terminalizing malformed entries within a
-/// caller-owned admission budget.
+/// Claim the next claimable continuation within a caller-owned admission
+/// budget.
 pub fn claim_continuation_with_budget(budget: usize) -> Result<CookContinuationClaim> {
     default_store()?.claim_continuation_with_budget(budget)
 }
@@ -2812,19 +2630,13 @@ pub fn failed_continuation_diagnostic_in_store(
     store: &CookRecipeStore,
     run_id: &str,
 ) -> Result<Option<String>> {
-    let lifecycle_store = store.lifecycle_store();
-    let record = lifecycle_store.read_record(run_id)?;
-    let value = lifecycle_continuation(&record);
-    if lifecycle_continuation_state(value) != CookContinuationState::Failed {
-        return Ok(None);
-    }
-    Ok(Some(
-        value
-            .and_then(|value| value.get("diagnostic"))
-            .and_then(Value::as_str)
-            .unwrap_or("cook continuation failed")
-            .to_string(),
-    ))
+    let record = store.lifecycle_store().read_record(run_id)?;
+    Ok(
+        match record.cook_continuation_work().map(|work| &work.stage) {
+            Some(CookContinuationStage::Failed { diagnostic }) => Some(diagnostic.clone()),
+            _ => None,
+        },
+    )
 }
 
 /// Continuation state for one Cook attempt from its authoritative lifecycle row.
@@ -2844,34 +2656,28 @@ fn observe_continuation_state(
     cook_id: &str,
     run_id: &str,
 ) -> Result<CookContinuationState> {
-    if let Ok(record) = lifecycle_store.read_record(run_id) {
-        let value = lifecycle_continuation(&record);
-        let state = lifecycle_continuation_state(value);
-        if state != CookContinuationState::Absent {
-            if matches!(
-                state,
-                CookContinuationState::Pending | CookContinuationState::Claimed
-            ) && value
-                .and_then(|value| value.get("cook_id"))
-                .and_then(Value::as_str)
-                != Some(cook_id)
-            {
-                return Err(Error::validation_invalid_argument(
-                    "cook_continuation.cook_id",
-                    "continuation belongs to a different Cook",
-                    Some(run_id.to_string()),
-                    None,
-                ));
-            }
-            // A claim whose owner is gone is recoverable work, not a live claim.
-            if state == CookContinuationState::Claimed && lifecycle_continuation_is_claimable(value)
-            {
-                return Ok(CookContinuationState::Pending);
-            }
-            return Ok(state);
-        }
+    let Ok(record) = lifecycle_store.read_record(run_id) else {
+        return Ok(CookContinuationState::Absent);
+    };
+    let work = record.cook_continuation_work();
+    let state = continuation_state(work);
+    if matches!(
+        state,
+        CookContinuationState::Pending | CookContinuationState::Claimed
+    ) && work.map(|work| work.cook_id.as_str()) != Some(cook_id)
+    {
+        return Err(Error::validation_invalid_argument(
+            "cook_continuation.cook_id",
+            "continuation belongs to a different Cook",
+            Some(run_id.to_string()),
+            None,
+        ));
     }
-    Ok(CookContinuationState::Absent)
+    // A claim whose owner is gone is recoverable work, not a live claim.
+    if state == CookContinuationState::Claimed && continuation_claimable(work, false) {
+        return Ok(CookContinuationState::Pending);
+    }
+    Ok(state)
 }
 
 /// Observe whether the exact lifecycle continuation claim that `agent-task recover`
@@ -2935,8 +2741,8 @@ pub fn preflight_continuation_claim(
 }
 
 /// Rearm one failed continuation and clear its stale controller cause as one
-/// recoverable operation. If the lifecycle update fails, ownership is returned
-/// to the failed queue entry before the error is exposed.
+/// recoverable operation: the claim, the reset budget and the cleared cause
+/// land in one record write.
 pub fn claim_continuation_for_recovery_and_clear_failure_in_store(
     store: &CookRecipeStore,
     lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
@@ -2944,40 +2750,34 @@ pub fn claim_continuation_for_recovery_and_clear_failure_in_store(
     run_id: &str,
 ) -> Result<Option<ClaimedCookContinuation>> {
     let claim_identity = format!("{}-{}", std::process::id(), Uuid::new_v4());
-    let mut claim = None;
-    lifecycle_store.mutate_record(run_id, |record| {
-        let Some(mut continuation) = lifecycle_continuation(record).cloned() else {
-            return false;
-        };
-        if continuation_decision(
-            record,
-            ContinuationEvent::Schedule {
-                stranded: false,
-                explicit_recovery: true,
-            },
-        ) != ContinuationDecision::Rearm
-            || lifecycle_continuation_state(Some(&continuation)) != CookContinuationState::Failed
-            || continuation.get("cook_id").and_then(Value::as_str) != Some(cook_id)
-        {
-            return false;
+    let mut claimed = false;
+    lifecycle_store.advance_cook_continuation(run_id, |record| {
+        let rearmed = update_continuation_work(record, |work| {
+            if !matches!(work.stage, CookContinuationStage::Failed { .. })
+                || work.cook_id != cook_id
+            {
+                return false;
+            }
+            work.stage = CookContinuationStage::Claimed {
+                claim_identity: claim_identity.clone(),
+                owner_pid: std::process::id(),
+            };
+            work.retries = 0;
+            true
+        });
+        if rearmed {
+            record
+                .ensure_metadata_object()
+                .remove("cook_controller_failure");
+            claimed = true;
         }
-        continuation["state"] = serde_json::json!("claimed");
-        continuation["retries"] = serde_json::json!(0);
-        continuation["claim_identity"] = serde_json::json!(claim_identity);
-        continuation["owner_pid"] = serde_json::json!(std::process::id());
-        continuation["rearmed_at"] = serde_json::json!(agent_task_lifecycle::now_timestamp());
-        record
-            .ensure_metadata_object()
-            .remove("cook_controller_failure");
-        record
-            .ensure_metadata_object()
-            .insert(LIFECYCLE_CONTINUATION_KEY.to_string(), continuation.clone());
-        record.updated_at = Some(agent_task_lifecycle::now_timestamp());
-        claim = continuation_from_lifecycle(&continuation).ok();
-        true
+        rearmed
     })?;
-    Ok(claim.map(|continuation| ClaimedCookContinuation {
-        continuation,
+    Ok(claimed.then(|| ClaimedCookContinuation {
+        continuation: AgentTaskCookContinuation {
+            cook_id: cook_id.to_string(),
+            run_id: run_id.to_string(),
+        },
         lifecycle_store: lifecycle_store.clone(),
         claim_identity,
         data_root: store.data_root(),
@@ -3335,37 +3135,16 @@ pub(super) enum ContinuationDecision {
     Complete,
     Retry,
     Fail(String),
-    Rearm,
-    Keep,
 }
 
-enum ContinuationEvent<'a> {
-    Pass(&'a Result<(i32, CookDisposition)>),
-    Schedule {
-        stranded: bool,
-        explicit_recovery: bool,
-    },
-}
-
-/// Decide from the pass and the authoritative row, regardless of who noticed
-/// the work. Scheduling never revives failed work without operator authority.
+/// Decide a pass's settlement from its result and the authoritative row,
+/// regardless of who noticed the work.
 fn continuation_decision(
     record: &agent_task_lifecycle::AgentTaskRunRecord,
-    event: ContinuationEvent<'_>,
+    result: &Result<(i32, CookDisposition)>,
 ) -> ContinuationDecision {
-    match event {
-        ContinuationEvent::Schedule {
-            stranded,
-            explicit_recovery,
-        } => match lifecycle_continuation_state(lifecycle_continuation(record)) {
-            CookContinuationState::Absent => ContinuationDecision::Rearm,
-            CookContinuationState::Failed if explicit_recovery => ContinuationDecision::Rearm,
-            CookContinuationState::Pending if stranded || explicit_recovery => {
-                ContinuationDecision::Rearm
-            }
-            _ => ContinuationDecision::Keep,
-        },
-        ContinuationEvent::Pass(result) => match result {
+    {
+        match result {
             Err(error) if error.retryable == Some(true) => ContinuationDecision::Retry,
             Err(error) => ContinuationDecision::Fail(error.message.clone()),
             Ok((0, disposition)) => {
@@ -3413,7 +3192,7 @@ fn continuation_decision(
                     };
                 ContinuationDecision::Fail(reason)
             }
-        },
+        }
     }
 }
 
@@ -3427,9 +3206,6 @@ pub(super) fn settle_continuation(
         ContinuationDecision::Complete => claim.complete(),
         ContinuationDecision::Retry => claim.retry(),
         ContinuationDecision::Fail(reason) => claim.fail(&reason),
-        ContinuationDecision::Rearm | ContinuationDecision::Keep => Err(
-            Error::internal_unexpected("non-settlement continuation decision"),
-        ),
     }
 }
 
@@ -3508,7 +3284,7 @@ fn consume_claimed_with_dispatcher_policy(
     })?;
     let execution = execute(&cook_id, &run_id);
     let current = lifecycle_store.read_record(&run_id)?;
-    let decision = continuation_decision(&current, ContinuationEvent::Pass(&execution));
+    let decision = continuation_decision(&current, &execution);
     // Preserve the controller's structured cause for the supervising work job.
     let controller_error = execution
         .as_ref()
@@ -3639,30 +3415,6 @@ fn validate_recipe(recipe: &AgentTaskCookRecipe) -> Result<()> {
     Ok(())
 }
 
-fn validate_continuation(continuation: &AgentTaskCookContinuation) -> Result<()> {
-    if continuation.schema != CONTINUATION_SCHEMA
-        || continuation.key.is_empty()
-        || continuation.cook_id.is_empty()
-        || continuation.run_id.is_empty()
-    {
-        return Err(Error::validation_invalid_argument(
-            "cook_continuation",
-            "unknown or malformed cook continuation; inspect the durable queue entry",
-            None,
-            None,
-        ));
-    }
-    if continuation.key != format!("{}:{}", continuation.cook_id, continuation.run_id) {
-        return Err(Error::validation_invalid_argument(
-            "cook_continuation.key",
-            "durable continuation key does not match its Cook attempt",
-            Some(continuation.key.clone()),
-            None,
-        ));
-    }
-    Ok(())
-}
-
 /// Re-derive a loaded recipe's sensitive mapping projection from its attempt
 /// plans (#15338).
 ///
@@ -3728,6 +3480,30 @@ mod tests {
     };
     use homeboy_control_plane_contract::ControlPlaneState;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The stored continuation work of `record`.
+    fn work_of(record: &agent_task_lifecycle::AgentTaskRunRecord) -> CookContinuationWork {
+        record
+            .cook_continuation_work()
+            .cloned()
+            .expect("stored continuation work")
+    }
+
+    /// Change the stored continuation directly, as a fixture.
+    fn edit_continuation(
+        record: &mut agent_task_lifecycle::AgentTaskRunRecord,
+        edit: impl FnOnce(&mut CookContinuation),
+    ) {
+        let mut continuation = record.cook_continuation().cloned().unwrap_or_default();
+        edit(&mut continuation);
+        record.set_cook_continuation_for_test(Some(continuation));
+    }
+
+    fn scheduled(job_id: impl ToString) -> Option<CookContinuationScheduler> {
+        Some(CookContinuationScheduler::Scheduled {
+            job_id: job_id.to_string(),
+        })
+    }
 
     #[test]
     fn continuation_decision_agrees_across_consumer_sweep_and_recovery() {
@@ -3823,15 +3599,11 @@ mod tests {
                         record,
                         homeboy_lifecycle_contract::RunExecutionState::Succeeded,
                     );
-                    record.metadata["cook_continuation_scheduler"] =
-                        serde_json::json!({"status": "scheduled", "job_id": dead.id.to_string()});
+                    edit_continuation(record, |c| c.scheduler = scheduled(dead.id));
                     true
                 })
                 .unwrap();
-            let generation = lifecycle.read_record("run").unwrap().metadata["cook_continuation"]
-                ["generation"]
-                .as_u64()
-                .unwrap_or(0);
+            let generation = work_of(&lifecycle.read_record("run").unwrap()).generation;
             let mut scheduled = 0;
             super::super::reconcile::reconcile_stranded_terminal_cooks(&lifecycle, |_| {
                 scheduled += 1;
@@ -3850,9 +3622,7 @@ mod tests {
                 "{name}: scheduled"
             );
             assert_eq!(
-                lifecycle.read_record("run").unwrap().metadata["cook_continuation"]["generation"]
-                    .as_u64()
-                    .unwrap_or(0),
+                work_of(&lifecycle.read_record("run").unwrap()).generation,
                 generation + u64::from(expected == CookContinuationState::Pending)
             );
             store.schedule_recovery_continuation("cook", "run").unwrap();
@@ -4005,8 +3775,17 @@ mod tests {
                     .unwrap();
                     store
                         .mutate_record(run_id, |record| {
-                            record.metadata["cook_continuation"] =
-                                serde_json::json!({"state": "claimed", "owner_pid": u32::MAX});
+                            edit_continuation(record, |c| {
+                                c.work = Some(CookContinuationWork {
+                                    cook_id: recipe.cook_id.clone(),
+                                    stage: CookContinuationStage::Claimed {
+                                        claim_identity: "dead".into(),
+                                        owner_pid: u32::MAX,
+                                    },
+                                    retries: 0,
+                                    generation: 0,
+                                });
+                            });
                             true
                         })
                         .unwrap();
@@ -5163,7 +4942,7 @@ mod tests {
         let lifecycle = store.lifecycle_store();
         lifecycle
             .mutate_record("run", |record| {
-                record.ensure_metadata_object().remove("cook_continuation");
+                record.set_cook_continuation_for_test(None);
                 agent_task_lifecycle::set_run_state(
                     record,
                     homeboy_lifecycle_contract::RunExecutionState::Succeeded,
@@ -5178,10 +4957,10 @@ mod tests {
             serde_json::json!({"cleanup": {"status": "completed"}}),
         );
         lifecycle.commit_record(&mut stale).unwrap();
-        assert_eq!(
-            lifecycle.read_record("run").unwrap().metadata["cook_continuation"]["state"],
-            "pending"
-        );
+        assert!(matches!(
+            work_of(&lifecycle.read_record("run").unwrap()).stage,
+            CookContinuationStage::Pending { .. }
+        ));
     }
 
     #[test]
@@ -5193,7 +4972,7 @@ mod tests {
         store
             .lifecycle_store()
             .mutate_record("run", |record| {
-                record.ensure_metadata_object().remove("cook_continuation");
+                record.set_cook_continuation_for_test(None);
                 agent_task_lifecycle::set_run_state(
                     record,
                     homeboy_lifecycle_contract::RunExecutionState::Succeeded,
@@ -5228,9 +5007,7 @@ mod tests {
             jobs.cancel(job.id, "worker stopped").unwrap();
             lifecycle
                 .mutate_record("run", |record| {
-                    record.metadata["cook_continuation_scheduler"] = serde_json::json!({
-                        "status": "scheduled", "job_id": job.id.to_string(),
-                    });
+                    edit_continuation(record, |c| c.scheduler = scheduled(job.id));
                     record.metadata["cook_controller_failure"] = serde_json::json!({
                         "message": "worker stopped", "job_id": job.id.to_string(),
                     });
@@ -5242,8 +5019,8 @@ mod tests {
                 retry <= MAX_CONTINUATION_RETRIES,
             );
             let record = lifecycle.read_record("run").unwrap();
-            assert_eq!(record.metadata["cook_continuation"]["retries"], retry);
-            assert_eq!(record.metadata["cook_continuation"]["generation"], retry);
+            assert_eq!(work_of(&record).retries, retry);
+            assert_eq!(work_of(&record).generation, u64::from(retry));
             assert_eq!(
                 record.metadata["cook_controller_failure"]["message"],
                 "worker stopped"
@@ -5251,10 +5028,11 @@ mod tests {
         }
         assert!(!store.enqueue_terminal_continuation("cook", "run").unwrap());
         let record = lifecycle.read_record("run").unwrap();
-        assert_eq!(record.metadata["cook_continuation"]["state"], "failed");
         assert_eq!(
-            record.metadata["cook_continuation"]["diagnostic"],
-            "cook continuation retry budget exhausted"
+            work_of(&record).stage,
+            CookContinuationStage::Failed {
+                diagnostic: "cook continuation retry budget exhausted".into()
+            }
         );
     }
 
@@ -5277,9 +5055,7 @@ mod tests {
                     record,
                     homeboy_lifecycle_contract::RunExecutionState::Succeeded,
                 );
-                record.metadata["cook_continuation_scheduler"] = serde_json::json!({
-                    "status": "scheduled", "job_id": dead.id.to_string(),
-                });
+                edit_continuation(record, |c| c.scheduler = scheduled(dead.id));
                 record.metadata["cook_controller_failure"] =
                     serde_json::json!({"message": "worker stopped"});
                 true
@@ -5303,13 +5079,13 @@ mod tests {
             .unwrap();
         assert_eq!(intent.payload["generation"], 1);
         let record = lifecycle.read_record("run").unwrap();
-        assert_eq!(record.metadata["cook_continuation"]["generation"], 1);
-        assert_eq!(record.metadata["cook_continuation"]["retries"], 1);
+        assert_eq!(work_of(&record).generation, 1);
+        assert_eq!(work_of(&record).retries, 1);
         assert!(store.terminal_continuation_superseded("run", 0));
-        assert_eq!(
-            record.metadata["cook_continuation_scheduler"]["status"],
-            "scheduled"
-        );
+        assert!(matches!(
+            record.cook_continuation().unwrap().scheduler,
+            Some(CookContinuationScheduler::Scheduled { .. })
+        ));
         assert_eq!(
             record.metadata["cook_controller_failure"]["message"],
             "worker stopped"
@@ -5335,13 +5111,20 @@ mod tests {
             exit_rx.recv().unwrap();
         });
         ready_rx.recv().unwrap();
-        for state in ["pending", "claimed"] {
+        for stage in [
+            CookContinuationStage::Pending {
+                next_attempt_at: None,
+                diagnostic: None,
+            },
+            CookContinuationStage::Claimed {
+                claim_identity: "dead".into(),
+                owner_pid: u32::MAX,
+            },
+        ] {
             store
                 .lifecycle_store()
                 .mutate_record("run", |record| {
-                    let value = &mut record.metadata["cook_continuation"];
-                    value["state"] = state.into();
-                    value["owner_pid"] = serde_json::json!(u32::MAX);
+                    edit_continuation(record, |c| c.work.as_mut().unwrap().stage = stage);
                     true
                 })
                 .unwrap();
@@ -5384,14 +5167,18 @@ mod tests {
             continuation_state_in_store(&store, "cook", "run").unwrap(),
             CookContinuationState::Pending
         );
+        let retry = work_of(&store.lifecycle_store().read_record("run").unwrap());
         assert_eq!(
-            store.lifecycle_store().read_record("run").unwrap().metadata["cook_continuation"]
-                ["diagnostic"],
-            "Cook continuation worker exited before recording a result; retry scheduled"
+            retry.stage,
+            CookContinuationStage::Pending {
+                next_attempt_at: None,
+                diagnostic: Some(
+                    "Cook continuation worker exited before recording a result; retry scheduled"
+                        .into()
+                ),
+            }
         );
-        let retry_record = store.lifecycle_store().read_record("run").unwrap();
-        assert_eq!(retry_record.metadata["cook_continuation"]["retries"], 1);
-        assert_eq!(retry_record.metadata["cook_continuation"]["generation"], 1);
+        assert_eq!((retry.retries, retry.generation), (1, 1));
         assert!(store
             .claim_continuation_for("cook", "run")
             .unwrap()
@@ -5420,10 +5207,12 @@ mod tests {
         };
         claim.retry().unwrap();
 
-        let continuation =
-            lifecycle_store.read_record("run").unwrap().metadata["cook_continuation"].clone();
-        assert_eq!(continuation["state"], "pending");
-        assert_eq!(continuation["generation"], 1);
+        let continuation = work_of(&lifecycle_store.read_record("run").unwrap());
+        assert!(matches!(
+            continuation.stage,
+            CookContinuationStage::Pending { .. }
+        ));
+        assert_eq!(continuation.generation, 1);
         let wait = continuation_retry_wait(Some(&continuation)).expect("retry deadline");
         assert!(wait > Duration::from_secs(30) && wait <= Duration::from_secs(60));
 
@@ -5444,8 +5233,12 @@ mod tests {
         // the claim clears the deadline.
         lifecycle_store
             .mutate_record("run", |record| {
-                record.metadata["cook_continuation"][CONTINUATION_RETRY_AT_KEY] =
-                    serde_json::json!("2020-01-01T00:00:00+00:00");
+                edit_continuation(record, |c| {
+                    c.work.as_mut().unwrap().stage = CookContinuationStage::Pending {
+                        next_attempt_at: Some("2020-01-01T00:00:00Z".parse().unwrap()),
+                        diagnostic: None,
+                    };
+                });
                 true
             })
             .unwrap();
@@ -5455,11 +5248,10 @@ mod tests {
         else {
             panic!("an elapsed deadline is claimable");
         };
-        assert!(
-            lifecycle_store.read_record("run").unwrap().metadata["cook_continuation"]
-                .get(CONTINUATION_RETRY_AT_KEY)
-                .is_none()
-        );
+        assert!(matches!(
+            work_of(&lifecycle_store.read_record("run").unwrap()).stage,
+            CookContinuationStage::Claimed { .. }
+        ));
         claim.retry().unwrap();
 
         // An explicit operator `agent-task recover` ignores the automatic backoff.
@@ -5469,25 +5261,25 @@ mod tests {
             .is_some());
     }
 
-    /// The backoff grows with each retry and is bounded, and a malformed
-    /// deadline never strands recoverable work.
+    /// The backoff grows with each retry and is bounded.
     #[test]
-    fn continuation_retry_deadline_grows_and_fails_open() {
+    fn continuation_retry_deadline_grows_and_is_bounded() {
         let wait = |retries| {
-            continuation_retry_wait(Some(&serde_json::json!({
-                CONTINUATION_RETRY_AT_KEY: continuation_retry_deadline(retries)
-            })))
+            continuation_retry_wait(Some(&CookContinuationWork {
+                cook_id: "cook".into(),
+                stage: CookContinuationStage::Pending {
+                    next_attempt_at: Some(continuation_retry_deadline(retries)),
+                    diagnostic: None,
+                },
+                retries,
+                generation: 0,
+            }))
             .expect("future deadline")
         };
         assert!(wait(1) <= Duration::from_secs(60));
         assert!(wait(2) > Duration::from_secs(60) && wait(2) <= Duration::from_secs(120));
         assert!(wait(3) > Duration::from_secs(120) && wait(3) <= Duration::from_secs(240));
         assert!(wait(20) <= Duration::from_secs(600));
-        assert!(continuation_retry_wait(Some(&serde_json::json!({
-            CONTINUATION_RETRY_AT_KEY: "not-a-timestamp"
-        })))
-        .is_none());
-        assert!(continuation_retry_wait(Some(&serde_json::json!({}))).is_none());
     }
 
     /// An exhausted retry budget leaves an inspectable diagnostic that the
@@ -5634,7 +5426,13 @@ mod tests {
         let first = claim_next_from(&store)
             .unwrap()
             .expect("durable queued continuation");
-        assert_eq!(first.continuation().key, "cook:run");
+        assert_eq!(
+            first.continuation(),
+            &AgentTaskCookContinuation {
+                cook_id: "cook".into(),
+                run_id: "run".into()
+            }
+        );
         assert!(claim_next_from(&store).unwrap().is_none());
     }
 
@@ -5656,15 +5454,15 @@ mod tests {
             .claim_continuation_for("cook", "run")
             .unwrap()
             .expect("targeted continuation");
-        assert_eq!(claim.continuation().key, "cook:run");
+        assert_eq!(claim.continuation().cook_id, "cook");
         claim.complete().unwrap();
         assert_eq!(
             claim_next_from(&store)
                 .unwrap()
                 .expect("other continuation remains pending")
                 .continuation()
-                .key,
-            "other:other-run"
+                .run_id,
+            "other-run"
         );
     }
 
@@ -5738,39 +5536,39 @@ mod tests {
             &serde_json::json!({ "code": "controller.failure", "message": "stale" }),
         )
         .expect("persist controller failure");
-        assert!(store
-            .enqueue_terminal_continuation_with_recovery("cook", "run", true)
-            .unwrap());
-        assert_eq!(
-            continuation_state_in_store(&store, "cook", "run").unwrap(),
-            CookContinuationState::Pending
-        );
+        let claim = claim_continuation_for_recovery_and_clear_failure_in_store(
+            &store,
+            &lifecycle_store,
+            "cook",
+            "run",
+        )
+        .unwrap()
+        .expect("explicit recovery rearmed the failed continuation");
+        let rearmed = agent_task_lifecycle::exact_record_in_store(&lifecycle_store, "run")
+            .expect("read rearmed record");
         assert!(
-            agent_task_lifecycle::exact_record_in_store(&lifecycle_store, "run")
-                .expect("read rearmed record")
-                .metadata
-                .get("cook_controller_failure")
-                .is_none(),
+            rearmed.metadata.get("cook_controller_failure").is_none(),
             "a durable rearm clears the stale controller cause before later terminal phases"
         );
-        let claim = store
-            .claim_continuation_for("cook", "run")
-            .unwrap()
-            .expect("explicit recovery rearmed the failed continuation");
         assert_eq!(
             continuation_state_in_store(&store, "cook", "run").unwrap(),
             CookContinuationState::Claimed
         );
-        assert_eq!(claim.continuation().retries, 0);
+        assert_eq!(work_of(&rearmed).retries, 0);
         claim.complete().unwrap();
 
         assert_eq!(
             continuation_state_in_store(&store, "cook", "run").unwrap(),
             CookContinuationState::Completed
         );
-        assert!(!store
-            .enqueue_terminal_continuation_with_recovery("cook", "run", true)
-            .unwrap());
+        assert!(claim_continuation_for_recovery_and_clear_failure_in_store(
+            &store,
+            &lifecycle_store,
+            "cook",
+            "run",
+        )
+        .unwrap()
+        .is_none());
     }
 
     #[test]
@@ -5962,13 +5760,12 @@ mod tests {
 
         lifecycle_store
             .mutate_record("run", |record| {
-                let mut value = lifecycle_continuation(record)
-                    .cloned()
-                    .expect("continuation");
-                value["owner_pid"] = serde_json::json!(u32::MAX);
-                record
-                    .ensure_metadata_object()
-                    .insert(LIFECYCLE_CONTINUATION_KEY.to_string(), value);
+                edit_continuation(record, |c| {
+                    c.work.as_mut().expect("continuation").stage = CookContinuationStage::Claimed {
+                        claim_identity: "dead".into(),
+                        owner_pid: u32::MAX,
+                    };
+                });
                 true
             })
             .unwrap();
@@ -5980,7 +5777,7 @@ mod tests {
         let reclaimed = claim_next_from(&store)
             .unwrap()
             .expect("dead claim is reclaimable");
-        assert_eq!(reclaimed.continuation().key, "cook:run");
+        assert_eq!(reclaimed.continuation().run_id, "run");
     }
 
     /// Continuation state lives on the run record, so a Cook attempt whose
@@ -6024,19 +5821,19 @@ mod tests {
             CookContinuationState::Failed
         );
         let failed = lifecycle_store.read_record("run").expect("failed record");
-        assert!(lifecycle_continuation(&failed)
-            .and_then(|value| value.get("diagnostic"))
-            .and_then(Value::as_str)
-            .expect("failure diagnostic")
-            .contains("status 7"));
+        assert!(matches!(
+            work_of(&failed).stage,
+            CookContinuationStage::Failed { diagnostic } if diagnostic.contains("status 7")
+        ));
 
-        assert!(store
-            .enqueue_terminal_continuation_with_recovery("cook", "run", true)
-            .unwrap());
-        assert_eq!(
-            continuation_state_in_store(&store, "cook", "run").unwrap(),
-            CookContinuationState::Pending
-        );
+        assert!(claim_continuation_for_recovery_and_clear_failure_in_store(
+            &store,
+            &lifecycle_store,
+            "cook",
+            "run",
+        )
+        .unwrap()
+        .is_some());
     }
 
     /// #16514: a pass that re-projects its own terminal result asks to enqueue
@@ -6050,10 +5847,7 @@ mod tests {
             store.persist_recipe(&recipe()).unwrap();
             assert!(store.enqueue_terminal_continuation("cook", "run").unwrap());
             let generation = |store: &agent_task_lifecycle::AgentTaskLifecycleStore| {
-                lifecycle_continuation(&store.read_record("run").unwrap())
-                    .and_then(|value| value.get("generation"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0)
+                work_of(&store.read_record("run").unwrap()).generation
             };
             let before = generation(&lifecycle_store);
             let claim = store
@@ -6063,13 +5857,13 @@ mod tests {
             if !own_claim {
                 lifecycle_store
                     .mutate_record("run", |record| {
-                        let mut value = lifecycle_continuation(record)
-                            .cloned()
-                            .expect("continuation");
-                        value["owner_pid"] = serde_json::json!(u64::from(std::process::id()) + 1);
-                        record
-                            .ensure_metadata_object()
-                            .insert(LIFECYCLE_CONTINUATION_KEY.to_string(), value);
+                        edit_continuation(record, |c| {
+                            if let CookContinuationStage::Claimed { owner_pid, .. } =
+                                &mut c.work.as_mut().expect("continuation").stage
+                            {
+                                *owner_pid = std::process::id() + 1;
+                            }
+                        });
                         true
                     })
                     .unwrap();
@@ -6101,7 +5895,7 @@ mod tests {
     #[test]
     fn rearmed_continuation_from_an_older_runtime_is_consumed() {
         let context = homeboy_core::test_support::HermeticTestContext::new();
-        let (store, _lifecycle_store) = rooted_stores(&context);
+        let (store, lifecycle_store) = rooted_stores(&context);
         let mut historical = recipe();
         historical.runtime_generation = "homeboy 0.291.2+96820fe8cc53".to_string();
         store.persist_recipe(&historical).unwrap();
@@ -6112,13 +5906,14 @@ mod tests {
             .fail("wrong controller runtime")
             .unwrap();
 
-        store
-            .enqueue_terminal_continuation_with_recovery("cook", "run", true)
-            .unwrap();
-        let claim = store
-            .claim_continuation_for("cook", "run")
-            .unwrap()
-            .unwrap();
+        let claim = claim_continuation_for_recovery_and_clear_failure_in_store(
+            &store,
+            &lifecycle_store,
+            "cook",
+            "run",
+        )
+        .unwrap()
+        .unwrap();
         let exit_code = store
             .consume_claimed_with_dispatcher(claim, &|_| Ok(None), |_, _| {
                 Ok((0, CookDisposition::InFlight))
@@ -6188,37 +5983,6 @@ mod tests {
         }
     }
 
-    /// A record carrying an undecodable continuation is inert: it is neither
-    /// claimable nor reported as live work.
-    #[test]
-    fn malformed_lifecycle_continuation_is_not_claimable() {
-        let context = homeboy_core::test_support::HermeticTestContext::new();
-        let (store, lifecycle_store) = rooted_stores(&context);
-        store.persist_recipe(&recipe()).unwrap();
-        store.enqueue_terminal_continuation("cook", "run").unwrap();
-        lifecycle_store
-            .mutate_record("run", |record| {
-                record.ensure_metadata_object().insert(
-                    LIFECYCLE_CONTINUATION_KEY.to_string(),
-                    serde_json::json!({ "state": "pending", "schema": "bogus" }),
-                );
-                true
-            })
-            .unwrap();
-
-        assert!(claim_next_from(&store).unwrap().is_none());
-        assert!(store
-            .claim_continuation_for("cook", "run")
-            .unwrap()
-            .is_none());
-        // The scan terminalizes it rather than failing, so one bad record can
-        // never stall every other Cook's continuation.
-        assert_eq!(
-            continuation_state_in_store(&store, "cook", "run").unwrap(),
-            CookContinuationState::Failed
-        );
-    }
-
     /// Stays on `with_isolated_home` (#7505). This is the only test here that
     /// both materializes a lifecycle record for `run` and then consumes the
     /// continuation, so it is the only one whose behavior actually changes when
@@ -6248,14 +6012,12 @@ mod tests {
             crate::agent_task_lifecycle::reconcile_status("run").unwrap();
 
             let record = crate::agent_task_lifecycle::reconcile_status("run").unwrap();
-            assert_eq!(
-                record.metadata["cook_continuation_scheduler"]["status"],
-                "queued"
-            );
-            assert_eq!(
-                record.metadata["cook_continuation_scheduler"]["run_id"],
-                "run"
-            );
+            let continuation = record.cook_continuation().expect("queued continuation");
+            assert!(matches!(
+                continuation.work.as_ref().map(|work| &work.stage),
+                Some(CookContinuationStage::Pending { .. })
+            ));
+            assert_eq!(continuation.scheduler, None);
 
             assert_eq!(executions.load(Ordering::SeqCst), 0);
             assert_eq!(
@@ -6312,20 +6074,15 @@ mod tests {
         .unwrap()
         .record;
 
-        assert_eq!(
-            record.metadata["cook_continuation_scheduler"]["status"],
-            "artifact_projection_failed"
-        );
-        assert_eq!(
-            record.metadata["cook_continuation_scheduler"]["phase"],
-            "artifact_projection"
-        );
-        // Status is a read and repairs nothing (#15718); the explicit owner of
-        // the artifact projection and continuation admission is reconcile.
-        assert_eq!(
-            record.metadata["cook_continuation_scheduler"]["repair_command"],
-            "homeboy agent-task reconcile run --apply"
-        );
+        // The projection owns its status; the continuation names only why
+        // scheduling stopped.
+        assert_eq!(record.metadata["artifact_projection"]["status"], "failed");
+        assert!(matches!(
+            record
+                .cook_continuation()
+                .and_then(|c| c.scheduler.as_ref()),
+            Some(CookContinuationScheduler::AwaitingArtifactProjection { .. })
+        ));
         assert!(claim_next_from(&store).unwrap().is_none());
     }
 
@@ -6750,14 +6507,11 @@ mod tests {
         .unwrap()
         .record;
 
-        assert_eq!(
-            record.metadata["cook_continuation_scheduler"]["status"],
-            "failed"
-        );
-        assert!(record.metadata["cook_continuation_scheduler"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("malformed durable cook recipe"));
+        assert!(matches!(
+            record.cook_continuation().and_then(|c| c.scheduler.as_ref()),
+            Some(CookContinuationScheduler::Failed { message, .. })
+                if message.contains("malformed durable cook recipe")
+        ));
         assert!(claim_next_from(&store).unwrap().is_none());
     }
 }

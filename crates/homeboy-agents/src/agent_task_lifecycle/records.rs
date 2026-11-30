@@ -280,6 +280,11 @@ pub struct AgentTaskRunRecord {
     execution_custody: Option<ExecutionCustody>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     detached_handoff: Option<DetachedHandoff>,
+    /// Continuation a terminal Cook attempt owes; changes only through
+    /// [`super::AgentTaskLifecycleStore::advance_cook_continuation`]. Boxed so
+    /// records copied through deep Cook call stacks stay small.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cook_continuation: Option<Box<CookContinuation>>,
     /// Cook-owned Lab preacceptance receipt; changes only through
     /// [`AgentTaskRunRecord::lab_preacceptance_mut`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -749,6 +754,7 @@ impl AgentTaskRunRecord {
             lab_handoff: None,
             execution_custody: None,
             detached_handoff: None,
+            cook_continuation: None,
             lab_preacceptance: None,
             candidate_adoption: None,
             landing_events: Vec::new(),
@@ -1056,6 +1062,28 @@ impl AgentTaskRunRecord {
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_detached_handoff_for_test(&mut self, handoff: Option<DetachedHandoff>) {
         self.set_detached_handoff(handoff);
+    }
+
+    pub fn cook_continuation(&self) -> Option<&CookContinuation> {
+        self.cook_continuation.as_deref()
+    }
+
+    pub fn cook_continuation_work(&self) -> Option<&CookContinuationWork> {
+        self.cook_continuation()?.work.as_ref()
+    }
+
+    /// Prepare the continuation for
+    /// [`super::AgentTaskLifecycleStore::advance_cook_continuation`], the only
+    /// commit path that accepts a change. An empty continuation is not stored.
+    pub(crate) fn set_cook_continuation(&mut self, continuation: Option<CookContinuation>) {
+        self.cook_continuation = continuation
+            .filter(|continuation| !continuation.is_empty())
+            .map(Box::new);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_cook_continuation_for_test(&mut self, continuation: Option<CookContinuation>) {
+        self.set_cook_continuation(continuation);
     }
 
     pub fn lab_preacceptance(&self) -> Option<&LabPreacceptanceReceipt> {

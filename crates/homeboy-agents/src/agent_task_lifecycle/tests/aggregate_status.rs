@@ -59,7 +59,7 @@ fn committed_candidate(root: &std::path::Path, run_id: &str) -> AgentTaskCandida
     git_output(root, &["commit", "-qm", "base"]).expect("git commit");
     let base = git_output(root, &["rev-parse", "HEAD"]).expect("base sha");
     fs::write(root.join("candidate.txt"), "new\n").expect("candidate file");
-    crate::agent_task_scheduler::candidate_from_workspace(root, &base, run_id)
+    crate::agent_task_scheduler::candidate_from_workspace(root, &base, run_id, None)
         .expect("harvest candidate")
         .expect("candidate commit")
 }

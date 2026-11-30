@@ -112,6 +112,18 @@ fn terminal_continuation_exit_error(exit_code: i32, failure: Option<serde_json::
     error
 }
 
+/// The Cook pass's own declared failure behind a terminal continuation exit,
+/// as a `deepest_cause` diagnostic. The exit error itself is only transport,
+/// so recorders name this cause instead of `internal.unexpected` (#19593).
+pub fn terminal_continuation_declared_cause(error: &Error) -> Option<serde_json::Value> {
+    let failure = error.details.get("failure")?;
+    let code = failure["code"].as_str().filter(|code| !code.is_empty())?;
+    let message = failure["message"]
+        .as_str()
+        .filter(|message| !message.is_empty())?;
+    Some(serde_json::json!({ "code": code, "message": message }))
+}
+
 /// Upper bound on one supervised wait while a continuation retry is backed
 /// off, so cancellation stays responsive during a long deadline.
 pub const TERMINAL_COOK_RETRY_POLL_MAX: Duration = Duration::from_secs(5);

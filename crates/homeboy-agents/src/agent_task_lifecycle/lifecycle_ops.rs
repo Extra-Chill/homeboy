@@ -4911,21 +4911,16 @@ pub(crate) fn reconcile_terminal_cook_provider_result_in_store(
         },
     };
     let cook_id = recipe.cook_id;
-    let enqueued = recipe_store.enqueue_terminal_continuation(&cook_id, run_id)?;
-    lifecycle_store.mutate_record(run_id, |stored| {
-        stored.ensure_metadata_object().insert(
-            "cook_continuation_scheduler".to_string(),
-            json!({
-                "status": if enqueued { "queued" } else { "already_queued_or_completed" },
-                "cook_id": cook_id,
-                "run_id": run_id,
-                "phase": "continuation",
-            }),
-        );
-        true
-    })?;
-    let record = lifecycle_store.read_record(run_id)?;
-    if record.metadata["cook_continuation"]["state"] == "pending" {
+    recipe_store.enqueue_terminal_continuation(&cook_id, run_id)?;
+    // A terminal provider result supersedes any earlier consumer job; the
+    // submission below hands the pending work to a new one.
+    let record = record_continuation_scheduler(lifecycle_store, run_id, None)?;
+    if let Some(super::CookContinuationWork {
+        stage: super::CookContinuationStage::Pending { .. },
+        generation,
+        ..
+    }) = record.cook_continuation_work()
+    {
         // Submit from the terminal event, not from a later status read. The
         // durable pending continuation remains available to the daemon's
         // recovery pass if submission fails after the lifecycle write.
@@ -4933,7 +4928,7 @@ pub(crate) fn reconcile_terminal_cook_provider_result_in_store(
             "schema": "homeboy/terminal-cook-continuation-request/v1",
             "cook_id": cook_id,
             "run_id": run_id,
-            "generation": record.metadata["cook_continuation"]["generation"].as_u64().unwrap_or(0),
+            "generation": generation,
         });
         // One terminal continuation at a time owns the Cook's active
         // controller key, and it drives later attempts inline. While one is
@@ -4954,12 +4949,15 @@ pub(crate) fn reconcile_terminal_cook_provider_result_in_store(
         }
         let receipt = schedule(&request)?;
         if receipt["scheduled"] == true {
-            lifecycle_store.mutate_record(run_id, |stored| {
-                stored.metadata["cook_continuation_scheduler"]["status"] = json!("scheduled");
-                stored.metadata["cook_continuation_scheduler"]["job_id"] =
-                    receipt["job_id"].clone();
-                true
-            })?;
+            if let Some(job_id) = receipt["job_id"].as_str() {
+                record_continuation_scheduler(
+                    lifecycle_store,
+                    run_id,
+                    Some(super::CookContinuationScheduler::Scheduled {
+                        job_id: job_id.to_string(),
+                    }),
+                )?;
+            }
         }
     }
     lifecycle_store.read_record(run_id)
@@ -5233,118 +5231,82 @@ fn signal_cook_continuation_in_store(
                                 &record.run_id,
                             )?
                         {
-                            let projection_status = record
-                                .metadata
-                                .pointer("/artifact_projection/status")
-                                .and_then(Value::as_str)
-                                .unwrap_or("pending")
-                                .to_string();
-                            let run_id = record.run_id.clone();
-                            let repair_command =
-                                format!("homeboy agent-task reconcile {run_id} --apply");
-                            record.ensure_metadata_object().insert(
-                                "cook_continuation_scheduler".to_string(),
-                                json!({
-                                    "status": format!("artifact_projection_{projection_status}"),
-                                    "cook_id": cook_id,
-                                    "run_id": run_id,
-                                    "phase": "artifact_projection",
-                                    "message": reason,
-                                    "repair_command": repair_command,
+                            record = record_continuation_scheduler(
+                                lifecycle_store,
+                                &record.run_id,
+                                Some(super::CookContinuationScheduler::AwaitingArtifactProjection {
+                                    reason,
                                 }),
-                            );
-                            lifecycle_store.commit_record(&mut record)?;
+                            )?;
                             return Ok(record);
                         }
-                        let existing_scheduler_status = record
-                            .metadata
-                            .get("cook_continuation_scheduler")
-                            .and_then(Value::as_object)
-                            .and_then(|scheduler| scheduler.get("status"))
-                            .and_then(Value::as_str)
-                            .map(str::to_string);
+                        // The enqueue writes continuation state onto the
+                        // durable record, so the record is re-read after it.
                         match recipe_store.enqueue_terminal_continuation(&cook_id, &record.run_id) {
-                            Ok(enqueued) => {
-                                let run_id = record.run_id.clone();
-                                let coordinator_build_identity =
-                                    homeboy_core::build_identity::current().display;
-                                let candidate =
-                                    record.latest_executor_evidence.as_ref().map(|evidence| {
-                                        json!({
-                                            "task_id": evidence.task_id,
-                                            "provider_run_id": evidence.provider_run_id,
-                                            "normalized_output_ref": evidence.normalized_output_ref,
-                                        })
-                                    });
-                                let status = if enqueued {
-                                    "queued"
-                                } else {
-                                    existing_scheduler_status
-                                        .as_deref()
-                                        .unwrap_or("already_queued_or_completed")
-                                };
-                                // The enqueue above already wrote continuation
-                                // state onto the durable record. Writing this
-                                // in-memory copy back would erase it, so the
-                                // scheduler status is applied to the stored
-                                // record and then re-read.
-                                let scheduler = json!({
-                                    "status": status,
-                                    "cook_id": cook_id,
-                                    "run_id": run_id,
-                                    "coordinator_build_identity": coordinator_build_identity,
-                                    "candidate": candidate,
-                                });
-                                lifecycle_store.mutate_record(&run_id, |stored| {
-                                    stored.ensure_metadata_object().insert(
-                                        "cook_continuation_scheduler".to_string(),
-                                        scheduler.clone(),
-                                    );
-                                    true
-                                })?;
-                                record = lifecycle_store.read_record(&run_id)?;
-                            }
+                            Ok(_) => record = lifecycle_store.read_record(&record.run_id)?,
                             Err(error) => {
-                                record.ensure_metadata_object().insert(
-                                    "cook_continuation_scheduler".to_string(),
-                                    json!({
-                                        "status": "failed",
-                                        "error_code": error.code.as_str(),
-                                        "message": error.message,
-                                    }),
-                                );
-                                lifecycle_store.commit_record(&mut record)?;
+                                record = record_continuation_scheduling_failure(
+                                    lifecycle_store,
+                                    &record.run_id,
+                                    &error,
+                                )?;
                             }
                         }
                     }
                     Err(error) => {
-                        record.ensure_metadata_object().insert(
-                            "cook_continuation_scheduler".to_string(),
-                            json!({
-                                "status": "failed",
-                                "error_code": error.code.as_str(),
-                                "message": error.message,
-                            }),
-                        );
-                        lifecycle_store.commit_record(&mut record)?;
+                        record = record_continuation_scheduling_failure(
+                            lifecycle_store,
+                            &record.run_id,
+                            &error,
+                        )?;
                     }
                 }
             }
             Ok(None) => {}
             Err(error) => {
-                record.ensure_metadata_object().insert(
-                    "cook_continuation_scheduler".to_string(),
-                    json!({
-                        "status": "failed",
-                        "error_code": error.code.as_str(),
-                        "message": error.message,
-                    }),
-                );
-                lifecycle_store.commit_record(&mut record)?;
+                record = record_continuation_scheduling_failure(
+                    lifecycle_store,
+                    &record.run_id,
+                    &error,
+                )?;
             }
         }
     }
     Ok(record)
+}
+
+/// Record how the consumer of a terminal attempt's continuation was
+/// scheduled, and return the committed record.
+fn record_continuation_scheduler(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    run_id: &str,
+    scheduler: Option<super::CookContinuationScheduler>,
+) -> Result<AgentTaskRunRecord> {
+    lifecycle_store.advance_cook_continuation(run_id, |record| {
+        let mut continuation = record.cook_continuation().cloned().unwrap_or_default();
+        if continuation.scheduler == scheduler {
+            return false;
+        }
+        continuation.scheduler = scheduler;
+        record.set_cook_continuation(Some(continuation));
+        true
+    })?;
+    lifecycle_store.read_record(run_id)
+}
+
+fn record_continuation_scheduling_failure(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    run_id: &str,
+    error: &homeboy_core::Error,
+) -> Result<AgentTaskRunRecord> {
+    record_continuation_scheduler(
+        lifecycle_store,
+        run_id,
+        Some(super::CookContinuationScheduler::Failed {
+            error_code: error.code.as_str().to_string(),
+            message: error.message.clone(),
+        }),
+    )
 }
 
 /// [`status`] against explicitly injected durable lifecycle roots.

@@ -126,14 +126,26 @@ fn superseded_terminal_cook_intent_for_one_attempt_does_not_collide_with_its_fen
         let run_id = "attempt-1";
         let plan = crate::agents::agent_task_schedule::AgentTaskPlan::new("plan", Vec::new());
         agent_task_lifecycle::submit_plan(&plan, Some(run_id)).unwrap();
-        let set_continuation = |state: &str, generation: u64| {
+        let set_continuation = |stage: agent_task_lifecycle::CookContinuationStage,
+                                generation: u64| {
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-                record.metadata["cook_continuation"] = serde_json::json!({
-                    "cook_id": "cook", "run_id": run_id,
-                    "state": state, "generation": generation,
-                });
+                record.set_cook_continuation_for_test(Some(
+                    agent_task_lifecycle::CookContinuation {
+                        work: Some(agent_task_lifecycle::CookContinuationWork {
+                            cook_id: "cook".into(),
+                            stage: stage.clone(),
+                            retries: 0,
+                            generation,
+                        }),
+                        scheduler: None,
+                    },
+                ));
             })
             .unwrap();
+        };
+        let pending = || agent_task_lifecycle::CookContinuationStage::Pending {
+            next_attempt_at: None,
+            diagnostic: None,
         };
         let request = |generation: u64| {
             serde_json::json!({
@@ -158,13 +170,13 @@ fn superseded_terminal_cook_intent_for_one_attempt_does_not_collide_with_its_fen
             })
         };
 
-        set_continuation("pending", 0);
+        set_continuation(pending(), 0);
         let holder = schedule(0).expect("generation 0 is admitted");
         assert_eq!(holder["scheduled"], true);
 
         // The holder consumed generation 1, which failed retryably: the
         // continuation is now pending under generation 2.
-        set_continuation("pending", 2);
+        set_continuation(pending(), 2);
         let stale = schedule(1).expect("a superseded generation is acknowledged");
         assert_eq!(stale["scheduled"], false);
         assert_eq!(stale["superseded"], true);
@@ -175,7 +187,7 @@ fn superseded_terminal_cook_intent_for_one_attempt_does_not_collide_with_its_fen
 
         // The holder completed the continuation; the outstanding intent owes
         // no job.
-        set_continuation("completed", 2);
+        set_continuation(agent_task_lifecycle::CookContinuationStage::Completed, 2);
         let settled = schedule(2).expect("a completed continuation is acknowledged");
         assert_eq!(settled["superseded"], true);
         assert!(!harness
@@ -198,7 +210,15 @@ fn agent_task_failed_terminal_job_persists_diagnosable_cause_even_after_completi
         let plan = crate::agents::agent_task_schedule::AgentTaskPlan::new("plan", Vec::new());
         agent_task_lifecycle::submit_plan(&plan, Some(run_id)).unwrap();
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.metadata["cook_continuation"] = serde_json::json!({"state": "completed"});
+            record.set_cook_continuation_for_test(Some(agent_task_lifecycle::CookContinuation {
+                work: Some(agent_task_lifecycle::CookContinuationWork {
+                    cook_id: "cook".into(),
+                    stage: agent_task_lifecycle::CookContinuationStage::Completed,
+                    retries: 0,
+                    generation: 0,
+                }),
+                scheduler: None,
+            }));
         })
         .unwrap();
         let dir = tempfile::tempdir().unwrap();

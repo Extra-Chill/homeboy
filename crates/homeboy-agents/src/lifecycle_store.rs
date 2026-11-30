@@ -1310,6 +1310,12 @@ impl AgentTaskLifecycleStore {
                     .and_then(AgentTaskRunRecord::detached_handoff)
                     .cloned(),
             );
+            record.set_cook_continuation(
+                stored
+                    .as_ref()
+                    .and_then(AgentTaskRunRecord::cook_continuation)
+                    .cloned(),
+            );
             let committed = write_record_fenced(
                 self,
                 record,
@@ -1458,6 +1464,7 @@ impl AgentTaskLifecycleStore {
             let mut rebound = record.clone();
             rebound.preserve_execution_custody_from(Some(&existing));
             rebound.set_detached_handoff(existing.detached_handoff().cloned());
+            rebound.set_cook_continuation(existing.cook_continuation().cloned());
             rebound.metadata["pre_execution_recovery"] = serde_json::json!({
                 "schema": "homeboy/pre-execution-recovery/v1",
                 "reason": "retryable_pre_execution_failure",
@@ -1482,6 +1489,33 @@ impl AgentTaskLifecycleStore {
                 },
             )
         })
+    }
+
+    /// The only writer of [`AgentTaskRunRecord::cook_continuation`].
+    ///
+    /// `decide` runs on the record read under the lifecycle lock, sets the
+    /// continuation with [`AgentTaskRunRecord::set_cook_continuation`] and may
+    /// annotate metadata beside it; returning `false` writes nothing. The
+    /// commit is a typed [`AgentTaskAdvance::CookContinuation`], so it cannot
+    /// change run state or ownership.
+    pub(crate) fn advance_cook_continuation(
+        &self,
+        run_id: &str,
+        decide: impl FnOnce(&mut AgentTaskRunRecord) -> bool,
+    ) -> Result<Option<AgentTaskRunRecord>> {
+        let committed = self.with_store_lock(|| {
+            let mut record = self.read_record(run_id)?;
+            if !decide(&mut record) {
+                return Ok(None);
+            }
+            record.updated_at = Some(super::now_timestamp());
+            self.commit_prepared_locked(&record, Some(AgentTaskAdvance::CookContinuation), true)
+                .map(Some)
+        })?;
+        if let Some(record) = committed.as_ref() {
+            self.project_terminal_record_after_unlock(&record.run_id)?;
+        }
+        Ok(committed)
     }
 
     pub fn mutate_record(
@@ -1514,8 +1548,19 @@ impl AgentTaskLifecycleStore {
         let mut record = self.read_record(run_id)?;
         let custody = record.execution_custody().cloned();
         let handoff = record.detached_handoff().cloned();
+        let continuation = record.cook_continuation().cloned();
         if !mutate(&mut record) {
             return Ok(None);
+        }
+        if record.cook_continuation() != continuation.as_ref()
+            && !cfg!(any(test, feature = "test-support"))
+        {
+            return Err(super::terminal_transition::illegal_transition(
+                &record,
+                record.state(),
+                "mutate_record",
+                "the Cook continuation must change through advance_cook_continuation",
+            ));
         }
         if record.execution_custody() != custody.as_ref() {
             return Err(super::terminal_transition::illegal_transition(
@@ -2445,17 +2490,15 @@ pub(super) fn write_record_guarded(
 fn work_intents_for_record(
     record: &AgentTaskRunRecord,
 ) -> Result<Vec<homeboy_core::observation::WorkIntent>> {
-    let continuation = &record.metadata["cook_continuation"];
-    if continuation["state"] != "pending" {
-        return Ok(Vec::new());
-    }
-    let Some(cook_id) = continuation["cook_id"].as_str() else {
+    let Some(super::CookContinuationWork {
+        cook_id,
+        stage: super::CookContinuationStage::Pending { .. },
+        generation,
+        ..
+    }) = record.cook_continuation_work()
+    else {
         return Ok(Vec::new());
     };
-    if continuation["run_id"].as_str() != Some(record.run_id.as_str()) {
-        return Ok(Vec::new());
-    }
-    let generation = continuation["generation"].as_u64().unwrap_or(0);
     Ok(vec![homeboy_core::observation::WorkIntent {
         id: format!("terminal-cook:{cook_id}:{}:{generation}", record.run_id),
         run_id: record.run_id.clone(),

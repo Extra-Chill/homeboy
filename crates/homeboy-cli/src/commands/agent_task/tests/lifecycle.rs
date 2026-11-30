@@ -442,10 +442,17 @@ fn continuation_lost_to_runner_build_skew_diagnoses_as_version_skew() {
                 "message": "terminal Cook continuation exited with status 1",
                 "details": {},
             });
-            record.metadata["cook_continuation"] = json!({
-                "state": "failed",
-                "diagnostic": "Invalid argument 'provenance_transport': cannot safely bound child provenance environment: child build `homeboy 0.465.1+3bc87452` does not support provenance references from runner build `homeboy 0.465.6+4b7c87df`",
-            });
+            record.set_cook_continuation_for_test(Some(agent_task_lifecycle::CookContinuation {
+                work: Some(agent_task_lifecycle::CookContinuationWork {
+                    cook_id: "cook-build-skew".into(),
+                    stage: agent_task_lifecycle::CookContinuationStage::Failed {
+                        diagnostic: "Invalid argument 'provenance_transport': cannot safely bound child provenance environment: child build `homeboy 0.465.1+3bc87452` does not support provenance references from runner build `homeboy 0.465.6+4b7c87df`".into(),
+                    },
+                    retries: 0,
+                    generation: 0,
+                }),
+                scheduler: None,
+            }));
         })
         .expect("record continuation failure");
 
@@ -492,6 +499,115 @@ fn continuation_lost_to_runner_build_skew_diagnoses_as_version_skew() {
             .expect("chain")
             .iter()
             .any(|item| item["class"] == "internal.unexpected"));
+    });
+}
+
+/// #19593: a terminal continuation that exited on the Cook's own declared
+/// policy failure read as `internal.unexpected` and suggested `recover`, which
+/// the declared legal set (status, diagnose) rules out.
+#[test]
+fn continuation_policy_failure_diagnoses_declared_cause_and_dead_end() {
+    with_temp_home(|| {
+        let run_id = "run-cli-continuation-policy-failure";
+        agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).expect("submit plan");
+        let legal_actions = json!([
+            {"action": "status", "command": format!("homeboy agent-task status {run_id}")},
+            {"action": "diagnose", "command": format!("homeboy agent-task diagnose {run_id}")},
+        ]);
+        let declared = "Cook policy_failure: candidate_recoverable; Legal recovery actions for this Cook state: status, diagnose.";
+        let mut error = homeboy::core::Error::internal_unexpected(format!(
+            "terminal Cook continuation exited with status 1: {declared}"
+        ));
+        error.details["exit_code"] = json!(1);
+        error.details["failure"] = json!({
+            "code": "agent_task.candidate_recoverable",
+            "message": declared,
+            "details": {
+                "reason_code": "candidate_recoverable",
+                "recovery_legal": true,
+                "recovery_reason": "Legal recovery actions for this Cook state: status, diagnose.",
+                "legal_actions": legal_actions,
+            },
+        });
+        let diagnostic = json!({
+            "code": error.code.as_str(),
+            "message": error.message,
+            "details": error.details,
+            "phase": "terminal_continuation",
+            "deepest_cause": homeboy::agents::agent_task_service::terminal_continuation_declared_cause(&error),
+        });
+        agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
+            record.metadata["cook_id"] = json!("cook-policy-failure");
+            record.metadata["cook_controller_failure"] = diagnostic.clone();
+        })
+        .expect("record continuation failure");
+
+        let (diagnosis, _) = diagnose(DiagnoseArgs {
+            run_id: run_id.to_string(),
+            full: false,
+        })
+        .expect("diagnose policy failure");
+
+        assert_eq!(
+            diagnosis["root_cause"]["class"],
+            "agent_task.candidate_recoverable"
+        );
+        assert_eq!(diagnosis["diagnosis_outcome"], "root_cause_identified");
+        assert!(diagnosis["summary"]
+            .as_str()
+            .is_some_and(|summary| summary.starts_with("agent_task.candidate_recoverable: ")));
+        assert_eq!(
+            diagnosis["recovery_dead_end"]["state"],
+            "candidate_recoverable"
+        );
+        let commands = diagnosis["next_commands"]
+            .as_array()
+            .expect("next commands")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>();
+        assert!(
+            commands
+                .iter()
+                .all(|command| !command.contains(" recover ")),
+            "{commands:?}"
+        );
+        assert!(commands
+            .iter()
+            .any(|command| command.contains(" candidate checkout ")));
+        assert!(commands.iter().any(|command| command.contains(" cancel ")));
+        let actions = diagnosis["_homeboy_actionable"]["next_actions"]
+            .as_array()
+            .expect("next actions");
+        assert!(actions
+            .iter()
+            .all(|action| !action["command"].as_str().unwrap().contains(" recover ")));
+    });
+}
+
+/// An `internal.unexpected` root cause is a failed classification, and the
+/// diagnosis says so instead of reporting a root cause as identified.
+#[test]
+fn unclassified_root_cause_is_reported_as_unclassified() {
+    with_temp_home(|| {
+        let run_id = "run-cli-unclassified-root-cause";
+        agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).expect("submit plan");
+        agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
+            record.metadata["cook_controller_failure"] = json!({
+                "code": "internal.unexpected",
+                "message": "terminal Cook continuation exited with status 1",
+            });
+        })
+        .expect("record continuation failure");
+
+        let (diagnosis, _) = diagnose(DiagnoseArgs {
+            run_id: run_id.to_string(),
+            full: false,
+        })
+        .expect("diagnose unclassified failure");
+
+        assert_eq!(diagnosis["root_cause"]["class"], "internal.unexpected");
+        assert_eq!(diagnosis["diagnosis_outcome"], "root_cause_unclassified");
     });
 }
 

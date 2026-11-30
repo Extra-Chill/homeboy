@@ -1,0 +1,236 @@
+//! Cook continuation owned by a terminal attempt record (#19626).
+//!
+//! The continuation is one typed field on [`super::AgentTaskRunRecord`]. It
+//! changes only through
+//! [`super::AgentTaskLifecycleStore::advance_cook_continuation`]; annotations,
+//! terminal projections and imports carry the stored value forward.
+//!
+//! Each fact is stored once. The attempt's run ID, its outcome, its executor
+//! evidence and its artifact projection are read from their owners, so the
+//! continuation holds only what it alone decides: the owed work's stage,
+//! budget and generation, and the consumer job it was handed to.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use super::run_owner::{run_owner_liveness, OwnerLiveness, RunOwner};
+
+/// Continuation a terminal Cook attempt owes, and how its consumer was
+/// scheduled. Either half may be absent; an empty continuation is not stored.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CookContinuation {
+    /// The owed work. Absent until a terminal attempt enqueues it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<CookContinuationWork>,
+    /// The consumer job the work was handed to, or why scheduling stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduler: Option<CookContinuationScheduler>,
+}
+
+impl CookContinuation {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.work.is_none() && self.scheduler.is_none()
+    }
+}
+
+/// The owed work and its retry budget.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CookContinuationWork {
+    /// The Cook whose recipe declared this attempt. The attempt record's
+    /// `cook_id` metadata is not guaranteed, so the declaring recipe's ID is
+    /// kept here.
+    pub cook_id: String,
+    #[serde(flatten)]
+    pub stage: CookContinuationStage,
+    /// Retryable failures spent since the last operator rearm.
+    #[serde(default)]
+    pub retries: u32,
+    /// Advances on every retry and rearm; each generation derives its own
+    /// work intent.
+    #[serde(default)]
+    pub generation: u64,
+}
+
+/// Where the owed work stands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum CookContinuationStage {
+    /// Claimable. An automatic consumer waits for `next_attempt_at`.
+    Pending {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_attempt_at: Option<DateTime<Utc>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diagnostic: Option<String>,
+    },
+    /// Owned by one consumer; every settlement is fenced on `claim_identity`.
+    Claimed {
+        claim_identity: String,
+        owner_pid: u32,
+    },
+    Completed,
+    Failed {
+        diagnostic: String,
+    },
+}
+
+impl CookContinuationWork {
+    /// The claiming process, while the work is claimed.
+    pub fn owner_pid(&self) -> Option<u32> {
+        match self.stage {
+            CookContinuationStage::Claimed { owner_pid, .. } => Some(owner_pid),
+            _ => None,
+        }
+    }
+
+    /// A claim is abandoned only when its owner process is gone. Age alone is
+    /// not evidence: gates and recovery legitimately hold a claim for longer
+    /// than any fixed window, and taking over a live claim would admit two
+    /// drivers.
+    pub fn claim_abandoned(&self) -> bool {
+        self.owner_pid()
+            .is_some_and(|pid| run_owner_liveness(&RunOwner::process(pid)) != OwnerLiveness::Live)
+    }
+
+    /// The claim held by a live owner.
+    pub fn live_claim(&self) -> bool {
+        self.owner_pid().is_some() && !self.claim_abandoned()
+    }
+}
+
+/// The consumer job a pending continuation was handed to, or why a
+/// scheduling pass could not queue it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum CookContinuationScheduler {
+    /// A controller job consumes the pending work.
+    Scheduled { job_id: String },
+    /// The attempt's artifact projection is not ready; its status lives in
+    /// the projection itself.
+    AwaitingArtifactProjection { reason: String },
+    /// The recipe or attempt could not be validated for continuation.
+    Failed { error_code: String, message: String },
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl CookContinuation {
+    /// Work claimed by this live process, for fixtures that need a live owner.
+    pub fn claimed_by_this_process_for_test(cook_id: &str) -> Self {
+        Self {
+            work: Some(CookContinuationWork {
+                cook_id: cook_id.to_string(),
+                stage: CookContinuationStage::Claimed {
+                    claim_identity: "test-claim".to_string(),
+                    owner_pid: std::process::id(),
+                },
+                retries: 0,
+                generation: 0,
+            }),
+            scheduler: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One row per stored shape: the typed continuation round-trips, and the
+    /// retired metadata keys are not an authority for it.
+    #[test]
+    fn continuation_shapes_round_trip_and_legacy_metadata_is_ignored() {
+        let deadline = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let work = |stage| CookContinuationWork {
+            cook_id: "cook".into(),
+            stage,
+            retries: 1,
+            generation: 2,
+        };
+        let cases: Vec<(&str, CookContinuation, serde_json::Value)> = vec![
+            (
+                "pending with a spaced retry",
+                CookContinuation {
+                    work: Some(work(CookContinuationStage::Pending {
+                        next_attempt_at: Some(deadline),
+                        diagnostic: None,
+                    })),
+                    scheduler: None,
+                },
+                serde_json::json!({"work": {
+                    "cook_id": "cook", "state": "pending",
+                    "next_attempt_at": "2026-01-01T00:00:00Z",
+                    "retries": 1, "generation": 2,
+                }}),
+            ),
+            (
+                "claimed",
+                CookContinuation {
+                    work: Some(work(CookContinuationStage::Claimed {
+                        claim_identity: "1-x".into(),
+                        owner_pid: 1,
+                    })),
+                    scheduler: Some(CookContinuationScheduler::Scheduled { job_id: "7".into() }),
+                },
+                serde_json::json!({
+                    "work": {"cook_id": "cook", "state": "claimed", "claim_identity": "1-x",
+                             "owner_pid": 1, "retries": 1, "generation": 2},
+                    "scheduler": {"status": "scheduled", "job_id": "7"},
+                }),
+            ),
+            (
+                "failed",
+                CookContinuation {
+                    work: Some(work(CookContinuationStage::Failed {
+                        diagnostic: "budget".into(),
+                    })),
+                    scheduler: None,
+                },
+                serde_json::json!({"work": {"cook_id": "cook", "state": "failed",
+                    "diagnostic": "budget", "retries": 1, "generation": 2}}),
+            ),
+            (
+                "scheduler only",
+                CookContinuation {
+                    work: None,
+                    scheduler: Some(CookContinuationScheduler::AwaitingArtifactProjection {
+                        reason: "pending".into(),
+                    }),
+                },
+                serde_json::json!({"scheduler": {"status": "awaiting_artifact_projection",
+                    "reason": "pending"}}),
+            ),
+        ];
+        for (label, continuation, json) in cases {
+            assert_eq!(
+                serde_json::to_value(&continuation).unwrap(),
+                json,
+                "{label}"
+            );
+            let mut record = super::super::AgentTaskRunRecord::new_queued(
+                "run",
+                "plan",
+                "plan.json",
+                "2026-01-01T00:00:00Z",
+            );
+            record.set_cook_continuation(Some(continuation.clone()));
+            let value = serde_json::to_value(&record).unwrap();
+            let decoded: super::super::AgentTaskRunRecord = serde_json::from_value(value).unwrap();
+            assert_eq!(decoded.cook_continuation(), Some(&continuation), "{label}");
+        }
+
+        let mut legacy = super::super::AgentTaskRunRecord::new_queued(
+            "run",
+            "plan",
+            "plan.json",
+            "2026-01-01T00:00:00Z",
+        );
+        legacy.metadata = serde_json::json!({
+            "cook_continuation": {"state": "pending", "cook_id": "cook", "run_id": "run"},
+            "cook_continuation_scheduler": {"status": "scheduled", "job_id": "7"},
+        });
+        let decoded: super::super::AgentTaskRunRecord =
+            serde_json::from_value(serde_json::to_value(&legacy).unwrap()).unwrap();
+        assert_eq!(decoded.cook_continuation(), None);
+    }
+}
