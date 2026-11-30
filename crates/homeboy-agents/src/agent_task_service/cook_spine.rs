@@ -3,23 +3,39 @@
 use super::cook::*;
 use homeboy_core::cook_status::GateVerdict;
 
-/// The Cook spine, bound to explicit recipe and lifecycle roots. Every durable
-/// write on this path resolves through the two passed stores, so a caller can
-/// place a Cook's recipe and its lifecycle records wherever it owns them
-/// instead of wherever the process environment happens to point (#7505).
-pub(super) fn run_cook_spine(
+/// What Cook admission hands the attempt loop: the effective request and
+/// recipe, plus the guards that must stay held until the Cook returns.
+struct CookSpineAdmission {
+    options: CookRequest,
+    recipe: super::cook_recipe::AgentTaskCookRecipe,
+    verification_pending_continuation: bool,
+    notify_component: Option<String>,
+    admission_identities: Option<Box<dyn std::any::Any>>,
+    _materialization_capacity: Option<homeboy_core::capacity::CapacityReservation>,
+    _runtime_generation: homeboy_core::runtime_promotion::RuntimeGenerationPinGuard,
+}
+
+/// The request and recipe a Cook admission resolved and materialized as its
+/// first durable lifecycle attempt.
+struct ResolvedCookAdmission {
+    options: CookRequest,
+    recipe: super::cook_recipe::AgentTaskCookRecipe,
+    existing_recipe: bool,
+    materialized_by_invocation: bool,
+    materialized_run: crate::agent_task_lifecycle::AgentTaskRunRecord,
+    persisted_finalization: bool,
+    verification_pending_continuation: bool,
+}
+
+/// Validates a Cook request, resolves it against any persisted recipe, and
+/// completes the recipe/lifecycle materialization saga. Runs in its own stack
+/// frame, so its temporaries are released before workspace and preflight work.
+fn resolve_cook_admission(
     store: &CookRecipeStore,
     lifecycle_store: &AgentTaskLifecycleStore,
     mut options: CookRequest,
-    executor: SharedAgentTaskExecutor,
-    side_effects: &mut CookSideEffects<'_>,
-    durable_observer: Option<&CookProgressObserver<'_>>,
     replay_keeps_recorded_transport: bool,
-) -> Result<AgentTaskRunResult<AgentTaskCookReport>> {
-    let stores = CookStores {
-        recipe: store,
-        lifecycle: lifecycle_store,
-    };
+) -> Result<Box<ResolvedCookAdmission>> {
     // The local detached launcher persists this fence before spawn. Recheck it
     // at each durable/external boundary so a dead launcher cannot revive work.
     lifecycle_store.require_detached_cook_handoff_fence_open(&options.identity.cook_id)?;
@@ -111,7 +127,7 @@ pub(super) fn run_cook_spine(
         Ok(_) | Err(_) => store.persist_initial_recipe_with_outcome(&options)?,
     };
     let existing_recipe = !recipe_materialization.created;
-    let mut recipe = recipe_materialization.recipe;
+    let recipe = recipe_materialization.recipe;
     // A recipe can survive an interruption before its first lifecycle record.
     // Resume from the validated durable inputs so ambient transport state cannot
     // turn replay into a conflicting new cook.
@@ -203,6 +219,39 @@ pub(super) fn run_cook_spine(
     if let Some(admission_key) = admission_key {
         admission_key.claim(&options.identity.cook_id)?;
     }
+    Ok(Box::new(ResolvedCookAdmission {
+        options,
+        recipe,
+        existing_recipe,
+        materialized_by_invocation,
+        materialized_run,
+        persisted_finalization,
+        verification_pending_continuation,
+    }))
+}
+
+/// Admits a resolved Cook up to its first attempt: workspace and base
+/// capture, capacity, and preflights.
+/// `Break` carries a report that ends the Cook before any attempt runs.
+fn admit_cook_spine(
+    store: &CookRecipeStore,
+    lifecycle_store: &AgentTaskLifecycleStore,
+    resolved: Box<ResolvedCookAdmission>,
+    durable_observer: Option<&CookProgressObserver<'_>>,
+) -> Result<ControlFlow<AgentTaskRunResult<AgentTaskCookReport>, CookSpineAdmission>> {
+    let stores = CookStores {
+        recipe: store,
+        lifecycle: lifecycle_store,
+    };
+    let ResolvedCookAdmission {
+        mut options,
+        mut recipe,
+        existing_recipe,
+        materialized_by_invocation,
+        materialized_run,
+        persisted_finalization,
+        verification_pending_continuation,
+    } = *resolved;
     // Snapshot before report_cook_progress overwrites the phase. Older Cooks
     // have no started notification marker, so a continuation must not label a
     // previously running or completed attempt as newly started.
@@ -304,7 +353,7 @@ pub(super) fn run_cook_spine(
         && !cook_has_provider_execution_in_store(lifecycle_store, &options.identity.cook_id)?
     {
         if let Some(report) = supersede_by_live_destination_owner(stores, &options)? {
-            return Ok(report);
+            return Ok(ControlFlow::Break(report));
         }
     }
     // A re-cook of the same issue derives the same native worktree, which can
@@ -483,7 +532,7 @@ pub(super) fn run_cook_spine(
         &options.identity.initial_run_id,
     )?
     else {
-        return Ok(stores.report(CookReportInput {
+        return Ok(ControlFlow::Break(stores.report(CookReportInput {
             cook_id: options.identity.cook_id.clone(),
             status: CookStatus::Queued,
             disposition: CookDisposition::InFlight,
@@ -492,7 +541,7 @@ pub(super) fn run_cook_spine(
             stop_reason: Some("queued before provisioning behind runtime promotion".into()),
             exit_code: 75,
             invocation_latest_run_id: Some(&options.identity.initial_run_id),
-        }));
+        })));
     };
     if cook_workspace_lookup_pending(&options.identity.initial_plan) {
         report_cook_progress(
@@ -599,7 +648,7 @@ pub(super) fn run_cook_spine(
         });
         if lost_claim {
             if let Some(report) = supersede_by_live_destination_owner(stores, &options)? {
-                return Ok(report);
+                return Ok(ControlFlow::Break(report));
             }
         }
         if let Err(error) = lookup_result {
@@ -610,7 +659,7 @@ pub(super) fn run_cook_spine(
                     record.state() == homeboy_lifecycle_contract::RunExecutionState::Cancelled
                 })
             {
-                return Ok(stores.report(CookReportInput {
+                return Ok(ControlFlow::Break(stores.report(CookReportInput {
                     cook_id: options.identity.cook_id.clone(),
                     status: CookStatus::Cancelled,
                     disposition: CookDisposition::Terminal,
@@ -619,7 +668,7 @@ pub(super) fn run_cook_spine(
                     stop_reason: Some(error.to_string()),
                     exit_code: 1,
                     invocation_latest_run_id: Some(&options.identity.initial_run_id),
-                }));
+                })));
             }
             let error = with_pre_execution_phase(error, "worktree_provider_lookup");
             CookExecutionPreparation::new(store, lifecycle_store).record_pre_execution_failure(
@@ -628,7 +677,7 @@ pub(super) fn run_cook_spine(
                 "worktree_provider_lookup",
                 &error,
             )?;
-            return Ok(pre_execution_failure_report(
+            return Ok(ControlFlow::Break(pre_execution_failure_report(
                 stores,
                 options.identity.cook_id.clone(),
                 Vec::new(),
@@ -641,7 +690,7 @@ pub(super) fn run_cook_spine(
                 ),
                 error,
                 Some(&options.identity.initial_run_id),
-            ));
+            )));
         }
     }
     record_active_cook_worktree_warning(lifecycle_store, &options)?;
@@ -654,7 +703,7 @@ pub(super) fn run_cook_spine(
         eprintln!("Cook gate admission warning: {warning}");
     }
     // Admission through the first dispatch observes each runner identity once.
-    let mut admission_identities = crate::agent_task_gate::placement::runner_identity_scope();
+    let admission_identities = crate::agent_task_gate::placement::runner_identity_scope();
     if options.gates.has_npm_run_declaration() {
         let gate_workspace = options
             .workspace
@@ -677,7 +726,7 @@ pub(super) fn run_cook_spine(
                 &error,
                 "gate_declaration_preflight",
             )?;
-            return Ok(pre_execution_failure_report(
+            return Ok(ControlFlow::Break(pre_execution_failure_report(
                 stores,
                 options.identity.cook_id.clone(),
                 Vec::new(),
@@ -692,7 +741,7 @@ pub(super) fn run_cook_spine(
                 ),
                 error,
                 Some(&options.identity.initial_run_id),
-            ));
+            )));
         }
     }
     let required_toolchains = options.gates.required_toolchains();
@@ -737,7 +786,7 @@ pub(super) fn run_cook_spine(
             &error,
             "gate_toolchain_preflight",
         )?;
-        return Ok(pre_execution_failure_report(
+        return Ok(ControlFlow::Break(pre_execution_failure_report(
             stores,
             options.identity.cook_id.clone(),
             Vec::new(),
@@ -752,7 +801,7 @@ pub(super) fn run_cook_spine(
             ),
             error,
             Some(&options.identity.initial_run_id),
-        ));
+        )));
     }
     // Promotion gate setup installs dependencies on this controller with the
     // providers' declared commands (e.g. `pnpm install --frozen-lockfile` for
@@ -776,7 +825,7 @@ pub(super) fn run_cook_spine(
                 &error,
                 "dependency_tool_preflight",
             )?;
-            return Ok(pre_execution_failure_report(
+            return Ok(ControlFlow::Break(pre_execution_failure_report(
                 stores,
                 options.identity.cook_id.clone(),
                 Vec::new(),
@@ -791,7 +840,7 @@ pub(super) fn run_cook_spine(
                 ),
                 error,
                 Some(&options.identity.initial_run_id),
-            ));
+            )));
         }
     }
     if !verification_pending_continuation
@@ -848,19 +897,21 @@ pub(super) fn run_cook_spine(
                     .as_array()
                     .is_some_and(|gates| gates.iter().any(|gate| gate["status"] == "baseline_red"))
             {
-                return Ok(stores.report(CookReportInput {
-                    cook_id: options.identity.cook_id.clone(),
-                    status: CookStatus::Failed,
-                    disposition: CookDisposition::Terminal,
-                    attempts: Vec::new(),
-                    finalization: None,
-                    stop_reason: Some(
-                        "baseline_red: strict baseline policy stopped before provider dispatch"
-                            .to_string(),
-                    ),
-                    exit_code: 1,
-                    invocation_latest_run_id: Some(&options.identity.initial_run_id),
-                }));
+                return Ok(ControlFlow::Break(
+                    stores.report(CookReportInput {
+                        cook_id: options.identity.cook_id.clone(),
+                        status: CookStatus::Failed,
+                        disposition: CookDisposition::Terminal,
+                        attempts: Vec::new(),
+                        finalization: None,
+                        stop_reason: Some(
+                            "baseline_red: strict baseline policy stopped before provider dispatch"
+                                .to_string(),
+                        ),
+                        exit_code: 1,
+                        invocation_latest_run_id: Some(&options.identity.initial_run_id),
+                    }),
+                ));
             }
         }
     }
@@ -921,7 +972,7 @@ pub(super) fn run_cook_spine(
                     &error,
                     "repro_base_check",
                 )?;
-                return Ok(pre_execution_failure_report(
+                return Ok(ControlFlow::Break(pre_execution_failure_report(
                     stores,
                     options.identity.cook_id.clone(),
                     Vec::new(),
@@ -936,7 +987,7 @@ pub(super) fn run_cook_spine(
                     ),
                     error,
                     Some(&options.identity.initial_run_id),
-                ));
+                )));
             }
         };
         if !evidence.reproduces() {
@@ -972,7 +1023,7 @@ pub(super) fn run_cook_spine(
             report.value.terminal_phase = Some("repro_base_check".to_string());
             report.value.terminal_failure_classification =
                 Some(super::cook_repro::REPRO_PASSES_ON_BASE.to_string());
-            return Ok(report);
+            return Ok(ControlFlow::Break(report));
         }
     }
     if let Some(latest_attempt) = recipe.attempts.last() {
@@ -1022,6 +1073,59 @@ pub(super) fn run_cook_spine(
         1,
         None,
     )?;
+    Ok(ControlFlow::Continue(CookSpineAdmission {
+        options,
+        recipe,
+        verification_pending_continuation,
+        notify_component,
+        admission_identities,
+        _materialization_capacity,
+        _runtime_generation,
+    }))
+}
+
+/// The Cook spine, bound to explicit recipe and lifecycle roots. Every durable
+/// write on this path resolves through the two passed stores, so a caller can
+/// place a Cook's recipe and its lifecycle records wherever it owns them
+/// instead of wherever the process environment happens to point (#7505).
+pub(super) fn run_cook_spine(
+    store: &CookRecipeStore,
+    lifecycle_store: &AgentTaskLifecycleStore,
+    options: CookRequest,
+    executor: SharedAgentTaskExecutor,
+    side_effects: &mut CookSideEffects<'_>,
+    durable_observer: Option<&CookProgressObserver<'_>>,
+    replay_keeps_recorded_transport: bool,
+) -> Result<AgentTaskRunResult<AgentTaskCookReport>> {
+    // Admission runs in its own stack frame, so its temporaries are released
+    // before the attempt loop dispatches a provider through the deep
+    // scheduler and lifecycle call chain below.
+    let CookSpineAdmission {
+        options,
+        recipe,
+        verification_pending_continuation,
+        notify_component,
+        mut admission_identities,
+        _materialization_capacity,
+        _runtime_generation,
+    } = match admit_cook_spine(
+        store,
+        lifecycle_store,
+        resolve_cook_admission(
+            store,
+            lifecycle_store,
+            options,
+            replay_keeps_recorded_transport,
+        )?,
+        durable_observer,
+    )? {
+        ControlFlow::Break(report) => return Ok(report),
+        ControlFlow::Continue(admission) => admission,
+    };
+    let stores = CookStores {
+        recipe: store,
+        lifecycle: lifecycle_store,
+    };
     let max_attempts = options.retry_policy.max_attempts.max(1);
     let mut attempts = Vec::new();
     // A retry may already be durably dispatched when this controller resumes.
@@ -1068,6 +1172,15 @@ pub(super) fn run_cook_spine(
         first_attempt,
     )?);
     let mut attempt = first_attempt;
+    let scope = CookAttemptScope {
+        stores,
+        options: &options,
+        executor: &executor,
+        durable_observer,
+        cook_id: &cook_id,
+        verification_pending_continuation,
+        attempt_limit,
+    };
     while attempt <= attempt_limit {
         // Attempt boundary. Checked before any provider work is dispatched, so
         // an expired budget costs nothing further and the attempt that would
@@ -1619,206 +1732,390 @@ pub(super) fn run_cook_spine(
                 }
             })();
             if let Err(error) = execution {
-                if let Some(dispatch_plan) = failed_dispatch_plan.as_ref() {
-                    // Baseline cleanup runs when the dispatch scope exits. Restore
-                    // the exact continuation contract only after that cleanup so
-                    // retry never loses its controller-owned plan.
-                    agent_task_lifecycle::persist_controller_plan_in_store(
-                        lifecycle_store,
-                        &run_id,
-                        dispatch_plan,
-                    )?;
-                }
-                let record = match rooted_status(lifecycle_store, &run_id) {
-                    Ok(record)
-                        if record.state().is_terminal()
-                            || (record.state()
-                                == homeboy_lifecycle_contract::RunExecutionState::Running
-                                && !super::cook_recipe::has_unambiguous_zero_execution(
-                                    &record,
-                                )) =>
-                    {
-                        Some(record)
-                    }
-                    _ => {
-                        // A queue claim marks the controller Running before any
-                        // provider receives work. Record its admission failure
-                        // through the same owner as an unclaimed Queued attempt.
-                        // Accepted/ambiguous execution and terminal winners stay
-                        // owned by their existing lifecycle above.
-                        let phase = pre_execution_failure_phase(
-                            &error,
-                            options.provider_transport.attempt_dispatcher.as_deref(),
-                        );
-                        record_pre_execution_failure(
-                            lifecycle_store,
-                            &plan,
-                            &run_id,
-                            &error,
-                            phase,
-                        )?;
-                        rooted_status(lifecycle_store, &run_id).ok()
-                    }
-                };
-                let pre_execution_failure = pre_execution_failure_details(record.as_ref(), &error);
-                lifecycle_store.record_cook_attempt(&cook_id, attempt, &run_id)?;
-                attempts.push(AgentTaskCookAttemptReport {
+                let cursor = CookAttemptCursor {
+                    run_id,
                     attempt,
-                    run_id: run_id.clone(),
-                    run_state: record
-                        .as_ref()
-                        .map(|record| format!("{:?}", record.state()))
-                        .unwrap_or_else(|| "DispatchFailed".to_string()),
-                    promotion: None,
-                    feedback: None,
-                });
-                // A dispatch error can arrive after the agent's result. Do
-                // not spend a transport retry on an already-executed attempt.
-                let retry = if super::cook_pre_execution::cook_attempt_reached_agent(
-                    lifecycle_store,
-                    &run_id,
-                ) {
-                    if record.as_ref().is_some_and(|record| {
-                        record.state().is_terminal() && record.has_cook_agent_progress()
-                    }) {
-                        // The dispatch boundary above left the terminal result
-                        // alone. Attach the failure without replacing its output.
-                        let phase = pre_execution_failure_phase(
-                            &error,
-                            options.provider_transport.attempt_dispatcher.as_deref(),
-                        );
-                        record_pre_execution_failure(
-                            lifecycle_store,
-                            &plan,
-                            &run_id,
-                            &error,
-                            phase,
-                        )?;
-                    }
-                    PreProviderRetry::Stop
-                } else if record
-                    .as_ref()
-                    .is_some_and(durable_transient_pre_execution_failure)
-                    && (!transient_infrastructure_failure(&error)
-                        || error.details["observation_unavailable"] == true
-                            && error.details.get("substrate_waited_seconds").is_some())
-                {
-                    // A durable transient refusal (including one reported as
-                    // validation) gets a bounded replacement. Do not restart
-                    // an exhausted admission wait on the same run.
-                    PreProviderRetry::Replace
-                } else {
-                    pre_provider_retry(&error, &pre_execution_failure)
+                    attempts,
+                    next_plan,
+                    budget_limit,
+                    observed_budget_used,
+                    remediation_category_usage,
+                    transient_failures,
                 };
-                let transient = retry == PreProviderRetry::Wait;
-                if retry == PreProviderRetry::Stop {
-                    return Ok(pre_execution_failure_report(
-                        stores,
-                        cook_id,
-                        attempts,
-                        pre_execution_failure,
-                        error,
-                        Some(&run_id),
-                    ));
-                }
-                let (started, exempt) = match transient_failures {
-                    Some((recorded, started, exempt)) if recorded == attempt => (started, exempt),
-                    _ => (std::time::Instant::now(), 0),
-                };
-                if transient {
-                    if !wait_out_transient_failure(
-                        lifecycle_store,
-                        &cook_id,
-                        started,
-                        exempt,
-                        &error,
-                    ) {
-                        return Ok(pre_execution_failure_report(stores,
-                            cook_id.clone(),
+                match settle_failed_dispatch(&scope, cursor, plan, failed_dispatch_plan, error)? {
+                    ControlFlow::Break(report) => return Ok(report),
+                    ControlFlow::Continue(cursor) => {
+                        CookAttemptCursor {
+                            run_id,
+                            attempt,
                             attempts,
-                            pre_execution_failure,
-                            Error::validation_invalid_argument(
-                                "transport_retry",
-                                format!(
-                                    "semantic Cook attempt {attempt} waited {}s through transient infrastructure failures before provider start ({}); run `homeboy agent-task recover {cook_id}` once the substrate recovers",
-                                    started.elapsed().as_secs(),
-                                    error.message,
-                                ),
-                                Some(run_id.clone()),
-                                None,
-                            ),
-                            Some(&run_id),
-                        ));
+                            next_plan,
+                            budget_limit,
+                            observed_budget_used,
+                            remediation_category_usage,
+                            transient_failures,
+                        } = cursor;
+                        continue;
                     }
-                    transient_failures = Some((attempt, started, exempt + 1));
-                } else if !transport_retry_available(store, &cook_id, attempt, exempt)?
-                    && !transport_admission_reset_available(record.as_ref())
-                {
-                    return Ok(pre_execution_failure_report(stores,
-                        cook_id,
-                        attempts,
-                        pre_execution_failure,
-                        Error::validation_invalid_argument(
-                            "transport_retry",
-                            format!(
-                                "pre-provider transport retry is exhausted for semantic Cook attempt {attempt}; repair the runner or controller transport before continuing"
-                            ),
-                            Some(run_id.clone()),
-                            None,
-                        ),
-                        Some(&run_id),
-                    ));
                 }
-                let next_run_id = next_transport_retry_run_id(&run_id);
-                store.record_recipe_attempt_replacement(&cook_id, &run_id, &next_run_id)?;
-                materialize_cook_attempt_with_stores(
-                    store,
-                    lifecycle_store,
-                    &cook_id,
-                    &next_run_id,
-                    &plan,
-                )?;
-                run_id = next_run_id;
-                next_plan = Some(plan);
-                continue;
             }
         }
         // Provider waits, promotion and gate rounds observe identity afresh.
         drop(admission_identities.take());
-        lifecycle_store.record_cook_attempt(&cook_id, attempt, &run_id)?;
-        let rooted_promotion_continuation = verification_pending_continuation;
-        let mut record = if rooted_promotion_continuation {
-            lifecycle_store.read_record(&run_id)?
-        } else {
-            rooted_status(lifecycle_store, &run_id)?
+        // Settlement runs in its own stack frame, so its temporaries are not
+        // held under the next attempt's provider dispatch.
+        let cursor = CookAttemptCursor {
+            run_id,
+            attempt,
+            attempts,
+            next_plan,
+            budget_limit,
+            observed_budget_used,
+            remediation_category_usage,
+            transient_failures,
         };
-        // A local controller can disappear after the provider ledger records a
-        // terminal result but before the run projection is terminalized. Repair
-        // only this Cook attempt, never the active fleet, before deciding whether
-        // an absent aggregate is safe to continue from.
-        if record.state() == homeboy_lifecycle_contract::RunExecutionState::Running
-            && record.is_stale_running()
-            && record.totals.is_none()
-        {
-            super::reconcile_run_in_store(lifecycle_store, &run_id, false)?;
-            record = if rooted_promotion_continuation {
-                lifecycle_store.read_record(&run_id)?
-            } else {
-                rooted_status(lifecycle_store, &run_id)?
-            };
+        match settle_cook_attempt(&scope, side_effects, cursor)? {
+            ControlFlow::Break(report) => return Ok(report),
+            ControlFlow::Continue(cursor) => {
+                CookAttemptCursor {
+                    run_id,
+                    attempt,
+                    attempts,
+                    next_plan,
+                    budget_limit,
+                    observed_budget_used,
+                    remediation_category_usage,
+                    transient_failures,
+                } = cursor;
+            }
         }
-        let controller_owned_staging = record.lab_staging_controller_job_id().is_some();
-        // This invocation owns the exact attempt, not its mission's latest
-        // retry. Cancellation must end the observer and release its pin.
-        if record.state() == homeboy_lifecycle_contract::RunExecutionState::Cancelled {
-            attempts.push(AgentTaskCookAttemptReport {
-                attempt,
-                run_id: run_id.clone(),
-                run_state: format!("{:?}", record.state()),
-                promotion: None,
-                feedback: None,
-            });
-            return Ok(stores.report(CookReportInput {
+    }
+
+    publish_latest_incomplete_draft(&options, lifecycle_store)?;
+    Ok(stores.report(CookReportInput {
+        cook_id,
+        status: CookStatus::RetriesExhausted,
+        disposition: CookDisposition::Terminal,
+        attempts,
+        finalization: None,
+        stop_reason: Some("cook attempt budget exhausted".to_string()),
+        exit_code: 1,
+        invocation_latest_run_id: Some(&run_id),
+    }))
+}
+
+/// The Cook-wide inputs one attempt settlement reads.
+struct CookAttemptScope<'a, 'o> {
+    stores: CookStores<'a>,
+    options: &'a CookRequest,
+    executor: &'a SharedAgentTaskExecutor,
+    durable_observer: Option<&'a CookProgressObserver<'o>>,
+    cook_id: &'a str,
+    verification_pending_continuation: bool,
+    attempt_limit: u32,
+}
+
+/// The attempt-loop position a settlement advances.
+struct CookAttemptCursor {
+    run_id: String,
+    attempt: u32,
+    attempts: Vec<AgentTaskCookAttemptReport>,
+    next_plan: Option<AgentTaskPlan>,
+    budget_limit: Option<AgentTaskExecutionBudget>,
+    observed_budget_used: ExecutionBudgetUsage,
+    remediation_category_usage: ExecutionBudgetUsage,
+    /// Transient substrate failures of the current semantic attempt: the
+    /// attempt they were observed on, when the first was observed, and how
+    /// many replacements they took (#17801).
+    transient_failures: Option<(u32, std::time::Instant, usize)>,
+}
+
+/// Settles an attempt whose dispatch failed: records the pre-execution
+/// failure, then stops the Cook or replaces the attempt's run for a bounded
+/// transport retry.
+fn settle_failed_dispatch(
+    scope: &CookAttemptScope<'_, '_>,
+    cursor: CookAttemptCursor,
+    plan: AgentTaskPlan,
+    failed_dispatch_plan: Option<AgentTaskPlan>,
+    error: Error,
+) -> Result<ControlFlow<AgentTaskRunResult<AgentTaskCookReport>, CookAttemptCursor>> {
+    let CookAttemptScope {
+        stores,
+        options,
+        cook_id,
+        ..
+    } = *scope;
+    let store = stores.recipe;
+    let lifecycle_store = stores.lifecycle;
+    let cook_id = cook_id.to_owned();
+    let CookAttemptCursor {
+        mut run_id,
+        attempt,
+        mut attempts,
+        next_plan: _,
+        budget_limit,
+        observed_budget_used,
+        remediation_category_usage,
+        mut transient_failures,
+    } = cursor;
+    // The loop took this attempt's plan; a replacement run inherits it.
+    let next_plan;
+    if let Some(dispatch_plan) = failed_dispatch_plan.as_ref() {
+        // Baseline cleanup runs when the dispatch scope exits. Restore
+        // the exact continuation contract only after that cleanup so
+        // retry never loses its controller-owned plan.
+        agent_task_lifecycle::persist_controller_plan_in_store(
+            lifecycle_store,
+            &run_id,
+            dispatch_plan,
+        )?;
+    }
+    let record = match rooted_status(lifecycle_store, &run_id) {
+        Ok(record)
+            if record.state().is_terminal()
+                || (record.state() == homeboy_lifecycle_contract::RunExecutionState::Running
+                    && !super::cook_recipe::has_unambiguous_zero_execution(&record)) =>
+        {
+            Some(record)
+        }
+        _ => {
+            // A queue claim marks the controller Running before any
+            // provider receives work. Record its admission failure
+            // through the same owner as an unclaimed Queued attempt.
+            // Accepted/ambiguous execution and terminal winners stay
+            // owned by their existing lifecycle above.
+            let phase = pre_execution_failure_phase(
+                &error,
+                options.provider_transport.attempt_dispatcher.as_deref(),
+            );
+            record_pre_execution_failure(lifecycle_store, &plan, &run_id, &error, phase)?;
+            rooted_status(lifecycle_store, &run_id).ok()
+        }
+    };
+    let pre_execution_failure = pre_execution_failure_details(record.as_ref(), &error);
+    lifecycle_store.record_cook_attempt(&cook_id, attempt, &run_id)?;
+    attempts.push(AgentTaskCookAttemptReport {
+        attempt,
+        run_id: run_id.clone(),
+        run_state: record
+            .as_ref()
+            .map(|record| format!("{:?}", record.state()))
+            .unwrap_or_else(|| "DispatchFailed".to_string()),
+        promotion: None,
+        feedback: None,
+    });
+    // A dispatch error can arrive after the agent's result. Do
+    // not spend a transport retry on an already-executed attempt.
+    let retry = if super::cook_pre_execution::cook_attempt_reached_agent(lifecycle_store, &run_id) {
+        if record
+            .as_ref()
+            .is_some_and(|record| record.state().is_terminal() && record.has_cook_agent_progress())
+        {
+            // The dispatch boundary above left the terminal result
+            // alone. Attach the failure without replacing its output.
+            let phase = pre_execution_failure_phase(
+                &error,
+                options.provider_transport.attempt_dispatcher.as_deref(),
+            );
+            record_pre_execution_failure(lifecycle_store, &plan, &run_id, &error, phase)?;
+        }
+        PreProviderRetry::Stop
+    } else if record
+        .as_ref()
+        .is_some_and(durable_transient_pre_execution_failure)
+        && (!transient_infrastructure_failure(&error)
+            || error.details["observation_unavailable"] == true
+                && error.details.get("substrate_waited_seconds").is_some())
+    {
+        // A durable transient refusal (including one reported as
+        // validation) gets a bounded replacement. Do not restart
+        // an exhausted admission wait on the same run.
+        PreProviderRetry::Replace
+    } else {
+        pre_provider_retry(&error, &pre_execution_failure)
+    };
+    let transient = retry == PreProviderRetry::Wait;
+    if retry == PreProviderRetry::Stop {
+        return Ok(ControlFlow::Break(pre_execution_failure_report(
+            stores,
+            cook_id,
+            attempts,
+            pre_execution_failure,
+            error,
+            Some(&run_id),
+        )));
+    }
+    let (started, exempt) = match transient_failures {
+        Some((recorded, started, exempt)) if recorded == attempt => (started, exempt),
+        _ => (std::time::Instant::now(), 0),
+    };
+    if transient {
+        if !wait_out_transient_failure(lifecycle_store, &cook_id, started, exempt, &error) {
+            return Ok(ControlFlow::Break(pre_execution_failure_report(stores,
+                cook_id.clone(),
+                attempts,
+                pre_execution_failure,
+                Error::validation_invalid_argument(
+                    "transport_retry",
+                    format!(
+                        "semantic Cook attempt {attempt} waited {}s through transient infrastructure failures before provider start ({}); run `homeboy agent-task recover {cook_id}` once the substrate recovers",
+                        started.elapsed().as_secs(),
+                        error.message,
+                    ),
+                    Some(run_id.clone()),
+                    None,
+                ),
+                Some(&run_id),
+            )));
+        }
+        transient_failures = Some((attempt, started, exempt + 1));
+    } else if !transport_retry_available(store, &cook_id, attempt, exempt)?
+        && !transport_admission_reset_available(record.as_ref())
+    {
+        return Ok(ControlFlow::Break(pre_execution_failure_report(stores,
+            cook_id,
+            attempts,
+            pre_execution_failure,
+            Error::validation_invalid_argument(
+                "transport_retry",
+                format!(
+                    "pre-provider transport retry is exhausted for semantic Cook attempt {attempt}; repair the runner or controller transport before continuing"
+                ),
+                Some(run_id.clone()),
+                None,
+            ),
+            Some(&run_id),
+        )));
+    }
+    let next_run_id = next_transport_retry_run_id(&run_id);
+    store.record_recipe_attempt_replacement(&cook_id, &run_id, &next_run_id)?;
+    materialize_cook_attempt_with_stores(store, lifecycle_store, &cook_id, &next_run_id, &plan)?;
+    run_id = next_run_id;
+    next_plan = Some(plan);
+    Ok(ControlFlow::Continue(CookAttemptCursor {
+        run_id,
+        attempt,
+        attempts,
+        next_plan,
+        budget_limit,
+        observed_budget_used,
+        remediation_category_usage,
+        transient_failures,
+    }))
+}
+
+/// A dispatched attempt's durable outcome, read back for its decision.
+struct ObservedCookAttempt {
+    record: agent_task_lifecycle::AgentTaskRunRecord,
+    plan: AgentTaskPlan,
+    source_request: crate::agent_task::AgentTaskRequest,
+    aggregate: AgentTaskAggregate,
+}
+
+/// What reading a dispatched attempt back yields.
+enum CookAttemptObservation {
+    /// The attempt already ended the Cook or advanced the loop.
+    Settled(ControlFlow<AgentTaskRunResult<AgentTaskCookReport>, CookAttemptCursor>),
+    /// The attempt's durable outcome, awaiting a decision.
+    Observed(CookAttemptCursor, Box<ObservedCookAttempt>),
+}
+
+/// Settles one dispatched attempt: reads its durable outcome, then verifies
+/// and promotes its candidate and decides the next step. Each phase runs in
+/// its own stack frame. `Break` carries the Cook's report; `Continue` carries
+/// the cursor for the next attempt.
+fn settle_cook_attempt(
+    scope: &CookAttemptScope<'_, '_>,
+    side_effects: &mut CookSideEffects<'_>,
+    cursor: CookAttemptCursor,
+) -> Result<ControlFlow<AgentTaskRunResult<AgentTaskCookReport>, CookAttemptCursor>> {
+    let record = read_dispatched_attempt_record(scope, &cursor)?;
+    match observe_cook_attempt(scope, cursor, record)? {
+        CookAttemptObservation::Settled(step) => Ok(step),
+        CookAttemptObservation::Observed(cursor, observed) => {
+            decide_cook_attempt(scope, side_effects, cursor, *observed)
+        }
+    }
+}
+
+/// Records a dispatched attempt on its Cook and reads back its converged
+/// lifecycle record. Runs in its own stack frame: status convergence re-enters
+/// the lifecycle store and Cook recipe.
+fn read_dispatched_attempt_record(
+    scope: &CookAttemptScope<'_, '_>,
+    cursor: &CookAttemptCursor,
+) -> Result<Box<agent_task_lifecycle::AgentTaskRunRecord>> {
+    let lifecycle_store = scope.stores.lifecycle;
+    let CookAttemptCursor {
+        run_id, attempt, ..
+    } = cursor;
+    lifecycle_store.record_cook_attempt(scope.cook_id, *attempt, run_id)?;
+    let rooted_promotion_continuation = scope.verification_pending_continuation;
+    let mut record = if rooted_promotion_continuation {
+        lifecycle_store.read_record(run_id)?
+    } else {
+        rooted_status(lifecycle_store, run_id)?
+    };
+    // A local controller can disappear after the provider ledger records a
+    // terminal result but before the run projection is terminalized. Repair
+    // only this Cook attempt, never the active fleet, before deciding whether
+    // an absent aggregate is safe to continue from.
+    if record.state() == homeboy_lifecycle_contract::RunExecutionState::Running
+        && record.is_stale_running()
+        && record.totals.is_none()
+    {
+        super::reconcile_run_in_store(lifecycle_store, run_id, false)?;
+        record = if rooted_promotion_continuation {
+            lifecycle_store.read_record(run_id)?
+        } else {
+            rooted_status(lifecycle_store, run_id)?
+        };
+    }
+    Ok(Box::new(record))
+}
+
+/// Reads a dispatched attempt's durable record, plan, and aggregate, settling
+/// the attempts that end or replace themselves before a decision.
+fn observe_cook_attempt(
+    scope: &CookAttemptScope<'_, '_>,
+    cursor: CookAttemptCursor,
+    record: Box<agent_task_lifecycle::AgentTaskRunRecord>,
+) -> Result<CookAttemptObservation> {
+    let CookAttemptScope {
+        stores,
+        options,
+        cook_id,
+        attempt_limit,
+        ..
+    } = *scope;
+    let store = stores.recipe;
+    let lifecycle_store = stores.lifecycle;
+    let cook_id = cook_id.to_owned();
+    let CookAttemptCursor {
+        mut run_id,
+        mut attempt,
+        mut attempts,
+        mut next_plan,
+        mut budget_limit,
+        mut observed_budget_used,
+        remediation_category_usage,
+        transient_failures,
+    } = cursor;
+    let record = *record;
+    let controller_owned_staging = record.lab_staging_controller_job_id().is_some();
+    // This invocation owns the exact attempt, not its mission's latest
+    // retry. Cancellation must end the observer and release its pin.
+    if record.state() == homeboy_lifecycle_contract::RunExecutionState::Cancelled {
+        attempts.push(AgentTaskCookAttemptReport {
+            attempt,
+            run_id: run_id.clone(),
+            run_state: format!("{:?}", record.state()),
+            promotion: None,
+            feedback: None,
+        });
+        return Ok(CookAttemptObservation::Settled(ControlFlow::Break(
+            stores.report(CookReportInput {
                 cook_id,
                 status: CookStatus::Cancelled,
                 disposition: CookDisposition::Terminal,
@@ -1827,25 +2124,27 @@ pub(super) fn run_cook_spine(
                 stop_reason: Some("exact Cook attempt was cancelled".to_string()),
                 exit_code: 1,
                 invocation_latest_run_id: Some(&run_id),
-            }));
-        }
-        if matches!(
-            record.state(),
-            homeboy_lifecycle_contract::RunExecutionState::Queued
-                | homeboy_lifecycle_contract::RunExecutionState::Running
-        ) && (record.runner_job_id().is_some() || controller_owned_staging)
-        {
-            // Detached staging or runner handoff has a durable owner. It owns
-            // timeout and provider rotation, so Cook must not read a future
-            // aggregate before that owner has produced it.
-            attempts.push(AgentTaskCookAttemptReport {
-                attempt,
-                run_id: run_id.clone(),
-                run_state: format!("{:?}", record.state()),
-                promotion: None,
-                feedback: None,
-            });
-            return Ok(stores.report(CookReportInput {
+            }),
+        )));
+    }
+    if matches!(
+        record.state(),
+        homeboy_lifecycle_contract::RunExecutionState::Queued
+            | homeboy_lifecycle_contract::RunExecutionState::Running
+    ) && (record.runner_job_id().is_some() || controller_owned_staging)
+    {
+        // Detached staging or runner handoff has a durable owner. It owns
+        // timeout and provider rotation, so Cook must not read a future
+        // aggregate before that owner has produced it.
+        attempts.push(AgentTaskCookAttemptReport {
+            attempt,
+            run_id: run_id.clone(),
+            run_state: format!("{:?}", record.state()),
+            promotion: None,
+            feedback: None,
+        });
+        return Ok(CookAttemptObservation::Settled(ControlFlow::Break(
+            stores.report(CookReportInput {
                 cook_id,
                 status: CookStatus::InFlight,
                 disposition: CookDisposition::InFlight,
@@ -1854,12 +2153,14 @@ pub(super) fn run_cook_spine(
                 stop_reason: Some("provider attempt accepted by the runner daemon".to_string()),
                 exit_code: 0,
                 invocation_latest_run_id: Some(&run_id),
-            }));
-        }
-        let plan = lifecycle_store.read_controller_plan(&run_id)?;
-        budget_limit.get_or_insert_with(|| plan.options.execution_budget.clone());
-        let Some(source_request) = plan.tasks.first().cloned() else {
-            return Ok(stores.report(CookReportInput {
+            }),
+        )));
+    }
+    let plan = lifecycle_store.read_controller_plan(&run_id)?;
+    budget_limit.get_or_insert_with(|| plan.options.execution_budget.clone());
+    let Some(source_request) = plan.tasks.first().cloned() else {
+        return Ok(CookAttemptObservation::Settled(ControlFlow::Break(
+            stores.report(CookReportInput {
                 cook_id,
                 status: CookStatus::PolicyFailure,
                 disposition: CookDisposition::Terminal,
@@ -1870,26 +2171,28 @@ pub(super) fn run_cook_spine(
                 ),
                 exit_code: 1,
                 invocation_latest_run_id: Some(&run_id),
-            }));
-        };
-        validate_cook_candidate_group(&plan)?;
-        if let Some(finalization) = super::recorded_finalization_receipt(&record.metadata)
-            .filter(|finalization| !finalization.is_null())
-            .cloned()
-        {
-            // A terminal child may outlive its coordinator. Its finalization is
-            // the durable completion receipt, so harvesting it must not repeat
-            // promotion, gates, or any provider-facing work.
-            let (status, published) = super::cook_delivery::publication_status(&finalization);
-            let exit_code = if published { 0 } else { 1 };
-            attempts.push(AgentTaskCookAttemptReport {
-                attempt,
-                run_id: run_id.clone(),
-                run_state: format!("{:?}", record.state()),
-                promotion: None,
-                feedback: None,
-            });
-            return Ok(stores.report(CookReportInput {
+            }),
+        )));
+    };
+    validate_cook_candidate_group(&plan)?;
+    if let Some(finalization) = super::recorded_finalization_receipt(&record.metadata)
+        .filter(|finalization| !finalization.is_null())
+        .cloned()
+    {
+        // A terminal child may outlive its coordinator. Its finalization is
+        // the durable completion receipt, so harvesting it must not repeat
+        // promotion, gates, or any provider-facing work.
+        let (status, published) = super::cook_delivery::publication_status(&finalization);
+        let exit_code = if published { 0 } else { 1 };
+        attempts.push(AgentTaskCookAttemptReport {
+            attempt,
+            run_id: run_id.clone(),
+            run_state: format!("{:?}", record.state()),
+            promotion: None,
+            feedback: None,
+        });
+        return Ok(CookAttemptObservation::Settled(ControlFlow::Break(
+            stores.report(CookReportInput {
                 cook_id,
                 status,
                 disposition: CookDisposition::Terminal,
@@ -1898,80 +2201,88 @@ pub(super) fn run_cook_spine(
                 stop_reason: None,
                 exit_code,
                 invocation_latest_run_id: Some(&run_id),
-            }));
-        }
-        if durable_transient_pre_execution_failure(&record)
-            && transport_retry_available(store, &cook_id, attempt, 0)?
-        {
-            // A resumed or detached attempt can publish its failure aggregate
-            // before the Cook sees it. Replay the recipe, not that aggregate.
-            agent_task_lifecycle::admit_lab_pre_execution_replay(&record, &plan)?;
-            if let Some((_, next_run_id)) = claim_pre_artifact_interruption_retry_with_stores(
-                (store, lifecycle_store),
+            }),
+        )));
+    }
+    if durable_transient_pre_execution_failure(&record)
+        && transport_retry_available(store, &cook_id, attempt, 0)?
+    {
+        // A resumed or detached attempt can publish its failure aggregate
+        // before the Cook sees it. Replay the recipe, not that aggregate.
+        agent_task_lifecycle::admit_lab_pre_execution_replay(&record, &plan)?;
+        if let Some((_, next_run_id)) = claim_pre_artifact_interruption_retry_with_stores(
+            (store, lifecycle_store),
+            &cook_id,
+            attempt,
+            &run_id,
+            &plan,
+            true,
+        )? {
+            materialize_cook_attempt_with_stores(
+                store,
+                lifecycle_store,
                 &cook_id,
-                attempt,
-                &run_id,
+                &next_run_id,
                 &plan,
-                true,
-            )? {
-                materialize_cook_attempt_with_stores(
-                    store,
-                    lifecycle_store,
-                    &cook_id,
-                    &next_run_id,
-                    &plan,
-                )?;
+            )?;
+            attempts.push(AgentTaskCookAttemptReport {
+                attempt,
+                run_id,
+                run_state: format!("{:?}", record.state()),
+                promotion: None,
+                feedback: None,
+            });
+            run_id = next_run_id;
+            next_plan = Some(plan);
+            return Ok(CookAttemptObservation::Settled(ControlFlow::Continue(
+                CookAttemptCursor {
+                    run_id,
+                    attempt,
+                    attempts,
+                    next_plan,
+                    budget_limit,
+                    observed_budget_used,
+                    remediation_category_usage,
+                    transient_failures,
+                },
+            )));
+        }
+    }
+    let persisted_terminal_promotion = if super::CookDelivery::from_run_metadata(&record.metadata)
+        .is_some_and(|delivery| delivery.awaits_verification())
+    {
+        None
+    } else {
+        super::cook_promotion::persisted_promotion_for_attempt_in_store(lifecycle_store, &run_id)?
+    };
+    let aggregate = match lifecycle_store.read_aggregate(&run_id) {
+        Ok(aggregate) => aggregate,
+        // An aggregate path is authoritative evidence that an aggregate was
+        // committed. Its read failure must surface for repair rather than be
+        // misclassified as an interruption and bypass immutable output.
+        Err(_error) if record.state().is_terminal() && record.totals.is_none() => {
+            if let Some(promotion) = persisted_terminal_promotion {
+                let feedback = evaluate_cook_loop(AgentTaskCookLoopOptions {
+                    source_request,
+                    promotion_report: promotion.clone(),
+                    attempt,
+                    max_attempts: attempt_limit,
+                    source_run_id: Some(run_id.clone()),
+                    current_diff: gate_feedback_current_diff(&promotion),
+                    review_form: None,
+                    metadata: serde_json::json!({
+                        "previous_failure_set": Value::Null,
+                        "intentional_no_change": Value::Null,
+                    }),
+                });
                 attempts.push(AgentTaskCookAttemptReport {
                     attempt,
-                    run_id,
+                    run_id: run_id.clone(),
                     run_state: format!("{:?}", record.state()),
-                    promotion: None,
-                    feedback: None,
+                    promotion: Some(promotion),
+                    feedback: Some(feedback.clone()),
                 });
-                run_id = next_run_id;
-                next_plan = Some(plan);
-                continue;
-            }
-        }
-        let persisted_terminal_promotion =
-            if super::CookDelivery::from_run_metadata(&record.metadata)
-                .is_some_and(|delivery| delivery.awaits_verification())
-            {
-                None
-            } else {
-                super::cook_promotion::persisted_promotion_for_attempt_in_store(
-                    lifecycle_store,
-                    &run_id,
-                )?
-            };
-        let aggregate = match lifecycle_store.read_aggregate(&run_id) {
-            Ok(aggregate) => aggregate,
-            // An aggregate path is authoritative evidence that an aggregate was
-            // committed. Its read failure must surface for repair rather than be
-            // misclassified as an interruption and bypass immutable output.
-            Err(_error) if record.state().is_terminal() && record.totals.is_none() => {
-                if let Some(promotion) = persisted_terminal_promotion {
-                    let feedback = evaluate_cook_loop(AgentTaskCookLoopOptions {
-                        source_request,
-                        promotion_report: promotion.clone(),
-                        attempt,
-                        max_attempts: attempt_limit,
-                        source_run_id: Some(run_id.clone()),
-                        current_diff: gate_feedback_current_diff(&promotion),
-                        review_form: None,
-                        metadata: serde_json::json!({
-                            "previous_failure_set": Value::Null,
-                            "intentional_no_change": Value::Null,
-                        }),
-                    });
-                    attempts.push(AgentTaskCookAttemptReport {
-                        attempt,
-                        run_id: run_id.clone(),
-                        run_state: format!("{:?}", record.state()),
-                        promotion: Some(promotion),
-                        feedback: Some(feedback.clone()),
-                    });
-                    let (status, stop_reason, exit_code) = match feedback.status {
+                let (status, stop_reason, exit_code) = match feedback.status {
                         AgentTaskCookLoopStatus::GreenCompleted
                             if options.finalization.no_finalize =>
                         {
@@ -2007,7 +2318,8 @@ pub(super) fn run_cook_spine(
                             1,
                         ),
                     };
-                    return Ok(stores.report(CookReportInput {
+                return Ok(CookAttemptObservation::Settled(ControlFlow::Break(
+                    stores.report(CookReportInput {
                         cook_id,
                         status,
                         disposition: CookDisposition::Terminal,
@@ -2016,23 +2328,23 @@ pub(super) fn run_cook_spine(
                         stop_reason: Some(stop_reason.to_string()),
                         exit_code,
                         invocation_latest_run_id: Some(&run_id),
-                    }));
-                }
-                let phase = pre_artifact_interruption_phase(&record);
-                if let Some(stop) =
-                    homeboy_runner_contract::find_resource_guard_stop(&record.metadata)
-                {
-                    // The runner stopped the job at its resource guard: the
-                    // same attempt would hit it again, so it is never a
-                    // transport retry (#18418).
-                    attempts.push(AgentTaskCookAttemptReport {
-                        attempt,
-                        run_id: run_id.clone(),
-                        run_state: format!("{:?}", record.state()),
-                        promotion: None,
-                        feedback: None,
-                    });
-                    let mut report = pre_artifact_interruption_report(
+                    }),
+                )));
+            }
+            let phase = pre_artifact_interruption_phase(&record);
+            if let Some(stop) = homeboy_runner_contract::find_resource_guard_stop(&record.metadata)
+            {
+                // The runner stopped the job at its resource guard: the
+                // same attempt would hit it again, so it is never a
+                // transport retry (#18418).
+                attempts.push(AgentTaskCookAttemptReport {
+                    attempt,
+                    run_id: run_id.clone(),
+                    run_state: format!("{:?}", record.state()),
+                    promotion: None,
+                    feedback: None,
+                });
+                let mut report = pre_artifact_interruption_report(
                         stores,
                         cook_id,
                         attempts,
@@ -2044,23 +2356,23 @@ pub(super) fn run_cook_spine(
                         ),
                         1,
                     );
-                    apply_resource_guard_stop(
-                        &mut report,
-                        &record.metadata,
-                        &record.run_id,
-                        record.runner_id(),
-                    );
-                    return Ok(report);
-                }
-                if phase == PreArtifactInterruptionPhase::RunnerResultNotProjected {
-                    attempts.push(AgentTaskCookAttemptReport {
-                        attempt,
-                        run_id: run_id.clone(),
-                        run_state: format!("{:?}", record.state()),
-                        promotion: None,
-                        feedback: None,
-                    });
-                    return Ok(pre_artifact_interruption_report(stores,
+                apply_resource_guard_stop(
+                    &mut report,
+                    &record.metadata,
+                    &record.run_id,
+                    record.runner_id(),
+                );
+                return Ok(CookAttemptObservation::Settled(ControlFlow::Break(report)));
+            }
+            if phase == PreArtifactInterruptionPhase::RunnerResultNotProjected {
+                attempts.push(AgentTaskCookAttemptReport {
+                    attempt,
+                    run_id: run_id.clone(),
+                    run_state: format!("{:?}", record.state()),
+                    promotion: None,
+                    feedback: None,
+                });
+                return Ok(CookAttemptObservation::Settled(ControlFlow::Break(pre_artifact_interruption_report(stores,
                         cook_id,
                         attempts,
                         &run_id,
@@ -2069,26 +2381,26 @@ pub(super) fn run_cook_spine(
                             "attempt {attempt}'s runner job succeeded, but no agent-task aggregate could be projected from its result; the provider's work is retained in the runner result, so the Cook stopped instead of running the provider again. Inspect it with `homeboy runs show {run_id}`"
                         ),
                         1,
-                    ));
-                }
-                // Aggregates normally provide this accounting. A missing
-                // aggregate must still carry only ledger-proven executions
-                // into later remediation budget decisions.
-                observed_budget_used.executions = observed_budget_used
-                    .executions
-                    .saturating_add(pre_artifact_execution_count(&record));
-                attempts.push(AgentTaskCookAttemptReport {
-                    attempt,
-                    run_id: run_id.clone(),
-                    run_state: format!("{:?}", record.state()),
-                    promotion: None,
-                    feedback: None,
-                });
-                let replace_semantic_attempt =
-                    phase == PreArtifactInterruptionPhase::BeforeProviderStart;
-                if !replace_semantic_attempt && attempt >= attempt_limit {
-                    publish_latest_incomplete_draft(&options, lifecycle_store)?;
-                    return Ok(pre_artifact_interruption_report(stores,
+                    ))));
+            }
+            // Aggregates normally provide this accounting. A missing
+            // aggregate must still carry only ledger-proven executions
+            // into later remediation budget decisions.
+            observed_budget_used.executions = observed_budget_used
+                .executions
+                .saturating_add(pre_artifact_execution_count(&record));
+            attempts.push(AgentTaskCookAttemptReport {
+                attempt,
+                run_id: run_id.clone(),
+                run_state: format!("{:?}", record.state()),
+                promotion: None,
+                feedback: None,
+            });
+            let replace_semantic_attempt =
+                phase == PreArtifactInterruptionPhase::BeforeProviderStart;
+            if !replace_semantic_attempt && attempt >= attempt_limit {
+                publish_latest_incomplete_draft(&options, lifecycle_store)?;
+                return Ok(CookAttemptObservation::Settled(ControlFlow::Break(pre_artifact_interruption_report(stores,
                         cook_id,
                         attempts,
                         &run_id,
@@ -2098,13 +2410,13 @@ pub(super) fn run_cook_spine(
                             phase.name(),
                         ),
                         1,
-                    ));
-                }
-                let budget_limit = budget_limit
-                    .as_ref()
-                    .expect("budget is initialized from the loaded attempt plan");
-                if budget_remaining(budget_limit, observed_budget_used).is_none() {
-                    return Ok(pre_artifact_interruption_report(stores,
+                    ))));
+            }
+            let budget_limit = budget_limit
+                .as_ref()
+                .expect("budget is initialized from the loaded attempt plan");
+            if budget_remaining(budget_limit, observed_budget_used).is_none() {
+                return Ok(CookAttemptObservation::Settled(ControlFlow::Break(pre_artifact_interruption_report(stores,
                         cook_id,
                         attempts,
                         &run_id,
@@ -2114,20 +2426,20 @@ pub(super) fn run_cook_spine(
                             phase.name(),
                         ),
                         1,
-                    ));
-                }
-                if replace_semantic_attempt
-                    && !transport_retry_available(
-                        store,
-                        &cook_id,
-                        attempt,
-                        transient_failures
-                            .filter(|(recorded, _, _)| *recorded == attempt)
-                            .map_or(0, |(_, _, exempt)| exempt),
-                    )?
-                    && !transport_admission_reset_available(Some(&record))
-                {
-                    return Ok(pre_artifact_interruption_report(stores,
+                    ))));
+            }
+            if replace_semantic_attempt
+                && !transport_retry_available(
+                    store,
+                    &cook_id,
+                    attempt,
+                    transient_failures
+                        .filter(|(recorded, _, _)| *recorded == attempt)
+                        .map_or(0, |(_, _, exempt)| exempt),
+                )?
+                && !transport_admission_reset_available(Some(&record))
+            {
+                return Ok(CookAttemptObservation::Settled(ControlFlow::Break(pre_artifact_interruption_report(stores,
                         cook_id,
                         attempts,
                         &run_id,
@@ -2136,26 +2448,38 @@ pub(super) fn run_cook_spine(
                             "attempt {attempt} stopped before provider start after its bounded transport retry; repair the runner or controller transport before continuing"
                         ),
                         1,
-                    ));
-                }
-                match claim_pre_artifact_interruption_retry_with_stores(
-                    (store, lifecycle_store),
-                    &cook_id,
-                    attempt,
-                    &run_id,
-                    &plan,
-                    replace_semantic_attempt,
-                )? {
-                    Some((next_attempt, next_run_id)) => {
-                        run_id = next_run_id;
-                        next_plan = Some(plan);
-                        if !replace_semantic_attempt {
-                            attempt = next_attempt;
-                        }
-                        continue;
+                    ))));
+            }
+            match claim_pre_artifact_interruption_retry_with_stores(
+                (store, lifecycle_store),
+                &cook_id,
+                attempt,
+                &run_id,
+                &plan,
+                replace_semantic_attempt,
+            )? {
+                Some((next_attempt, next_run_id)) => {
+                    run_id = next_run_id;
+                    next_plan = Some(plan);
+                    if !replace_semantic_attempt {
+                        attempt = next_attempt;
                     }
-                    None => {
-                        return Ok(pre_artifact_interruption_report(stores,
+                    return Ok(CookAttemptObservation::Settled(ControlFlow::Continue(
+                        CookAttemptCursor {
+                            run_id,
+                            attempt,
+                            attempts,
+                            next_plan,
+                            // The shadowed limit is the initialized budget.
+                            budget_limit: Some(budget_limit.clone()),
+                            observed_budget_used,
+                            remediation_category_usage,
+                            transient_failures,
+                        },
+                    )));
+                }
+                None => {
+                    return Ok(CookAttemptObservation::Settled(ControlFlow::Break(pre_artifact_interruption_report(stores,
                             cook_id,
                             attempts,
                             &run_id,
@@ -2165,98 +2489,154 @@ pub(super) fn run_cook_spine(
                                 phase.name(),
                             ),
                             0,
-                        ));
-                    }
+                        ))));
                 }
             }
-            Err(error) => return Err(error),
-        };
-        if aggregate.outcomes.iter().any(|outcome| {
-            outcome.status == crate::agent_task::AgentTaskOutcomeStatus::Failed
-                && outcome.diagnostics.iter().any(|diagnostic| {
-                    diagnostic.class == "agent_task.workspace_snapshot_invalidated"
-                        && diagnostic.data["pre_provider"] == Value::Bool(true)
-                })
-        }) {
-            let error = Error::validation_invalid_argument(
-                "workspace",
-                "Cook workspace snapshot was invalidated before provider execution",
-                Some(run_id.clone()),
-                None,
-            )
-            .with_retryable(true);
-            let transitioned = lifecycle_store
-                .record_workspace_snapshot_fence_invalidation(&run_id, &plan, &error)?;
-            if transitioned.metadata["pre_execution_failure"]["phase"]
-                == Value::String("workspace_snapshot_fence".to_string())
-                && transitioned.metadata["pre_execution_failure"]["retryable"] == Value::Bool(true)
-                && transitioned.provider_executions_consumed() == 0
-            {
-                let failure = pre_execution_failure_details(Some(&transitioned), &error);
-                attempts.push(AgentTaskCookAttemptReport {
-                    attempt,
-                    run_id: run_id.clone(),
-                    run_state: format!("{:?}", transitioned.state()),
-                    promotion: None,
-                    feedback: None,
-                });
-                return Ok(pre_execution_failure_report(
-                    stores,
-                    cook_id,
-                    attempts,
-                    failure,
-                    error,
-                    Some(&run_id),
-                ));
-            }
         }
-        observed_budget_used.add(execution_budget_usage(&aggregate));
-        let mut budget_used = observed_budget_used;
-        budget_used.same_provider_retries = budget_used
-            .same_provider_retries
-            .saturating_add(remediation_category_usage.same_provider_retries);
-        budget_used.provider_rotations = budget_used
-            .provider_rotations
-            .saturating_add(remediation_category_usage.provider_rotations);
-        let adopted_continuation = if rooted_promotion_continuation {
-            None
-        } else {
-            adopted_attempt_is_ready_for_cook_continuation(lifecycle_store, &record)?
-        };
-        // A verification-pending marker is not a promotion report: its
-        // operation owner must finish before Cook inspects candidate proof.
-        let verification_pending = record
-            .metadata
-            .pointer("/cook_delivery/artifacts/promotion/status")
-            .and_then(Value::as_str)
-            == Some("verification_pending");
-        let review_form_unavailable = !verification_pending
-            && persisted_promotion_for_attempt_in_store(lifecycle_store, &run_id)?
-                .is_some_and(|promotion| promotion.applied_with_passing_verdict())
-            && !matches!(review_form_from_aggregate(&aggregate), Ok(Some(form)) if form.validate(crate::agent_task_review_dossier::PrTitlePolicy::from_plan(&options.identity.initial_plan)).is_ok());
-        if let Some(status @ (CookStatus::IntentionalNoChange | CookStatus::NoCandidate)) =
-            super::CookOutcome::from_run_metadata(&record.metadata)
-                .and_then(|outcome| outcome.status)
+        Err(error) => return Err(error),
+    };
+    Ok(CookAttemptObservation::Observed(
+        CookAttemptCursor {
+            run_id,
+            attempt,
+            attempts,
+            next_plan,
+            budget_limit,
+            observed_budget_used,
+            remediation_category_usage,
+            transient_failures,
+        },
+        Box::new(ObservedCookAttempt {
+            record,
+            plan,
+            source_request,
+            aggregate,
+        }),
+    ))
+}
+
+/// Verifies and promotes an observed attempt's candidate and decides whether
+/// the Cook ends, retries, or dispatches a follow-up.
+fn decide_cook_attempt(
+    scope: &CookAttemptScope<'_, '_>,
+    side_effects: &mut CookSideEffects<'_>,
+    cursor: CookAttemptCursor,
+    observed: ObservedCookAttempt,
+) -> Result<ControlFlow<AgentTaskRunResult<AgentTaskCookReport>, CookAttemptCursor>> {
+    let CookAttemptScope {
+        stores,
+        options,
+        executor,
+        durable_observer,
+        cook_id,
+        verification_pending_continuation,
+        attempt_limit,
+        ..
+    } = *scope;
+    let store = stores.recipe;
+    let lifecycle_store = stores.lifecycle;
+    let cook_id = cook_id.to_owned();
+    let CookAttemptCursor {
+        mut run_id,
+        mut attempt,
+        mut attempts,
+        next_plan,
+        budget_limit,
+        mut observed_budget_used,
+        mut remediation_category_usage,
+        transient_failures,
+    } = cursor;
+    let ObservedCookAttempt {
+        record,
+        plan,
+        source_request,
+        aggregate,
+    } = observed;
+    let rooted_promotion_continuation = verification_pending_continuation;
+    if aggregate.outcomes.iter().any(|outcome| {
+        outcome.status == crate::agent_task::AgentTaskOutcomeStatus::Failed
+            && outcome.diagnostics.iter().any(|diagnostic| {
+                diagnostic.class == "agent_task.workspace_snapshot_invalidated"
+                    && diagnostic.data["pre_provider"] == Value::Bool(true)
+            })
+    }) {
+        let error = Error::validation_invalid_argument(
+            "workspace",
+            "Cook workspace snapshot was invalidated before provider execution",
+            Some(run_id.clone()),
+            None,
+        )
+        .with_retryable(true);
+        let transitioned =
+            lifecycle_store.record_workspace_snapshot_fence_invalidation(&run_id, &plan, &error)?;
+        if transitioned.metadata["pre_execution_failure"]["phase"]
+            == Value::String("workspace_snapshot_fence".to_string())
+            && transitioned.metadata["pre_execution_failure"]["retryable"] == Value::Bool(true)
+            && transitioned.provider_executions_consumed() == 0
         {
-            let declaration =
-                intentional_no_change_from_aggregate(&aggregate).ok_or_else(|| {
-                    Error::validation_invalid_argument(
-                    "intentional_no_change",
-                    "persisted no-change terminal status requires its durable provider declaration",
-                    Some(run_id.clone()),
-                    None,
-                )
-                })?;
-            let review_form = review_form_from_aggregate(&aggregate)?;
+            let failure = pre_execution_failure_details(Some(&transitioned), &error);
             attempts.push(AgentTaskCookAttemptReport {
                 attempt,
                 run_id: run_id.clone(),
-                run_state: format!("{:?}", record.state()),
+                run_state: format!("{:?}", transitioned.state()),
                 promotion: None,
                 feedback: None,
             });
-            let is_refusal = status == CookStatus::NoCandidate;
-            let mut report = stores.report(CookReportInput {
+            return Ok(ControlFlow::Break(pre_execution_failure_report(
+                stores,
+                cook_id,
+                attempts,
+                failure,
+                error,
+                Some(&run_id),
+            )));
+        }
+    }
+    observed_budget_used.add(execution_budget_usage(&aggregate));
+    let mut budget_used = observed_budget_used;
+    budget_used.same_provider_retries = budget_used
+        .same_provider_retries
+        .saturating_add(remediation_category_usage.same_provider_retries);
+    budget_used.provider_rotations = budget_used
+        .provider_rotations
+        .saturating_add(remediation_category_usage.provider_rotations);
+    let adopted_continuation = if rooted_promotion_continuation {
+        None
+    } else {
+        adopted_attempt_is_ready_for_cook_continuation(lifecycle_store, &record)?
+    };
+    // A verification-pending marker is not a promotion report: its
+    // operation owner must finish before Cook inspects candidate proof.
+    let verification_pending = record
+        .metadata
+        .pointer("/cook_delivery/artifacts/promotion/status")
+        .and_then(Value::as_str)
+        == Some("verification_pending");
+    let review_form_unavailable = !verification_pending
+        && persisted_promotion_for_attempt_in_store(lifecycle_store, &run_id)?
+            .is_some_and(|promotion| promotion.applied_with_passing_verdict())
+        && !matches!(review_form_from_aggregate(&aggregate), Ok(Some(form)) if form.validate(crate::agent_task_review_dossier::PrTitlePolicy::from_plan(&options.identity.initial_plan)).is_ok());
+    if let Some(status @ (CookStatus::IntentionalNoChange | CookStatus::NoCandidate)) =
+        super::CookOutcome::from_run_metadata(&record.metadata).and_then(|outcome| outcome.status)
+    {
+        let declaration = intentional_no_change_from_aggregate(&aggregate).ok_or_else(|| {
+            Error::validation_invalid_argument(
+                "intentional_no_change",
+                "persisted no-change terminal status requires its durable provider declaration",
+                Some(run_id.clone()),
+                None,
+            )
+        })?;
+        let review_form = review_form_from_aggregate(&aggregate)?;
+        attempts.push(AgentTaskCookAttemptReport {
+            attempt,
+            run_id: run_id.clone(),
+            run_state: format!("{:?}", record.state()),
+            promotion: None,
+            feedback: None,
+        });
+        let is_refusal = status == CookStatus::NoCandidate;
+        let mut report = stores.report(CookReportInput {
                 cook_id,
                 status,
                 disposition: CookDisposition::Terminal,
@@ -2266,177 +2646,177 @@ pub(super) fn run_cook_spine(
                 exit_code: i32::from(is_refusal),
                 invocation_latest_run_id: Some(&run_id),
             });
-            report.value.intentional_no_change = Some(AgentTaskCookIntentionalNoChangeReport {
-                declaration,
-                review_form,
-            });
-            if is_refusal {
-                report.value.terminal_phase = Some("candidate_selection".to_string());
-                report.value.terminal_failure_classification = Some("no_candidate".to_string());
-            }
-            return Ok(report);
+        report.value.intentional_no_change = Some(AgentTaskCookIntentionalNoChangeReport {
+            declaration,
+            review_form,
+        });
+        if is_refusal {
+            report.value.terminal_phase = Some("candidate_selection".to_string());
+            report.value.terminal_failure_classification = Some("no_candidate".to_string());
         }
-        // Only the adopted attempt itself carries adoption authority past a
-        // terminal state; a failed form-only continuation of it does not.
-        use agent_task_lifecycle::CookRunPhase::{Continuing, Succeeded};
-        let state = agent_task_lifecycle::CookRunState::of(&record);
-        if !(state.recoverable || matches!(state.phase, Succeeded | Continuing))
-            && (adopted_continuation.is_none() || record.candidate_adoption.is_none())
-            && !review_form_unavailable
+        return Ok(ControlFlow::Break(report));
+    }
+    // Only the adopted attempt itself carries adoption authority past a
+    // terminal state; a failed form-only continuation of it does not.
+    use agent_task_lifecycle::CookRunPhase::{Continuing, Succeeded};
+    let state = agent_task_lifecycle::CookRunState::of(&record);
+    if !(state.recoverable || matches!(state.phase, Succeeded | Continuing))
+        && (adopted_continuation.is_none() || record.candidate_adoption.is_none())
+        && !review_form_unavailable
+    {
+        attempts.push(AgentTaskCookAttemptReport {
+            attempt,
+            run_id: run_id.clone(),
+            run_state: format!("{:?}", record.state()),
+            promotion: None,
+            feedback: None,
+        });
+        let remaining_budget = budget_limit
+            .as_ref()
+            .and_then(|budget| budget_remaining(budget, budget_used));
+        let no_candidate_reason = (record.state()
+            == homeboy_lifecycle_contract::RunExecutionState::Failed)
+            .then(|| incomplete_no_candidate_reason(&aggregate))
+            .flatten();
+        let cargo_admission_failure = aggregate
+            .outcomes
+            .iter()
+            .flat_map(|outcome| &outcome.diagnostics)
+            .find(|diagnostic| {
+                crate::agent_task_provider::is_cargo_admission_failure(&diagnostic.class)
+                    && diagnostic.data["pre_provider"] == Value::Bool(true)
+            });
+        let status = if record.metadata["pre_execution_failure"].is_object()
+            && !record.has_cook_agent_progress()
+            || cargo_admission_failure.is_some()
         {
-            attempts.push(AgentTaskCookAttemptReport {
-                attempt,
-                run_id: run_id.clone(),
-                run_state: format!("{:?}", record.state()),
-                promotion: None,
-                feedback: None,
-            });
-            let remaining_budget = budget_limit
-                .as_ref()
-                .and_then(|budget| budget_remaining(budget, budget_used));
-            let no_candidate_reason = (record.state()
-                == homeboy_lifecycle_contract::RunExecutionState::Failed)
-                .then(|| incomplete_no_candidate_reason(&aggregate))
-                .flatten();
-            let cargo_admission_failure = aggregate
-                .outcomes
-                .iter()
-                .flat_map(|outcome| &outcome.diagnostics)
-                .find(|diagnostic| {
-                    crate::agent_task_provider::is_cargo_admission_failure(&diagnostic.class)
-                        && diagnostic.data["pre_provider"] == Value::Bool(true)
-                });
-            let status = if record.metadata["pre_execution_failure"].is_object()
-                && !record.has_cook_agent_progress()
-                || cargo_admission_failure.is_some()
-            {
-                CookStatus::PreExecutionFailure
-            } else if no_candidate_reason.is_some() {
-                CookStatus::NoCandidate
+            CookStatus::PreExecutionFailure
+        } else if no_candidate_reason.is_some() {
+            CookStatus::NoCandidate
+        } else {
+            terminal_fallback_status(record.state())
+        };
+        let cancelled = status == CookStatus::Cancelled;
+        if !cancelled && attempt >= attempt_limit {
+            publish_latest_incomplete_draft(&options, lifecycle_store)?;
+        }
+        let mut report = stores.report(CookReportInput {
+            cook_id,
+            status,
+            disposition: CookDisposition::Terminal,
+            attempts,
+            finalization: None,
+            stop_reason: if let Some(diagnostic) = cargo_admission_failure {
+                Some(redact_diagnostic_text(&diagnostic.message))
+            } else if let Some(reason) = no_candidate_reason {
+                Some(reason)
+            } else if cancelled {
+                Some(format!(
+                    "Cook was cancelled: {}",
+                    record.metadata["cancel_reason"]
+                        .as_str()
+                        .unwrap_or("cancel requested")
+                ))
             } else {
-                terminal_fallback_status(record.state())
-            };
-            let cancelled = status == CookStatus::Cancelled;
-            if !cancelled && attempt >= attempt_limit {
-                publish_latest_incomplete_draft(&options, lifecycle_store)?;
-            }
-            let mut report = stores.report(CookReportInput {
-                cook_id,
-                status,
-                disposition: CookDisposition::Terminal,
-                attempts,
-                finalization: None,
-                stop_reason: if let Some(diagnostic) = cargo_admission_failure {
-                    Some(redact_diagnostic_text(&diagnostic.message))
-                } else if let Some(reason) = no_candidate_reason {
-                    Some(reason)
-                } else if cancelled {
-                    Some(format!(
-                        "Cook was cancelled: {}",
-                        record.metadata["cancel_reason"]
-                            .as_str()
-                            .unwrap_or("cancel requested")
-                    ))
-                } else {
-                    Some(terminal_stop_reason(&run_id, record.state(), &aggregate))
-                },
-                exit_code: 1,
-                invocation_latest_run_id: Some(&run_id),
-            });
-            if cancelled {
-                report.value.terminal_phase = Some("cancellation".to_string());
-                report.value.terminal_failure_classification = Some("cancelled".to_string());
-            } else if let Some(diagnostic) = cargo_admission_failure {
-                report.value.terminal_phase = Some("cargo_target_admission".to_string());
-                report.value.terminal_failure_classification = Some(diagnostic.class.clone());
-            } else if status == CookStatus::NoCandidate {
-                report.value.terminal_phase = Some("candidate_selection".to_string());
-                report.value.terminal_failure_classification = Some("no_candidate".to_string());
-            } else {
-                make_provider_timeout_actionable(
-                    Some(lifecycle_store),
-                    &mut report,
-                    &aggregate,
-                    &plan,
+                Some(terminal_stop_reason(&run_id, record.state(), &aggregate))
+            },
+            exit_code: 1,
+            invocation_latest_run_id: Some(&run_id),
+        });
+        if cancelled {
+            report.value.terminal_phase = Some("cancellation".to_string());
+            report.value.terminal_failure_classification = Some("cancelled".to_string());
+        } else if let Some(diagnostic) = cargo_admission_failure {
+            report.value.terminal_phase = Some("cargo_target_admission".to_string());
+            report.value.terminal_failure_classification = Some(diagnostic.class.clone());
+        } else if status == CookStatus::NoCandidate {
+            report.value.terminal_phase = Some("candidate_selection".to_string());
+            report.value.terminal_failure_classification = Some("no_candidate".to_string());
+        } else {
+            make_provider_timeout_actionable(
+                Some(lifecycle_store),
+                &mut report,
+                &aggregate,
+                &plan,
+                &run_id,
+                remaining_budget,
+                agent_task_lifecycle::has_active_provider_execution_in_store(
+                    lifecycle_store,
                     &run_id,
-                    remaining_budget,
-                    agent_task_lifecycle::has_active_provider_execution_in_store(
-                        lifecycle_store,
-                        &run_id,
-                    )
-                    .unwrap_or(true),
-                );
-                make_provider_rotation_actionable(
-                    Some(lifecycle_store),
-                    &mut report,
-                    &aggregate,
-                    &run_id,
-                );
-                make_startup_without_output_actionable(
-                    Some(lifecycle_store),
-                    &mut report,
-                    &aggregate,
-                    &run_id,
-                );
-                if report.value.terminal_phase.is_none() {
-                    if let Some((phase, classification, _)) = pre_provider_diagnostic_cause(
-                        record.provider_executions_consumed(),
-                        aggregate
-                            .outcomes
-                            .iter()
-                            .flat_map(|outcome| &outcome.diagnostics),
-                    ) {
-                        report.value.terminal_phase = Some(phase);
-                        report.value.terminal_failure_classification = Some(classification);
-                    }
+                )
+                .unwrap_or(true),
+            );
+            make_provider_rotation_actionable(
+                Some(lifecycle_store),
+                &mut report,
+                &aggregate,
+                &run_id,
+            );
+            make_startup_without_output_actionable(
+                Some(lifecycle_store),
+                &mut report,
+                &aggregate,
+                &run_id,
+            );
+            if report.value.terminal_phase.is_none() {
+                if let Some((phase, classification, _)) = pre_provider_diagnostic_cause(
+                    record.provider_executions_consumed(),
+                    aggregate
+                        .outcomes
+                        .iter()
+                        .flat_map(|outcome| &outcome.diagnostics),
+                ) {
+                    report.value.terminal_phase = Some(phase);
+                    report.value.terminal_failure_classification = Some(classification);
                 }
             }
-            apply_resource_guard_stop(
-                &mut report,
-                &record.metadata,
-                &record.run_id,
-                record.runner_id(),
-            );
-            if let Some(failure) = aggregate.outcomes.iter().find_map(|outcome| {
-                outcome.diagnostics.iter().find_map(|diagnostic| {
-                    let code = diagnostic.data.get("failure_code")?.as_str()?;
-                    Some((
-                        code,
-                        diagnostic
-                            .data
-                            .get("executed_model")
-                            .and_then(Value::as_str),
-                        diagnostic
-                            .data
-                            .get("final_message_excerpt")
-                            .and_then(Value::as_str),
-                    ))
-                })
-            }) {
-                report.value.terminal_phase = Some("provider".to_string());
-                report.value.terminal_failure_classification = Some(failure.0.to_string());
-                report.value.stop_reason = Some(format!(
+        }
+        apply_resource_guard_stop(
+            &mut report,
+            &record.metadata,
+            &record.run_id,
+            record.runner_id(),
+        );
+        if let Some(failure) = aggregate.outcomes.iter().find_map(|outcome| {
+            outcome.diagnostics.iter().find_map(|diagnostic| {
+                let code = diagnostic.data.get("failure_code")?.as_str()?;
+                Some((
+                    code,
+                    diagnostic
+                        .data
+                        .get("executed_model")
+                        .and_then(Value::as_str),
+                    diagnostic
+                        .data
+                        .get("final_message_excerpt")
+                        .and_then(Value::as_str),
+                ))
+            })
+        }) {
+            report.value.terminal_phase = Some("provider".to_string());
+            report.value.terminal_failure_classification = Some(failure.0.to_string());
+            report.value.stop_reason = Some(format!(
                     "provider finished without acceptable output (failure_code: {}; executed_model: {}; final_message: {})",
                     failure.0,
                     failure.1.unwrap_or("unknown"),
                     failure.2.unwrap_or("no final message")
                 ));
-            }
-            return Ok(report);
         }
+        return Ok(ControlFlow::Break(report));
+    }
 
-        if let Some(declaration) = intentional_no_change_from_aggregate(&aggregate) {
-            let review_form = review_form_from_aggregate(&aggregate)?;
-            let requires_candidate =
-                no_change_requires_substantive_candidate(&declaration, &source_request);
-            attempts.push(AgentTaskCookAttemptReport {
-                attempt,
-                run_id: run_id.clone(),
-                run_state: format!("{:?}", record.state()),
-                promotion: None,
-                feedback: None,
-            });
-            let mut report = stores.report(CookReportInput {
+    if let Some(declaration) = intentional_no_change_from_aggregate(&aggregate) {
+        let review_form = review_form_from_aggregate(&aggregate)?;
+        let requires_candidate =
+            no_change_requires_substantive_candidate(&declaration, &source_request);
+        attempts.push(AgentTaskCookAttemptReport {
+            attempt,
+            run_id: run_id.clone(),
+            run_state: format!("{:?}", record.state()),
+            promotion: None,
+            feedback: None,
+        });
+        let mut report = stores.report(CookReportInput {
                     cook_id,
                     status: if requires_candidate {
                         CookStatus::NoCandidate
@@ -2472,150 +2852,145 @@ pub(super) fn run_cook_spine(
                     invocation_latest_run_id: Some(&run_id),
                 },
             );
-            report.value.intentional_no_change = Some(AgentTaskCookIntentionalNoChangeReport {
-                declaration,
-                review_form,
-            });
-            if requires_candidate {
-                report.value.terminal_phase = Some("candidate_selection".to_string());
-                report.value.terminal_failure_classification = Some("no_candidate".to_string());
-            }
-            return Ok(report);
-        }
-
-        // Arms that end the Cook without delivery use the spine's state directly.
-        let mut delivery = CookDeliveryContext {
-            store,
-            lifecycle_store,
-            options: &options,
-            side_effects,
-            observer: durable_observer,
-            cook_id: &cook_id,
-            run_id: &run_id,
-            attempt,
-            attempts: &mut attempts,
-        };
-        let promotion = match super::cook_delivery::ensure_verified(&mut delivery, &record)? {
-            ControlFlow::Continue(promotion) => promotion,
-            ControlFlow::Break(report) => return Ok(report),
-        };
-
-        // Keep post-gate feedback, failure recording and successor dispatch on
-        // the timeline even when an early return terminalizes the attempt.
-        let terminal_timing = match lifecycle_store.open_observation_initialized() {
-            Ok(store) => Some(store),
-            Err(error) => {
-                homeboy_core::log_status!(
-                    "observe",
-                    "terminal timing persistence failed: {}",
-                    error
-                );
-                None
-            }
-        };
-        let terminal_phase = terminal_timing
-            .as_ref()
-            .map(|store| store.phase_timer(&run_id).into_guard("terminal.decision"));
-        let review_form = if review_form_unavailable {
-            None
-        } else {
-            review_form_from_aggregate(&aggregate).ok().flatten()
-        };
-        let intentional_no_change = intentional_no_change_from_aggregate(&aggregate);
-        let previous_failure_set = delivery
-            .attempts
-            .last()
-            .and_then(|attempt| attempt.feedback.as_ref())
-            .and_then(|feedback| feedback.follow_up_request.as_ref())
-            .and_then(|request| request.inputs.pointer("/cook_loop/failure_set"))
-            .cloned()
-            .unwrap_or(Value::Null);
-        let feedback_promotion = promotion.clone();
-        let loop_options = AgentTaskCookLoopOptions {
-            source_request: source_request.clone(),
-            promotion_report: feedback_promotion,
-            attempt,
-            max_attempts: attempt_limit,
-            source_run_id: Some(run_id.clone()),
-            current_diff: gate_feedback_current_diff(&promotion),
-            // The form is publication evidence. A no-finalize Cook preserves
-            // the verified patch for review without entering finalization.
-            review_form: review_form.clone(),
-            metadata: serde_json::json!({
-                "previous_failure_set": previous_failure_set,
-                "intentional_no_change": intentional_no_change,
-                "pending_operator_feedback": crate::agent_task_feedback::has_pending(lifecycle_store, &cook_id),
-            }),
-        };
-        let mut feedback = evaluate_cook_loop(loop_options.clone());
-        // Self-review runs once the gates pass and before publication (#19588).
-        // A blocking review is gate feedback for the next attempt; with the
-        // budget spent, the candidate publishes as a draft carrying it.
-        if feedback.status == AgentTaskCookLoopStatus::GreenCompleted
-            && !options.finalization.no_finalize
-            && !promotion.changed_files.is_empty()
-        {
-            if let Some(review) = super::cook_self_review::review_green_candidate(
-                &options,
-                lifecycle_store,
-                &run_id,
-                &promotion,
-            )? {
-                if review.blocks() {
-                    crate::agent_task_cook_loop::request_post_gate_fix(
-                        &loop_options,
-                        &mut feedback,
-                        review.gate_failure(&run_id),
-                    );
-                }
-            }
-        }
-        let feedback_status = feedback.status;
-        let follow_up_request = feedback.follow_up_request.clone();
-        // An attempt without a candidate keeps the agent's own reason for the
-        // Cook summary's attempt line (#18916).
-        if promotion.changed_files.is_empty() {
-            if let Some(reason) = review_form
-                .as_ref()
-                .and_then(|form| form.incomplete_reason())
-                .and_then(super::cook_summary::bounded_attempt_reason)
-            {
-                let _ = lifecycle_store.mutate_record(&run_id, |record| {
-                    record.metadata[super::cook_summary::NO_CHANGE_REASON_KEY] =
-                        Value::String(reason.clone());
-                    true
-                });
-            }
-        }
-        delivery.attempts.push(AgentTaskCookAttemptReport {
-            attempt,
-            run_id: run_id.clone(),
-            run_state: format!("{:?}", record.state()),
-            promotion: Some(promotion.clone()),
-            feedback: Some(feedback.clone()),
+        report.value.intentional_no_change = Some(AgentTaskCookIntentionalNoChangeReport {
+            declaration,
+            review_form,
         });
+        if requires_candidate {
+            report.value.terminal_phase = Some("candidate_selection".to_string());
+            report.value.terminal_failure_classification = Some("no_candidate".to_string());
+        }
+        return Ok(ControlFlow::Break(report));
+    }
 
-        match feedback_status {
-            AgentTaskCookLoopStatus::IntentionalNoChange => {
-                let declaration = feedback
-                    .intentional_no_change
-                    .expect("intentional no-change feedback carries its declaration");
-                if !options.finalization.no_finalize && !promotion.changed_files.is_empty() {
-                    let mut report = super::cook_delivery::publish_accepted(
-                        &mut delivery,
-                        &promotion,
-                        "verified intentional no-change review accepted an existing candidate",
-                        Some(CookStatus::IntentionalNoChange),
-                        None,
-                    )?;
-                    report.value.intentional_no_change =
-                        Some(AgentTaskCookIntentionalNoChangeReport {
-                            declaration,
-                            review_form,
-                        });
-                    return Ok(report);
-                }
-                let mut report = stores.report(CookReportInput {
+    // Arms that end the Cook without delivery use the spine's state directly.
+    let mut delivery = CookDeliveryContext {
+        store,
+        lifecycle_store,
+        options: &options,
+        side_effects,
+        observer: durable_observer,
+        cook_id: &cook_id,
+        run_id: &run_id,
+        attempt,
+        attempts: &mut attempts,
+    };
+    let promotion = match super::cook_delivery::ensure_verified(&mut delivery, &record)? {
+        ControlFlow::Continue(promotion) => promotion,
+        ControlFlow::Break(report) => return Ok(ControlFlow::Break(report)),
+    };
+
+    // Keep post-gate feedback, failure recording and successor dispatch on
+    // the timeline even when an early return terminalizes the attempt.
+    let terminal_timing = match lifecycle_store.open_observation_initialized() {
+        Ok(store) => Some(store),
+        Err(error) => {
+            homeboy_core::log_status!("observe", "terminal timing persistence failed: {}", error);
+            None
+        }
+    };
+    let terminal_phase = terminal_timing
+        .as_ref()
+        .map(|store| store.phase_timer(&run_id).into_guard("terminal.decision"));
+    let review_form = if review_form_unavailable {
+        None
+    } else {
+        review_form_from_aggregate(&aggregate).ok().flatten()
+    };
+    let intentional_no_change = intentional_no_change_from_aggregate(&aggregate);
+    let previous_failure_set = delivery
+        .attempts
+        .last()
+        .and_then(|attempt| attempt.feedback.as_ref())
+        .and_then(|feedback| feedback.follow_up_request.as_ref())
+        .and_then(|request| request.inputs.pointer("/cook_loop/failure_set"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let feedback_promotion = promotion.clone();
+    let loop_options = AgentTaskCookLoopOptions {
+        source_request: source_request.clone(),
+        promotion_report: feedback_promotion,
+        attempt,
+        max_attempts: attempt_limit,
+        source_run_id: Some(run_id.clone()),
+        current_diff: gate_feedback_current_diff(&promotion),
+        // The form is publication evidence. A no-finalize Cook preserves
+        // the verified patch for review without entering finalization.
+        review_form: review_form.clone(),
+        metadata: serde_json::json!({
+            "previous_failure_set": previous_failure_set,
+            "intentional_no_change": intentional_no_change,
+            "pending_operator_feedback": crate::agent_task_feedback::has_pending(lifecycle_store, &cook_id),
+        }),
+    };
+    let mut feedback = evaluate_cook_loop(loop_options.clone());
+    // Self-review runs once the gates pass and before publication (#19588).
+    // A blocking review is gate feedback for the next attempt; with the
+    // budget spent, the candidate publishes as a draft carrying it.
+    if feedback.status == AgentTaskCookLoopStatus::GreenCompleted
+        && !options.finalization.no_finalize
+        && !promotion.changed_files.is_empty()
+    {
+        if let Some(review) = super::cook_self_review::review_green_candidate(
+            &options,
+            lifecycle_store,
+            &run_id,
+            &promotion,
+        )? {
+            if review.blocks() {
+                crate::agent_task_cook_loop::request_post_gate_fix(
+                    &loop_options,
+                    &mut feedback,
+                    review.gate_failure(&run_id),
+                );
+            }
+        }
+    }
+    let feedback_status = feedback.status;
+    let follow_up_request = feedback.follow_up_request.clone();
+    // An attempt without a candidate keeps the agent's own reason for the
+    // Cook summary's attempt line (#18916).
+    if promotion.changed_files.is_empty() {
+        if let Some(reason) = review_form
+            .as_ref()
+            .and_then(|form| form.incomplete_reason())
+            .and_then(super::cook_summary::bounded_attempt_reason)
+        {
+            let _ = lifecycle_store.mutate_record(&run_id, |record| {
+                record.metadata[super::cook_summary::NO_CHANGE_REASON_KEY] =
+                    Value::String(reason.clone());
+                true
+            });
+        }
+    }
+    delivery.attempts.push(AgentTaskCookAttemptReport {
+        attempt,
+        run_id: run_id.clone(),
+        run_state: format!("{:?}", record.state()),
+        promotion: Some(promotion.clone()),
+        feedback: Some(feedback.clone()),
+    });
+
+    match feedback_status {
+        AgentTaskCookLoopStatus::IntentionalNoChange => {
+            let declaration = feedback
+                .intentional_no_change
+                .expect("intentional no-change feedback carries its declaration");
+            if !options.finalization.no_finalize && !promotion.changed_files.is_empty() {
+                let mut report = super::cook_delivery::publish_accepted(
+                    &mut delivery,
+                    &promotion,
+                    "verified intentional no-change review accepted an existing candidate",
+                    Some(CookStatus::IntentionalNoChange),
+                    None,
+                )?;
+                report.value.intentional_no_change = Some(AgentTaskCookIntentionalNoChangeReport {
+                    declaration,
+                    review_form,
+                });
+                return Ok(ControlFlow::Break(report));
+            }
+            let mut report = stores.report(CookReportInput {
                     cook_id,
                     status: CookStatus::IntentionalNoChange,
                     disposition: CookDisposition::Terminal,
@@ -2633,84 +3008,84 @@ pub(super) fn run_cook_spine(
                     exit_code: 0,
                     invocation_latest_run_id: Some(&run_id),
                 });
-                report.value.intentional_no_change = Some(AgentTaskCookIntentionalNoChangeReport {
-                    declaration,
-                    review_form,
-                });
-                return Ok(report);
+            report.value.intentional_no_change = Some(AgentTaskCookIntentionalNoChangeReport {
+                declaration,
+                review_form,
+            });
+            return Ok(ControlFlow::Break(report));
+        }
+        AgentTaskCookLoopStatus::GreenCompleted => {
+            let mut report =
+                super::cook_delivery::ensure_published(&mut delivery, promotion.clone())?;
+            if review_form_unavailable {
+                report.value.terminal_phase = Some("review_form".to_string());
+                report.value.stop_reason = Some(
+                    "review form unavailable; published the gated candidate as a draft".to_string(),
+                );
             }
-            AgentTaskCookLoopStatus::GreenCompleted => {
-                let mut report =
-                    super::cook_delivery::ensure_published(&mut delivery, promotion.clone())?;
-                if review_form_unavailable {
-                    report.value.terminal_phase = Some("review_form".to_string());
-                    report.value.stop_reason = Some(
-                        "review form unavailable; published the gated candidate as a draft"
-                            .to_string(),
-                    );
-                }
-                return Ok(report);
+            return Ok(ControlFlow::Break(report));
+        }
+        AgentTaskCookLoopStatus::BaselineRed => {
+            if promotion.finalization_eligible() {
+                return super::cook_delivery::ensure_published(&mut delivery, promotion)
+                    .map(ControlFlow::Break);
             }
-            AgentTaskCookLoopStatus::BaselineRed => {
-                if promotion.finalization_eligible() {
-                    return super::cook_delivery::ensure_published(&mut delivery, promotion);
-                }
-                let stop_reason = super::cook_recovery::baseline_red_refusal(&cook_id);
-                return Ok(stores.report(CookReportInput {
-                    cook_id,
-                    status: CookStatus::BaselineRed,
-                    disposition: CookDisposition::Terminal,
-                    attempts,
-                    finalization: None,
-                    stop_reason: Some(stop_reason),
-                    exit_code: 1,
-                    invocation_latest_run_id: Some(&run_id),
-                }));
+            let stop_reason = super::cook_recovery::baseline_red_refusal(&cook_id);
+            return Ok(ControlFlow::Break(stores.report(CookReportInput {
+                cook_id,
+                status: CookStatus::BaselineRed,
+                disposition: CookDisposition::Terminal,
+                attempts,
+                finalization: None,
+                stop_reason: Some(stop_reason),
+                exit_code: 1,
+                invocation_latest_run_id: Some(&run_id),
+            })));
+        }
+        AgentTaskCookLoopStatus::Gate(GateVerdict::NoChanges) => {
+            if attempt >= attempt_limit {
+                publish_latest_incomplete_draft(&options, lifecycle_store)?;
             }
-            AgentTaskCookLoopStatus::Gate(GateVerdict::NoChanges) => {
-                if attempt >= attempt_limit {
-                    publish_latest_incomplete_draft(&options, lifecycle_store)?;
-                }
-                return Ok(stores.report(CookReportInput {
-                    cook_id,
-                    status: CookStatus::Gate(GateVerdict::NoChanges),
-                    disposition: CookDisposition::Terminal,
-                    attempts,
-                    finalization: None,
-                    stop_reason: Some(no_change_stop_reason(
-                        &promotion,
-                        &aggregate,
-                        review_form.as_ref(),
-                        attempt,
-                        attempt_limit,
+            return Ok(ControlFlow::Break(stores.report(CookReportInput {
+                cook_id,
+                status: CookStatus::Gate(GateVerdict::NoChanges),
+                disposition: CookDisposition::Terminal,
+                attempts,
+                finalization: None,
+                stop_reason: Some(no_change_stop_reason(
+                    &promotion,
+                    &aggregate,
+                    review_form.as_ref(),
+                    attempt,
+                    attempt_limit,
+                )),
+                exit_code: 1,
+                invocation_latest_run_id: Some(&run_id),
+            })));
+        }
+        AgentTaskCookLoopStatus::AgentReportedIncomplete => {
+            let reason = review_form
+                .as_ref()
+                .and_then(|form| form.incomplete_reason())
+                .unwrap_or("no reason recorded")
+                .to_string();
+            lifecycle_store.record_cook_delivery_blocker(
+                &run_id,
+                super::cook_delivery::CookDeliveryBlocker {
+                    code: super::cook_delivery::CookDeliveryBlockerCode::ReviewFormIncomplete,
+                    message: format!(
+                        "The agent's review form declares the task incomplete: {reason}"
+                    ),
+                    paths: Vec::new(),
+                    next_action: Some(super::cook_recovery::incomplete_review_recovery_command(
+                        &run_id,
                     )),
-                    exit_code: 1,
-                    invocation_latest_run_id: Some(&run_id),
-                }));
-            }
-            AgentTaskCookLoopStatus::AgentReportedIncomplete => {
-                let reason = review_form
-                    .as_ref()
-                    .and_then(|form| form.incomplete_reason())
-                    .unwrap_or("no reason recorded")
-                    .to_string();
-                lifecycle_store.record_cook_delivery_blocker(
-                    &run_id,
-                    super::cook_delivery::CookDeliveryBlocker {
-                        code: super::cook_delivery::CookDeliveryBlockerCode::ReviewFormIncomplete,
-                        message: format!(
-                            "The agent's review form declares the task incomplete: {reason}"
-                        ),
-                        paths: Vec::new(),
-                        next_action: Some(
-                            super::cook_recovery::incomplete_review_recovery_command(&run_id),
-                        ),
-                        cause: None,
-                        evidence: "/cook_delivery/blocker".to_string(),
-                        output: None,
-                    },
-                )?;
-                return Ok(stores.report(CookReportInput {
+                    cause: None,
+                    evidence: "/cook_delivery/blocker".to_string(),
+                    output: None,
+                },
+            )?;
+            return Ok(ControlFlow::Break(stores.report(CookReportInput {
                     cook_id,
                     status: CookStatus::CandidateRecoverable,
                     disposition: CookDisposition::Terminal,
@@ -2721,13 +3096,14 @@ pub(super) fn run_cook_spine(
                     )),
                     exit_code: 1,
                     invocation_latest_run_id: Some(&run_id),
-                }));
+                })));
+        }
+        AgentTaskCookLoopStatus::Gate(GateVerdict::NoChangesGateFailed) => {
+            if attempt >= attempt_limit {
+                publish_latest_incomplete_draft(&options, lifecycle_store)?;
             }
-            AgentTaskCookLoopStatus::Gate(GateVerdict::NoChangesGateFailed) => {
-                if attempt >= attempt_limit {
-                    publish_latest_incomplete_draft(&options, lifecycle_store)?;
-                }
-                return Ok(stores.report(CookReportInput {
+            return Ok(ControlFlow::Break(
+                stores.report(CookReportInput {
                     cook_id,
                     status: CookStatus::Gate(GateVerdict::NoChangesGateFailed),
                     disposition: CookDisposition::Terminal,
@@ -2740,59 +3116,60 @@ pub(super) fn run_cook_spine(
                     ),
                     exit_code: 1,
                     invocation_latest_run_id: Some(&run_id),
-                }));
-            }
-            // #14731: a gate that could not execute under the resolved
-            // placement is control-plane evidence, not a candidate verdict.
-            // The candidate patch is already durably promoted; this is
-            // deliberately not `policy_failure` and does not run
-            // differential-baseline comparison (no failure exists to
-            // compare). Retry re-verifies from the existing candidate rather
-            // than spending another provider execution.
-            // A gate that ran but failed for environment reasons names that
-            // gate and the recovery commands instead.
-            AgentTaskCookLoopStatus::Gate(GateVerdict::GateEnvironmentUnavailable) => {
-                let environment_failure = feedback.failed_gates.iter().find(|gate| {
-                    gate.classification
-                        == crate::agent_task_gate::AgentTaskGateFailureClassification::Environment
-                });
-                let stop_reason = match environment_failure {
+                }),
+            ));
+        }
+        // #14731: a gate that could not execute under the resolved
+        // placement is control-plane evidence, not a candidate verdict.
+        // The candidate patch is already durably promoted; this is
+        // deliberately not `policy_failure` and does not run
+        // differential-baseline comparison (no failure exists to
+        // compare). Retry re-verifies from the existing candidate rather
+        // than spending another provider execution.
+        // A gate that ran but failed for environment reasons names that
+        // gate and the recovery commands instead.
+        AgentTaskCookLoopStatus::Gate(GateVerdict::GateEnvironmentUnavailable) => {
+            let environment_failure = feedback.failed_gates.iter().find(|gate| {
+                gate.classification
+                    == crate::agent_task_gate::AgentTaskGateFailureClassification::Environment
+            });
+            let stop_reason = match environment_failure {
                     Some(failure) => format!(
                         "stop: environment; gate `{}`: {}. Candidate preserved. After fixing the environment run `homeboy agent-task recover {cook_id}` to re-gate, or `homeboy agent-task recover {cook_id} --candidate-ref HEAD` from the local candidate worktree.",
                         failure.gate_id, failure.summary
                     ),
                     None => gate_environment_unavailable_stop_reason(&promotion, &cook_id),
                 };
-                return Ok(stores.report(CookReportInput {
-                    cook_id,
-                    status: CookStatus::Gate(GateVerdict::GateEnvironmentUnavailable),
-                    disposition: CookDisposition::Terminal,
-                    attempts,
-                    finalization: None,
-                    stop_reason: Some(stop_reason),
-                    exit_code: 1,
-                    invocation_latest_run_id: Some(&run_id),
-                }));
-            }
-            // #18554: a supervision stop is infrastructure, not a candidate
-            // verdict. The gate was already re-gated once on this candidate;
-            // stop as unavailable verification with a
-            // concrete re-gate step rather than `gate_failed`.
-            AgentTaskCookLoopStatus::GateBudgetExceeded => {
-                let stop_reason = gate_budget_exceeded_stop_reason(&promotion, &cook_id);
-                return Ok(stores.report(CookReportInput {
-                    cook_id,
-                    status: CookStatus::Gate(GateVerdict::GateEnvironmentUnavailable),
-                    disposition: CookDisposition::Terminal,
-                    attempts,
-                    finalization: None,
-                    stop_reason: Some(stop_reason),
-                    exit_code: 1,
-                    invocation_latest_run_id: Some(&run_id),
-                }));
-            }
-            AgentTaskCookLoopStatus::GateDeclarationInvalid => {
-                return Ok(stores.report(CookReportInput {
+            return Ok(ControlFlow::Break(stores.report(CookReportInput {
+                cook_id,
+                status: CookStatus::Gate(GateVerdict::GateEnvironmentUnavailable),
+                disposition: CookDisposition::Terminal,
+                attempts,
+                finalization: None,
+                stop_reason: Some(stop_reason),
+                exit_code: 1,
+                invocation_latest_run_id: Some(&run_id),
+            })));
+        }
+        // #18554: a supervision stop is infrastructure, not a candidate
+        // verdict. The gate was already re-gated once on this candidate;
+        // stop as unavailable verification with a
+        // concrete re-gate step rather than `gate_failed`.
+        AgentTaskCookLoopStatus::GateBudgetExceeded => {
+            let stop_reason = gate_budget_exceeded_stop_reason(&promotion, &cook_id);
+            return Ok(ControlFlow::Break(stores.report(CookReportInput {
+                cook_id,
+                status: CookStatus::Gate(GateVerdict::GateEnvironmentUnavailable),
+                disposition: CookDisposition::Terminal,
+                attempts,
+                finalization: None,
+                stop_reason: Some(stop_reason),
+                exit_code: 1,
+                invocation_latest_run_id: Some(&run_id),
+            })));
+        }
+        AgentTaskCookLoopStatus::GateDeclarationInvalid => {
+            return Ok(ControlFlow::Break(stores.report(CookReportInput {
                     cook_id,
                     status: CookStatus::GateDeclarationInvalid,
                     disposition: CookDisposition::Terminal,
@@ -2804,85 +3181,86 @@ pub(super) fn run_cook_spine(
                     ),
                     exit_code: 1,
                     invocation_latest_run_id: Some(&run_id),
-                }));
-            }
-            AgentTaskCookLoopStatus::RetryRequested => {
-                let Some(follow_up_request) = follow_up_request else {
-                    return Ok(stores.report(CookReportInput {
+                })));
+        }
+        AgentTaskCookLoopStatus::RetryRequested => {
+            let Some(follow_up_request) = follow_up_request else {
+                return Ok(ControlFlow::Break(stores.report(CookReportInput {
+                    cook_id,
+                    status: CookStatus::PolicyFailure,
+                    disposition: CookDisposition::Terminal,
+                    attempts,
+                    finalization: None,
+                    stop_reason: Some(
+                        "cook feedback requested retry without a follow-up request".to_string(),
+                    ),
+                    exit_code: 1,
+                    invocation_latest_run_id: Some(&run_id),
+                })));
+            };
+            let budget_limit = budget_limit
+                .as_ref()
+                .expect("budget is initialized from the loaded attempt plan");
+            // The decision is made. A local follow-up runs the next attempt
+            // inside this call, and that time belongs to the next attempt.
+            drop(terminal_phase);
+            match dispatch_cook_follow_up(
+                (store, lifecycle_store),
+                &options,
+                executor.clone(),
+                &cook_id,
+                attempt,
+                &run_id,
+                &plan,
+                &aggregate,
+                &promotion,
+                follow_up_request,
+                false,
+                CookFollowUpBudgetScope::Cook,
+                budget_limit,
+                budget_used,
+                &mut remediation_category_usage,
+            )? {
+                CookFollowUpDispatch::Dispatched {
+                    run_id: next_run_id,
+                } => {
+                    run_id = next_run_id;
+                    attempt = attempt.saturating_add(1);
+                }
+                CookFollowUpDispatch::BudgetExhausted { reason } => {
+                    return Ok(ControlFlow::Break(stores.report(CookReportInput {
+                        cook_id,
+                        status: CookStatus::ExecutionBudgetExhausted,
+                        disposition: CookDisposition::Terminal,
+                        attempts,
+                        finalization: None,
+                        stop_reason: Some(exhausted_budget_guidance(
+                            attempt_limit,
+                            budget_limit,
+                            &reason,
+                        )),
+                        exit_code: 1,
+                        invocation_latest_run_id: Some(&run_id),
+                    })));
+                }
+                CookFollowUpDispatch::PolicyFailure { reason } => {
+                    return Ok(ControlFlow::Break(stores.report(CookReportInput {
                         cook_id,
                         status: CookStatus::PolicyFailure,
                         disposition: CookDisposition::Terminal,
                         attempts,
                         finalization: None,
-                        stop_reason: Some(
-                            "cook feedback requested retry without a follow-up request".to_string(),
-                        ),
+                        stop_reason: Some(reason),
                         exit_code: 1,
                         invocation_latest_run_id: Some(&run_id),
-                    }));
-                };
-                let budget_limit = budget_limit
-                    .as_ref()
-                    .expect("budget is initialized from the loaded attempt plan");
-                // The decision is made. A local follow-up runs the next attempt
-                // inside this call, and that time belongs to the next attempt.
-                drop(terminal_phase);
-                match dispatch_cook_follow_up(
-                    (store, lifecycle_store),
-                    &options,
-                    executor.clone(),
-                    &cook_id,
-                    attempt,
-                    &run_id,
-                    &plan,
-                    &aggregate,
-                    &promotion,
-                    follow_up_request,
-                    false,
-                    CookFollowUpBudgetScope::Cook,
-                    budget_limit,
-                    budget_used,
-                    &mut remediation_category_usage,
-                )? {
-                    CookFollowUpDispatch::Dispatched {
-                        run_id: next_run_id,
-                    } => {
-                        run_id = next_run_id;
-                        attempt = attempt.saturating_add(1);
-                    }
-                    CookFollowUpDispatch::BudgetExhausted { reason } => {
-                        return Ok(stores.report(CookReportInput {
-                            cook_id,
-                            status: CookStatus::ExecutionBudgetExhausted,
-                            disposition: CookDisposition::Terminal,
-                            attempts,
-                            finalization: None,
-                            stop_reason: Some(exhausted_budget_guidance(
-                                attempt_limit,
-                                budget_limit,
-                                &reason,
-                            )),
-                            exit_code: 1,
-                            invocation_latest_run_id: Some(&run_id),
-                        }));
-                    }
-                    CookFollowUpDispatch::PolicyFailure { reason } => {
-                        return Ok(stores.report(CookReportInput {
-                            cook_id,
-                            status: CookStatus::PolicyFailure,
-                            disposition: CookDisposition::Terminal,
-                            attempts,
-                            finalization: None,
-                            stop_reason: Some(reason),
-                            exit_code: 1,
-                            invocation_latest_run_id: Some(&run_id),
-                        }));
-                    }
+                    })));
                 }
             }
-            AgentTaskCookLoopStatus::RetriesExhausted => {
-                publish_latest_incomplete_draft(&options, lifecycle_store)?;
-                return Ok(stores.report(CookReportInput {
+        }
+        AgentTaskCookLoopStatus::RetriesExhausted => {
+            publish_latest_incomplete_draft(&options, lifecycle_store)?;
+            return Ok(ControlFlow::Break(
+                stores.report(CookReportInput {
                     cook_id,
                     status: CookStatus::RetriesExhausted,
                     disposition: CookDisposition::Terminal,
@@ -2894,35 +3272,33 @@ pub(super) fn run_cook_spine(
                     ),
                     exit_code: 1,
                     invocation_latest_run_id: Some(&run_id),
-                }));
-            }
-            // The cook loop reports a red patched candidate as a retry
-            // decision; a bare gate-failed verdict is terminal.
-            AgentTaskCookLoopStatus::Gate(GateVerdict::GateFailed) => {
-                return Ok(stores.report(CookReportInput {
-                    cook_id,
-                    status: CookStatus::Gate(GateVerdict::GateFailed),
-                    disposition: CookDisposition::Terminal,
-                    attempts,
-                    finalization: None,
-                    stop_reason: Some("deterministic gates rejected the candidate".to_string()),
-                    exit_code: 1,
-                    invocation_latest_run_id: Some(&run_id),
-                }));
-            }
+                }),
+            ));
+        }
+        // The cook loop reports a red patched candidate as a retry
+        // decision; a bare gate-failed verdict is terminal.
+        AgentTaskCookLoopStatus::Gate(GateVerdict::GateFailed) => {
+            return Ok(ControlFlow::Break(stores.report(CookReportInput {
+                cook_id,
+                status: CookStatus::Gate(GateVerdict::GateFailed),
+                disposition: CookDisposition::Terminal,
+                attempts,
+                finalization: None,
+                stop_reason: Some("deterministic gates rejected the candidate".to_string()),
+                exit_code: 1,
+                invocation_latest_run_id: Some(&run_id),
+            })));
         }
     }
-
-    publish_latest_incomplete_draft(&options, lifecycle_store)?;
-    Ok(stores.report(CookReportInput {
-        cook_id,
-        status: CookStatus::RetriesExhausted,
-        disposition: CookDisposition::Terminal,
+    Ok(ControlFlow::Continue(CookAttemptCursor {
+        run_id,
+        attempt,
         attempts,
-        finalization: None,
-        stop_reason: Some("cook attempt budget exhausted".to_string()),
-        exit_code: 1,
-        invocation_latest_run_id: Some(&run_id),
+        next_plan,
+        budget_limit,
+        observed_budget_used,
+        remediation_category_usage,
+        transient_failures,
     }))
 }
 

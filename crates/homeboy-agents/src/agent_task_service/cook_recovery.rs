@@ -19,6 +19,7 @@ use homeboy_core::cook_status::{CookStatus, GateVerdict};
 use homeboy_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::ops::ControlFlow;
 
 use crate::agent_task_lifecycle;
 
@@ -1725,6 +1726,108 @@ fn recover_cook_once(
     request: CookRecoveryRequest,
     performer: &dyn CookRecoveryPerformer,
 ) -> Result<(CookRecoveryReport, i32)> {
+    // Planning runs in its own stack frame, so its temporaries are not held
+    // under the performed step, which can dispatch a whole Cook attempt.
+    let PlannedRecoveryStep {
+        report,
+        regate_inputs,
+        replace_gates,
+        publish,
+        explicit_inputs,
+    } = match plan_recovery_step(id, request, performer)? {
+        ControlFlow::Break(outcome) => return Ok(outcome),
+        ControlFlow::Continue(planned) => *planned,
+    };
+    let run_id = report.run_id.clone();
+    let run_id = run_id.as_str();
+    let before = (
+        report.run_id.clone(),
+        report.status.clone(),
+        report.step.clone(),
+    );
+    let result = (|| {
+        Ok(match &report.step {
+            CookRecoveryStep::Regate => performer.regate(run_id, &regate_inputs)?,
+            CookRecoveryStep::Retry | CookRecoveryStep::ForkReplacement => {
+                // A fresh provider attempt never starts from a pre-patched
+                // destination (#16292).
+                let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
+                let recipe = super::load_recipe(&report.cook_id)?;
+                let record = agent_task_lifecycle::exact_record_bounded_in_store(&store, run_id)?;
+                let published_feedback = report.step == CookRecoveryStep::Retry
+                    && crate::agent_task_feedback::has_pending(&store, &report.cook_id)
+                    && latest_published_attempt(&store, &recipe)?.is_some();
+                if !published_feedback && published_pull_request(&record).is_none() {
+                    super::cook_attempt_workspace::prepare_fresh_attempt_workspace_for_cook(
+                        &recipe, run_id,
+                    )?;
+                }
+                performer.retry(run_id)?
+            }
+            CookRecoveryStep::Reconcile => performer.reconcile(run_id)?,
+            CookRecoveryStep::Adopt { candidate_ref } => performer.adopt(run_id, candidate_ref)?,
+            CookRecoveryStep::Relaunch => relaunch_unmaterialized_cook(&report.cook_id)?,
+            CookRecoveryStep::ReplaceGates => {
+                let Some(replace_gates) = replace_gates else {
+                    return Err(replace_gates_inputs_required(run_id));
+                };
+                let (mut result, exit_code) = performer.replace_gates(run_id, replace_gates)?;
+                // Authorized proof that makes the candidate publishable completes
+                // the Cook here, as `regate` does, instead of handing the operator
+                // a second `recover` for the publish it already authorized (#17691).
+                // The planner's own verdict decides, so this never publishes
+                // what a fresh `recover` would not.
+                if exit_code == 0 && plan_cook_recovery(id)?.step == CookRecoveryStep::Publish {
+                    let (mut published, exit_code) = performer.publish(run_id, &publish, false)?;
+                    if let Some(object) = published.as_object_mut() {
+                        object.insert("replacement_gates".to_string(), result);
+                    }
+                    return Ok((published, exit_code));
+                }
+                if let Some(object) = result.as_object_mut() {
+                    object.insert(
+                    "handoff".to_string(),
+                    serde_json::json!({
+                        "next_command": super::cook_recover_command(None, run_id),
+                        "status_command": super::cook_recovery_command(run_id, &["status", run_id]),
+                    }),
+                );
+                }
+                (result, exit_code)
+            }
+            CookRecoveryStep::Publish => performer.publish(run_id, &publish, false)?,
+            CookRecoveryStep::Blocked { .. } | CookRecoveryStep::None { .. } => {
+                unreachable!("no-step handled before performing")
+            }
+            CookRecoveryStep::Continue | CookRecoveryStep::Rearm => {
+                unreachable!("continuation steps are admitted before performing")
+            }
+        })
+    })();
+    let (report, exit_code) = finish_performed_step(report, result);
+    if !explicit_inputs {
+        record_recovery_progress(id, before, &report);
+    }
+    Ok((report, exit_code))
+}
+
+/// A recovery step planned and admitted for performing, with the operator
+/// inputs it performs with.
+struct PlannedRecoveryStep {
+    report: CookRecoveryReport,
+    regate_inputs: CookRegateInputs,
+    replace_gates: Option<CookReplaceGatesRequest>,
+    publish: CookPublishRequest,
+    explicit_inputs: bool,
+}
+
+/// Plans a Cook's recovery step and validates its operator inputs. `Break`
+/// carries a report that needs no performed step.
+fn plan_recovery_step(
+    id: &str,
+    request: CookRecoveryRequest,
+    performer: &dyn CookRecoveryPerformer,
+) -> Result<ControlFlow<(CookRecoveryReport, i32), Box<PlannedRecoveryStep>>> {
     let CookRecoveryRequest {
         preflight,
         regate,
@@ -1792,7 +1895,7 @@ fn recover_cook_once(
                 status.as_str(),
                 "ci_gate_failed" | "ci_infrastructure" | "pr_closed"
             ));
-            return Ok((
+            return Ok(ControlFlow::Break((
                 CookRecoveryReport {
                     schema: COOK_RECOVERY_SCHEMA,
                     cook_id: ci["cook_id"].as_str().unwrap_or(id).to_owned(),
@@ -1809,7 +1912,7 @@ fn recover_cook_once(
                     failure: None,
                 },
                 exit,
-            ));
+            )));
         }
     }
     let mut plan = plan_cook_recovery(id)?;
@@ -1947,7 +2050,7 @@ fn recover_cook_once(
         .as_ref()
         .and_then(|record| super::live_cook_continuation(record).map(|owner| (record, owner)))
     {
-        return Ok((
+        return Ok(ControlFlow::Break((
             CookRecoveryReport {
                 schema: COOK_RECOVERY_SCHEMA,
                 cook_id: plan.cook_id.clone(),
@@ -1969,7 +2072,7 @@ fn recover_cook_once(
                 failure: None,
             },
             0,
-        ));
+        )));
     }
     // Executing corrected commands on the authenticated candidate is not an
     // import of external proof. Keep recipe corrections for pre-provider runs,
@@ -2079,7 +2182,7 @@ fn recover_cook_once(
             let mut report = report;
             report.status = admission["status"].as_str().unwrap_or("admitted").into();
             report.admission = Some(admission);
-            return Ok((report, 0));
+            return Ok(ControlFlow::Break((report, 0)));
         }
         if continuation {
             return Err(Error::internal_unexpected(
@@ -2090,7 +2193,7 @@ fn recover_cook_once(
     if preflight {
         if report.step == CookRecoveryStep::Publish {
             let result = performer.publish(run_id, &publish, true);
-            return Ok(finish_performed_step(report, result));
+            return Ok(ControlFlow::Break(finish_performed_step(report, result)));
         }
         if report.step == CookRecoveryStep::ReplaceGates {
             // Replacement gates execute operator shell programs; preflight
@@ -2098,7 +2201,7 @@ fn recover_cook_once(
             if replace_gates.is_some() {
                 super::ensure_replacement_gate_candidate(run_id)?;
             }
-            return Ok((report, 0));
+            return Ok(ControlFlow::Break((report, 0)));
         }
         let continuation = match &report.step {
             CookRecoveryStep::Continue => Some(false),
@@ -2109,83 +2212,21 @@ fn recover_cook_once(
         // continuation materializes it, which the plan already states.
         let continuation = continuation.filter(|_| report.status != RECIPE_ONLY_STATUS);
         let Some(rearm) = continuation else {
-            return Ok((report, 0));
+            return Ok(ControlFlow::Break((report, 0)));
         };
         let result = performer.preflight_continue_cook(run_id, rearm);
-        return Ok(finish_performed_step(report, result));
+        return Ok(ControlFlow::Break(finish_performed_step(report, result)));
     }
     if report.step.is_none() {
-        return Ok(finish_without_step(report));
+        return Ok(ControlFlow::Break(finish_without_step(report)));
     }
-    let before = (
-        report.run_id.clone(),
-        report.status.clone(),
-        report.step.clone(),
-    );
-    let result = (|| {
-        Ok(match &report.step {
-            CookRecoveryStep::Regate => performer.regate(run_id, &regate_inputs)?,
-            CookRecoveryStep::Retry | CookRecoveryStep::ForkReplacement => {
-                // A fresh provider attempt never starts from a pre-patched
-                // destination (#16292).
-                let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
-                let recipe = super::load_recipe(&report.cook_id)?;
-                let record = agent_task_lifecycle::exact_record_bounded_in_store(&store, run_id)?;
-                let published_feedback = report.step == CookRecoveryStep::Retry
-                    && crate::agent_task_feedback::has_pending(&store, &report.cook_id)
-                    && latest_published_attempt(&store, &recipe)?.is_some();
-                if !published_feedback && published_pull_request(&record).is_none() {
-                    super::cook_attempt_workspace::prepare_fresh_attempt_workspace_for_cook(
-                        &recipe, run_id,
-                    )?;
-                }
-                performer.retry(run_id)?
-            }
-            CookRecoveryStep::Reconcile => performer.reconcile(run_id)?,
-            CookRecoveryStep::Adopt { candidate_ref } => performer.adopt(run_id, candidate_ref)?,
-            CookRecoveryStep::Relaunch => relaunch_unmaterialized_cook(&report.cook_id)?,
-            CookRecoveryStep::ReplaceGates => {
-                let Some(replace_gates) = replace_gates else {
-                    return Err(replace_gates_inputs_required(run_id));
-                };
-                let (mut result, exit_code) = performer.replace_gates(run_id, replace_gates)?;
-                // Authorized proof that makes the candidate publishable completes
-                // the Cook here, as `regate` does, instead of handing the operator
-                // a second `recover` for the publish it already authorized (#17691).
-                // The planner's own verdict decides, so this never publishes
-                // what a fresh `recover` would not.
-                if exit_code == 0 && plan_cook_recovery(id)?.step == CookRecoveryStep::Publish {
-                    let (mut published, exit_code) = performer.publish(run_id, &publish, false)?;
-                    if let Some(object) = published.as_object_mut() {
-                        object.insert("replacement_gates".to_string(), result);
-                    }
-                    return Ok((published, exit_code));
-                }
-                if let Some(object) = result.as_object_mut() {
-                    object.insert(
-                    "handoff".to_string(),
-                    serde_json::json!({
-                        "next_command": super::cook_recover_command(None, run_id),
-                        "status_command": super::cook_recovery_command(run_id, &["status", run_id]),
-                    }),
-                );
-                }
-                (result, exit_code)
-            }
-            CookRecoveryStep::Publish => performer.publish(run_id, &publish, false)?,
-            CookRecoveryStep::Blocked { .. } | CookRecoveryStep::None { .. } => {
-                unreachable!("no-step handled before performing")
-            }
-            CookRecoveryStep::Continue | CookRecoveryStep::Rearm => {
-                unreachable!("continuation steps are admitted before performing")
-            }
-        })
-    })();
-    let (report, exit_code) = finish_performed_step(report, result);
-    if !explicit_inputs {
-        record_recovery_progress(id, before, &report);
-    }
-    Ok((report, exit_code))
+    Ok(ControlFlow::Continue(Box::new(PlannedRecoveryStep {
+        report,
+        regate_inputs,
+        replace_gates,
+        publish,
+        explicit_inputs,
+    })))
 }
 
 fn finish_performed_step(

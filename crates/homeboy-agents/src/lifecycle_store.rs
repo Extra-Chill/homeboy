@@ -1,5 +1,6 @@
 use homeboy_lifecycle_contract::RunExecutionState;
 use std::fs;
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -2070,14 +2071,29 @@ fn execution_step_process(intent_id: &str) -> Result<ExecutionStepProcess> {
 /// in the same statement as the row replacement. A [`RecordWriteFence::Revision`]
 /// makes it a compare-and-swap, and a typed transition additionally appends a
 /// `run.transitioned` event in the same transaction (#15718).
-pub(super) fn write_record_guarded(
+/// A record write validated and projected against the stored row, ready to
+/// commit.
+struct PreparedRecordWrite {
+    store: ObservationStore,
+    record: AgentTaskRunRecord,
+    projected: RunRecord,
+    events: Vec<homeboy_core::observation::PreparedControlPlaneEventAppend>,
+    execution_intent: Option<homeboy_core::observation::WorkIntent>,
+    stored_state: Option<RunExecutionState>,
+    stored_revision: u64,
+    increment: bool,
+}
+
+/// Validates a record write against the stored row and projects the row,
+/// events, and intents it commits. A stale fence breaks with the conflict.
+fn prepare_record_write(
     lifecycle_store: &AgentTaskLifecycleStore,
     record: &AgentTaskRunRecord,
     aggregate: Option<AgentTaskAggregate>,
     preserve_terminal: bool,
     emit_events: bool,
-    fence: RecordWriteFence<'_>,
-) -> Result<GuardedRecordWrite> {
+    guard: Option<&RecordWriteGuard>,
+) -> Result<ControlFlow<GuardedRecordWrite, PreparedRecordWrite>> {
     // Keep the first writer's identity on the run itself: daemon job receipts
     // may be pruned long before someone inspects the cancellation.
     let mut record = record.clone();
@@ -2090,7 +2106,6 @@ pub(super) fn write_record_guarded(
         );
     }
     let record = &record;
-    let guard = fence.guard();
     super::cancellation::validate_cancellation_invariant(record)?;
     #[cfg(any(test, feature = "test-support"))]
     if FAIL_NEXT_RECORD_WRITE.replace(false) {
@@ -2116,10 +2131,10 @@ pub(super) fn write_record_guarded(
         .and_then(|state| serde_json::from_value::<RunExecutionState>(state).ok());
     if let Some(guard) = guard {
         if guard.expected_revision != stored_revision {
-            return Ok(GuardedRecordWrite::Conflict {
+            return Ok(ControlFlow::Break(GuardedRecordWrite::Conflict {
                 actual_revision: stored_revision,
                 actual_state: stored_state,
-            });
+            }));
         }
     }
     // The run state graph is enforced here, against the record the fenced
@@ -2314,6 +2329,49 @@ pub(super) fn write_record_guarded(
         metadata_json,
     };
     let record = normalize_decoded_record(&projected, record)?;
+    Ok(ControlFlow::Continue(PreparedRecordWrite {
+        store,
+        record,
+        projected,
+        events,
+        execution_intent,
+        stored_state,
+        stored_revision,
+        increment,
+    }))
+}
+
+pub(super) fn write_record_guarded(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    record: &AgentTaskRunRecord,
+    aggregate: Option<AgentTaskAggregate>,
+    preserve_terminal: bool,
+    emit_events: bool,
+    fence: RecordWriteFence<'_>,
+) -> Result<GuardedRecordWrite> {
+    let guard = fence.guard();
+    // Preparation runs in its own stack frame, so its temporaries are not
+    // held under the resource projection, which re-enters Cook state.
+    let PreparedRecordWrite {
+        store,
+        record,
+        projected,
+        events,
+        execution_intent,
+        stored_state,
+        stored_revision,
+        increment,
+    } = match prepare_record_write(
+        lifecycle_store,
+        record,
+        aggregate,
+        preserve_terminal,
+        emit_events,
+        guard,
+    )? {
+        ControlFlow::Break(conflict) => return Ok(conflict),
+        ControlFlow::Continue(prepared) => prepared,
+    };
     let resource_projection = agent_task_record_write_projection(lifecycle_store, &store, &record)?;
     let mission = crate::agent_task_lifecycle::canonical_mission(&record)?;
     let mut intents = work_intents_for_record(&record)?;

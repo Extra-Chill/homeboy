@@ -605,7 +605,7 @@ pub fn submit_plan_spec(spec: &str, run_id: Option<&str>) -> Result<AgentTaskRun
         true,
         "homeboy-submit",
     )?;
-    Ok(crate::agent_task_submission_service::queue_prepared_plan(
+    Ok(*crate::agent_task_submission_service::queue_prepared_plan(
         &request,
         crate::agent_task_submission_service::PreparedAgentTaskSubmission::new(plan),
     )?

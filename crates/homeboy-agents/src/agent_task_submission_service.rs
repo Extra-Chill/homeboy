@@ -23,12 +23,15 @@ use crate::agent_task_service::{
 use homeboy_core::{Error, Result};
 use serde_json::{json, Map, Value};
 use std::fs::OpenOptions;
+use std::ops::ControlFlow;
 
 const SUBMISSION_METADATA_KEY: &str = "control_plane_submission";
 const SUBMISSION_METADATA_SCHEMA: &str = "homeboy/control-plane-submission/v1";
 
 pub struct PreparedAgentTaskSubmission {
-    plan: AgentTaskPlan,
+    // Boxed: the plan is KiBs, and a prepared submission is moved through
+    // each builder step and frame of the provider dispatch path.
+    plan: Box<AgentTaskPlan>,
     lifecycle_store: Option<AgentTaskLifecycleStore>,
     harvest_context: Option<HarvestExecutionContext>,
     queued_plan_enrichment: bool,
@@ -38,7 +41,7 @@ pub struct PreparedAgentTaskSubmission {
 impl PreparedAgentTaskSubmission {
     pub fn new(plan: AgentTaskPlan) -> Self {
         Self {
-            plan,
+            plan: Box::new(plan),
             lifecycle_store: None,
             harvest_context: None,
             queued_plan_enrichment: false,
@@ -70,8 +73,10 @@ impl PreparedAgentTaskSubmission {
 #[derive(Debug)]
 pub struct AgentTaskSubmissionOutcome {
     pub acknowledgement: ControlPlaneSubmissionAcknowledgement,
-    pub submitted: AgentTaskRunRecord,
-    pub record: AgentTaskRunRecord,
+    // Boxed: each record is several KiB, and this outcome is returned by
+    // value through every frame of the provider dispatch path.
+    pub submitted: Box<AgentTaskRunRecord>,
+    pub record: Box<AgentTaskRunRecord>,
     pub aggregate: Option<AgentTaskAggregate>,
     pub exit_code: i32,
 }
@@ -155,58 +160,16 @@ pub(crate) fn execute_claimed_plan(
         .unwrap_or_else(AgentTaskLifecycleStore::from_environment)?;
     prepared.lifecycle_store = Some(lifecycle_store.clone());
     with_submission_lock(&lifecycle_store, run_id, || {
-        let existing = lifecycle_store.read_record(run_id)?;
-        let identity = submission_identity(&request, &prepared.plan, Some(&existing), false, true)?;
-        if let Some(outcome) =
-            terminal_reuse_outcome(&identity, &lifecycle_store, existing.clone())?
-        {
-            return Ok(outcome);
-        }
-        if existing.state() != RunExecutionState::Running {
-            return Err(Error::validation_invalid_argument(
-                "run",
-                format!(
-                    "claimed agent-task run '{}' must be running before execution",
-                    existing.run_id
-                ),
-                Some(existing.run_id),
-                None,
-            ));
-        }
-
-        let harvest_context = match prepared
-            .harvest_context
-            .take()
-            .map(Ok)
-            .unwrap_or_else(HarvestExecutionContext::from_current_process)
-        {
-            Ok(context) => context,
-            Err(error) => {
-                lifecycle_store.record_pre_execution_failure(
-                    run_id,
-                    &prepared.plan,
-                    "validate_harvest_transport",
-                    &error,
-                )?;
-                return Err(error);
-            }
-        };
-        if harvest_context.snapshot_signaled() {
-            bind_runner_snapshot_workspace_attestations(&mut prepared.plan)?;
-        }
-        lifecycle_store.write_controller_plan(run_id, &prepared.plan)?;
-        let binding = submission_metadata(&request, &prepared.plan, &identity)
-            .remove(SUBMISSION_METADATA_KEY)
-            .expect("submission binding");
-        lifecycle_store.mutate_record(run_id, |record| {
-            record.metadata[SUBMISSION_METADATA_KEY] = binding;
-            record.updated_at = Some(agent_task_lifecycle::now_timestamp());
-            true
-        })?;
-
+        // Admission runs in its own stack frame, so its temporaries are not
+        // held under the agent execution below.
+        let (identity, existing, harvest_context) =
+            match admit_claimed_plan(&request, &lifecycle_store, run_id, &mut prepared)? {
+                ControlFlow::Break(outcome) => return Ok(outcome),
+                ControlFlow::Continue(admitted) => admitted,
+            };
         let aggregate = run_with_scheduler(
             &lifecycle_store,
-            prepared.plan.clone(),
+            (*prepared.plan).clone(),
             run_id,
             executor,
             derived_cook_baseline,
@@ -223,6 +186,72 @@ pub(crate) fn execute_claimed_plan(
             ControlPlaneActionOutcome::Succeeded,
         )
     })
+}
+
+/// Validates a claimed run and binds its plan for execution. A terminal run
+/// breaks with its reused outcome.
+fn admit_claimed_plan(
+    request: &ControlPlaneSubmissionRequest,
+    lifecycle_store: &AgentTaskLifecycleStore,
+    run_id: &str,
+    prepared: &mut PreparedAgentTaskSubmission,
+) -> Result<
+    ControlFlow<
+        AgentTaskSubmissionOutcome,
+        (
+            SubmissionIdentity,
+            AgentTaskRunRecord,
+            HarvestExecutionContext,
+        ),
+    >,
+> {
+    let existing = lifecycle_store.read_record(run_id)?;
+    let identity = submission_identity(request, &prepared.plan, Some(&existing), false, true)?;
+    if let Some(outcome) = terminal_reuse_outcome(&identity, lifecycle_store, existing.clone())? {
+        return Ok(ControlFlow::Break(outcome));
+    }
+    if existing.state() != RunExecutionState::Running {
+        return Err(Error::validation_invalid_argument(
+            "run",
+            format!(
+                "claimed agent-task run '{}' must be running before execution",
+                existing.run_id
+            ),
+            Some(existing.run_id),
+            None,
+        ));
+    }
+
+    let harvest_context = match prepared
+        .harvest_context
+        .take()
+        .map(Ok)
+        .unwrap_or_else(HarvestExecutionContext::from_current_process)
+    {
+        Ok(context) => context,
+        Err(error) => {
+            lifecycle_store.record_pre_execution_failure(
+                run_id,
+                &prepared.plan,
+                "validate_harvest_transport",
+                &error,
+            )?;
+            return Err(error);
+        }
+    };
+    if harvest_context.snapshot_signaled() {
+        bind_runner_snapshot_workspace_attestations(&mut prepared.plan)?;
+    }
+    lifecycle_store.write_controller_plan(run_id, &prepared.plan)?;
+    let binding = submission_metadata(request, &prepared.plan, &identity)
+        .remove(SUBMISSION_METADATA_KEY)
+        .expect("submission binding");
+    lifecycle_store.mutate_record(run_id, |record| {
+        record.metadata[SUBMISSION_METADATA_KEY] = binding;
+        record.updated_at = Some(agent_task_lifecycle::now_timestamp());
+        true
+    })?;
+    Ok(ControlFlow::Continue((identity, existing, harvest_context)))
 }
 
 pub(crate) fn stage_prepared_plan(
@@ -290,7 +319,7 @@ pub(crate) fn execute_ephemeral_prepared_plan(
         Some(store) => scheduler.with_lifecycle_store(store),
         None => scheduler,
     };
-    Ok(scheduler.run_with_derived_cook_baseline(prepared.plan, derived_cook_baseline))
+    Ok(scheduler.run_with_derived_cook_baseline(*prepared.plan, derived_cook_baseline))
 }
 
 pub(crate) fn reject_prepared_plan(
@@ -468,7 +497,7 @@ fn submit_prepared_plan_locked(
     mark_running(lifecycle_store, &run_id)?;
     let aggregate = run_with_scheduler(
         lifecycle_store,
-        prepared.plan.clone(),
+        (*prepared.plan).clone(),
         &run_id,
         executor,
         derived_cook_baseline,
@@ -641,8 +670,8 @@ fn acknowledgement_outcome(
     };
     Ok(AgentTaskSubmissionOutcome {
         acknowledgement,
-        submitted,
-        record,
+        submitted: Box::new(submitted),
+        record: Box::new(record),
         aggregate,
         exit_code,
     })

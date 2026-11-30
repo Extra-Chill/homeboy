@@ -5042,8 +5042,22 @@ fn converge_resolved_run_in_store(
     resolved_run_id: &str,
     options: AgentTaskStatusOptions,
 ) -> Result<(AgentTaskRunRecord, AgentTaskRunnerProbePlan)> {
-    let recipe_store =
-        crate::agent_task_service::CookRecipeStore::for_lifecycle_store(lifecycle_store);
+    // Each phase runs in its own stack frame: convergence is reached from
+    // deep inside Cook execution, and the continuation write below re-enters
+    // the lifecycle store.
+    let (record, runner_probe) =
+        reconcile_resolved_run_state_in_store(lifecycle_store, resolved_run_id, options)?;
+    let record = signal_cook_continuation_in_store(lifecycle_store, record)?;
+    Ok((record, runner_probe))
+}
+
+/// Converges a resolved run's durable state with its owners, runner, and
+/// aggregate, and returns the runner probe it performed.
+fn reconcile_resolved_run_state_in_store(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    resolved_run_id: &str,
+    options: AgentTaskStatusOptions,
+) -> Result<(AgentTaskRunRecord, AgentTaskRunnerProbePlan)> {
     // A candidate adoption whose owner process died is interrupted. Decided
     // from a fresh read under the store lock, not from a caller copy.
     lifecycle_store.mutate_record(resolved_run_id, reconcile_candidate_adoption)?;
@@ -5166,6 +5180,16 @@ fn converge_resolved_run_in_store(
             }
         }
     }
+    Ok((record, runner_probe))
+}
+
+/// Writes the durable Cook continuation signal for a converged run.
+fn signal_cook_continuation_in_store(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    mut record: AgentTaskRunRecord,
+) -> Result<AgentTaskRunRecord> {
+    let recipe_store =
+        crate::agent_task_service::CookRecipeStore::for_lifecycle_store(lifecycle_store);
     // Convergence only writes the durable continuation signal. The separate
     // consumer owns execution and cannot inherit a local closure.
     let state = CookRunState::of(&record);
@@ -5230,7 +5254,7 @@ fn converge_resolved_run_in_store(
                                 }),
                             );
                             lifecycle_store.commit_record(&mut record)?;
-                            return Ok((record, runner_probe));
+                            return Ok(record);
                         }
                         let existing_scheduler_status = record
                             .metadata
@@ -5320,7 +5344,7 @@ fn converge_resolved_run_in_store(
             }
         }
     }
-    Ok((record, runner_probe))
+    Ok(record)
 }
 
 /// [`status`] against explicitly injected durable lifecycle roots.
