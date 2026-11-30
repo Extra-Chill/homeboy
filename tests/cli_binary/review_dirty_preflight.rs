@@ -164,9 +164,16 @@ cp "$HOMEBOY_COMPONENT_PATH/CHANGELOG.md" "$HOME/observed-changelog"
     assert_scoped_lint(Some(candidate.as_str()), "upstream release\n");
 
     git::run(root, &["switch", "candidate"]);
-    // Local --changed-since uses committed changes, not working-tree edits.
+    // Local --changed-since includes uncommitted working-tree edits.
     std::fs::write(root.join("CHANGELOG.md"), "manual edit\n").unwrap();
-    assert_scoped_lint(None, "manual edit\n");
+    let dirty_rejection = lint(None);
+    assert!(!dirty_rejection.status.success(), "{dirty_rejection:?}");
+    assert!(
+        String::from_utf8_lossy(&dirty_rejection.stdout)
+            .contains("Changeset modifies the changelog (CHANGELOG.md)"),
+        "{dirty_rejection:?}"
+    );
+    assert!(!manifest.exists(), "the guard must stop the lint runner");
 
     git::commit_all(root, "commit manual changelog edit");
     let candidate_with_changelog = git::head(root);

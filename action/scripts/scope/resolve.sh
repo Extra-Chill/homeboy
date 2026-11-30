@@ -101,7 +101,9 @@ if [ "${SCOPE_CONTEXT}" = "pr" ] || [ "${SCOPE_INPUT}" = "changed" ]; then
         # its ancestry. Fetch it without replacing the checkout lint will run on.
         if [ "${SCOPE_CONTEXT}" = "pr" ] && [ -n "${PR_HEAD_SHA:-}" ] &&
           ! git merge-base "${SCOPE_BASE_REF}" "${PR_HEAD_SHA}" >/dev/null 2>&1; then
-          git fetch --no-tags origin "${PR_HEAD_SHA}"
+          if ! git fetch --no-tags origin "${PR_HEAD_SHA}"; then
+            echo "::warning::Could not fetch PR head ${PR_HEAD_SHA:0:8} — keeping existing scope behaviour"
+          fi
         fi
       fi
     else
