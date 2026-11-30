@@ -4,6 +4,21 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.509.2] - 2026-11-30
+
+### Changed
+- #19566 (merged red, breaks status purity on main)
+
+### Fixed
+- allow declared local_workspace_dependencies in file: dependency preflight
+- agent-task status: report the real pre-provider wait (readiness probes, baseline gate admission/lock, Lab materialization) instead of 'queued' with null waiting_for
+- isolate Cook provider homes and retain timeout evidence
+- let exit-zero declared test plans prove repros and rank parsed counts over skip text
+- keep legacy subpath installs verifying and report package drift through Lab freshness
+- refuse a second Cook for a task URL with one in flight
+- announce published Cooks as completed instead of needs attention
+- keep a materialized Cook root live and settle it from its attempt
+
 ## [0.509.1] - 2026-11-29
 
 ### Changed
