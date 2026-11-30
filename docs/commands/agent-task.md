@@ -852,7 +852,7 @@ steps and admits that workflow on the local daemon:
   (`<prefix>/issue-<number>-<repo>`) and worktree, renders each child's prompt
   from `--prompt-template` (the issue URL when no template is given; its
   variables are `{issue_url}`, `{issue_ref}`, `{repo}`, `{branch}`, and
-  `{worktree}`, and any other `{name}` or `{{...}}` reference is rejected,
+  `{worktree}`; other `{name}` text stays as written, and a `{{...}}` reference is rejected,
   together with the compiled workflow plan, before placement preflight or any
   Lab handoff), and, when
   the children are placed on Lab, transfers the base commit to that runner

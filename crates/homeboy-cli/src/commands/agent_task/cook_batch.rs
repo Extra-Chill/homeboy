@@ -88,10 +88,15 @@ pub(crate) fn validate_static(args: &AgentTaskFanoutCookBatchArgs) -> Result<()>
     super::super::workflow::validate(&compile(&planned, Placement::Auto, None)?)
 }
 
-/// Reject a `--prompt-template` placeholder `batch-prepare` would not
-/// substitute, naming the variables it does.
+/// Reject a `{{...}}` reference in `--prompt-template`: the workflow engine
+/// would treat it as an unknown step reference. Single-brace text that is not
+/// a variable stays in the prompt as written.
 fn validate_prompt_template(template: &str) -> Result<()> {
-    let Some(unknown) = unknown_prompt_template_placeholder(template) else {
+    let Some(reference) = template.find("{{").and_then(|start| {
+        template[start..]
+            .find("}}")
+            .map(|end| &template[start..start + end + 2])
+    }) else {
         return Ok(());
     };
     let variables = PROMPT_TEMPLATE_VARIABLES
@@ -102,40 +107,13 @@ fn validate_prompt_template(template: &str) -> Result<()> {
     Err(Error::validation_invalid_argument(
         "prompt-template",
         format!(
-            "unknown prompt template variable `{unknown}`; --prompt-template substitutes {variables}"
+            "unknown prompt template variable `{reference}`; --prompt-template substitutes {variables}"
         ),
         Some(template.to_string()),
         Some(vec![format!(
             "Use single braces, for example `Fix {{issue_url}} on {{branch}}`. Valid variables: {variables}."
         )]),
     ))
-}
-
-/// The first `{{...}}` reference or unknown `{name}` placeholder in `template`.
-fn unknown_prompt_template_placeholder(template: &str) -> Option<String> {
-    let mut rest = template;
-    while let Some(start) = rest.find('{') {
-        let after = &rest[start + 1..];
-        if let Some(inner) = after.strip_prefix('{') {
-            if let Some(end) = inner.find("}}") {
-                return Some(format!("{{{{{}}}}}", &inner[..end]));
-            }
-        } else if let Some(end) = after.find('}') {
-            let name = &after[..end];
-            let placeholder = name
-                .chars()
-                .next()
-                .is_some_and(|first| first.is_ascii_alphabetic())
-                && name
-                    .chars()
-                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-'));
-            if placeholder && !PROMPT_TEMPLATE_VARIABLES.contains(&name) {
-                return Some(format!("{{{name}}}"));
-            }
-        }
-        rest = after;
-    }
-    None
 }
 
 /// Substitute each `PROMPT_TEMPLATE_VARIABLES` entry with its value.
@@ -1212,11 +1190,7 @@ mod tests {
             argv.extend(ISSUES);
             validate_static(&parse(&argv))
         };
-        for bad in [
-            "Fix {{issue.url}}",
-            "Fix {{item.issue_url}}",
-            "Fix {issue.url}",
-        ] {
+        for bad in ["Fix {{issue.url}}", "Fix {{item.issue_url}}"] {
             let error = batch(bad).unwrap_err().to_string();
             assert!(
                 error.contains("unknown prompt template variable"),
@@ -1226,7 +1200,7 @@ mod tests {
                 assert!(error.contains(&format!("{{{name}}}")), "{error}");
             }
         }
-        batch("Fix {issue_url} ({issue_ref}) in {repo} on {branch} at {worktree}; keep {} as is")
+        batch("Fix {issue_url} ({issue_ref}) in {repo} on {branch} at {worktree}; keep {} and `format!({name})` as is")
             .expect("known variables validate");
 
         let help = Cli::try_parse_from(["homeboy", "agent-task", "fanout", "cook-batch", "--help"])
