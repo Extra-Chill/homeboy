@@ -880,6 +880,55 @@ impl ClaimedCookContinuation {
     }
 }
 
+thread_local! {
+    /// Claims a continuation pass on this thread has lent to the Cook driver
+    /// it runs, innermost last. An entry is `None` once the driver took it.
+    static LENT_CONTINUATIONS: std::cell::RefCell<Vec<Option<ClaimedCookContinuation>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Returns a lent claim to its pass, including when the pass unwinds.
+struct LentContinuation;
+
+impl LentContinuation {
+    fn lend(claim: ClaimedCookContinuation) -> Self {
+        LENT_CONTINUATIONS.with(|lent| lent.borrow_mut().push(Some(claim)));
+        Self
+    }
+
+    /// The claim, unless the driver took it over.
+    fn take_back(self) -> Option<ClaimedCookContinuation> {
+        std::mem::forget(self);
+        LENT_CONTINUATIONS
+            .with(|lent| lent.borrow_mut().pop())
+            .flatten()
+    }
+}
+
+impl Drop for LentContinuation {
+    fn drop(&mut self) {
+        // Dropping the returned claim settles it as an abandoned pass.
+        drop(LENT_CONTINUATIONS.with(|lent| lent.borrow_mut().pop()));
+    }
+}
+
+/// Complete the continuation claim the pass driving `cook_id` on this thread
+/// holds, handing its ownership over to a follow-up the driver dispatches
+/// itself. The published attempt owes nothing more, and the claim would
+/// otherwise refuse the driver's own hand-back as a live foreign owner
+/// (#19651). A Cook driven outside a continuation pass holds no claim.
+pub(crate) fn hand_over_continuation_claim(cook_id: &str) -> Result<()> {
+    let claim = LENT_CONTINUATIONS.with(|lent| {
+        lent.borrow_mut().iter_mut().rev().find_map(|slot| {
+            slot.as_ref()
+                .is_some_and(|claim| claim.continuation.cook_id == cook_id)
+                .then(|| slot.take())
+                .flatten()
+        })
+    });
+    claim.map_or(Ok(()), ClaimedCookContinuation::complete)
+}
+
 impl Drop for ClaimedCookContinuation {
     fn drop(&mut self) {
         if self.active {
@@ -3282,7 +3331,12 @@ fn consume_claimed_with_dispatcher_policy(
             .is_some();
         super::CookOutcome::write(&mut record.metadata, None) || progress
     })?;
+    // The pass lends its claim to the driver it runs, which may hand it over.
+    let lent = LentContinuation::lend(claim);
     let execution = execute(&cook_id, &run_id);
+    let Some(claim) = lent.take_back() else {
+        return execution.map(|(code, _)| code);
+    };
     let current = lifecycle_store.read_record(&run_id)?;
     let decision = continuation_decision(&current, &execution);
     // Preserve the controller's structured cause for the supervising work job.

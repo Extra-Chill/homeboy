@@ -65,22 +65,25 @@ pub fn run_terminal_cook_continuation(
         })
     });
     let failure = match outcome {
-        Ok(0) => {
+        // A completed continuation completes the job, including one the pass
+        // handed over to a follow-up attempt it left in flight (#19651).
+        Ok(exit_code)
             if super::continuation_state_in_store(store, cook_id, run_id)?
-                != CookContinuationState::Completed
-            {
-                return Ok(WorkJobStep::Continue {
-                    checkpoint,
-                    progress,
-                    wait: Duration::from_secs(1),
-                });
-            }
+                == CookContinuationState::Completed =>
+        {
             return Ok(WorkJobStep::Complete(serde_json::json!({
                 "claimed": true,
                 "cook_id": cook_id,
                 "run_id": run_id,
-                "exit_code": 0,
+                "exit_code": exit_code,
             })));
+        }
+        Ok(0) => {
+            return Ok(WorkJobStep::Continue {
+                checkpoint,
+                progress,
+                wait: Duration::from_secs(1),
+            });
         }
         Ok(exit_code) => terminal_continuation_exit_error(exit_code, pass_failure),
         Err(error) => error,

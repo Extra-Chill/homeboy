@@ -420,9 +420,13 @@ pub(crate) fn settle_awaiting_ci(
     if receipt["status"] == CI_RETRYING_STATUS {
         let successor = match receipt["successor_run_id"].as_str() {
             Some(successor) => Ok(successor.to_owned()),
-            None => dispatch_retry(&report.cook_id).inspect(|successor| {
-                dispatched = Some(successor.clone());
-            }),
+            // The attempt's continuation is done once its PR is published;
+            // the follow-up attempt owns what comes next.
+            None => super::cook_recipe::hand_over_continuation_claim(&report.cook_id)
+                .and_then(|()| dispatch_retry(&report.cook_id))
+                .inspect(|successor| {
+                    dispatched = Some(successor.clone());
+                }),
         };
         match successor {
             Ok(successor) => {
