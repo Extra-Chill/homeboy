@@ -311,7 +311,9 @@ pub fn effective_validation_dependency_ids(
     validation_dependency_ids(source_path)
 }
 
-fn validation_dependency_ids_from_value(value: &serde_json::Value) -> Result<Vec<String>> {
+/// Parse one explicit `validation_dependencies` setting value: an array of
+/// nonempty dependency strings.
+pub fn validation_dependency_ids_from_value(value: &serde_json::Value) -> Result<Vec<String>> {
     let invalid = || {
         Error::validation_invalid_argument(
             "validation_dependencies",
