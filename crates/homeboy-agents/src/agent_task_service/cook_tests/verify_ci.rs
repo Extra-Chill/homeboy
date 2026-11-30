@@ -155,10 +155,7 @@ esac
                     &mut exit_code,
                     CookCiWait {
                         source: &checks,
-                        cadence: CookCiPollCadence {
-                            interval: Duration::from_secs(60),
-                            max_polls: 5,
-                        },
+                        cadence: CookCiPollCadence::DEFAULT,
                         sleep: &mut |_| sleeps += 1,
                         dispatch_retry: &dispatch_ci_retry_through_recovery,
                     },

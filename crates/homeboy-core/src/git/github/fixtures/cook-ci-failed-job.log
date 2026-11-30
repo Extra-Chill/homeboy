@@ -1,0 +1,710 @@
+2026-11-30T18:24:40.8904911Z Current runner version: '2.338.2'
+2026-11-30T18:24:40.8928425Z ##[group]Runner Image Provisioner
+2026-11-30T18:24:40.8929466Z Hosted Compute Agent
+2026-11-30T18:24:40.8930307Z Version: 20261111.635
+2026-11-30T18:24:40.8931149Z Commit: b8a594ea514ff44cadb5342986c68b1eac6e22ed
+2026-11-30T18:24:40.8932067Z Build Date: 2026-11-11T01:49:01Z
+2026-11-30T18:24:40.8933222Z Worker ID: {beb7cc0e-dada-4431-ac04-541ea2682fe7}
+2026-11-30T18:24:40.8934116Z Region: eastus2
+2026-11-30T18:24:40.8934843Z Cloud: Azure
+2026-11-30T18:24:40.8935574Z ##[endgroup]
+2026-11-30T18:24:40.8937270Z ##[group]Operating System
+2026-11-30T18:24:40.8938386Z Ubuntu
+2026-11-30T18:24:40.8939124Z 26.04.1
+2026-11-30T18:24:40.8939776Z LTS
+2026-11-30T18:24:40.8940554Z ##[endgroup]
+2026-11-30T18:24:40.8941454Z ##[group]Runner Image
+2026-11-30T18:24:40.8942206Z Image: ubuntu-26.04
+2026-11-30T18:24:40.8943047Z Version: 20261122.9.1
+2026-11-30T18:24:40.8944406Z Included Software: https://github.com/actions/runner-images/blob/ubuntu26/20261122.9/images/ubuntu/Ubuntu2604-Readme.md
+2026-11-30T18:24:40.8945986Z Image Release: https://github.com/actions/runner-images/releases/tag/ubuntu26%2F20261122.9
+2026-11-30T18:24:40.8947051Z ##[endgroup]
+2026-11-30T18:24:40.8948799Z ##[group]GITHUB_TOKEN Permissions
+2026-11-30T18:24:40.8950954Z Contents: write
+2026-11-30T18:24:40.8951748Z Issues: write
+2026-11-30T18:24:40.8952549Z Metadata: read
+2026-11-30T18:24:40.8953250Z PullRequests: write
+2026-11-30T18:24:40.8954002Z ##[endgroup]
+2026-11-30T18:24:40.8956105Z Secret source: Actions
+2026-11-30T18:24:40.8957246Z Cache mode: write
+2026-11-30T18:24:40.8958610Z Prepare workflow directory
+2026-11-30T18:36:24.3809139Z Homeboy phase heartbeat::command_execution running for 660s; run github://Extra-Chill/homeboy/actions/runs/46483088810#candidate.
+2026-11-30T18:37:24.4050274Z Homeboy phase heartbeat::command_execution running for 720s; run github://Extra-Chill/homeboy/actions/runs/46483088810#candidate.
+2026-11-30T18:38:24.4285240Z Homeboy phase heartbeat::command_execution running for 780s; run github://Extra-Chill/homeboy/actions/runs/46483088810#candidate.
+2026-11-30T18:39:24.4368851Z Homeboy phase heartbeat::command_execution running for 840s; run github://Extra-Chill/homeboy/actions/runs/46483088810#candidate.
+2026-11-30T18:40:24.4579166Z Homeboy phase heartbeat::command_execution running for 900s; run github://Extra-Chill/homeboy/actions/runs/46483088810#candidate.
+2026-11-30T18:41:24.4629772Z Homeboy phase heartbeat::command_execution running for 960s; run github://Extra-Chill/homeboy/actions/runs/46483088810#candidate.
+2026-11-30T18:42:24.4818134Z Homeboy phase heartbeat::command_execution running for 1020s; run github://Extra-Chill/homeboy/actions/runs/46483088810#candidate.
+2026-11-30T18:43:01.4884246Z ##[notice]homeboy review test --skip-lint is contained by subreaper-reparented pidfd containment.
+2026-11-30T18:43:01.7404125Z ##[error]command_execution failed after 1057s; owner: Homeboy command runner. Reproduce: gh run view 46483088810 --repo Extra-Chill/homeboy --log
+2026-11-30T18:43:01.7424443Z [review] phase=dependency_setup status=running component=homeboy deadline=1799919ms
+2026-11-30T18:43:01.7432263Z HOMEBOY_PROGRESS {"component":"homeboy","current":"homeboy","deadline_ms":1799919,"last_progress_ms_ago":null,"liveness":null,"phase":"dependency_setup","provider":null,"status":"running"}
+2026-11-30T18:43:01.7438980Z [review] phase=dependency_setup status=completed component=homeboy deadline=1799919ms
+2026-11-30T18:43:02.3851738Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::a_resource_guard_stop_before_the_aggregate_fails_the_attempt_without_transport_retry","exec_time":2.239662989}
+2026-11-30T18:43:02.3852142Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::adoption_attempt_selector_disambiguates_durable_policy_choices"}
+2026-11-30T18:43:02.3852508Z         PASS [   0.138s] ( 1644/11067) homeboy-agents agent_task_service::cook::tests::adoption_ambiguity_describes_policy_choices_without_sensitive_config
+2026-11-30T18:43:02.3852971Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::adoption_ambiguity_describes_policy_choices_without_sensitive_config","exec_time":0.138222609}
+2026-11-30T18:43:02.3853432Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::adoption_blocks_inherited_failure_when_candidate_package_artifact_differs_from_base"}
+2026-11-30T18:43:02.3853804Z         PASS [   2.378s] ( 1645/11067) homeboy-agents agent_task_service::cook::tests::a_second_cook_provisioning_a_destination_a_live_cook_claimed_follows_it
+2026-11-30T18:43:02.3854276Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::a_second_cook_provisioning_a_destination_a_live_cook_claimed_follows_it","exec_time":2.377953537}
+2026-11-30T18:43:02.3854734Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::adoption_by_cook_id_selects_the_latest_substantive_candidate_not_a_newer_empty_attempt"}
+2026-11-30T18:43:02.3855202Z         PASS [   0.539s] ( 1646/11067) homeboy-agents agent_task_service::cook::tests::adoption_attempt_selector_disambiguates_durable_policy_choices
+2026-11-30T18:43:02.3855655Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::adoption_attempt_selector_disambiguates_durable_policy_choices","exec_time":0.539185446}
+2026-11-30T18:43:02.3856021Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::adoption_compares_immutable_baseline_failures"}
+2026-11-30T18:43:02.3856500Z         PASS [   1.186s] ( 1647/11067) homeboy-agents agent_task_service::cook::tests::adoption_by_cook_id_selects_the_latest_substantive_candidate_not_a_newer_empty_attempt
+2026-11-30T18:43:02.3857013Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::adoption_by_cook_id_selects_the_latest_substantive_candidate_not_a_newer_empty_attempt","exec_time":1.186257173}
+2026-11-30T18:43:02.3857402Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::adoption_does_not_enter_a_baseline_component_symlink"}
+2026-11-30T18:43:02.3857729Z         PASS [   4.754s] ( 1648/11067) homeboy-agents agent_task_service::cook::tests::a_replacement_refused_before_its_gates_leaves_no_fence
+2026-11-30T18:43:02.3858258Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::a_replacement_refused_before_its_gates_leaves_no_fence","exec_time":4.754207749}
+2026-11-30T18:43:02.3858645Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::adoption_refuses_ids_without_an_unambiguous_owner"}
+2026-11-30T18:43:02.3858999Z         PASS [   4.182s] ( 1649/11067) homeboy-agents agent_task_service::cook::tests::admission_refused_lifecycle_retry_dispatches_through_its_cook
+2026-11-30T18:43:02.3859452Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::admission_refused_lifecycle_retry_dispatches_through_its_cook","exec_time":4.181783087}
+2026-11-30T18:43:02.3859861Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::adoption_rejects_component_workspace_escapes_before_execution"}
+2026-11-30T18:43:02.3860178Z         PASS [   0.158s] ( 1650/11067) homeboy-agents agent_task_service::cook::tests::adoption_refuses_ids_without_an_unambiguous_owner
+2026-11-30T18:43:02.3860592Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::adoption_refuses_ids_without_an_unambiguous_owner","exec_time":0.15772913}
+2026-11-30T18:43:02.3861029Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::adoption_replays_candidate_and_baseline_gates_from_the_repository_root"}
+2026-11-30T18:43:02.3861433Z         PASS [   3.854s] ( 1651/11067) homeboy-agents agent_task_service::cook::tests::adoption_blocks_inherited_failure_when_candidate_package_artifact_differs_from_base
+2026-11-30T18:43:02.3861933Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::adoption_blocks_inherited_failure_when_candidate_package_artifact_differs_from_base","exec_time":3.853989006}
+2026-11-30T18:43:02.3862274Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::adoption_resolves_durable_attempts"}
+2026-11-30T18:43:02.3862618Z         PASS [   1.812s] ( 1652/11067) homeboy-agents agent_task_service::cook::tests::adoption_rejects_component_workspace_escapes_before_execution
+2026-11-30T18:43:02.3863068Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::adoption_rejects_component_workspace_escapes_before_execution","exec_time":1.81223227}
+2026-11-30T18:43:02.3863482Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::baseline_admission_records_failure_set_and_reuses_base_observation"}
+2026-11-30T18:43:02.3863992Z         PASS [   7.052s] ( 1653/11067) homeboy-agents agent_task_service::cook::tests::a_finished_failing_replacement_run_is_replaced_without_interrupted_rerun_authority
+2026-11-30T18:43:02.3864486Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::a_finished_failing_replacement_run_is_replaced_without_interrupted_rerun_authority","exec_time":7.051853584}
+2026-11-30T18:43:02.3865087Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::candidate_continuation::adoption_supersedes_deferred_and_pending_status_with_passing_candidate_proof"}
+2026-11-30T18:43:02.3865380Z         PASS [   1.028s] ( 1654/11067) homeboy-agents agent_task_service::cook::tests::adoption_resolves_durable_attempts
+2026-11-30T18:43:02.3865757Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::adoption_resolves_durable_attempts","exec_time":1.028423405}
+2026-11-30T18:43:02.3866247Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::candidate_continuation::applied_candidate_gate_verdicts_select_a_completing_recovery_step"}
+2026-11-30T18:43:02.3866573Z         PASS [   3.940s] ( 1655/11067) homeboy-agents agent_task_service::cook::tests::adoption_does_not_enter_a_baseline_component_symlink
+2026-11-30T18:43:02.3866992Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::adoption_does_not_enter_a_baseline_component_symlink","exec_time":3.939755114}
+2026-11-30T18:43:02.3867480Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::candidate_continuation::cook_recovery_blocks_a_repeated_non_progressing_step_on_every_surface"}
+2026-11-30T18:43:02.3867837Z         PASS [   1.249s] ( 1656/11067) homeboy-agents agent_task_service::cook::tests::baseline_admission_records_failure_set_and_reuses_base_observation
+2026-11-30T18:43:02.3868396Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::baseline_admission_records_failure_set_and_reuses_base_observation","exec_time":1.248879911}
+2026-11-30T18:43:02.3868909Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::candidate_continuation::cook_recovery_classifies_stalled_gate_setup_as_gate_environment_unavailable"}
+2026-11-30T18:43:02.3869342Z         PASS [   1.444s] ( 1657/11067) homeboy-agents agent_task_service::cook::tests::candidate_continuation::cook_recovery_blocks_a_repeated_non_progressing_step_on_every_surface
+2026-11-30T18:43:02.3869872Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::candidate_continuation::cook_recovery_blocks_a_repeated_non_progressing_step_on_every_surface","exec_time":1.443571927}
+2026-11-30T18:43:02.3870327Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::candidate_continuation::every_wedged_cook_state_has_one_progressing_recovery_step"}
+2026-11-30T18:43:02.3870702Z         PASS [   4.128s] ( 1658/11067) homeboy-agents agent_task_service::cook::tests::adoption_replays_candidate_and_baseline_gates_from_the_repository_root
+2026-11-30T18:43:02.3871168Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::adoption_replays_candidate_and_baseline_gates_from_the_repository_root","exec_time":4.127885869}
+2026-11-30T18:43:02.3871644Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::candidate_continuation::lab_gate_terminal_continuation_records_runner_only_path_failure"}
+2026-11-30T18:43:02.3871958Z         PASS [   7.941s] ( 1659/11067) homeboy-agents agent_task_service::cook::tests::adoption_compares_immutable_baseline_failures
+2026-11-30T18:43:02.3872361Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::adoption_compares_immutable_baseline_failures","exec_time":7.940591295}
+2026-11-30T18:43:02.3872959Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::candidate_continuation::live_continuation_is_visible_and_recovery_leaves_its_claim_untouched"}
+2026-11-30T18:43:02.3873480Z         PASS [  15.578s] ( 1660/11067) homeboy-agents agent_task_scheduler::tests::scheduling_tests::provider_rotation::provider_rotation_tests::timed_out_attempt_rotates_after_recovering_a_malformed_scratch_index
+2026-11-30T18:43:02.3874192Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_scheduler::tests::scheduling_tests::provider_rotation::provider_rotation_tests::timed_out_attempt_rotates_after_recovering_a_malformed_scratch_index","exec_time":15.577553939}
+2026-11-30T18:43:02.3874678Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::candidate_continuation::multi_attempt_candidate_recoverable_recover_publishes_candidate_sha"}
+2026-11-30T18:43:02.3875121Z         PASS [   6.635s] ( 1661/11067) homeboy-agents agent_task_service::cook::tests::candidate_continuation::cook_recovery_classifies_stalled_gate_setup_as_gate_environment_unavailable
+2026-11-30T18:43:02.3875667Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::candidate_continuation::cook_recovery_classifies_stalled_gate_setup_as_gate_environment_unavailable","exec_time":6.634804998}
+2026-11-30T18:43:02.3876146Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::candidate_continuation::multi_attempt_substantive_adopt_uses_terminal_execution_lineage"}
+2026-11-30T18:43:02.3876478Z         PASS [  16.716s] ( 1662/11067) homeboy-agents agent_task_service::cook::tests::a_moved_base_publishes_the_candidate_on_its_gated_base
+2026-11-30T18:43:02.3876903Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::a_moved_base_publishes_the_candidate_on_its_gated_base","exec_time":16.715633827}
+2026-11-30T18:43:02.3877389Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::candidate_continuation::pre_apply::recover_rearms_gate_feedback_promotion_refused_before_apply"}
+2026-11-30T18:43:02.3877820Z         PASS [   6.617s] ( 1663/11067) homeboy-agents agent_task_service::cook::tests::candidate_continuation::live_continuation_is_visible_and_recovery_leaves_its_claim_untouched
+2026-11-30T18:43:02.3878453Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::candidate_continuation::live_continuation_is_visible_and_recovery_leaves_its_claim_untouched","exec_time":6.616665783}
+2026-11-30T18:43:02.3878977Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::candidate_continuation::publication_failure_recover_publishes_same_candidate_without_provider_execution"}
+2026-11-30T18:43:02.3879399Z         PASS [   8.990s] ( 1664/11067) homeboy-agents agent_task_service::cook::tests::candidate_continuation::lab_gate_terminal_continuation_records_runner_only_path_failure
+2026-11-30T18:43:02.3879908Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::candidate_continuation::lab_gate_terminal_continuation_records_runner_only_path_failure","exec_time":8.990175958}
+2026-11-30T18:43:02.3880391Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::candidate_continuation::refused_publication_ends_the_terminal_continuation_without_regating"}
+2026-11-30T18:43:02.3880842Z         PASS [  16.176s] ( 1665/11067) homeboy-agents agent_task_service::cook::tests::candidate_continuation::adoption_supersedes_deferred_and_pending_status_with_passing_candidate_proof
+2026-11-30T18:43:02.3881389Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::candidate_continuation::adoption_supersedes_deferred_and_pending_status_with_passing_candidate_proof","exec_time":16.176310944}
+2026-11-30T18:43:02.3882003Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::candidate_continuation::replacement_gates_recover_attaches_proof_to_candidate_sha_without_artifacts"}
+2026-11-30T18:43:02.3882417Z         PASS [  12.280s] ( 1666/11067) homeboy-agents agent_task_service::cook::tests::candidate_continuation::multi_attempt_substantive_adopt_uses_terminal_execution_lineage
+2026-11-30T18:43:02.3883067Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::candidate_continuation::multi_attempt_substantive_adopt_uses_terminal_execution_lineage","exec_time":12.279780543}
+2026-11-30T18:43:02.3883495Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::canonical_completion_accepts_green_and_proven_inherited_gate_evidence"}
+2026-11-30T18:43:02.3883871Z         PASS [   0.190s] ( 1667/11067) homeboy-agents agent_task_service::cook::tests::canonical_completion_accepts_green_and_proven_inherited_gate_evidence
+2026-11-30T18:43:02.3884341Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::canonical_completion_accepts_green_and_proven_inherited_gate_evidence","exec_time":0.189961084}
+2026-11-30T18:43:02.3884724Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cleared_reserve_pressure_cook_context_offers_retry"}
+2026-11-30T18:43:02.3885155Z         PASS [  10.550s] ( 1668/11067) homeboy-agents agent_task_service::cook::tests::candidate_continuation::pre_apply::recover_rearms_gate_feedback_promotion_refused_before_apply
+2026-11-30T18:43:02.3885688Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::candidate_continuation::pre_apply::recover_rearms_gate_feedback_promotion_refused_before_apply","exec_time":10.550352143}
+2026-11-30T18:43:02.3886061Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::compile_cook_refuses_when_no_provider_is_ready"}
+2026-11-30T18:43:02.3886492Z         PASS [  13.607s] ( 1669/11067) homeboy-agents agent_task_service::cook::tests::candidate_continuation::multi_attempt_candidate_recoverable_recover_publishes_candidate_sha
+2026-11-30T18:43:02.3887023Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::candidate_continuation::multi_attempt_candidate_recoverable_recover_publishes_candidate_sha","exec_time":13.606885864}
+2026-11-30T18:43:02.3887469Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::compiled_cook_binds_and_executes_the_first_ready_production_provider_route"}
+2026-11-30T18:43:02.3887782Z         PASS [   0.255s] ( 1670/11067) homeboy-agents agent_task_service::cook::tests::compile_cook_refuses_when_no_provider_is_ready
+2026-11-30T18:43:02.3888295Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::compile_cook_refuses_when_no_provider_is_ready","exec_time":0.254758498}
+2026-11-30T18:43:02.3888689Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::concurrent_cook_registration_preserves_every_attempt"}
+2026-11-30T18:43:02.3889017Z         PASS [   1.012s] ( 1671/11067) homeboy-agents agent_task_service::cook::tests::cleared_reserve_pressure_cook_context_offers_retry
+2026-11-30T18:43:02.3889440Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cleared_reserve_pressure_cook_context_offers_retry","exec_time":1.012159823}
+2026-11-30T18:43:02.3889878Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::concurrent_first_cooks_elect_one_recipe_creator_without_replacing_its_plan"}
+2026-11-30T18:43:02.3890388Z         PASS [   0.576s] ( 1672/11067) homeboy-agents agent_task_service::cook::tests::compiled_cook_binds_and_executes_the_first_ready_production_provider_route
+2026-11-30T18:43:02.3890861Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::compiled_cook_binds_and_executes_the_first_ready_production_provider_route","exec_time":0.576127536}
+2026-11-30T18:43:02.3891297Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::concurrent_missing_task_base_capture_serializes_and_reuses_its_sha"}
+2026-11-30T18:43:02.3891724Z         PASS [   0.658s] ( 1673/11067) homeboy-agents agent_task_service::cook::tests::concurrent_cook_registration_preserves_every_attempt
+2026-11-30T18:43:02.3892153Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::concurrent_cook_registration_preserves_every_attempt","exec_time":0.657518695}
+2026-11-30T18:43:02.3892569Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::concurrent_submits_with_one_admission_key_admit_exactly_one_cook"}
+2026-11-30T18:43:02.3892930Z         PASS [   0.899s] ( 1674/11067) homeboy-agents agent_task_service::cook::tests::concurrent_missing_task_base_capture_serializes_and_reuses_its_sha
+2026-11-30T18:43:02.3893383Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::concurrent_missing_task_base_capture_serializes_and_reuses_its_sha","exec_time":0.898898723}
+2026-11-30T18:43:02.3893840Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::controller_owned_evidence_admits_clean_worktree_through_provider_start_and_retry"}
+2026-11-30T18:43:02.3894227Z         PASS [   1.145s] ( 1675/11067) homeboy-agents agent_task_service::cook::tests::concurrent_first_cooks_elect_one_recipe_creator_without_replacing_its_plan
+2026-11-30T18:43:02.3894712Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::concurrent_first_cooks_elect_one_recipe_creator_without_replacing_its_plan","exec_time":1.144501007}
+2026-11-30T18:43:02.3895129Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_base_pin_keeps_checkout_boundary_when_no_origin_is_configured"}
+2026-11-30T18:43:02.3895482Z         PASS [   0.217s] ( 1676/11067) homeboy-agents agent_task_service::cook::tests::cook_base_pin_keeps_checkout_boundary_when_no_origin_is_configured
+2026-11-30T18:43:02.3895939Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_base_pin_keeps_checkout_boundary_when_no_origin_is_configured","exec_time":0.216998753}
+2026-11-30T18:43:02.3896345Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_base_pin_requires_reachable_origin_even_with_cached_ref"}
+2026-11-30T18:43:02.3896817Z         PASS [  12.180s] ( 1677/11067) homeboy-agents agent_task_service::cook::tests::candidate_continuation::publication_failure_recover_publishes_same_candidate_without_provider_execution
+2026-11-30T18:43:02.3897384Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::candidate_continuation::publication_failure_recover_publishes_same_candidate_without_provider_execution","exec_time":12.180187734}
+2026-11-30T18:43:02.3897787Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_commit_subject_respects_explicit_message_or_form_title"}
+2026-11-30T18:43:02.3898239Z         PASS [   2.533s] ( 1678/11067) homeboy-agents agent_task_service::cook::tests::concurrent_submits_with_one_admission_key_admit_exactly_one_cook
+2026-11-30T18:43:02.3898701Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::concurrent_submits_with_one_admission_key_admit_exactly_one_cook","exec_time":2.532883091}
+2026-11-30T18:43:02.3899287Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_delivery_review_timeout_publishes_gate_green_candidate_marked_review_unavailable"}
+2026-11-30T18:43:02.3899633Z         PASS [   1.146s] ( 1679/11067) homeboy-agents agent_task_service::cook::tests::cook_commit_subject_respects_explicit_message_or_form_title
+2026-11-30T18:43:02.3900074Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_commit_subject_respects_explicit_message_or_form_title","exec_time":1.145533004}
+2026-11-30T18:43:02.3900573Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_existing_destination_head_never_becomes_origin_base"}
+2026-11-30T18:43:02.3901017Z         PASS [  14.228s] ( 1680/11067) homeboy-agents agent_task_service::cook::tests::candidate_continuation::refused_publication_ends_the_terminal_continuation_without_regating
+2026-11-30T18:43:02.3901556Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::candidate_continuation::refused_publication_ends_the_terminal_continuation_without_regating","exec_time":14.227688333}
+2026-11-30T18:43:02.3901965Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_feedback_and_pre_execution_failure_recovery_queue_a_retry"}
+2026-11-30T18:43:02.3902405Z         PASS [   9.422s] ( 1681/11067) homeboy-agents agent_task_service::cook::tests::candidate_continuation::replacement_gates_recover_attaches_proof_to_candidate_sha_without_artifacts
+2026-11-30T18:43:02.3902953Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::candidate_continuation::replacement_gates_recover_attaches_proof_to_candidate_sha_without_artifacts","exec_time":9.422343302}
+2026-11-30T18:43:02.3903401Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_follow_up_store_boundary_accepts_local_execution_and_rejects_split_roots"}
+2026-11-30T18:43:02.3903809Z         PASS [  23.733s] ( 1682/11067) homeboy-agents agent_task_service::cook::tests::candidate_continuation::every_wedged_cook_state_has_one_progressing_recovery_step
+2026-11-30T18:43:02.3904308Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::candidate_continuation::every_wedged_cook_state_has_one_progressing_recovery_step","exec_time":23.733238145}
+2026-11-30T18:43:02.3904721Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_ignores_untrusted_or_malformed_lab_runtime_recovery_metadata"}
+2026-11-30T18:43:02.3905115Z         PASS [   0.144s] ( 1683/11067) homeboy-agents agent_task_service::cook::tests::cook_follow_up_store_boundary_accepts_local_execution_and_rejects_split_roots
+2026-11-30T18:43:02.3905592Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_follow_up_store_boundary_accepts_local_execution_and_rejects_split_roots","exec_time":0.143712584}
+2026-11-30T18:43:02.3906023Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_invalid_review_form_draft_carries_the_agent_form_not_placeholders"}
+2026-11-30T18:43:02.3906382Z         PASS [   0.626s] ( 1684/11067) homeboy-agents agent_task_service::cook::tests::cook_ignores_untrusted_or_malformed_lab_runtime_recovery_metadata
+2026-11-30T18:43:02.3906841Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_ignores_untrusted_or_malformed_lab_runtime_recovery_metadata","exec_time":0.625582707}
+2026-11-30T18:43:02.3907263Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_lab_workspace_stage_failure_advertises_runtime_refresh_and_retry"}
+2026-11-30T18:43:02.3907684Z         PASS [  27.145s] ( 1685/11067) homeboy-agents agent_task_service::cook::tests::candidate_continuation::applied_candidate_gate_verdicts_select_a_completing_recovery_step
+2026-11-30T18:43:02.3908367Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::candidate_continuation::applied_candidate_gate_verdicts_select_a_completing_recovery_step","exec_time":27.144804837}
+2026-11-30T18:43:02.3908781Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_observation_agrees_across_real_stores_without_mutation"}
+2026-11-30T18:43:02.3909227Z         PASS [   4.013s] ( 1686/11067) homeboy-agents agent_task_service::cook::tests::cook_existing_destination_head_never_becomes_origin_base
+2026-11-30T18:43:02.3909672Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_existing_destination_head_never_becomes_origin_base","exec_time":4.012779848}
+2026-11-30T18:43:02.3910086Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_observer_failures_record_non_authoritative_delivery_events"}
+2026-11-30T18:43:02.3910468Z         PASS [   1.436s] ( 1687/11067) homeboy-agents agent_task_service::cook::tests::cook_lab_workspace_stage_failure_advertises_runtime_refresh_and_retry
+2026-11-30T18:43:02.3910934Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_lab_workspace_stage_failure_advertises_runtime_refresh_and_retry","exec_time":1.435997039}
+2026-11-30T18:43:02.3911365Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_persists_controller_admission_timeout_before_provider_execution"}
+2026-11-30T18:43:02.3911773Z         PASS [   4.134s] ( 1688/11067) homeboy-agents agent_task_service::cook::tests::cook_delivery_review_timeout_publishes_gate_green_candidate_marked_review_unavailable
+2026-11-30T18:43:02.3912288Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_delivery_review_timeout_publishes_gate_green_candidate_marked_review_unavailable","exec_time":4.133992231}
+2026-11-30T18:43:02.3912686Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_pins_runtime_generation_before_preparing_transport"}
+2026-11-30T18:43:02.3913042Z         PASS [   0.311s] ( 1689/11067) homeboy-agents agent_task_service::cook::tests::cook_observer_failures_record_non_authoritative_delivery_events
+2026-11-30T18:43:02.3913496Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_observer_failures_record_non_authoritative_delivery_events","exec_time":0.311405976}
+2026-11-30T18:43:02.3913852Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_promotion_cancel_terminates_live_gate"}
+2026-11-30T18:43:02.3914190Z         PASS [   1.047s] ( 1690/11067) homeboy-agents agent_task_service::cook::tests::cook_pins_runtime_generation_before_preparing_transport
+2026-11-30T18:43:02.3914631Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_pins_runtime_generation_before_preparing_transport","exec_time":1.046881989}
+2026-11-30T18:43:02.3915056Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_promotion_failure_reports_cause_and_retains_successful_candidate"}
+2026-11-30T18:43:02.3915425Z         PASS [   2.380s] ( 1691/11067) homeboy-agents agent_task_service::cook::tests::cook_persists_controller_admission_timeout_before_provider_execution
+2026-11-30T18:43:02.3915893Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_persists_controller_admission_timeout_before_provider_execution","exec_time":2.379836948}
+2026-11-30T18:43:02.3916429Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_promotion_finalization_resolves_review_profile_via_recorded_component_identity_for_shared_repository_worktree"}
+2026-11-30T18:43:02.3916842Z         PASS [   2.641s] ( 1692/11067) homeboy-agents agent_task_service::cook::tests::cook_promotion_cancel_terminates_live_gate
+2026-11-30T18:43:02.3917246Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_promotion_cancel_terminates_live_gate","exec_time":2.641169279}
+2026-11-30T18:43:02.3917764Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_promotion_lists_remediation_out_of_scope_changes_in_dossier_and_pr_body"}
+2026-11-30T18:43:02.3918348Z         PASS [   0.644s] ( 1693/11067) homeboy-agents agent_task_service::cook::tests::cook_promotion_finalization_resolves_review_profile_via_recorded_component_identity_for_shared_repository_worktree
+2026-11-30T18:43:02.3918950Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_promotion_finalization_resolves_review_profile_via_recorded_component_identity_for_shared_repository_worktree","exec_time":0.643867751}
+2026-11-30T18:43:02.3919366Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_publishes_task_worktree_that_predates_controller_manifest"}
+2026-11-30T18:43:02.3919738Z         PASS [   5.445s] ( 1694/11067) homeboy-agents agent_task_service::cook::tests::cook_invalid_review_form_draft_carries_the_agent_form_not_placeholders
+2026-11-30T18:43:02.3920208Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_invalid_review_form_draft_carries_the_agent_form_not_placeholders","exec_time":5.445194328}
+2026-11-30T18:43:02.3920672Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_recovery_operator_feedback_reaches_dispatch_and_survives_pre_execution_failure"}
+2026-11-30T18:43:02.3921076Z         PASS [   9.431s] ( 1695/11067) homeboy-agents agent_task_service::cook::tests::controller_owned_evidence_admits_clean_worktree_through_provider_start_and_retry
+2026-11-30T18:43:02.3921577Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::controller_owned_evidence_admits_clean_worktree_through_provider_start_and_retry","exec_time":9.430921276}
+2026-11-30T18:43:02.3922027Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_report_emits_selected_candidate_provenance_without_redefining_latest_run_id"}
+2026-11-30T18:43:02.3922403Z         PASS [   3.004s] ( 1696/11067) homeboy-agents agent_task_service::cook::tests::cook_promotion_failure_reports_cause_and_retains_successful_candidate
+2026-11-30T18:43:02.3922866Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_promotion_failure_reports_cause_and_retains_successful_candidate","exec_time":3.004238216}
+2026-11-30T18:43:02.3923283Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_repro_that_fails_on_base_and_passes_on_candidate_is_verified"}
+2026-11-30T18:43:02.3923634Z         PASS [   1.903s] ( 1697/11067) homeboy-agents agent_task_service::cook::tests::cook_publishes_task_worktree_that_predates_controller_manifest
+2026-11-30T18:43:02.3924081Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_publishes_task_worktree_that_predates_controller_manifest","exec_time":1.902874143}
+2026-11-30T18:43:02.3924468Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_repro_that_passes_on_base_stops_before_dispatch"}
+2026-11-30T18:43:02.3924865Z         PASS [   1.470s] ( 1698/11067) homeboy-agents agent_task_service::cook::tests::cook_report_emits_selected_candidate_provenance_without_redefining_latest_run_id
+2026-11-30T18:43:02.3925472Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_report_emits_selected_candidate_provenance_without_redefining_latest_run_id","exec_time":1.469971869}
+2026-11-30T18:43:02.3925933Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_returns_after_accepted_detached_attempt_without_waiting_for_daemon_completion"}
+2026-11-30T18:43:02.3926287Z         FAIL [   8.070s] ( 1699/11067) homeboy-agents agent_task_service::cook::tests::cook_feedback_and_pre_execution_failure_recovery_queue_a_retry
+2026-11-30T18:43:02.3926632Z   output ───
+2026-11-30T18:43:02.3926732Z 
+2026-11-30T18:43:02.3926852Z     running 1 test
+2026-11-30T18:43:02.3926856Z 
+2026-11-30T18:43:02.3926968Z     running 1 test
+2026-11-30T18:43:02.3926971Z 
+2026-11-30T18:43:02.3927325Z     thread 'agent_task_service::cook::tests::cook_feedback_and_pre_execution_failure_recovery_queue_a_retry' (134206) has overflowed its stack
+2026-11-30T18:43:02.3927484Z     fatal runtime error: stack overflow, aborting
+2026-11-30T18:43:02.3927487Z 
+2026-11-30T18:43:02.3928089Z     thread 'agent_task_service::cook::tests::cook_feedback_and_pre_execution_failure_recovery_queue_a_retry' (134203) panicked at crates/homeboy-agents/src/agent_task_service/cook_tests.rs:6376:17:
+2026-11-30T18:43:02.3928276Z     recovery test child failed: signal: 6 (SIGABRT) (core dumped)
+2026-11-30T18:43:02.3928495Z     note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+2026-11-30T18:43:02.3928808Z     test agent_task_service::cook::tests::cook_feedback_and_pre_execution_failure_recovery_queue_a_retry ... FAILED
+2026-11-30T18:43:02.3928812Z 
+2026-11-30T18:43:02.3928922Z     failures:
+2026-11-30T18:43:02.3928925Z 
+2026-11-30T18:43:02.3929032Z     failures:
+2026-11-30T18:43:02.3929301Z         agent_task_service::cook::tests::cook_feedback_and_pre_execution_failure_recovery_queue_a_retry
+2026-11-30T18:43:02.3929310Z 
+2026-11-30T18:43:02.3929574Z     test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2199 filtered out; finished in 7.85s
+2026-11-30T18:43:02.3929577Z 
+2026-11-30T18:43:02.3929580Z 
+2026-11-30T18:43:02.3931416Z {"type":"test","event":"failed","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_feedback_and_pre_execution_failure_recovery_queue_a_retry","exec_time":8.070410215,"stdout":"\nrunning 1 test\n\nthread 'agent_task_service::cook::tests::cook_feedback_and_pre_execution_failure_recovery_queue_a_retry' (134206) has overflowed its stack\nfatal runtime error: stack overflow, aborting\n\nthread 'agent_task_service::cook::tests::cook_feedback_and_pre_execution_failure_recovery_queue_a_retry' (134203) panicked at crates/homeboy-agents/src/agent_task_service/cook_tests.rs:6376:17:\nrecovery test child failed: signal: 6 (SIGABRT) (core dumped)\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n"}
+2026-11-30T18:43:02.3931855Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_root_waits_for_terminal_disposition_without_masking_attempt_state"}
+2026-11-30T18:43:02.3932271Z         PASS [   1.167s] ( 1700/11067) homeboy-agents agent_task_service::cook::tests::cook_returns_after_accepted_detached_attempt_without_waiting_for_daemon_completion
+2026-11-30T18:43:02.3932773Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_returns_after_accepted_detached_attempt_without_waiting_for_daemon_completion","exec_time":1.16748777}
+2026-11-30T18:43:02.3933219Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_runtime_admission_cancellation_stops_wait_before_provider_execution"}
+2026-11-30T18:43:02.3933599Z         PASS [   0.443s] ( 1701/11067) homeboy-agents agent_task_service::cook::tests::cook_runtime_admission_cancellation_stops_wait_before_provider_execution
+2026-11-30T18:43:02.3934293Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_runtime_admission_cancellation_stops_wait_before_provider_execution","exec_time":0.442932593}
+2026-11-30T18:43:02.3934739Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_runtime_admission_projects_waiting_owner_and_rejects_duplicate_resume"}
+2026-11-30T18:43:02.3935125Z         PASS [   0.308s] ( 1702/11067) homeboy-agents agent_task_service::cook::tests::cook_runtime_admission_projects_waiting_owner_and_rejects_duplicate_resume
+2026-11-30T18:43:02.3935698Z {"type":"test","event":"ok","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_runtime_admission_projects_waiting_owner_and_rejects_duplicate_resume","exec_time":0.308423165}
+2026-11-30T18:43:02.3936174Z {"type":"test","event":"started","name":"homeboy-agents::homeboy_agents$agent_task_service::cook::tests::cook_spine_materializes_into_the_injected_stores_across_split_recipe_and_lifecycle_roots"}
+2026-11-30T18:43:03.6750678Z {"type":"test","event":"ok","name":"homeboy-version::homeboy_version$version::tests::bump_component_version_runs_post_version_hook_after_version_file_update","exec_time":0.269317139}
+2026-11-30T18:43:03.6751144Z {"type":"suite","event":"ok","passed":35,"failed":0,"ignored":0,"measured":0,"filtered_out":0,"exec_time":5.166716196,"nextest":{"crate":"homeboy-version","test_binary":"homeboy_version","kind":"lib"}}
+2026-11-30T18:43:03.6751544Z ────────────
+2026-11-30T18:43:03.6751758Z      Summary [ 662.908s] 11067 tests run: 11066 passed (7 slow), 1 failed, 34 skipped
+2026-11-30T18:43:03.6752131Z         FAIL [   8.070s] ( 1699/11067) homeboy-agents agent_task_service::cook::tests::cook_feedback_and_pre_execution_failure_recovery_queue_a_retry
+2026-11-30T18:43:03.6752683Z {"type":"suite","event":"ok","passed":0,"failed":0,"ignored":1,"measured":0,"filtered_out":18446744073709551615,"exec_time":0,"nextest":{"crate":"homeboy","test_binary":"detached_upgrade_live","kind":"test"}}
+2026-11-30T18:43:03.6753144Z {"type":"suite","event":"ok","passed":3,"failed":0,"ignored":3,"measured":0,"filtered_out":2194,"exec_time":6.408716518,"nextest":{"crate":"homeboy-agents","test_binary":"homeboy_agents","kind":"lib"}}
+2026-11-30T18:43:03.6753625Z {"type":"suite","event":"ok","passed":6,"failed":0,"ignored":6,"measured":0,"filtered_out":2151,"exec_time":95.421525578,"nextest":{"crate":"homeboy-cli","test_binary":"homeboy_cli","kind":"lib"}}
+2026-11-30T18:43:03.6754068Z {"type":"suite","event":"ok","passed":9,"failed":0,"ignored":9,"measured":0,"filtered_out":3111,"exec_time":37.098587521,"nextest":{"crate":"homeboy-core","test_binary":"homeboy_core","kind":"lib"}}
+2026-11-30T18:43:03.6754597Z {"type":"suite","event":"ok","passed":3,"failed":0,"ignored":3,"measured":0,"filtered_out":118,"exec_time":5.5675852169999995,"nextest":{"crate":"homeboy-engine-primitives","test_binary":"homeboy_engine_primitives","kind":"lib"}}
+2026-11-30T18:43:03.6755071Z {"type":"suite","event":"ok","passed":8,"failed":0,"ignored":8,"measured":0,"filtered_out":1652,"exec_time":56.869312342,"nextest":{"crate":"homeboy-lab-runner","test_binary":"homeboy_lab_runner","kind":"lib"}}
+2026-11-30T18:43:03.6755538Z {"type":"suite","event":"ok","passed":3,"failed":0,"ignored":3,"measured":0,"filtered_out":212,"exec_time":1.3819852510000001,"nextest":{"crate":"homeboy-upgrade","test_binary":"homeboy_upgrade","kind":"lib"}}
+2026-11-30T18:43:03.6755655Z error: test run failed
+2026-11-30T18:43:03.6755845Z [test-results] Total: 11099, Passed: 11066, Failed: 1, Skipped: 32
+2026-11-30T18:43:03.6756027Z Rust nextest result: total=11099 passed=11066 failed=1 skipped=32
+2026-11-30T18:43:03.6756086Z 
+2026-11-30T18:43:03.6756237Z test result: FAILED. 11066 passed; 1 failed; 32 ignored
+2026-11-30T18:43:03.6756241Z 
+2026-11-30T18:43:03.6756367Z ============================================
+2026-11-30T18:43:03.6756490Z BUILD FAILED: cargo nextest run
+2026-11-30T18:43:03.6756605Z ============================================
+2026-11-30T18:43:03.6756611Z 
+2026-11-30T18:43:03.6756734Z See output above (not replayed).
+2026-11-30T18:43:03.6756848Z [test-failures] 1 failed test(s)
+2026-11-30T18:43:03.6759151Z [test-failure] {"id":"homeboy-agents::lib::homeboy_agents::agent_task_service::cook::tests::cook_feedback_and_pre_execution_failure_recovery_queue_a_retry","message":"Rust test runner reported failed test: homeboy-agents::lib::homeboy_agents::agent_task_service::cook::tests::cook_feedback_and_pre_execution_failure_recovery_queue_a_retry","output":"running 1 test\n\nthread 'agent_task_service::cook::tests::cook_feedback_and_pre_execution_failure_recovery_queue_a_retry' (134206) has overflowed its stack\nfatal runtime error: stack overflow, aborting\n\nthread 'agent_task_service::cook::tests::cook_feedback_and_pre_execution_failure_recovery_queue_a_retry' (134203) panicked at crates/homeboy-agents/src/agent_task_service/cook_tests.rs:6376:17:\nrecovery test child failed: signal: 6 (SIGABRT) (core dumped)\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace"}
+2026-11-30T18:43:03.6759275Z {
+2026-11-30T18:43:03.6759414Z   "schema": "homeboy/command-result/v3",
+2026-11-30T18:43:03.6759533Z   "command": "review",
+2026-11-30T18:43:03.6759647Z   "operation": "test",
+2026-11-30T18:43:03.6759756Z   "success": false,
+2026-11-30T18:43:03.6759926Z   "exit_code": 100,
+2026-11-30T18:43:05.4677095Z         "tests/workflow_ci_trigger_test.rs",
+2026-11-30T18:43:05.4677243Z         "tests/wp_codebox_test_artifact_evidence.rs"
+2026-11-30T18:43:05.4677351Z       ]
+2026-11-30T18:43:05.4677459Z     }
+2026-11-30T18:43:05.4677559Z   }
+2026-11-30T18:43:05.4677664Z }
+2026-11-30T18:43:05.4678207Z ##[endgroup]
+2026-11-30T18:43:05.4679024Z ##[error]homeboy review test --skip-lint: FAILED (exit code 100)
+2026-11-30T18:43:05.4679065Z 
+2026-11-30T18:43:05.4679452Z ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+2026-11-30T18:43:05.4679600Z   Results: {"review test --skip-lint":"fail"}
+2026-11-30T18:43:05.4679772Z ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+2026-11-30T18:43:05.4686999Z ##[error]Process completed with exit code 1.
+2026-11-30T18:43:05.4733663Z ##[end-action id=phase.run-commands;outcome=failure;conclusion=success;duration_ms=1061713]
+2026-11-30T18:43:05.4737798Z ##[start-action display=Start artifact publication timing;id=phase.__run_11]
+2026-11-30T18:43:05.4772948Z ##[group]Run bash /home/runner/work/homeboy/homeboy/./.homeboy-action/scripts/core/phase-progress.sh start artifact_publication
+2026-11-30T18:43:05.4773392Z [36;1mbash /home/runner/work/homeboy/homeboy/./.homeboy-action/scripts/core/phase-progress.sh start artifact_publication[0m
+2026-11-30T18:43:05.5036365Z shell: /usr/bin/bash --noprofile --norc -e -o pipefail {0}
+2026-11-30T18:43:05.5036546Z env:
+2026-11-30T18:43:05.5036690Z   NEXTEST_PROFILE: default
+2026-11-30T18:43:05.5036829Z   PORTABLE_ID: homeboy
+2026-11-30T18:43:07.6941200Z   CARGO_TARGET_DIR: /home/runner/work/homeboy/homeboy/target
+2026-11-30T18:43:07.6941592Z   HOMEBOY_OUTPUT_DIR: /tmp/tmp.MGATH9aGOF
+2026-11-30T18:43:07.6941995Z   HOMEBOY_CI_RESULTS_DIR: /home/runner/work/_temp/homeboy-ci-results
+2026-11-30T18:43:07.6942409Z   HOMEBOY_ANNOTATIONS_DIR: /tmp/tmp.qs1JqxZRkz
+2026-11-30T18:43:07.6942837Z   HOMEBOY_OBSERVATIONS_DIR: /home/runner/work/_temp/homeboy-observations
+2026-11-30T18:43:07.6943384Z   HOMEBOY_FAILURE_DIGEST_FILE: /home/runner/work/_temp/homeboy-ci-results/failure-digest.md
+2026-11-30T18:43:07.6943841Z   HOMEBOY_MAX_CHANGED_TEST_FILES: 
+2026-11-30T18:43:07.6944161Z ##[endgroup]
+2026-11-30T18:43:07.8206808Z Multiple search paths detected. Calculating the least common ancestor of all paths
+2026-11-30T18:43:07.8209469Z The least common ancestor is /home/runner/work/_temp/homeboy-ci-results. This will be the root directory of the artifact
+2026-11-30T18:43:07.8210656Z With the provided path, there will be 2 files uploaded
+2026-11-30T18:43:07.8213986Z Artifact name is valid!
+2026-11-30T18:43:07.8214710Z Root directory input is valid!
+2026-11-30T18:43:08.0501283Z Uploading artifact: homeboy-ci-results-homeboy-review-test-skip-lint-candidate-phase-Linux-failure-digest.zip
+2026-11-30T18:43:08.0530750Z Beginning upload of artifact content to blob storage
+2026-11-30T18:43:08.1012035Z Uploaded bytes 785
+2026-11-30T18:43:08.1131771Z Finished uploading artifact content to blob storage!
+2026-11-30T18:43:08.1133487Z SHA256 digest of uploaded artifact is 2a67a60dd57ac18515027ff25b7e20501fb49923d8037c250b1b862a06e39d1f
+2026-11-30T18:43:08.1134538Z Finalizing artifact upload
+2026-11-30T18:43:08.5322203Z Artifact homeboy-ci-results-homeboy-review-test-skip-lint-candidate-phase-Linux-failure-digest successfully finalized. Artifact ID 15409513221
+2026-11-30T18:43:08.5323366Z Artifact homeboy-ci-results-homeboy-review-test-skip-lint-candidate-phase-Linux-failure-digest has been successfully uploaded! Final size is 785 bytes. Artifact ID is 15409513221
+2026-11-30T18:43:08.5325277Z Artifact download URL: https://github.com/Extra-Chill/homeboy/actions/runs/46483088810/artifacts/15409513221
+2026-11-30T18:43:08.5428995Z ##[end-action id=phase.__actions_upload-artifact_3;outcome=success;conclusion=success;duration_ms=853]
+2026-11-30T18:43:08.5433425Z ##[start-action display=Run release;id=phase.release]
+2026-11-30T18:43:08.5440134Z ##[end-action id=phase.release;outcome=skipped;conclusion=skipped;duration_ms=0]
+2026-11-30T18:43:08.5442769Z ##[start-action display=Run operations (deploy/git);id=phase.run-operations]
+2026-11-30T18:43:08.5447438Z ##[end-action id=phase.run-operations;outcome=skipped;conclusion=skipped;duration_ms=0]
+2026-11-30T18:43:08.5451263Z ##[start-action display=Check final PR state;id=phase.final-pr-state]
+2026-11-30T18:43:08.5471655Z ##[group]Run bash "${GITHUB_ACTION_PATH}/scripts/core/check-pr-state.sh"
+2026-11-30T18:43:08.5472258Z [36;1mbash "${GITHUB_ACTION_PATH}/scripts/core/check-pr-state.sh"[0m
+2026-11-30T18:43:08.5502040Z shell: /usr/bin/bash --noprofile --norc -e -o pipefail {0}
+2026-11-30T18:43:08.5502435Z env:
+2026-11-30T18:43:08.5502705Z   NEXTEST_PROFILE: default
+2026-11-30T18:43:08.5503007Z   PORTABLE_ID: homeboy
+2026-11-30T18:43:08.5503290Z   PORTABLE_EXTENSION: rust
+2026-11-30T18:43:08.5503576Z   COMPONENT_DIR: .
+2026-11-30T18:43:08.5503850Z   SCOPE_CONTEXT: pr
+2026-11-30T18:43:08.5504179Z   SCOPE_BASE_REF: 8ef5bd431cafe408eef3938e41c2eddaed086eb5
+2026-11-30T18:43:08.5504545Z   SCOPE_MODE: changed
+2026-11-30T18:43:08.5504831Z   SCOPE_IS_FORK: false
+2026-11-30T18:43:08.5505137Z   RESOLVED_COMMANDS: review test --skip-lint
+2026-11-30T18:43:08.5505474Z   RELEASE_COMMANDS: 
+2026-11-30T18:43:08.5505758Z   OPERATIONS_COMMANDS: 
+2026-11-30T18:43:08.5506061Z   HOMEBOY_ACTION_PLACEMENT_MODE: scoped
+2026-11-30T18:43:08.5506473Z   HOMEBOY_EXTENSIONS_ROOT: /home/runner/.config/homeboy/extensions
+2026-11-30T18:43:08.5506950Z   HOMEBOY_EXTENSION_PATH: /home/runner/.config/homeboy/extensions/rust
+2026-11-30T18:43:08.5507448Z   HOMEBOY_CLI_VERSION: homeboy 0.511.7+fb9b3081c87a6bd5ae990fe53f9f514bc41cb82f
+2026-11-30T18:43:08.5507870Z   HOMEBOY_EXTENSION_ID: rust
+2026-11-30T18:43:08.5508509Z   HOMEBOY_EXTENSION_SOURCE: https://github.com/Extra-Chill/homeboy
+2026-11-30T18:43:08.5508994Z   HOMEBOY_EXTENSION_REVISION: 5417472dc7ad50a0dc67530fccef315f4dad637a
+2026-11-30T18:43:08.5509394Z   HOMEBOY_ACTION_REF: unknown
+2026-11-30T18:43:08.5509705Z   HOMEBOY_ACTION_REPOSITORY: unknown
+2026-11-30T18:43:08.5510028Z   PORTABLE_PHP: 
+2026-11-30T18:43:08.5510318Z   PORTABLE_NODE: 
+2026-11-30T18:43:08.5510645Z   CARGO_TARGET_DIR: /home/runner/work/homeboy/homeboy/target
+2026-11-30T18:43:08.5511040Z   HOMEBOY_OUTPUT_DIR: /tmp/tmp.MGATH9aGOF
+2026-11-30T18:43:08.5511446Z   HOMEBOY_CI_RESULTS_DIR: /home/runner/work/_temp/homeboy-ci-results
+2026-11-30T18:43:08.5511868Z   HOMEBOY_ANNOTATIONS_DIR: /tmp/tmp.qs1JqxZRkz
+2026-11-30T18:43:08.5512296Z   HOMEBOY_OBSERVATIONS_DIR: /home/runner/work/_temp/homeboy-observations
+2026-11-30T18:43:08.5512840Z   HOMEBOY_FAILURE_DIGEST_FILE: /home/runner/work/_temp/homeboy-ci-results/failure-digest.md
+2026-11-30T18:43:08.5513298Z   HOMEBOY_MAX_CHANGED_TEST_FILES: 
+2026-11-30T18:43:08.5515445Z   GH_TOKEN: ***
+2026-11-30T18:43:08.5515727Z   PR_NUMBER: 19625
+2026-11-30T18:43:08.5516004Z ##[endgroup]
+2026-11-30T18:43:08.9301546Z ##[end-action id=phase.final-pr-state;outcome=success;conclusion=success;duration_ms=384]
+2026-11-30T18:43:08.9306687Z ##[start-action display=Enforce final status;id=phase.enforce-status]
+2026-11-30T18:43:08.9345872Z ##[group]Run bash /home/runner/work/homeboy/homeboy/./.homeboy-action/scripts/core/enforce-final-status.sh
+2026-11-30T18:43:08.9347007Z [36;1mbash /home/runner/work/homeboy/homeboy/./.homeboy-action/scripts/core/enforce-final-status.sh[0m
+2026-11-30T18:43:08.9383255Z shell: /usr/bin/bash --noprofile --norc -e -o pipefail {0}
+2026-11-30T18:43:08.9383651Z env:
+2026-11-30T18:43:08.9383913Z   NEXTEST_PROFILE: default
+2026-11-30T18:43:08.9384216Z   PORTABLE_ID: homeboy
+2026-11-30T18:43:08.9384491Z   PORTABLE_EXTENSION: rust
+2026-11-30T18:43:08.9384782Z   COMPONENT_DIR: .
+2026-11-30T18:43:08.9385053Z   SCOPE_CONTEXT: pr
+2026-11-30T18:43:08.9385387Z   SCOPE_BASE_REF: 8ef5bd431cafe408eef3938e41c2eddaed086eb5
+2026-11-30T18:43:08.9385757Z   SCOPE_MODE: changed
+2026-11-30T18:43:08.9386031Z   SCOPE_IS_FORK: false
+2026-11-30T18:43:08.9386337Z   RESOLVED_COMMANDS: review test --skip-lint
+2026-11-30T18:43:08.9386669Z   RELEASE_COMMANDS: 
+2026-11-30T18:43:08.9386949Z   OPERATIONS_COMMANDS: 
+2026-11-30T18:43:08.9387362Z   HOMEBOY_ACTION_PLACEMENT_MODE: scoped
+2026-11-30T18:43:08.9387772Z   HOMEBOY_EXTENSIONS_ROOT: /home/runner/.config/homeboy/extensions
+2026-11-30T18:43:08.9388525Z   HOMEBOY_EXTENSION_PATH: /home/runner/.config/homeboy/extensions/rust
+2026-11-30T18:43:08.9389030Z   HOMEBOY_CLI_VERSION: homeboy 0.511.7+fb9b3081c87a6bd5ae990fe53f9f514bc41cb82f
+2026-11-30T18:43:08.9389454Z   HOMEBOY_EXTENSION_ID: rust
+2026-11-30T18:43:08.9389928Z   HOMEBOY_EXTENSION_SOURCE: https://github.com/Extra-Chill/homeboy
+2026-11-30T18:43:08.9390415Z   HOMEBOY_EXTENSION_REVISION: 5417472dc7ad50a0dc67530fccef315f4dad637a
+2026-11-30T18:43:08.9390815Z   HOMEBOY_ACTION_REF: unknown
+2026-11-30T18:43:08.9391134Z   HOMEBOY_ACTION_REPOSITORY: unknown
+2026-11-30T18:43:08.9391457Z   PORTABLE_PHP: 
+2026-11-30T18:43:08.9391732Z   PORTABLE_NODE: 
+2026-11-30T18:43:08.9392057Z   CARGO_TARGET_DIR: /home/runner/work/homeboy/homeboy/target
+2026-11-30T18:43:08.9392440Z   HOMEBOY_OUTPUT_DIR: /tmp/tmp.MGATH9aGOF
+2026-11-30T18:43:08.9392843Z   HOMEBOY_CI_RESULTS_DIR: /home/runner/work/_temp/homeboy-ci-results
+2026-11-30T18:43:08.9393253Z   HOMEBOY_ANNOTATIONS_DIR: /tmp/tmp.qs1JqxZRkz
+2026-11-30T18:43:08.9393683Z   HOMEBOY_OBSERVATIONS_DIR: /home/runner/work/_temp/homeboy-observations
+2026-11-30T18:43:08.9394221Z   HOMEBOY_FAILURE_DIGEST_FILE: /home/runner/work/_temp/homeboy-ci-results/failure-digest.md
+2026-11-30T18:43:08.9394679Z   HOMEBOY_MAX_CHANGED_TEST_FILES: 
+2026-11-30T18:43:08.9395023Z   RESULTS: {"review test --skip-lint":"fail"}
+2026-11-30T18:43:08.9395370Z   COMMANDS: review test --skip-lint
+2026-11-30T18:43:08.9395685Z   OPERATIONS_RESULTS: 
+2026-11-30T18:43:08.9395965Z   PR_ACTIVE: true
+2026-11-30T18:43:08.9396238Z   HOMEBOY_RUN_CANCELLED: false
+2026-11-30T18:43:08.9396536Z ##[endgroup]
+2026-11-30T18:43:08.9714789Z ##[error]One or more quality commands failed
+2026-11-30T18:43:08.9870055Z ##[error]Process completed with exit code 1.
+2026-11-30T18:43:08.9875878Z ##[end-action id=phase.enforce-status;outcome=failure;conclusion=failure;duration_ms=56]
+2026-11-30T18:43:08.9882741Z ##[start-action display=Evaluate PR policy;id=phase.pr-policy]
+2026-11-30T18:43:08.9885976Z ##[end-action id=phase.pr-policy;outcome=skipped;conclusion=skipped;duration_ms=0]
+2026-11-30T18:43:08.9889794Z ##[start-action display=Post PR comment;id=phase.__run_15]
+2026-11-30T18:43:08.9897300Z ##[end-action id=phase.__run_15;outcome=skipped;conclusion=skipped;duration_ms=0]
+2026-11-30T18:43:08.9899651Z ##[start-action display=Publish phase timing summary;id=phase.phase-summary]
+2026-11-30T18:43:08.9918334Z ##[group]Run bash /home/runner/work/homeboy/homeboy/./.homeboy-action/scripts/core/phase-progress.sh start cleanup
+2026-11-30T18:43:08.9919076Z [36;1mbash /home/runner/work/homeboy/homeboy/./.homeboy-action/scripts/core/phase-progress.sh start cleanup[0m
+2026-11-30T18:43:08.9919763Z [36;1mbash /home/runner/work/homeboy/homeboy/./.homeboy-action/scripts/core/phase-progress.sh end cleanup[0m
+2026-11-30T18:43:08.9920449Z [36;1mbash /home/runner/work/homeboy/homeboy/./.homeboy-action/scripts/core/phase-progress.sh summary[0m
+2026-11-30T18:43:08.9950262Z shell: /usr/bin/bash --noprofile --norc -e -o pipefail {0}
+2026-11-30T18:43:08.9950662Z env:
+2026-11-30T18:43:08.9950936Z   NEXTEST_PROFILE: default
+2026-11-30T18:43:08.9951227Z   PORTABLE_ID: homeboy
+2026-11-30T18:43:08.9951506Z   PORTABLE_EXTENSION: rust
+2026-11-30T18:43:08.9951782Z   COMPONENT_DIR: .
+2026-11-30T18:43:08.9952050Z   SCOPE_CONTEXT: pr
+2026-11-30T18:43:08.9952373Z   SCOPE_BASE_REF: 8ef5bd431cafe408eef3938e41c2eddaed086eb5
+2026-11-30T18:43:08.9952739Z   SCOPE_MODE: changed
+2026-11-30T18:43:08.9953007Z   SCOPE_IS_FORK: false
+2026-11-30T18:43:08.9953301Z   RESOLVED_COMMANDS: review test --skip-lint
+2026-11-30T18:43:08.9953654Z   RELEASE_COMMANDS: 
+2026-11-30T18:43:08.9953934Z   OPERATIONS_COMMANDS: 
+2026-11-30T18:43:08.9954236Z   HOMEBOY_ACTION_PLACEMENT_MODE: scoped
+2026-11-30T18:43:08.9954654Z   HOMEBOY_EXTENSIONS_ROOT: /home/runner/.config/homeboy/extensions
+2026-11-30T18:43:08.9955234Z   HOMEBOY_EXTENSION_PATH: /home/runner/.config/homeboy/extensions/rust
+2026-11-30T18:43:08.9955749Z   HOMEBOY_CLI_VERSION: homeboy 0.511.7+fb9b3081c87a6bd5ae990fe53f9f514bc41cb82f
+2026-11-30T18:43:08.9956251Z   HOMEBOY_EXTENSION_ID: rust
+2026-11-30T18:43:08.9956649Z   HOMEBOY_EXTENSION_SOURCE: https://github.com/Extra-Chill/homeboy
+2026-11-30T18:43:08.9957123Z   HOMEBOY_EXTENSION_REVISION: 5417472dc7ad50a0dc67530fccef315f4dad637a
+2026-11-30T18:43:08.9957583Z   HOMEBOY_ACTION_REF: unknown
+2026-11-30T18:43:08.9957899Z   HOMEBOY_ACTION_REPOSITORY: unknown
+2026-11-30T18:43:08.9958411Z   PORTABLE_PHP: 
+2026-11-30T18:43:08.9958684Z   PORTABLE_NODE: 
+2026-11-30T18:43:08.9959002Z   CARGO_TARGET_DIR: /home/runner/work/homeboy/homeboy/target
+2026-11-30T18:43:08.9959394Z   HOMEBOY_OUTPUT_DIR: /tmp/tmp.MGATH9aGOF
+2026-11-30T18:43:08.9959790Z   HOMEBOY_CI_RESULTS_DIR: /home/runner/work/_temp/homeboy-ci-results
+2026-11-30T18:43:08.9960202Z   HOMEBOY_ANNOTATIONS_DIR: /tmp/tmp.qs1JqxZRkz
+2026-11-30T18:43:08.9960628Z   HOMEBOY_OBSERVATIONS_DIR: /home/runner/work/_temp/homeboy-observations
+2026-11-30T18:43:08.9961174Z   HOMEBOY_FAILURE_DIGEST_FILE: /home/runner/work/_temp/homeboy-ci-results/failure-digest.md
+2026-11-30T18:43:08.9961647Z   HOMEBOY_MAX_CHANGED_TEST_FILES: 
+2026-11-30T18:43:08.9961967Z ##[endgroup]
+2026-11-30T18:43:09.0487287Z ##[end-action id=phase.phase-summary;outcome=success;conclusion=success;duration_ms=58]
+2026-11-30T18:43:09.0490128Z ##[start-action display=Upload Homeboy phase timings;id=phase.__actions_upload-artifact_4]
+2026-11-30T18:43:09.0524723Z ##[group]Run actions/upload-artifact@v7
+2026-11-30T18:43:09.0525078Z with:
+2026-11-30T18:43:09.0525523Z   name: homeboy-phase-progress-homeboy-review-test-skip-lint-candidate-phase-Linux
+2026-11-30T18:43:09.0526104Z   path: /home/runner/work/_temp/homeboy-ci-results/phase-progress.json
+2026-11-30T18:43:09.0526524Z   if-no-files-found: warn
+2026-11-30T18:43:09.0526829Z   compression-level: 6
+2026-11-30T18:43:09.0527121Z   overwrite: false
+2026-11-30T18:43:09.0527433Z   include-hidden-files: false
+2026-11-30T18:43:09.0527745Z   archive: true
+2026-11-30T18:43:09.0528186Z env:
+2026-11-30T18:43:09.0528496Z   NEXTEST_PROFILE: default
+2026-11-30T18:43:09.0528803Z   PORTABLE_ID: homeboy
+2026-11-30T18:43:09.0529094Z   PORTABLE_EXTENSION: rust
+2026-11-30T18:43:09.0529384Z   COMPONENT_DIR: .
+2026-11-30T18:43:09.0529661Z   SCOPE_CONTEXT: pr
+2026-11-30T18:43:09.0529986Z   SCOPE_BASE_REF: 8ef5bd431cafe408eef3938e41c2eddaed086eb5
+2026-11-30T18:43:09.0530376Z   SCOPE_MODE: changed
+2026-11-30T18:43:09.0530654Z   SCOPE_IS_FORK: false
+2026-11-30T18:43:09.0530972Z   RESOLVED_COMMANDS: review test --skip-lint
+2026-11-30T18:43:09.0531321Z   RELEASE_COMMANDS: 
+2026-11-30T18:43:09.0531608Z   OPERATIONS_COMMANDS: 
+2026-11-30T18:43:09.0531914Z   HOMEBOY_ACTION_PLACEMENT_MODE: scoped
+2026-11-30T18:43:09.0532329Z   HOMEBOY_EXTENSIONS_ROOT: /home/runner/.config/homeboy/extensions
+2026-11-30T18:43:09.0532813Z   HOMEBOY_EXTENSION_PATH: /home/runner/.config/homeboy/extensions/rust
+2026-11-30T18:43:09.0533453Z   HOMEBOY_CLI_VERSION: homeboy 0.511.7+fb9b3081c87a6bd5ae990fe53f9f514bc41cb82f
+2026-11-30T18:43:09.0533887Z   HOMEBOY_EXTENSION_ID: rust
+2026-11-30T18:43:09.0534289Z   HOMEBOY_EXTENSION_SOURCE: https://github.com/Extra-Chill/homeboy
+2026-11-30T18:43:09.0534776Z   HOMEBOY_EXTENSION_REVISION: 5417472dc7ad50a0dc67530fccef315f4dad637a
+2026-11-30T18:43:09.0535184Z   HOMEBOY_ACTION_REF: unknown
+2026-11-30T18:43:09.0535506Z   HOMEBOY_ACTION_REPOSITORY: unknown
+2026-11-30T18:43:09.0535840Z   PORTABLE_PHP: 
+2026-11-30T18:43:09.0536119Z   PORTABLE_NODE: 
+2026-11-30T18:43:09.0536448Z   CARGO_TARGET_DIR: /home/runner/work/homeboy/homeboy/target
+2026-11-30T18:43:09.0536850Z   HOMEBOY_OUTPUT_DIR: /tmp/tmp.MGATH9aGOF
+2026-11-30T18:43:09.0537262Z   HOMEBOY_CI_RESULTS_DIR: /home/runner/work/_temp/homeboy-ci-results
+2026-11-30T18:43:09.0537690Z   HOMEBOY_ANNOTATIONS_DIR: /tmp/tmp.qs1JqxZRkz
+2026-11-30T18:43:09.0538297Z   HOMEBOY_OBSERVATIONS_DIR: /home/runner/work/_temp/homeboy-observations
+2026-11-30T18:43:09.0538944Z   HOMEBOY_FAILURE_DIGEST_FILE: /home/runner/work/_temp/homeboy-ci-results/failure-digest.md
+2026-11-30T18:43:09.0539440Z   HOMEBOY_MAX_CHANGED_TEST_FILES: 
+2026-11-30T18:43:09.0539841Z ##[endgroup]
+2026-11-30T18:43:09.1746164Z With the provided path, there will be 1 file uploaded
+2026-11-30T18:43:09.1756344Z Artifact name is valid!
+2026-11-30T18:43:09.1758414Z Root directory input is valid!
+2026-11-30T18:43:09.3760419Z Uploading artifact: homeboy-phase-progress-homeboy-review-test-skip-lint-candidate-phase-Linux.zip
+2026-11-30T18:43:09.3791177Z Beginning upload of artifact content to blob storage
+2026-11-30T18:43:09.4235631Z Uploaded bytes 624
+2026-11-30T18:43:09.4355179Z Finished uploading artifact content to blob storage!
+2026-11-30T18:43:09.4356044Z SHA256 digest of uploaded artifact is 7859062e5b01d4795061bb62bf96ee5669eaa755f1515c32a0bcaa1545c377e4
+2026-11-30T18:43:09.4356848Z Finalizing artifact upload
+2026-11-30T18:43:09.7995755Z Artifact homeboy-phase-progress-homeboy-review-test-skip-lint-candidate-phase-Linux successfully finalized. Artifact ID 15410382196
+2026-11-30T18:43:09.7996851Z Artifact homeboy-phase-progress-homeboy-review-test-skip-lint-candidate-phase-Linux has been successfully uploaded! Final size is 624 bytes. Artifact ID is 15410382196
+2026-11-30T18:43:09.7998718Z Artifact download URL: https://github.com/Extra-Chill/homeboy/actions/runs/46483088810/artifacts/15410382196
+2026-11-30T18:43:09.8104650Z ##[end-action id=phase.__actions_upload-artifact_4;outcome=success;conclusion=success;duration_ms=761]
+2026-11-30T18:43:09.8108553Z ##[start-action display=Clean up action SSH credentials;id=phase.__run_16]
+2026-11-30T18:43:09.8116321Z ##[end-action id=phase.__run_16;outcome=skipped;conclusion=skipped;duration_ms=0]
+2026-11-30T18:43:09.8204239Z ##[group]Run ACTION_REVISION="$(git -C .homeboy-action rev-parse HEAD)"
+2026-11-30T18:43:09.8204805Z [36;1mACTION_REVISION="$(git -C .homeboy-action rev-parse HEAD)"[0m
+2026-11-30T18:43:09.8205230Z [36;1mexport ACTION_REVISION[0m
+2026-11-30T18:43:09.8205694Z [36;1mbash .homeboy-action/scripts/core/write-differential-phase-manifest.sh[0m
+2026-11-30T18:43:09.8206402Z [36;1mjq --arg scope 'changed' '. + {scope:$scope}' differential-phase/candidate/manifest.json > differential-phase/candidate/manifest.tmp[0m
+2026-11-30T18:43:09.8207168Z [36;1mmv differential-phase/candidate/manifest.tmp differential-phase/candidate/manifest.json[0m
+2026-11-30T18:43:09.8208151Z [36;1mcp -R "${RUNNER_TEMP}/homeboy-ci-results" differential-phase/candidate/homeboy-ci-results 2>/dev/null || mkdir -p differential-phase/candidate/homeboy-ci-results[0m
+2026-11-30T18:43:09.8209191Z [36;1mcp -R "${RUNNER_TEMP}/homeboy-observations" differential-phase/candidate/homeboy-observations 2>/dev/null || mkdir -p differential-phase/candidate/homeboy-observations[0m
+2026-11-30T18:43:09.8239045Z shell: /usr/bin/bash --noprofile --norc -e -o pipefail {0}
+2026-11-30T18:43:09.8239442Z env:
+2026-11-30T18:43:09.8239730Z   NEXTEST_PROFILE: default
+2026-11-30T18:43:09.8240042Z   PORTABLE_ID: homeboy
+2026-11-30T18:43:09.8240445Z   PORTABLE_EXTENSION: rust
+2026-11-30T18:43:09.8240743Z   COMPONENT_DIR: .
+2026-11-30T18:43:09.8241032Z   SCOPE_CONTEXT: pr
+2026-11-30T18:43:09.8241389Z   SCOPE_BASE_REF: 8ef5bd431cafe408eef3938e41c2eddaed086eb5
+2026-11-30T18:43:09.8241779Z   SCOPE_MODE: changed
+2026-11-30T18:43:09.8242072Z   SCOPE_IS_FORK: false
+2026-11-30T18:43:09.8242398Z   RESOLVED_COMMANDS: review test --skip-lint
+2026-11-30T18:43:09.8242751Z   RELEASE_COMMANDS: 
+2026-11-30T18:43:09.8243043Z   OPERATIONS_COMMANDS: 
+2026-11-30T18:43:09.8243360Z   HOMEBOY_ACTION_PLACEMENT_MODE: scoped
+2026-11-30T18:43:09.8243788Z   HOMEBOY_EXTENSIONS_ROOT: /home/runner/.config/homeboy/extensions
+2026-11-30T18:43:09.8244287Z   HOMEBOY_EXTENSION_PATH: /home/runner/.config/homeboy/extensions/rust
+2026-11-30T18:43:09.8244814Z   HOMEBOY_CLI_VERSION: homeboy 0.511.7+fb9b3081c87a6bd5ae990fe53f9f514bc41cb82f
+2026-11-30T18:43:09.8245253Z   HOMEBOY_EXTENSION_ID: rust
+2026-11-30T18:43:09.8245662Z   HOMEBOY_EXTENSION_SOURCE: https://github.com/Extra-Chill/homeboy
+2026-11-30T18:43:09.8246156Z   HOMEBOY_EXTENSION_REVISION: 5417472dc7ad50a0dc67530fccef315f4dad637a
+2026-11-30T18:43:09.8246679Z   HOMEBOY_ACTION_REF: unknown
+2026-11-30T18:43:09.8247008Z   HOMEBOY_ACTION_REPOSITORY: unknown
+2026-11-30T18:43:09.8247345Z   PORTABLE_PHP: 
+2026-11-30T18:43:09.8247629Z   PORTABLE_NODE: 
+2026-11-30T18:43:09.8248091Z   CARGO_TARGET_DIR: /home/runner/work/homeboy/homeboy/target
+2026-11-30T18:43:09.8248503Z   HOMEBOY_OUTPUT_DIR: /tmp/tmp.MGATH9aGOF
+2026-11-30T18:43:09.8248925Z   HOMEBOY_CI_RESULTS_DIR: /home/runner/work/_temp/homeboy-ci-results
+2026-11-30T18:43:09.8249362Z   HOMEBOY_ANNOTATIONS_DIR: /tmp/tmp.qs1JqxZRkz
+2026-11-30T18:43:09.8249824Z   HOMEBOY_OBSERVATIONS_DIR: /home/runner/work/_temp/homeboy-observations
+2026-11-30T18:43:09.8250380Z   HOMEBOY_FAILURE_DIGEST_FILE: /home/runner/work/_temp/homeboy-ci-results/failure-digest.md
+2026-11-30T18:43:09.8250844Z   PHASE: candidate
+2026-11-30T18:43:09.8251237Z   PHASE_ARTIFACT_NAME: homeboy-differential-candidate-e29bd79edbe1fddc-1
+2026-11-30T18:43:09.8251696Z   PHASE_OUTPUT_DIR: differential-phase/candidate
+2026-11-30T18:43:09.8252070Z   REPOSITORY: Extra-Chill/homeboy
+2026-11-30T18:43:09.8252454Z   CANDIDATE_SHA: fb9b3081c87a6bd5ae990fe53f9f514bc41cb82f
+2026-11-30T18:43:09.8252876Z   BASE_SHA: 786d4e27d5baf3e3ce14e692f6cd5f30b1a3626a
+2026-11-30T18:43:09.8253291Z   CHECKOUT_SHA: fb9b3081c87a6bd5ae990fe53f9f514bc41cb82f
+2026-11-30T18:43:09.8253681Z   COMMAND: review test --skip-lint
+2026-11-30T18:43:09.8254018Z   COMPONENT: homeboy
+2026-11-30T18:43:09.8254392Z   CLI_REVISION: homeboy 0.511.7+fb9b3081c87a6bd5ae990fe53f9f514bc41cb82f
+2026-11-30T18:43:09.8254817Z   RESULTS: {"review test --skip-lint":"fail"}
+2026-11-30T18:43:09.8255340Z   EXECUTION_STATE: completed
+2026-11-30T18:43:09.8255669Z   RUN_ATTEMPT: 1
+2026-11-30T18:43:09.8256083Z   BINARY_SHA256: 1ab9fb69ce013576cbcf888f75ed0639ba5f3fef55ec42f453040b979d79d3e7
+2026-11-30T18:43:09.8256527Z ##[endgroup]
+2026-11-30T18:43:09.8429851Z Validated candidate differential provenance for artifact 'homeboy-differential-candidate-e29bd79edbe1fddc-1'.
+2026-11-30T18:43:09.8573482Z ##[group]Run actions/upload-artifact@v7
+2026-11-30T18:43:09.8573863Z with:
+2026-11-30T18:43:09.8574213Z   name: homeboy-differential-candidate-e29bd79edbe1fddc-1
+2026-11-30T18:43:09.8574616Z   path: differential-phase
+2026-11-30T18:43:09.8574927Z   if-no-files-found: warn
+2026-11-30T18:43:09.8575224Z   compression-level: 6
+2026-11-30T18:43:09.8575512Z   overwrite: false
+2026-11-30T18:43:09.8575799Z   include-hidden-files: false
+2026-11-30T18:43:09.8576142Z   archive: true
+2026-11-30T18:43:09.8576420Z env:
+2026-11-30T18:43:09.8576689Z   NEXTEST_PROFILE: default
+2026-11-30T18:43:09.8576989Z   PORTABLE_ID: homeboy
+2026-11-30T18:43:09.8577282Z   PORTABLE_EXTENSION: rust
+2026-11-30T18:43:09.8577583Z   COMPONENT_DIR: .
+2026-11-30T18:43:09.8577863Z   SCOPE_CONTEXT: pr
+2026-11-30T18:43:09.8578390Z   SCOPE_BASE_REF: 8ef5bd431cafe408eef3938e41c2eddaed086eb5
+2026-11-30T18:43:09.8578780Z   SCOPE_MODE: changed
+2026-11-30T18:43:09.8579190Z   SCOPE_IS_FORK: false
+2026-11-30T18:43:09.8579529Z   RESOLVED_COMMANDS: review test --skip-lint
+2026-11-30T18:43:09.8579881Z   RELEASE_COMMANDS: 
+2026-11-30T18:43:09.8580169Z   OPERATIONS_COMMANDS: 
+2026-11-30T18:43:09.8580476Z   HOMEBOY_ACTION_PLACEMENT_MODE: scoped
+2026-11-30T18:43:09.8580890Z   HOMEBOY_EXTENSIONS_ROOT: /home/runner/.config/homeboy/extensions
+2026-11-30T18:43:09.8581370Z   HOMEBOY_EXTENSION_PATH: /home/runner/.config/homeboy/extensions/rust
+2026-11-30T18:43:09.8581881Z   HOMEBOY_CLI_VERSION: homeboy 0.511.7+fb9b3081c87a6bd5ae990fe53f9f514bc41cb82f
+2026-11-30T18:43:09.8582306Z   HOMEBOY_EXTENSION_ID: rust
+2026-11-30T18:43:09.8582720Z   HOMEBOY_EXTENSION_SOURCE: https://github.com/Extra-Chill/homeboy
+2026-11-30T18:43:09.8583197Z   HOMEBOY_EXTENSION_REVISION: 5417472dc7ad50a0dc67530fccef315f4dad637a
+2026-11-30T18:43:09.8583596Z   HOMEBOY_ACTION_REF: unknown
+2026-11-30T18:43:09.8583916Z   HOMEBOY_ACTION_REPOSITORY: unknown
+2026-11-30T18:43:09.8584247Z   PORTABLE_PHP: 
+2026-11-30T18:43:09.8584524Z   PORTABLE_NODE: 
+2026-11-30T18:43:09.8584856Z   CARGO_TARGET_DIR: /home/runner/work/homeboy/homeboy/target
+2026-11-30T18:43:09.8585345Z   HOMEBOY_OUTPUT_DIR: /tmp/tmp.MGATH9aGOF
+2026-11-30T18:43:09.8585767Z   HOMEBOY_CI_RESULTS_DIR: /home/runner/work/_temp/homeboy-ci-results
+2026-11-30T18:43:09.8586181Z   HOMEBOY_ANNOTATIONS_DIR: /tmp/tmp.qs1JqxZRkz
+2026-11-30T18:43:09.8586609Z   HOMEBOY_OBSERVATIONS_DIR: /home/runner/work/_temp/homeboy-observations
+2026-11-30T18:43:09.8587153Z   HOMEBOY_FAILURE_DIGEST_FILE: /home/runner/work/_temp/homeboy-ci-results/failure-digest.md
+2026-11-30T18:43:09.8587608Z ##[endgroup]
+2026-11-30T18:43:09.9885562Z With the provided path, there will be 18 files uploaded
+2026-11-30T18:43:09.9890101Z Artifact name is valid!
+2026-11-30T18:43:09.9890554Z Root directory input is valid!
+2026-11-30T18:43:10.2249028Z Uploading artifact: homeboy-differential-candidate-e29bd79edbe1fddc-1.zip
+2026-11-30T18:43:10.2295974Z Beginning upload of artifact content to blob storage
+2026-11-30T18:43:10.3944442Z Uploaded bytes 588670
+2026-11-30T18:43:10.4043872Z Finished uploading artifact content to blob storage!
+2026-11-30T18:43:10.4044876Z SHA256 digest of uploaded artifact is 78ffdf83adf04abcaeb18d4abb667e3235a4cd8c093763bb38a2699bae46d7c2
+2026-11-30T18:43:10.4045765Z Finalizing artifact upload
+2026-11-30T18:43:10.7699067Z Artifact homeboy-differential-candidate-e29bd79edbe1fddc-1 successfully finalized. Artifact ID 15410672121
+2026-11-30T18:43:10.7700422Z Artifact homeboy-differential-candidate-e29bd79edbe1fddc-1 has been successfully uploaded! Final size is 588670 bytes. Artifact ID is 15410672121
+2026-11-30T18:43:10.7703394Z Artifact download URL: https://github.com/Extra-Chill/homeboy/actions/runs/46483088810/artifacts/15410672121
+2026-11-30T18:43:10.7849749Z ##[group]Run exit 1
+2026-11-30T18:43:10.7850069Z [36;1mexit 1[0m
+2026-11-30T18:43:10.7879905Z shell: /usr/bin/bash -e {0}
+2026-11-30T18:43:10.7880234Z env:
+2026-11-30T18:43:10.7880521Z   NEXTEST_PROFILE: default
+2026-11-30T18:43:10.7880842Z   PORTABLE_ID: homeboy
+2026-11-30T18:43:10.7881137Z   PORTABLE_EXTENSION: rust
+2026-11-30T18:43:10.7881442Z   COMPONENT_DIR: .
+2026-11-30T18:43:10.7881739Z   SCOPE_CONTEXT: pr
+2026-11-30T18:43:10.7882095Z   SCOPE_BASE_REF: 8ef5bd431cafe408eef3938e41c2eddaed086eb5
+2026-11-30T18:43:10.7882493Z   SCOPE_MODE: changed
+2026-11-30T18:43:10.7882785Z   SCOPE_IS_FORK: false
+2026-11-30T18:43:10.7883102Z   RESOLVED_COMMANDS: review test --skip-lint
+2026-11-30T18:43:10.7883443Z   RELEASE_COMMANDS: 
+2026-11-30T18:43:10.7883740Z   OPERATIONS_COMMANDS: 
+2026-11-30T18:43:10.7884062Z   HOMEBOY_ACTION_PLACEMENT_MODE: scoped
+2026-11-30T18:43:10.7884484Z   HOMEBOY_EXTENSIONS_ROOT: /home/runner/.config/homeboy/extensions
+2026-11-30T18:43:10.7885007Z   HOMEBOY_EXTENSION_PATH: /home/runner/.config/homeboy/extensions/rust
+2026-11-30T18:43:10.7885521Z   HOMEBOY_CLI_VERSION: homeboy 0.511.7+fb9b3081c87a6bd5ae990fe53f9f514bc41cb82f
+2026-11-30T18:43:10.7885965Z   HOMEBOY_EXTENSION_ID: rust
+2026-11-30T18:43:10.7886484Z   HOMEBOY_EXTENSION_SOURCE: https://github.com/Extra-Chill/homeboy
+2026-11-30T18:43:10.7886978Z   HOMEBOY_EXTENSION_REVISION: 5417472dc7ad50a0dc67530fccef315f4dad637a
+2026-11-30T18:43:10.7887394Z   HOMEBOY_ACTION_REF: unknown
+2026-11-30T18:43:10.7887720Z   HOMEBOY_ACTION_REPOSITORY: unknown
+2026-11-30T18:43:10.7888245Z   PORTABLE_PHP: 
+2026-11-30T18:43:10.7888540Z   PORTABLE_NODE: 
+2026-11-30T18:43:10.7888875Z   CARGO_TARGET_DIR: /home/runner/work/homeboy/homeboy/target
+2026-11-30T18:43:10.7889273Z   HOMEBOY_OUTPUT_DIR: /tmp/tmp.MGATH9aGOF
+2026-11-30T18:43:10.7889707Z   HOMEBOY_CI_RESULTS_DIR: /home/runner/work/_temp/homeboy-ci-results
+2026-11-30T18:43:10.7890134Z   HOMEBOY_ANNOTATIONS_DIR: /tmp/tmp.qs1JqxZRkz
+2026-11-30T18:43:10.7890582Z   HOMEBOY_OBSERVATIONS_DIR: /home/runner/work/_temp/homeboy-observations
+2026-11-30T18:43:10.7891131Z   HOMEBOY_FAILURE_DIGEST_FILE: /home/runner/work/_temp/homeboy-ci-results/failure-digest.md
+2026-11-30T18:43:10.7891594Z ##[endgroup]
+2026-11-30T18:43:10.7944894Z ##[error]Process completed with exit code 1.
+2026-11-30T18:43:10.8646100Z Post job cleanup.
+2026-11-30T18:43:10.8651155Z ##[start-action display=Restore extension CI cache;id=__f8a4aeff-2233-41d3-a366-3be7480af944.__actions_cache_2]
+2026-11-30T18:43:10.8653532Z ##[end-action id=__f8a4aeff-2233-41d3-a366-3be7480af944.__actions_cache_2;outcome=skipped;conclusion=skipped;duration_ms=0]
+2026-11-30T18:43:10.8764598Z Post job cleanup.
+2026-11-30T18:43:11.2801637Z Token revoked
+2026-11-30T18:43:11.3288781Z Post job cleanup.
+2026-11-30T18:43:11.4045041Z [command]/usr/bin/git version
+2026-11-30T18:43:11.4084251Z git version 2.56.1
+2026-11-30T18:43:11.4125266Z Temporarily overriding HOME='/home/runner/work/_temp/538230fb-e75c-425a-ac14-8b02acd27fcd' before making global git config changes
+2026-11-30T18:43:11.4126872Z Adding repository directory to the temporary git global config as a safe directory
+2026-11-30T18:43:11.4129799Z [command]/usr/bin/git config --global --add safe.directory /home/runner/work/homeboy/homeboy/.homeboy-action
+2026-11-30T18:43:11.4170966Z Removing SSH command configuration
+2026-11-30T18:43:11.4177169Z [command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+2026-11-30T18:43:11.4214221Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+2026-11-30T18:43:11.4500770Z Removing HTTP extra header
+2026-11-30T18:43:11.4509225Z [command]/usr/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2026-11-30T18:43:11.4546043Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+2026-11-30T18:43:11.4869561Z Removing includeIf entries pointing to credentials config files
+2026-11-30T18:43:11.4870728Z [command]/usr/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+2026-11-30T18:43:11.4892408Z includeif.gitdir:/home/runner/work/homeboy/homeboy/.homeboy-action/.git.path
+2026-11-30T18:43:11.4893906Z includeif.gitdir:/home/runner/work/homeboy/homeboy/.homeboy-action/.git/worktrees/*.path
+2026-11-30T18:43:11.4895284Z includeif.gitdir:/github/workspace/.homeboy-action/.git.path
+2026-11-30T18:43:11.4896498Z includeif.gitdir:/github/workspace/.homeboy-action/.git/worktrees/*.path
+2026-11-30T18:43:11.4903612Z [command]/usr/bin/git config --local --get-all includeif.gitdir:/home/runner/work/homeboy/homeboy/.homeboy-action/.git.path
+2026-11-30T18:43:11.4927090Z /home/runner/work/_temp/git-credentials-f0a54bc0-a5e6-45b1-af70-2d4537acfd0a.config
+2026-11-30T18:43:11.4937235Z [command]/usr/bin/git config --local --unset includeif.gitdir:/home/runner/work/homeboy/homeboy/.homeboy-action/.git.path /home/runner/work/_temp/git-credentials-f0a54bc0-a5e6-45b1-af70-2d4537acfd0a.config
+2026-11-30T18:43:11.4971865Z [command]/usr/bin/git config --local --get-all includeif.gitdir:/home/runner/work/homeboy/homeboy/.homeboy-action/.git/worktrees/*.path
+2026-11-30T18:43:11.4994425Z /home/runner/work/_temp/git-credentials-f0a54bc0-a5e6-45b1-af70-2d4537acfd0a.config
+2026-11-30T18:43:11.5003820Z [command]/usr/bin/git config --local --unset includeif.gitdir:/home/runner/work/homeboy/homeboy/.homeboy-action/.git/worktrees/*.path /home/runner/work/_temp/git-credentials-f0a54bc0-a5e6-45b1-af70-2d4537acfd0a.config
+2026-11-30T18:43:11.5034336Z [command]/usr/bin/git config --local --get-all includeif.gitdir:/github/workspace/.homeboy-action/.git.path
+2026-11-30T18:43:11.5054650Z /github/runner_temp/git-credentials-f0a54bc0-a5e6-45b1-af70-2d4537acfd0a.config
+2026-11-30T18:43:11.5062560Z [command]/usr/bin/git config --local --unset includeif.gitdir:/github/workspace/.homeboy-action/.git.path /github/runner_temp/git-credentials-f0a54bc0-a5e6-45b1-af70-2d4537acfd0a.config
+2026-11-30T18:43:11.5093186Z [command]/usr/bin/git config --local --get-all includeif.gitdir:/github/workspace/.homeboy-action/.git/worktrees/*.path
+2026-11-30T18:43:11.5112413Z /github/runner_temp/git-credentials-f0a54bc0-a5e6-45b1-af70-2d4537acfd0a.config
+2026-11-30T18:43:11.5151228Z [command]/usr/bin/git config --local --unset includeif.gitdir:/github/workspace/.homeboy-action/.git/worktrees/*.path /github/runner_temp/git-credentials-f0a54bc0-a5e6-45b1-af70-2d4537acfd0a.config
+2026-11-30T18:43:11.5183047Z [command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+2026-11-30T18:43:11.5423316Z Removing credentials config '/home/runner/work/_temp/git-credentials-f0a54bc0-a5e6-45b1-af70-2d4537acfd0a.config'
+2026-11-30T18:43:11.5591723Z Post job cleanup.
+2026-11-30T18:43:11.6317748Z [command]/usr/bin/git version
+2026-11-30T18:43:11.6360021Z git version 2.56.1
+2026-11-30T18:43:11.6393170Z Temporarily overriding HOME='/home/runner/work/_temp/575919c2-4258-47b8-b199-c32263ef6803' before making global git config changes
+2026-11-30T18:43:11.6394451Z Adding repository directory to the temporary git global config as a safe directory
+2026-11-30T18:43:11.6400271Z [command]/usr/bin/git config --global --add safe.directory /home/runner/work/homeboy/homeboy
+2026-11-30T18:43:11.6433654Z Removing SSH command configuration
+2026-11-30T18:43:11.6440465Z [command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+2026-11-30T18:43:11.6474068Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+2026-11-30T18:43:11.6764440Z Removing HTTP extra header
+2026-11-30T18:43:11.6765351Z [command]/usr/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2026-11-30T18:43:11.6798576Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+2026-11-30T18:43:11.7106050Z Removing includeIf entries pointing to credentials config files
+2026-11-30T18:43:11.7107026Z [command]/usr/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+2026-11-30T18:43:11.7137312Z includeif.gitdir:/home/runner/work/homeboy/homeboy/.git.path
+2026-11-30T18:43:11.7138292Z includeif.gitdir:/home/runner/work/homeboy/homeboy/.git/worktrees/*.path
+2026-11-30T18:43:11.7138992Z includeif.gitdir:/github/workspace/.git.path
+2026-11-30T18:43:11.7139751Z includeif.gitdir:/github/workspace/.git/worktrees/*.path
+2026-11-30T18:43:11.7156307Z [command]/usr/bin/git config --local --get-all includeif.gitdir:/home/runner/work/homeboy/homeboy/.git.path
+2026-11-30T18:43:11.7172138Z /home/runner/work/_temp/git-credentials-1003acc3-5fa2-461e-8bb1-0d9f1b3fc970.config
+2026-11-30T18:43:11.7182541Z [command]/usr/bin/git config --local --unset includeif.gitdir:/home/runner/work/homeboy/homeboy/.git.path /home/runner/work/_temp/git-credentials-1003acc3-5fa2-461e-8bb1-0d9f1b3fc970.config
+2026-11-30T18:43:11.7218478Z [command]/usr/bin/git config --local --get-all includeif.gitdir:/home/runner/work/homeboy/homeboy/.git/worktrees/*.path
+2026-11-30T18:43:11.7240713Z /home/runner/work/_temp/git-credentials-1003acc3-5fa2-461e-8bb1-0d9f1b3fc970.config
+2026-11-30T18:43:11.7249603Z [command]/usr/bin/git config --local --unset includeif.gitdir:/home/runner/work/homeboy/homeboy/.git/worktrees/*.path /home/runner/work/_temp/git-credentials-1003acc3-5fa2-461e-8bb1-0d9f1b3fc970.config
+2026-11-30T18:43:11.7279723Z [command]/usr/bin/git config --local --get-all includeif.gitdir:/github/workspace/.git.path
+2026-11-30T18:43:11.7300047Z /github/runner_temp/git-credentials-1003acc3-5fa2-461e-8bb1-0d9f1b3fc970.config
+2026-11-30T18:43:11.7307488Z [command]/usr/bin/git config --local --unset includeif.gitdir:/github/workspace/.git.path /github/runner_temp/git-credentials-1003acc3-5fa2-461e-8bb1-0d9f1b3fc970.config
+2026-11-30T18:43:11.7337762Z [command]/usr/bin/git config --local --get-all includeif.gitdir:/github/workspace/.git/worktrees/*.path
+2026-11-30T18:43:11.7357681Z /github/runner_temp/git-credentials-1003acc3-5fa2-461e-8bb1-0d9f1b3fc970.config
+2026-11-30T18:43:11.7364877Z [command]/usr/bin/git config --local --unset includeif.gitdir:/github/workspace/.git/worktrees/*.path /github/runner_temp/git-credentials-1003acc3-5fa2-461e-8bb1-0d9f1b3fc970.config
+2026-11-30T18:43:11.7394677Z [command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+2026-11-30T18:43:11.7643935Z Removing credentials config '/home/runner/work/_temp/git-credentials-1003acc3-5fa2-461e-8bb1-0d9f1b3fc970.config'
+2026-11-30T18:43:11.7791862Z Cleaning up orphan processes

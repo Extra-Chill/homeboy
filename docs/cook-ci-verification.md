@@ -8,7 +8,12 @@ The explicit local gates still have to pass; no full-suite gate needs to be
 supplied. CI mode requires PR publication (not `--no-finalize`).
 
 After publication the Cook reports `awaiting_ci`. The Cook driver re-polls
-GitHub once a minute, for up to an hour. `agent-task status COOK_ID` reads the
+GitHub, starting at one minute between polls and backing off to five. It keeps
+polling while required checks are queued or running, for up to six hours, and
+stops after 30 minutes in which no required check is queued or running. When it
+stops on a pending receipt, the receipt stays `awaiting_ci`, its `wait_stopped`
+field and `reason` say why, and `next_actions` offers `recover`.
+`agent-task status COOK_ID` reads the
 durable CI receipt without network access and reports its `reason` and
 `next_actions`. `agent-task recover COOK_ID` polls once on demand. Recovery
 preflight does not poll.
@@ -23,8 +28,11 @@ How each outcome settles:
 - **Green checks** settle the receipt as `completed` with verified evidence,
   and the Cook is `review_ready`.
 - **Red checks** are recorded as `ci_gate_failed`, with names and log URLs in
-  `evidence.feedback` and a bounded log tail on each failing check
-  (`log_excerpt`). The failing checks are handed back to the agent as Cook
+  `evidence.feedback` and a bounded failure excerpt on each failing check
+  (`log_excerpt`). The excerpt keeps the lines that identify the failure, each
+  with a little context: failed tests and their captured output, panics, stack
+  overflows, compiler errors, `::error::` annotations and the test summary.
+  Repeated lines are kept once. A log with none of these yields its tail. The failing checks are handed back to the agent as Cook
   feedback. The receipt becomes `ci_retrying`, and the next attempt is
   dispatched through the recovery planner on the published PR branch.
   - This happens only while the attempt budget allows. When no further
