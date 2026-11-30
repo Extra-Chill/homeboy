@@ -1606,8 +1606,14 @@ homeboy agent-task cancel "$run_id" --reason "not selected by controller"
 
 For a Cook, `cancel <attempt-run-id>` cancels only that attempt and reports
 `attempt cancelled; mission continues`. Earlier candidates remain available to
-`status` and `recover`. Use `cancel <cook-id>` to fence the whole
-mission and retire all retained candidates; its output reports `mission fenced`.
+`status` and `recover`. Use `cancel <cook-id>` (which `homeboy workflow
+cancel` does for each Cook step) to fence the whole mission: queued and
+in-flight attempts are cancelled and no new attempt, retry or follow-up is
+admitted, but candidates that already exist keep their state
+(`candidate_recoverable` or verified) and stay reachable through
+`homeboy agent-task recover <run-id> --regate` and publication. Its output
+reports `mission fenced`, and `preserved_candidates` lists each kept candidate
+with its recover command.
 
 `cancel` marks queued runs and stale-running records as `cancelled` in the
 durable lifecycle store. It refuses to claim live provider cancellation for an
@@ -1817,11 +1823,13 @@ independent 500 ms budget; a timeout does not suppress the rest of the diagnosis
 
 After a failed Lab Cook handoff, `recovery_placement` shows the recorded
 placement decision and runner, plus bounded observations of runner readiness
-and controller load. An admitted retry on a connected runner includes a
-runner-pinned command; if the connection cannot be confirmed, diagnose points
-at runner inspection and repair without proposing local execution. Each
-structured next action reports its `placement_delta`. Neither a failed handoff
-nor a hot controller authorizes an implicit local retry.
+and controller load. Runner readiness and controller load are probed only for
+Lab-placed Cooks; other diagnoses report them as `null`. An admitted retry on a
+connected runner includes a runner-pinned command; if the connection cannot be
+confirmed, diagnose points at runner inspection and repair without proposing
+local execution. A retry action reports its placement change once, as
+`action.evidence.placement_delta`. Neither a failed handoff nor a hot
+controller authorizes an implicit local retry.
 
 The default diagnosis keeps bounded causal excerpts and artifact refs. Use
 `--full`, `runs evidence --kind <kind> --full`, or their `--output` forms

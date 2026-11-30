@@ -1894,7 +1894,8 @@ use preflight::*;
 mod failure_evidence;
 use failure_evidence::*;
 pub(crate) use failure_evidence::{
-    gate_environment_error, gate_failure_evidence, gate_missing_executable, text_tail,
+    gate_environment_error, gate_failure_evidence, gate_missing_executable,
+    homeboy_gate_setup_failure, text_tail,
 };
 
 mod projections;

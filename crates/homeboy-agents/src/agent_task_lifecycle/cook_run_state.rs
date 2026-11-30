@@ -624,17 +624,16 @@ impl CookRunState {
             phase,
             CookRunPhase::Failed | CookRunPhase::Cancelled | CookRunPhase::PartialFailure
         );
-        next.recoverable = phase == CookRunPhase::CandidateRecoverable && !next.fenced;
+        next.recoverable = phase == CookRunPhase::CandidateRecoverable;
         next.status = CookRunStatus::of_phase(phase);
         Ok(next)
     }
 
-    /// The same state seen through the Cook index's mission fence.
+    /// The same state seen through the Cook index's mission fence. The fence
+    /// stops future attempts; a candidate that already exists stays
+    /// recoverable.
     pub fn with_cook_index_fence(mut self, fenced: bool) -> Self {
-        if fenced {
-            self.fenced = true;
-            self.recoverable = false;
-        }
+        self.fenced |= fenced;
         self
     }
 
@@ -657,7 +656,7 @@ impl CookRunState {
         Some(match self.phase {
             CookRunPhase::Continuing => "continuation owner is still delivering the candidate",
             CookRunPhase::CandidateRecoverable if self.fenced => {
-                "candidate retained but fenced; publication not attempted"
+                "mission cancelled; candidate preserved, publication not attempted"
             }
             CookRunPhase::CandidateRecoverable => "publication not attempted",
             CookRunPhase::Succeeded => "candidate verified; publication not requested",
@@ -778,7 +777,15 @@ pub fn legal_actions(
     if !state.terminal || state.live_owner {
         actions.insert(A::Cancel);
     }
-    if state.fenced || state.live_owner || (!state.terminal && !state.liveness.is_reconcilable()) {
+    if state.live_owner || (!state.terminal && !state.liveness.is_reconcilable()) {
+        return actions;
+    }
+    if state.fenced {
+        // The mission fence admits no new attempt, but a candidate that
+        // already exists keeps its regate and publication path.
+        if matches!(state.phase, P::CandidateRecoverable | P::Succeeded) {
+            actions.insert(A::Recover);
+        }
         return actions;
     }
     match state.phase {
@@ -878,7 +885,9 @@ mod tests {
                 for live_owner in [false, true] {
                     let cancel = matches!(phase, P::Queued | P::Running) || live_owner;
                     let mut expected = match (fenced, phase) {
-                        (_, _) if fenced || live_owner => all(&[]),
+                        (_, _) if live_owner => all(&[]),
+                        // The fence keeps an existing candidate reachable only.
+                        (true, P::CandidateRecoverable | P::Succeeded) => all(&[A::Recover]),
                         (true, _) | (false, P::Queued | P::Continuing) => all(&[]),
                         (false, P::Running) => all(&[A::Recover]),
                         (false, P::CandidateRecoverable | P::Succeeded) => all(&[A::Recover]),
@@ -1090,8 +1099,13 @@ mod tests {
             serde_json::json!({}),
         ))
         .with_cook_index_fence(true);
-        assert!(fenced.fenced && !fenced.recoverable);
-        assert!(legal_actions(&fenced).is_empty());
+        // A cancelled mission keeps the candidate it already produced.
+        assert!(fenced.fenced && fenced.recoverable);
+        assert_eq!(legal_actions(&fenced), BTreeSet::from([A::Recover]));
+        let fenced_failure =
+            CookRunState::of(&record(RunExecutionState::Failed, serde_json::json!({})))
+                .with_cook_index_fence(true);
+        assert!(legal_actions(&fenced_failure).is_empty());
     }
 
     #[test]

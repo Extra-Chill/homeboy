@@ -29,8 +29,6 @@ pub(crate) fn preview_cook(
     }
     record_preview_phase(&mut progress, "input_validation");
     let retained_gate_contract = args.gates.has_retained_contract();
-    args.gates.snapshot_file_inputs()?;
-    args.repro.snapshot_file_inputs()?;
     // Authorization is a security boundary, not an unrelated task-input
     // validation, so preserve its precedence over backend guidance.
     validate_cook_source_authority(&args, provenance)?;

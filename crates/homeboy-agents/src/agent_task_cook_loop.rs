@@ -303,7 +303,7 @@ pub fn evaluate_cook_loop(options: AgentTaskCookLoopOptions) -> AgentTaskCookLoo
         .find(|gate| gate.classification == AgentTaskGateFailureClassification::Environment);
     if let Some(gate) = environment_failure {
         quality.summary = format!(
-            "stop: environment; gate `{}`: {}. Candidate preserved. After fixing the environment run `homeboy agent-task recover {}` to re-gate, or `homeboy agent-task recover {} --candidate-ref HEAD` from the local candidate worktree.",
+            "stop: environment; gate `{}`: {}. Candidate preserved. After fixing the environment run `homeboy agent-task recover {} --regate` to re-gate, or `homeboy agent-task recover {} --candidate-ref HEAD` from the local candidate worktree.",
             gate.gate_id, gate.summary, options.source_request.task_id, options.source_request.task_id
         );
     }
@@ -985,13 +985,21 @@ fn gate_failure(
         &gate.stderr,
     )
     .is_some();
+    // A Homeboy runner that reported its own infrastructure failure never
+    // judged the candidate, even when older evidence labels it candidate code.
+    let setup_failure = crate::agent_task_gate::homeboy_gate_setup_failure(
+        gate.exit_code,
+        &gate.stdout,
+        &gate.stderr,
+    )
+    .is_some();
     AgentTaskCookLoopGateFailure {
         gate_id: gate.id.clone(),
         visibility: gate.visibility,
         reveal_policy: gate.reveal_policy,
         command,
         exit_code: gate.exit_code,
-        classification: if environment_error.is_some() || missing_executable {
+        classification: if environment_error.is_some() || missing_executable || setup_failure {
             AgentTaskGateFailureClassification::Environment
         } else {
             gate.failure_evidence

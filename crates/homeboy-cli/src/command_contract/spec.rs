@@ -743,9 +743,9 @@ const AGENT_TASK_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[
 ];
 
 const WORKFLOW_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[paths_safety(
-    &["list", "validate"],
+    &["list", "validate", "status"],
     CommandSafetySpec::read_only(),
-    "reads registered workflow definitions and daemon cadences or validates a definition",
+    "reads registered workflow definitions, daemon cadences, or one instance's status, or validates a definition",
 )];
 
 const RUNS_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[

@@ -120,6 +120,14 @@ grep -Fq '"name":"@scope/widget"' "$out_file" || fail "evidence missing dependen
 
 echo "ok: real build + pack + install with peer dedup"
 
+run_helper() {
+    local settings="$1"
+    local consumer="$2"
+    HOMEBOY_SETTINGS_JSON="$settings" \
+        bash -c 'source "$1"; homeboy_apply_local_workspace_dependencies "$2"' \
+        _ "$HELPER" "$consumer" 2>&1
+}
+
 # --- Reuse at one clean commit -------------------------------------------------
 # Every consumer and pass at a clean commit reuses one build, and a consumer
 # that already has that tarball skips the install. Any uncommitted input
@@ -157,15 +165,45 @@ run_apply "$consumer_dir" >> "$reuse_out" 2>&1 || fail "dirty application failed
 [ "$(wc -l < "$builds_log" | tr -d ' ')" = 2 ] || fail "dirty repository reused a cached build"
 echo "ok: one build per clean commit, one install per consumer"
 
-# --- No-op cases ---------------------------------------------------------------
-run_helper() {
-    local settings="$1"
-    local consumer="$2"
-    HOMEBOY_SETTINGS_JSON="$settings" \
-        bash -c 'source "$1"; homeboy_apply_local_workspace_dependencies "$2"' \
-        _ "$HELPER" "$consumer" 2>&1
-}
+# --- Several file:-linked overrides --------------------------------------------
+# npm reifies the lockfile on every install, so installing overrides one at a
+# time reverts earlier ones to their `file:` link (homeboy#19629). Every
+# override must end up a real, built directory independent of its source.
+multi_dir="${TMP_DIR}/multi"
+multi_consumer="${multi_dir}/consumer"
+mkdir -p "$multi_consumer"
+for dep in alpha beta; do
+    mkdir -p "${multi_dir}/${dep}"
+    printf '{"name":"@scope/%s","version":"1.0.0","main":"dist/index.js","files":["dist"],"scripts":{"build":"node build.js"}}\n' "$dep" \
+        > "${multi_dir}/${dep}/package.json"
+    printf 'const fs = require("fs"); fs.mkdirSync("dist", {recursive:true}); fs.writeFileSync("dist/index.js", "module.exports = \\"%s\\";\\n");\n' "$dep" \
+        > "${multi_dir}/${dep}/build.js"
+done
+printf '%s\n' '{"name":"consumer","version":"1.0.0","private":true,"dependencies":{"@scope/alpha":"file:../alpha","@scope/beta":"file:../beta"}}' \
+    > "${multi_consumer}/package.json"
+( cd "$multi_consumer" && npm install --no-audit --no-fund >/dev/null 2>&1 ) || fail "multi consumer npm install failed"
+[ -L "${multi_consumer}/node_modules/@scope/alpha" ] || fail "multi fixture does not link alpha"
+multi_settings='{"local_workspace_dependencies":[{"name":"@scope/alpha","path":"../alpha","package_dir":".","package_manager":"npm"},{"name":"@scope/beta","path":"../beta","package_dir":".","package_manager":"npm"}]}'
+multi_out="${TMP_DIR}/multi.out"
+for pass in first second; do
+    run_helper "$multi_settings" "$multi_consumer" >> "$multi_out" \
+        || { sed 's/^/  /' "$multi_out" >&2; fail "multi override $pass pass failed"; }
+done
+[ "$(grep -c "installing built tarball into consumer" "$multi_out")" = 1 ] \
+    || { sed 's/^/  /' "$multi_out" >&2; fail "expected one install for the whole override set"; }
+for dep in alpha beta; do
+    rm -rf "${multi_dir}/${dep}/dist"
+done
+for dep in alpha beta; do
+    installed="${multi_consumer}/node_modules/@scope/${dep}"
+    [ -d "$installed" ] && [ ! -L "$installed" ] || { sed 's/^/  /' "$multi_out" >&2; fail "@scope/${dep} is not a real directory"; }
+    [ -f "${installed}/dist/index.js" ] || fail "@scope/${dep} lost its built output with the source"
+    ( cd "$multi_consumer" && node -e 'if (require(process.argv[1]) !== process.argv[2]) process.exit(1)' "@scope/${dep}" "$dep" ) \
+        || fail "@scope/${dep} does not resolve to its built output"
+done
+echo "ok: several file: overrides install together as real built packages"
 
+# --- No-op cases ---------------------------------------------------------------
 run_helper "" "$consumer_dir" >/dev/null || fail "empty settings should be a no-op"
 run_helper "{}" "$consumer_dir" >/dev/null || fail "empty object should be a no-op"
 run_helper '{"package_artifacts":["x"]}' "$consumer_dir" >/dev/null \
