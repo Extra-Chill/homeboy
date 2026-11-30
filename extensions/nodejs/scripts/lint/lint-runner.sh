@@ -3,6 +3,9 @@ set -euo pipefail
 
 # Node.js lint runner for `homeboy review lint`.
 #
+# When a lockfile exists and node_modules is absent, locked dependencies
+# (including devDependencies) are installed before the lint command runs.
+#
 # Detection order:
 #   1. HOMEBOY_NODE_LINT_COMMAND env var (full override)
 #   2. package.json scripts.lint (`{npm,pnpm,yarn} run lint`)
@@ -44,6 +47,15 @@ FIX_MODE="${HOMEBOY_FIX_ONLY:-0}"
 FINDINGS_FILE="${HOMEBOY_LINT_FINDINGS_FILE:-${PROJECT_PATH}/.node-lint-findings.json}"
 export HOMEBOY_LINT_FINDINGS_FILE="$FINDINGS_FILE"
 homeboy_lint_findings_require_writer
+
+# Baseline and candidate checkouts must lint the same way: install locked
+# dependencies first so lint scripts can find their dev tools (e.g. tsc).
+if ! homeboy_ensure_locked_node_dependencies; then
+    FAILED_STEP="Dependency install failed"
+    FAILURE_OUTPUT="Installing locked dependencies in ${HOMEBOY_PROJECT_DEPENDENCY_ROOT:-$PROJECT_PATH} failed. See output above."
+    homeboy_lint_findings_write_empty
+    exit 1
+fi
 
 # Detect if eslint is available locally (vendored in node_modules) — that's
 # our preferred runner because we can ask for JSON output.

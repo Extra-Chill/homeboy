@@ -53,6 +53,22 @@ homeboy_ensure_node_dependencies() {
     homeboy_project_ensure_dependencies
 }
 
+# Install locked dependencies (including devDependencies) when the dependency
+# root has a lockfile and node_modules is absent. Lint/typecheck scripts call
+# dev tools such as tsc, and a fresh baseline checkout has no node_modules.
+# Projects without a lockfile are left untouched.
+homeboy_ensure_locked_node_dependencies() {
+    local _dir="${HOMEBOY_PROJECT_DEPENDENCY_ROOT:-${HOMEBOY_PROJECT_ROOT:-}}"
+    local _lockfile
+    for _lockfile in pnpm-lock.yaml yarn.lock npm-shrinkwrap.json package-lock.json; do
+        if [ -f "${_dir}/${_lockfile}" ]; then
+            # NODE_ENV=production makes every package manager skip dev deps.
+            (unset NODE_ENV; homeboy_project_ensure_dependencies)
+            return
+        fi
+    done
+}
+
 # Check whether a script name is defined in package.json.
 # Returns 0 if defined, 1 otherwise. Uses node so we don't depend on jq.
 homeboy_has_npm_script() {
