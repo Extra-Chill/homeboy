@@ -4105,6 +4105,9 @@ fn cook_review_dossier_with_stores_and_review_form(
                 )
             })
             .collect(),
+        inherited_failures: crate::agent_task_review_dossier::inherited_failures_from_promotion(
+            verification_promotion,
+        ),
         self_review: recorded_self_review(lifecycle_store, successful_run_id, promotion),
         changed_public_contracts: Vec::new(),
         public_contract_evidence: None,
