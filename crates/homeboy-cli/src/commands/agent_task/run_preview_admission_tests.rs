@@ -1401,3 +1401,36 @@ fn preview_rejects_an_existing_unsafe_path_without_changing_it() {
         );
     });
 }
+
+/// #19524: controller admission prepares through `prepare_cook_request`, so a
+/// `--verify-file` program is validated there with the runner's reviewer-safety
+/// rule instead of only after the Cook waited in the Lab queue.
+#[test]
+fn cook_admission_rejects_verify_file_with_parent_escaping_path() {
+    crate::test_support::with_isolated_home(|_| {
+        let gate = tempfile::NamedTempFile::new().expect("gate file");
+        std::fs::write(gate.path(), "bash ../../scripts/check.sh\n").expect("write gate");
+        let mut args = cook(&[
+            "homeboy",
+            "agent-task",
+            "cook",
+            "--backend",
+            "fixture",
+            "--prompt",
+            "implement",
+            "--to-worktree",
+            "sample-plugin@fix-issue",
+            "--no-finalize",
+            "--verify-file",
+            gate.path().to_str().expect("UTF-8 gate path"),
+        ]);
+        let Err(error) = prepare_cook_request(&mut args, None) else {
+            panic!("parent-escaping gate path must fail at admission");
+        };
+        assert_eq!(error.details["field"], "verification", "{error:?}");
+        assert!(
+            error.message.contains("`../../scripts/check.sh`"),
+            "{error:?}"
+        );
+    });
+}

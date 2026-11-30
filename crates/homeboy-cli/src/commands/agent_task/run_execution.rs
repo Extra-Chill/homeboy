@@ -48,6 +48,10 @@ pub(crate) fn prepare_cook_request(
     // Every Cook path prepares here, including a queued admission's replay of
     // its raw argv, so the `--task-url` prompt is derived here too.
     default_cook_prompt_from_task_url(args);
+    // Gate files become gate programs here, so controller admission validates
+    // the same `--verify-file` program the runner later executes (#19524).
+    args.gates.snapshot_file_inputs()?;
+    args.repro.snapshot_file_inputs()?;
     let repository = resolve_cook_repository(args);
     let component = repository
         .as_ref()
@@ -332,8 +336,6 @@ pub(crate) fn run_cook(
     } = context;
     let retained_gate_contract = args.gates.has_retained_contract();
     snapshot_cook_prompt(&mut args)?;
-    args.gates.snapshot_file_inputs()?;
-    args.repro.snapshot_file_inputs()?;
     let repository = prepare_cook_request(&mut args, provenance)?;
     refuse_concurrent_task_cook(&args)?;
     confirm_model_override(&mut args)?;
