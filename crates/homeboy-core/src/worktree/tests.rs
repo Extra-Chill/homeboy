@@ -2231,6 +2231,60 @@ fn provider_admission_rejects_dirty_missing_primary_outside_and_branch_mismatch_
 }
 
 #[test]
+fn provider_admission_discards_staging_that_a_candidate_ref_preserves() {
+    let git_stdout =
+        |path: &Path, args: &[&str]| git::run_git(path, args, "git").unwrap().trim().to_string();
+    let source = git_repo();
+    let store = tempfile::tempdir().unwrap();
+    let worktree = sibling_worktree_path(source.path(), "provider-candidate");
+    run_git(
+        source.path(),
+        &["worktree", "add", "-b", "task", &worktree.to_string_lossy()],
+    );
+    let record = fixture_record(source.path(), &worktree);
+    write_record(store.path(), &record).unwrap();
+    let head = git_stdout(&worktree, &["rev-parse", "HEAD"]);
+
+    // A Cook staged its candidate, and the gate failed before cleanup.
+    fs::write(worktree.join("candidate.txt"), "candidate\n").unwrap();
+    run_git(&worktree, &["add", "candidate.txt"]);
+    let error = resolve_active_task_for_provider_admission_with_store(&record.id, store.path())
+        .expect_err("unpreserved staging must block reuse");
+    assert!(error.message.contains("not safe for reuse"));
+    assert!(!error.hints.is_empty(), "unaccounted dirt names a recovery");
+
+    let tree = git_stdout(&worktree, &["write-tree"]);
+    let candidate = git_stdout(
+        &worktree,
+        &["commit-tree", &tree, "-p", &head, "-m", "candidate"],
+    );
+    run_git(
+        &worktree,
+        &["update-ref", "refs/homeboy/candidates/cook-1", &candidate],
+    );
+
+    resolve_active_task_for_provider_admission_with_store(&record.id, store.path())
+        .expect("preserved candidate staging is reclaimed");
+    assert!(git_stdout(&worktree, &["status", "--porcelain"]).is_empty());
+    assert_eq!(git_stdout(&worktree, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        git_stdout(
+            &worktree,
+            &["rev-parse", "refs/homeboy/candidates/cook-1^{tree}"]
+        ),
+        tree
+    );
+
+    // Extra edits on top of a preserved tree are not accounted for.
+    run_git(&worktree, &["read-tree", &tree]);
+    run_git(&worktree, &["checkout-index", "-a", "-f"]);
+    fs::write(worktree.join("candidate.txt"), "edited\n").unwrap();
+    assert!(
+        resolve_active_task_for_provider_admission_with_store(&record.id, store.path()).is_err()
+    );
+}
+
+#[test]
 fn identityless_manifest_is_a_diagnostic_and_does_not_stop_residue_retirement() {
     let _home = crate::test_support::HomeGuard::new();
     let dir = tempfile::tempdir().unwrap();

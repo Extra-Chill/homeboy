@@ -1323,7 +1323,12 @@ pub(super) fn resolve_active_task_for_provider_admission_with_store(
         if worktree_missing {
             reasons.push("worktree directory is missing".to_string());
         }
-        if !worktree_missing && is_dirty_until(&worktree, None)? {
+        // Dirt that is exactly a preserved Homeboy candidate is accounted for:
+        // the tree stays reachable from its candidate ref, so discarding the
+        // staging loses nothing (#19532). Any other dirt blocks reuse.
+        let dirty = !worktree_missing && is_dirty_until(&worktree, None)?;
+        let preserved_candidate_staging = dirty && staging_is_preserved_candidate(&worktree)?;
+        if dirty && !preserved_candidate_staging {
             reasons.push("dirty worktree".to_string());
         }
         if primary_checkout {
@@ -1333,17 +1338,61 @@ pub(super) fn resolve_active_task_for_provider_admission_with_store(
             reasons.push("worktree path is outside the component checkout parent".to_string());
         }
         if !reasons.is_empty() {
-            return Err(Error::validation_invalid_argument(
+            let dirty_hint = reasons.iter().any(|reason| reason == "dirty worktree");
+            let error = Error::validation_invalid_argument(
                 "to_worktree",
                 format!("native worktree `{id}` is not safe for reuse"),
                 Some(id.to_string()),
                 Some(reasons),
-            ));
+            );
+            return Err(if dirty_hint {
+                error.with_hint(format!(
+                    "The changes in {} are not a preserved Homeboy candidate. Inspect them with `git -C {} status`, then commit or discard them before retrying.",
+                    worktree.display(),
+                    shell_arg(&worktree.display().to_string())
+                ))
+            } else {
+                error
+            });
         }
 
         verify_linked_worktree_identity(&source, &worktree, &record.branch)?;
+        if preserved_candidate_staging {
+            git::run_git(&worktree, &["reset", "--hard", "HEAD"], "git reset")?;
+        }
         Ok(record)
     })
+}
+
+/// Whether the worktree's only changes are a staged tree that a
+/// `refs/homeboy/candidates/*` commit already preserves: no unstaged edits,
+/// no untracked files, and the index tree matches a recorded candidate tree.
+fn staging_is_preserved_candidate(worktree: &Path) -> Result<bool> {
+    let unstaged = git::run_git(worktree, &["diff", "--name-only"], "git diff")?;
+    let untracked = git::run_git(
+        worktree,
+        &["ls-files", "--others", "--exclude-standard"],
+        "git ls-files",
+    )?;
+    if !unstaged.trim().is_empty() || !untracked.trim().is_empty() {
+        return Ok(false);
+    }
+    // An index with unmerged entries has no tree, so it cannot be preserved.
+    let Ok(staged_tree) = git::run_git(worktree, &["write-tree"], "git write-tree") else {
+        return Ok(false);
+    };
+    let candidate_trees = git::run_git(
+        worktree,
+        &[
+            "for-each-ref",
+            "--format=%(tree)",
+            "refs/homeboy/candidates/",
+        ],
+        "git for-each-ref",
+    )?;
+    Ok(candidate_trees
+        .lines()
+        .any(|tree| tree.trim() == staged_tree.trim()))
 }
 
 fn resolve_gitdir_pointer(base: &Path, pointer: &str) -> Option<PathBuf> {
