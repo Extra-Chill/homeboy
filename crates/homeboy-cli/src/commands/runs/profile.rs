@@ -281,7 +281,8 @@ mod tests {
                 attempt.buckets.iter().map(|b| b.bucket).collect::<Vec<_>>(),
                 ["setup", "agent", "verify", "finalize", "other"]
             );
-            assert_eq!(attempt.buckets.iter().map(|b| b.wall_ms).sum::<f64>(), 5.0);
+            // The five spans ran concurrently for 1 ms: elapsed time counts once.
+            assert_eq!(attempt.buckets.iter().map(|b| b.wall_ms).sum::<f64>(), 1.0);
             let (RunsOutput::Show(cook_show), _) =
                 super::super::handlers::show_run_in_store(&store, &cook.id).unwrap()
             else {

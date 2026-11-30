@@ -5,7 +5,10 @@ mod phase_spans;
 mod reliability;
 mod resource_profile;
 mod usage_buckets;
-pub use usage_buckets::{usage_buckets, AttemptUsage, BucketUsage, CookUsage};
+pub use usage_buckets::{
+    exclusive_wall_ms, span_class, usage_buckets, AttemptUsage, BucketUsage, CookUsage, SpanClass,
+    USAGE_BUCKETS,
+};
 mod verdict;
 #[cfg(test)]
 mod verdict_tests;
