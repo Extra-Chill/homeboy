@@ -342,4 +342,4 @@ Homeboy owns the rest: the parallel Cooks, the human approval, the exact-head me
 }
 ```
 
-`measure` writes `{"count", "ids", "items": [{"repo", "issue_url", "verify"}]}` to `$HOMEBOY_STEP_OUTPUT`. `confirm` writes `{"merge": [{"github", "number", "sha"}], "merge_count"}`. Static Site Importer's import findings loop (`tools/import-loop/loop.json`) is a full instance of this shape: there, `measure` is the import, evaluate and triage steps, and a `shipped` step waits for releases before the next pass.
+`measure` writes `{"count", "ids", "items": [{"repo", "issue_url", "verify"}]}` to `$HOMEBOY_STEP_OUTPUT`. `confirm` writes `{"merge": [{"github", "number", "sha"}], "merge_count"}`. Static Site Importer's import findings loop (`lab/import-loop/loop.json`) is a full instance of this shape: there, `measure` is the import, evaluate and triage steps, and a `shipped` step waits for releases before the next pass.
