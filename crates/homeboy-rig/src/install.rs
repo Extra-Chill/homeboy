@@ -820,6 +820,51 @@ pub fn verify_selected_spec(
     .with_hint(format!("Reinstall rig `{id}` from the intended package.")))
 }
 
+/// Whether `recorded` is a content digest taken before content hashes were
+/// scoped to the selected package. Installs from a git `//subpath` or a copied
+/// local subdirectory recorded the digest over the whole source root; when
+/// that digest still matches the source root, the package content is
+/// unchanged.
+pub fn is_legacy_scope_content_hash(
+    source_root: &Path,
+    package_path: &Path,
+    recorded: Option<&str>,
+) -> bool {
+    let Some(recorded) = recorded else {
+        return false;
+    };
+    let same_scope = match (source_root.canonicalize(), package_path.canonicalize()) {
+        (Ok(root), Ok(package)) => root == package,
+        _ => source_root == package_path,
+    };
+    !same_scope
+        && package_content_hash(source_root)
+            .ok()
+            .is_some_and(|hash| hash == recorded)
+}
+
+/// Return the package-scoped content hash of an installed selection and carry
+/// a legacy-scope digest forward: when the recorded digest was taken over the
+/// whole source root and still matches it, re-record the package-scoped digest
+/// so existing installs keep verifying without a reinstall.
+pub fn reconcile_recorded_content_hash(
+    config_root: &Path,
+    id: &str,
+    metadata: &mut RigSourceMetadata,
+    source_root: &Path,
+    package_path: &Path,
+) -> Result<String> {
+    let current = package_content_hash(package_path)?;
+    let recorded = metadata.source_content_hash.as_deref();
+    if recorded.is_some_and(|recorded| recorded != current)
+        && is_legacy_scope_content_hash(source_root, package_path, recorded)
+    {
+        metadata.source_content_hash = Some(current.clone());
+        write_source_metadata(config_root, id, metadata)?;
+    }
+    Ok(current)
+}
+
 pub(crate) fn installed_spec_sha256(path: &Path) -> Result<String> {
     spec_sha256(&read_json_value(path)?)
 }

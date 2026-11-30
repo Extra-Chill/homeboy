@@ -187,6 +187,12 @@ pub(super) struct LabOffloadRigPackageSource {
     pub source_ref: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub source_dirty: bool,
+    /// Package-scoped content digest recorded at install time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_content_hash: Option<String>,
+    /// Package-scoped content digest of the selected package now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_source_content_hash: Option<String>,
     pub freshness_verified: bool,
     pub freshness_status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -253,6 +259,8 @@ pub(super) fn sync_lab_offload_rigs(
                         current_source_revision: primary.source_snapshot.git_sha.clone(),
                         source_ref: primary.source_snapshot.git_branch.clone(),
                         source_dirty: primary.source_snapshot.dirty,
+                        source_content_hash: None,
+                        current_source_content_hash: None,
                         freshness_verified: primary.source_snapshot.git_sha.is_some(),
                         freshness_status: if primary.source_snapshot.git_sha.is_some() {
                             "verified".to_string()
@@ -275,7 +283,7 @@ pub(super) fn sync_lab_offload_rigs(
                     primary.source_snapshot.clone(),
                 )
         } else {
-            let metadata = metadata.ok_or_else(|| {
+            let mut metadata = metadata.ok_or_else(|| {
                     Error::validation_invalid_argument(
                         "rig",
                         format!(
@@ -311,6 +319,15 @@ pub(super) fn sync_lab_offload_rigs(
                 Path::new(&resolved_source.package_path),
                 &spec_path,
                 metadata.spec_sha256.as_deref(),
+            )?;
+            // Content drift that leaves the spec intact is freshness evidence,
+            // reported below; only spec divergence refuses the selection.
+            let current_content_hash = homeboy_rig::install::reconcile_recorded_content_hash(
+                &config_root,
+                rig_id,
+                &mut metadata,
+                Path::new(&resolved_source.source_root),
+                Path::new(&resolved_source.package_path),
             )?;
             let synced = sync_workspace(
                 runner_id,
@@ -364,6 +381,8 @@ pub(super) fn sync_lab_offload_rigs(
                 } else {
                     metadata.source_dirty
                 },
+                source_content_hash: metadata.source_content_hash.clone(),
+                current_source_content_hash: Some(current_content_hash),
                 linked: metadata.linked,
                 materialized: metadata.materialized,
                 freshness_verified: false,
@@ -436,6 +455,7 @@ pub(super) fn sync_lab_offload_rigs(
         }
 
         let remote_installed_path = rig_source_install::installed_rig_path_from_stdout(
+            runner_id,
             &output.stdout,
             rig_id,
             expected_spec.as_deref(),
@@ -471,16 +491,42 @@ pub(super) fn sync_lab_offload_rigs(
 /// rig subsystem and the contract's fail-closed rule. The wire tags
 /// (`verified` / `stale` / `unknown`) are unchanged so consumers of this
 /// evidence keep reading the same vocabulary.
+///
+/// This is the single place package drift is judged: a moved revision or
+/// changed package content (whose spec still matches the recorded install,
+/// which `verify_selected_spec` enforces beforehand) reports `stale` here
+/// rather than refusing the selection.
 fn with_lab_package_freshness(
     rig_id: &str,
     mut package_source: LabOffloadRigPackageSource,
 ) -> LabOffloadRigPackageSource {
     let subject = format!("rig `{rig_id}` installed package source");
-    let currency = materialization_currency::compare_source_revisions(
+    // Installs record the abbreviated revision while the snapshot reports the
+    // full one; the same commit must not read as drift.
+    let recorded_revision = package_source.source_revision.as_deref();
+    let observed_revision = package_source.current_source_revision.as_deref();
+    let observed_revision = match (recorded_revision, observed_revision) {
+        (Some(recorded), Some(observed)) if same_commit(recorded, observed) => Some(recorded),
+        _ => observed_revision,
+    };
+    let mut currency = materialization_currency::compare_source_revisions(
         &subject,
-        package_source.source_revision.as_deref(),
-        package_source.current_source_revision.as_deref(),
+        recorded_revision,
+        observed_revision,
     );
+    let content_message = match (
+        &currency,
+        package_source.source_content_hash.as_deref(),
+        package_source.current_source_content_hash.as_deref(),
+    ) {
+        (Currency::Current, Some(recorded), Some(current)) if recorded != current => Some(format!(
+            "installed package content {recorded} differs from current package content {current}"
+        )),
+        _ => None,
+    };
+    if let Some(message) = content_message.as_ref() {
+        currency = Currency::stale(message.clone());
+    }
 
     let refresh_command = format!(
         "homeboy rig install {} --id {} --reinstall",
@@ -497,17 +543,19 @@ fn with_lab_package_freshness(
         Currency::Stale { .. } => {
             package_source.freshness_verified = false;
             package_source.freshness_status = "stale".to_string();
-            package_source.freshness_message = Some(format!(
-                "installed source revision {} differs from current source revision {}",
-                package_source
-                    .source_revision
-                    .as_deref()
-                    .unwrap_or("<missing>"),
-                package_source
-                    .current_source_revision
-                    .as_deref()
-                    .unwrap_or("<missing>")
-            ));
+            package_source.freshness_message = Some(content_message.unwrap_or_else(|| {
+                format!(
+                    "installed source revision {} differs from current source revision {}",
+                    package_source
+                        .source_revision
+                        .as_deref()
+                        .unwrap_or("<missing>"),
+                    package_source
+                        .current_source_revision
+                        .as_deref()
+                        .unwrap_or("<missing>")
+                )
+            }));
             package_source.refresh_command = Some(refresh_command);
         }
         Currency::Unknown { .. } => {
@@ -521,6 +569,21 @@ fn with_lab_package_freshness(
         }
     }
     package_source
+}
+
+/// Whether an abbreviated and a full commit id name the same commit.
+fn same_commit(left: &str, right: &str) -> bool {
+    let (short, long) = if left.len() <= right.len() {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    short.len() >= 7
+        && short.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && long.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && long
+            .to_ascii_lowercase()
+            .starts_with(&short.to_ascii_lowercase())
 }
 
 pub(super) fn remap_rig_default_component_to_primary_snapshot(
@@ -1853,6 +1916,7 @@ mod tests {
                 synced.package_source.source_revision.as_deref(),
                 Some(revision_b.as_str())
             );
+            assert_eq!(synced.package_source.freshness_status, "verified");
             assert_eq!(
                 synced.remote_installed_path.as_deref(),
                 installed_path.to_str()
@@ -2878,13 +2942,30 @@ mod tests {
     fn lab_package_source_freshness_verifies_only_a_matching_revision_pair() {
         let refresh =
             "homeboy rig install /runner/_lab_workspaces/homeboy-rigs --id studio --reinstall";
+        let full = "abc1234def567890abc1234def567890abc12345";
         let cases = [
-            (Some("def5678"), "stale", "abc1234", Some(refresh)),
-            (None, "unknown", "could not be verified", Some(refresh)),
-            (Some("abc1234"), "verified", "", None),
+            (Some("def5678"), None, "stale", "abc1234", Some(refresh)),
+            (
+                None,
+                None,
+                "unknown",
+                "could not be verified",
+                Some(refresh),
+            ),
+            (Some("abc1234"), None, "verified", "", None),
+            // The snapshot's full id names the recorded abbreviated commit.
+            (Some(full), None, "verified", "", None),
+            // Same commit, changed package content: stale, not refused.
+            (
+                Some("abc1234"),
+                Some("changed"),
+                "stale",
+                "installed package content recorded",
+                Some(refresh),
+            ),
         ];
 
-        for (current, status, message, refresh_command) in cases {
+        for (current, current_content, status, message, refresh_command) in cases {
             let package = with_lab_package_freshness(
                 "studio",
                 LabOffloadRigPackageSource {
@@ -2900,6 +2981,10 @@ mod tests {
                     // Revision evidence cannot see uncommitted edits, so a dirty
                     // source still verifies on a matching pair.
                     source_dirty: true,
+                    source_content_hash: Some("recorded".to_string()),
+                    current_source_content_hash: Some(
+                        current_content.unwrap_or("recorded").to_string(),
+                    ),
                     freshness_verified: false,
                     freshness_status: String::new(),
                     freshness_message: None,
@@ -3060,6 +3145,7 @@ mod tests {
         for stdout in [enveloped.to_string(), installed.to_string()] {
             assert_eq!(
                 rig_source_install::installed_rig_path_from_stdout(
+                    "lab",
                     &stdout,
                     "target-rig",
                     Some("selected")
@@ -3069,6 +3155,7 @@ mod tests {
                 Some("/rigs/target.json")
             );
             assert!(rig_source_install::installed_rig_path_from_stdout(
+                "lab",
                 &stdout,
                 "target-rig",
                 Some("other")
@@ -3077,6 +3164,40 @@ mod tests {
             .message
             .contains("did not verify the selected spec"));
         }
+    }
+
+    #[test]
+    fn installed_rig_receipt_without_spec_digest_names_the_runner_upgrade() {
+        let older_runner = serde_json::json!({
+            "installed": [{ "id": "target-rig", "path": "/rigs/target.json" }]
+        })
+        .to_string();
+
+        let error = rig_source_install::installed_rig_path_from_stdout(
+            "lab",
+            &older_runner,
+            "target-rig",
+            Some("selected"),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.code, homeboy_core::ErrorCode::RunnerCapabilityMissing);
+        assert!(error
+            .hints
+            .iter()
+            .any(|hint| hint.message.contains("homeboy runner refresh-homeboy lab")));
+        // Without an expected digest the receipt is still accepted.
+        assert_eq!(
+            rig_source_install::installed_rig_path_from_stdout(
+                "lab",
+                &older_runner,
+                "target-rig",
+                None
+            )
+            .unwrap()
+            .as_deref(),
+            Some("/rigs/target.json")
+        );
     }
 
     #[test]

@@ -116,6 +116,74 @@ mod discovery {
         assert!(!metadata.linked);
         assert!(std::path::Path::new(&metadata.package_path).exists());
     }
+
+    #[test]
+    fn subpath_install_with_legacy_root_scope_digest_keeps_verifying() {
+        let _home = HomeGuard::new();
+        let config_root = test_config_root();
+        let repo = tempfile::tempdir().expect("repo");
+        let package = repo.path().join("packages/team");
+        write_rig(&package, "alpha", &minimal_rig("alpha"));
+        fs::write(repo.path().join("README.md"), "outside the package").expect("readme");
+        init_main(repo.path());
+        commit_all(repo.path(), "rigs");
+
+        install_with_local_source_copy(
+            &config_root,
+            package.to_str().expect("package path"),
+            None,
+            false,
+            true,
+        )
+        .expect("copy install");
+        let mut metadata = read_source_metadata_in_root(&config_root, "alpha").expect("metadata");
+        let source_root = std::path::PathBuf::from(metadata.source_root.clone().expect("root"));
+        let package_path = std::path::PathBuf::from(&metadata.package_path);
+        let package_scope = metadata
+            .source_content_hash
+            .clone()
+            .expect("package digest");
+        let root_scope = crate::package_content_hash(&source_root).expect("root digest");
+        assert_ne!(package_scope, root_scope);
+
+        // An install recorded before the scope change carries the root digest.
+        metadata.source_content_hash = Some(root_scope.clone());
+        crate::install::write_source_metadata(&config_root, "alpha", &metadata).expect("write");
+        assert!(crate::install::is_legacy_scope_content_hash(
+            &source_root,
+            &package_path,
+            Some(&root_scope)
+        ));
+
+        let current = crate::install::reconcile_recorded_content_hash(
+            &config_root,
+            "alpha",
+            &mut metadata,
+            &source_root,
+            &package_path,
+        )
+        .expect("reconcile");
+        assert_eq!(current, package_scope);
+        assert_eq!(
+            read_source_metadata_in_root(&config_root, "alpha")
+                .expect("metadata")
+                .source_content_hash,
+            Some(package_scope.clone()),
+            "the package-scoped digest is re-recorded"
+        );
+
+        // A digest that matches neither scope is real drift and stays recorded.
+        metadata.source_content_hash = Some("changed".to_string());
+        crate::install::reconcile_recorded_content_hash(
+            &config_root,
+            "alpha",
+            &mut metadata,
+            &source_root,
+            &package_path,
+        )
+        .expect("reconcile drift");
+        assert_eq!(metadata.source_content_hash.as_deref(), Some("changed"));
+    }
 }
 
 mod materialization {

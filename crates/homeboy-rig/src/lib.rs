@@ -239,7 +239,15 @@ fn package_evidence_from_metadata(id: &str, metadata: RigSourceMetadata) -> RigP
         metadata.source_content_hash.as_deref(),
         current_source_content_hash.as_deref(),
     ) {
-        if installed == current && installed_hash == current_hash {
+        // Installs recorded before content hashes were scoped to the selected
+        // package carry a source-root digest; an unchanged root still verifies.
+        let content_matches = installed_hash == current_hash
+            || install::is_legacy_scope_content_hash(
+                Path::new(&source_root),
+                Path::new(&package_root),
+                Some(installed_hash),
+            );
+        if installed == current && content_matches {
             (RigPackageFreshness::Verified, None)
         } else {
             (
