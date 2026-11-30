@@ -443,6 +443,15 @@ impl SelectedGateEnvironment {
             "RUSTUP_HOME".to_string(),
             overlay.join("rustup").display().to_string(),
         );
+        // The overlay carries only `toolchains/<name>`, no rustup default. Pin
+        // the toolchain so every rustup proxy in the gate (nested `cargo fmt`,
+        // checkouts without `rust-toolchain`) selects the one on PATH.
+        if let Some(toolchain) = toolchain_cargo_relative.iter().nth(1) {
+            self.values.insert(
+                "RUSTUP_TOOLCHAIN".to_string(),
+                toolchain.to_string_lossy().to_string(),
+            );
+        }
         let toolchain_bin = overlay
             .join("rustup")
             .join(&toolchain_cargo_relative)
