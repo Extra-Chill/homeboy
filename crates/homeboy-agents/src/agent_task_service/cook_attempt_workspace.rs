@@ -359,18 +359,20 @@ pub fn rebased_gate_base(
         let target = target_branch.map(str::trim).filter(|t| !t.is_empty())?;
         let target_sha = resolve_target_branch(workspace, target)?;
         let current = git(workspace, &["merge-base", &target_sha, head], None).ok()?;
-        let diffed = git(workspace, &["merge-base", base, head], None).ok()?;
-        if current == diffed {
-            return None;
-        }
-        let older = std::process::Command::new("git")
+        // The candidate carries target commits `base` lacks: diffing from
+        // `base` would count them. `base` is not necessarily on the target
+        // branch (a review rework's base is the old PR head, which a
+        // history-preserving candidate keeps as a parent), so ask whether the
+        // current merge base is behind `base`, not whether `base` is on trunk.
+        let behind_base = std::process::Command::new("git")
             .arg("-C")
             .arg(workspace)
-            .args(["merge-base", "--is-ancestor", &diffed, &current])
+            .args(["merge-base", "--is-ancestor", &current, base])
             .status()
             .ok()?
-            .success();
-        older.then_some(current)
+            .code()?;
+        // Exit 1 is "not an ancestor"; anything else keeps `base`.
+        (behind_base == 1).then_some(current)
     };
     resolve().unwrap_or_else(|| base.to_string())
 }
@@ -564,6 +566,25 @@ mod tests {
         assert!(changed_since(&git, &old_pr_head).contains(&"docs/changelog.md".to_string()));
 
         let base = rebased_gate_base(dir.path(), &old_pr_head, &head, Some("main"));
+        assert_eq!(base, git(&["rev-parse", "main"]));
+        assert_eq!(changed_since(&git, &base), vec!["feature.rs".to_string()]);
+
+        // The published candidate keeps the old PR head as a parent so its
+        // push stays a fast-forward; the trunk commits it picks up through the
+        // rebased parent are still not candidate edits.
+        let tree = git(&["rev-parse", "HEAD^{tree}"]);
+        let published = git(&[
+            "commit-tree",
+            &tree,
+            "-p",
+            &old_pr_head,
+            "-p",
+            &head,
+            "-m",
+            "homeboy: cook candidate",
+        ]);
+        git(&["reset", "-q", "--hard", &published]);
+        let base = rebased_gate_base(dir.path(), &old_pr_head, &published, Some("main"));
         assert_eq!(base, git(&["rev-parse", "main"]));
         assert_eq!(changed_since(&git, &base), vec!["feature.rs".to_string()]);
     }
