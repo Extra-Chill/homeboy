@@ -59,40 +59,63 @@ pub fn gate_failure_projection(promotion: &Value) -> Option<Value> {
                 .map(|command| homeboy_core::redaction::redact_string(&command))
         })
         .flatten();
+    let stdout = stream_text(gate, "stdout");
+    let stderr = stream_text(gate, "stderr");
+    let nested = nested_review_result(stdout);
+    let failed_tests = revealed
+        .then(|| failed_test_ids(gate, nested.as_ref()))
+        .unwrap_or_default();
     let output_tail = revealed.then(|| {
-        let stream = |name: &str| {
-            [
-                format!("/{name}"),
-                format!("/lab_receipt/{name}"),
-                format!("/failure_evidence/{name}_tail"),
-            ]
-            .iter()
-            .find_map(|path| text(path).filter(|s| !s.is_empty()))
-            .unwrap_or("")
+        let combined = match nested.as_ref() {
+            // A nested Homeboy review envelope is read structurally: its raw
+            // bytes end in the last passing tests, never the failure (#19585).
+            Some(nested) => nested.excerpt(&failed_tests, stderr),
+            None => [stdout, stderr]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n"),
         };
-        let combined = [stream("stdout"), stream("stderr")]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
         let combined = if combined.is_empty() && unavailable {
             text("/lab_receipt/diagnostic/details/diagnostic/details/stderr")
                 .or_else(|| text("/lab_receipt/diagnostic/details/stderr"))
                 .or_else(|| text("/lab_receipt/diagnostic/message"))
                 .unwrap_or("")
+                .to_string()
         } else {
-            &combined
+            combined
         };
-        let lines = combined.lines().collect::<Vec<_>>();
+        let plain = strip_escaped_ansi(&crate::agent_task_review_dossier::plain_text(&combined));
+        let lines = plain.lines().collect::<Vec<_>>();
         homeboy_core::redaction::redact_string(&lines[lines.len().saturating_sub(40)..].join("\n"))
     });
     let transport = unavailable
         .then(|| transport_diagnostic(&gate["lab_receipt"]))
         .flatten();
-    let label = text("/label").or_else(|| text("/id")).unwrap_or("verify");
+    // A materialized `--verify @file` program is named by its content hash,
+    // which means nothing to a reviewer; name the gate by its command instead.
+    let label = text("/label").filter(|label| !is_materialized_label(label));
+    let gate_name = match (label, command.as_deref()) {
+        (Some(label), _) => format!("{label}#{}", index + 1),
+        (None, Some(command)) if !command.is_empty() && text("/label").is_some() => {
+            command.to_string()
+        }
+        _ => format!(
+            "{}#{}",
+            text("/id")
+                .filter(|id| !is_materialized_label(id))
+                .unwrap_or("verify"),
+            index + 1
+        ),
+    };
+    let test_counts = revealed
+        .then(|| nested.as_ref().and_then(|nested| nested.counts.clone()))
+        .flatten();
     Some(json!({
-        "gate": format!("{label}#{}", index + 1),
+        "gate": gate_name,
         "command": command,
+        "failed_tests": failed_tests,
+        "test_counts": test_counts,
         "exit_code": gate.get("exit_code").or_else(|| gate.pointer("/lab_receipt/exit_code")).or_else(|| gate.pointer("/failure_evidence/exit_code")),
         "error_code": transport.and_then(|cause| cause["code"].as_str()),
         "message": transport.and_then(|cause| cause["message"].as_str()),
@@ -102,6 +125,152 @@ pub fn gate_failure_projection(promotion: &Value) -> Option<Value> {
         "output_tail": output_tail,
         "artifact": gate.pointer("/lab_receipt/artifact_ref").or_else(|| gate.get("artifact_ref")),
     }))
+}
+
+/// Maximum failing test ids surfaced on the failure projection.
+const MAX_FAILED_TESTS: usize = 20;
+
+fn stream_text<'a>(gate: &'a Value, name: &str) -> &'a str {
+    [
+        format!("/{name}"),
+        format!("/lab_receipt/{name}"),
+        format!("/failure_evidence/{name}_tail"),
+    ]
+    .iter()
+    .find_map(|path| {
+        gate.pointer(path)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    })
+    .unwrap_or("")
+}
+
+/// The structured result of a nested `homeboy review test` (or `test`) whose
+/// command-result envelope is the gate's stdout.
+struct NestedReview {
+    summary: Option<String>,
+    counts: Option<Value>,
+    failed_test_ids: Vec<String>,
+    stdout_tail: String,
+    stderr_tail: String,
+}
+
+impl NestedReview {
+    /// The nested review's own failure excerpt: summary, counts, failing
+    /// tests, then its runner stderr (and stdout only when nothing else names
+    /// the failure).
+    fn excerpt(&self, failed_tests: &[String], outer_stderr: &str) -> String {
+        let mut lines = Vec::new();
+        if let Some(summary) = &self.summary {
+            lines.push(summary.clone());
+        }
+        if let Some(counts) = &self.counts {
+            let count = |key: &str| counts[key].as_u64().unwrap_or(0);
+            lines.push(format!(
+                "Tests: {} failed | {} passed | {} skipped ({} total)",
+                count("failed"),
+                count("passed"),
+                count("skipped"),
+                count("total")
+            ));
+        }
+        lines.extend(failed_tests.iter().map(|id| format!("FAILED {id}")));
+        for tail in [self.stderr_tail.as_str(), outer_stderr] {
+            if !tail.trim().is_empty() {
+                lines.push(tail.trim_end().to_string());
+            }
+        }
+        if failed_tests.is_empty()
+            && self.stderr_tail.trim().is_empty()
+            && !self.stdout_tail.trim().is_empty()
+        {
+            lines.push(self.stdout_tail.trim_end().to_string());
+        }
+        lines.join("\n")
+    }
+}
+
+fn nested_review_result(stdout: &str) -> Option<NestedReview> {
+    let value = serde_json::from_str::<Value>(stdout.trim()).ok()?;
+    let data = value
+        .get("data")
+        .filter(|data| data.is_object())
+        .unwrap_or(&value);
+    let is_test_result = ["test_counts", "test_runtime_evidence", "raw_output"]
+        .iter()
+        .any(|key| data.get(*key).is_some_and(|field| !field.is_null()));
+    if !is_test_result {
+        return None;
+    }
+    let str_at = |path: &str| {
+        data.pointer(path)
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+    };
+    Some(NestedReview {
+        summary: str_at("/failure/summary"),
+        counts: data.get("test_counts").filter(|c| c.is_object()).cloned(),
+        failed_test_ids: data
+            .pointer("/test_runtime_evidence/failed_test_ids")
+            .and_then(Value::as_array)
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        stdout_tail: str_at("/raw_output/stdout_tail").unwrap_or_default(),
+        stderr_tail: str_at("/raw_output/stderr_tail").unwrap_or_default(),
+    })
+}
+
+/// Failing test ids from the gate's own failure evidence (parsed from the full
+/// output before tails were cut) and any nested review result.
+fn failed_test_ids(gate: &Value, nested: Option<&NestedReview>) -> Vec<String> {
+    let evidence = gate
+        .pointer("/failure_evidence/failed_tests")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|test| test["id"].as_str().map(str::trim));
+    let nested = nested
+        .into_iter()
+        .flat_map(|nested| nested.failed_test_ids.iter().map(String::as_str));
+    let mut ids: Vec<String> = Vec::new();
+    for id in evidence.chain(nested) {
+        if !id.is_empty() && !ids.iter().any(|known| known == id) {
+            ids.push(homeboy_core::redaction::redact_string(id));
+        }
+        if ids.len() == MAX_FAILED_TESTS {
+            break;
+        }
+    }
+    ids
+}
+
+/// Whether a gate label is a machine-materialized file name carrying a content
+/// hash (`1-verify-<sha256>.txt`) rather than a reviewer-chosen name.
+fn is_materialized_label(label: &str) -> bool {
+    let mut run = 0;
+    for ch in label.chars() {
+        run = if ch.is_ascii_hexdigit() { run + 1 } else { 0 };
+        if run >= 32 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Remove ANSI color sequences that survived as escaped text inside a JSON
+/// string (`\u001b[32m`) or a caret rendering (`^[[32m`).
+fn strip_escaped_ansi(text: &str) -> String {
+    let pattern = regex::Regex::new(r"(?:\\u001[bB]|\\\^\[|\^\[|\\e|\\x1[bB])\[[0-9;?]*[@-~]")
+        .expect("valid escaped ANSI pattern");
+    pattern.replace_all(text, "").replace("\\^[", "")
 }
 
 // Follow only diagnostic wrappers, never arbitrary output or user data.
@@ -165,6 +334,29 @@ mod tests {
             .unwrap()
             .contains("not_connected"));
         assert_eq!(failure["reason"], "gate_environment_unavailable");
+    }
+
+    /// Raw output that is not a parseable envelope still loses escaped and
+    /// literal ANSI color sequences.
+    #[test]
+    fn output_tail_strips_escaped_and_literal_ansi() {
+        let report = json!({"deterministic_gates": [{
+            "id": "gate-1", "status": "failed", "exit_code": 1,
+            "stdout": "\"stdout_tail\": \" \\u001b[32m✓\\u001b[39m a.test.ts\n\\^[[31m✗\\^[[39m b.test.ts\n\u{1b}[1mdone\u{1b}[0m",
+        }]});
+        let failure = gate_failure_projection(&report).unwrap();
+        let tail = failure["output_tail"].as_str().unwrap();
+        assert!(!tail.contains("\\^[") && !tail.contains("\\u001b") && !tail.contains('\u{1b}'));
+        assert!(
+            tail.contains("✗ b.test.ts") && tail.contains("done"),
+            "{tail}"
+        );
+        assert_eq!(failure["gate"], "gate-1#1");
+        assert!(is_materialized_label(&format!(
+            "1-verify-{}.txt",
+            "ab".repeat(32)
+        )));
+        assert!(!is_materialized_label("verify-tests.sh"));
     }
 
     /// A gate whose setup failed before a verdict projects as infrastructure
