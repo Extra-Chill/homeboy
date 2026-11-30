@@ -52,6 +52,11 @@ mod cook_summary;
 pub(crate) use cook_summary::cook_summary_in_store;
 pub use cook_summary::{cook_summary, cook_summary_for_run};
 mod cook_continuation;
+/// `agent-task cook-feedback`: record review feedback and admit its consumer.
+mod cook_feedback;
+pub use cook_feedback::{
+    submit_cook_feedback, CookFeedbackSubmission, COOK_FEEDBACK_RESULT_SCHEMA,
+};
 mod cook_lineage;
 pub(crate) mod cook_pre_execution;
 mod cook_prior_candidate;
@@ -116,10 +121,11 @@ pub use cook_pre_execution::{recover_recipe_attempt, retryable_pre_execution_fai
 pub use cook_promotion::*;
 pub use cook_recipe::*;
 pub use cook_recovery::{
-    cook_recovery_delegation, ensure_recover_failure_contract, is_store_contention,
-    is_store_contention_message, plan_cook_recovery, plan_cook_recovery_recorded,
-    prepare_admitted_recovery_continuation, published_feedback_admission, recover_cook,
-    recovers_as_run, with_store_contention_backoff, CookPublishRequest, CookRecoveryOverrides,
+    cook_recovery_delegation, ensure_recover_failure_contract, is_review_rework_budget_spent,
+    is_store_contention, is_store_contention_message, plan_cook_recovery,
+    plan_cook_recovery_recorded, prepare_admitted_recovery_continuation,
+    published_feedback_admission, published_feedback_candidate, recover_cook, recovers_as_run,
+    with_store_contention_backoff, CookPublishRequest, CookRecoveryOverrides,
     CookRecoveryPerformer, CookRecoveryPlan, CookRecoveryReport, CookRecoveryRequest,
     CookRecoveryStep, CookRegateInputs, CookReplaceGatesRequest, CookReplacementProof,
     COOK_RECOVERY_SCHEMA, RECOVER_UNDECLARED_FAILURE_CODE, STORE_BUSY_CODE,

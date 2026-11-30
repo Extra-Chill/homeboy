@@ -1256,10 +1256,9 @@ fn plan_cook_recovery_for_cook(id: &str, live_probes: bool) -> Result<CookRecove
     let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
     let pending_feedback = crate::agent_task_feedback::has_pending(&store, &recipe.cook_id);
     let publication = published_pull_request(&record);
-    let step = if let Some(pr) = publication.as_deref().filter(|_| pending_feedback) {
-        let admission = published_feedback_budget(&recipe).and_then(|()| {
+    let step = if publication.is_some() && pending_feedback {
+        let admission = published_feedback_decision(&store, &recipe, live_probes).and_then(|_| {
             if live_probes {
-                check_published_pr_open(pr)?;
                 super::retry_admission(&run_id)
             } else {
                 super::execution::retry_admission_for_projection(&store, &run_id).map(|_| ())
@@ -1296,11 +1295,17 @@ fn plan_cook_recovery_for_cook(id: &str, live_probes: bool) -> Result<CookRecove
             CookRecoveryStep::none("The Cook recipe or its recovery context could not be read.")
         })
     };
-    if live_probes && pending_feedback && publication.is_none() && step == CookRecoveryStep::Retry {
-        if let Some((pr, _)) = latest_published_attempt(&store, &recipe)? {
-            check_published_pr_open(&pr)?;
+    // A failed review-rework successor retries inside the same rework budget
+    // and against the same open PR as the feedback that started it.
+    let step = if pending_feedback && publication.is_none() && step == CookRecoveryStep::Retry {
+        match published_feedback_decision(&store, &recipe, live_probes) {
+            Ok(_) => step,
+            Err(error) if live_probes => return Err(error),
+            Err(error) => CookRecoveryStep::none(error.message),
         }
-    }
+    } else {
+        step
+    };
     Ok(CookRecoveryPlan {
         cook_id: recipe.cook_id,
         run_id,
@@ -1346,31 +1351,130 @@ fn refuse_regate_over_live_gate(run_id: &str, cook_id: &str) -> Result<()> {
     Err(error)
 }
 
-/// Refuse published review revisions before recording feedback when the PR
-/// cannot be updated or the durable Cook budget has no successor slot.
+/// The one admission decision for review feedback on a published Cook.
+///
+/// `agent-task cook-feedback` asks it before recording feedback, and
+/// `agent-task cook --task-url <PR>` asks it before routing an owned PR to
+/// that command, so the two never disagree about whether feedback can land.
+/// `Ok` means the owning Cook can take a review rework (or has no
+/// publication, so ordinary recovery decides); an error is the refusal.
 pub fn published_feedback_admission(id: &str) -> Result<()> {
     let key = resolve_cook_key(id)?;
     let recipe = super::load_recipe(&key)?;
     let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
-    let Some((pr, record)) = latest_published_attempt(&store, &recipe)? else {
-        return Ok(());
+    published_feedback_decision(&store, &recipe, true).map(|_| ())
+}
+
+const REVIEW_REWORK_BUDGET_SPENT: &str = "cook_feedback.review_rework_budget";
+
+/// Whether `error` is the admission decision's refusal because the owning
+/// Cook's review rework has spent its attempt budget, so a new Cook may adopt
+/// the PR. Any other refusal (closed PR, GitHub unreachable) is not a handoff.
+pub fn is_review_rework_budget_spent(error: &Error) -> bool {
+    error.details["field"] == REVIEW_REWORK_BUDGET_SPENT
+}
+
+/// The candidate review feedback binds to by default: the head the Cook's
+/// latest publication pushed to its PR, never a superseded attempt's
+/// candidate. `None` when the Cook has no publication.
+pub fn published_feedback_candidate(id: &str) -> Result<Option<String>> {
+    let key = resolve_cook_key(id)?;
+    let recipe = super::load_recipe(&key)?;
+    let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
+    let Some((_, _, record)) = latest_published_attempt_before(&store, &recipe, u32::MAX)? else {
+        return Ok(None);
+    };
+    let publication = super::CookDelivery::from_run_metadata(&record.metadata)
+        .and_then(|delivery| delivery.publication);
+    Ok(publication
+        .as_ref()
+        .and_then(|publication| {
+            publication
+                .pushed_sha
+                .clone()
+                .or(publication.commit.clone())
+        })
+        .or_else(|| crate::agent_task_feedback::candidate_sha(&record)))
+}
+
+/// `Ok(None)`: no publication. `Ok(Some(pr))`: a review rework of `pr` is
+/// admissible. With `live_probes`, the PR must also still be open on GitHub.
+fn published_feedback_decision(
+    store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    recipe: &super::cook_recipe::AgentTaskCookRecipe,
+    live_probes: bool,
+) -> Result<Option<String>> {
+    let Some((_, pr, record)) = latest_published_attempt_before(store, recipe, u32::MAX)? else {
+        return Ok(None);
     };
     let latest = recipe
         .attempts
         .last()
         .expect("validated recipe has an attempt");
-    // A zero-execution failure can be replaced in place, even when the
-    // published revision used the final attempt slot.
-    if latest.run_id == record.run_id
-        || !store
+    // A zero-execution failure is replaced in place, so it needs no new slot.
+    let replaces_latest = latest.run_id != record.run_id
+        && store
             .read_record_bounded(&latest.run_id)
             .is_ok_and(|latest| {
                 super::cook_pre_execution::can_replace_pre_execution_attempt(&latest)
-            })
-    {
-        published_feedback_budget(&recipe)?;
+            });
+    let next_attempt = latest.attempt.saturating_add(1);
+    if !replaces_latest && next_attempt > cook_attempt_limit(store, recipe, next_attempt)? {
+        let url = published_feedback_pr_url(&pr).unwrap_or(&pr);
+        let command = format!(
+            "homeboy agent-task cook --task-url {}",
+            homeboy_core::error::posix_quote_arg(url)
+        );
+        return Err(Error::validation_invalid_argument(
+            REVIEW_REWORK_BUDGET_SPENT,
+            format!(
+                "The review rework of {url} has used its attempt budget. Rework the PR with a new Cook on its existing head branch: `{command}`."
+            ),
+            Some(recipe.cook_id.clone()),
+            Some(vec![command]),
+        ));
     }
-    check_published_pr_open(&pr)
+    if live_probes {
+        check_published_pr_open(&pr)?;
+    }
+    Ok(Some(pr))
+}
+
+/// The highest attempt number `attempt` may have.
+///
+/// A review rework is new work: every attempt after the Cook's latest
+/// publication (earlier than `attempt`) gets the Cook's own `--attempts`
+/// budget again, and the attempts that produced the publication don't count.
+pub(super) fn cook_attempt_limit(
+    store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    recipe: &super::cook_recipe::AgentTaskCookRecipe,
+    attempt: u32,
+) -> Result<u32> {
+    let max_attempts = recipe
+        .retry_budget
+        .get("max_attempts")
+        .and_then(Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+        .ok_or_else(|| {
+            Error::validation_invalid_argument(
+                "cook_recipe.retry_budget.max_attempts",
+                "durable Cook recipe is missing a valid max_attempts budget",
+                Some(recipe.cook_id.clone()),
+                None,
+            )
+        })?;
+    Ok(max_attempts.saturating_add(review_rework_base(store, recipe, attempt)?))
+}
+
+/// The attempt number a review rework's budget counts from: the Cook's latest
+/// publication earlier than `attempt`, or 0 before any publication.
+pub(super) fn review_rework_base(
+    store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    recipe: &super::cook_recipe::AgentTaskCookRecipe,
+    attempt: u32,
+) -> Result<u32> {
+    Ok(latest_published_attempt_before(store, recipe, attempt)?
+        .map_or(0, |(published, _, _)| published))
 }
 
 pub(super) fn published_feedback_pr_url(pr: &str) -> Result<&str> {
@@ -1390,26 +1494,6 @@ pub(super) fn published_feedback_pr_url(pr: &str) -> Result<&str> {
             None,
         ))
     }
-}
-
-fn published_feedback_budget(recipe: &super::cook_recipe::AgentTaskCookRecipe) -> Result<()> {
-    let maximum = recipe.retry_budget["max_attempts"].as_u64().unwrap_or(0);
-    if recipe
-        .attempts
-        .iter()
-        .map(|attempt| u64::from(attempt.attempt))
-        .max()
-        .unwrap_or(0)
-        >= maximum
-    {
-        return Err(Error::validation_invalid_argument(
-            "cook_feedback",
-            "The Cook attempt budget is exhausted. Start a new Cook on a fresh destination if further work is needed.",
-            Some(recipe.cook_id.clone()),
-            None,
-        ));
-    }
-    Ok(())
 }
 
 fn check_published_pr_open(pr: &str) -> Result<()> {
@@ -1495,13 +1579,25 @@ pub(super) fn latest_published_attempt(
     store: &agent_task_lifecycle::AgentTaskLifecycleStore,
     recipe: &super::cook_recipe::AgentTaskCookRecipe,
 ) -> Result<Option<(String, agent_task_lifecycle::AgentTaskRunRecord)>> {
+    Ok(latest_published_attempt_before(store, recipe, u32::MAX)?
+        .map(|(_, pr, record)| (pr, record)))
+}
+
+/// The newest published attempt numbered below `before`, with its PR.
+fn latest_published_attempt_before(
+    store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    recipe: &super::cook_recipe::AgentTaskCookRecipe,
+    before: u32,
+) -> Result<Option<(u32, String, agent_task_lifecycle::AgentTaskRunRecord)>> {
     for attempt in recipe.attempts.iter().rev() {
-        if !agent_task_lifecycle::run_record_exists_readonly_in_store(store, &attempt.run_id)? {
+        if attempt.attempt >= before
+            || !agent_task_lifecycle::run_record_exists_readonly_in_store(store, &attempt.run_id)?
+        {
             continue;
         }
         let record = agent_task_lifecycle::exact_record_bounded_in_store(store, &attempt.run_id)?;
         if let Some(pr) = published_pull_request(&record) {
-            return Ok(Some((pr, record)));
+            return Ok(Some((attempt.attempt, pr, record)));
         }
     }
     Ok(None)

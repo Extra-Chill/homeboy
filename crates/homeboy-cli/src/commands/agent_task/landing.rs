@@ -258,7 +258,8 @@ fn repair(child: &mut Child, args: &BatchLandArgs, sha: &str, message: &str) -> 
     let record = homeboy::agents::agent_task_lifecycle::exact_record(&child.run)?;
     let candidate = homeboy::agents::agent_task_feedback::candidate_sha(&record)
         .ok_or_else(|| Error::internal_unexpected("Cook repair has no gated candidate"))?;
-    let (feedback, _) = super::feedback::feedback(CookFeedbackArgs {
+    // Feedback admits the Cook's continuation itself, or refuses.
+    super::feedback::feedback(CookFeedbackArgs {
         cook_id: child.cook.clone(),
         candidate: Some(candidate),
         text: Some(message.into()),
@@ -268,21 +269,10 @@ fn repair(child: &mut Child, args: &BatchLandArgs, sha: &str, message: &str) -> 
         source: "batch-landing".into(),
         idempotency_key: Some(format!("landing-{}-{sha}", child.cook)),
         status: false,
+    })
+    .map_err(|error| {
+        Error::internal_unexpected(format!("Cook repair blocked: {}", error.message))
     })?;
-    if feedback["remediation_queued"] != true {
-        return Err(Error::internal_unexpected(format!(
-            "Cook repair blocked: {}",
-            feedback["remediation_blocker"]
-        )));
-    }
-    let status =
-        Command::new(std::env::current_exe().map_err(|e| Error::internal_io(e.to_string(), None))?)
-            .args(["agent-task", "recover", &child.cook])
-            .status()
-            .map_err(|e| Error::internal_io(e.to_string(), None))?;
-    if !status.success() {
-        return Err(Error::internal_unexpected("Cook recovery admission failed"));
-    }
     Ok(())
 }
 

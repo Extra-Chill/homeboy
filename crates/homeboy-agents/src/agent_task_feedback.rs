@@ -332,6 +332,22 @@ impl CookFeedbackStore {
         })
     }
 
+    /// Remove a still-pending finding no continuation will consume, so a
+    /// refused submission never leaves feedback pending forever.
+    pub fn withdraw(&self, cook_id: &str, idempotency_key: &str) -> Result<()> {
+        self.with_lock(cook_id, || {
+            let mut document = self.load(cook_id)?;
+            let before = document.feedback.len();
+            document.feedback.retain(|item| {
+                item.idempotency_key != idempotency_key || item.state != FeedbackState::Pending
+            });
+            if document.feedback.len() != before {
+                self.persist(&document)?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn status_value(&self, cook_id: &str) -> Result<Value> {
         Ok(serde_json::json!({
             "schema": "homeboy/agent-task-cook-feedback-status/v1",
