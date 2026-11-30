@@ -11111,6 +11111,48 @@ fn operator_attempt_cancel_preserves_earlier_candidate_for_recovery() {
     });
 }
 
+/// `workflow cancel` cancels each fanout child's Cook by ID; the mission fence
+/// must leave its existing candidate reachable through `recover --regate`.
+#[test]
+fn mission_cancel_keeps_candidate_regate_admissible() {
+    with_corrected_gate_failure(false, |options, _| {
+        let cook = &options.identity.cook_id;
+        let run = &options.identity.initial_run_id;
+        let store = test_lifecycle_store();
+        agent_task_lifecycle::cancel_run_in_store(
+            &store,
+            cook,
+            Some("workflow Cook step cancelled"),
+        )
+        .unwrap();
+        assert!(store
+            .read_cook_index(cook)
+            .unwrap()
+            .cancellation_fence
+            .is_some());
+        assert_eq!(
+            store.read_record(run).unwrap().state(),
+            homeboy_lifecycle_contract::RunExecutionState::CandidateRecoverable
+        );
+        let (report, exit) = crate::agent_task_service::recover_cook(
+            cook,
+            crate::agent_task_service::CookRecoveryRequest {
+                regate: true,
+                preflight: true,
+                ..Default::default()
+            },
+            &ReplacementOnlyRecoveryPerformer,
+        )
+        .unwrap();
+        assert_eq!(exit, 0, "{report:#?}");
+        assert_eq!(report.run_id, *run);
+        assert_eq!(
+            report.step,
+            crate::agent_task_service::CookRecoveryStep::Regate
+        );
+    });
+}
+
 #[test]
 fn deferred_candidate_recovers_with_verify_file_and_publishes() {
     with_corrected_gate_failure(false, |options, target| {
