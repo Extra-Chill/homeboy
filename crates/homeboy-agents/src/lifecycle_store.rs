@@ -296,7 +296,6 @@ impl AgentTaskLifecycleStore {
 
             record.updated_at = Some(super::now_timestamp());
             super::start_run(&mut record);
-            super::update_lifecycle_heartbeat(&mut record);
             record.record_runner_metadata(false);
             if let Some(intent_id) =
                 record.metadata["execution_scheduling"]["current_intent_id"].as_str()
@@ -2157,7 +2156,6 @@ fn prepare_record_write(
     }
     let store = lifecycle_store.open_observation_initialized()?;
     let existing = store.get_run(&record.run_id)?;
-    let stored_status = existing.as_ref().map(|run| run.status.clone());
     let homeboy_version = existing
         .as_ref()
         .map(|run| run.homeboy_version.clone())
@@ -2309,16 +2307,6 @@ fn prepare_record_write(
     }
     let status = run_status(record.state()).to_string();
     let finished_at = terminal_finished_at(&record);
-    if let Some(stored_status) = &stored_status {
-        // A changed terminal outcome re-arms the completion notification so
-        // the real outcome is announced (#15393).
-        if stored_status != &status && stored_status != RunStatus::Running.as_str() {
-            if let Some(object) = metadata_json.as_object_mut() {
-                object.remove("notification_delivered");
-                object.remove("notification_claimed");
-            }
-        }
-    }
     if status == RunStatus::Running.as_str() {
         // A live owner write supersedes any stale verdict another process
         // stamped on the row; a `running` row cannot carry one (#15978).
@@ -2417,7 +2405,7 @@ pub(super) fn write_record_guarded(
         ControlFlow::Break(conflict) => return Ok(conflict),
         ControlFlow::Continue(prepared) => prepared,
     };
-    let resource_projection = agent_task_record_write_projection(lifecycle_store, &store, &record)?;
+    let resource_projection = agent_task_record_write_projection(&store, &record)?;
     let mission = crate::agent_task_lifecycle::canonical_mission(&record)?;
     let mut intents = work_intents_for_record(&record)?;
     intents.extend(execution_intent);
@@ -2520,11 +2508,10 @@ fn work_intents_for_record(
 /// retract an alias that [`AgentTaskLifecycleStore::write_cook_index_attempt_locked`] owns, so
 /// the current alias and Cook index carry forward unchanged.
 fn agent_task_record_write_projection(
-    lifecycle_store: &AgentTaskLifecycleStore,
     observations: &ObservationStore,
     record: &AgentTaskRunRecord,
 ) -> Result<ControlPlaneResourceProjection> {
-    let mut projection = agent_task_resource_projection(lifecycle_store, record, None)?;
+    let mut projection = agent_task_resource_projection(record, None);
     if let Some(existing) =
         observations.control_plane_resource_projection_exact("agent_task_run", &record.run_id)?
     {
@@ -2540,10 +2527,9 @@ fn agent_task_record_write_projection(
 /// observation store atomically persists it beside the run projection so action
 /// admission can never observe a lifecycle version from another write.
 fn agent_task_resource_projection(
-    lifecycle_store: &AgentTaskLifecycleStore,
     record: &AgentTaskRunRecord,
     cook_index: Option<&AgentTaskCookIndex>,
-) -> Result<ControlPlaneResourceProjection> {
+) -> ControlPlaneResourceProjection {
     // Canonical resource IDs resolve directly and must not also occupy the
     // movable alias namespace used by Cook's latest-attempt pointer.
     let mut aliases = Vec::new();
@@ -2561,7 +2547,7 @@ fn agent_task_resource_projection(
             }
         }
     }
-    Ok(ControlPlaneResourceProjection {
+    ControlPlaneResourceProjection {
         resource_type: "agent_task_run".to_string(),
         resource_id: record.run_id.clone(),
         version: record
@@ -2572,21 +2558,9 @@ fn agent_task_resource_projection(
         // copied into the resource row.
         state: "unknown".to_string(),
         aliases,
-        eligibility: serde_json::to_value(
-            crate::agent_task_lifecycle::lifecycle_action_eligibility_with_roots(
-                record,
-                None,
-                Some(lifecycle_store.roots()),
-                // An index being written is newer than the stored one.
-                cook_index.is_some_and(|index| index.cancellation_fence.is_some())
-                    || crate::agent_task_lifecycle::cook_cancellation_fence(
-                        lifecycle_store,
-                        record,
-                    )
-                    .is_some(),
-            ),
-        )
-        .map_err(|error| Error::internal_json(error.to_string(), None))?,
+        // Action eligibility is derived from the live record at read and
+        // admission time; a copy computed at write time would be stale.
+        eligibility: json!({}),
         provenance: json!({
             "source": "agent_task_lifecycle",
             "record_schema": record.schema,
@@ -2595,7 +2569,7 @@ fn agent_task_resource_projection(
             // crash or write failure; it is never read as lifecycle authority.
             "cook_index": cook_index,
         }),
-    })
+    }
 }
 
 pub(super) fn read_record(run_id: &str) -> Result<AgentTaskRunRecord> {
@@ -2643,7 +2617,7 @@ pub(super) fn persist_cook_index_in_store(
     // Publishing an alias is an index operation, not a record read: a root may
     // legitimately index an attempt whose lifecycle record it does not hold.
     let latest_projection = match store.read_record(&index.latest_run_id) {
-        Ok(latest) => agent_task_resource_projection(store, &latest, Some(index))?,
+        Ok(latest) => agent_task_resource_projection(&latest, Some(index)),
         Err(error) if error.code == ErrorCode::ValidationInvalidArgument => {
             ControlPlaneResourceProjection {
                 resource_type: "agent_task_run".to_string(),
@@ -2674,11 +2648,7 @@ pub(super) fn persist_cook_index_in_store(
         // the current alias owner may carry the Cook index, because a reader
         // that resolves this record must not find an index naming a different
         // owner.
-        projections.push(agent_task_resource_projection(
-            store,
-            &previous_record,
-            None,
-        )?);
+        projections.push(agent_task_resource_projection(&previous_record, None));
     }
     projections.push(latest_projection);
     observations.replace_control_plane_resource_projections(&projections)

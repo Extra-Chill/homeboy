@@ -38,7 +38,7 @@ pub use rig_snapshot::{ComponentSnapshot, RigStateSnapshot};
 pub use run_lifecycle_record::{
     ArtifactRetentionLifecycle, ArtifactRetentionStatus, CleanupLifecycle, CleanupState,
     ExternalRuntimeId, ProviderRuntimeLifecycle, ProviderRuntimeState, RunExecutionLifecycle,
-    RunExecutionState, RunHeartbeat, RunLifecycleRecord, RUN_LIFECYCLE_RECORD_SCHEMA,
+    RunExecutionState, RunLifecycleRecord, RUN_LIFECYCLE_RECORD_SCHEMA,
 };
 pub use timeline::{
     event_matches_key, merge_span_definitions, parse_phase_milestone, parse_span_definition,

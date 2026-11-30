@@ -261,7 +261,6 @@ pub fn record_promotion_progress_in_store(
             });
             record.metadata["promotion_progress"] = progress;
             record.updated_at = Some(now);
-            update_lifecycle_heartbeat(record);
             true
         })?
         .ok_or_else(|| Error::internal_unexpected("promotion progress record was unchanged"))?;

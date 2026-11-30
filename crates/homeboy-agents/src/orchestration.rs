@@ -55,7 +55,7 @@ use std::time::{Duration, Instant};
 use crate::agent_task_gate::AgentTaskGateStatus;
 use crate::agent_task_lifecycle::{
     canonical_control_plane_identities, cook_cancellation_fence,
-    lifecycle_action_eligibility_with_roots, now_timestamp, AgentTaskLifecycleStore,
+    lifecycle_action_eligibility_fenced, now_timestamp, AgentTaskLifecycleStore,
     AgentTaskRunRecord, CanonicalControlPlaneIdentities,
 };
 use crate::agent_task_promotion::AgentTaskPromotionStatus;
@@ -2721,7 +2721,7 @@ fn eligibility_unavailability(
     {
         return Some("Cook mission is cancelled; no new attempts are admitted".into());
     }
-    let report = lifecycle_action_eligibility_with_roots(record, None, None, fenced);
+    let report = lifecycle_action_eligibility_fenced(record, None, fenced);
     let eligibility = report
         .actions
         .into_iter()
@@ -4050,8 +4050,7 @@ pub fn project_record(
     // legal, and the report is empty exactly when no action is legal. So a
     // projected step other than `none` always comes with a non-empty report.
     resource.recovery = projected_cook_recovery(record, fence.is_some());
-    let mut eligibility =
-        lifecycle_action_eligibility_with_roots(record, plan, None, fence.is_some());
+    let mut eligibility = lifecycle_action_eligibility_fenced(record, plan, fence.is_some());
     // An empty report means no action is legal for this state; `recover`
     // joins a report only when the state admits some action.
     if !eligibility.actions.is_empty() {
@@ -5563,12 +5562,13 @@ fn promotion_progress_line(record: &AgentTaskRunRecord, now: DateTime<Utc>) -> O
     Some(redacted_bounded(&line, MESSAGE_BOUND))
 }
 
+/// The run's last owner write. Every owner progress write stamps the record's
+/// `updated_at`, so that timestamp is the heartbeat; the progress and adoption
+/// timestamps cover a record written without one.
 fn heartbeat_at(record: &AgentTaskRunRecord) -> Option<String> {
     record
-        .lifecycle
-        .heartbeat
-        .as_ref()
-        .map(|heartbeat| heartbeat.last_seen_at.clone())
+        .updated_at
+        .clone()
         .filter(|value| !value.trim().is_empty())
         .or_else(|| {
             record
@@ -6655,7 +6655,6 @@ mod tests {
         CONTROL_PLANE_SUBMISSION_REQUEST_SCHEMA,
     };
     use homeboy_core::control_plane::ControlPlaneProvider;
-    use homeboy_core::run_lifecycle_record::RunHeartbeat;
     use homeboy_core::test_support::with_isolated_home;
     use homeboy_lifecycle_contract::RunExecutionState;
     use serde_json::{json, Value};
@@ -6962,11 +6961,6 @@ mod tests {
             }));
         });
         record.plan_path = "/secret/workspace".to_string();
-        record.lifecycle.heartbeat = Some(RunHeartbeat {
-            last_seen_at: "2026-01-01T00:00:30Z".to_string(),
-            owner_pid: None,
-            stale_after_seconds: None,
-        });
         record
     }
 
@@ -9753,8 +9747,13 @@ mod tests {
                 .control_plane_resource_projection_exact("agent_task_run", AGENT_TASK_RUN)
                 .expect("read projection")
                 .expect("exists");
+            // Record writes store no eligibility; plant a stale copy to prove
+            // admission derives eligibility from the live record instead.
             let mut report: ControlPlaneActionEligibilityReport =
-                serde_json::from_value(projection.eligibility.clone()).expect("eligibility");
+                crate::agent_task_lifecycle::lifecycle_action_eligibility(
+                    &record(AGENT_TASK_RUN),
+                    None,
+                );
             for entry in &mut report.actions {
                 if entry.action == ControlPlaneAction::Recover {
                     entry.availability = ControlPlaneActionAvailability::Unavailable;
@@ -9829,7 +9828,7 @@ mod tests {
         );
         assert_eq!(
             resource.heartbeat_at.as_deref(),
-            Some("2026-01-01T00:00:30Z")
+            Some("2026-01-01T00:01:00Z")
         );
         assert_eq!(
             resource

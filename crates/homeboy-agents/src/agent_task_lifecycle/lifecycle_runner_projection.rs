@@ -382,7 +382,6 @@ pub(crate) fn reconcile_runner_job_snapshot_in_store(
     match snapshot.job.status {
         homeboy_core::api_jobs::JobStatus::Queued | homeboy_core::api_jobs::JobStatus::Running => {
             reconciled.updated_at = Some(now_timestamp());
-            update_lifecycle_heartbeat(&mut reconciled);
             let last_seen_at = reconciled.updated_at.clone();
             let metadata = reconciled.ensure_metadata_object();
             metadata.insert("runner_job_status".to_string(), json!(snapshot.job.status));

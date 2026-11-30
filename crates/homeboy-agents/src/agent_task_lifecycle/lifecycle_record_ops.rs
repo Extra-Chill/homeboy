@@ -14,15 +14,6 @@ pub(crate) fn lifecycle_for_submitted_plan(plan: &AgentTaskPlan) -> RunLifecycle
     lifecycle
 }
 
-pub(crate) fn update_lifecycle_heartbeat(record: &mut AgentTaskRunRecord) {
-    let timestamp = record.updated_at.clone().unwrap_or_else(now_timestamp);
-    record.lifecycle.heartbeat = Some(RunHeartbeat {
-        last_seen_at: timestamp,
-        owner_pid: record.owner_pid().or_else(|| Some(std::process::id())),
-        stale_after_seconds: None,
-    });
-}
-
 pub(crate) fn update_lifecycle_from_record(record: &mut AgentTaskRunRecord, plan: &AgentTaskPlan) {
     set_run_state(record, record.state());
     record.lifecycle.cleanup = cleanup_lifecycle_for_plan(plan, record.updated_at.clone());

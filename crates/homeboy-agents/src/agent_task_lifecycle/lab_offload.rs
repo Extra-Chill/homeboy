@@ -756,7 +756,6 @@ pub(crate) fn record_detached_lab_run_with_submission_locked_in_store(
     }
     record.updated_at = Some(now_timestamp());
     start_run(&mut record);
-    update_lifecycle_heartbeat(&mut record);
     let accepted_at = record.updated_at.clone();
     let accepted_at = accepted_at.unwrap_or_else(now_timestamp);
     let pending_handoff = record.lab_handoff.clone().unwrap_or_else(|| {
@@ -1033,7 +1032,6 @@ fn record_lab_offload_proxy_in_store(
         );
     }
     record.updated_at = Some(now_timestamp());
-    update_lifecycle_heartbeat(&mut record);
     lifecycle_store.commit_record(&mut record)?;
     lifecycle_store.read_record(&record.run_id)
 }

@@ -10,8 +10,6 @@ pub struct RunLifecycleRecord {
     pub execution: RunExecutionLifecycle,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub provider_runtime: Vec<ProviderRuntimeLifecycle>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub heartbeat: Option<RunHeartbeat>,
     #[serde(default)]
     pub cleanup: CleanupLifecycle,
     #[serde(default)]
@@ -28,7 +26,6 @@ impl Default for RunLifecycleRecord {
             schema: record_schema(),
             execution: RunExecutionLifecycle::default(),
             provider_runtime: Vec::new(),
-            heartbeat: None,
             cleanup: CleanupLifecycle::default(),
             artifact_retention: ArtifactRetentionLifecycle::default(),
             external_runtime_ids: Vec::new(),
@@ -262,15 +259,6 @@ pub struct ExternalRuntimeId {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RunHeartbeat {
-    pub last_seen_at: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner_pid: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stale_after_seconds: Option<u64>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CleanupLifecycle {
     pub state: CleanupState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -373,11 +361,6 @@ mod tests {
                 }],
                 metadata: Value::Null,
             }],
-            heartbeat: Some(RunHeartbeat {
-                last_seen_at: "2026-06-16T00:00:05Z".to_string(),
-                owner_pid: Some(42),
-                stale_after_seconds: Some(300),
-            }),
             artifact_retention: ArtifactRetentionLifecycle {
                 status: ArtifactRetentionStatus::Pending,
                 policy: Some("retain".to_string()),
@@ -395,7 +378,6 @@ mod tests {
             json["provider_runtime"][0]["external_runtime_ids"][0]["value"],
             "provider-run-123"
         );
-        assert_eq!(json["heartbeat"]["owner_pid"], 42);
         assert_eq!(json["artifact_retention"]["status"], "pending");
 
         let round_trip: RunLifecycleRecord =
