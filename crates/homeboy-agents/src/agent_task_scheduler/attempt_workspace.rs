@@ -230,19 +230,11 @@ pub(super) struct AttemptWorkspace {
     root: PathBuf,
     base_sha: String,
     data_root: PathBuf,
-    /// The repository-global stash stack observed before the provider
-    /// started (#14740); `None` when the stack could not be read.
-    stash_snapshot: Option<Vec<homeboy_core::git::StashEntry>>,
 }
 
 impl AttemptWorkspace {
     pub(super) fn base_sha(&self) -> &str {
         &self.base_sha
-    }
-
-    /// Stash entries that existed before the provider started (#14740).
-    pub(super) fn stash_snapshot(&self) -> Option<&[homeboy_core::git::StashEntry]> {
-        self.stash_snapshot.as_deref()
     }
 
     /// The linked Git worktree this attempt runs in. Its Git registration
@@ -954,7 +946,6 @@ pub(super) fn prepare_attempt_workspace_in_root(
         root: attempt_root.clone(),
         base_sha: base.to_string(),
         data_root: data_root.to_path_buf(),
-        stash_snapshot: attempt_stash_snapshot(&attempt_root),
     });
     let adoption = request
         .workspace
@@ -1002,16 +993,6 @@ pub(super) fn prepare_attempt_workspace_in_root(
         adoption,
     });
     Ok(Some(workspace))
-}
-
-/// Read the repository-global stash stack as the attempt starts.
-///
-/// Every linked worktree shares `refs/stash`, so any entry present now was
-/// created by someone else. Harvest compares against this snapshot to refuse
-/// a candidate that popped a sibling's stashed work (#14740). Best effort: a
-/// stack that cannot be read disables the check rather than failing setup.
-fn attempt_stash_snapshot(attempt_root: &Path) -> Option<Vec<homeboy_core::git::StashEntry>> {
-    homeboy_core::git::stash_entries(attempt_root).ok()
 }
 
 /// Workspace label recorded on attempt setup evidence.
@@ -1244,7 +1225,6 @@ mod tests {
             root: attempt_root.clone(),
             base_sha: git_output(&attempt_root, &["rev-parse", "HEAD"]).expect("attempt head"),
             data_root: source.path().to_path_buf(),
-            stash_snapshot: None,
         };
         let error = workspace
             .cleanup()

@@ -852,7 +852,6 @@ fn promote_candidate(
         )
         .with_retryable(false));
     }
-    refuse_foreign_stash_candidate(outcome)?;
     let materialized = materialized_promotion_workspace()?;
     let path =
         resolve_promotion_target_path(&options.to_worktree, materialized.as_deref(), None, None)?;
@@ -1044,51 +1043,6 @@ fn promote_candidate(
         }),
         operator_notification,
     })
-}
-
-/// Refuse a candidate whose attempt popped another worktree's stash entry
-/// (#14740). `refs/stash` is shared by every worktree of a repository, so the
-/// popped entry is another task's work: promoting it would ship that code
-/// inside an unrelated pull request.
-fn refuse_foreign_stash_candidate(outcome: &AgentTaskOutcome) -> Result<()> {
-    let Some(pops) = outcome
-        .diagnostics
-        .iter()
-        .find(|diagnostic| {
-            diagnostic.class == crate::agent_task_scheduler::FOREIGN_STASH_POP_DIAGNOSTIC
-        })
-        .and_then(|diagnostic| diagnostic.data.as_array())
-        .filter(|pops| !pops.is_empty())
-    else {
-        return Ok(());
-    };
-    let entries = pops
-        .iter()
-        .map(|pop| {
-            format!(
-                "{} ({})",
-                pop["oid"].as_str().unwrap_or("unknown"),
-                pop["subject"].as_str().unwrap_or("")
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    let mut error = Error::validation_invalid_argument(
-        "source.candidate",
-        format!(
-            "non-recoverable: candidate contains work popped from another worktree's git stash: {entries}; \
-the shared stash stack belongs to every sibling worktree, so this candidate carries another task's code. \
-Restore the entry for its owner with `git stash store <oid>` and run a new Cook"
-        ),
-        None,
-        Some(vec![
-            "Run commands against the unmodified base with `homeboy git baseline -- <command>` instead of `git stash`".to_string(),
-        ]),
-    )
-    .with_retryable(false);
-    error.details["promotion_pre_apply_refusal"] = json!(true);
-    error.details["foreign_stash_pops"] = json!(pops);
-    Err(error)
 }
 
 /// Supersede a destination head that a newer candidate replaces: the exact

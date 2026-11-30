@@ -188,10 +188,8 @@ working tree, index, and the stash stack are never touched. The command's exit
 code is Homeboy's exit code. Submodules and installed dependencies are not
 hydrated in the throwaway checkout.
 
-Cook managed worktrees deny `git stash*`. Homeboy also records the shared stash
-stack when it prepares an attempt worktree; if a pre-existing entry vanishes and
-its content appears in the harvested candidate, the outcome records
-`foreign_stash_pops` and promotion refuses that candidate as non-recoverable.
+Cook managed worktrees deny `git stash*`; the denial names `homeboy git baseline`
+and `homeboy git patch` as the replacements.
 
 On conflict, Homeboy returns a failed result with git's stderr. Resolve conflicts manually, then re-run with `--continue` or `--abort`.
 

@@ -36,7 +36,6 @@ mod primitives_query;
 pub mod push_transport;
 pub mod release_download;
 mod remote_tracking_authority;
-mod stash_guard;
 pub mod subtree;
 mod transport;
 
@@ -143,9 +142,6 @@ pub use push_transport::{
     DEFAULT_NON_INTERACTIVE_PUSH_TIMEOUT,
 };
 pub use remote_tracking_authority::with_remote_tracking_authority_until;
-pub use stash_guard::{
-    foreign_stash_pops, stash_entries, stash_subject_branch, ForeignStashPop, StashEntry,
-};
 pub use transport::{
     apply_configured_transport, git_transport_env, git_transport_env_for_command,
     git_transport_env_for_remote, git_transport_env_for_repo,

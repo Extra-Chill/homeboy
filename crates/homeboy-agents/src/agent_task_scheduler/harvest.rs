@@ -68,9 +68,6 @@ fn harvest_candidate_commit_with_bundle(
         metadata.remove("candidate_harvest_shape");
         metadata.remove("candidate_rebased_head_sha");
     }
-    outcome
-        .diagnostics
-        .retain(|diagnostic| diagnostic.class != FOREIGN_STASH_POP_DIAGNOSTIC);
     let Some(base) = running.task_base_sha.as_deref() else {
         return Ok(());
     };
@@ -170,17 +167,6 @@ fn harvest_candidate_commit_with_bundle(
         outcome.metadata["candidate_rebased_head_sha"] = serde_json::json!(head);
     }
     outcome.metadata["source_provenance"] = serde_json::json!(running.source_provenance);
-    let foreign_stash_pops = attempt_foreign_stash_pops(running, root, base, &candidate_sha);
-    if !foreign_stash_pops.is_empty() {
-        outcome
-            .diagnostics
-            .push(crate::agent_task::AgentTaskDiagnostic {
-                class: FOREIGN_STASH_POP_DIAGNOSTIC.to_string(),
-                message: "candidate contains work popped from another worktree's git stash"
-                    .to_string(),
-                data: serde_json::json!(foreign_stash_pops),
-            });
-    }
     if let Some(feedback) = feedback {
         outcome.metadata["gate_feedback_baseline"] = feedback;
     }
@@ -223,30 +209,6 @@ fn harvest_candidate_commit_with_bundle(
         });
     }
     Ok(())
-}
-
-/// Harvest diagnostic class naming stash entries another worktree created
-/// that this attempt popped into its candidate (#14740); its `data` holds the
-/// pops. Promotion refuses such a candidate, because it silently carries
-/// another task's code.
-pub(crate) const FOREIGN_STASH_POP_DIAGNOSTIC: &str = "foreign_stash_pop";
-
-/// Stash entries that predate the attempt, vanished from the shared stack,
-/// and whose content is present in the candidate.
-fn attempt_foreign_stash_pops(
-    running: &RunningTask,
-    root: &Path,
-    base: &str,
-    candidate_sha: &str,
-) -> Vec<homeboy_core::git::ForeignStashPop> {
-    let Some(before) = running
-        ._attempt_workspace
-        .as_ref()
-        .and_then(|workspace| workspace.stash_snapshot())
-    else {
-        return Vec::new();
-    };
-    homeboy_core::git::foreign_stash_pops(root, before, base, candidate_sha).unwrap_or_default()
 }
 
 /// The durable source workspace that stands in for a reaped attempt
@@ -2190,81 +2152,6 @@ mod committed_harvest_tests {
         git(&workspace, &["commit", "--quiet", "-m", "base"]);
         let base = git(&workspace, &["rev-parse", "HEAD"]);
         (workspace, base)
-    }
-
-    /// #14740: `refs/stash` is shared by every worktree. An attempt that pops
-    /// a sibling's pre-existing entry carries foreign code; harvest names it
-    /// and promotion refuses the candidate.
-    #[test]
-    fn attempt_that_pops_a_sibling_stash_is_marked_and_refused_by_promotion() {
-        let temp = tempfile::tempdir().unwrap();
-        let (source, base) = candidate_attempt_repo(temp.path());
-        std::fs::write(source.join("file.txt"), "sibling work\n").unwrap();
-        git(&source, &["stash", "push", "--quiet", "-m", "sibling"]);
-        let mut running = committed_harvest_running_task(temp.path(), &source, None, base.clone());
-        running.request.metadata = serde_json::json!({"cook_hydrate_dependencies": false});
-        let scratch = temp.path().join("stash-attempt");
-        std::fs::create_dir(&scratch).unwrap();
-        let attempt = super::super::attempt_workspace::prepare_attempt_workspace(
-            &mut running.request,
-            Some(&base),
-            None,
-            &scratch,
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(attempt.stash_snapshot().map(<[_]>::len), Some(1));
-        running._attempt_workspace = Some(attempt);
-        let attempt_root = PathBuf::from(running.request.workspace.root.as_ref().unwrap());
-        std::fs::write(attempt_root.join("own.txt"), "own\n").unwrap();
-
-        let mut clean = committed_harvest_preflight_outcome(running.task_id.clone());
-        clean.status = AgentTaskOutcomeStatus::Succeeded;
-        harvest_candidate_commit(&mut clean, &running).unwrap();
-        let foreign_pops = |outcome: &AgentTaskOutcome| {
-            outcome
-                .diagnostics
-                .iter()
-                .find(|diagnostic| diagnostic.class == FOREIGN_STASH_POP_DIAGNOSTIC)
-                .map(|diagnostic| diagnostic.data.clone())
-        };
-        assert!(foreign_pops(&clean).is_none());
-
-        git(&attempt_root, &["stash", "pop", "--quiet"]);
-        let mut tainted = committed_harvest_preflight_outcome(running.task_id.clone());
-        tainted.status = AgentTaskOutcomeStatus::Succeeded;
-        harvest_candidate_commit(&mut tainted, &running).unwrap();
-        let pops = foreign_pops(&tainted).unwrap();
-        let pops = pops.as_array().unwrap();
-        assert_eq!(pops.len(), 1);
-        assert_eq!(pops[0]["stash_branch"], "main");
-        assert_eq!(pops[0]["paths"], serde_json::json!(["file.txt"]));
-
-        let error = homeboy_core::test_support::with_isolated_home(|_| {
-            use crate::agent_task_promotion::{promote, AgentTaskPromotionRequest};
-            promote(AgentTaskPromotionRequest {
-                source: serde_json::to_string(&tainted).unwrap(),
-                source_run_id: None,
-                source_path: None,
-                source_worktree_path: Some(attempt_root.clone()),
-                base_ref: None,
-                task_base_sha: Some(base),
-                candidate_ref: None,
-                to_worktree: source.display().to_string(),
-                task_id: None,
-                artifact_id: None,
-                dry_run: true,
-                gates: Default::default(),
-                provider_invocation: None,
-                repository_integrity_evidence: None,
-            })
-            .unwrap_err()
-        });
-        assert!(
-            error.message.contains("another worktree's git stash"),
-            "{error:?}"
-        );
-        assert_eq!(error.details["foreign_stash_pops"], serde_json::json!(pops));
     }
 
     fn harvested_candidate(running: &RunningTask) -> Option<crate::agent_task::AgentTaskCandidate> {
