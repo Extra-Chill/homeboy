@@ -578,8 +578,10 @@ apply_local_workspace_overrides() {
         _ "$LOCAL_WORKSPACE_DEPS_HELPER" "$(pwd)"
 }
 
-# Run a frontend build and record files it produced in the conventional output
-# directories. Use change time so that copies preserving mtime are still seen.
+# Run a frontend build and record every file it created or updated, wherever
+# it landed in the package (per-block outputs such as inc/Blocks/Foo/build/
+# included). Dependency and VCS trees are pruned; build exclusions apply later
+# at staging. Use change time so that copies preserving mtime are still seen.
 # The manifest is relative to the component even for nested package builds.
 run_frontend_build() {
     local prefix="$1"
@@ -591,14 +593,12 @@ run_frontend_build() {
     npm run build "$@" 2>&1 || return 1
 
     if [ "$PACKAGE_FROM_GIT" = "1" ]; then
-        local output path
-        for output in build dist; do
-            [ -d "$output" ] && [ ! -L "$output" ] || continue
-            find "$output" -newercm "$marker" \( -type f -o -type l \) -print0 > "${STAGING_ROOT}/frontend-paths" || exit 1
-            while IFS= read -r -d '' path; do
-                printf '%s\0' "${prefix}${path}"
-            done < "${STAGING_ROOT}/frontend-paths" >> "$PACKAGE_FILES" || exit 1
-        done
+        local path
+        find . \( -type d \( -name node_modules -o -name vendor -o -name .git \) \) -prune \
+            -o -newercm "$marker" \( -type f -o -type l \) -print0 > "${STAGING_ROOT}/frontend-paths" || exit 1
+        while IFS= read -r -d '' path; do
+            printf '%s\0' "${prefix}${path#./}"
+        done < "${STAGING_ROOT}/frontend-paths" >> "$PACKAGE_FILES" || exit 1
     fi
     return 0
 }
@@ -1419,8 +1419,86 @@ validate_build() {
         fi
     fi
 
+    validate_block_assets "$staging_dir"
+
     print_success "Build structure validation passed"
     return 0
+}
+
+# List block.json script/style references to build output (`file:` paths
+# under a build/ or dist/ directory) that are missing from the staged package.
+missing_block_assets() {
+    # shellcheck disable=SC2016
+    "$WORDPRESS_TOOLING_PHP_BIN" -r '
+        $root = $argv[1];
+        $keys = [ "editorScript", "script", "viewScript", "viewScriptModule", "scriptModule",
+            "editorStyle", "style", "viewStyle" ];
+        $dirs = new RecursiveIteratorIterator( new RecursiveCallbackFilterIterator(
+            new RecursiveDirectoryIterator( $root, FilesystemIterator::SKIP_DOTS ),
+            fn ( $file ) => ! ( $file->isDir() && in_array( $file->getFilename(), [ "node_modules", "vendor", ".git" ], true ) )
+        ) );
+        $missing = [];
+        foreach ( $dirs as $file ) {
+            if ( "block.json" !== $file->getFilename() ) {
+                continue;
+            }
+            $block = json_decode( (string) file_get_contents( $file->getPathname() ), true );
+            if ( ! is_array( $block ) ) {
+                continue;
+            }
+            $block_dir = substr( $file->getPath(), strlen( $root ) + 1 );
+            foreach ( $keys as $key ) {
+                foreach ( (array) ( $block[ $key ] ?? [] ) as $ref ) {
+                    if ( ! is_string( $ref ) || ! str_starts_with( $ref, "file:" ) ) {
+                        continue;
+                    }
+                    $parts = [];
+                    foreach ( explode( "/", ( "" === $block_dir ? "" : $block_dir . "/" ) . substr( $ref, 5 ) ) as $part ) {
+                        if ( "" === $part || "." === $part ) {
+                            continue;
+                        }
+                        if ( ".." === $part ) {
+                            array_pop( $parts );
+                        } else {
+                            $parts[] = $part;
+                        }
+                    }
+                    $dir_parts = array_slice( $parts, 0, -1 );
+                    if ( ! in_array( "build", $dir_parts, true ) && ! in_array( "dist", $dir_parts, true ) ) {
+                        continue;
+                    }
+                    $path = implode( "/", $parts );
+                    if ( ! file_exists( $root . "/" . $path ) ) {
+                        $missing[ $path ] = $block_dir . "/block.json";
+                    }
+                }
+            }
+        }
+        ksort( $missing );
+        foreach ( $missing as $path => $block_json ) {
+            echo $path, " (referenced by ", $block_json, ")\n";
+        }
+    ' "$1"
+}
+
+# A block whose block.json points at build output the package lacks ships
+# without its JS/CSS. Report it like any other missing frontend build output.
+validate_block_assets() {
+    local missing
+    missing="$(missing_block_assets "$1")" || exit 1
+    [ -n "$missing" ] || return 0
+
+    local report=print_warning line
+    [ "${REQUIRE_FRONTEND:-0}" = "1" ] && report=print_error
+    "$report" "Block assets missing from package:"
+    while IFS= read -r line; do
+        "$report" "  $line"
+    done <<< "$missing"
+    if [ "$report" = print_error ]; then
+        print_error "Missing block assets are fatal (HOMEBOY_REQUIRE_FRONTEND=1)"
+        exit 1
+    fi
+    FRONTEND_BUILD_FAILED=1
 }
 
 # Run tests (before production deps are installed)

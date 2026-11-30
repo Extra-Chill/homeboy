@@ -469,7 +469,7 @@ homeboy review build <component>
     ├─ Install production deps   (composer --no-dev)
     ├─ Stage into a private temp dir (the component tree is never written)
     ├─ Copy files                (tracked source and build outputs, or an exact package profile)
-    ├─ Validate build structure  (php -l, PSR-4)
+    ├─ Validate build structure  (php -l, PSR-4, block.json build assets)
     ├─ ZIP → build/<component-id>.zip
     └─ Restore dev dependencies  (skipped for disposable sources)
 ```
@@ -478,6 +478,11 @@ PHP syntax is checked once, in parallel, over the staged files that ship
 (production `vendor/` included). PHP syntax errors and PSR-4 violations block
 the build; lint findings do not.
 
+A staged `block.json` whose script or style `file:` reference points into a
+`build/` or `dist/` directory must find that file in the package. A missing one
+is reported as missing frontend assets, which fails release packaging, and
+fails the build outright under `HOMEBOY_REQUIRE_FRONTEND=1`.
+
 Composer runs once with `--no-dev` for the artifact. In a persistent checkout
 the build then restores dev dependencies exactly once, on success or failure.
 When `HOMEBOY_BUILD_SOURCE_DISPOSABLE=1` marks the source as a throwaway
@@ -485,11 +490,11 @@ checkout, the restore is skipped.
 
 In a Git checkout, the default package starts with the working copies of
 Git-tracked files. Untracked files are not picked up, whether ignored or not.
-The build also includes the production `vendor/` install and files written by
-successful frontend builds to `build/` or `dist/` in their package directory,
-subject to the usual packaging exclusions. The defaults still exclude root
-`/dist/`. For custom output locations, declare `package_artifacts` or a
-`package_profile`. Git is required to detect checkouts; a standalone source
+The build also includes the production `vendor/` install and every file a
+successful frontend build creates or updates anywhere in its package directory
+(for example per-block `inc/Blocks/Foo/build/`), skipping `node_modules/`,
+`vendor/`, and `.git/`, subject to the usual packaging exclusions. The defaults
+still exclude root `/dist/`. Git is required to detect checkouts; a standalone source
 export without Git metadata still uses exclude-only staging.
 
 `.buildignore` replaces the default rsync exclusions and can remove tracked

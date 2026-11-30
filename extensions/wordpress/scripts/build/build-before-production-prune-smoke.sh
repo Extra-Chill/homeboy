@@ -17,7 +17,7 @@ fail() {
 fake_bin="${TMP_DIR}/bin"
 component_dir="${TMP_DIR}/fixture-plugin"
 phase_log="${TMP_DIR}/phases.log"
-mkdir -p "$fake_bin" "${component_dir}/includes" "${component_dir}/artifacts" \
+mkdir -p "$fake_bin" "${component_dir}/includes" "${component_dir}/artifacts" "${component_dir}/inc/Blocks/Foo" \
     "${component_dir}/build" "${component_dir}/local-package" "${component_dir}/nested/node_modules"
 
 cat > "${fake_bin}/npm" <<'SH'
@@ -44,6 +44,12 @@ if [ "${1:-}" = "run" ] && [ "${2:-}" = "build" ]; then
     }
     mkdir -p build
     printf '%s\n' 'compiled with dev-only transitive dependency' > build/index.js
+    # Per-block output outside the top-level build/ dir (#19590).
+    if [ "${NPM_SKIP_BLOCK_BUILD:-0}" != "1" ]; then
+        mkdir -p inc/Blocks/Foo/build
+        printf '%s\n' 'compiled block editor script' > inc/Blocks/Foo/build/index.js
+        printf '%s\n' 'compiled block style' > inc/Blocks/Foo/build/style.css
+    fi
 fi
 SH
 chmod +x "${fake_bin}/npm"
@@ -72,7 +78,14 @@ cat > "${component_dir}/fixture-plugin.php" <<'PHP'
  */
 PHP
 printf '%s\n' '<?php' > "${component_dir}/includes/bootstrap.php"
-printf '%s\n' '/artifacts/' '/build/' '/node_modules/' '/vendor/' > "${component_dir}/.gitignore"
+printf '%s\n' '/artifacts/' '/build/' '/node_modules/' '/vendor/' 'inc/Blocks/*/build/' > "${component_dir}/.gitignore"
+cat > "${component_dir}/inc/Blocks/Foo/block.json" <<'JSON'
+{
+  "name": "fixture/foo",
+  "editorScript": "file:./build/index.js",
+  "style": ["file:./build/style.css", "wp-block-library"]
+}
+JSON
 printf '%s\n' 'tracked exception under an ignored path' > "${component_dir}/artifacts/reference.json"
 printf '%s\n' 'local runtime output' > "${component_dir}/artifacts/runtime-evidence.json"
 printf '%s\n' 'stale build output' > "${component_dir}/build/stale.js"
@@ -119,7 +132,8 @@ printf '%s\n' 'module.exports = true;' \
     cd "$component_dir"
     git init -q
     git --literal-pathspecs add .gitignore fixture-plugin.php includes/bootstrap.php 'includes/config[1].txt' \
-        includes/scratch-link composer.json package.json package-lock.json nested/package.json
+        includes/scratch-link composer.json package.json package-lock.json nested/package.json \
+        inc/Blocks/Foo/block.json
     git add -f artifacts/reference.json
     PATH="${fake_bin}:$PATH" \
     PHASE_LOG="$phase_log" \
@@ -147,7 +161,8 @@ unzip -Z1 "$zip_file" | grep -Fq 'fixture-plugin/vendor/autoload.php' \
 [ "$(unzip -p "$zip_file" fixture-plugin/includes/scratch-link)" = 'scratch.txt' ] \
     || fail "ZIP dereferenced a tracked symlink to local data"
 zip_paths="$(unzip -Z1 "$zip_file")"
-for expected in artifacts/reference.json 'includes/config[1].txt' nested/dist/index.js; do
+for expected in artifacts/reference.json 'includes/config[1].txt' nested/dist/index.js \
+    inc/Blocks/Foo/block.json inc/Blocks/Foo/build/index.js inc/Blocks/Foo/build/style.css; do
     grep -Fxq "fixture-plugin/$expected" <<< "$zip_paths" \
         || fail "tracked path missing from ZIP: $expected"
 done
@@ -180,5 +195,42 @@ fi
     || fail "production pruning ran after a required frontend build failure"
 grep -Fq 'required frontend build failed' "${TMP_DIR}/failed-build.out" \
     || fail "frontend build diagnostic was not preserved"
+
+# A block.json pointing at build output the package lacks must not pass as a
+# successful build. The stale nested output from the first run is not fresh,
+# so it is not packaged either.
+run_block_gap_build() {
+    rm -f "$zip_file"
+    (
+        cd "$component_dir"
+        PATH="${fake_bin}:$PATH" \
+        PHASE_LOG="$phase_log" \
+        NPM_SKIP_BLOCK_BUILD=1 \
+        HOMEBOY_EXTENSION_PATH="$EXTENSION_DIR" \
+        HOMEBOY_COMPONENT_ID="fixture-plugin" \
+        HOMEBOY_RUNTIME_RESOLVE_CONTEXT="$RESOLVE_CONTEXT_CORE_HELPER" \
+        HOMEBOY_SKIP_TESTS=1 \
+        HOMEBOY_REQUIRE_FRONTEND="$1" \
+            bash "${EXTENSION_DIR}/scripts/build/build.sh" > "${TMP_DIR}/block-gap.out" 2>&1
+    )
+}
+
+if run_block_gap_build 1; then
+    fail "missing block assets were accepted with HOMEBOY_REQUIRE_FRONTEND=1"
+fi
+[ ! -f "$zip_file" ] || fail "missing block assets produced a nominal ZIP"
+grep -Fq 'inc/Blocks/Foo/build/index.js (referenced by inc/Blocks/Foo/block.json)' "${TMP_DIR}/block-gap.out" \
+    || fail "missing block asset was not reported"
+grep -Fq 'inc/Blocks/Foo/build/style.css' "${TMP_DIR}/block-gap.out" \
+    || fail "missing block style was not reported"
+
+# Without the strict flag the build keeps its PHP-only artifact but reports the
+# frontend gap, which release packaging treats as a failure.
+run_block_gap_build 0 || {
+    sed 's/^/  /' "${TMP_DIR}/block-gap.out" >&2
+    fail "non-strict build with missing block assets failed"
+}
+grep -Fq 'Frontend assets were NOT included.' "${TMP_DIR}/block-gap.out" \
+    || fail "missing block assets did not report missing frontend assets"
 
 echo "WordPress frontend build order smoke passed."
