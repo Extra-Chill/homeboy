@@ -405,8 +405,15 @@ fn commit_type(category: &git::CommitCategory) -> &'static str {
         git::CommitCategory::Breaking => "breaking",
         git::CommitCategory::Feature => "feature",
         git::CommitCategory::Fix => "fix",
+        git::CommitCategory::Perf => "perf",
+        git::CommitCategory::Refactor => "refactor",
+        git::CommitCategory::Revert => "revert",
         git::CommitCategory::Docs => "docs",
         git::CommitCategory::Chore => "chore",
+        git::CommitCategory::Test => "test",
+        git::CommitCategory::Ci => "ci",
+        git::CommitCategory::Build => "build",
+        git::CommitCategory::Style => "style",
         git::CommitCategory::Merge => "merge",
         git::CommitCategory::Release => "release",
         git::CommitCategory::Other => "other",
@@ -420,26 +427,11 @@ fn recommendation_reasons(
     commits
         .iter()
         .filter(|c| {
-            if let Some(rec) = recommended {
-                match rec {
-                    git::SemverBump::Major => c.category == git::CommitCategory::Breaking,
-                    git::SemverBump::Minor => {
-                        c.category == git::CommitCategory::Breaking
-                            || c.category == git::CommitCategory::Feature
-                    }
-                    git::SemverBump::Patch => {
-                        matches!(
-                            c.category,
-                            git::CommitCategory::Breaking
-                                | git::CommitCategory::Feature
-                                | git::CommitCategory::Fix
-                                | git::CommitCategory::Other
-                        )
-                    }
-                }
-            } else {
-                false
-            }
+            recommended.is_some_and(|rec| {
+                c.category
+                    .bump()
+                    .is_some_and(|bump| bump.rank() >= rec.rank())
+            })
         })
         .take(10)
         .map(|c| format!("{} {}", c.hash, c.subject))
