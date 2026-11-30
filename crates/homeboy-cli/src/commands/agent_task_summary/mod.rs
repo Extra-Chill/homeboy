@@ -1166,6 +1166,19 @@ fn render_status_summary(payload: &Value) -> Option<String> {
     if let Some(phase) = string_value(payload, &["phase"]) {
         lines.push(format!("Phase: {phase}"));
     }
+    // What the Cook is waiting on before its provider starts (#19554).
+    if let Some(line) = payload
+        .get("wait")
+        .and_then(homeboy::agents::agent_task_service::cook_pre_provider_wait_line)
+    {
+        lines.push(line);
+    }
+    if let Some(line) = payload
+        .get("runner_heartbeat")
+        .and_then(homeboy::agents::agent_task_service::cook_runner_heartbeat_line)
+    {
+        lines.push(line);
+    }
     if let Some(waiting) = payload.get("local_admission") {
         let position = waiting["queue_position"].as_u64().unwrap_or(1);
         let eta = waiting["eta_seconds"]

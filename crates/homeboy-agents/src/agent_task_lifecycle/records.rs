@@ -696,6 +696,8 @@ pub(crate) const CONTROLLER_PRE_PROVIDER_PHASES: &[&str] = &[
     "workspace_capacity_reservation",
     "worktree_provider_lookup",
     "worktree_provider_ensure",
+    "gate_toolchain_preflight",
+    "dependency_tool_preflight",
     "baseline_gate_admission",
     "repro_base_check",
     "provider_ready",
@@ -1646,6 +1648,18 @@ pub fn observe_runner_job_in_store(
         "runner_live_job_inventory",
         RunnerJobObservation::Unverifiable,
     ))
+}
+
+/// The bound runner job as this host's daemon job store last saw it: a
+/// bounded local read with no runner contact, for status projection (#19554).
+/// `None` without a bound job, or when the local store has no such job.
+pub fn observe_local_runner_job_in_store(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    record: &AgentTaskRunRecord,
+) -> Option<RunnerJobEvidence> {
+    let runner_job_id = record.runner_job_id()?.to_string();
+    observe_local_runner_job(lifecycle_store, record, &runner_job_id)
+        .filter(|evidence| evidence.observation != RunnerJobObservation::NotFound)
 }
 
 /// `None` when the local job store exists but cannot be read.

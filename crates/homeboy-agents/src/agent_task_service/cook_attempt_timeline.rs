@@ -18,9 +18,20 @@ use homeboy_core::Result;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CookAttemptTiming {
     pub attempt: u32,
-    /// Admission and staging before the agent ran (the `setup` usage bucket).
+    /// Admission waits (`admit*`, `schedule`, Lab queue admission/acceptance).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub queued_ms: Option<u64>,
+    pub admission_ms: Option<u64>,
+    /// Pre-dispatch gate work: readiness probes, baseline gate admission
+    /// (including a wait on another Cook's base-gate lock) and repro checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_dispatch_gates_ms: Option<u64>,
+    /// Lab source materialization before the runner accepted the attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub materialize_ms: Option<u64>,
+    /// The rest of the `setup` usage bucket (workspace staging and other
+    /// controller startup) once the stages above are split out (#19554).
+    #[serde(default, alias = "queued_ms", skip_serializing_if = "Option::is_none")]
+    pub setup_ms: Option<u64>,
     /// The `agent` usage bucket.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_ms: Option<u64>,
@@ -39,10 +50,16 @@ pub struct CookAttemptTiming {
 }
 
 impl CookAttemptTiming {
-    /// `attempt 2: queued 0.4m · agent 3.6m · gate 4.8m (slowest: acceptance 3.6m) · finalize 1.1m → passed`
+    /// `attempt 2: admission 0.3m · gates 76.0m · materialize 12.0m · setup 0.4m · agent 3.6m · gate 4.8m (slowest: acceptance 3.6m) · finalize 1.1m → passed`
     pub fn summary_line(&self) -> String {
         let mut parts = Vec::new();
-        for (label, ms) in [("queued", self.queued_ms), ("agent", self.agent_ms)] {
+        for (label, ms) in [
+            ("admission", self.admission_ms),
+            ("gates", self.pre_dispatch_gates_ms),
+            ("materialize", self.materialize_ms),
+            ("setup", self.setup_ms),
+            ("agent", self.agent_ms),
+        ] {
             if let Some(ms) = ms {
                 parts.push(format!("{label} {}", format_minutes(ms)));
             }
@@ -148,12 +165,30 @@ fn attempt_timing(
             *buckets.entry(bucket.bucket).or_default() += bucket.wall_ms;
         }
     }
-    let bucket_ms = |name: &str| {
-        buckets
-            .get(name)
-            .filter(|ms| **ms > 0.0)
-            .map(|ms| ms.round() as u64)
-    };
+    // Split the `setup` bucket by the durable phase spans the run recorded,
+    // so admission, pre-dispatch gates and Lab materialization are not all
+    // reported as "queued" (#19554).
+    let mut stages = std::collections::BTreeMap::<SetupStage, f64>::new();
+    for span in spans
+        .iter()
+        .filter(|span| span.status != homeboy_engine_primitives::phase_timing::PhaseStatus::Skipped)
+    {
+        if let Some(stage) = setup_stage(&span.id) {
+            *stages.entry(stage).or_default() += span.duration_ms.unwrap_or_else(|| {
+                span.usage
+                    .as_ref()
+                    .map_or(0.0, |usage| usage.wall_ms as f64)
+            });
+        }
+    }
+    let positive = |ms: f64| (ms > 0.0).then(|| ms.round() as u64);
+    let stage_ms = |stage: SetupStage| stages.get(&stage).copied().and_then(positive);
+    let bucket_ms = |name: &str| buckets.get(name).copied().and_then(positive);
+    let split_ms: f64 = stages.values().sum();
+    let setup_remainder_ms = buckets
+        .get("setup")
+        .copied()
+        .and_then(|setup| positive(setup - split_ms));
     let gates: Vec<&Value> = promotion
         .and_then(|report| report.get("deterministic_gates"))
         .and_then(Value::as_array)
@@ -175,12 +210,52 @@ fn attempt_timing(
         .collect();
     CookAttemptTiming {
         attempt,
-        queued_ms: bucket_ms("setup"),
+        admission_ms: stage_ms(SetupStage::Admission),
+        pre_dispatch_gates_ms: stage_ms(SetupStage::PreDispatchGates),
+        materialize_ms: stage_ms(SetupStage::Materialize),
+        setup_ms: setup_remainder_ms,
         agent_ms: bucket_ms("agent"),
         gate_ms: executed_gate_ms.or_else(|| bucket_ms("verify")),
         slowest_gate_phase: slowest_gate_phase(&phases).cloned(),
         finalize_ms: bucket_ms("finalize"),
         outcome: gate_outcome(&gates).or(state),
+    }
+}
+
+/// The pre-provider stages carved out of the `setup` usage bucket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SetupStage {
+    Admission,
+    PreDispatchGates,
+    Materialize,
+}
+
+/// Which pre-provider stage a recorded setup span belongs to. `None` keeps
+/// the span in the generic `setup` remainder (and any non-setup span out).
+fn setup_stage(id: &str) -> Option<SetupStage> {
+    let is = |name: &str| id == name || id.starts_with(&format!("{name}."));
+    // Only spans the `setup` bucket holds are split; a bare `admit` span is
+    // the durable record commit, not a wait, and lands in `other`.
+    if id.starts_with("admit.")
+        || id == "schedule"
+        || is("stage.lab.queue_admission")
+        || is("stage.lab.wait_for_acceptance")
+    {
+        Some(SetupStage::Admission)
+    } else if is("stage.gate_toolchain_preflight")
+        || is("stage.dependency_tool_preflight")
+        || is("stage.gate_declaration_preflight")
+        || is("stage.baseline_gate_admission")
+        || is("stage.repro_base_check")
+    {
+        Some(SetupStage::PreDispatchGates)
+    } else if is("stage.lab.materializing")
+        || is("stage.lab.source_materialization")
+        || is("stage.lab.materialize")
+    {
+        Some(SetupStage::Materialize)
+    } else {
+        None
     }
 }
 
@@ -298,7 +373,10 @@ mod tests {
                 vec![
                     CookAttemptTiming {
                         attempt: 1,
-                        queued_ms: Some(24_000),
+                        admission_ms: None,
+                        pre_dispatch_gates_ms: None,
+                        materialize_ms: None,
+                        setup_ms: Some(24_000),
                         agent_ms: Some(216_000),
                         gate_ms: Some(288_000),
                         slowest_gate_phase: Some(AgentTaskGatePhase {
@@ -310,7 +388,10 @@ mod tests {
                     },
                     CookAttemptTiming {
                         attempt: 2,
-                        queued_ms: None,
+                        admission_ms: None,
+                        pre_dispatch_gates_ms: None,
+                        materialize_ms: None,
+                        setup_ms: None,
                         agent_ms: Some(120_000),
                         gate_ms: Some(60_000),
                         slowest_gate_phase: None,
@@ -321,14 +402,59 @@ mod tests {
             );
             assert_eq!(
                 timeline[0].summary_line(),
-                "attempt 1: queued 0.4m · agent 3.6m · gate 4.8m (slowest: acceptance 3.6m) · finalize 1.1m → passed"
+                "attempt 1: setup 0.4m · agent 3.6m · gate 4.8m (slowest: acceptance 3.6m) · finalize 1.1m → passed"
             );
             let absent = serde_json::to_value(&timeline[1]).unwrap();
-            assert!(absent.get("queued_ms").is_none());
+            assert!(absent.get("setup_ms").is_none());
+            assert!(absent.get("admission_ms").is_none());
             assert!(absent.get("finalize_ms").is_none());
             assert!(cook_attempt_timeline_in_store(&store, "no-such-cook")
                 .unwrap()
                 .is_empty());
+        });
+    }
+
+    #[test]
+    fn cook_attempt_timeline_splits_setup_into_admission_gates_and_materialization() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let store = AgentTaskLifecycleStore::from_environment().expect("store");
+            let cook = "timeline-split-cook";
+            // The #19554 evidence timeline: a 16 s Lab admission wait, two
+            // readiness probes, a baseline gate admission blocked on another
+            // Cook's base-gate lock, then Lab source materialization.
+            record_attempt(
+                &store,
+                cook,
+                1,
+                &[
+                    ("admit.runner.wait", 16_000),
+                    ("admit", 2_000),
+                    ("stage.gate_toolchain_preflight", 1_000_000),
+                    ("stage.dependency_tool_preflight", 880_000),
+                    ("stage.baseline_gate_admission", 2_651_000),
+                    ("stage.lab.materializing", 659_000),
+                    ("stage.workspace", 6_000),
+                ],
+                json!([]),
+            );
+
+            let timeline = cook_attempt_timeline_in_store(&store, cook).expect("timeline");
+
+            assert_eq!(timeline.len(), 1);
+            let timing = &timeline[0];
+            assert_eq!(timing.admission_ms, Some(16_000));
+            assert_eq!(timing.pre_dispatch_gates_ms, Some(4_531_000));
+            assert_eq!(timing.materialize_ms, Some(659_000));
+            assert_eq!(timing.setup_ms, Some(6_000));
+            assert_eq!(timing.agent_ms, None);
+            let line = timing.summary_line();
+            assert!(!line.contains("queued"), "{line}");
+            assert!(
+                line.starts_with(
+                    "attempt 1: admission 0.3m · gates 75.5m · materialize 11.0m · setup 0.1m"
+                ),
+                "{line}"
+            );
         });
     }
 }
