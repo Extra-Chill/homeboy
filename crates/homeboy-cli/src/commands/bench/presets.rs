@@ -52,14 +52,6 @@ pub(super) fn effective_settings(args: &BenchRunArgs, spec: &RigSpec) -> Result<
     Ok(settings)
 }
 
-pub(super) fn apply_overrides(settings: &mut serde_json::Map<String, Value>, args: &SettingArgs) {
-    homeboy::core::extension::invoke::apply_setting_overrides(
-        settings,
-        &args.setting,
-        &args.setting_json,
-    );
-}
-
 #[derive(Serialize)]
 pub struct BenchPlan {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -71,6 +63,7 @@ pub struct BenchPlan {
 #[derive(Serialize)]
 struct RigSettingsPlan {
     rig_id: String,
+    component_id: String,
     scenario_ids: Vec<String>,
     settings: serde_json::Map<String, Value>,
 }
@@ -84,10 +77,15 @@ pub(super) fn plan(args: &BenchRunArgs) -> Result<BenchPlan> {
             matrix::apply_bench_path_override(&mut spec, args);
             let scenario_ids = matrix::selected_scenario_ids(args, Some(&spec))?;
             let overrides = effective_settings(args, &spec)?;
-            let mut settings = serde_json::Map::new();
-            apply_overrides(&mut settings, &overrides);
+            // Resolve exactly as a run does so the plan shows the effective
+            // map: extension and component defaults below the invocation
+            // settings.
+            let resolved =
+                matrix::resolve_bench_execution_context(args, Some(&spec), &overrides, None)?;
+            let settings = resolved.ctx.settings.into_iter().collect();
             Ok(RigSettingsPlan {
                 rig_id,
+                component_id: resolved.effective_id,
                 scenario_ids,
                 settings,
             })

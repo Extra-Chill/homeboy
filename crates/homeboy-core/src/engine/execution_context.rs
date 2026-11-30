@@ -310,26 +310,7 @@ pub fn resolve_with_component(
                         })?;
                 let accepted_setting_keys = ext_context.accepted_setting_keys.clone();
                 let mut settings = ext_context.settings.clone();
-                // Merge settings profile files below explicit CLI overrides.
-                for (key, value) in &options.settings_profile_json_overrides {
-                    settings.retain(|(k, _)| k != key);
-                    settings.push((key.clone(), value.clone()));
-                }
-                // Merge CLI string overrides on top (CLI string values stay strings).
-                for (key, value) in &options.settings_overrides {
-                    // Remove existing key if present (override semantics)
-                    settings.retain(|(k, _)| k != key);
-                    settings.push((key.clone(), serde_json::Value::String(value.clone())));
-                }
-                // Then merge typed-JSON overrides — these win against both
-                // manifest defaults / component settings AND --setting string
-                // overrides. Strictly more expressive: an --setting-json on the
-                // same key represents intentional type preservation that string
-                // coercion can't represent.
-                for (key, value) in &options.settings_json_overrides {
-                    settings.retain(|(k, _)| k != key);
-                    settings.push((key.clone(), value.clone()));
-                }
+                apply_invocation_overrides(&mut settings, options);
                 (
                     Some(ext_context.extension_id.clone()),
                     Some(ext_context.extension_path.clone()),
@@ -357,18 +338,29 @@ pub fn resolve_with_component(
 
 fn no_extension_settings(options: &ResolveOptions) -> Vec<(String, serde_json::Value)> {
     let mut settings = Vec::new();
+    apply_invocation_overrides(&mut settings, options);
+    settings
+}
+
+/// The single invocation-settings path: settings profile files, then
+/// `--setting` strings (dotted keys merge into object settings such as
+/// component `bench_env` defaults), then typed `--setting-json` values,
+/// which replace whole keys.
+fn apply_invocation_overrides(
+    settings: &mut Vec<(String, serde_json::Value)>,
+    options: &ResolveOptions,
+) {
     for (key, value) in &options.settings_profile_json_overrides {
         settings.retain(|(k, _)| k != key);
         settings.push((key.clone(), value.clone()));
     }
     for (key, value) in &options.settings_overrides {
-        merge_string_setting_override(&mut settings, key, value);
+        merge_string_setting_override(settings, key, value);
     }
     for (key, value) in &options.settings_json_overrides {
         settings.retain(|(k, _)| k != key);
         settings.push((key.clone(), value.clone()));
     }
-    settings
 }
 
 fn merge_string_setting_override(
