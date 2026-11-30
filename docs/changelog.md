@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.512.3] - 2026-11-30
+
+### Fixed
+- record a finished action's result across an expired effect lease instead of wedging the Cook
+- validate cook-batch prompt templates and plan before the Lab handoff
+- route publish refusals for timed-out Cook gates to operator-gate regate
+- reclaim a task worktree whose only dirt is a preserved Cook candidate
+
 ## [0.512.2] - 2026-11-30
 
 ### Fixed
