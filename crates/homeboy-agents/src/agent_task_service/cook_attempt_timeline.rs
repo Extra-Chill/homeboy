@@ -159,29 +159,28 @@ fn attempt_timing(
     promotion: Option<&Value>,
     state: Option<String>,
 ) -> CookAttemptTiming {
+    use homeboy_core::performance_hotspots::{exclusive_wall_ms, span_class, USAGE_BUCKETS};
+    // Elapsed time each bucket owned, with the `setup` bucket split by the
+    // durable phase spans the run recorded so admission, pre-dispatch gates
+    // and Lab materialization are not all reported as "queued" (#19554).
+    // Overlapping spans count once, so the stages never sum past the
+    // attempt's wall time (#19671).
+    let owned = exclusive_wall_ms(spans, |span| {
+        let stage = setup_stage(&span.id);
+        (span_class(&span.id), stage.is_none(), stage)
+    });
     let mut buckets = std::collections::BTreeMap::<&str, f64>::new();
-    for usage in homeboy_core::performance_hotspots::usage_buckets(spans) {
-        for bucket in usage.buckets {
-            *buckets.entry(bucket.bucket).or_default() += bucket.wall_ms;
-        }
-    }
-    // Split the `setup` bucket by the durable phase spans the run recorded,
-    // so admission, pre-dispatch gates and Lab materialization are not all
-    // reported as "queued" (#19554).
     let mut stages = std::collections::BTreeMap::<SetupStage, f64>::new();
-    for span in spans
-        .iter()
-        .filter(|span| span.status != homeboy_engine_primitives::phase_timing::PhaseStatus::Skipped)
-    {
-        if let Some(stage) = setup_stage(&span.id) {
-            *stages.entry(stage).or_default() += span.duration_ms.unwrap_or_else(|| {
-                span.usage
-                    .as_ref()
-                    .map_or(0.0, |usage| usage.wall_ms as f64)
-            });
+    for ((class, _, stage), ms) in owned {
+        *buckets.entry(USAGE_BUCKETS[class.bucket]).or_default() += ms;
+        if let Some(stage) = stage {
+            *stages.entry(stage).or_default() += ms;
         }
     }
-    let positive = |ms: f64| (ms > 0.0).then(|| ms.round() as u64);
+    let positive = |ms: f64| {
+        let ms = ms.round();
+        (ms > 0.0).then_some(ms as u64)
+    };
     let stage_ms = |stage: SetupStage| stages.get(&stage).copied().and_then(positive);
     let bucket_ms = |name: &str| buckets.get(name).copied().and_then(positive);
     let split_ms: f64 = stages.values().sum();
@@ -288,16 +287,16 @@ fn gate_outcome(gates: &[&Value]) -> Option<String> {
 mod tests {
     use super::*;
     use crate::agent_task_lifecycle::AgentTaskRunRecord;
-    use homeboy_engine_primitives::phase_timing::PhaseTimer;
+    use homeboy_engine_primitives::phase_timing::{PhaseSpan, PhaseTimingReport};
     use homeboy_lifecycle_contract::RunExecutionState;
     use serde_json::json;
-    use std::time::Duration;
 
     fn record_attempt(
         store: &AgentTaskLifecycleStore,
         cook_id: &str,
         attempt: u32,
-        spans: &[(&str, u64)],
+        // (id, start offset ms, duration ms) on the attempt's timeline.
+        spans: &[(&str, u64, u64)],
         gates: Value,
     ) {
         let run_id = format!("{cook_id}-attempt-{attempt}");
@@ -319,14 +318,23 @@ mod tests {
         store
             .record_cook_attempt(cook_id, attempt, &run_id)
             .expect("index attempt");
-        let mut timer = PhaseTimer::new();
-        for (id, ms) in spans {
-            timer.record_ok(*id, Duration::from_millis(*ms));
-        }
+        let spans = spans
+            .iter()
+            .map(|(id, start, ms)| {
+                let started_at =
+                    chrono::DateTime::from_timestamp_millis(1_795_000_000_000 + *start as i64)
+                        .unwrap()
+                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                serde_json::from_value::<PhaseSpan>(json!({
+                    "id": id, "status": "ok", "started_at": started_at, "duration_ms": ms,
+                }))
+                .expect("span")
+            })
+            .collect();
         store
             .open_observation_initialized()
             .expect("observation store")
-            .record_phase_spans(&run_id, "fixture", &timer.into_report())
+            .record_phase_spans(&run_id, "fixture", &PhaseTimingReport { spans })
             .expect("record spans");
     }
 
@@ -340,12 +348,12 @@ mod tests {
                 cook,
                 1,
                 &[
-                    ("stage.workspace", 24_000),
-                    ("provider.command", 216_000),
+                    ("stage.workspace", 0, 24_000),
+                    ("provider.command", 24_000, 216_000),
                     // `promote` contains the gate; it must not be counted again.
-                    ("promote", 300_000),
-                    ("gate.test", 100_000),
-                    ("publish.aggregate", 66_000),
+                    ("promote", 240_000, 300_000),
+                    ("gate.test", 240_000, 100_000),
+                    ("publish.aggregate", 540_000, 66_000),
                 ],
                 json!([
                     {"id": "gate-1", "status": "succeeded",
@@ -362,7 +370,10 @@ mod tests {
                 &store,
                 cook,
                 2,
-                &[("provider.command", 120_000), ("gate.test", 60_000)],
+                &[
+                    ("provider.command", 0, 120_000),
+                    ("gate.test", 120_000, 60_000),
+                ],
                 json!([{"id": "gate-1", "status": "failed"}]),
             );
 
@@ -427,13 +438,13 @@ mod tests {
                 cook,
                 1,
                 &[
-                    ("admit.runner.wait", 16_000),
-                    ("admit", 2_000),
-                    ("stage.gate_toolchain_preflight", 1_000_000),
-                    ("stage.dependency_tool_preflight", 880_000),
-                    ("stage.baseline_gate_admission", 2_651_000),
-                    ("stage.lab.materializing", 659_000),
-                    ("stage.workspace", 6_000),
+                    ("admit.runner.wait", 0, 16_000),
+                    ("admit", 16_000, 2_000),
+                    ("stage.gate_toolchain_preflight", 18_000, 1_000_000),
+                    ("stage.dependency_tool_preflight", 1_018_000, 880_000),
+                    ("stage.baseline_gate_admission", 1_898_000, 2_651_000),
+                    ("stage.lab.materializing", 4_549_000, 659_000),
+                    ("stage.workspace", 5_208_000, 6_000),
                 ],
                 json!([]),
             );
@@ -455,6 +466,55 @@ mod tests {
                 ),
                 "{line}"
             );
+        });
+    }
+
+    #[test]
+    fn cook_attempt_timeline_does_not_bill_enclosing_lab_waits_as_setup() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let store = AgentTaskLifecycleStore::from_environment().expect("store");
+            let cook = "timeline-lab-wait-cook";
+            const MIN: u64 = 60_000;
+            // #19671: a 90 m attempt whose two concurrent 60 m Lab waits
+            // enclose the remote agent run, plus overlapping staging spans.
+            record_attempt(
+                &store,
+                cook,
+                1,
+                &[
+                    ("admit.runner.wait", 0, MIN),
+                    ("stage.workspace", MIN, 9 * MIN),
+                    ("stage.lab.source_materialization", 5 * MIN, 15 * MIN),
+                    ("stage.lab.source_materialization.commit", 10 * MIN, MIN),
+                    ("stage.lab.observe", 20 * MIN, 60 * MIN),
+                    ("stage.lab.wait_for_runner_job", 20 * MIN, 60 * MIN),
+                    ("stage.lab.observe.runner.execute", 22 * MIN, 55 * MIN),
+                    ("publish.aggregate", 80 * MIN, 10 * MIN),
+                ],
+                json!([]),
+            );
+
+            let timeline = cook_attempt_timeline_in_store(&store, cook).expect("timeline");
+
+            let timing = &timeline[0];
+            assert_eq!(timing.admission_ms, Some(MIN));
+            assert_eq!(timing.materialize_ms, Some(15 * MIN));
+            assert_eq!(timing.setup_ms, Some(4 * MIN));
+            assert_eq!(timing.agent_ms, Some(60 * MIN));
+            assert_eq!(timing.finalize_ms, Some(10 * MIN));
+            let total: u64 = [
+                timing.admission_ms,
+                timing.pre_dispatch_gates_ms,
+                timing.materialize_ms,
+                timing.setup_ms,
+                timing.agent_ms,
+                timing.gate_ms,
+                timing.finalize_ms,
+            ]
+            .into_iter()
+            .flatten()
+            .sum();
+            assert_eq!(total, 90 * MIN);
         });
     }
 }
