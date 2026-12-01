@@ -5465,8 +5465,17 @@ mod tests {
     #[test]
     fn repository_limit_pages_every_artifact_for_size_sort_without_mutating_dry_runs() {
         crate::test_support::with_isolated_home(|_| {
-            let first = git_repo();
-            let second = git_repo();
+            // Worktrees arrive in path order (`discover_worktrees`), which is
+            // the order the cursor resumes in; random temp names must not
+            // reorder them.
+            let (first, second) = {
+                let (a, b) = (git_repo(), git_repo());
+                if a.path() < b.path() {
+                    (a, b)
+                } else {
+                    (b, a)
+                }
+            };
             write_file(&first.path().join("target/first"), "artifact");
             write_file(
                 &first.path().join("node_modules/first"),
