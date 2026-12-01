@@ -678,19 +678,22 @@ pub struct RunnerJobOutput {
     pub job: Job,
     pub runner_job: homeboy::runner::runners::RunnerJob,
     pub events: Vec<JobEvent>,
-    /// Exit code lifted out of the structured result event. Surfaced only in
-    /// compact/tail projections so callers can read "exit N" without the blob.
+    /// Exit code lifted out of the structured result event, once it exists.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub orchestration_provenance: Option<Value>,
-    /// Bounded stdout view. Present only when the raw stdout was stripped from
-    /// `events` (compact or `--tail`); otherwise stdout lives once in the
-    /// structured result event.
+    /// Bounded stdout tail: from the result/output events, or the daemon's live
+    /// output while the job runs. Omitted only from a `--json` page whose
+    /// events already carry the full output.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stdout: Option<RunnerJobLogStream>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stderr: Option<RunnerJobLogStream>,
+    /// Why `events` is empty: the job recorded none yet, its events were not
+    /// retained, the cursor is past them, or human mode rendered them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub events_note: Option<String>,
     /// Highest event sequence emitted by this invocation.
     pub next_cursor: u64,
     /// Copyable continuation command, including the monotonic event cursor.

@@ -809,6 +809,17 @@ its event stream; `--follow` keeps polling until the job reaches a terminal stat
 and prints newly observed events as they arrive. Use this when a controller exits
 after dispatching runner work and you need to inspect the already-started job.
 
+Every `logs` payload states what the job ran and what it printed, whether it is
+running or finished: `runner_job.command` is the daemon's recorded (redacted)
+argv, `exit_code` comes from the job's result once it has one, and
+`stdout`/`stderr` hold a bounded tail (`--tail <KB>`, default 4 KB). While the
+job runs, that tail is the daemon's redacted live output (`GET /jobs/:id/output`);
+after it finishes, it is the recorded result. With `--json` and no
+`--compact`/`--tail`, the full output stays in the result event instead. When
+`events` is empty, `events_note` says why: the job has not started or recorded
+events yet, its event history was not retained, the cursor is past its events,
+or human mode rendered them to stderr.
+
 Use `homeboy runner job list <runner-id>` (singular `job`, not `runner jobs`)
 for a compact table of live daemon jobs. Use `--all` to include observed terminal
 jobs, and `--json` for the structured response, including the live job count.

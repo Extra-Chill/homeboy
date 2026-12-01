@@ -296,6 +296,15 @@ pub struct RunnerJobLogSnapshot {
     pub events: Vec<JobEvent>,
 }
 
+/// Redacted, bounded tails of a running runner exec job's output, served by
+/// the daemon's `GET /jobs/:id/output` while the child is still supervised. A
+/// finished job carries its output in its result event instead.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunnerJobLiveOutput {
+    pub stdout: String,
+    pub stderr: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 pub struct DaemonLeaseJobDiagnostics {
     /// Every active in-scope job of a dead generation that was examined.

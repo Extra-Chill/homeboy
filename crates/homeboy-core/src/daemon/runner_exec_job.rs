@@ -19,7 +19,7 @@ use std::time::Duration;
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::api_jobs::JobStore;
+use crate::api_jobs::{JobStore, RunnerJobLiveOutput};
 use crate::daemon::runner_exec_driver::RunnerChildIdentity;
 use crate::engine::command::{
     capture_file_tail, CommandCaptureMetadata, DEFAULT_CAPTURE_LIMIT_BYTES,
@@ -35,6 +35,8 @@ const REDACTION_FILE: &str = "redaction.json";
 const REDACTION_SCHEMA: &str = "homeboy/runner-exec-redaction/v1";
 const CUSTODY_FILE: &str = "custody.lock";
 const EXIT_SCHEMA: &str = "homeboy/runner-exec-exit/v1";
+/// Bytes of each stream a live output read returns.
+const LIVE_OUTPUT_TAIL_BYTES: usize = 16 * 1024;
 const SUPERVISE_POLL: Duration = Duration::from_millis(100);
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
 /// Runs the workload, then records its exit status where any daemon can read it.
@@ -338,16 +340,11 @@ fn terminalize(store: &JobStore, job_id: Uuid, dir: &Path) -> Result<()> {
             "runner_exec_redaction_unrecorded",
         );
     };
-    let policy = crate::redaction::RedactionPolicy::default();
-    let redact = |bytes: Vec<u8>| {
-        let text = String::from_utf8_lossy(&bytes)
-            .split_inclusive('\n')
-            .filter(|line| !line.starts_with(PROGRESS_LINE_PREFIX))
-            .collect::<String>();
-        policy.redact_string(&redact_digests(&text, &secrets, policy.replacement()))
-    };
     let (stdout, stderr, capture) = read_output(dir)?;
-    let (stdout, stderr) = (redact(stdout), redact(stderr));
+    let (stdout, stderr) = (
+        redact_output(&stdout, &secrets),
+        redact_output(&stderr, &secrets),
+    );
     if !stdout.is_empty() {
         job.stdout(stdout.clone())?;
     }
@@ -372,6 +369,48 @@ fn terminalize(store: &JobStore, job_id: Uuid, dir: &Path) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// Command output as a reader may see it: progress protocol lines removed and
+/// every recorded secret and policy-matched value redacted.
+fn redact_output(bytes: &[u8], secrets: &[SecretDigest]) -> String {
+    let policy = crate::redaction::RedactionPolicy::default();
+    let text = String::from_utf8_lossy(bytes)
+        .split_inclusive('\n')
+        .filter(|line| !line.starts_with(PROGRESS_LINE_PREFIX))
+        .collect::<String>();
+    policy.redact_string(&redact_digests(&text, secrets, policy.replacement()))
+}
+
+/// The redacted output tail of a runner exec job whose child is still
+/// supervised. A finished job's custody removes these files and its output
+/// lives in its result event instead, so `None` means there is no live output:
+/// the job never spawned here, it already finished, or its redaction record is
+/// missing and the output cannot be shown safely.
+pub fn live_output(job_id: Uuid) -> Option<RunnerJobLiveOutput> {
+    let dir = job_dir(job_id).ok()?;
+    if !dir.join(STDOUT_FILE).exists() {
+        return None;
+    }
+    let secrets = read_redaction_digests(&dir)?;
+    let read = |name: &str| -> Option<String> {
+        let (bytes, capture) = capture_file_tail(&dir.join(name), LIVE_OUTPUT_TAIL_BYTES).ok()?;
+        // A cut tail may start inside a line, and so inside a secret whose
+        // digest no longer matches; drop that partial line.
+        let bytes = if capture.truncated {
+            bytes
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(&[][..], |newline| &bytes[newline + 1..])
+        } else {
+            &bytes[..]
+        };
+        Some(redact_output(bytes, &secrets))
+    };
+    Some(RunnerJobLiveOutput {
+        stdout: read(STDOUT_FILE)?,
+        stderr: read(STDERR_FILE)?,
+    })
 }
 
 fn io_error(error: io::Error, path: &Path) -> Error {
@@ -399,6 +438,32 @@ mod redaction_tests {
             redact_digests("a s3cret b tok-é-long c s3cre", &digests, "[R]"),
             "a [R] b [R] c s3cre"
         );
+    }
+
+    #[test]
+    fn live_output_is_redacted_while_supervised_and_gone_after_custody() {
+        crate::test_support::with_isolated_home(|_| {
+            let job_id = Uuid::new_v4();
+            assert_eq!(live_output(job_id), None);
+
+            let custody = RunnerExecCustody::acquire(job_id).unwrap();
+            write_redaction_values(custody.dir(), &["s3cret".to_string()]).unwrap();
+            fs::write(
+                stdout_path(custody.dir()),
+                format!("building\ntoken=s3cret\n{PROGRESS_LINE_PREFIX}{{}}\n"),
+            )
+            .unwrap();
+            fs::write(stderr_path(custody.dir()), "warn\n").unwrap();
+
+            let live = live_output(job_id).expect("supervised output is live");
+            assert!(live.stdout.contains("building"));
+            assert!(!live.stdout.contains("s3cret"));
+            assert!(!live.stdout.contains(PROGRESS_LINE_PREFIX));
+            assert_eq!(live.stderr, "warn\n");
+
+            drop(custody);
+            assert_eq!(live_output(job_id), None);
+        });
     }
 }
 
