@@ -1,0 +1,372 @@
+//! What a running Cook is doing right now, and whether it stopped making
+//! progress (#19676).
+//!
+//! A Cook gating in its terminal continuation records durable progress on
+//! every gate start and heartbeat (`promotion_progress`) and on every
+//! controller phase change (`cook_progress`). [`cook_live_phase_at`] is the
+//! one projection of those records that `status`, `diagnose` and `recover`
+//! read, and [`cook_continuation_stall_at`] is the one stall decision: status
+//! reports it, diagnose names it as the root cause, and recover takes the
+//! continuation over when it holds.
+
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use serde_json::Value;
+
+use super::run_owner::{run_owner_liveness, OwnerLiveness, RunOwner};
+use super::{AgentTaskRunRecord, CookRunState};
+
+pub const COOK_LIVE_PHASE_SCHEMA: &str = "homeboy/cook-live-phase/v1";
+pub const COOK_CONTINUATION_STALL_SCHEMA: &str = "homeboy/cook-continuation-stall/v1";
+
+/// How long a continuation owner may go without recording progress before it
+/// reads as stalled. Defaults to the gate no-progress timeout: a gate that
+/// stays silent this long is already terminated by its own supervisor.
+pub const COOK_CONTINUATION_STALL_SECONDS: u64 = 5 * 60;
+
+/// The longest one publication/continuation pass may run, gates, retries and
+/// base replays included, before it is treated as stuck.
+pub const COOK_CONTINUATION_DEADLINE_SECONDS: u64 = 3 * 60 * 60;
+
+/// The phase a running Cook is in, from its durable progress records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CookLivePhase {
+    pub schema: &'static str,
+    /// `gating`, `preparing_gates`, `finalizing`, or the controller phase.
+    pub phase: String,
+    /// `gating: gate 2/3 npm test, base replay (4.2m)`
+    pub summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gate: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gate_ordinal: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gate_total: Option<u64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub base_replay: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase_started_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase_elapsed_seconds: Option<u64>,
+    /// When the continuation's current promotion pass started.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continuation_started_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continuation_elapsed_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_progress: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_progress_at: Option<String>,
+    /// Seconds since the last recorded progress.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_pid: Option<u32>,
+    pub owner_live: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runner_job_id: Option<String>,
+}
+
+/// Why a continuation reads as stalled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CookStallReason {
+    /// No progress was recorded within [`COOK_CONTINUATION_STALL_SECONDS`].
+    NoProgress,
+    /// The pass outlived [`COOK_CONTINUATION_DEADLINE_SECONDS`].
+    DeadlineExceeded,
+}
+
+/// A live continuation owner that stopped making progress.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CookContinuationStall {
+    pub schema: &'static str,
+    pub reason: CookStallReason,
+    pub threshold_seconds: u64,
+    pub message: String,
+    pub next_action: String,
+    pub live_phase: CookLivePhase,
+}
+
+/// [`cook_live_phase_at`] now.
+pub fn cook_live_phase(record: &AgentTaskRunRecord) -> Option<CookLivePhase> {
+    cook_live_phase_at(record, Utc::now())
+}
+
+/// The phase `record` is in while an owner still carries it, or `None` once it
+/// settled or when it recorded no progress.
+pub fn cook_live_phase_at(
+    record: &AgentTaskRunRecord,
+    now: DateTime<Utc>,
+) -> Option<CookLivePhase> {
+    let continuation_owner = continuation_owner_pid(record);
+    let promotion = record
+        .metadata
+        .get("promotion_progress")
+        .filter(|progress| progress["active"] == true);
+    if continuation_owner.is_none()
+        && promotion.is_none()
+        && !CookRunState::of(record).phase.is_in_flight()
+    {
+        return None;
+    }
+    let cook = record
+        .metadata
+        .get("cook_progress")
+        .filter(|progress| progress.is_object());
+    let source = promotion.or(cook)?;
+    let text = |progress: &Value, key: &str| {
+        progress[key]
+            .as_str()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    let raw_phase = text(source, "phase")?;
+    let phase = match (promotion.is_some(), raw_phase.as_str()) {
+        (true, "gate") => "gating".to_string(),
+        (true, "hydration" | "gate_materialization") => "preparing_gates".to_string(),
+        (true, "apply") => "applying".to_string(),
+        (true, "finalization") => "finalizing".to_string(),
+        (true, "cleanup") => "cleaning_up".to_string(),
+        _ => raw_phase,
+    };
+    let gate = promotion.and_then(|progress| text(progress, "gate"));
+    let position = promotion.map(|progress| &progress["gate_position"]);
+    let gate_ordinal = position.and_then(|position| position["ordinal"].as_u64());
+    let gate_total = position.and_then(|position| position["total"].as_u64());
+    let base_replay = position.is_some_and(|position| position["base_replay"] == true);
+    let phase_started_at = text(source, "phase_started_at");
+    let continuation_started_at = promotion.and_then(|progress| text(progress, "started_at"));
+    // The freshest progress either record carries.
+    let last_progress_at = [promotion, cook]
+        .into_iter()
+        .flatten()
+        .filter_map(|progress| text(progress, "updated_at"))
+        .max_by_key(|at| parse(at));
+    let last_progress = text(source, "detail");
+    let owner_pid = continuation_owner
+        .or_else(|| {
+            promotion
+                .and_then(|progress| progress["owner_pid"].as_u64())
+                .and_then(|pid| u32::try_from(pid).ok())
+        })
+        .or_else(|| record.owner_pid());
+    let owner_live = owner_pid.is_some_and(process_live);
+    let phase_elapsed_seconds = seconds_since(phase_started_at.as_deref(), now);
+    let summary = live_phase_summary(
+        &phase,
+        gate.as_deref(),
+        gate_ordinal.zip(gate_total),
+        base_replay,
+        phase_elapsed_seconds,
+    );
+    Some(CookLivePhase {
+        schema: COOK_LIVE_PHASE_SCHEMA,
+        phase,
+        summary,
+        gate,
+        gate_ordinal,
+        gate_total,
+        base_replay,
+        continuation_elapsed_seconds: seconds_since(continuation_started_at.as_deref(), now),
+        continuation_started_at,
+        phase_started_at,
+        phase_elapsed_seconds,
+        idle_seconds: seconds_since(last_progress_at.as_deref(), now),
+        last_progress,
+        last_progress_at,
+        owner_pid,
+        owner_live,
+        runner_job_id: record.runner_job_id().map(str::to_string),
+    })
+}
+
+/// [`cook_continuation_stall_at`] now.
+pub fn cook_continuation_stall(record: &AgentTaskRunRecord) -> Option<CookContinuationStall> {
+    cook_continuation_stall_at(record, Utc::now())
+}
+
+/// The stall of `record`'s continuation: its owner is alive but recorded no
+/// progress for [`COOK_CONTINUATION_STALL_SECONDS`], or the pass outlived
+/// [`COOK_CONTINUATION_DEADLINE_SECONDS`]. A dead owner is not a stall; its
+/// abandoned claim is recovered as such.
+pub fn cook_continuation_stall_at(
+    record: &AgentTaskRunRecord,
+    now: DateTime<Utc>,
+) -> Option<CookContinuationStall> {
+    let continuing = continuation_owner_pid(record).is_some()
+        || record.metadata["promotion_progress"]["active"] == true;
+    if !continuing {
+        return None;
+    }
+    let live = cook_live_phase_at(record, now)?;
+    if !live.owner_live {
+        return None;
+    }
+    let (reason, threshold_seconds) = if live
+        .idle_seconds
+        .is_some_and(|idle| idle > COOK_CONTINUATION_STALL_SECONDS)
+    {
+        (CookStallReason::NoProgress, COOK_CONTINUATION_STALL_SECONDS)
+    } else if live
+        .continuation_elapsed_seconds
+        .is_some_and(|elapsed| elapsed > COOK_CONTINUATION_DEADLINE_SECONDS)
+    {
+        (
+            CookStallReason::DeadlineExceeded,
+            COOK_CONTINUATION_DEADLINE_SECONDS,
+        )
+    } else {
+        return None;
+    };
+    let cook_id = record
+        .metadata
+        .get("cook_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .unwrap_or(&record.run_id);
+    let next_action = format!("homeboy agent-task recover {cook_id}");
+    let mut message = match reason {
+        CookStallReason::NoProgress => format!(
+            "Cook continuation stalled: no progress for {} (threshold {}) while {}",
+            minutes(live.idle_seconds.unwrap_or_default()),
+            minutes(threshold_seconds),
+            live.summary
+        ),
+        CookStallReason::DeadlineExceeded => format!(
+            "Cook continuation exceeded its {} deadline after {} while {}",
+            minutes(threshold_seconds),
+            minutes(live.continuation_elapsed_seconds.unwrap_or_default()),
+            live.summary
+        ),
+    };
+    if let (Some(detail), Some(at)) = (&live.last_progress, &live.last_progress_at) {
+        message.push_str(&format!("; last progress `{detail}` at {at}"));
+    }
+    if let Some(pid) = live.owner_pid {
+        message.push_str(&format!("; owner pid {pid}"));
+    }
+    if let Some(job) = &live.runner_job_id {
+        message.push_str(&format!(", runner job {job}"));
+    }
+    message.push_str(&format!(
+        ". Next: `{next_action}` fences the stale owner and resumes from the gated candidate."
+    ));
+    Some(CookContinuationStall {
+        schema: COOK_CONTINUATION_STALL_SCHEMA,
+        reason,
+        threshold_seconds,
+        message,
+        next_action,
+        live_phase: live,
+    })
+}
+
+fn continuation_owner_pid(record: &AgentTaskRunRecord) -> Option<u32> {
+    record
+        .cook_continuation_work()
+        .filter(|work| work.live_claim())
+        .and_then(|work| work.owner_pid())
+}
+
+fn process_live(pid: u32) -> bool {
+    run_owner_liveness(&RunOwner::process(pid)) == OwnerLiveness::Live
+}
+
+fn live_phase_summary(
+    phase: &str,
+    gate: Option<&str>,
+    position: Option<(u64, u64)>,
+    base_replay: bool,
+    elapsed_seconds: Option<u64>,
+) -> String {
+    let mut parts = Vec::new();
+    match (gate, position) {
+        (Some(gate), Some((ordinal, total))) => {
+            parts.push(format!("gate {ordinal}/{total} {gate}"))
+        }
+        (Some(gate), None) => parts.push(format!("gate {gate}")),
+        (None, _) => {}
+    }
+    if base_replay {
+        parts.push("base replay".to_string());
+    }
+    let mut summary = phase.to_string();
+    if !parts.is_empty() {
+        summary.push_str(": ");
+        summary.push_str(&parts.join(", "));
+    }
+    if let Some(elapsed) = elapsed_seconds {
+        summary.push_str(&format!(" ({})", minutes(elapsed)));
+    }
+    summary
+}
+
+fn minutes(seconds: u64) -> String {
+    format!("{:.1}m", seconds as f64 / 60.0)
+}
+
+fn parse(at: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(at)
+        .ok()
+        .map(|at| at.with_timezone(&Utc))
+}
+
+fn seconds_since(at: Option<&str>, now: DateTime<Utc>) -> Option<u64> {
+    let at = parse(at?)?;
+    Some((now - at).num_seconds().max(0) as u64)
+}
+
+/// Fence a stalled continuation owner so recovery can take the continuation
+/// over (#19676). Re-reads `run_id`, and only when its continuation is still
+/// stalled terminates the owner's process tree and closes its promotion
+/// progress with the stall as its detail. The claim it leaves behind is abandoned, so the ordinary
+/// continuation recovery resumes from the gated candidate.
+pub fn fence_stalled_cook_continuation_in_store(
+    lifecycle_store: &super::AgentTaskLifecycleStore,
+    run_id: &str,
+) -> homeboy_core::Result<Option<CookContinuationStall>> {
+    let record = lifecycle_store.read_record(run_id)?;
+    let Some(stall) = cook_continuation_stall(&record) else {
+        return Ok(None);
+    };
+    let owners = [
+        stall.live_phase.owner_pid,
+        record.metadata["promotion_progress"]["owner_pid"]
+            .as_u64()
+            .and_then(|pid| u32::try_from(pid).ok()),
+    ];
+    for pid in owners.into_iter().flatten() {
+        if pid == std::process::id() || !process_live(pid) {
+            continue;
+        }
+        let termination = homeboy_core::process::terminate_process_tree(
+            pid,
+            homeboy_core::process::PROCESS_TREE_SIGTERM_GRACE,
+        )?;
+        if !termination.surviving_pids.is_empty() {
+            return Err(homeboy_core::Error::validation_invalid_argument(
+                "run_id",
+                format!(
+                    "stalled Cook continuation owner pid {pid} survived termination: {:?}",
+                    termination.surviving_pids
+                ),
+                Some(run_id.to_string()),
+                None,
+            ));
+        }
+    }
+    super::record_promotion_progress_in_store(
+        lifecycle_store,
+        run_id,
+        "terminal",
+        None,
+        Some(&format!(
+            "stalled continuation owner fenced by recover: {}",
+            stall.message
+        )),
+        None,
+    )?;
+    Ok(Some(stall))
+}

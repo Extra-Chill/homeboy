@@ -4235,6 +4235,22 @@ fn project_summary_fields(
             .and_then(crate::agent_task_lifecycle::CookContinuationWork::owner_pid);
         resource.state = ControlPlaneState::Running;
         resource.phase = Some("publishing".to_string());
+        // The continuation's own recorded phase, e.g. `gating: gate 2/3
+        // npm test, base replay (4.2m)`, instead of a bare `publishing`
+        // (#19676).
+        if let Some(live) = crate::agent_task_lifecycle::cook_live_phase(record)
+            .filter(|live| live.continuation_started_at.is_some())
+        {
+            let mut line = live.summary.clone();
+            if let Some(last) = &live.last_progress {
+                line.push_str(&format!("; last progress: {last}"));
+            }
+            if let Some(stall) = crate::agent_task_lifecycle::cook_continuation_stall(record) {
+                line = stall.message;
+            }
+            resource.phase = Some(live.phase);
+            resource.progress = Some(redacted_bounded(&line, MESSAGE_BOUND));
+        }
         resource.owner = Some(ControlPlaneOwner {
             kind: "cook_continuation".to_string(),
             id: owner_pid.map_or_else(|| "null".to_string(), |pid| pid.to_string()),

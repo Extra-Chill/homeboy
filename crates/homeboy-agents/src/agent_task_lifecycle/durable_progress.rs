@@ -217,6 +217,19 @@ pub(crate) fn prepared_progress_events(
     Ok(events)
 }
 
+/// Where a gate process sits in its promotion round: `gate 2/3` of the
+/// declared gates, and whether it is the immutable-base replay of a failed
+/// gate rather than the candidate's own run (#19676).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PromotionGatePosition {
+    /// One-based position among the declared gates, when the command is one.
+    pub ordinal: Option<usize>,
+    /// Number of declared gates in the round.
+    pub total: usize,
+    /// The process replays a failed gate on the immutable base.
+    pub base_replay: bool,
+}
+
 pub fn record_promotion_progress_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     run_id: &str,
@@ -225,16 +238,91 @@ pub fn record_promotion_progress_in_store(
     detail: Option<&str>,
     output_tail: Option<&str>,
 ) -> Result<()> {
+    write_promotion_progress_in_store(
+        lifecycle_store,
+        run_id,
+        phase,
+        gate,
+        detail,
+        output_tail,
+        None,
+    )
+}
+
+/// Record a gate process start with its position in the round, so status
+/// can say `gate 2/3 npm test, base replay` while the gate runs (#19676).
+pub fn record_promotion_gate_start_in_store(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    run_id: &str,
+    command: &str,
+    position: PromotionGatePosition,
+) -> Result<()> {
+    write_promotion_progress_in_store(
+        lifecycle_store,
+        run_id,
+        "gate",
+        Some(command),
+        Some("gate process started"),
+        None,
+        Some(position),
+    )
+}
+
+fn write_promotion_progress_in_store(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    run_id: &str,
+    phase: &str,
+    gate: Option<&str>,
+    detail: Option<&str>,
+    output_tail: Option<&str>,
+    position: Option<PromotionGatePosition>,
+) -> Result<()> {
     let run_id = sanitize_run_id(run_id);
     let output_tail = output_tail.map(bound_promotion_progress_output);
     let record = lifecycle_store
         .mutate_record(&run_id, |record| {
             let now = now_timestamp();
-            let previous = record.metadata.get("promotion_progress").cloned();
+            let previous = record
+                .metadata
+                .get("promotion_progress")
+                .filter(|progress| progress["active"] == true)
+                .cloned();
+            // A heartbeat names no gate; it continues the gate its phase
+            // last started rather than erasing it.
+            let continued = previous
+                .as_ref()
+                .filter(|progress| progress["phase"].as_str() == Some(phase));
+            let gate = gate.map(str::to_string).or_else(|| {
+                continued
+                    .and_then(|progress| progress["gate"].as_str())
+                    .map(str::to_string)
+            });
+            let gate_started = position.is_some();
+            let position = match position {
+                Some(position) => json!({
+                    "ordinal": position.ordinal,
+                    "total": position.total,
+                    "base_replay": position.base_replay,
+                }),
+                None => continued
+                    .filter(|progress| progress["gate"].as_str() == gate.as_deref())
+                    .and_then(|progress| progress.get("gate_position"))
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            };
             let started_at = previous
                 .as_ref()
                 .and_then(|progress| progress.get("started_at"))
                 .and_then(Value::as_str)
+                .unwrap_or(&now)
+                .to_string();
+            // A gate start opens a new phase even when it reruns the
+            // command the phase last ran.
+            let phase_started_at = continued
+                .filter(|_| !gate_started)
+                .filter(|progress| progress["gate"].as_str() == gate.as_deref())
+                .filter(|progress| progress.get("gate_position") == Some(&position))
+                .and_then(|progress| progress["phase_started_at"].as_str())
                 .unwrap_or(&now)
                 .to_string();
             let elapsed_seconds = chrono::DateTime::parse_from_rfc3339(&started_at)
@@ -251,10 +339,12 @@ pub fn record_promotion_progress_in_store(
                 "active": phase != "terminal",
                 "phase": phase,
                 "gate": gate,
+                "gate_position": position,
                 "last_progress": detail,
                 "detail": detail,
                 "output_tail": output_tail,
                 "started_at": started_at,
+                "phase_started_at": phase_started_at,
                 "updated_at": now,
                 "elapsed_seconds": elapsed_seconds,
                 "owner_pid": std::process::id(),

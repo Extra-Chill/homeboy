@@ -553,6 +553,26 @@ impl VerifyGateOptions {
         Duration::from_secs(self.gate_no_progress_timeout_seconds)
     }
 
+    /// Where the gate process running `command` sits in this round: its
+    /// one-based position among the declared gates, and whether it replays a
+    /// failed gate on the immutable base (#19676).
+    pub(crate) fn gate_position(
+        &self,
+        command: &str,
+    ) -> crate::agent_task_lifecycle::PromotionGatePosition {
+        let plan_gates = usize::from(self.test_execution_plan.is_some());
+        crate::agent_task_lifecycle::PromotionGatePosition {
+            ordinal: self
+                .verify
+                .iter()
+                .chain(&self.private_verify)
+                .position(|declared| declared == command)
+                .map(|index| index + 1 + plan_gates),
+            total: self.verify.len() + self.private_verify.len() + plan_gates,
+            base_replay: execution_start::base_replay_active(),
+        }
+    }
+
     /// Supervision carrying exactly the declared gate budgets with no-op
     /// callbacks. Verified-base differential replays and replacement gates run
     /// under this scope so a Lab runner enforces the operator's declared

@@ -541,6 +541,91 @@ fn live_continuation_is_visible_and_recovery_leaves_its_claim_untouched() {
     });
 }
 
+/// #19676: a live continuation owner that stopped recording progress reads as
+/// gating, diagnoses as stalled, and recover fences it so the abandoned
+/// claim's continuation resumes from the gated candidate.
+#[test]
+fn stalled_continuation_owner_is_fenced_so_recovery_takes_it_over() {
+    with_own_green_gates(|options, _| {
+        let (cook, run) = (&options.identity.cook_id, &options.identity.initial_run_id);
+        let recipes = CookRecipeStore::from_current_data_root().unwrap();
+        recipes.enqueue_terminal_continuation(cook, run).unwrap();
+        let _claim = recipes.claim_continuation_for(cook, run).unwrap().unwrap();
+        let store = test_lifecycle_store();
+        agent_task_lifecycle::record_promotion_gate_start_in_store(
+            &store,
+            run,
+            "npm test",
+            agent_task_lifecycle::PromotionGatePosition {
+                ordinal: Some(2),
+                total: 3,
+                base_replay: true,
+            },
+        )
+        .unwrap();
+        let mut stale_owner = std::process::Command::new("sleep")
+            .arg("600")
+            .spawn()
+            .unwrap();
+        let silent_since = (chrono::Utc::now() - chrono::Duration::minutes(20)).to_rfc3339();
+        agent_task_lifecycle::rewrite_record_for_test(run, |record| {
+            let mut continuation = record.cook_continuation().cloned().unwrap();
+            if let Some(agent_task_lifecycle::CookContinuationStage::Claimed {
+                owner_pid, ..
+            }) = continuation.work.as_mut().map(|work| &mut work.stage)
+            {
+                *owner_pid = stale_owner.id();
+            }
+            record.set_cook_continuation(Some(continuation));
+            let progress = &mut record.metadata["promotion_progress"];
+            progress["updated_at"] = serde_json::json!(silent_since);
+            progress["phase_started_at"] = serde_json::json!(silent_since);
+            progress["owner_pid"] = serde_json::json!(stale_owner.id());
+        })
+        .unwrap();
+
+        let status = crate::orchestration::run_from_current_environment(cook).unwrap();
+        assert_eq!(status.phase.as_deref(), Some("gating"));
+        let progress = status.progress.unwrap_or_default();
+        assert!(
+            progress.contains("gate 2/3 npm test, base replay"),
+            "{progress}"
+        );
+        assert!(progress.contains("stalled"), "{progress}");
+
+        let fenced = agent_task_lifecycle::fence_stalled_cook_continuation_in_store(&store, run)
+            .unwrap()
+            .expect("stalled continuation fenced");
+        assert_eq!(
+            fenced.reason,
+            agent_task_lifecycle::CookStallReason::NoProgress
+        );
+        // The fence may already have reaped its child.
+        let _ = stale_owner.wait();
+
+        let record = store.read_record(run).unwrap();
+        let progress = &record.metadata["promotion_progress"];
+        assert_eq!(progress["active"], false);
+        assert_eq!(
+            progress["detail"]
+                .as_str()
+                .map(|detail| detail.starts_with(&format!(
+                    "stalled continuation owner fenced by recover: {}",
+                    fenced.message
+                ))),
+            Some(true),
+            "{progress}"
+        );
+        assert!(crate::agent_task_service::cook_recipe::abandoned_cook_continuation(&record));
+        assert_eq!(
+            crate::agent_task_service::plan_cook_recovery(cook)
+                .unwrap()
+                .step,
+            CookRecoveryStep::Continue
+        );
+    });
+}
+
 /// #16441: a refused publication is deterministic, so a terminal continuation
 /// whose green, bound gates cannot publish ends there, naming the refusal,
 /// instead of scheduling another generation that re-runs the same gates.

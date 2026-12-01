@@ -1534,6 +1534,15 @@ impl CliRuntime {
             crate::commands::utils::resource_policy::is_cook_state_read(&cli.command),
         );
         if let Commands::AgentTask(agent_task) = &mut cli.command {
+            if let Err(err) = agent_task.command.resolve_run_id_prefix() {
+                output_runtime::emit_json_result_for_identity(
+                    Err(err),
+                    output_file.as_deref(),
+                    2,
+                    &command_identity,
+                );
+                return std::process::ExitCode::from(2);
+            }
             if let crate::commands::agent_task::AgentTaskCommand::Cook(cook) =
                 &mut agent_task.command
             {

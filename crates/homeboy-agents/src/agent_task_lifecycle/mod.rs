@@ -40,6 +40,7 @@ mod conversion;
 mod cook_continuation;
 mod cook_delivery_writer;
 mod cook_effects;
+mod cook_liveness;
 pub(crate) mod cook_run_state;
 mod cook_workspace_restore;
 mod detached_handoff;
@@ -86,12 +87,15 @@ pub use control_plane_identities::{
 };
 pub use cook_continuation::*;
 pub use cook_effects::*;
+pub use cook_liveness::*;
 pub use cook_run_state::{
     legal_actions, live_gate_owner, CookRunEvent, CookRunPhase, CookRunState, CookRunStatus,
     LiveGateOwner, LIVE_GATE_HEARTBEAT_WINDOW_SECONDS,
 };
 pub use detached_handoff::*;
-pub use durable_progress::record_promotion_progress_in_store;
+pub use durable_progress::{
+    record_promotion_gate_start_in_store, record_promotion_progress_in_store, PromotionGatePosition,
+};
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use durable_state_probe::{

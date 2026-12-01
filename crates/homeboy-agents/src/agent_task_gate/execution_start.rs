@@ -1,6 +1,6 @@
 //! Replacement execution fencing belongs at command start, not gate admission.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use homeboy_core::Result;
@@ -11,6 +11,7 @@ type Submitted = Rc<dyn Fn(&str, &str, &serde_json::Value) -> Result<()>>;
 thread_local! {
     static BEFORE_COMMAND: RefCell<Option<Start>> = RefCell::new(None);
     static ON_JOB_SUBMITTED: RefCell<Option<Submitted>> = RefCell::new(None);
+    static BASE_REPLAY: Cell<bool> = const { Cell::new(false) };
 }
 
 pub(crate) fn with_command_start<T>(start: Start, operation: impl FnOnce() -> T) -> T {
@@ -49,6 +50,25 @@ pub(crate) fn without_candidate_tracking<T>(operation: impl FnOnce() -> T) -> T 
         ON_JOB_SUBMITTED.with(|slot| slot.take()),
     );
     operation()
+}
+
+/// Run `operation` as a base replay: every gate it starts replays a failed
+/// gate on the immutable base, and its durable progress says so (#19676).
+pub(crate) fn with_base_replay<T>(operation: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BASE_REPLAY.with(|replay| replay.set(self.0));
+        }
+    }
+    let _restore = Restore(BASE_REPLAY.with(|replay| replay.replace(true)));
+    operation()
+}
+
+/// Whether the gate starting on this thread is a base replay rather than
+/// candidate verification.
+pub(crate) fn base_replay_active() -> bool {
+    BASE_REPLAY.with(Cell::get)
 }
 
 /// Run `operation` with `submitted` recording each runner job a gate hands

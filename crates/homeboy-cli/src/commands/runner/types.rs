@@ -592,6 +592,10 @@ pub struct RunnerJobListEntry {
     pub owner: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub correlation: Option<String>,
+    /// The Cook or run the job executes, from its durable correlation or its
+    /// `--run-id` argument, so a truncated command still names it (#19676).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub started_at_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
