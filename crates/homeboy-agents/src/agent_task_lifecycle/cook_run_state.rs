@@ -572,7 +572,13 @@ impl CookRunState {
             CookRunPhase::Queued | CookRunPhase::Running
         );
         let phase =
-            if terminal && crate::agent_task_service::live_cook_continuation(record).is_some() {
+            // A continuation owner still holding its claim after publication
+            // has nothing left to deliver: the published run reports the state
+            // publication wrote, not `continuing` (#19370).
+            if terminal
+                && !delivery_published(record)
+                && crate::agent_task_service::live_cook_continuation(record).is_some()
+            {
                 CookRunPhase::Continuing
             } else {
                 execution_phase
@@ -1369,6 +1375,45 @@ mod tests {
                 );
             });
         }
+    }
+
+    /// #19370: a continuation owner publishes a retained candidate while it
+    /// still holds its claim. The publication settles the run as `Succeeded`
+    /// and status reports `succeeded`, not `continuing`.
+    #[test]
+    fn continuation_owner_publication_settles_the_run_as_succeeded() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let store = crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
+                .expect("store");
+            let plan = crate::agent_task_scheduler::AgentTaskPlan::new("plan", Vec::new());
+            super::super::submit_plan_in_store(&store, &plan, Some("run-continued")).expect("run");
+            store
+                .mutate_record("run-continued", |record| {
+                    record.set_state_for_test(RunExecutionState::CandidateRecoverable);
+                    record.metadata["cook_id"] = serde_json::json!("cook");
+                    record.set_cook_continuation_for_test(Some(
+                        super::super::CookContinuation::claimed_by_this_process_for_test("cook"),
+                    ));
+                    true
+                })
+                .expect("claimed continuation");
+            let before = store.read_record("run-continued").expect("read");
+            assert_eq!(CookRunState::of(&before).phase, P::Continuing);
+
+            let published = super::super::record_cook_finalization_in_store(
+                &store,
+                "run-continued",
+                published_finalization(),
+            )
+            .expect("continuation owner publishes");
+            assert!(published
+                .cook_continuation_work()
+                .is_some_and(|work| work.live_claim()));
+            assert_eq!(published.state(), RunExecutionState::Succeeded);
+            let state = CookRunState::of(&published);
+            assert_eq!(state.phase, P::Succeeded);
+            assert_eq!(state.phase.as_str(), "succeeded");
+        });
     }
 
     /// #19108: a candidate latched recoverable while a live owner still runs

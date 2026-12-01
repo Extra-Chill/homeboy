@@ -1430,6 +1430,53 @@ fn published_cook_announces_completed_and_keeps_the_base_drift_fact() {
     });
 }
 
+/// #19370: a Cook whose continuation owner published its PR announces
+/// `Completed` with the PR link while the owner still holds its claim, not
+/// "needs attention · Cook stopped at continuing".
+#[test]
+fn continuation_published_cook_announces_completed() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let finalization = json!({
+            "status": "review_ready",
+            "pr_number": 19737,
+            "pr_url": "https://github.com/Extra-Chill/homeboy/pull/19737",
+        });
+        let run_id = "run-continuation-published";
+        let plan = crate::agent_task_scheduler::AgentTaskPlan::new("notify-plan", Vec::new());
+        crate::agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("run");
+        test_lifecycle_store()
+            .mutate_record(run_id, |record| {
+                record.set_state_for_test(
+                    homeboy_lifecycle_contract::RunExecutionState::CandidateRecoverable,
+                );
+                record.metadata["cook_id"] = json!("cook");
+                record.set_cook_continuation_for_test(Some(
+                    crate::agent_task_lifecycle::CookContinuation::claimed_by_this_process_for_test(
+                        "cook",
+                    ),
+                ));
+                true
+            })
+            .expect("claimed continuation");
+        crate::agent_task_lifecycle::record_cook_finalization_in_store(
+            &test_lifecycle_store(),
+            run_id,
+            finalization.clone(),
+        )
+        .expect("continuation owner publishes");
+
+        let mut report = report("review_ready", Some(finalization));
+        report.latest_run_id = Some(run_id.to_string());
+        let payload = terminal_payload(&report, None, 0);
+        assert_eq!(payload.kind, NotifyEventKind::Completed);
+        assert!(payload.facts.iter().all(|fact| fact.label != "Stop reason"));
+        assert!(payload
+            .links
+            .iter()
+            .any(|link| link.url.ends_with("/pull/19737")));
+    });
+}
+
 /// #18817: the terminal notification carries the same versioned
 /// `cook_summary` every Cook read surface emits, with `why_no_pr` whenever no
 /// pull request exists.
