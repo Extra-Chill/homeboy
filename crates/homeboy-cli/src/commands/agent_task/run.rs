@@ -171,10 +171,10 @@ fn changed_path_guarded_gate(base: &str, path: &str, gate: &str) -> String {
 
 /// Add a changed-component test gate for multi-component checkouts (#19565).
 /// Per-component CI tests every component a change touches, so Cook runs
-/// `homeboy review test` for each sibling that declares test support and
-/// changed since the Cook base. Components an explicit caller gate already
-/// tests are not run twice; single-component checkouts, retained gate
-/// contracts, and `--no-component-test-gate` add nothing.
+/// each sibling's Cook test gate (see [`component_cook_test_gate`]) when it
+/// declares test support and changed since the Cook base. Components a caller
+/// gate already tests are not run twice; single-component checkouts, retained
+/// gate contracts, and `--no-component-test-gate` add nothing.
 pub(super) fn apply_component_test_gate(
     args: &mut AgentTaskCookArgs,
     retained_gate_contract: bool,
@@ -209,6 +209,7 @@ pub(super) fn apply_component_test_gate_for_siblings(
                 .iter()
                 .chain(&args.gates.private_verify)
                 .any(|program| gate_runs_component_test(program, &sibling.id))
+                && !component_default_gates_present(args, sibling)
         })
         .filter(|sibling| component_declares_test(sibling))
         .cloned()
@@ -236,6 +237,29 @@ pub(super) fn gate_runs_component_test(program: &str, component_id: &str) -> boo
     })
 }
 
+/// Whether the gates already include every one of the component's declared
+/// `default_verify_gates`, as Cook renders them for its directory.
+fn component_default_gates_present(
+    args: &AgentTaskCookArgs,
+    component: &homeboy::core::component::Component,
+) -> bool {
+    if component.default_verify_gates.is_empty() {
+        return false;
+    }
+    let Ok(path) = component_gate_cwd(component) else {
+        return false;
+    };
+    component_default_gates(&component.default_verify_gates, &path)
+        .iter()
+        .all(|default| {
+            args.gates
+                .verify
+                .iter()
+                .chain(&args.gates.private_verify)
+                .any(|gate| gate == default)
+        })
+}
+
 /// Changed-component test loop, resolved in the candidate workspace with the
 /// same diff guard as the lint loop. Paths are repository-relative.
 pub(super) fn changed_component_test_gate(
@@ -248,10 +272,29 @@ pub(super) fn changed_component_test_gate(
         gates.push(changed_path_guarded_gate(
             base,
             &path,
-            &component_test_gate(&component.id, &path),
+            &component_cook_test_gate(component, &path, base),
         ));
     }
     Ok(format!("( {} )", gates.join("; ")))
+}
+
+/// The gate Cook runs to test one changed component. A component that
+/// declares `default_verify_gates` owns its Cook verification, so those run
+/// (bound to the Cook base) instead of the full `review test` suite, which may
+/// not fit a single gate budget (#19700).
+fn component_cook_test_gate(
+    component: &homeboy::core::component::Component,
+    component_cwd: &str,
+    base: &str,
+) -> String {
+    if component.default_verify_gates.is_empty() {
+        return component_test_gate(&component.id, component_cwd);
+    }
+    component_default_gates(&component.default_verify_gates, component_cwd)
+        .iter()
+        .map(|gate| format!("( {} )", gate.replace("__HOMEBOY_COOK_BASE_SHA__", base)))
+        .collect::<Vec<_>>()
+        .join(" && ")
 }
 
 /// The canonical per-component test gate, mirroring the component's CI job.

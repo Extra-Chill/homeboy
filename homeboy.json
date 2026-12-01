@@ -15,6 +15,9 @@
   },
   "build_artifact": "target/release/homeboy",
   "changelog_target": "docs/changelog.md",
+  "default_verify_gates": [
+    "sh scripts/cook-changed-crate-tests.sh __HOMEBOY_COOK_BASE_SHA__"
+  ],
   "cleanup_artifacts": [
     {
       "label": "Rust build output",
