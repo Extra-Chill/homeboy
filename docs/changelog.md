@@ -4,6 +4,19 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.512.7] - 2026-12-01
+
+### Fixed
+- show the terminal notification outcome on the Cook summary
+- reuse admission base observations for candidate gate comparison
+- Cook publication title prefixes tracker titles with 'fix:' instead of requiring a conventional subject
+- key baseline admission cache on gate input content, not per-Cook paths
+- show cook-batch --placement lab in help and pin that global placement never offloads the batch
+- infer changed-component test gate for monorepo Cooks
+- exclude pure renames (R100) from changed-since scope
+- count overlapping Cook spans once and bill enclosing Lab waits as agent time
+- reject a route the transport refuses at launch
+
 ## [0.512.6] - 2026-12-01
 
 ### Changed
