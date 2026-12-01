@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.512.9] - 2026-12-01
+
+### Fixed
+- list full evidence refs in diagnose causal chain
+- keep re-sent cook feedback pending for its queued rework
+
 ## [0.512.8] - 2026-12-01
 
 ### Fixed
