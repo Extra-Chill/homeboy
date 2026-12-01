@@ -22,6 +22,10 @@ pub struct AgentTaskCandidateCommit {
     pub author_name: String,
     pub author_email: String,
     pub message: String,
+    /// The operator's `--commit-message` supplied `message`; publication keeps
+    /// it, so the agent's title never replaces it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub explicit_message: bool,
 }
 
 impl Default for AgentTaskCandidateCommit {
@@ -40,17 +44,45 @@ impl AgentTaskCandidateCommit {
         goal: Option<&str>,
         task_url: Option<&str>,
     ) -> Self {
-        let message = explicit_message
+        let explicit = explicit_message
             .map(str::trim)
             .filter(|message| !message.is_empty())
-            .map(str::to_string)
+            .map(str::to_string);
+        let explicit_message = explicit.is_some();
+        let message = explicit
             .or_else(|| goal.and_then(goal_headline).map(str::to_string))
             .or_else(|| task_url.and_then(tracker_issue_title));
-        Self::from_parts(
-            git_config(checkout, "user.name"),
-            git_config(checkout, "user.email"),
-            message,
-        )
+        Self {
+            explicit_message,
+            ..Self::from_parts(
+                git_config(checkout, "user.name"),
+                git_config(checkout, "user.email"),
+                message,
+            )
+        }
+    }
+
+    /// The commit a harvested attempt is written under. Publication titles the
+    /// commit with the agent's review-form title when the title policy accepts
+    /// it, so the candidate takes the same subject and is publishable as-is
+    /// (#19717). An explicit `--commit-message` still wins, as it does there.
+    pub fn for_review_form(
+        &self,
+        outputs: &serde_json::Value,
+        title_policy: crate::agent_task_review_dossier::PrTitlePolicy,
+    ) -> Self {
+        let form =
+            crate::agent_task_review_dossier::AiFilledReviewForm::from_outcome_outputs(outputs)
+                .ok()
+                .flatten();
+        let title = form
+            .as_ref()
+            .and_then(|form| form.specific_title())
+            .filter(|title| !self.explicit_message && title_policy.accepts(title));
+        Self {
+            message: title.map_or_else(|| self.message.clone(), str::to_string),
+            ..self.clone()
+        }
     }
 
     /// A configured identity needs both a name and an email; otherwise the
@@ -67,6 +99,7 @@ impl AgentTaskCandidateCommit {
         Self {
             author_name,
             author_email,
+            explicit_message: false,
             message: message
                 .map(|message| message.trim().to_string())
                 .filter(|message| !message.is_empty())
