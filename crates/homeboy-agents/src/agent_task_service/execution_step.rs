@@ -409,13 +409,17 @@ pub fn admit_recovery_execution_step(
                 if matches!(previous.mode, ExecutionStepMode::Recovery { .. })
                     && record.metadata["recovery_step_terminal"]["intent_id"] != previous.intent_id
                 {
-                    return Ok(json!({"status": "step_in_flight", "intent_id": previous.intent_id,
-                        "job_id": record.metadata["recovery_step_job"]["job_id"], "status_command": format!("homeboy agent-task status {} --watch", report.run_id)}));
+                    return Ok(step_in_flight_receipt(
+                        &report.run_id,
+                        &previous.intent_id,
+                        record.metadata["recovery_step_job"]["job_id"].as_str(),
+                    ));
                 }
             }
             prepare_execution_intent(&store, record, None)?;
-            let work: WorkIntent = serde_json::from_value(record.metadata[PENDING_EXECUTION_INTENT].clone())
-                .map_err(|error| invalid(error.to_string()))?;
+            let work: WorkIntent =
+                serde_json::from_value(record.metadata[PENDING_EXECUTION_INTENT].clone())
+                    .map_err(|error| invalid(error.to_string()))?;
             let mut intent = ExecutionStepIntent::parse(&work.payload)?;
             intent.mode = ExecutionStepMode::Recovery {
                 step: report.step.clone(),
@@ -434,8 +438,14 @@ pub fn admit_recovery_execution_step(
                 "status_command": format!("homeboy agent-task status {} --watch", report.run_id)}))
         })();
         match result {
-            Ok(value) => { failure = Some(Ok(value)); true }
-            Err(error) => { failure = Some(Err(error)); false }
+            Ok(value) => {
+                failure = Some(Ok(value));
+                true
+            }
+            Err(error) => {
+                failure = Some(Err(error));
+                false
+            }
         }
     })?;
     let mut receipt = failure.unwrap_or_else(|| Err(invalid("recovery record was not updated")))?;
@@ -468,18 +478,87 @@ pub fn recovery_step_in_flight(run_id: &str) -> Result<Option<Value>> {
         return Ok(None);
     }
     let Some(job_id) = record.metadata["recovery_step_job"]["job_id"].as_str() else {
-        return Ok(Some(
-            json!({"status": "step_in_flight", "run_id": run_id, "intent_id": intent.intent_id}),
-        ));
+        return Ok(Some(step_in_flight_receipt(
+            run_id,
+            &intent.intent_id,
+            None,
+        )));
     };
     let client = homeboy_core::daemon::LocalControllerJobClient::connect_existing_job(job_id)?;
-    if client.status(&job_id)?.status.is_terminal() {
+    if client.status(job_id)?.status.is_terminal() {
         return Ok(None);
     }
-    Ok(Some(
-        json!({"status": "step_in_flight", "run_id": run_id, "job_id": job_id,
-        "intent_id": intent.intent_id, "status_command": format!("homeboy agent-task status {run_id} --watch")}),
-    ))
+    Ok(Some(step_in_flight_receipt(
+        run_id,
+        &intent.intent_id,
+        Some(job_id),
+    )))
+}
+
+/// The `step_in_flight` refusal: the live step, how to watch it, and the
+/// verbs that stop or replace it (#19576).
+fn step_in_flight_receipt(run_id: &str, intent_id: &str, job_id: Option<&str>) -> Value {
+    json!({
+        "status": "step_in_flight",
+        "run_id": run_id,
+        "intent_id": intent_id,
+        "job_id": job_id,
+        "status_command": format!("homeboy agent-task status {run_id} --watch"),
+        "next_actions": [
+            format!("homeboy agent-task status {run_id} --watch"),
+            format!("homeboy agent-task recover {run_id} --cancel-step"),
+            format!("homeboy agent-task recover {run_id} --replace-step <RECOVER FLAGS>"),
+        ],
+    })
+}
+
+/// How long `recover --cancel-step` waits for the stopped step's terminal
+/// delivery. The step withdraws its queued or running runner work on SIGTERM.
+pub const RECOVERY_STEP_CANCEL_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Stop the in-flight recovery step of `run_id` the same way a daemon
+/// cancellation stops any step: the step child receives SIGTERM, withdraws
+/// its runner work and releases its operation lease. Waits up to `wait` for
+/// the step's terminal delivery, after which `recover` admits a new step.
+/// `status` is `no_step_in_flight`, `step_cancelled` or `cancel_pending`.
+pub fn cancel_recovery_step(run_id: &str, wait: std::time::Duration) -> Result<Value> {
+    let store = AgentTaskLifecycleStore::from_environment()?;
+    let Some(receipt) = recovery_step_in_flight(run_id)? else {
+        return Ok(json!({"status": "no_step_in_flight", "run_id": run_id}));
+    };
+    let intent_id = receipt["intent_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let job_id = match receipt["job_id"].as_str() {
+        Some(job_id) => job_id.to_string(),
+        // The outbox has not scheduled the step yet. Submission is idempotent
+        // by step key, so this names the job the outbox would create.
+        None => recovery_job_id(&load_execution_intent(&store, &intent_id)?)?,
+    };
+    let client = homeboy_core::daemon::LocalControllerJobClient::connect_existing_job(&job_id)?;
+    client.cancel(&job_id, "operator cancelled the recovery step")?;
+    let delivered = || -> Result<bool> {
+        let record = store.read_record(run_id)?;
+        Ok(
+            record.metadata["recovery_step_terminal"]["intent_id"] == intent_id.as_str()
+                || record.metadata["execution_scheduling"]["current_intent_id"]
+                    != intent_id.as_str(),
+        )
+    };
+    let deadline = std::time::Instant::now() + wait;
+    let mut done = delivered()?;
+    while !done && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        done = delivered()?;
+    }
+    Ok(json!({
+        "status": if done { "step_cancelled" } else { "cancel_pending" },
+        "run_id": run_id,
+        "intent_id": intent_id,
+        "job_id": job_id,
+        "status_command": format!("homeboy agent-task status {run_id} --watch"),
+    }))
 }
 
 /// The latest admitted recovery step of `record` (regate, continuation,
@@ -542,6 +621,12 @@ pub fn recovery_step_projection(
             })
         })
         .unwrap_or(Value::Null);
+    // A long regate is not hung: its own log names the gate run in flight
+    // and the verdicts of the runs it finished (#19576).
+    let progress = (state == "in_flight")
+        .then(|| job_id.and_then(recovery_step_progress))
+        .flatten()
+        .unwrap_or(Value::Null);
     Some(json!({
         "step": step,
         "intent_id": intent_id,
@@ -549,6 +634,7 @@ pub fn recovery_step_projection(
         "state": state,
         "exit_code": exit_code,
         "failure": failure,
+        "progress": progress,
         "status_command": format!("homeboy agent-task status {} --watch", record.run_id),
     }))
 }
@@ -600,6 +686,38 @@ pub fn recovery_step_failure(run_id: &str) -> Result<Option<Value>> {
             "message": message,
             "details": recovery_step_failure_details(job_id),
         })
+    }))
+}
+
+/// Lines kept from the end of a live step's log.
+const RECOVERY_STEP_PROGRESS_LINES: usize = 12;
+/// Bytes read from the end of a live step's log.
+const RECOVERY_STEP_PROGRESS_BYTES: u64 = 64 * 1024;
+
+/// The latest lines a live step wrote to its log, with the log's path.
+fn recovery_step_progress(job_id: &str) -> Option<Value> {
+    use std::io::{Read, Seek, SeekFrom};
+    let path = step_job::recorded_step_log_path(job_id)?;
+    let mut file = std::fs::File::open(&path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(RECOVERY_STEP_PROGRESS_BYTES);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines: Vec<&str> = text
+        .lines()
+        // A tail that starts mid-file starts mid-line.
+        .skip(usize::from(start > 0))
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let keep = lines.len().saturating_sub(RECOVERY_STEP_PROGRESS_LINES);
+    lines.drain(..keep);
+    Some(json!({
+        "log_path": path.display().to_string(),
+        "latest": lines.last(),
+        "recent_lines": lines,
     }))
 }
 

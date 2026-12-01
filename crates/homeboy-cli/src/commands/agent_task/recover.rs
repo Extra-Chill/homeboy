@@ -63,6 +63,21 @@ pub(super) fn recover(args: RecoverArgs) -> CmdResult<Value> {
     ))
 }
 
+/// `--replace-step` whose stopped step has not finished yet admits nothing.
+fn cancel_pending_refusal(mut receipt: Value) -> Value {
+    let run_id = receipt["run_id"].as_str().unwrap_or_default().to_string();
+    receipt["failure"] = serde_json::json!({
+        "code": "agent_task.recovery_step_cancel_pending",
+        "message": "the recovery step was asked to stop but has not finished; no replacement was admitted",
+        "details": { "job_id": receipt["job_id"] },
+    });
+    receipt["next_actions"] = serde_json::json!([
+        format!("homeboy agent-task status {run_id} --watch"),
+        format!("homeboy agent-task recover {run_id} --replace-step <RECOVER FLAGS>"),
+    ]);
+    receipt
+}
+
 /// A recovery the client stopped exits with the stop's conventional status:
 /// 124 for `--wait-timeout-seconds`, 128+N for signal N (#18042).
 fn foreground_stop_exit_code(report: &Value) -> Option<i32> {
@@ -88,6 +103,19 @@ fn recover_action(args: RecoverArgs) -> CmdResult<Value> {
     if !args.preflight {
         let id = agent_task_service::resolve_cook_continuation_run_id(&args.id)
             .unwrap_or_else(|_| args.id.clone());
+        if args.cancel_step || args.replace_step {
+            let receipt = agent_task_service::cancel_recovery_step(
+                &id,
+                agent_task_service::RECOVERY_STEP_CANCEL_WAIT,
+            )?;
+            if args.cancel_step {
+                return Ok((receipt, 0));
+            }
+            if receipt["status"] == "cancel_pending" {
+                // The replacement is admitted only once the old step ended.
+                return Ok((cancel_pending_refusal(receipt), 1));
+            }
+        }
         if let Some(receipt) = agent_task_service::recovery_step_in_flight(&id)? {
             return Ok((receipt, 0));
         }
@@ -644,6 +672,31 @@ mod tests {
         );
         assert!(super::operator_evidence("  ").is_err());
         assert!(super::operator_evidence(&spec).is_err());
+    }
+
+    /// `--cancel-step` only stops the live step; `--replace-step` composes
+    /// with the recovery it admits in its place (#19576).
+    #[test]
+    fn recover_step_cancel_and_replace_flags_parse() {
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["homeboy", "agent-task", "recover", "cook-1"];
+            argv.extend_from_slice(extra);
+            Cli::try_parse_from(argv)
+        };
+        assert!(parse(&["--cancel-step"]).is_ok());
+        assert!(parse(&["--cancel-step", "--regate"]).is_err());
+        assert!(parse(&["--cancel-step", "--replace-step"]).is_err());
+        assert!(parse(&["--replace-step", "--preflight"]).is_err());
+        let Commands::AgentTask(task) = parse(&["--replace-step", "--regate", "--verify", "true"])
+            .unwrap()
+            .command
+        else {
+            panic!("agent-task")
+        };
+        let AgentTaskCommand::Recover(args) = task.command else {
+            panic!("recover")
+        };
+        assert!(args.replace_step && args.regate && !args.cancel_step);
     }
 
     /// An explicit budget always applies, even at the CLI default; without

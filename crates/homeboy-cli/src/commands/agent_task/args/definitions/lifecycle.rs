@@ -193,6 +193,18 @@ pub struct RecoverArgs {
     /// Stable key for resuming a non-Cook run without executing it twice.
     #[arg(long, value_name = "KEY")]
     pub idempotency_key: Option<String>,
+    /// Stop the in-flight recovery step (for example a running regate) and
+    /// wait for it to finish: its child receives SIGTERM, withdraws its
+    /// runner work and releases its operation lease. Admits nothing.
+    #[arg(
+        long,
+        conflicts_with_all = ["preflight", "replace_step", "wait", "regate", "publish", "publish_partial", "candidate_ref", "unblock"]
+    )]
+    pub cancel_step: bool,
+    /// Stop the in-flight recovery step as `--cancel-step` does, then
+    /// perform this recovery in its place.
+    #[arg(long, conflicts_with = "preflight")]
+    pub replace_step: bool,
     /// Follow the admitted daemon step through status/watch.
     #[arg(long, conflicts_with = "preflight")]
     pub wait: bool,
