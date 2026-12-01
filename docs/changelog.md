@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.515.1] - 2026-12-01
+
+### Fixed
+- remove supervisor SIGTERM and exec-image races behind flaky workspace tests
+
 ## [0.515.0] - 2026-12-01
 
 ### Added
