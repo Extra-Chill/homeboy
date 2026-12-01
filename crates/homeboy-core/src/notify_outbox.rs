@@ -806,6 +806,7 @@ mod tests {
         crate::defaults::save_config(&crate::defaults::HomeboyConfig {
             notifications: crate::defaults::NotificationConfig {
                 default_transport: Some(id.to_string()),
+                ..Default::default()
             },
             ..Default::default()
         })

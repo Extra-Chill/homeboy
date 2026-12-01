@@ -94,22 +94,15 @@ pub(crate) fn render_service_unit(startup_token: &str) -> String {
     render_service_unit_with_env(startup_token, &[])
 }
 
-/// Session-sender settings the daemon's notification transport reads, so
-/// outcomes of runs started on the runner reach their session. The
-/// token travels as a file path; an inline token never lands in a unit file.
-const SESSION_SENDER_ENV_KEYS: &[&str] = &[
-    "HOMEBOY_SESSION_SEND_URL",
-    "HOMEBOY_SESSION_SEND_TOKEN_FILE",
-];
-
 /// The daemon-owned entries from a runner's `env`, sorted: resource-guard
-/// policy, idle timeout, and session sender. The daemon reads these from its
-/// own process environment, never from a job's env, so setting them in the
-/// runner's `env` (`homeboy runner set <id> --json '{"env":{...}}'`) renders
-/// them into the service unit on the next install or repoint (#15751).
-/// Only allowlisted keys with unit-safe values are rendered: integers for
-/// policy, and a URL or path without whitespace, quotes, `$`, `%` or `\` for
-/// the sender, so nothing a runner config holds can inject into a unit line.
+/// policy and idle timeout. The daemon reads these from its own process
+/// environment, never from a job's env, so setting them in the runner's `env`
+/// (`homeboy runner set <id> --json '{"env":{...}}'`) renders them into the
+/// service unit on the next install or repoint (#15751). Only allowlisted
+/// integer values are rendered, so nothing a runner config holds can inject
+/// into a unit line. Notification transport settings are host configuration
+/// (`notifications.transport_env`), read by every process on the host rather
+/// than by whichever daemon a unit started.
 pub(crate) fn daemon_policy_env(
     env: &std::collections::HashMap<String, String>,
 ) -> Vec<(String, String)> {
@@ -118,12 +111,7 @@ pub(crate) fn daemon_policy_env(
         .copied()
         .chain(std::iter::once("HOMEBOY_DAEMON_IDLE_TIMEOUT_SECS"))
         .map(|key| (key, value_is_integer as fn(&str) -> bool));
-    let sender = SESSION_SENDER_ENV_KEYS
-        .iter()
-        .copied()
-        .map(|key| (key, value_is_unit_safe as fn(&str) -> bool));
     let mut entries: Vec<(String, String)> = numeric
-        .chain(sender)
         .filter_map(|(key, valid)| {
             let value = env.get(key)?.trim();
             (!value.is_empty() && valid(value)).then(|| (key.to_string(), value.to_string()))
@@ -135,12 +123,6 @@ pub(crate) fn daemon_policy_env(
 
 fn value_is_integer(value: &str) -> bool {
     value.bytes().all(|byte| byte.is_ascii_digit())
-}
-
-fn value_is_unit_safe(value: &str) -> bool {
-    value
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || b"_./:@+,=~?&-[]".contains(&byte))
 }
 
 fn render_service_unit_with_env(startup_token: &str, daemon_env: &[(String, String)]) -> String {
@@ -980,11 +962,6 @@ mod tests {
                 "HOMEBOY_SESSION_SEND_URL",
                 "http://100.64.0.1:29989/roadie/send",
             ),
-            (
-                "HOMEBOY_SESSION_SEND_TOKEN_FILE",
-                "/home/runner/.config/roadie/send-token",
-            ),
-            ("HOMEBOY_SESSION_SEND_TOKEN", "inline-secret"),
         ]
         .into_iter()
         .map(|(key, value)| (key.to_string(), value.to_string()))
@@ -1009,16 +986,8 @@ mod tests {
                     "HOMEBOY_RUNNER_RESOURCE_GUARD_RSS_BYTES".to_string(),
                     "68719476736".to_string()
                 ),
-                (
-                    "HOMEBOY_SESSION_SEND_TOKEN_FILE".to_string(),
-                    "/home/runner/.config/roadie/send-token".to_string()
-                ),
-                (
-                    "HOMEBOY_SESSION_SEND_URL".to_string(),
-                    "http://100.64.0.1:29989/roadie/send".to_string()
-                ),
             ],
-            "only allowlisted daemon-owned keys are rendered; an inline token never is"
+            "only allowlisted daemon-owned keys are rendered"
         );
 
         let unit = render_service_unit_with_env("t", &policy);
@@ -1036,49 +1005,7 @@ mod tests {
                 .count(),
             1
         );
-        assert!(unit.contains(
-            "\nEnvironment=HOMEBOY_SESSION_SEND_URL=http://100.64.0.1:29989/roadie/send\nExecStart="
-        ));
-        assert!(!unit.contains("inline-secret"));
-    }
-
-    /// The documented Lab session-sender setup, as `runner set` runs it:
-    /// persisted in printable env and rendered into the service unit.
-    #[test]
-    fn documented_session_sender_runner_set_persists_and_renders_into_the_unit() {
-        crate::test_support::with_isolated_home(|_| {
-            homeboy_core::server::create(
-                r#"{"id":"homeboy-lab","host":"example.test","user":"runner"}"#,
-                false,
-            )
-            .expect("create server");
-            crate::create(r#"{"id":"homeboy-lab","kind":"ssh"}"#, false).expect("create runner");
-            crate::merge(
-                Some("homeboy-lab"),
-                r#"{"env":{"HOMEBOY_SESSION_SEND_URL":"http://100.96.229.5:29989/roadie/send","HOMEBOY_SESSION_SEND_TOKEN_FILE":"/home/chubes/.config/homeboy/roadie-send-token"}}"#,
-                &[],
-            )
-            .expect("the documented sender setup is accepted");
-            let unit = render_service_unit_with_env(
-                "t",
-                &daemon_policy_env(&crate::load("homeboy-lab").unwrap().env),
-            );
-            assert!(unit.contains(
-                "Environment=HOMEBOY_SESSION_SEND_URL=http://100.96.229.5:29989/roadie/send\n"
-            ));
-            assert!(unit.contains(
-                "Environment=HOMEBOY_SESSION_SEND_TOKEN_FILE=/home/chubes/.config/homeboy/roadie-send-token\n"
-            ));
-
-            // The inline token is still a secret.
-            let error = crate::merge(
-                Some("homeboy-lab"),
-                r#"{"env":{"HOMEBOY_SESSION_SEND_TOKEN":"secret-value"}}"#,
-                &[],
-            )
-            .expect_err("an inline sender token is refused");
-            assert!(error.message.contains("HOMEBOY_SESSION_SEND_TOKEN"));
-        });
+        assert!(!unit.contains("HOMEBOY_SESSION_SEND_URL"));
     }
 
     #[test]
@@ -1093,11 +1020,6 @@ mod tests {
                 "HOMEBOY_DAEMON_IDLE_TIMEOUT_SECS",
                 "1\nExecStartPre=/bin/evil",
             ),
-            (
-                "HOMEBOY_SESSION_SEND_URL",
-                "http://host/send\nExecStartPre=/bin/evil",
-            ),
-            ("HOMEBOY_SESSION_SEND_TOKEN_FILE", "/tmp/%h token"),
         ]
         .into_iter()
         .map(|(key, value)| (key.to_string(), value.to_string()))
