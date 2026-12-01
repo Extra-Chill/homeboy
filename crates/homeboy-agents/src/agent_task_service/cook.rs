@@ -1543,30 +1543,57 @@ pub(super) fn publish_latest_incomplete_draft(
 
 /// A held draft's title, in precedence order: the operator's `--title`, the
 /// agent's specific review-form title, the tracker issue title, then the goal's
-/// headline. The title is made conventional when the component's policy needs it.
-/// A Cook id or file list is not a title a reviewer can act on (#17919, #18356).
+/// headline. A Cook id or file list is not a title a reviewer can act on
+/// (#17919, #18356).
+///
+/// Under the conventional-commit policy the title's type drives the release
+/// bump, so no type is ever synthesized (#19674): an operator `--title` must
+/// itself be conventional, otherwise the first conventional agent, tracker, or
+/// goal title wins, and with none publication is refused with a recovery hint.
 pub(super) fn draft_title(
     operator_title: Option<&str>,
     agent_title: Option<&str>,
     tracker_title: Option<&str>,
     goal: Option<&str>,
     title_policy: crate::agent_task_review_dossier::PrTitlePolicy,
-) -> String {
-    let title = [operator_title, agent_title, tracker_title]
-        .into_iter()
-        .flatten()
-        .map(str::trim)
-        .find(|title| !title.is_empty())
-        .or_else(|| goal.and_then(crate::agent_task::goal_headline))
-        .unwrap_or("Deliver candidate changes");
-    match title_policy {
-        crate::agent_task_review_dossier::PrTitlePolicy::ConventionalCommit
-            if !title_policy.accepts(title) =>
-        {
-            format!("fix: {title}")
-        }
-        _ => title.to_string(),
+) -> Result<String> {
+    fn non_empty(title: Option<&str>) -> Option<&str> {
+        title.map(str::trim).filter(|title| !title.is_empty())
     }
+    let operator = non_empty(operator_title);
+    let candidates = [
+        operator,
+        non_empty(agent_title),
+        non_empty(tracker_title),
+        goal.and_then(crate::agent_task::goal_headline),
+    ];
+    if let crate::agent_task_review_dossier::PrTitlePolicy::Plain = title_policy {
+        return Ok(candidates
+            .into_iter()
+            .flatten()
+            .next()
+            .unwrap_or("Deliver candidate changes")
+            .to_string());
+    }
+    let title = match operator {
+        Some(operator) => Some(operator).filter(|title| title_policy.accepts(title)),
+        None => candidates
+            .into_iter()
+            .flatten()
+            .find(|title| title_policy.accepts(title)),
+    };
+    title.map(str::to_string).ok_or_else(|| {
+        let rejected = candidates.into_iter().flatten().next();
+        Error::validation_invalid_argument(
+            "title",
+            format!(
+                "publication needs a conventional commit subject and none was declared; {}. Pass --title \"<type>(<scope>): <subject>\" to recover or publish",
+                title_policy.violation()
+            ),
+            rejected.map(str::to_string),
+            None,
+        )
+    })
 }
 
 #[cfg(test)]
@@ -1577,8 +1604,9 @@ mod publication_title_tests {
     #[test]
     fn title_fallback_order_and_policy() {
         let prompt = "# Fix adopted titles\n\nLong prompt body...";
+        let conventional_prompt = "# refactor(lab): Move the harness\n\nBody";
         let long = "x".repeat(101);
-        // (operator, agent, tracker, goal, plain, conventional)
+        // (operator, agent, tracker, goal, plain, conventional; None = refused)
         let cases = [
             (
                 Some("Operator"),
@@ -1586,7 +1614,15 @@ mod publication_title_tests {
                 Some("Issue"),
                 Some("Goal"),
                 "Operator",
-                "fix: Operator",
+                None,
+            ),
+            (
+                Some("chore(lab): operator"),
+                Some("feat: agent"),
+                Some("Issue"),
+                Some("Goal"),
+                "chore(lab): operator",
+                Some("chore(lab): operator"),
             ),
             (
                 Some(" "),
@@ -1594,48 +1630,55 @@ mod publication_title_tests {
                 Some("Issue"),
                 Some("Goal"),
                 "feat: agent",
-                "feat: agent",
+                Some("feat: agent"),
             ),
             (
                 None,
-                None,
+                Some("Agent prose"),
                 Some("Issue"),
-                Some("Goal"),
-                "Issue",
-                "fix: Issue",
+                Some(conventional_prompt),
+                "Agent prose",
+                Some("refactor(lab): Move the harness"),
             ),
+            (None, None, Some("Issue"), Some("Goal"), "Issue", None),
             (
                 None,
                 None,
-                None,
-                Some(prompt),
-                "Fix adopted titles",
-                "fix: Fix adopted titles",
+                Some("fix: Issue"),
+                Some("Goal"),
+                "fix: Issue",
+                Some("fix: Issue"),
             ),
+            (None, None, None, Some(prompt), "Fix adopted titles", None),
             (
                 None,
                 None,
                 None,
                 Some(long.as_str()),
                 "Deliver candidate changes",
-                "fix: Deliver candidate changes",
+                None,
             ),
         ];
         for (operator, agent, tracker, goal, plain, conventional) in cases {
             assert_eq!(
-                draft_title(operator, agent, tracker, goal, PrTitlePolicy::Plain),
+                draft_title(operator, agent, tracker, goal, PrTitlePolicy::Plain).unwrap(),
                 plain
             );
-            assert_eq!(
-                draft_title(
-                    operator,
-                    agent,
-                    tracker,
-                    goal,
-                    PrTitlePolicy::ConventionalCommit
-                ),
-                conventional
+            let result = draft_title(
+                operator,
+                agent,
+                tracker,
+                goal,
+                PrTitlePolicy::ConventionalCommit,
             );
+            match conventional {
+                Some(expected) => assert_eq!(result.unwrap(), expected),
+                None => {
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains("--title"), "{error}");
+                    assert!(!error.contains("fix: Issue"), "{error}");
+                }
+            }
         }
     }
 }
