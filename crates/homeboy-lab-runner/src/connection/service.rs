@@ -94,29 +94,53 @@ pub(crate) fn render_service_unit(startup_token: &str) -> String {
     render_service_unit_with_env(startup_token, &[])
 }
 
-/// The runner-owned resource-guard policy entries from a runner's `env`,
-/// sorted. The daemon reads these from its own process environment, never
-/// from a job's env, so setting them in the runner's `env`
-/// (`homeboy runner set <id> --json '{"env":{...}}'`) renders them into the
-/// service unit on the next install or repoint (#15751).
-/// Only allowlisted keys with plain non-negative integer values are rendered,
-/// so nothing a runner config holds can inject into a systemd unit line.
+/// Session-sender settings the daemon's notification transport reads, so
+/// outcomes of runs started on the runner reach their session. The
+/// token travels as a file path; an inline token never lands in a unit file.
+const SESSION_SENDER_ENV_KEYS: &[&str] = &[
+    "HOMEBOY_SESSION_SEND_URL",
+    "HOMEBOY_SESSION_SEND_TOKEN_FILE",
+];
+
+/// The daemon-owned entries from a runner's `env`, sorted: resource-guard
+/// policy, idle timeout, and session sender. The daemon reads these from its
+/// own process environment, never from a job's env, so setting them in the
+/// runner's `env` (`homeboy runner set <id> --json '{"env":{...}}'`) renders
+/// them into the service unit on the next install or repoint (#15751).
+/// Only allowlisted keys with unit-safe values are rendered: integers for
+/// policy, and a URL or path without whitespace, quotes, `$`, `%` or `\` for
+/// the sender, so nothing a runner config holds can inject into a unit line.
 pub(crate) fn daemon_policy_env(
     env: &std::collections::HashMap<String, String>,
 ) -> Vec<(String, String)> {
-    let mut entries: Vec<(String, String)> =
-        homeboy_runner_contract::RESOURCE_GUARD_POLICY_ENV_KEYS
-            .iter()
-            .copied()
-            .chain(std::iter::once("HOMEBOY_DAEMON_IDLE_TIMEOUT_SECS"))
-            .filter_map(|key| {
-                let value = env.get(key)?.trim();
-                (!value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
-                    .then(|| (key.to_string(), value.to_string()))
-            })
-            .collect();
+    let numeric = homeboy_runner_contract::RESOURCE_GUARD_POLICY_ENV_KEYS
+        .iter()
+        .copied()
+        .chain(std::iter::once("HOMEBOY_DAEMON_IDLE_TIMEOUT_SECS"))
+        .map(|key| (key, value_is_integer as fn(&str) -> bool));
+    let sender = SESSION_SENDER_ENV_KEYS
+        .iter()
+        .copied()
+        .map(|key| (key, value_is_unit_safe as fn(&str) -> bool));
+    let mut entries: Vec<(String, String)> = numeric
+        .chain(sender)
+        .filter_map(|(key, valid)| {
+            let value = env.get(key)?.trim();
+            (!value.is_empty() && valid(value)).then(|| (key.to_string(), value.to_string()))
+        })
+        .collect();
     entries.sort();
     entries
+}
+
+fn value_is_integer(value: &str) -> bool {
+    value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn value_is_unit_safe(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || b"_./:@+,=~?&-[]".contains(&byte))
 }
 
 fn render_service_unit_with_env(startup_token: &str, daemon_env: &[(String, String)]) -> String {
@@ -952,6 +976,15 @@ mod tests {
             ("HOMEBOY_RUNNER_RESOURCE_GUARD_PROCESS_COUNT", "512"),
             ("HOMEBOY_COMMAND", "/opt/homeboy"),
             ("HOMEBOY_DAEMON_IDLE_TIMEOUT_SECS", " 3600 "),
+            (
+                "HOMEBOY_SESSION_SEND_URL",
+                "http://100.64.0.1:29989/roadie/send",
+            ),
+            (
+                "HOMEBOY_SESSION_SEND_TOKEN_FILE",
+                "/home/runner/.config/roadie/send-token",
+            ),
+            ("HOMEBOY_SESSION_SEND_TOKEN", "inline-secret"),
         ]
         .into_iter()
         .map(|(key, value)| (key.to_string(), value.to_string()))
@@ -976,8 +1009,16 @@ mod tests {
                     "HOMEBOY_RUNNER_RESOURCE_GUARD_RSS_BYTES".to_string(),
                     "68719476736".to_string()
                 ),
+                (
+                    "HOMEBOY_SESSION_SEND_TOKEN_FILE".to_string(),
+                    "/home/runner/.config/roadie/send-token".to_string()
+                ),
+                (
+                    "HOMEBOY_SESSION_SEND_URL".to_string(),
+                    "http://100.64.0.1:29989/roadie/send".to_string()
+                ),
             ],
-            "only allowlisted runner-owned policy keys are rendered"
+            "only allowlisted daemon-owned keys are rendered; an inline token never is"
         );
 
         let unit = render_service_unit_with_env("t", &policy);
@@ -996,8 +1037,9 @@ mod tests {
             1
         );
         assert!(unit.contains(
-            "Environment=HOMEBOY_RUNNER_RESOURCE_GUARD_RSS_BYTES=68719476736\nExecStart="
+            "\nEnvironment=HOMEBOY_SESSION_SEND_URL=http://100.64.0.1:29989/roadie/send\nExecStart="
         ));
+        assert!(!unit.contains("inline-secret"));
     }
 
     #[test]
@@ -1012,6 +1054,11 @@ mod tests {
                 "HOMEBOY_DAEMON_IDLE_TIMEOUT_SECS",
                 "1\nExecStartPre=/bin/evil",
             ),
+            (
+                "HOMEBOY_SESSION_SEND_URL",
+                "http://host/send\nExecStartPre=/bin/evil",
+            ),
+            ("HOMEBOY_SESSION_SEND_TOKEN_FILE", "/tmp/%h token"),
         ]
         .into_iter()
         .map(|(key, value)| (key.to_string(), value.to_string()))
