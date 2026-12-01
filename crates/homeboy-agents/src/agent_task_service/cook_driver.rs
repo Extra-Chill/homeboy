@@ -691,6 +691,15 @@ pub(super) fn finish_cook_terminal_with_report(
     cook_id: &str,
     (report, component, exit_code): (&AgentTaskCookReport, Option<&str>, i32),
 ) -> Result<()> {
+    // A continuation pass driving this Cook is done with it once the outcome
+    // is terminal; settle its claim before the announcement reads the run, so
+    // a published delivery announces Completed rather than a live owner
+    // (#19370).
+    let handed_over = super::cook_recipe::complete_lent_continuation_at_terminal(
+        cook_id,
+        exit_code,
+        report.disposition,
+    );
     let persistence = agent_task_lifecycle::record_cook_terminal_result_in_store(
         lifecycle,
         report.latest_run_id.as_deref().unwrap_or(cook_id),
@@ -700,7 +709,7 @@ pub(super) fn finish_cook_terminal_with_report(
     // A terminal report is already available; a failed observation write
     // must not discard the only notification of that outcome.
     crate::agent_task_notify::cook_terminal_in_store(lifecycle, report, component, exit_code);
-    persistence.map(|_| ())
+    handed_over.and(persistence.map(|_| ()))
 }
 
 /// The component a cook is working on, for notification attribution.

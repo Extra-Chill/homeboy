@@ -954,15 +954,49 @@ impl Drop for LentContinuation {
 /// otherwise refuse the driver's own hand-back as a live foreign owner
 /// (#19651). A Cook driven outside a continuation pass holds no claim.
 pub(crate) fn hand_over_continuation_claim(cook_id: &str) -> Result<()> {
-    let claim = LENT_CONTINUATIONS.with(|lent| {
-        lent.borrow_mut().iter_mut().rev().find_map(|slot| {
+    take_lent_claim(cook_id, |_| true).map_or(Ok(()), ClaimedCookContinuation::complete)
+}
+
+/// Complete the continuation claim the pass driving `cook_id` on this thread
+/// holds once the driver reached its terminal outcome, when that outcome is
+/// one the pass would settle as complete anyway ([`continuation_decision`]).
+/// The owner is done, so the terminal announcement reads the settled run
+/// instead of a live continuation owner (#19370). A claim the outcome would
+/// retry or fail stays lent; the pass settles it after the driver returns.
+pub(crate) fn complete_lent_continuation_at_terminal(
+    cook_id: &str,
+    exit_code: i32,
+    disposition: CookDisposition,
+) -> Result<()> {
+    let outcome = Ok((exit_code, disposition));
+    take_lent_claim(cook_id, |claim| {
+        claim
+            .lifecycle_store
+            .read_record(&claim.continuation.run_id)
+            .is_ok_and(|record| {
+                matches!(
+                    continuation_decision(&record, &outcome),
+                    ContinuationDecision::Complete
+                )
+            })
+    })
+    .map_or(Ok(()), ClaimedCookContinuation::complete)
+}
+
+/// Take the innermost claim lent on this thread for `cook_id` when `take`
+/// admits it.
+fn take_lent_claim(
+    cook_id: &str,
+    take: impl Fn(&ClaimedCookContinuation) -> bool,
+) -> Option<ClaimedCookContinuation> {
+    LENT_CONTINUATIONS.with(|lent| {
+        let mut lent = lent.borrow_mut();
+        let slot = lent.iter_mut().rev().find(|slot| {
             slot.as_ref()
                 .is_some_and(|claim| claim.continuation.cook_id == cook_id)
-                .then(|| slot.take())
-                .flatten()
-        })
-    });
-    claim.map_or(Ok(()), ClaimedCookContinuation::complete)
+        })?;
+        slot.as_ref().is_some_and(&take).then(|| slot.take())?
+    })
 }
 
 impl Drop for ClaimedCookContinuation {
@@ -3405,6 +3439,21 @@ fn consume_claimed_with_dispatcher_policy(
             )
         });
     settle_continuation(claim, decision)?;
+    // The driver defers its terminal announcement while this pass still owns
+    // the attempt (#19370); the owner is done now, so announce it.
+    if execution
+        .as_ref()
+        .is_ok_and(|(_, disposition)| disposition.is_terminal())
+    {
+        if let Err(error) = super::finish_cook_terminal(&lifecycle_store, &cook_id) {
+            homeboy_core::log_status!(
+                "agent-task",
+                "Cook {} terminal announcement after its continuation failed: {}",
+                cook_id,
+                error
+            );
+        }
+    }
     if let Some(error) = controller_error {
         return Err(error);
     }
