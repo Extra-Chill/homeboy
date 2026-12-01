@@ -12449,8 +12449,8 @@ fn unavailable_gates_regate_the_same_candidate_before_settling() {
                 let first_record = store.read_record(&first).unwrap();
                 agent_task_lifecycle::rewrite_record_for_test(&successor, |record| {
                     record.candidate = first_record.candidate.clone();
-                    record.lifecycle.provider_runtime =
-                        first_record.lifecycle.provider_runtime.clone();
+                    record.metadata["provider_executions"] =
+                        first_record.metadata["provider_executions"].clone();
                 })
                 .unwrap();
                 let mut promotion = persisted_promotion_for_attempt(&first).unwrap().unwrap();
