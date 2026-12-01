@@ -4,6 +4,19 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.516.0] - 2026-12-01
+
+### Added
+- announce a succeeded step's notify output once
+
+### Changed
+- the attempt record owns the execution placement decision, stored once
+- derive provider runtime from provider_executions as the one store
+
+### Fixed
+- make one agent-task cancel terminal for a continuing Cook
+- warn about an unconfigured transport only on delivery
+
 ## [0.515.1] - 2026-12-01
 
 ### Fixed
