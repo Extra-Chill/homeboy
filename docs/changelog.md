@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.513.0] - 2026-12-01
+
+### Added
+- render session sender from runner env into the service unit
+
 ## [0.512.9] - 2026-12-01
 
 ### Fixed
