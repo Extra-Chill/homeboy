@@ -490,9 +490,7 @@ fn reason(status: u16) -> &'static str {
 mod tests {
     use super::*;
     use crate::observation::{NewRunRecord, ObservationStore};
-    use std::sync::{Mutex, MutexGuard};
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    use crate::test_support::{env_lock, EnvVarGuard};
 
     #[test]
     fn serves_json_with_cors_headers() {
@@ -539,7 +537,8 @@ mod tests {
 
     #[test]
     fn inspect_reports_content_type_size_and_reviewer_safe_summary() {
-        let _env = EnvGuard::set(
+        let _lock = env_lock();
+        let _env = EnvVarGuard::set(
             crate::artifacts::PUBLIC_ARTIFACT_BASE_URL_ENV,
             "https://artifacts.example.test",
         );
@@ -563,7 +562,8 @@ mod tests {
 
     #[test]
     fn inspect_warns_when_public_url_is_local_only() {
-        let _env = EnvGuard::set(
+        let _lock = env_lock();
+        let _env = EnvVarGuard::set(
             crate::artifacts::PUBLIC_ARTIFACT_BASE_URL_ENV,
             "http://localhost:7351",
         );
@@ -641,7 +641,7 @@ mod tests {
     #[test]
     fn serves_generated_canonical_reviewer_urls_over_http() {
         crate::test_support::with_isolated_home(|home| {
-            let _env = EnvGuard::set(
+            let _env = EnvVarGuard::set(
                 crate::artifacts::PUBLIC_ARTIFACT_BASE_URL_ENV,
                 "https://artifacts.example.test",
             );
@@ -800,33 +800,5 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&response.body).expect("json body");
         assert_eq!(body["error"], "not_found");
         assert!(body["resolvable_path_shapes"].is_array());
-    }
-
-    struct EnvGuard {
-        key: &'static str,
-        prior: Option<String>,
-        _lock: MutexGuard<'static, ()>,
-    }
-
-    impl EnvGuard {
-        fn set(key: &'static str, value: &str) -> Self {
-            let lock = ENV_LOCK.lock().expect("env lock");
-            let prior = std::env::var(key).ok();
-            std::env::set_var(key, value);
-            Self {
-                key,
-                prior,
-                _lock: lock,
-            }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            match &self.prior {
-                Some(value) => std::env::set_var(self.key, value),
-                None => std::env::remove_var(self.key),
-            }
-        }
     }
 }

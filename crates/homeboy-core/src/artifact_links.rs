@@ -483,9 +483,7 @@ fn probe_public_artifact_url(
 mod tests {
     use super::*;
     use crate::observation::ArtifactRecord;
-    use std::sync::{Mutex, MutexGuard};
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    use crate::test_support::{env_lock, EnvVarGuard};
 
     #[test]
     fn hosts_follow_each_reviewer_url_policy() {
@@ -527,7 +525,7 @@ mod tests {
                     label: "Evidence".to_string(),
                     url: value.clone(),
                 };
-                let _env = EnvGuard::set(PUBLIC_ARTIFACT_BASE_URL_ENV, &value);
+                let _env = EnvVarGuard::set(PUBLIC_ARTIFACT_BASE_URL_ENV, &value);
                 let policies = [
                     (
                         "address",
@@ -602,7 +600,8 @@ mod tests {
 
     #[test]
     fn controller_url_requires_a_public_https_origin_and_encodes_ids() {
-        let _env = EnvGuard::set(
+        let _lock = env_lock();
+        let _env = EnvVarGuard::set(
             PUBLIC_ARTIFACT_BASE_URL_ENV,
             "https://artifacts.example.test/reviewer/",
         );
@@ -623,8 +622,9 @@ mod tests {
 
     #[test]
     fn reviewer_public_artifact_base_rejects_local_or_non_https_origins() {
+        let _lock = env_lock();
         for value in ["http://artifacts.example.test", "https://127.0.0.1:7351"] {
-            let _env = EnvGuard::set(PUBLIC_ARTIFACT_BASE_URL_ENV, value);
+            let _env = EnvVarGuard::set(PUBLIC_ARTIFACT_BASE_URL_ENV, value);
             assert!(reviewer_public_artifact_base_url().is_err(), "{value}");
         }
     }
@@ -632,7 +632,8 @@ mod tests {
     #[test]
     fn controller_origin_uses_typed_config_before_environment() {
         crate::test_support::with_isolated_home(|_| {
-            let _env = EnvGuard::set(PUBLIC_ARTIFACT_BASE_URL_ENV, "https://runner.example.test");
+            let _env =
+                EnvVarGuard::set(PUBLIC_ARTIFACT_BASE_URL_ENV, "https://runner.example.test");
             let mut config = crate::defaults::HomeboyConfig::default();
             config.artifact_origin.public_base_url =
                 Some("https://controller.example.test/".to_string());
@@ -650,7 +651,7 @@ mod tests {
     #[test]
     fn controller_url_is_absent_without_controller_origin() {
         crate::test_support::with_isolated_home(|_| {
-            let _env = EnvGuard::unset(PUBLIC_ARTIFACT_BASE_URL_ENV);
+            let _env = EnvVarGuard::unset(PUBLIC_ARTIFACT_BASE_URL_ENV);
             let artifact = ArtifactRecord {
                 id: "artifact-1".to_string(),
                 run_id: "run-1".to_string(),
@@ -667,7 +668,8 @@ mod tests {
 
     #[test]
     fn directory_artifact_public_url_requires_artifact_root_path() {
-        let _env = EnvGuard::set(
+        let _lock = env_lock();
+        let _env = EnvVarGuard::set(
             PUBLIC_ARTIFACT_BASE_URL_ENV,
             "https://artifacts.example.test/base",
         );
@@ -797,45 +799,6 @@ mod tests {
                 assert_ne!(actual, expected);
             }
             other => panic!("checksum-mismatched evidence must fail: {other:?}"),
-        }
-    }
-
-    struct EnvGuard {
-        key: &'static str,
-        prior: Option<String>,
-        _lock: MutexGuard<'static, ()>,
-    }
-
-    impl EnvGuard {
-        fn set(key: &'static str, value: &str) -> Self {
-            let lock = ENV_LOCK.lock().expect("environment lock");
-            let prior = std::env::var(key).ok();
-            std::env::set_var(key, value);
-            Self {
-                key,
-                prior,
-                _lock: lock,
-            }
-        }
-
-        fn unset(key: &'static str) -> Self {
-            let lock = ENV_LOCK.lock().expect("environment lock");
-            let prior = std::env::var(key).ok();
-            std::env::remove_var(key);
-            Self {
-                key,
-                prior,
-                _lock: lock,
-            }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            match &self.prior {
-                Some(value) => std::env::set_var(self.key, value),
-                None => std::env::remove_var(self.key),
-            }
         }
     }
 

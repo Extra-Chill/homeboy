@@ -2157,6 +2157,7 @@ const WORK_INTENT_DELIVERY_INTERVAL: std::time::Duration = std::time::Duration::
 
 fn spawn_work_intent_deliverer(
     job_store: JobStore,
+    observation_db: PathBuf,
     shutdown: mpsc::Receiver<()>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || loop {
@@ -2168,7 +2169,7 @@ fn spawn_work_intent_deliverer(
                 eprintln!("homeboy daemon: {error}");
                 return;
             }
-            match orchestration::drain_work_intents() {
+            match orchestration::drain_work_intents(&observation_db) {
                 Ok(pass) => {
                     for deferral in pass["deferred"].as_array().into_iter().flatten() {
                         eprintln!("homeboy daemon: work intent delivery deferred: {deferral}");
