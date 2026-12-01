@@ -1,4 +1,5 @@
-//! Approval boundaries use the notification outbox, not status projections.
+//! Approval boundaries and step `notify` outputs use the notification outbox,
+//! not status projections.
 use super::workflow_job::WorkflowJobRequest;
 use crate::notification_payload::{
     NotifyAction, NotifyEventKind, NotifyLink, NotifyPayload, NotifySubject,
@@ -20,39 +21,6 @@ pub(super) fn awaiting_approvals(request: &WorkflowJobRequest, state: &InstanceS
             continue;
         }
         let subject_id = format!("{}/{}/{}", state.instance, id, state.iteration);
-        let Ok(root) = crate::paths::homeboy() else {
-            return;
-        };
-        let directory = root.join("workflow-notifications");
-        if std::fs::create_dir_all(&directory).is_err() {
-            return;
-        }
-        let key = format!("{:x}", Sha256::digest(subject_id.as_bytes()));
-        let confirmed = directory.join(format!("{key}.json"));
-        let claim = directory.join(format!("{key}-claim.json"));
-        if confirmed.exists() {
-            continue;
-        }
-        // Same provisional O_EXCL claim / confirmed marker protocol as Cook.
-        // A process that dies before dispatch leaves a reclaimable lease.
-        if std::fs::metadata(&claim)
-            .and_then(|m| m.modified())
-            .and_then(|t| t.elapsed().map_err(std::io::Error::other))
-            .is_ok_and(|age| age >= Duration::from_secs(300))
-        {
-            let _ = std::fs::remove_file(&claim);
-        }
-        let Ok(_claim) = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&claim)
-        else {
-            continue;
-        };
-        if confirmed.exists() {
-            let _ = std::fs::remove_file(&claim);
-            continue;
-        }
         let mut payload = NotifyPayload::new(
             NotifyEventKind::NeedsAttention,
             NotifySubject::new("workflow_step", id)
@@ -106,23 +74,140 @@ pub(super) fn awaiting_approvals(request: &WorkflowJobRequest, state: &InstanceS
             .with_title(payload.title.clone().unwrap_or_default())
             .with_payload(payload)
             .with_route(Some(route));
-        let delivery = notify_outbox::dispatch_with_outbox(
-            &event,
-            Some(NotifyOnceMarker::new(
-                "workflow_step",
-                &subject_id,
-                "workflow-controller",
-            )),
-        );
-        match delivery.disposition {
-            NotifyOutboxDisposition::Delivered | NotifyOutboxDisposition::Queued { .. } => {
-                // Atomic rename consumes the provisional marker. Queued events
-                // belong to the outbox now, even across daemon recovery.
-                let _ = std::fs::rename(&claim, &confirmed);
+        deliver_once(&subject_id, &event);
+    }
+}
+
+/// Field of a succeeded step's output that asks the controller to announce it.
+pub const STEP_NOTIFY_OUTPUT_FIELD: &str = "notify";
+const STEP_NOTIFY_TITLE_MAX_CHARS: usize = 256;
+const STEP_NOTIFY_BODY_MAX_CHARS: usize = 4000;
+
+/// A succeeded step whose output carries `{"notify": {"title", "body"}}` is
+/// announced once through the instance's route. This is how a workflow
+/// reports a milestone on success, which run completion deliberately does not
+/// announce (#18540). Deduplicated per instance, step, and iteration; a step
+/// reused from a resumed instance was announced by that instance.
+pub(super) fn step_notifications(request: &WorkflowJobRequest, state: &InstanceState) {
+    let Some(route) = request.notification_route.as_ref() else {
+        return;
+    };
+    for (id, step) in &state.steps {
+        if step.reused
+            || step.phase != StepPhase::Done
+            || step.outcome.as_deref() != Some("succeeded")
+        {
+            continue;
+        }
+        let Some(notify) = step
+            .output
+            .as_ref()
+            .and_then(|output| output.get(STEP_NOTIFY_OUTPUT_FIELD))
+        else {
+            continue;
+        };
+        let subject_id = format!("{}/{}/{}/notify", state.instance, id, state.iteration);
+        let Some((confirmed, _)) = once_markers(&subject_id) else {
+            return;
+        };
+        if confirmed.exists() {
+            continue;
+        }
+        let (title, body) = match step_notify_message(notify) {
+            Ok(message) => message,
+            Err(reason) => {
+                // Report a malformed request once, not on every poll.
+                crate::log_status!("workflow", "step `{id}` notify output ignored: {reason}");
+                let _ = std::fs::write(&confirmed, b"{\"ignored\":true}");
+                continue;
             }
-            NotifyOutboxDisposition::Dropped | NotifyOutboxDisposition::Rejected { .. } => {
-                let _ = std::fs::remove_file(&claim);
-            }
+        };
+        let mut event =
+            NotifyEvent::lifecycle(NotifyEventKind::Completed, &subject_id, "succeeded")
+                .with_title(title)
+                .with_route(Some(route));
+        event.body = body;
+        deliver_once(&subject_id, &event);
+    }
+}
+
+/// The bounded title and body of a step's `notify` output.
+fn step_notify_message(notify: &serde_json::Value) -> Result<(String, String), String> {
+    let field = |name: &str, max: usize| {
+        let text = notify[name]
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| format!("`notify.{name}` must be a non-empty string"))?;
+        if text.chars().count() > max {
+            return Err(format!("`notify.{name}` exceeds {max} characters"));
+        }
+        Ok(text.to_string())
+    };
+    Ok((
+        field("title", STEP_NOTIFY_TITLE_MAX_CHARS)?,
+        field("body", STEP_NOTIFY_BODY_MAX_CHARS)?,
+    ))
+}
+
+/// Dispatch `event` at most once for `subject_id`, across controller replay
+/// and daemon recovery: a provisional O_EXCL claim, consumed into a confirmed
+/// marker once the event is delivered or durably queued. A process that dies
+/// before dispatch leaves a claim that is reclaimable after its lease.
+fn deliver_once(subject_id: &str, event: &NotifyEvent) {
+    let Some((confirmed, claim)) = once_markers(subject_id) else {
+        return;
+    };
+    if confirmed.exists() {
+        return;
+    }
+    // Same provisional O_EXCL claim / confirmed marker protocol as Cook.
+    // A process that dies before dispatch leaves a reclaimable lease.
+    if std::fs::metadata(&claim)
+        .and_then(|m| m.modified())
+        .and_then(|t| t.elapsed().map_err(std::io::Error::other))
+        .is_ok_and(|age| age >= Duration::from_secs(300))
+    {
+        let _ = std::fs::remove_file(&claim);
+    }
+    let Ok(_claim) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&claim)
+    else {
+        return;
+    };
+    if confirmed.exists() {
+        let _ = std::fs::remove_file(&claim);
+        return;
+    }
+    let delivery = notify_outbox::dispatch_with_outbox(
+        event,
+        Some(NotifyOnceMarker::new(
+            "workflow_step",
+            subject_id,
+            "workflow-controller",
+        )),
+    );
+    match delivery.disposition {
+        NotifyOutboxDisposition::Delivered | NotifyOutboxDisposition::Queued { .. } => {
+            // Atomic rename consumes the provisional marker. Queued events
+            // belong to the outbox now, even across daemon recovery.
+            let _ = std::fs::rename(&claim, &confirmed);
+        }
+        NotifyOutboxDisposition::Dropped | NotifyOutboxDisposition::Rejected { .. } => {
+            let _ = std::fs::remove_file(&claim);
         }
     }
+}
+
+/// The confirmed and provisional-claim marker paths for `subject_id`.
+fn once_markers(subject_id: &str) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    let directory = crate::paths::homeboy().ok()?.join("workflow-notifications");
+    std::fs::create_dir_all(&directory).ok()?;
+    let key = format!("{:x}", Sha256::digest(subject_id.as_bytes()));
+    Some((
+        directory.join(format!("{key}.json")),
+        directory.join(format!("{key}-claim.json")),
+    ))
 }

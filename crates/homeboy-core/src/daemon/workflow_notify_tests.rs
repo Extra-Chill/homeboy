@@ -205,3 +205,73 @@ fn a_stopped_chain_notifies_once_and_a_successful_one_never() {
         });
     }
 }
+
+/// A succeeded step whose output carries `notify` is announced exactly once
+/// through the instance's route, across controller replay; a step without it
+/// and a failed step stay silent.
+#[test]
+fn a_succeeding_steps_notify_output_is_delivered_exactly_once() {
+    with_isolated_home(|home| {
+        let delivered = home.path().join("delivered.txt");
+        let script = home.path().join("transport.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+                delivered.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut manifest: homeboy_extension_contract::ExtensionManifest = serde_json::from_value(json!({
+            "name": "Report transport", "version": "1.0.0",
+            "notification_transports": [{
+                "schema": homeboy_extension_contract::notification_transport_config::NOTIFICATION_TRANSPORT_SCHEMA,
+                "id": "report.test", "command": [script.display().to_string()]
+            }]
+        })).unwrap();
+        manifest.id = "report-test".into();
+        crate::extension::catalog::save_manifest(&manifest).unwrap();
+        let store = JobStore::open_without_reconciliation(
+            home.path().join(crate::paths::OBSERVATION_DB_FILENAME),
+        )
+        .unwrap()
+        .with_daemon_lease("step-notify-test".into());
+        let mut request = request(
+            json!({
+                "schema": "homeboy/workflow/v1", "id": "loop-report",
+                "steps": [
+                    {"id": "report", "exec": sh(r#"printf '{"notify":{"title":"base44-imb solved","body":"solved by base44-imb-s22"}}' > "$HOMEBOY_STEP_OUTPUT""#)},
+                    {"id": "quiet", "exec": sh(r#"printf '{"value":1}' > "$HOMEBOY_STEP_OUTPUT""#)},
+                    {"id": "broken", "needs": ["quiet"], "retry": {"max": 0},
+                     "exec": sh(r#"printf '{"notify":{"title":"never","body":"failed"}}' > "$HOMEBOY_STEP_OUTPUT"; exit 3"#)}
+                ]
+            }),
+            home.path(),
+        );
+        request.notification_route = Some(
+            crate::notification_route::NotificationRoute::new("report.test", "thread").unwrap(),
+        );
+        let job_id = admit(&store, &request);
+        crate::daemon::start_controller_job(job_id, &store).unwrap();
+        wait_terminal(&store, job_id, 30);
+        let checkpoint = store
+            .controller_job_state(job_id)
+            .unwrap()
+            .checkpoint
+            .unwrap();
+        let settled: InstanceState = serde_json::from_value(checkpoint).unwrap();
+        let read = || std::fs::read_to_string(&delivered).unwrap_or_default();
+        assert_eq!(read().lines().count(), 1, "{}", read());
+        // Replay after the controller finished delivers nothing new.
+        crate::daemon::workflow_notify::step_notifications(&request, &settled);
+        crate::daemon::workflow_notify::step_notifications(&request, &settled);
+
+        let text = read();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(text.contains("base44-imb solved"), "{text}");
+        assert!(text.contains("solved by base44-imb-s22"), "{text}");
+        assert!(text.contains("--route thread"), "{text}");
+    });
+}
