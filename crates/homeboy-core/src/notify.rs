@@ -457,7 +457,41 @@ pub(crate) fn declared_transport<'a>(
 /// Deliver an event through the route's installed extension transport. Route-less
 /// events use only the configured operations default and otherwise do nothing.
 pub fn dispatch(event: &NotifyEvent) -> NotifyOutcome {
-    run_transport(event, &[])
+    let outcome = run_transport(event, &[]);
+    warn_not_configured(event, &outcome);
+    outcome
+}
+
+/// A real delivery this process could not make for lack of transport
+/// configuration warns once per transport and field. A dry run does not: it
+/// validates the route's form, and credentials or senders belong to whichever
+/// process later delivers, such as a daemon with its own environment.
+fn warn_not_configured(event: &NotifyEvent, outcome: &NotifyOutcome) {
+    static WARNED: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashSet<(String, Option<String>)>>,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let (NotifyDelivery::NotConfigured, Some(rejection)) = (
+        &outcome.delivery,
+        terminal_rejection_result(outcome.result.as_ref()),
+    ) else {
+        return;
+    };
+    if rejection.reason_code != "not_configured" {
+        return;
+    }
+    let transport_id = event.transport.as_deref().unwrap_or("default").to_string();
+    if let Ok(mut warned) = WARNED.lock() {
+        if warned.insert((transport_id.clone(), rejection.validation_field.clone())) {
+            eprintln!(
+                "Warning: notification transport `{transport_id}` is not configured ({}): {}",
+                rejection
+                    .validation_field
+                    .as_deref()
+                    .unwrap_or("configuration"),
+                outcome.error.as_deref().unwrap_or("no detail")
+            );
+        }
+    }
 }
 
 /// Ask `event`'s transport to validate it without sending, through the
@@ -527,25 +561,6 @@ fn run_transport(event: &NotifyEvent, extra_args: &[&str]) -> NotifyOutcome {
             let not_configured = !delivered
                 && terminal_rejection_result(result.as_ref())
                     .is_some_and(|rejection| rejection.reason_code == "not_configured");
-            if not_configured {
-                // Configuration warnings belong to the transport, not each
-                // event. A long-lived observer reports each missing field once.
-                static WARNED: std::sync::LazyLock<
-                    std::sync::Mutex<std::collections::HashSet<(String, Option<String>)>>,
-                > = std::sync::LazyLock::new(|| {
-                    std::sync::Mutex::new(std::collections::HashSet::new())
-                });
-                let rejection = terminal_rejection_result(result.as_ref()).unwrap();
-                if let Ok(mut warned) = WARNED.lock() {
-                    if warned.insert((transport_id.clone(), rejection.validation_field.clone())) {
-                        eprintln!(
-                            "Warning: notification transport `{transport_id}` is not configured ({}): {}",
-                            rejection.validation_field.as_deref().unwrap_or("configuration"),
-                            transport_failure_message(&output)
-                        );
-                    }
-                }
-            }
             NotifyOutcome {
                 delivered,
                 event_kind: event.kind,
