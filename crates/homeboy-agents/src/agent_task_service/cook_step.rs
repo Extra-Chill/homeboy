@@ -321,10 +321,12 @@ fn settled_cook_outcome(
         return WorkflowRunOutcome::Pending;
     }
     // The Cook's outcome is its canonical subject read, the one `agent-task
-    // status <cook>` and the control-plane API serve: an attempt record alone
-    // reports a provider attempt, not the candidate, gates, and publication
-    // that decide whether the Cook produced its result.
-    let Ok(run) = crate::orchestration::run_from_current_environment(cook_id) else {
+    // status <cook>` serves: an attempt record alone reports a provider
+    // attempt, not the candidate, gates, and publication that decide whether
+    // the Cook produced its result.
+    let Ok(run) = super::cook_subject_run_id(cook_id)
+        .and_then(|subject| crate::orchestration::run_from_current_environment(&subject))
+    else {
         return WorkflowRunOutcome::Pending;
     };
     if !run.state.is_terminal() {

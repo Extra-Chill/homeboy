@@ -714,7 +714,8 @@ pub(crate) fn batch_status_view(view: &Value) -> Value {
         .count();
     let mut counts = json!({
         "queued": 0, "pending_admission": 0, "running": 0, "gating": 0,
-        "candidate_recoverable": 0, "succeeded": 0, "failed": 0, "partial": 0
+        "candidate_recoverable": 0, "succeeded": 0, "failed": 0, "partial": 0,
+        UNREADABLE_COOK_STATE: 0
     });
     for child in &children {
         let phase = child["phase"].as_str().unwrap_or("failed");
@@ -754,8 +755,13 @@ pub(crate) fn batch_status_view(view: &Value) -> Value {
     enriched
 }
 
+/// A child whose workflow item says its Cook ran but whose Cook run cannot be
+/// read: its state is unknown, never inferred from the item outcome.
+const UNREADABLE_COOK_STATE: &str = "unknown";
+
 fn child_phase(child: &Value) -> &str {
     match child["state"].as_str().unwrap_or("failed") {
+        UNREADABLE_COOK_STATE => UNREADABLE_COOK_STATE,
         "pending" | "admitting" | "pending_admission" => "pending_admission",
         "queued" => "queued",
         "running"
@@ -805,9 +811,14 @@ fn batch_child(instance: &str, item: &Value, status: &str, batch_reason: &str) -
         .as_str()
         .filter(|error| !error.trim().is_empty());
     let settled = item["phase"] == "done";
-    if settled && outcome == Some("succeeded") {
-        child["state"] = json!("succeeded");
-        child["next_action"] = Value::Null;
+    if let (Some(cook_id), Some("succeeded")) = (cook_id, outcome) {
+        // Only the Cook says it succeeded (#19703): a workflow item outcome
+        // whose Cook cannot be read is not a published result.
+        child["state"] = json!(UNREADABLE_COOK_STATE);
+        child["reason"] = json!(format!(
+            "the workflow recorded `succeeded` but Cook `{cook_id}` has no readable run to confirm it"
+        ));
+        child["next_action"] = json!(format!("homeboy agent-task status {cook_id}"));
         return child;
     }
     if !terminal && !settled {
@@ -840,19 +851,13 @@ fn batch_child(instance: &str, item: &Value, status: &str, batch_reason: &str) -
     child
 }
 
-/// The durable run behind a child's Cook id, or `None` when it never wrote
-/// one.
-fn child_run(cook_id: &str) -> Option<Vec<(&'static str, Value)>> {
+/// The Cook behind a workflow item, read as `agent-task status <cook>` reads
+/// it, or `None` when it never wrote a run.
+pub(crate) fn child_run(cook_id: &str) -> Option<Vec<(&'static str, Value)>> {
     use homeboy::agents::agent_task_lifecycle;
     let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment().ok()?;
-    let target =
-        homeboy::agents::agent_task_lifecycle::resolve_cook_reader_target_in_store(&store, cook_id)
-            .ok()?;
-    let record = homeboy::agents::agent_task_lifecycle::exact_record_bounded_in_store(
-        &store,
-        &target.run_id,
-    )
-    .ok()?;
+    let subject = homeboy::agents::agent_task_service::cook_subject_run_id(cook_id).ok()?;
+    let record = agent_task_lifecycle::exact_record_bounded_in_store(&store, &subject).ok()?;
     let run = homeboy::agents::agent_task_service::control_plane_run(&record.run_id).ok()?;
     let verdict = crate::commands::cook_verdict::cook_verdict(&run);
     let pr_url =

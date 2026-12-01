@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use super::super::runs::workflow::exit_code;
 use super::CmdResult;
-use crate::commands::agent_task::cook_batch::batch_status_view;
+use crate::commands::agent_task::cook_batch::{batch_status_view, child_run};
 
 pub const WORKFLOW_STATUS_SCHEMA: &str = "homeboy/workflow-status/v1";
 
@@ -82,7 +82,7 @@ fn step_cooks(view: &Value) -> Vec<Value> {
             .filter(|_| record["phase"] == "done")
             .or_else(|| record["run"]["state"].as_str())
             .or_else(|| record["phase"].as_str());
-        Some(json!({
+        let mut cook = json!({
             "cook_id": run_id,
             "run_id": run_id,
             "step": step,
@@ -91,7 +91,17 @@ fn step_cooks(view: &Value) -> Vec<Value> {
             "candidate": Value::Null,
             "pr_url": Value::Null,
             "next_action": format!("homeboy agent-task status {run_id}"),
-        }))
+        });
+        // The Cook, when it has a run, speaks for its own state and pull
+        // request, exactly as for a cook-batch child (#19703).
+        for (key, value) in child_run(run_id).unwrap_or_default() {
+            match key {
+                "run_id" | "state" | "candidate" | "pr_url" | "next_action" => cook[key] = value,
+                "execution_phase" => cook["phase"] = value,
+                _ => {}
+            }
+        }
+        Some(cook)
     };
     steps
         .iter()
@@ -180,6 +190,96 @@ mod tests {
                 assert!(cook["next_action"].is_string(), "{cook}");
                 assert!(cook.get("candidate").is_some() && cook.get("pr_url").is_some());
             }
+        });
+    }
+
+    /// #19703: an item the workflow settled `succeeded` reports its Cook's
+    /// own state, and never `succeeded` when its Cook cannot be read.
+    #[test]
+    fn workflow_status_reads_each_items_state_from_its_cook() {
+        crate::test_support::with_isolated_home(|_| {
+            let instance = "wf-cook-batch-derived";
+            let definition = WorkflowDefinition::from_value(json!({
+                "schema": WORKFLOW_SCHEMA,
+                "id": "cook-batch",
+                "steps": [
+                    {"id": "prepare", "homeboy": ["agent-task", "batch-prepare"]},
+                    {"id": "cook", "needs": ["prepare"],
+                     "foreach": "{{steps.prepare.output/children}}", "max_parallel": 2,
+                     "cook": {"repo": "scratch", "task-url": "{{item.issue_url}}"}}
+                ]
+            }))
+            .unwrap();
+            let initial = InstanceState::new(&definition, instance, BTreeMap::new());
+            let (mut state, _) = advance(&definition, &initial, &Event::Start, 0);
+            let finish = |state: &InstanceState,
+                          key: String,
+                          output: Option<Value>,
+                          run_id: Option<String>,
+                          at: u64| {
+                advance(
+                    &definition,
+                    state,
+                    &Event::StepFinished(StepResult {
+                        key,
+                        error: None,
+                        status: FinishedStatus::Succeeded,
+                        outcome: run_id.as_ref().map(|_| "succeeded".to_string()),
+                        output,
+                        run_id,
+                        usage: None,
+                    }),
+                    at,
+                )
+                .0
+            };
+            let prepare = state.steps["prepare"].key.clone().unwrap();
+            state = finish(
+                &state,
+                prepare,
+                Some(json!({"children": [
+                    {"issue_url": "https://github.com/o/r/issues/1"},
+                    {"issue_url": "https://github.com/o/r/issues/2"}
+                ]})),
+                None,
+                1,
+            );
+            let items = state.steps["cook"].items.clone();
+            for (index, item) in items.iter().enumerate() {
+                state = finish(
+                    &state,
+                    item.key.clone().unwrap(),
+                    None,
+                    item.run_id.clone(),
+                    2 + index as u64,
+                );
+            }
+            // Only the first child's Cook wrote a run, and it has not published.
+            let recorded = items[0].run_id.clone().unwrap();
+            let unreadable = items[1].run_id.clone().unwrap();
+            let plan =
+                homeboy::agents::agent_task_schedule::AgentTaskPlan::new("child-0", Vec::new());
+            homeboy::agents::agent_task_lifecycle::submit_plan(&plan, Some(&recorded))
+                .expect("persist the first child's Cook run");
+            let mut snapshot = homeboy::core::daemon::workflow_job::projection(&state, None);
+            snapshot["workflow"] = json!("cook-batch");
+
+            let status = status_view(&batch_status_view(&snapshot));
+            let cooks = status["cooks"].as_array().unwrap();
+            assert_eq!(cooks.len(), 2, "{status}");
+            for cook in cooks {
+                assert_ne!(cook["state"], "succeeded", "{cook}");
+                assert!(cook.get("pr_url").is_some(), "{cook}");
+            }
+            assert_eq!(cooks[0]["run_id"], recorded);
+            assert_eq!(cooks[0]["state"], "queued", "{}", cooks[0]);
+            assert_eq!(cooks[1]["state"], "unknown", "{}", cooks[1]);
+            assert_eq!(
+                cooks[1]["next_action"],
+                format!("homeboy agent-task status {unreadable}")
+            );
+            assert_eq!(status["counts"]["succeeded"], 0);
+            assert_eq!(status["counts"]["unknown"], 1);
         });
     }
 

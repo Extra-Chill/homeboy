@@ -272,6 +272,26 @@ fn missing_terminal_receipt(job_id: &str, problem: &str) -> Error {
     .with_retryable(true)
 }
 
+/// A gate job cancelled on the runner (for example an operator cancelling a
+/// hung job) never judged the candidate, whatever its events or exit code
+/// say. It is one non-execution: the gate is unavailable and the candidate
+/// stays `candidate_recoverable` for `agent-task recover <run> --regate`. It
+/// is not a transport failure, which would block the Cook on a runner
+/// connection that is healthy (#19703).
+fn cancelled_terminal_gate(job_id: &str) -> Error {
+    Error::new(
+        homeboy_core::ErrorCode::RunnerJobCancelled,
+        format!("Lab gate job `{job_id}` was cancelled on the runner before it reported a verdict; the candidate is preserved unverified"),
+        serde_json::json!({
+            "field": "gate.receipt",
+            "job_id": job_id,
+            "stage": "terminal_projection",
+            "gate_disposition": "unavailable",
+        }),
+    )
+    .with_retryable(true)
+}
+
 /// A gate job that printed nothing ended before gate-execute could report:
 /// name its exit code, the runner's resource-guard verdict that stopped it,
 /// and its stderr tail, instead of a receipt parse error.
@@ -1168,6 +1188,27 @@ struct TerminalGateJob<'a> {
     materialization: serde_json::Value,
 }
 
+/// The result event of a terminal gate job. A job cancelled on the runner has
+/// no verdict whatever events it carries (#19703).
+fn terminal_gate_result(
+    job_id: &str,
+    terminal: &crate::execution::DaemonTerminalObservation,
+) -> Result<serde_json::Value> {
+    if terminal.job.status == homeboy_core::api_jobs::JobStatus::Cancelled {
+        return Err(cancelled_terminal_gate(job_id));
+    }
+    crate::execution::result_event_data(&terminal.events).ok_or_else(|| {
+        // Setup may fail before the receipt-producing command starts.
+        let evidence = serde_json::to_string(&terminal.events).unwrap_or_default();
+        let storage = Error::internal_io(evidence, Some("runner gate materialization".into()));
+        if storage.is_storage_exhausted() {
+            storage.with_retryable(true)
+        } else {
+            missing_terminal_receipt(job_id, "terminal runner gate has no result event")
+        }
+    })
+}
+
 /// Read, bind and record the receipt of a gate job the daemon reported
 /// terminal. Projection and authority checks are the same for every reader.
 fn settle_terminal_gate_job(
@@ -1177,16 +1218,7 @@ fn settle_terminal_gate_job(
     let request = job.request;
     let job_id = job.job_id;
     let receipt_file = job.receipt_file;
-    let result = crate::execution::result_event_data(&terminal.events).ok_or_else(|| {
-        // Setup may fail before the receipt-producing command starts.
-        let evidence = serde_json::to_string(&terminal.events).unwrap_or_default();
-        let storage = Error::internal_io(evidence, Some("runner gate materialization".into()));
-        if storage.is_storage_exhausted() {
-            storage.with_retryable(true)
-        } else {
-            missing_terminal_receipt(job_id, "terminal runner gate has no result event")
-        }
-    })?;
+    let result = terminal_gate_result(job_id, &terminal)?;
     let stdout = terminal_receipt_stream(&result, job_id)?;
     let private =
         request.visibility == homeboy_agents::agent_task_gate::AgentTaskGateVisibility::Private;
@@ -1927,6 +1959,47 @@ mod public_error_tests {
             .message
             .contains("never spawned: local_child_reservation_expired"));
         assert!(!public.message.contains("no receipt stream"));
+    }
+
+    /// #19703: a gate job cancelled on the runner reads as one gate
+    /// non-execution whether or not it carries a result event, never as a
+    /// transport failure that blocks the Cook.
+    #[test]
+    fn cancelled_gate_job_is_one_non_execution_not_a_transport_failure() {
+        let job_id = uuid::Uuid::nil();
+        let terminal = |status: &str, events: Vec<serde_json::Value>| {
+            crate::execution::DaemonTerminalObservation {
+                job: serde_json::from_value(serde_json::json!({
+                    "id": job_id, "operation": "gate", "status": status,
+                    "created_at_ms": 0, "updated_at_ms": 0, "event_count": events.len(),
+                }))
+                .unwrap(),
+                events: events
+                    .into_iter()
+                    .map(|event| serde_json::from_value(event).unwrap())
+                    .collect(),
+            }
+        };
+        let killed = serde_json::json!({
+            "sequence": 1, "job_id": job_id, "kind": "result", "timestamp_ms": 0,
+            "data": {"exit_code": 130, "stdout": ""},
+        });
+        for events in [Vec::new(), vec![killed]] {
+            let error =
+                terminal_gate_result("job-cancelled", &terminal("cancelled", events)).unwrap_err();
+            let public = lab_gate_public_error(&error, "homeboy://diagnostic".into());
+            assert_eq!(public.code, homeboy_core::ErrorCode::RunnerJobCancelled);
+            assert_eq!(public.retryable, Some(true));
+            assert_eq!(public.details["gate_disposition"], "unavailable");
+            assert_eq!(public.details["job_id"], "job-cancelled");
+            assert!(!is_pre_handoff_configuration_error(&public));
+        }
+        // A job that ended on its own without a result is still a lost receipt.
+        let lost = terminal_gate_result("job-lost", &terminal("failed", Vec::new())).unwrap_err();
+        assert_eq!(
+            lost.code,
+            homeboy_core::ErrorCode::RunnerLabTransportFailure
+        );
     }
 
     #[test]

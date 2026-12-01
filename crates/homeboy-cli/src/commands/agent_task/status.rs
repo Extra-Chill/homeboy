@@ -228,13 +228,13 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
     }
     // Status follows continuation authority, not promotion's candidate selection.
     // Exact attempts and non-Cook runs retain their existing read behavior.
-    let target = if !args.exact && agent_task_service::recipe_exists(&args.run_id)? {
+    let target = if args.exact {
+        resolve_cook_reader_target(&args.run_id, true)?
+    } else {
         AgentTaskCookReaderTarget {
-            run_id: agent_task_service::resolve_cook_continuation_run_id(&args.run_id)?,
+            run_id: agent_task_service::cook_subject_run_id(&args.run_id)?,
             selection: None,
         }
-    } else {
-        resolve_cook_reader_target(&args.run_id, args.exact)?
     };
     let run = if args.exact {
         homeboy::agents::orchestration::run_exact_from_current_environment(&target.run_id)?
