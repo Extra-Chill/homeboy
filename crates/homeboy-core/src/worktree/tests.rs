@@ -5026,11 +5026,23 @@ fn cleanup_offers_and_removes_unrecorded_worktrees_from_recorded_sources() {
         let mut plan = cleanup_with_store(page.cleanup.clone(), &store).unwrap();
         unrecorded::append_cleanup(&mut plan, &page, &store).unwrap();
         assert_eq!(plan.candidates.len(), 1);
+        assert!(plan.candidates[0]
+            .estimated_bytes
+            .is_some_and(|bytes| bytes > 0));
+        assert_eq!(
+            plan.counts.estimated_bytes,
+            plan.candidates[0].estimated_bytes.unwrap()
+        );
         assert!(worktree.exists());
         page.cleanup.dry_run = false;
         let mut applied = cleanup_with_store(page.cleanup.clone(), &store).unwrap();
         unrecorded::append_cleanup(&mut applied, &page, &store).unwrap();
         assert_eq!(applied.removed.len(), 1);
+        assert_eq!(
+            applied.counts.reclaimed_bytes,
+            applied.counts.estimated_bytes
+        );
+        assert!(applied.counts.reclaimed_bytes > 0);
         assert!(!worktree.exists());
     });
 }

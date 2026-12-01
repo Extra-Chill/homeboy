@@ -607,6 +607,19 @@ pub(super) fn append_cleanup(
             });
             continue;
         }
+        // Size the candidate so the plan reports what removal frees. A
+        // measurement the deadline cut short reports a lower bound.
+        let estimated_bytes = crate::cleanup::path_usage::measure_path(
+            &orphan.worktree,
+            crate::cleanup::path_usage::PathUsageOptions {
+                deadline,
+                allow_first_step: true,
+                ignore_errors: true,
+                ..Default::default()
+            },
+        )
+        .map(|measured| measured.usage.logical_bytes)
+        .unwrap_or_default();
         output.candidates.push(WorktreeCleanupCandidate {
             branch_cleanup: branch_cleanup_unknown(
                 &record,
@@ -614,6 +627,7 @@ pub(super) fn append_cleanup(
             ),
             record: record.clone(),
             safety: safety.clone(),
+            estimated_bytes: Some(estimated_bytes),
         });
         if !options.dry_run {
             match remove_with_store_until(
@@ -628,7 +642,10 @@ pub(super) fn append_cleanup(
                 store,
                 deadline,
             ) {
-                Ok(removed) => output.removed.push(removed),
+                Ok(removed) => {
+                    output.counts.reclaimed_bytes += estimated_bytes;
+                    output.removed.push(removed);
+                }
                 Err(error) => output.skipped.push(WorktreeCleanupSkipped {
                     record,
                     safety: Some(safety),
@@ -648,6 +665,11 @@ pub(super) fn append_cleanup(
         output.next_cursor = Some(cursor);
     }
     output.counts.candidates = output.candidates.len();
+    output.counts.estimated_bytes = output
+        .candidates
+        .iter()
+        .filter_map(|candidate| candidate.estimated_bytes)
+        .sum();
     output.counts.removed = output.removed.len();
     output.counts.skipped = output.skipped.len();
     Ok(())

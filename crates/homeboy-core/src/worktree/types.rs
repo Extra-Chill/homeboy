@@ -697,6 +697,10 @@ pub struct WorktreeCleanupCounts {
     pub branch_delete_candidates: usize,
     pub branches_deleted: usize,
     pub unmerged_branches: usize,
+    /// Measured bytes of the candidates that carry a size.
+    pub estimated_bytes: u64,
+    /// Measured bytes of the candidates this pass removed.
+    pub reclaimed_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -704,6 +708,10 @@ pub struct WorktreeCleanupCandidate {
     pub record: TaskWorktreeRecord,
     pub safety: WorktreeSafetyReport,
     pub branch_cleanup: WorktreeBranchCleanupReport,
+    /// Measured on-disk bytes. Set for unrecorded worktrees, which the sweep
+    /// sizes before removal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]

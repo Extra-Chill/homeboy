@@ -341,6 +341,7 @@ pub(super) fn cleanup_with_store_page(
                     record: record.clone(),
                     safety,
                     branch_cleanup,
+                    estimated_bytes: None,
                 });
                 if !options.dry_run {
                     match with_task_worktree_registry_write_lock(|| {
@@ -450,6 +451,7 @@ pub(super) fn cleanup_with_store_page(
             record: record.clone(),
             safety: safety.clone(),
             branch_cleanup: branch_cleanup.clone(),
+            estimated_bytes: None,
         });
 
         if !options.dry_run {
@@ -516,6 +518,8 @@ pub(super) fn cleanup_with_store_page(
         branch_delete_candidates,
         branches_deleted,
         unmerged_branches,
+        estimated_bytes: 0,
+        reclaimed_bytes: 0,
     };
     Ok(WorktreeCleanupOutput {
         dry_run: options.dry_run,

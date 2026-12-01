@@ -113,6 +113,32 @@ without it are reported as skipped and retained, even if their names resemble
 old Homeboy cache slots or their files are stale. Cleanup does not reconstruct
 ownership from names or recursively scan timestamps to migrate old stores.
 
+## Caller-Created Cargo Targets
+
+Builds run with `CARGO_TARGET_DIR=<path>` outside Homeboy (triage, comparisons,
+candidate checks) leave Cargo target directories that carry no Homeboy
+lifecycle metadata and sit outside any Git worktree. They are their own
+category, `caller-cargo-targets`, rather than part of `shared-cargo-targets`:
+that category's contract is that it only removes stores proven by Homeboy's
+own lifecycle sidecars, and it never deletes a caller-owned path. This category
+is the explicit opt-out of that rule, under a different proof.
+
+```bash
+homeboy cleanup --include caller-cargo-targets
+homeboy cleanup --include caller-cargo-targets --apply
+```
+
+A directory qualifies when it holds Cargo's `CACHEDIR.TAG` signature and a
+Cargo layout (`debug/`, `release/`, or `.rustc_info.json`). Discovery is bounded
+to four levels below each root and does not descend into Git worktrees or
+Homeboy-managed stores. A target is reclaimable once it has been idle for 24
+hours and no running process uses it, either as `CARGO_TARGET_DIR` or through a
+held `.cargo-lock`. The build lock is checked again just before removal. Each
+target is measured, then removed before the next one is inspected. A pass that
+hits its deadline or `retention.limit` keeps the bytes it freed and reports
+`next_cursor`/`next_command` to resume after the last target it processed.
+A bare `homeboy cleanup` includes this category.
+
 ## Runtime Temp
 
 Runtime temp cleanup defaults to `retention.runtime_tmp_days`. Under disk
@@ -277,7 +303,7 @@ apply.
 | Category | Specialist | What it deletes | Ownership proof | Age / liveness rule |
 | --- | --- | --- | --- | --- |
 | `repo-artifacts` | `homeboy cleanup artifacts` | Declared reconstructable build/install trees in repo worktrees | Built-in path table plus repo/extension declarations, resolved only beside a matching install scope | `--min-age-days` composed with any declaration floor (stricter wins); Git-tracked or dirty trees and active task worktrees preserved |
-| `task-worktrees` | `homeboy worktree cleanup --cleanup-branches` | Registered task worktrees and their branches, plus linked worktrees with no record found by `git worktree list` in each configured component checkout | Worktree registry membership; for unrecorded worktrees, Git proof that nothing would be lost | Unmerged branches preserved unless explicitly allowed; an unrecorded worktree must be clean, have no untracked non-ignored files, no unpushed commits, and no stash, and its `HEAD` must be idle past the fixed 24h floor. Apply runs `git worktree remove` (never forced), then `git worktree prune` |
+| `task-worktrees` | `homeboy worktree cleanup --cleanup-branches` | Registered task worktrees and their branches, plus linked worktrees with no record found by `git worktree list` in each configured component checkout | Worktree registry membership; for unrecorded worktrees, Git proof that nothing would be lost | Unmerged branches preserved unless explicitly allowed; an unrecorded worktree must be clean, have no untracked non-ignored files, no unpushed commits, and no stash, and its `HEAD` must be idle past the fixed 24h floor. Apply runs `git worktree remove` (never forced), then `git worktree prune`. Unrecorded candidates are measured, so `estimated_bytes` and `reclaimed_bytes` report what removal frees |
 | `terminal-runs` | — (aggregate only) | Terminal observation records, their artifact bytes, and lifecycle directories | Durable run row in a terminal state | `retention.terminal_run_days`, except high-volume internal kinds (`cli-invocation`, `cleanup`, `cleanup.artifacts`, `daemon-pass`) which age out after 2 days; `--older-than-days` applies one window to every kind; unsafe local artifact paths keep the run |
 | `persisted-run-artifacts` | `homeboy runs artifact cleanup-persisted` | Persisted artifact files/directories and their DB rows | `artifacts` row joined to a terminal run | `retention.terminal_run_days`; active/unknown run state, non-local bytes, out-of-root paths, and symlinks are skipped |
 | `orphaned-artifact-bytes` | — (aggregate only) | Two crash-residue name families under the artifact root | Name shape from a single private constructor plus a parsed UUID; the database is deliberately **not** consulted | Fixed 24h floor, not operator-overridable; a failed size measurement changes the verdict in neither direction |
@@ -289,6 +315,7 @@ apply.
 | `release-artifacts` | — (aggregate only) | Superseded durable release copies under `<artifact-root>/release/<repo>/<version>/` | Version directory under a repository directory in the release store; the database is deliberately **not** consulted. `orphaned-artifact-bytes` cannot reach these — they are referenced by durable release records and correctly inventory as zero orphans | `retention.release_artifact_max_count` (default 5) and `retention.release_artifact_max_bytes` (default 2 GiB), both per repository, stricter wins. The newest release of every repository is structurally unreachable, a fixed 1h floor covers an in-flight publication, and retention is monotone in age. Sizes are hardlink-corrected, so the numbered and canonical copies of one payload are billed once |
 | `controller-scratch` | — (aggregate only) | Released controller scratch resources, including ephemeral attempt Git worktrees | Scratch index ownership with pid liveness; a linked worktree is proved by Git's own two-way `.git`/`gitdir` pointers, never by a database join | Per-resource retention window (P7D) unless `--older-than-days` is typed. A linked attempt worktree is additionally retained unless every commit reachable from its HEAD is already reachable from a branch, tag, or remote-tracking ref in its source repository. Removal goes through `git worktree remove`; a worktree that cannot be unregistered is reported and retained, never deleted behind Git. A terminal attempt's checkout is preserved before removal as `commits.patch` plus tracked changes and untracked files up to 4 MiB in total (smallest first); untracked files over that bound are listed (paths and bytes) in the recovery record as `omitted_untracked`, the record and the `preserved_workspaces` entry are marked `partial`, and `partially_preserved_workspace_count` counts them. Once a run's last lease is removed, its empty `attempts/<run>/` directory is removed too Also owns `<artifact_root>/controller-scratch-recovery/<run>`: reclaimed once the run is terminal, none of its leases remain on disk, and it is older than `retention.controller_scratch_recovery_days` (14); `--older-than-days` does not apply to it |
 | `shared-cargo-targets` | — (aggregate only) | Shared Cargo target stores | Store layout below Homeboy's data directory | `retention.shared_store_days` and byte budget; an unexpired lease preserves the store independently |
+| `caller-cargo-targets` | — (aggregate only) | Cargo target directories Homeboy did not create, under the OS temp dir, the runtime temp root, controller scratch, and the parent directories of registered component checkouts (at most 4 levels deep) | Cargo's `CACHEDIR.TAG` signature plus a Cargo layout (`debug/`, `release/`, or `.rustc_info.json`); targets inside a Git worktree (owned by `repo-artifacts`) and Homeboy-managed stores (owned by `shared-cargo-targets`) are never candidates | Fixed 24h idle floor over the newest top-level entry and `.fingerprint` mtime. A running process whose `CARGO_TARGET_DIR` names the target, a held `.cargo-lock`, and a registered caller-owned explicit target all retain. Not part of unattended retention |
 
 ### Why the specialists still exist
 

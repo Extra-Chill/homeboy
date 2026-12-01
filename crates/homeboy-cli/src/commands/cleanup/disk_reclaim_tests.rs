@@ -52,12 +52,19 @@ fn backdate_worktree_activity(worktree: &Path) {
 }
 
 fn args(apply: bool) -> CleanupArgs {
-    CleanupArgs {
+    args_for(
         apply,
-        include: vec![
+        vec![
             CleanupCategoryArg::RepoArtifacts,
             CleanupCategoryArg::TaskWorktrees,
         ],
+    )
+}
+
+fn args_for(apply: bool, include: Vec<CleanupCategoryArg>) -> CleanupArgs {
+    CleanupArgs {
+        apply,
+        include,
         exclude: Vec::new(),
         include_untagged: false,
         older_than_days: None,
@@ -184,6 +191,13 @@ fn bare_cleanup_apply_reclaims_clean_pushed_unrecorded_worktrees_and_their_targe
         );
         let planned = planned_worktrees(category(&plan, "task_worktrees"));
         assert_eq!(planned, vec![clean.clone()], "{plan:#}");
+        assert!(
+            category(&plan, "task_worktrees")["estimated_bytes"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0,
+            "an unrecorded worktree candidate is sized in the plan: {plan:#}"
+        );
         assert!(clean.exists(), "a dry run must not remove anything");
 
         let applied = cleanup_inventory_with_deadline(args(true), None)
@@ -198,6 +212,11 @@ fn bare_cleanup_apply_reclaims_clean_pushed_unrecorded_worktrees_and_their_targe
         );
         let task_worktrees = category(&applied, "task_worktrees");
         assert_eq!(planned_worktrees(task_worktrees), vec![clean.clone()]);
+        assert_eq!(
+            task_worktrees["reclaimed_bytes"], task_worktrees["estimated_bytes"],
+            "the summary reports what apply freed: {applied:#}"
+        );
+        assert!(task_worktrees["reclaimed_bytes"].as_u64().unwrap_or(0) > 0);
         assert!(task_worktrees["applied_count"].as_u64().unwrap_or(0) >= 1);
         assert!(!clean.exists(), "{applied:#}");
         assert!(unpushed.join("work.txt").exists());
@@ -210,5 +229,122 @@ fn bare_cleanup_apply_reclaims_clean_pushed_unrecorded_worktrees_and_their_targe
         assert!(!listing.contains("wt-clean"), "{listing}");
         assert!(!listing.contains("wt-vanished"), "apply prunes: {listing}");
         assert!(listing.contains("wt-unpushed") && listing.contains("wt-dirty"));
+    });
+}
+
+const CARGO_CACHEDIR_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
+# This file is a cache directory tag created by cargo.\n";
+
+/// A Cargo target as `CARGO_TARGET_DIR=<dir> cargo build` leaves it.
+fn caller_cargo_target(dir: &Path) {
+    std::fs::create_dir_all(dir.join("debug/.fingerprint")).unwrap();
+    std::fs::write(dir.join("CACHEDIR.TAG"), CARGO_CACHEDIR_TAG).unwrap();
+    std::fs::write(dir.join(".rustc_info.json"), "{}").unwrap();
+    std::fs::write(dir.join("debug/.cargo-lock"), "").unwrap();
+    std::fs::write(dir.join("debug/app"), vec![7u8; 64 * 1024]).unwrap();
+}
+
+/// Age a target's activity evidence: the directory, its top-level entries and
+/// each profile's `.fingerprint`.
+fn backdate_cargo_target(dir: &Path) {
+    let old = SystemTime::now() - Duration::from_secs(30 * 86_400);
+    let mut paths = vec![dir.join("debug/.fingerprint")];
+    paths.extend(
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path()),
+    );
+    paths.push(dir.to_path_buf());
+    for path in paths {
+        std::fs::File::open(&path)
+            .and_then(|file| file.set_modified(old))
+            .unwrap_or_else(|error| panic!("backdate {}: {error}", path.display()));
+    }
+}
+
+fn candidate_paths(category: &Value) -> Vec<PathBuf> {
+    category["output"]["candidates"]
+        .as_array()
+        .expect("caller cargo target candidates")
+        .iter()
+        .filter_map(|candidate| candidate["path"].as_str())
+        .map(PathBuf::from)
+        .collect()
+}
+
+#[test]
+fn bare_cleanup_reclaims_idle_caller_created_cargo_targets_under_temp_roots() {
+    with_isolated_home(|home| {
+        let tmp = std::fs::canonicalize(home.path()).unwrap().join("os-tmp");
+        let triage = tmp.join("triage");
+        std::fs::create_dir_all(&triage).unwrap();
+        let _tmpdir = homeboy::core::test_support::EnvVarGuard::set("TMPDIR", &tmp);
+
+        // Idle for a month: reclaimable.
+        let idle = triage.join("tgt-idle");
+        caller_cargo_target(&idle);
+        backdate_cargo_target(&idle);
+        // Built a moment ago: inside the idle floor.
+        let fresh = triage.join("tgt-fresh");
+        caller_cargo_target(&fresh);
+        // Old, but a Cargo build holds its lock right now.
+        let building = triage.join("tgt-building");
+        caller_cargo_target(&building);
+        backdate_cargo_target(&building);
+        let lock = std::fs::File::open(building.join("debug/.cargo-lock")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            assert_eq!(
+                unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+                0
+            );
+        }
+        // Old, but inside a Git worktree: `repo-artifacts` owns it.
+        let repo = tmp.join("checkout");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-b", "main"]);
+        let in_worktree = repo.join("target");
+        caller_cargo_target(&in_worktree);
+        backdate_cargo_target(&in_worktree);
+
+        // A bare sweep selects the category.
+        let selection = CleanupCategorySelection::new(Vec::new(), Vec::new());
+        assert!(selection.includes(CleanupCategoryArg::CallerCargoTargets));
+        let include = vec![CleanupCategoryArg::CallerCargoTargets];
+
+        let plan = cleanup_inventory_with_deadline(args_for(false, include.clone()), None)
+            .expect("dry-run cleanup")
+            .output;
+        let planned = category(&plan, "caller_cargo_targets");
+        assert_eq!(candidate_paths(planned), vec![idle.clone()], "{plan:#}");
+        assert!(
+            planned["estimated_bytes"].as_u64().unwrap_or(0) >= 64 * 1024,
+            "{plan:#}"
+        );
+        assert!(idle.exists(), "a dry run must not remove anything");
+
+        let applied = cleanup_inventory_with_deadline(args_for(true, include), None)
+            .expect("apply cleanup")
+            .output;
+        let reclaimed = category(&applied, "caller_cargo_targets");
+        assert_eq!(
+            candidate_paths(reclaimed),
+            vec![idle.clone()],
+            "{applied:#}"
+        );
+        assert!(
+            reclaimed["reclaimed_bytes"].as_u64().unwrap_or(0) >= 64 * 1024,
+            "{applied:#}"
+        );
+        assert_eq!(reclaimed["reclaimed_bytes"], reclaimed["estimated_bytes"]);
+        assert!(!idle.exists(), "{applied:#}");
+        assert!(fresh.exists(), "the idle floor keeps a fresh target");
+        assert!(building.exists(), "a held build lock keeps the target");
+        assert!(
+            in_worktree.exists(),
+            "worktree targets belong to repo-artifacts"
+        );
+        drop(lock);
     });
 }

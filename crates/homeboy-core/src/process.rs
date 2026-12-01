@@ -633,6 +633,65 @@ pub fn pid_has_environment_value(pid: u32, key: &str, value: &str) -> Result<boo
     }
 }
 
+/// Every value of `key` in the environment of a running process this user can
+/// inspect.
+///
+/// Best effort: unreadable processes are skipped, and platforms without a
+/// process-environment source report nothing, so callers must treat an empty
+/// answer as "no evidence", never as proof that nothing uses a value.
+pub fn live_environment_values(key: &str) -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let prefix = format!("{key}=");
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        let mut values = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !name
+                .to_string_lossy()
+                .bytes()
+                .all(|byte| byte.is_ascii_digit())
+            {
+                continue;
+            }
+            let Ok(environment) = std::fs::read(entry.path().join("environ")) else {
+                continue;
+            };
+            values.extend(
+                environment
+                    .split(|byte| *byte == 0)
+                    .filter_map(|assignment| assignment.strip_prefix(prefix.as_bytes()))
+                    .map(|value| String::from_utf8_lossy(value).to_string()),
+            );
+        }
+        values
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let prefix = format!("{key}=");
+        let Ok(output) = Command::new("ps")
+            .args(["-Aww", "-E", "-o", "command="])
+            .output()
+        else {
+            return Vec::new();
+        };
+        String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .filter_map(|token| token.strip_prefix(&prefix))
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = key;
+        Vec::new()
+    }
+}
+
 /// Prove that a process owns a persisted startup token before it is signaled.
 /// Linux reads the authoritative environment; other Unix platforms inspect the
 /// explicit `--startup-token` daemon argument with `ps`.

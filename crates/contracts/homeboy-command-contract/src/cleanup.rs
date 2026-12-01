@@ -75,6 +75,10 @@ pub enum CleanupCategoryArg {
     RuntimeTmp,
     ControllerScratch,
     SharedCargoTargets,
+    /// Cargo target directories Homeboy did not create (a caller's
+    /// `CARGO_TARGET_DIR`), found under temp, scratch and workspace roots
+    /// outside any Git worktree (#19736).
+    CallerCargoTargets,
     /// Isolated test homes abandoned by killed test processes. Proven by a
     /// filename marker plus the liveness of the PID stamped into it, so it can
     /// plan and apply with the observation store shut (#11073).
