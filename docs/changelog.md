@@ -4,6 +4,16 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.512.6] - 2026-12-01
+
+### Changed
+- make the typed detached handoff the sole owner of unmaterialized Cook admission
+- write published Cook state once; delete read-time Published→Succeeded overrides
+- delete stored eligibility, lifecycle.heartbeat and notification re-arm nobody reads
+
+### Fixed
+- reclaim repo artifacts incrementally and sweep unrecorded worktrees with resumable cursors
+
 ## [0.512.5] - 2026-11-30
 
 ### Fixed
