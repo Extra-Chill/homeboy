@@ -4321,3 +4321,93 @@ fn lab_cook_batch_waits_for_lab_admission_instead_of_refusing() {
         Some(&pressure)
     ));
 }
+
+/// #19679: global `--placement lab` on a cook-batch places its children, as
+/// the subcommand position does. With a ready runner the controller runs the
+/// batch itself in either position; with none it refuses before any runner
+/// work, naming the cook-batch.
+#[test]
+fn global_lab_placement_on_cook_batch_places_children_and_never_offloads_the_controller() {
+    let argv = |global: bool| {
+        let mut argv = vec!["homeboy".to_string()];
+        if global {
+            argv.extend(["--placement".to_string(), "lab".to_string()]);
+        }
+        argv.extend(
+            [
+                "agent-task",
+                "fanout",
+                "cook-batch",
+                "--repo",
+                "r",
+                "--verify",
+                "cargo test",
+                "--run-plan",
+                "https://github.com/o/r/issues/1",
+            ]
+            .map(str::to_string),
+        );
+        if !global {
+            argv.extend(["--placement".to_string(), "lab".to_string()]);
+        }
+        argv
+    };
+    for global in [true, false] {
+        let normalized = argv(global);
+        let cli = Cli::parse_from(&normalized);
+        assert_eq!(cli.placement, homeboy::cli_surface::Placement::Lab);
+
+        let routed = crate::test_support::with_isolated_home(|_| {
+            let _scope =
+                homeboy::core::parsed_command_preflight::isolate_captured_result_for_test();
+            crate::cli_runtime::capture_admitted_runner_preflight_for_test(&cli, "homeboy-lab");
+            route_after_parse_with_provenance(&cli, &normalized, None, None)
+        })
+        .expect("a ready runner admits the batch on this controller");
+        assert_eq!(
+            routed, None,
+            "global={global}: the controller ran the batch"
+        );
+
+        let refused = crate::test_support::with_isolated_home(|_| {
+            let _scope = homeboy::core::parsed_command_preflight::isolate_captured_result_for_test();
+            homeboy::core::parsed_command_preflight::capture_result(
+                crate::cli_runtime::resolve_preflight_for_test(&cli, None).unwrap_or_else(
+                    |_| {
+                        homeboy::core::parsed_command_preflight::ParsedCommandPreflightResult::new(
+                            normalized.clone(),
+                            resource_policy::parsed_command_preflight_input(&cli, &normalized),
+                            None,
+                            None,
+                            homeboy::core::parsed_command_preflight::DeferredWorkloadDecision::NotApplicable,
+                            homeboy::core::parsed_command_preflight::FallbackDirective::None,
+                            crate::cli_runtime::placement_directive(&cli, None, false),
+                            None,
+                        )
+                    },
+                ),
+            );
+            route_after_parse_with_provenance(&cli, &normalized, None, None)
+        })
+        .expect_err("no ready runner refuses before any runner work");
+        assert!(
+            refused.message.contains("agent-task fanout cook-batch"),
+            "global={global}: {}",
+            refused.message
+        );
+    }
+
+    // Help recommends the subcommand form, which names the batch's placement.
+    let help = Cli::try_parse_from(["homeboy", "agent-task", "fanout", "cook-batch", "--help"])
+        .err()
+        .expect("--help exits")
+        .to_string();
+    assert!(
+        help.contains("homeboy agent-task fanout cook-batch --placement lab "),
+        "{help}"
+    );
+    assert!(
+        !help.contains("homeboy --placement lab agent-task"),
+        "{help}"
+    );
+}
