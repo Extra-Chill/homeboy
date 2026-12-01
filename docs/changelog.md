@@ -4,6 +4,17 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.517.0] - 2026-12-01
+
+### Added
+- reclaim caller-created Cargo targets and size unrecorded worktrees
+
+### Fixed
+- show each failed gate's agent feedback above its output excerpt in the gate-fix prompt
+- count descendant activity as provider progress only when tree CPU does real work
+- host-wide transport env instead of runner unit env
+- provider progress keeps the run heartbeat and status agent time live
+
 ## [0.516.0] - 2026-12-01
 
 ### Added

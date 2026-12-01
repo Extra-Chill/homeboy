@@ -10,7 +10,7 @@ pub(crate) use implementation::{
 };
 pub use implementation::{
     cleanup_runtime_tmp, cleanup_runtime_tmp_bounded, present_runtime_temp_cleanup,
-    runtime_temp_dir, unique_name, CleanupSizeTotals, RuntimeTempCleanupOptions,
+    runtime_temp_dir, runtime_tmp_root, unique_name, CleanupSizeTotals, RuntimeTempCleanupOptions,
     RuntimeTempCleanupOutput, RuntimeTempCleanupRow, RuntimeTempOwner,
 };
 

@@ -114,7 +114,7 @@ struct AutomaticRetentionControllerOutput {
 
 /// Categories the unattended retention pass sweeps.
 ///
-/// Four categories are deliberately outside unattended scope and each records
+/// Five categories are deliberately outside unattended scope and each records
 /// why in [`AUTOMATIC_RETENTION_OUT_OF_SCOPE`]. Two more were outside it by
 /// omission rather than by decision: `remote-lab-workspaces` and
 /// `runner-binary-caches` accumulate on remote hosts an operator rarely
@@ -171,7 +171,7 @@ const AUTOMATIC_RETENTION_CATEGORIES: [CleanupCategoryArg; 10] = [
     dead_code,
     reason = "Partition table asserted by every_cleanup_category_is_either_swept_unattended_or_held_out_with_a_reason."
 )]
-const AUTOMATIC_RETENTION_OUT_OF_SCOPE: [(CleanupCategoryArg, &str); 4] = [
+const AUTOMATIC_RETENTION_OUT_OF_SCOPE: [(CleanupCategoryArg, &str); 5] = [
     (
         CleanupCategoryArg::RunnerDownloads,
         "may hold inputs a running job still needs",
@@ -187,6 +187,10 @@ const AUTOMATIC_RETENTION_OUT_OF_SCOPE: [(CleanupCategoryArg, &str); 4] = [
     (
         CleanupCategoryArg::RepoArtifacts,
         "reclaimed by automatic artifact retention over registered roots",
+    ),
+    (
+        CleanupCategoryArg::CallerCargoTargets,
+        "deletes directories Homeboy did not create; an operator sweep decides",
     ),
 ];
 
@@ -1878,6 +1882,14 @@ const SHARED_CARGO_TARGETS_METADATA: CleanupInventoryCategoryMetadata =
         apply_command: "homeboy cleanup --include shared-cargo-targets --apply",
     };
 
+const CALLER_CARGO_TARGETS_METADATA: CleanupInventoryCategoryMetadata =
+    CleanupInventoryCategoryMetadata {
+        category: "caller_cargo_targets",
+        include_arg: "caller-cargo-targets",
+        dry_run_command: "homeboy cleanup --include caller-cargo-targets",
+        apply_command: "homeboy cleanup --include caller-cargo-targets --apply",
+    };
+
 /// One slot in the unattended pass's rotation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AutomaticRetentionPhase {
@@ -2283,7 +2295,7 @@ fn observe_cleanup<T>(
 }
 
 /// The order an aggregate sweep visits its categories in.
-const CLEANUP_CATEGORY_ORDER: [CleanupCategoryArg; 14] = [
+const CLEANUP_CATEGORY_ORDER: [CleanupCategoryArg; 15] = [
     CleanupCategoryArg::RepoArtifacts,
     CleanupCategoryArg::TaskWorktrees,
     CleanupCategoryArg::TerminalRuns,
@@ -2297,6 +2309,7 @@ const CLEANUP_CATEGORY_ORDER: [CleanupCategoryArg; 14] = [
     CleanupCategoryArg::ReleaseArtifacts,
     CleanupCategoryArg::ControllerScratch,
     CleanupCategoryArg::SharedCargoTargets,
+    CleanupCategoryArg::CallerCargoTargets,
     CleanupCategoryArg::ExternalStorage,
 ];
 
@@ -2315,6 +2328,7 @@ fn cleanup_category_metadata(category: CleanupCategoryArg) -> CleanupInventoryCa
         CleanupCategoryArg::ReleaseArtifacts => RELEASE_ARTIFACTS_METADATA,
         CleanupCategoryArg::ControllerScratch => CONTROLLER_SCRATCH_METADATA,
         CleanupCategoryArg::SharedCargoTargets => SHARED_CARGO_TARGETS_METADATA,
+        CleanupCategoryArg::CallerCargoTargets => CALLER_CARGO_TARGETS_METADATA,
         CleanupCategoryArg::ExternalStorage => EXTERNAL_STORAGE_METADATA,
     }
 }
@@ -3074,6 +3088,51 @@ fn run_cleanup_category(
             );
         }
 
+        CleanupCategoryArg::CallerCargoTargets => {
+            isolate_cleanup_category_bounded(
+                categories,
+                CALLER_CARGO_TARGETS_METADATA,
+                apply,
+                &args,
+                deadline,
+                CleanupCategoryCommandOverrides::default(),
+                || {
+                    let output = cleanup::cleanup_caller_cargo_targets(
+                        cleanup::CallerCargoTargetCleanupOptions {
+                            roots: cleanup::caller_cargo_target_roots(),
+                            apply,
+                            min_idle: policy.caller_cargo_target_min_idle(),
+                            limit: policy.scan_limit(),
+                            cursor: args.cursor.clone(),
+                            now: SystemTime::now(),
+                            deadline: cleanup_category_action_deadline(deadline),
+                        },
+                    )?;
+                    category_from_output(
+                        CALLER_CARGO_TARGETS_METADATA,
+                        apply,
+                        CleanupCategoryMetrics {
+                            candidate_count: output.candidate_count,
+                            applied_count: output.applied_count,
+                            skipped_count: output.skipped_count,
+                            estimated_bytes: output.estimated_bytes,
+                            reclaimed_bytes: output.reclaimed_bytes,
+                        },
+                        output,
+                    )
+                    .map(|mut category| {
+                        if let Some(next) =
+                            category.output.get("next_command").and_then(Value::as_str)
+                        {
+                            category.inventory_completeness = "partial".to_string();
+                            category.continuation_command = next.to_string();
+                        }
+                        vec![category]
+                    })
+                },
+            );
+        }
+
         CleanupCategoryArg::ExternalStorage => {
             isolate_cleanup_category_bounded(
                 categories,
@@ -3265,6 +3324,7 @@ fn cleanup_category_arg_name(category: &CleanupCategoryArg) -> &'static str {
         CleanupCategoryArg::RuntimeTmp => "runtime-tmp",
         CleanupCategoryArg::ControllerScratch => "controller-scratch",
         CleanupCategoryArg::SharedCargoTargets => "shared-cargo-targets",
+        CleanupCategoryArg::CallerCargoTargets => "caller-cargo-targets",
         CleanupCategoryArg::LeakedTestHomes => "leaked-test-homes",
         CleanupCategoryArg::ReleaseArtifacts => "release-artifacts",
         CleanupCategoryArg::ExternalStorage => "external-storage",
@@ -4703,8 +4763,8 @@ fn task_worktrees_category(
             candidate_count: output.counts.candidates,
             applied_count: output.counts.removed + output.counts.branches_deleted,
             skipped_count: output.counts.skipped,
-            estimated_bytes: 0,
-            reclaimed_bytes: 0,
+            estimated_bytes: output.counts.estimated_bytes,
+            reclaimed_bytes: output.counts.reclaimed_bytes,
         },
         output,
     )?;
@@ -6461,6 +6521,7 @@ mod tests {
             (CleanupCategoryArg::RunnerDownloads, false),
             (CleanupCategoryArg::TaskWorktrees, false),
             (CleanupCategoryArg::SharedCargoTargets, false),
+            (CleanupCategoryArg::CallerCargoTargets, false),
         ] {
             assert_eq!(
                 AUTOMATIC_RETENTION_CATEGORIES.contains(&category),
@@ -7245,6 +7306,7 @@ mod tests {
             CleanupCategoryArg::RuntimeTmp,
             CleanupCategoryArg::ControllerScratch,
             CleanupCategoryArg::SharedCargoTargets,
+            CleanupCategoryArg::CallerCargoTargets,
             CleanupCategoryArg::LeakedTestHomes,
             CleanupCategoryArg::ReleaseArtifacts,
         ] {

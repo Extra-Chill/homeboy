@@ -2325,6 +2325,11 @@ mod cleanup_support {
 }
 use cleanup_support::*;
 
+/// The active runtime-temp root, without creating it.
+pub fn runtime_tmp_root() -> Result<PathBuf> {
+    runtime_root()
+}
+
 fn ensure_runtime_tmp_dir() -> Result<PathBuf> {
     let runtime_dir = runtime_root()?;
     fs::create_dir_all(&runtime_dir).map_err(|e| {

@@ -431,6 +431,35 @@ pub struct NotificationConfig {
     /// no route bound to its persisted run record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_transport: Option<String>,
+    /// Non-secret environment every notification transport on this host runs
+    /// with, whichever process delivers: a CLI, the local daemon, or a runner
+    /// service daemon. A process that sets the variable itself keeps its own
+    /// value. Secrets travel as file paths (`*_FILE`); a secret-looking key is
+    /// refused.
+    #[serde(
+        default,
+        skip_serializing_if = "std::collections::BTreeMap::is_empty",
+        deserialize_with = "non_secret_env"
+    )]
+    pub transport_env: std::collections::BTreeMap<String, String>,
+}
+
+fn non_secret_env<'de, D>(
+    deserializer: D,
+) -> std::result::Result<std::collections::BTreeMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let env = std::collections::BTreeMap::<String, String>::deserialize(deserializer)?;
+    if let Some(key) = env
+        .keys()
+        .find(|key| crate::server::is_likely_secret_env_key(key))
+    {
+        return Err(serde::de::Error::custom(format!(
+            "notifications.transport_env.{key} looks like a secret; store it in a file and set the matching *_FILE key instead"
+        )));
+    }
+    Ok(env)
 }
 
 /// Identity used for commits homeboy authors itself.

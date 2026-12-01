@@ -3851,6 +3851,13 @@ pub(crate) fn record_provider_execution_progress(
         }
         execution["heartbeat_at"] = json!(now);
         execution["heartbeat_source"] = json!(source);
+        // The run's heartbeat follows its provider's progress, as it does at
+        // provider-execution start: otherwise a provider working for longer
+        // than a stall bound looks silent to every `updated_at` reader. A
+        // runner-backed run's heartbeat is owned by the runner.
+        if !record.is_runner_backed() {
+            record.updated_at = Some(now);
+        }
         true
     })?;
     record.ok_or_else(|| {

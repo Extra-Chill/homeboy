@@ -83,18 +83,17 @@ export HOMEBOY_SESSION_SEND_URL='http://127.0.0.1:<port>/roadie/send'
 export HOMEBOY_SESSION_SEND_TOKEN_FILE=/path/to/roadie-service-token
 ```
 
-A Lab runner's service daemon delivers the outcomes of runs it starts, so it
-needs its own sender. Set it in the runner's `env`; Homeboy renders
-`HOMEBOY_SESSION_SEND_URL` and `HOMEBOY_SESSION_SEND_TOKEN_FILE` into the
-runner's service unit on the next `runner service install` or repoint
-(`homeboy upgrade` of the runner). Values must be a plain URL or path (no
-whitespace, quotes, `$`, `%` or `\`); an inline `HOMEBOY_SESSION_SEND_TOKEN` is
-never written to the unit.
+A host whose notifications are delivered by daemons (a Lab runner's service
+daemon, the local daemon a CLI starts, or both) sets its sender once in Homeboy
+configuration on that host. Every transport invocation on the host runs with
+`notifications.transport_env`, whichever process delivers; a variable the
+delivering process sets itself takes precedence. Keep the token in a file: a
+secret-looking key such as `HOMEBOY_SESSION_SEND_TOKEN` is refused.
 
 ```sh
-homeboy runner set homeboy-lab --json '{"env":{
+homeboy config set /notifications/transport_env '{
   "HOMEBOY_SESSION_SEND_URL":"http://<controller-tailnet-ip>:29989/roadie/send",
-  "HOMEBOY_SESSION_SEND_TOKEN_FILE":"/home/<user>/.config/roadie/send-token"}}'
+  "HOMEBOY_SESSION_SEND_TOKEN_FILE":"/home/<user>/.config/roadie/send-token"}'
 ```
 
 ### Deprecated names

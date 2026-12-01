@@ -502,11 +502,11 @@ pub fn dry_run(event: &NotifyEvent) -> NotifyOutcome {
 }
 
 fn run_transport(event: &NotifyEvent, extra_args: &[&str]) -> NotifyOutcome {
-    let transport_id = event.transport.clone().or_else(|| {
-        crate::defaults::load_config()
-            .notifications
-            .default_transport
-    });
+    let config = crate::defaults::load_config().notifications;
+    let transport_id = event
+        .transport
+        .clone()
+        .or_else(|| config.default_transport.clone());
     let Some(transport_id) = transport_id else {
         return NotifyOutcome {
             delivered: false,
@@ -543,6 +543,11 @@ fn run_transport(event: &NotifyEvent, extra_args: &[&str]) -> NotifyOutcome {
 
     let mut command = Command::new(&program);
     command.args(&argv[1..]);
+    for (name, value) in &config.transport_env {
+        if std::env::var_os(name).is_none() {
+            command.env(name, value);
+        }
+    }
     for (name, value) in payload_env {
         command.env(name, value);
     }
@@ -809,6 +814,7 @@ mod tests {
             crate::defaults::save_config(&crate::defaults::HomeboyConfig {
                 notifications: crate::defaults::NotificationConfig {
                     default_transport: Some("other.default".to_string()),
+                    ..Default::default()
                 },
                 ..Default::default()
             })
@@ -835,11 +841,64 @@ mod tests {
             crate::defaults::save_config(&crate::defaults::HomeboyConfig {
                 notifications: crate::defaults::NotificationConfig {
                     default_transport: Some("test.run-completion".to_string()),
+                    ..Default::default()
                 },
                 ..Default::default()
             })
             .unwrap();
             assert!(dispatch(&NotifyEvent::run_completed("run-123", "pass")).delivered);
+        });
+    }
+
+    /// Host-wide `notifications.transport_env` reaches every transport
+    /// invocation, whichever process delivers, so a sender configured once on
+    /// a host is not lost to a daemon spawned without it. A variable the
+    /// delivering process sets itself wins, and a secret-looking key is
+    /// refused at `config set`.
+    #[test]
+    fn host_transport_env_reaches_the_transport_and_process_env_wins() {
+        crate::test_support::with_isolated_home(|home| {
+            let seen = home.path().join("seen");
+            install_transport(
+                "env.test",
+                vec![
+                    "sh",
+                    "-c",
+                    &format!(
+                        "printf '%s|%s' \"$HOMEBOY_TRANSPORT_ENV_TEST_URL\" \"$HOME\" > '{}'",
+                        seen.display()
+                    ),
+                ],
+            );
+            let config: crate::defaults::HomeboyConfig =
+                serde_json::from_value(serde_json::json!({
+                    "notifications": {"transport_env": {
+                        "HOMEBOY_TRANSPORT_ENV_TEST_URL": "http://sender.test/send",
+                        "HOME": "/config-home",
+                    }}
+                }))
+                .unwrap();
+            crate::defaults::save_config(&config).unwrap();
+            let mut event = NotifyEvent::run_completed("run-123", "pass");
+            event.transport = Some("env.test".to_string());
+            assert!(dispatch(&event).delivered);
+            let home_env = std::env::var("HOME").unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&seen).unwrap(),
+                format!("http://sender.test/send|{home_env}")
+            );
+
+            let secret = serde_json::from_value::<crate::defaults::HomeboyConfig>(
+                serde_json::json!({"notifications": {"transport_env": {"HOMEBOY_SESSION_SEND_TOKEN": "x"}}}),
+            )
+            .unwrap_err();
+            assert!(secret.to_string().contains("HOMEBOY_SESSION_SEND_TOKEN"));
+            assert!(
+                serde_json::from_value::<crate::defaults::HomeboyConfig>(serde_json::json!({
+                    "notifications": {"transport_env": {"HOMEBOY_SESSION_SEND_TOKEN_FILE": "/t"}}
+                }))
+                .is_ok()
+            );
         });
     }
 
