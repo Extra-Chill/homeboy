@@ -643,6 +643,11 @@ pub struct CookRegateInputs {
     /// (`--gate-no-progress-timeout-seconds`); `0` disables it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gate_no_progress_timeout_seconds: Option<u64>,
+    /// Operator-selected gate placement (`--placement local|lab`). It replaces
+    /// the recorded placement, including the Lab runner a Lab Cook's gates
+    /// follow (#19701).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placement: Option<homeboy_control_plane_contract::ControlPlaneGatePlacement>,
 }
 
 impl CookRegateInputs {
@@ -650,6 +655,25 @@ impl CookRegateInputs {
         self.gates.is_none()
             && self.gate_timeout_seconds.is_none()
             && self.gate_no_progress_timeout_seconds.is_none()
+            && self.placement.is_none()
+    }
+
+    /// The gates a regate of `recipe` executes: the recorded gate policy with
+    /// its placement default (the Lab runner a Lab attempt ran on), then these
+    /// operator replacements. Every regate path and its recovery report read
+    /// this one answer, so the reported placement is the one the gates use.
+    pub(crate) fn recipe_gates(
+        &self,
+        recipe: &super::cook_recipe::AgentTaskCookRecipe,
+    ) -> Result<crate::agent_task_gate::VerifyGateOptions> {
+        let mut recorded: crate::agent_task_gate::VerifyGateOptions =
+            serde_json::from_value(recipe.gate_policy.clone())
+                .map_err(|error| Error::internal_json(error.to_string(), None))?;
+        super::cook_recipe::default_gate_lab_runner_from_attempt_dispatch(
+            &mut recorded,
+            &recipe.promotion_transport["attempt_dispatch"],
+        );
+        Ok(self.apply(recorded))
     }
 
     /// The gates a regate executes: the recorded policy with these operator
@@ -673,6 +697,15 @@ impl CookRegateInputs {
         }
         if let Some(seconds) = self.gate_no_progress_timeout_seconds {
             recorded.gate_no_progress_timeout_seconds = seconds;
+        }
+        match &self.placement {
+            Some(homeboy_control_plane_contract::ControlPlaneGatePlacement::Local) => {
+                recorded.gate_environment.lab_runner = None;
+            }
+            Some(homeboy_control_plane_contract::ControlPlaneGatePlacement::Lab { runner_id }) => {
+                recorded.gate_environment.lab_runner = Some(runner_id.clone());
+            }
+            None => {}
         }
         recorded
     }
@@ -713,6 +746,25 @@ impl CookRegateInputs {
         }
         authorization
     }
+}
+
+/// The placement a regate of `run_id` executes its gates on, from the same
+/// gate policy the regate runs. `None` when the attempt has no recipe.
+fn regate_gate_placement(
+    run_id: &str,
+    inputs: &CookRegateInputs,
+) -> Result<Option<homeboy_control_plane_contract::ControlPlaneGatePlacement>> {
+    let Some(recipe) = super::load_recipe_for_attempt(run_id)? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        match inputs.recipe_gates(&recipe)?.gate_environment.lab_runner {
+            Some(runner_id) => {
+                homeboy_control_plane_contract::ControlPlaneGatePlacement::Lab { runner_id }
+            }
+            None => homeboy_control_plane_contract::ControlPlaneGatePlacement::Local,
+        },
+    ))
 }
 
 /// Operator inputs that feed [`CookRecoveryStep::Publish`].
@@ -869,10 +921,7 @@ pub trait CookRecoveryPerformer {
                 promoted
             }
             _ => {
-                let gates = inputs.apply(
-                    serde_json::from_value(recipe.gate_policy)
-                        .map_err(|error| Error::internal_json(error.to_string(), None))?,
-                );
+                let gates = inputs.recipe_gates(&recipe)?;
                 // A failing or unavailable regate is persisted as the latest gate run
                 // and returned here, so the report names the fresh gates (#18315).
                 super::cook_promotion::regate_candidate_gates(
@@ -980,6 +1029,10 @@ pub struct CookRecoveryReport {
     /// Operator replacements a regate step executes with (#17802).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub regate: Option<CookRegateInputs>,
+    /// Where a regate step's gates execute: the operator's `--placement`, or
+    /// the recorded gate placement (#19701).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gate_placement: Option<homeboy_control_plane_contract::ControlPlaneGatePlacement>,
     /// Continuation admission `--preflight` validated for a continuation step.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub admission: Option<Value>,
@@ -2001,6 +2054,7 @@ fn plan_recovery_step(
                     preflight,
                     overrides: None,
                     regate: None,
+                    gate_placement: None,
                     admission: None,
                     result: Some(ci),
                     failure: None,
@@ -2181,6 +2235,7 @@ fn plan_recovery_step(
                 preflight,
                 overrides: None,
                 regate: None,
+                gate_placement: None,
                 admission: None,
                 result: Some(serde_json::json!({
                     "continuation": owner,
@@ -2240,6 +2295,11 @@ fn plan_recovery_step(
             })?;
         store.correct_pre_provider_gates(&plan.cook_id, gates, preflight)?;
     }
+    let gate_placement = if plan.step == CookRecoveryStep::Regate {
+        regate_gate_placement(&plan.run_id, &regate_inputs)?
+    } else {
+        None
+    };
     let report = CookRecoveryReport {
         schema: COOK_RECOVERY_SCHEMA,
         cook_id: plan.cook_id,
@@ -2249,6 +2309,7 @@ fn plan_recovery_step(
         preflight,
         overrides: (!overrides.is_empty()).then(|| overrides.clone()),
         regate: (!regate_inputs.is_empty()).then(|| regate_inputs.clone()),
+        gate_placement,
         admission: None,
         result: None,
         failure: None,
@@ -2921,6 +2982,7 @@ mod tests {
             preflight: false,
             overrides: None,
             regate: None,
+            gate_placement: None,
             admission: None,
             result: None,
             failure: None,
@@ -3294,6 +3356,7 @@ mod tests {
             preflight: false,
             overrides: None,
             regate: None,
+            gate_placement: None,
             admission: None,
             result: None,
             failure: None,

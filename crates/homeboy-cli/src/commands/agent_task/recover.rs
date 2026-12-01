@@ -6,6 +6,7 @@
 //! outbox. Only its internal execution-step adapter runs those handlers; the
 //! public command returns admission, or optionally observes status/watch.
 
+use homeboy_control_plane_contract::ControlPlaneGatePlacement;
 use serde_json::Value;
 
 use homeboy::agents::agent_task_service::{
@@ -155,6 +156,7 @@ fn recover_action(args: RecoverArgs) -> CmdResult<Value> {
         publish: Some(recovery.publish),
         gate_timeout_seconds: recovery.regate_inputs.gate_timeout_seconds,
         gate_no_progress_timeout_seconds: recovery.regate_inputs.gate_no_progress_timeout_seconds,
+        gate_placement: recovery.regate_inputs.placement,
     };
 
     // A run with no lifecycle record (an unknown ID or a recipe-only Cook)
@@ -356,7 +358,51 @@ fn regate_inputs(args: &mut RecoverArgs) -> homeboy::core::Result<CookRegateInpu
         gates,
         gate_timeout_seconds,
         gate_no_progress_timeout_seconds,
+        placement: regate_placement(args.placement, &args.id, || {
+            homeboy::runner::lab_runner_readiness()
+        })?,
     })
+}
+
+/// The gate placement `--placement` selects for a regate (#19701): `local`
+/// runs the gates on this controller, `lab` on the ready Lab runner, and
+/// `auto` keeps the Cook's recorded gate placement.
+fn regate_placement(
+    placement: crate::cli_surface::Placement,
+    id: &str,
+    readiness: impl FnOnce() -> homeboy::core::Result<homeboy::runner::LabRunnerReadiness>,
+) -> homeboy::core::Result<Option<ControlPlaneGatePlacement>> {
+    use crate::cli_surface::Placement;
+    match placement {
+        Placement::Auto => Ok(None),
+        Placement::Local => Ok(Some(ControlPlaneGatePlacement::Local)),
+        Placement::Lab => {
+            let readiness = readiness()?;
+            match readiness.selected_runner_id {
+                Some(runner_id) => Ok(Some(ControlPlaneGatePlacement::Lab { runner_id })),
+                None => Err(homeboy::core::Error::validation_invalid_argument(
+                    "placement",
+                    format!(
+                        "regate --placement lab requires a ready Lab runner: {}: {}",
+                        readiness.state.as_str(),
+                        readiness.reasons.join(", ")
+                    ),
+                    Some(id.to_string()),
+                    Some(vec![format!(
+                        "homeboy --placement local agent-task recover {id} --regate"
+                    )]),
+                )),
+            }
+        }
+        Placement::LabOrLocal => Err(homeboy::core::Error::validation_invalid_argument(
+            "placement",
+            "a regate runs its gates in one place; use --placement local or --placement lab",
+            Some(id.to_string()),
+            Some(vec![format!(
+                "homeboy --placement local agent-task recover {id} --regate"
+            )]),
+        )),
+    }
 }
 
 /// The replace-gates inputs: an explicit authorization plus either corrected
@@ -728,5 +774,63 @@ mod tests {
         let recorded = request(&["--regate"]).unwrap().regate_inputs;
         assert!(recorded.is_empty(), "{recorded:?}");
         assert!(request(&["--gate-no-progress-timeout-seconds", "600"]).is_err());
+    }
+
+    /// #19701: the global `--placement` decides where a regate's gates run,
+    /// replacing the Cook's recorded Lab placement; `auto` keeps it.
+    #[test]
+    fn recover_regate_placement_selects_where_the_gates_run() {
+        use super::ControlPlaneGatePlacement;
+        use crate::cli_surface::Placement;
+        let request = |argv: &[&str]| {
+            let cli = Cli::try_parse_from(argv).unwrap();
+            let placement = cli.placement;
+            let Commands::AgentTask(task) = cli.command else {
+                panic!("agent-task")
+            };
+            let AgentTaskCommand::Recover(mut args) = task.command else {
+                panic!("recover")
+            };
+            // The projection `run_with_placement` performs.
+            args.placement = placement;
+            super::recovery_request(args).unwrap().regate_inputs
+        };
+        let local = request(&[
+            "homeboy",
+            "--placement",
+            "local",
+            "agent-task",
+            "recover",
+            "cook-1",
+            "--regate",
+        ]);
+        assert_eq!(local.placement, Some(ControlPlaneGatePlacement::Local));
+        let recorded = request(&["homeboy", "agent-task", "recover", "cook-1", "--regate"]);
+        assert_eq!(recorded.placement, None);
+
+        let readiness = |selected: Option<&str>| {
+            let selected = selected.map(str::to_string);
+            move || {
+                Ok(homeboy::runner::LabRunnerReadiness {
+                    state: if selected.is_some() {
+                        homeboy::runner::LabRunnerReadinessState::ConnectedReady
+                    } else {
+                        homeboy::runner::LabRunnerReadinessState::Absent
+                    },
+                    selected_runner_id: selected,
+                    available_runner_ids: Vec::new(),
+                    reasons: vec!["no runner".to_string()],
+                    remediation_commands: Vec::new(),
+                })
+            }
+        };
+        assert_eq!(
+            super::regate_placement(Placement::Lab, "cook-1", readiness(Some("lab-1"))).unwrap(),
+            Some(ControlPlaneGatePlacement::Lab {
+                runner_id: "lab-1".to_string()
+            })
+        );
+        assert!(super::regate_placement(Placement::Lab, "cook-1", readiness(None)).is_err());
+        assert!(super::regate_placement(Placement::LabOrLocal, "cook-1", readiness(None)).is_err());
     }
 }

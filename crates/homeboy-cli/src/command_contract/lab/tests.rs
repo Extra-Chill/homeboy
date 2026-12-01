@@ -77,6 +77,37 @@ fn cook_help_snapshot_is_task_first_and_full_help_retains_advanced_controls() {
     );
 }
 
+/// #19701: `recover --regate` places its gates by `--placement`, so recover
+/// help names it without advertising the Lab offload flags recover never uses.
+#[test]
+fn recover_help_lists_placement_but_not_lab_offload_flags() {
+    let mut recover = Cli::command_with_scoped_lab_args()
+        .find_subcommand("agent-task")
+        .expect("agent-task command")
+        .find_subcommand("recover")
+        .expect("recover command")
+        .clone();
+    let help = recover.render_long_help().to_string();
+    assert!(help.contains("--placement <PLACEMENT>"), "{help}");
+    assert!(help.contains("--placement local"), "{help}");
+    assert!(!help.contains("--runner <RUNNER_ID>"), "{help}");
+    assert!(!help.contains("--allow-dirty-lab-workspace"), "{help}");
+
+    let cli = Cli::command_with_scoped_lab_args()
+        .try_get_matches_from([
+            "homeboy",
+            "agent-task",
+            "recover",
+            "cook-1",
+            "--regate",
+            "--placement",
+            "local",
+        ])
+        .expect("recover accepts --placement after its subcommand");
+    let cli = Cli::from_arg_matches(&cli).expect("typed recover");
+    assert_eq!(cli.placement, crate::cli_surface::Placement::Local);
+}
+
 #[test]
 fn scoped_command_tree_has_valid_argument_relationships() {
     Cli::command_with_scoped_lab_args().debug_assert();
