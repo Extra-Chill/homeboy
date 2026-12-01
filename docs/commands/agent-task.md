@@ -876,7 +876,8 @@ relative verification-file paths are anchored at the operator's working director
 `--max-attempts` defaults to 3 for both commands.
 
 ```bash
-homeboy --placement lab agent-task fanout cook-batch \
+homeboy agent-task fanout cook-batch \
+  --placement lab \
   --repo homeboy \
   --verify 'homeboy review test homeboy' \
   --max-concurrency 2 --join 2 \
@@ -919,7 +920,10 @@ controller — it owns target resolution, the durable record, artifact ingestion
 promotion, gates, and finalization — while each provider attempt is dispatched
 to the selected Lab runner. `fanout cook-batch` passes the same placement to
 each child Cook. `--placement lab` and `--runner <runner-id>` select
-the runner for those attempts; neither offloads the coordinator itself. When no
+the runner for those attempts; neither offloads the coordinator itself, whether
+the flag precedes the subcommand (`homeboy --placement lab agent-task fanout
+cook-batch …`) or follows it (`homeboy agent-task fanout cook-batch --placement
+lab …`). When no
 Lab runner is ready, these commands report the runner readiness verdict and its
 remediation commands rather than claiming Lab placement is unsupported. Use
 `--placement lab-or-local` to authorize controller execution as a fallback.

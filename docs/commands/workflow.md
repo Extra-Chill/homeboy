@@ -278,7 +278,7 @@ A daily cadence at 07:00 UTC. The `ci` step reads the latest `main` run; the `fi
 
 ### Example C: fan-out batch with a join gate
 
-This is the shape `homeboy --placement lab agent-task fanout cook-batch --repo homeboy-cook-scratch --verify 'test -f DONE' --max-concurrency 2 --join 2 ISSUE...` compiles to (abridged to two issues). `prepare` resolves the base once and transfers its commit to the Lab runner once; `cook` runs one Cook per child, two at a time, and succeeds when at least two children do.
+This is the shape `homeboy agent-task fanout cook-batch --placement lab --repo homeboy-cook-scratch --verify 'test -f DONE' --max-concurrency 2 --join 2 ISSUE...` compiles to (abridged to two issues). `prepare` resolves the base once and transfers its commit to the Lab runner once; `cook` runs one Cook per child, two at a time, and succeeds when at least two children do.
 
 ```json
 {
