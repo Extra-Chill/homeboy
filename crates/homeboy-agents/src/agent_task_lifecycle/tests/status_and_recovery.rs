@@ -995,8 +995,8 @@ fn detached_lab_handoff_persists_inspectable_running_record() {
             assert_eq!(record.run_id, run_id);
             assert_eq!(loaded.state(), RunExecutionState::Running);
             assert_eq!(loaded.tasks[0].state(), ControlPlaneState::Running);
-            assert_eq!(loaded.metadata["runner_id"], "homeboy-lab");
-            assert_eq!(loaded.metadata["runner_job_id"], "job-123");
+            assert_eq!(loaded.runner_id(), Some("homeboy-lab"));
+            assert_eq!(loaded.runner_job_id(), Some("job-123"));
             assert!(!loaded.is_stale_running());
             assert_eq!(log.events.len(), 1);
             assert!(artifacts.evidence_refs.is_empty());
@@ -2148,7 +2148,6 @@ fn record_health_reports_unsupported_and_malformed_records_as_malformed() {
         let validation_error = rewrite_record_for_test("malformed-typed-pending", |record| {
             record.lab_handoff = Some(AgentTaskLabHandoff {
                 state: AgentTaskLabHandoffState::Pending,
-                authority: AgentTaskLabHandoffAuthority::Controller,
                 runner_id: "homeboy-lab".to_string(),
                 submission_key: None,
                 payload_fingerprint: None,
@@ -2157,10 +2156,6 @@ fn record_health_reports_unsupported_and_malformed_records_as_malformed() {
                 acceptance_deadline_at: None,
                 accepted_at: None,
                 expired_at: None,
-                workspace_identity: None,
-                workspace_lifecycle_revision: 0,
-                workspace_owner_lease: None,
-                workspace_claim: None,
             });
         })
         .expect_err("validated test rewrite rejects malformed typed handoff");
@@ -2173,7 +2168,6 @@ fn record_health_reports_unsupported_and_malformed_records_as_malformed() {
         inject_raw_record_metadata_for_corruption_test("malformed-typed-pending", |metadata| {
             metadata["agent_task_run"]["lab_handoff"] = json!({
                 "state": "pending",
-                "authority": "controller",
                 "runner_id": "homeboy-lab",
                 "submitted_at": "invalid"
             });

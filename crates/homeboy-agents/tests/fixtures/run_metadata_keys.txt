@@ -307,7 +307,6 @@ decisional runner_exec_phase
 decisional runner_execution_context
 decisional runner_execution_record
 decisional runner_execution_runtime
-decisional runner_handoff
 decisional runner_id
 decisional runner_job_id
 decisional runner_job_last_seen_at

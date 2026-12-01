@@ -1077,7 +1077,10 @@ fn preserve_terminal_runner_identity(
     event: &crate::agent_task_lifecycle::agent_task_lifecycle_event::AgentTaskRunPlanLifecycleEvent,
 ) -> Result<()> {
     let identity = &event.identity;
-    if identity.runner_id.trim().is_empty()
+    // An accepted Lab handoff owns the identity of a handed-off run; metadata
+    // records it only for runs without one.
+    if CookRunState::accepted_lab_handoff(record)
+        || identity.runner_id.trim().is_empty()
         || identity.runner_job_id.trim().is_empty()
         || identity.run_id.as_deref() != Some(record.run_id.as_str())
         || identity.persisted_run_id.as_deref() != Some(record.run_id.as_str())

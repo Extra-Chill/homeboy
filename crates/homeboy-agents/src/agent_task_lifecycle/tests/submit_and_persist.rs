@@ -2690,7 +2690,7 @@ fn accepted_lab_job_keeps_one_identity_through_reads_and_cancellation() {
         let artifacts = artifacts_in_store(&lifecycle_store, run_id)
             .expect("controller identity resolves artifacts");
         assert_eq!(status.run_id, run_id);
-        assert_eq!(status.metadata["runner_job_id"], job_id);
+        assert_eq!(status.runner_job_id(), Some(job_id));
         assert!(!logs.events.is_empty());
         assert!(artifacts.artifacts.is_empty());
 
@@ -2972,8 +2972,8 @@ fn disconnected_proxy_projects_terminal_child_aggregate_once_reachable() {
     .record;
     assert!(is_accepted_runner_handoff(&record));
     assert_eq!(
-        record.metadata["runner_job_id"],
-        "00000000-0000-0000-0000-000000000123"
+        record.runner_job_id(),
+        Some("00000000-0000-0000-0000-000000000123")
     );
     assert!(record.metadata.get("pre_execution_failure").is_none());
     let mut running_snapshot = terminal_child_snapshot(&succeeded_aggregate(&test_plan()));
@@ -3408,10 +3408,10 @@ fn recovery_preserves_terminal_runner_identity_before_projecting_runner_artifact
     reconcile_runner_job_snapshot_in_store(&lifecycle_store, &mut record, &snapshot)
         .expect("terminal recovery");
 
-    assert_eq!(record.metadata["runner_id"], "runner/a:lab");
+    assert_eq!(record.runner_id(), Some("runner/a:lab"));
     assert_eq!(
-        record.metadata["runner_job_id"],
-        "00000000-0000-0000-0000-000000000123"
+        record.runner_job_id(),
+        Some("00000000-0000-0000-0000-000000000123")
     );
     assert_eq!(
         record.metadata["artifact_projection"]["status"], "complete",

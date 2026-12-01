@@ -609,9 +609,13 @@ pub(super) fn runner_exec_source_claim_error(
     ))
 }
 
+/// The daemon job bound to a runner-exec source: the run's own binding, the
+/// accepted Lab handoff of an agent-task run, or an agent-task runner exec's
+/// metadata binding.
 fn runner_exec_source_job_id(metadata: &serde_json::Value) -> Option<&str> {
     metadata["runner_job_id"]
         .as_str()
+        .or_else(|| metadata["agent_task_run"]["lab_handoff"]["runner_job_id"].as_str())
         .or_else(|| metadata["agent_task_run"]["metadata"]["runner_job_id"].as_str())
 }
 

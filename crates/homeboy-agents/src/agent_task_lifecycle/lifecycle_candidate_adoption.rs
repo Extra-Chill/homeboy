@@ -559,12 +559,6 @@ pub fn candidate_adoption_recovery_outcome(
 
 fn no_runner_job_recorded(record: &AgentTaskRunRecord) -> bool {
     record.runner_job_id().is_none()
-        && record
-            .lab_handoff
-            .as_ref()
-            .is_none_or(|handoff| handoff.runner_job_id.is_none())
-        && record.metadata["runner_job_id"].is_null()
-        && record.metadata["job_id"].is_null()
 }
 
 /// Schema tag stamped on the pre-provider candidate-adoption recovery marker

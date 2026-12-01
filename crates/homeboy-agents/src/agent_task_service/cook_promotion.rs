@@ -653,11 +653,6 @@ fn admitted_repository_integrity_evidence(
         .or_else(|| {
             record
                 .metadata
-                .pointer("/runner_handoff/source_snapshot/repository_integrity_evidence")
-        })
-        .or_else(|| {
-            record
-                .metadata
                 .pointer("/source_snapshot/repository_integrity_evidence")
         });
     evidence

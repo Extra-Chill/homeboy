@@ -108,9 +108,8 @@ mod tests {
 
     use super::*;
     use crate::agent_task_lifecycle::{
-        AgentTaskLabHandoff, AgentTaskLabHandoffAuthority, AgentTaskLabHandoffState,
-        AgentTaskLifecycleStore, AgentTaskRunRecord, RunnerContinuationProvider,
-        RunnerContinuationTestGuard,
+        AgentTaskLabHandoff, AgentTaskLabHandoffState, AgentTaskLifecycleStore, AgentTaskRunRecord,
+        RunnerContinuationProvider, RunnerContinuationTestGuard,
     };
     use crate::agent_task_scheduler::{AgentTaskAggregate, AgentTaskAggregateTotals};
     use homeboy_lifecycle_contract::RunExecutionState;
@@ -161,7 +160,6 @@ mod tests {
                     RunLifecycleRecord::with_execution_state(RunExecutionState::Running);
                 record.lab_handoff = Some(AgentTaskLabHandoff {
                     state: AgentTaskLabHandoffState::Accepted,
-                    authority: AgentTaskLabHandoffAuthority::RunnerDaemon,
                     runner_id: "homeboy-lab".to_string(),
                     submission_key: None,
                     payload_fingerprint: None,
@@ -170,10 +168,6 @@ mod tests {
                     acceptance_deadline_at: None,
                     accepted_at: Some("2026-09-12T00:00:01Z".to_string()),
                     expired_at: None,
-                    workspace_identity: None,
-                    workspace_lifecycle_revision: 0,
-                    workspace_owner_lease: None,
-                    workspace_claim: None,
                 });
                 record.metadata = json!({});
                 record.set_state_for_test(RunExecutionState::Running);

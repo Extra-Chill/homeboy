@@ -518,10 +518,12 @@ impl AgentTaskCandidateAdoptionAttempt {
 
 /// Durable authority for a controller-to-Lab runner handoff. This lives on the
 /// controller record because it remains authoritative across transport loss.
+/// `state` alone decides who owns the run: the controller while the handoff is
+/// pending or expired, the runner daemon once it is accepted. An accepted
+/// handoff is the one owner of the run's runner and runner-job identity.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentTaskLabHandoff {
     pub(crate) state: AgentTaskLabHandoffState,
-    pub authority: AgentTaskLabHandoffAuthority,
     pub runner_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submission_key: Option<String>,
@@ -537,14 +539,6 @@ pub struct AgentTaskLabHandoff {
     pub accepted_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expired_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_identity: Option<WorkspaceIdentity>,
-    #[serde(default)]
-    pub workspace_lifecycle_revision: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_owner_lease: Option<WorkspaceOwnerLease>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_claim: Option<WorkspaceClaim>,
 }
 
 /// An immutable runner repair emitted by Lab admission before provider work.
@@ -596,13 +590,6 @@ pub(crate) enum AgentTaskLabHandoffState {
     Pending,
     Accepted,
     Expired,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentTaskLabHandoffAuthority {
-    Controller,
-    RunnerDaemon,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1156,15 +1143,15 @@ impl AgentTaskRunRecord {
             .and_then(|pid| u32::try_from(pid).ok())
     }
 
+    /// The runner job that owns this run. An accepted Lab handoff is the one
+    /// owner of a handed-off run's job identity; every other run (local runner
+    /// exec, an unaccepted Lab proxy) records it in metadata.
     pub fn runner_job_id(&self) -> Option<&str> {
         if CookRunState::accepted_lab_handoff(self) {
-            if let Some(job_id) = self
+            return self
                 .lab_handoff
                 .as_ref()
-                .and_then(|handoff| handoff.runner_job_id.as_deref())
-            {
-                return Some(job_id);
-            }
+                .and_then(|handoff| handoff.runner_job_id.as_deref());
         }
         self.metadata
             .get("runner_job_id")
@@ -1187,11 +1174,15 @@ impl AgentTaskRunRecord {
         self.runner_job_id().is_some() || self.lab_staging_controller_job_id().is_some()
     }
 
+    /// The runner that owns this run: the valid Lab handoff's runner when the
+    /// run has one, otherwise the runner recorded in metadata.
     pub fn runner_id(&self) -> Option<&str> {
-        if let Some(handoff) = self.lab_handoff.as_ref() {
-            if handoff.is_valid() {
-                return Some(handoff.runner_id.as_str());
-            }
+        if let Some(handoff) = self
+            .lab_handoff
+            .as_ref()
+            .filter(|handoff| handoff.is_valid())
+        {
+            return Some(handoff.runner_id.as_str());
         }
         self.metadata
             .get("runner_id")
@@ -1378,7 +1369,6 @@ impl AgentTaskLabHandoff {
     ) -> Self {
         Self {
             state: AgentTaskLabHandoffState::Pending,
-            authority: AgentTaskLabHandoffAuthority::Controller,
             runner_id: runner_id.to_string(),
             submission_key: None,
             payload_fingerprint: None,
@@ -1387,17 +1377,12 @@ impl AgentTaskLabHandoff {
             acceptance_deadline_at: Some(acceptance_deadline_at),
             accepted_at: None,
             expired_at: None,
-            workspace_identity: None,
-            workspace_lifecycle_revision: 0,
-            workspace_owner_lease: None,
-            workspace_claim: None,
         }
     }
 
     pub(crate) fn accepted(&self, runner_job_id: &str, accepted_at: String) -> Self {
         Self {
             state: AgentTaskLabHandoffState::Accepted,
-            authority: AgentTaskLabHandoffAuthority::RunnerDaemon,
             runner_id: self.runner_id.clone(),
             submission_key: self.submission_key.clone(),
             payload_fingerprint: self.payload_fingerprint.clone(),
@@ -1406,17 +1391,12 @@ impl AgentTaskLabHandoff {
             acceptance_deadline_at: self.acceptance_deadline_at.clone(),
             accepted_at: Some(accepted_at),
             expired_at: None,
-            workspace_identity: self.workspace_identity.clone(),
-            workspace_lifecycle_revision: self.workspace_lifecycle_revision,
-            workspace_owner_lease: self.workspace_owner_lease.clone(),
-            workspace_claim: self.workspace_claim.clone(),
         }
     }
 
     pub(crate) fn expired(&self, expired_at: String) -> Self {
         Self {
             state: AgentTaskLabHandoffState::Expired,
-            authority: AgentTaskLabHandoffAuthority::Controller,
             runner_id: self.runner_id.clone(),
             submission_key: self.submission_key.clone(),
             payload_fingerprint: self.payload_fingerprint.clone(),
@@ -1425,10 +1405,6 @@ impl AgentTaskLabHandoff {
             acceptance_deadline_at: self.acceptance_deadline_at.clone(),
             accepted_at: None,
             expired_at: Some(expired_at),
-            workspace_identity: self.workspace_identity.clone(),
-            workspace_lifecycle_revision: self.workspace_lifecycle_revision,
-            workspace_owner_lease: self.workspace_owner_lease.clone(),
-            workspace_claim: self.workspace_claim.clone(),
         }
     }
 
@@ -1454,33 +1430,30 @@ impl AgentTaskLabHandoff {
         }
         match self.state {
             AgentTaskLabHandoffState::Pending
-                if self.authority != AgentTaskLabHandoffAuthority::Controller
-                    || self.runner_job_id.is_some()
+                if self.runner_job_id.is_some()
                     || self.submitted_at.is_none()
                     || self.acceptance_deadline_at.is_none()
                     || self.accepted_at.is_some()
                     || self.expired_at.is_some() =>
             {
-                Some("pending Lab handoff has invalid authority or timestamps")
+                Some("pending Lab handoff has invalid job identity or timestamps")
             }
             AgentTaskLabHandoffState::Accepted
-                if self.authority != AgentTaskLabHandoffAuthority::RunnerDaemon
-                    || self
-                        .runner_job_id
-                        .as_deref()
-                        .is_none_or(|job_id| job_id.trim().is_empty())
+                if self
+                    .runner_job_id
+                    .as_deref()
+                    .is_none_or(|job_id| job_id.trim().is_empty())
                     || self.accepted_at.is_none()
                     || self.expired_at.is_some() =>
             {
-                Some("accepted Lab handoff has invalid authority, job identity, or timestamp")
+                Some("accepted Lab handoff has invalid job identity or timestamp")
             }
             AgentTaskLabHandoffState::Expired
-                if self.authority != AgentTaskLabHandoffAuthority::Controller
-                    || self.runner_job_id.is_some()
+                if self.runner_job_id.is_some()
                     || self.expired_at.is_none()
                     || self.accepted_at.is_some() =>
             {
-                Some("expired Lab handoff has invalid authority, job identity, or timestamp")
+                Some("expired Lab handoff has invalid job identity or timestamp")
             }
             _ => None,
         }
@@ -1814,27 +1787,84 @@ mod tests {
 
     #[test]
     fn untyped_acceptance_is_not_runner_ownership() {
-        let metadata = json!({
+        let accepted = record_with_metadata(json!({
             "runner_id": "homeboy-lab",
-            "runner_job_id": "job-1",
             "handoff_acceptance": {
                 "state": "accepted",
                 "accepted_at": "2026-01-01T00:01:00+00:00",
                 "runner_job_id": "job-1"
-            },
-            "runner_handoff": {
-                "authority": "runner_daemon",
-                "identity": { "runner_id": "homeboy-lab", "runner_job_id": "job-1" }
             }
-        });
-        let accepted = record_with_metadata(metadata.clone());
+        }));
         assert!(!CookRunState::accepted_lab_handoff(&accepted));
         assert!(accepted.lab_handoff_validation_error().is_some());
+        assert_eq!(accepted.runner_job_id(), None);
+    }
 
-        let mut inconsistent = record_with_metadata(metadata);
-        inconsistent.metadata["runner_handoff"]["identity"]["runner_job_id"] = json!("other-job");
-        assert!(inconsistent.lab_handoff.is_none());
-        assert!(!CookRunState::accepted_lab_handoff(&inconsistent));
+    /// The handoff state is the authority: an accepted handoff owns the run's
+    /// runner and job identity, and metadata answers only for runs that have
+    /// no accepted handoff.
+    #[test]
+    fn handoff_state_decides_runner_identity_owner() {
+        let pending = AgentTaskLabHandoff::pending(
+            "handoff-runner",
+            "2026-01-01T00:00:00+00:00".to_string(),
+            "2026-01-01T00:02:00+00:00".to_string(),
+        );
+        let accepted = pending.accepted("handoff-job", "2026-01-01T00:01:00+00:00".to_string());
+        let expired = pending.expired("2026-01-01T00:03:00+00:00".to_string());
+        let metadata = json!({ "runner_id": "metadata-runner", "runner_job_id": "metadata-job" });
+        for (handoff, metadata, runner_id, runner_job_id, accepted_by_runner) in [
+            (
+                None,
+                metadata.clone(),
+                Some("metadata-runner"),
+                Some("metadata-job"),
+                false,
+            ),
+            (None, Value::Null, None, None, false),
+            (
+                Some(pending),
+                Value::Null,
+                Some("handoff-runner"),
+                None,
+                false,
+            ),
+            (
+                Some(accepted.clone()),
+                Value::Null,
+                Some("handoff-runner"),
+                Some("handoff-job"),
+                true,
+            ),
+            (
+                Some(accepted),
+                metadata.clone(),
+                Some("handoff-runner"),
+                Some("handoff-job"),
+                true,
+            ),
+            (
+                Some(expired),
+                Value::Null,
+                Some("handoff-runner"),
+                None,
+                false,
+            ),
+        ] {
+            let mut record = record_with_metadata(metadata);
+            record.lab_handoff = handoff;
+            assert_eq!(record.runner_id(), runner_id, "{record:?}");
+            assert_eq!(record.runner_job_id(), runner_job_id, "{record:?}");
+            assert_eq!(
+                CookRunState::accepted_lab_handoff(&record),
+                accepted_by_runner,
+                "{record:?}"
+            );
+            assert!(
+                record.lab_handoff_validation_error().is_none(),
+                "{record:?}"
+            );
+        }
     }
 
     #[test]
@@ -1852,7 +1882,10 @@ mod tests {
                 ..pending.clone()
             },
             AgentTaskLabHandoff {
-                authority: AgentTaskLabHandoffAuthority::RunnerDaemon,
+                runner_job_id: Some("job-1".to_string()),
+                ..pending.clone()
+            },
+            AgentTaskLabHandoff {
                 submitted_at: Some("invalid".to_string()),
                 ..pending
             },
@@ -1865,7 +1898,7 @@ mod tests {
                 ..accepted
             },
             AgentTaskLabHandoff {
-                authority: AgentTaskLabHandoffAuthority::RunnerDaemon,
+                runner_job_id: Some("job-1".to_string()),
                 ..expired.clone()
             },
             AgentTaskLabHandoff {

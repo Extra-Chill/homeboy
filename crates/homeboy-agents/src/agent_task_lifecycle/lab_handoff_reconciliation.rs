@@ -20,7 +20,6 @@ pub(crate) fn has_expired_pending_runner_submission_intent(
         && record.lab_handoff.as_ref().is_some_and(|handoff| {
             handoff.is_valid()
                 && handoff.state == AgentTaskLabHandoffState::Pending
-                && handoff.authority == AgentTaskLabHandoffAuthority::Controller
                 && handoff
                     .acceptance_deadline_at
                     .as_deref()

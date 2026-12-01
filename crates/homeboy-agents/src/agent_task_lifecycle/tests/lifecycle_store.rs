@@ -3,8 +3,7 @@ use std::sync::{Arc, Barrier};
 
 use super::{succeeded_aggregate, test_plan};
 use crate::agent_task_lifecycle::{
-    AgentTaskLabHandoff, AgentTaskLabHandoffAuthority, AgentTaskLabHandoffState,
-    AgentTaskLifecycleStore, AgentTaskRunRecord,
+    AgentTaskLabHandoff, AgentTaskLabHandoffState, AgentTaskLifecycleStore, AgentTaskRunRecord,
 };
 use homeboy_core::run_lifecycle_record::RunLifecycleRecord;
 use serde_json::json;
@@ -419,7 +418,6 @@ fn terminal_record_publishes_workspace_authority() {
     terminal.lifecycle = RunLifecycleRecord::with_execution_state(RunExecutionState::Succeeded);
     terminal.lab_handoff = Some(AgentTaskLabHandoff {
         state: AgentTaskLabHandoffState::Accepted,
-        authority: AgentTaskLabHandoffAuthority::RunnerDaemon,
         runner_id: "runner-a".to_string(),
         submission_key: None,
         payload_fingerprint: None,
@@ -428,10 +426,6 @@ fn terminal_record_publishes_workspace_authority() {
         acceptance_deadline_at: None,
         accepted_at: Some("2026-08-13T00:00:01Z".to_string()),
         expired_at: None,
-        workspace_identity: None,
-        workspace_lifecycle_revision: 0,
-        workspace_owner_lease: None,
-        workspace_claim: None,
     });
     terminal.metadata["remote_workspace"] = json!("/runner/workspace");
 

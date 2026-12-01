@@ -129,7 +129,7 @@ pub fn recover_transport_proxy_in_store(
 /// the file that owns them.
 pub fn recover_terminal_transport_proxy_evidence(run_id: &str) -> Result<bool> {
     let mut record = store::read_record(&sanitize_run_id(run_id))?;
-    if !record.state().is_terminal() || !is_authenticated_transport_recovery_record(&record) {
+    if !record.state().is_terminal() || !CookRunState::accepted_lab_handoff(&record) {
         return Ok(false);
     }
     let (Some(runner_id), Some(runner_job_id)) = (
@@ -173,7 +173,7 @@ pub fn disconnected_runner_recovery_available(record: &AgentTaskRunRecord) -> bo
         && !record.runner_id().is_some_and(|runner_id| {
             super::runner_authority(runner_id) == super::RunnerAuthority::Removed
         })
-        && is_authenticated_transport_recovery_record(record)
+        && CookRunState::accepted_lab_handoff(record)
 }
 
 /// Observe the exact accepted job to completion. This path never submits work
@@ -227,15 +227,6 @@ pub fn recover_disconnected_runner_in_store(
             return Ok(true);
         }
     }
-}
-
-fn is_authenticated_transport_recovery_record(record: &AgentTaskRunRecord) -> bool {
-    record.lab_handoff.as_ref().is_some_and(|handoff| {
-        CookRunState::accepted_lab_handoff(record)
-            && handoff.authority == AgentTaskLabHandoffAuthority::RunnerDaemon
-            && record.runner_id() == Some(handoff.runner_id.as_str())
-            && record.runner_job_id() == handoff.runner_job_id.as_deref()
-    })
 }
 
 /// Resume an unbound proxy where the controller never learned the runner job
@@ -365,10 +356,7 @@ pub(crate) fn bind_pending_lab_handoff_snapshot_in_store(
     let runner_id = record
         .lab_handoff
         .as_ref()
-        .filter(|handoff| {
-            !CookRunState::accepted_lab_handoff(record)
-                && handoff.authority == AgentTaskLabHandoffAuthority::Controller
-        })
+        .filter(|_| !CookRunState::accepted_lab_handoff(record))
         .map(|handoff| handoff.runner_id.clone())
         .or_else(|| record.runner_id().map(str::to_string))
         // A proxy interrupted *before* Lab acceptance has neither an accepted

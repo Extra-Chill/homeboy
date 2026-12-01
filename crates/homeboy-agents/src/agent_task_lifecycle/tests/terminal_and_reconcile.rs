@@ -367,10 +367,10 @@ fn detached_handoff_persists_redacted_submission_intent_before_broker_ack() {
             accepted.metadata["runner_submission_intent"]["state"],
             "accepted"
         );
-        assert_eq!(
-            accepted.metadata["runner_submission_intent"]["runner_job_id"],
-            "job-replayed"
-        );
+        assert!(accepted.metadata["runner_submission_intent"]
+            .get("runner_job_id")
+            .is_none());
+        assert_eq!(accepted.runner_job_id(), Some("job-replayed"));
     });
 }
 
@@ -1262,10 +1262,7 @@ fn foreground_terminal_daemon_projection_finishes_success_and_failure_runs_once(
             projected.metadata["runner_execution_record"]["status"],
             expected_execution_status
         );
-        assert!(
-            projected.state().is_terminal()
-                && projected.metadata["runner_handoff"].get("state").is_none()
-        );
+        assert!(projected.state().is_terminal());
         assert_eq!(
             projected.metadata["runner_result_synchronization"]["state"],
             "projected"
@@ -1472,9 +1469,7 @@ fn verified_pre_provider_runner_cancellation_terminalizes_and_replays_idempotent
         record.metadata["runner_result_synchronization"]["state"],
         "projected"
     );
-    assert!(
-        record.state().is_terminal() && record.metadata["runner_handoff"].get("state").is_none()
-    );
+    assert!(record.state().is_terminal());
     assert_eq!(record.metadata["runner_job_events"], json!(snapshot.events));
     assert_eq!(
         record.metadata["cancellation_provenance"]["cause"],
