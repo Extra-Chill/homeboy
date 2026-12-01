@@ -3293,7 +3293,7 @@ fn consume_claimed_with_dispatcher_policy(
                 false,
             ));
         }
-        let transport = cook_attempt_transport(&recipe, &run_id, false, dispatcher)
+        let transport = cook_attempt_transport(&recipe, &run_id, None, dispatcher)
             .map_err(|error| (error, false))?;
         cook_attempt_request(&recipe, &run_id, &transport).map_err(|error| {
             let retry = error.retryable == Some(true);
@@ -4861,7 +4861,7 @@ mod tests {
         // The pass advances through the one loader, which rebinds the
         // recorded dispatcher and every grouped request field.
         let recipe = store.load_recipe("lab-cook").unwrap();
-        let transport = cook_attempt_transport(&recipe, "lab-run", false, &resolve).unwrap();
+        let transport = cook_attempt_transport(&recipe, "lab-run", None, &resolve).unwrap();
         let request = cook_attempt_request(&recipe, "lab-run", &transport).unwrap();
         assert_eq!(
             request
@@ -4958,7 +4958,7 @@ mod tests {
         let (cook_id, run_id) =
             observed.expect("terminal continuation reached normal cook boundary");
         let recipe_on_disk = store.load_recipe(&cook_id).unwrap();
-        let transport = cook_attempt_transport(&recipe_on_disk, &run_id, false, &|_| Ok(None))
+        let transport = cook_attempt_transport(&recipe_on_disk, &run_id, None, &|_| Ok(None))
             .expect("recorded local transport");
         let options = cook_attempt_request(&recipe_on_disk, &run_id, &transport).unwrap();
         assert_eq!(options.retry_policy.max_attempts, 3);
@@ -5765,16 +5765,15 @@ mod tests {
                     candidate: None,
                     base: None,
                 };
-                record.metadata["execution_placement_decision"] = serde_json::to_value(
+                record.adopt_execution_placement(
                     homeboy_lab_contract::ExecutionPlacementDecision::controller_local(
                         "fixture",
                         "v1",
                         identity,
                         homeboy_lab_contract::Placement::Local,
                     ),
+                    crate::agent_task_lifecycle::ExecutionPlacementSource::Route,
                 )
-                .unwrap();
-                true
             })
             .unwrap();
         let mut aggregate = succeeded_aggregate(&plan);

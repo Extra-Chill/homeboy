@@ -300,7 +300,10 @@ pub(crate) fn prepare_execution_intent(
             .as_ref()
             .and_then(crate::agent_task_lifecycle::UnmaterializedAdmission::runner_ref)
             .or_else(|| {
-                record.metadata["execution_placement_decision"]["runner"]["runner_id"].as_str()
+                record
+                    .execution_placement_decision()
+                    .and_then(|decision| decision.runner.as_ref())
+                    .map(|runner| runner.runner_id.as_str())
             })
             .filter(|runner| *runner != "local")
             .map(str::to_string)

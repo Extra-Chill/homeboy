@@ -224,13 +224,19 @@ pub(super) fn transport_admission_reset_available(
     record: Option<&agent_task_lifecycle::AgentTaskRunRecord>,
 ) -> bool {
     record.is_some_and(|record| {
+        let Some(decision_id) = record
+            .execution_placement_decision()
+            .map(|decision| decision.decision_id.as_str())
+        else {
+            return false;
+        };
         record.metadata["transport_admission_reset"]["kind"] == "placement_transition"
             && record.metadata["transport_admission_reset"]["replacement_decision_id"]
-                == record.metadata["execution_placement_decision"]["decision_id"]
+                == decision_id
             && record.metadata["execution_placement_transition"]["kind"]
                 == "explicit_local_continuation"
             && record.metadata["execution_placement_transition"]["replacement_decision_id"]
-                == record.metadata["execution_placement_decision"]["decision_id"]
+                == decision_id
     })
 }
 

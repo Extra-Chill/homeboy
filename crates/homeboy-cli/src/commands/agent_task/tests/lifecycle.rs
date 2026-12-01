@@ -3394,16 +3394,15 @@ fn persist_candidateless_cook(cook_id: &str, run_id: &str, runtime_generation: O
                 candidate: None,
                 base: None,
             };
-            record.metadata["execution_placement_decision"] = serde_json::to_value(
+            record.adopt_execution_placement(
                 homeboy_lab_contract::ExecutionPlacementDecision::controller_local(
                     "fixture",
                     "v1",
                     identity,
                     homeboy_lab_contract::Placement::Local,
                 ),
+                homeboy::agents::agent_task_lifecycle::ExecutionPlacementSource::Route,
             )
-            .unwrap();
-            true
         })
         .expect("persist local continuation placement");
     if let Some(runtime_generation) = runtime_generation {
@@ -3468,7 +3467,7 @@ fn recover_preflight_admits_a_candidate_recorded_by_an_older_homeboy_build() {
         let transport = homeboy::agents::agent_task_service::cook_attempt_transport(
             &recipe,
             run_id,
-            false,
+            None,
             &|_| Ok(None),
         )
         .expect("recorded local transport");

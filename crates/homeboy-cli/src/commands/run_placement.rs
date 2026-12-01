@@ -36,7 +36,7 @@ fn location(run: &Value) -> Value {
                 .and_then(Value::as_str)
         })
         .or_else(|| {
-            run.pointer("/metadata/execution_placement_decision/runner/runner_id")
+            run.pointer("/execution_placement_decision/runner/runner_id")
                 .and_then(Value::as_str)
         });
     if selected == Some("controller") {
@@ -46,7 +46,7 @@ fn location(run: &Value) -> Value {
         return json!({"kind": "lab", "runner_id": runner});
     }
     if run
-        .pointer("/metadata/execution_placement_decision/selected")
+        .pointer("/execution_placement_decision/selected")
         .and_then(Value::as_str)
         == Some("local")
         || run

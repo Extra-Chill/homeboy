@@ -285,11 +285,10 @@ fn capability_fallback_with_opt_in_runs_locally_and_persists_the_outcome() {
                 authority: None,
             },
         );
-        let mut durable_plan = homeboy_agents::agent_task_scheduler::AgentTaskPlan::new(
+        let durable_plan = homeboy_agents::agent_task_scheduler::AgentTaskPlan::new(
             "capability-fallback",
             Vec::new(),
         );
-        durable_plan.metadata = serde_json::json!({ "execution_placement_decision": decision });
         homeboy_agents::agent_task_lifecycle::submit_plan(&durable_plan, Some("fallback-run"))
             .expect("persist durable run");
         let mut request = LabOffloadRequest::for_test(&[]);
@@ -395,9 +394,8 @@ fn timed_fallback_preserves_agent_task_target_for_the_verified_local_outcome() {
                 authority: None,
             },
         );
-        let mut durable_plan =
+        let durable_plan =
             homeboy_agents::agent_task_scheduler::AgentTaskPlan::new("timed-fallback", Vec::new());
-        durable_plan.metadata = serde_json::json!({ "execution_placement_decision": decision });
         homeboy_agents::agent_task_lifecycle::submit_plan(&durable_plan, Some("timed-fallback"))
             .expect("persist durable run");
         let args = vec!["homeboy".to_string(), "status".to_string()];

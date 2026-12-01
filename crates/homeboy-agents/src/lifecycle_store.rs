@@ -1141,6 +1141,27 @@ impl AgentTaskLifecycleStore {
         .map(|_| ())
     }
 
+    /// Offer `decision` to the run's placement owner,
+    /// [`AgentTaskRunRecord::adopt_execution_placement`], and persist it when
+    /// adopted. Returns whether the record changed.
+    pub fn adopt_execution_placement(
+        &self,
+        run_id: &str,
+        decision: &homeboy_lab_contract::ExecutionPlacementDecision,
+        source: super::ExecutionPlacementSource,
+    ) -> Result<bool> {
+        let run_id = sanitize_run_id(run_id);
+        Ok(self
+            .mutate_record(&run_id, |record| {
+                let adopted = record.adopt_execution_placement(decision.clone(), source);
+                if adopted {
+                    record.updated_at = Some(super::now_timestamp());
+                }
+                adopted
+            })?
+            .is_some())
+    }
+
     /// Persist the Cook's Lab preacceptance receipt for one attempt.
     pub(crate) fn record_lab_preacceptance(
         &self,

@@ -104,6 +104,20 @@ pub struct LabPreacceptanceFallback {
     pub provider_executions_consumed: u64,
 }
 
+/// Who offers a placement decision to [`AgentTaskRunRecord::adopt_execution_placement`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionPlacementSource {
+    /// The controller-local decision of an unrouted submission (#11600).
+    Submission,
+    /// The Cook mission's recorded Lab dispatch, inherited by an attempt.
+    CookMission,
+    /// The route that dispatches this execution.
+    Route,
+    /// The one-shot explicit local continuation (#11897). Its transition
+    /// validates the replacement before offering it.
+    LocalContinuation,
+}
+
 /// Durable receipt of the Cook's Lab preacceptance probe for one attempt.
 /// Written only by [`AgentTaskLifecycleStore::record_lab_preacceptance`].
 ///
@@ -285,6 +299,12 @@ pub struct AgentTaskRunRecord {
     /// records copied through deep Cook call stacks stay small.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cook_continuation: Option<Box<CookContinuation>>,
+    /// The run's canonical execution placement decision. The record is its
+    /// only owner; it changes only through
+    /// [`AgentTaskRunRecord::adopt_execution_placement`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) execution_placement_decision:
+        Option<homeboy_lab_contract::ExecutionPlacementDecision>,
     /// Cook-owned Lab preacceptance receipt; changes only through
     /// [`AgentTaskRunRecord::lab_preacceptance_mut`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -742,6 +762,7 @@ impl AgentTaskRunRecord {
             execution_custody: None,
             detached_handoff: None,
             cook_continuation: None,
+            execution_placement_decision: None,
             lab_preacceptance: None,
             candidate_adoption: None,
             landing_events: Vec::new(),
@@ -1098,6 +1119,64 @@ impl AgentTaskRunRecord {
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_cook_continuation_for_test(&mut self, continuation: Option<CookContinuation>) {
         self.set_cook_continuation(continuation);
+    }
+
+    pub fn execution_placement_decision(
+        &self,
+    ) -> Option<&homeboy_lab_contract::ExecutionPlacementDecision> {
+        self.execution_placement_decision.as_ref()
+    }
+
+    /// The one rule for whether `candidate` becomes this run's placement
+    /// decision. Returns whether the record changed.
+    ///
+    /// - An empty record adopts any decision.
+    /// - A verified outcome, or a completed explicit local continuation,
+    ///   freezes the decision for everything but the continuation itself.
+    /// - A submission default only refreshes another submission default.
+    /// - A Cook mission replaces only a submission default, and not an
+    ///   operator's authorized local override unless the mission requires Lab.
+    /// - A route may refine any decision, but never moves a Lab placement onto
+    ///   the controller.
+    pub fn adopt_execution_placement(
+        &mut self,
+        candidate: homeboy_lab_contract::ExecutionPlacementDecision,
+        source: ExecutionPlacementSource,
+    ) -> bool {
+        use homeboy_lab_contract::{EffectiveExecutionPlacement, ExecutionPlacementRequirement};
+
+        let Some(current) = self.execution_placement_decision.as_ref() else {
+            self.execution_placement_decision = Some(candidate);
+            return true;
+        };
+        if current.decision_id == candidate.decision_id {
+            return false;
+        }
+        let frozen = self
+            .metadata
+            .get("execution_placement_outcome")
+            .is_some_and(|outcome| !outcome.is_null())
+            || self.metadata["execution_placement_transition"].is_object();
+        let current_lab = current.selected == EffectiveExecutionPlacement::Lab
+            || current.required == ExecutionPlacementRequirement::Lab;
+        let allowed = match source {
+            ExecutionPlacementSource::LocalContinuation => true,
+            _ if frozen => false,
+            ExecutionPlacementSource::Submission => current.is_submission_stamp(),
+            ExecutionPlacementSource::CookMission => {
+                candidate.is_valid()
+                    && current.is_submission_stamp()
+                    && (!current.override_authorization.authorized
+                        || candidate.required == ExecutionPlacementRequirement::Lab)
+            }
+            ExecutionPlacementSource::Route => {
+                !(current_lab && candidate.selected == EffectiveExecutionPlacement::Local)
+            }
+        };
+        if allowed {
+            self.execution_placement_decision = Some(candidate);
+        }
+        allowed
     }
 
     pub fn lab_preacceptance(&self) -> Option<&LabPreacceptanceReceipt> {

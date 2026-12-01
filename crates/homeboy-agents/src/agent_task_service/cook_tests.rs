@@ -5246,10 +5246,7 @@ fn lab_preacceptance_failure_falls_back_before_ensuring_one_worktree() {
         fn prepare_for_cook(&self) -> Result<()> {
             self.probes.fetch_add(1, Ordering::SeqCst);
             let record = agent_task_lifecycle::exact_record(&self.run_id)?;
-            assert_eq!(
-                record.metadata["execution_placement_decision"]["decision_id"],
-                self.decision.decision_id
-            );
+            assert_eq!(record.execution_placement_decision(), Some(&self.decision));
             assert_eq!(record.provider_executions_consumed(), 0);
             assert!(homeboy_core::worktree::resolve_if_present(&self.handle)?.is_none());
             Err(Error::validation_invalid_argument(
@@ -7167,15 +7164,6 @@ fn lab_pre_execution_retry_preserves_admitted_placement_and_accepts_projected_st
             failure["message"] = serde_json::json!(
                 "verified daemon reports 0 active job(s), but typed /jobs exposed 17"
             );
-            // Simulate a retained attempt written before placement was
-            // inherited with the first lifecycle commit.
-            record.metadata["execution_placement_decision"] =
-                serde_json::json!(ExecutionPlacementDecision::controller_local(
-                    CONTROLLER_LOCAL_SUBMISSION_POLICY_ID,
-                    "v1",
-                    decision.identity.clone(),
-                    Placement::Auto,
-                ));
         })
         .unwrap();
 
@@ -7201,10 +7189,7 @@ fn lab_pre_execution_retry_preserves_admitted_placement_and_accepts_projected_st
         // placement must not depend on the retry caller's process-local route.
         let store = test_lifecycle_store();
         let reserved = store.read_record(successor).unwrap();
-        assert_eq!(
-            reserved.metadata["execution_placement_decision"],
-            serde_json::json!(decision)
-        );
+        assert_eq!(reserved.execution_placement_decision(), Some(&decision));
         assert_eq!(
             reserved.metadata["retry_of"],
             options.identity.initial_run_id
@@ -8811,8 +8796,6 @@ fn explicit_local_continuation_replaces_exhausted_auto_lab_transport_without_rep
                 authority: None,
             },
         );
-        options.identity.initial_plan.metadata["execution_placement_decision"] =
-            serde_json::to_value(&prior).expect("serialize auto Lab decision");
 
         let exhausted = run_cook(CookContext::new(options.clone(), Arc::new(UnusedExecutor)))
             .expect("exhaust the bounded Lab transport retry");
@@ -8822,6 +8805,14 @@ fn explicit_local_continuation_replaces_exhausted_auto_lab_transport_without_rep
             .value
             .latest_run_id
             .expect("exhausted transport attempt is durable");
+        // The fixture Lab route records its auto Lab decision on the attempt.
+        assert!(test_lifecycle_store()
+            .adopt_execution_placement(
+                &exhausted_run_id,
+                &prior,
+                agent_task_lifecycle::ExecutionPlacementSource::Route,
+            )
+            .expect("route the exhausted attempt"));
         let recipe_before = super::super::load_recipe(cook_id).expect("durable recipe");
 
         let local = homeboy_lab_contract::ExecutionPlacementDecision::new(
@@ -8887,14 +8878,8 @@ fn explicit_local_continuation_replaces_exhausted_auto_lab_transport_without_rep
         );
         let transitioned =
             agent_task_lifecycle::reconcile_status(&exhausted_run_id).expect("transition evidence");
-        assert_eq!(
-            transitioned.metadata["execution_placement_decision"]["decision_id"],
-            local.decision_id
-        );
-        assert_eq!(
-            transitioned.metadata["execution_placement_decision"]["identity"]["candidate"],
-            "candidate-a"
-        );
+        assert_eq!(transitioned.execution_placement_decision(), Some(&local));
+        assert_eq!(local.identity.candidate.as_deref(), Some("candidate-a"));
         assert_eq!(
             transitioned.metadata["transport_admission_reset"]["kind"],
             "placement_transition"

@@ -12,7 +12,7 @@
 //! helpers around the `run_cook` loop; grouping them out of the loop keeps the
 //! spine focused. This is one of the clusters the recent cook-retry fixes grew.
 
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::agent_task::AgentTaskExecutor;
 use crate::agent_task_lifecycle::{self, AgentTaskLifecycleStore};
@@ -322,10 +322,8 @@ fn materialize_cook_attempt_with_stores_and_runtime(
         // window where the daemon watchdog sees an ownerless queued Cook and
         // cancels it before controller setup can advance to runner dispatch.
         let mut submission_metadata = serde_json::Map::new();
-        if plan.metadata["execution_placement_decision"].is_null() {
-            let recipe = recipe_store.load_recipe(cook_id)?;
-            extend_inherited_placement(&recipe, &mut submission_metadata);
-        }
+        let mission_placement =
+            recipe_attempt_dispatch_placement(&recipe_store.load_recipe(cook_id)?);
         if plan.metadata.get("cook_progress").is_none() {
             submission_metadata.insert(
                 "cook_progress".to_string(),
@@ -339,12 +337,13 @@ fn materialize_cook_attempt_with_stores_and_runtime(
         let submission = observation
             .phase_timer(run_id)
             .time::<_, homeboy_core::Error>("admit", || {
-                agent_task_lifecycle::submit_plan_with_runtime_admission_in_store(
+                agent_task_lifecycle::submit_cook_attempt_in_store(
                     lifecycle_store,
                     plan,
-                    Some(run_id),
+                    run_id,
                     execution_runner_id,
-                    Some(submission_metadata),
+                    submission_metadata,
+                    mission_placement.as_ref(),
                     admission_status,
                     admit_runtime,
                 )
@@ -423,51 +422,18 @@ fn ensure_cook_attempt_index(
         &record,
         &controller_plan,
     )?;
-    inherit_recipe_attempt_placement(lifecycle_store, &recipe, &attempt.run_id)?;
+    if let Some(mission) = recipe_attempt_dispatch_placement(&recipe) {
+        // An attempt submitted before materialization inherits its mission's
+        // routed decision rather than a controller-local default (#19181).
+        lifecycle_store.adopt_execution_placement(
+            &attempt.run_id,
+            &mission,
+            agent_task_lifecycle::ExecutionPlacementSource::CookMission,
+        )?;
+    }
     lifecycle_store
         .record_cook_attempt(&recipe.cook_id, attempt.attempt, &attempt.run_id)
         .map(|_| ())
-}
-
-/// Every attempt and retry of a Lab-dispatched Cook inherits the mission's
-/// persisted placement decision instead of the controller-local submission
-/// stamp, so it never re-resolves to `automatic` or drops to the controller.
-pub(crate) fn inherit_recipe_attempt_placement(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    recipe: &super::AgentTaskCookRecipe,
-    run_id: &str,
-) -> Result<bool> {
-    let Some(decision) = recipe_attempt_dispatch_placement(recipe) else {
-        return Ok(false);
-    };
-    agent_task_lifecycle::inherit_cook_execution_placement_decision_in_store(
-        lifecycle_store,
-        run_id,
-        &decision,
-    )
-}
-
-pub(super) fn extend_inherited_placement(
-    recipe: &super::AgentTaskCookRecipe,
-    metadata: &mut serde_json::Map<String, Value>,
-) {
-    if let Some(decision) = recipe_attempt_dispatch_placement(recipe) {
-        metadata.insert(
-            "execution_placement_inherited".into(),
-            inherited_placement_evidence(&decision),
-        );
-        metadata.insert("execution_placement_decision".into(), json!(decision));
-    }
-}
-
-pub(crate) fn inherited_placement_evidence(
-    decision: &homeboy_lab_contract::ExecutionPlacementDecision,
-) -> Value {
-    json!({
-        "at": chrono::Utc::now().to_rfc3339(),
-        "source": "cook_recipe_attempt_dispatch",
-        "decision_id": decision.decision_id,
-    })
 }
 
 pub(crate) fn recipe_attempt_dispatch_placement(
@@ -1786,10 +1752,7 @@ mod tests {
                 .expect("recovery message")
                 .contains("recovered orphaned durable cook recipe"));
             assert_eq!(record.metadata["runner_id"], expected_runner);
-            assert!(record
-                .metadata
-                .get("execution_placement_decision")
-                .is_none());
+            assert!(record.execution_placement_decision().is_none());
             assert_eq!(aggregate.plan_id, expected_plan);
             assert_eq!(aggregate.totals.failed, 1);
             assert_eq!(
@@ -1893,14 +1856,13 @@ mod tests {
             prior.override_authorization,
         );
         let mut recipe = recipe(cook_id, run_id, plan.clone());
-        recipe.promotion_transport["attempt_dispatch"] = json!({
+        recipe.promotion_transport["attempt_dispatch"] = serde_json::json!({
             "kind": "lab", "runner_id": "homeboy-lab", "execution_placement_decision": decision,
         });
         recipes.persist_recipe(&recipe).unwrap();
-        let expected = json!(decision);
         let seen = |run_id: &str| {
             let record = lifecycle.read_record(run_id).unwrap();
-            assert_eq!(record.metadata["execution_placement_decision"], expected);
+            assert_eq!(record.execution_placement_decision(), Some(&decision));
             assert_eq!(record.provider_executions_consumed(), 0);
             assert!(record.runner_job_id().is_none());
         };
@@ -1923,145 +1885,230 @@ mod tests {
             |_| Ok(()),
         );
         assert!(result.is_err());
-        let local = ExecutionPlacementDecision::controller_local(
-            "cook-placement",
-            "v1",
-            decision.identity.clone(),
-            Placement::Auto,
-        );
-        assert!(
-            !agent_task_lifecycle::normalize_missing_execution_placement_decision_in_store(
-                &lifecycle, run_id, &local,
-            )
-            .unwrap()
-        );
         seen(run_id);
     }
 
-    /// #19181: an attempt or retry of a Cook whose mission requires the Lab
-    /// inherits that decision instead of a controller-local submission stamp.
+    /// #19729: the attempt record is the single owner of its placement
+    /// decision. Materialization writes it once from the Cook mission, and
+    /// every later offer goes through the record's one adoption rule.
     #[test]
-    fn lab_required_cook_retry_attempt_inherits_mission_placement() {
+    fn cook_attempt_record_owns_its_placement_decision() {
         use homeboy_lab_contract::{
-            EffectiveExecutionPlacement, ExecutionPlacementDecision, ExecutionPlacementRequirement,
+            ExecutionPlacementDecision, ExecutionPlacementFallback, ExecutionPlacementRequirement,
             Placement,
         };
-        let context = homeboy_core::test_support::HermeticTestContext::new();
-        let recipe_store = CookRecipeStore::new(context.path_roots());
-        let lifecycle_store = AgentTaskLifecycleStore::new(context.path_roots());
 
-        let cook_id = "lab-required-cook";
-        let run_id = "lab-required-cook-attempt-1-retry";
-        let retry_plan = plan(cook_id, "lab-required-retry");
-        let mission = lab_required_mission_decision();
-        let mut lab_recipe = recipe(cook_id, run_id, retry_plan.clone());
-        lab_recipe.promotion_transport = serde_json::json!({
-            "provider_invocation": null,
-            "attempt_dispatch": {
-                "kind": "lab",
-                "runner_id": "homeboy-lab",
-                "execution_placement_decision": mission,
+        enum Then {
+            Nothing,
+            Route(ExecutionPlacementDecision),
+            LocalContinuation(ExecutionPlacementDecision),
+        }
+        enum Expect {
+            Mission,
+            Decision(ExecutionPlacementDecision),
+        }
+
+        let lab_required = lab_required_mission_decision();
+        let auto_lab = ExecutionPlacementDecision::new(
+            lab_required.policy_id.clone(),
+            lab_required.policy_revision.clone(),
+            lab_required.identity.clone(),
+            Placement::Auto,
+            ExecutionPlacementRequirement::Either,
+            lab_required.selected,
+            lab_required.runner.clone(),
+            ExecutionPlacementFallback {
+                local_allowed: true,
+                reason: None,
             },
-        });
-        recipe_store
-            .persist_recipe(&lab_recipe)
-            .expect("persist lab recipe");
-        lifecycle_store
-            .submit_plan_with_runtime_admission(&retry_plan, run_id, |_| Ok(serde_json::json!({})))
-            .expect("submit retry plan");
-
-        materialize_cook_attempt_with_stores(
-            &recipe_store,
-            &lifecycle_store,
-            cook_id,
-            run_id,
-            &retry_plan,
-        )
-        .expect("materialize retry attempt");
-
-        let record = lifecycle_store.read_record(run_id).expect("read record");
-        let decision: ExecutionPlacementDecision =
-            serde_json::from_value(record.metadata["execution_placement_decision"].clone())
-                .expect("attempt carries a placement decision");
-        assert_eq!(decision, mission);
-        assert_eq!(decision.requested, Placement::Lab);
-        assert_eq!(decision.required, ExecutionPlacementRequirement::Lab);
-        assert_eq!(decision.selected, EffectiveExecutionPlacement::Lab);
-        assert!(!decision.fallback.local_allowed);
-        assert!(!decision.permits_local_execution());
-        assert_eq!(
-            decision
-                .runner
-                .as_ref()
-                .map(|runner| runner.runner_id.as_str()),
-            Some("homeboy-lab")
+            lab_required.override_authorization.clone(),
         );
-
-        // The dispatching Lab route may refine the inherited decision, but a
-        // controller-local decision can never replace it.
-        let local = ExecutionPlacementDecision::controller_local(
-            "some-policy",
+        let local_for = |mission: &ExecutionPlacementDecision| {
+            ExecutionPlacementDecision::controller_local(
+                mission.policy_id.clone(),
+                mission.policy_revision.clone(),
+                mission.identity.clone(),
+                Placement::Local,
+            )
+        };
+        let operator_local = ExecutionPlacementDecision::controller_local(
+            homeboy_lab_contract::CONTROLLER_LOCAL_SUBMISSION_POLICY_ID,
             "v1",
-            mission.identity.clone(),
+            lab_required.identity.clone(),
             Placement::Local,
         );
-        assert!(
-            !agent_task_lifecycle::normalize_missing_execution_placement_decision_in_store(
-                &lifecycle_store,
-                run_id,
-                &local,
-            )
-            .expect("normalize local")
-        );
-        let mut refined_identity = mission.identity.clone();
-        refined_identity.candidate = Some("abc123".to_string());
-        let refined = ExecutionPlacementDecision::new(
-            mission.policy_id.clone(),
-            mission.policy_revision.clone(),
-            refined_identity,
-            mission.requested,
-            mission.required,
-            mission.selected,
-            mission.runner.clone(),
-            mission.fallback.clone(),
-            mission.override_authorization.clone(),
-        );
-        assert!(
-            agent_task_lifecycle::normalize_missing_execution_placement_decision_in_store(
-                &lifecycle_store,
-                run_id,
-                &refined,
-            )
-            .expect("normalize refined")
+        let mut rerouted_runner = lab_required.runner.clone().expect("Lab runner");
+        rerouted_runner.runner_id = "homeboy-lab-2".to_string();
+        let rerouted = ExecutionPlacementDecision::new(
+            lab_required.policy_id.clone(),
+            lab_required.policy_revision.clone(),
+            lab_required.identity.clone(),
+            lab_required.requested,
+            lab_required.required,
+            lab_required.selected,
+            Some(rerouted_runner),
+            lab_required.fallback.clone(),
+            lab_required.override_authorization.clone(),
         );
 
-        // The route may also pick a different Lab runner than the mission did.
-        let mut other_runner = refined.runner.clone().expect("refined runner");
-        other_runner.runner_id = "homeboy-lab-2".to_string();
-        let rerouted = ExecutionPlacementDecision::new(
-            refined.policy_id.clone(),
-            refined.policy_revision.clone(),
-            refined.identity.clone(),
-            refined.requested,
-            refined.required,
-            refined.selected,
-            Some(other_runner),
-            refined.fallback.clone(),
-            refined.override_authorization.clone(),
-        );
-        let mut record = lifecycle_store.read_record(run_id).expect("read record");
-        record.metadata["execution_placement_inherited"]["decision_id"] =
-            serde_json::json!(refined.decision_id);
-        lifecycle_store
-            .commit_record(&mut record)
-            .expect("commit inherited marker");
-        assert!(
-            agent_task_lifecycle::normalize_missing_execution_placement_decision_in_store(
-                &lifecycle_store,
-                run_id,
-                &rerouted,
+        let cases = [
+            // (name, mission, operator override stamp, then, expected owner)
+            (
+                "lab placement",
+                lab_required.clone(),
+                false,
+                Then::Nothing,
+                Expect::Mission,
+            ),
+            (
+                "route may move a Lab attempt to another Lab runner",
+                lab_required.clone(),
+                false,
+                Then::Route(rerouted.clone()),
+                Expect::Decision(rerouted),
+            ),
+            (
+                "Lab to local downgrade is refused",
+                lab_required.clone(),
+                false,
+                Then::Route(local_for(&lab_required)),
+                Expect::Mission,
+            ),
+            (
+                "operator override keeps a non-Lab-required Cook local",
+                auto_lab.clone(),
+                true,
+                Then::Nothing,
+                Expect::Decision(operator_local.clone()),
+            ),
+            (
+                "operator override cannot escape a Lab-required mission",
+                lab_required.clone(),
+                true,
+                Then::Nothing,
+                Expect::Mission,
+            ),
+            (
+                "explicit local continuation replaces auto Lab placement once",
+                auto_lab.clone(),
+                false,
+                Then::LocalContinuation(local_for(&auto_lab)),
+                Expect::Decision(local_for(&auto_lab)),
+            ),
+        ];
+
+        for (index, (name, mission, operator_override, then, expect)) in
+            cases.into_iter().enumerate()
+        {
+            let context = homeboy_core::test_support::HermeticTestContext::new();
+            let recipes = CookRecipeStore::new(context.path_roots());
+            let lifecycle = AgentTaskLifecycleStore::new(context.path_roots());
+            let cook_id = format!("placement-owner-{index}");
+            let run_id = format!("{cook_id}-attempt-1");
+            let attempt_plan = plan(&cook_id, "placement-owner");
+            let mut cook = recipe(&cook_id, &run_id, attempt_plan.clone());
+            cook.promotion_transport = serde_json::json!({
+                "provider_invocation": null,
+                "attempt_dispatch": {
+                    "kind": "lab",
+                    "runner_id": "homeboy-lab",
+                    "execution_placement_decision": mission,
+                },
+            });
+            recipes.persist_recipe(&cook).expect("persist recipe");
+            lifecycle
+                .submit_plan_with_runtime_admission(&attempt_plan, &run_id, |_| {
+                    Ok(serde_json::json!({}))
+                })
+                .expect("submit attempt");
+            if operator_override {
+                assert!(lifecycle
+                    .adopt_execution_placement(
+                        &run_id,
+                        &operator_local,
+                        agent_task_lifecycle::ExecutionPlacementSource::Submission,
+                    )
+                    .expect("record operator --placement local"));
+            }
+
+            materialize_cook_attempt_with_stores(
+                &recipes,
+                &lifecycle,
+                &cook_id,
+                &run_id,
+                &attempt_plan,
             )
-            .expect("normalize rerouted")
-        );
+            .expect("materialize attempt");
+
+            match then {
+                Then::Nothing => {}
+                Then::Route(routed) => {
+                    lifecycle
+                        .adopt_execution_placement(
+                            &run_id,
+                            &routed,
+                            agent_task_lifecycle::ExecutionPlacementSource::Route,
+                        )
+                        .expect("offer routed decision");
+                }
+                Then::LocalContinuation(local) => {
+                    agent_task_lifecycle::record_pre_execution_failure_in_store(
+                        &lifecycle,
+                        &run_id,
+                        &attempt_plan,
+                        "lab_handoff_preacceptance",
+                        &Error::internal_unexpected("Lab disconnected before provider start"),
+                    )
+                    .expect("record pre-provider failure");
+                    agent_task_lifecycle::transition_execution_placement_for_continuation_in_store(
+                        &lifecycle,
+                        &run_id,
+                        local.clone(),
+                    )
+                    .expect("explicit local continuation is authorized");
+                    agent_task_lifecycle::transition_execution_placement_for_continuation_in_store(
+                        &lifecycle, &run_id, local,
+                    )
+                    .expect_err("explicit local continuation is one-shot");
+                    // The continuation re-materializes the same attempt; the
+                    // mission cannot reclaim the transitioned decision.
+                    materialize_cook_attempt_with_stores(
+                        &recipes,
+                        &lifecycle,
+                        &cook_id,
+                        &run_id,
+                        &attempt_plan,
+                    )
+                    .expect("re-materialize continued attempt");
+                }
+            }
+
+            let expected = match expect {
+                Expect::Mission => mission,
+                Expect::Decision(decision) => decision,
+            };
+            let record = lifecycle.read_record(&run_id).expect("read record");
+            assert_eq!(
+                record.execution_placement_decision(),
+                Some(&expected),
+                "{name}"
+            );
+            assert!(
+                record
+                    .metadata
+                    .get("execution_placement_decision")
+                    .is_none(),
+                "{name}: the record metadata carries no copy"
+            );
+            assert!(
+                lifecycle
+                    .read_controller_plan(&run_id)
+                    .expect("read controller plan")
+                    .metadata
+                    .get("execution_placement_decision")
+                    .is_none(),
+                "{name}: the plan carries no copy"
+            );
+        }
     }
 }

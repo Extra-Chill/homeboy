@@ -3365,6 +3365,7 @@ impl crate::agents::agent_task_service::AgentTaskCookAttemptDispatcher
         // Stage the controller-owned identity before Lab preflight. A rejected
         // handoff can then terminalize this record with a retryable diagnosis.
         agent_task_lifecycle::submit_plan(&plan, Some(run_id))?;
+        offer_routed_placement(run_id, &placement_decision)?;
         stage_controller_lab_handoff_before_preacceptance(
             run_id,
             &self.runner_id,
@@ -3568,20 +3569,16 @@ fn resolve_cook_attempt_placement_decision(
     source_path: Option<&Path>,
 ) -> homeboy::core::Result<homeboy_lab_contract::ExecutionPlacementDecision> {
     let replacement = finalize_replacement_attempt(initial, runner_id, task, source_path);
-    let persisted = plan
-        .metadata
-        .get("execution_placement_decision")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|error| {
-            Error::validation_invalid_argument(
-                "execution_placement_decision",
-                format!("durable plan has malformed canonical placement decision: {error}"),
-                Some(run_id.to_string()),
-                None,
-            )
-        })?;
+    // The attempt record owns the decision this route preserves; a run not
+    // yet recorded starts from the dispatcher's initial decision.
+    let persisted = if agent_task_lifecycle::run_record_exists(run_id)? {
+        agent_task_lifecycle::exact_record(run_id)?
+            .execution_placement_decision()
+            .filter(|decision| !decision.is_submission_stamp())
+            .cloned()
+    } else {
+        None
+    };
     let placement_decision = persisted.unwrap_or_else(|| initial.clone());
     let stale_reasons = placement_decision.stale_reasons(&replacement);
     if !plan.metadata.is_object() {
@@ -3607,19 +3604,25 @@ fn resolve_cook_attempt_placement_decision(
             },
         });
     }
-    let placement_decision = if stale_reasons.is_empty() {
+    Ok(if stale_reasons.is_empty() {
         placement_decision
     } else {
         replacement
-    };
-    plan.metadata["execution_placement_decision"] = serde_json::to_value(&placement_decision)
-        .map_err(|error| {
-            Error::internal_json(
-                error.to_string(),
-                Some("serialize execution placement decision".to_string()),
-            )
-        })?;
-    Ok(placement_decision)
+    })
+}
+
+/// Offer this route's decision to the attempt record, the decision's only
+/// owner. The record's adoption rule refuses a Lab-to-local downgrade.
+fn offer_routed_placement(
+    run_id: &str,
+    decision: &homeboy_lab_contract::ExecutionPlacementDecision,
+) -> homeboy::core::Result<()> {
+    agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?.adopt_execution_placement(
+        run_id,
+        decision,
+        agent_task_lifecycle::ExecutionPlacementSource::Route,
+    )?;
+    Ok(())
 }
 
 /// Establish controller authority before Lab routing can reconcile a runner
@@ -3989,25 +3992,13 @@ fn materialize_generic_detached_lab_handoff(
         Vec::new(),
     );
     plan.metadata = serde_json::json!({
-        "execution_placement_decision": placement_decision,
         "generic_lab_command_replay": replay,
     });
     if agent_task_lifecycle::run_record_exists(&run_id)? {
         let persisted = agent_task_lifecycle::load_controller_plan(&run_id)?;
-        let persisted_decision = persisted
-            .metadata
-            .get("execution_placement_decision")
-            .cloned()
-            .map(serde_json::from_value)
-            .transpose()
-            .map_err(|error| {
-                Error::validation_invalid_argument(
-                    "execution_placement_decision",
-                    format!("detached Lab run has malformed canonical placement decision: {error}"),
-                    Some(run_id.clone()),
-                    None,
-                )
-            })?;
+        let persisted_decision = agent_task_lifecycle::exact_record(&run_id)?
+            .execution_placement_decision()
+            .cloned();
         if persisted.plan_id != plan.plan_id
             || persisted_decision.as_ref() != Some(&placement_decision)
             || persisted.metadata.get("generic_lab_command_replay")
@@ -4022,6 +4013,7 @@ fn materialize_generic_detached_lab_handoff(
         }
     } else {
         agent_task_lifecycle::submit_plan(&plan, Some(&run_id))?;
+        offer_routed_placement(&run_id, &placement_decision)?;
     }
     Ok(GenericDetachedLabHandoff { run_id, plan })
 }

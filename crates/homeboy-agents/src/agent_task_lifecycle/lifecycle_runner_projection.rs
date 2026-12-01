@@ -1012,18 +1012,9 @@ fn annotate_runner_pre_provider_failure(
 /// than the synchronous offload return path. Preserve the same canonical
 /// placement outcome before writing the controller record.
 fn record_verified_lab_placement_outcome(record: &mut AgentTaskRunRecord) -> Result<()> {
-    let Some(decision) = record.metadata.get("execution_placement_decision").cloned() else {
+    let Some(decision) = record.execution_placement_decision().cloned() else {
         return Ok(());
     };
-    let decision: homeboy_lab_contract::ExecutionPlacementDecision =
-        serde_json::from_value(decision).map_err(|error| {
-            Error::validation_invalid_argument(
-                "execution_placement_decision",
-                format!("durable run has malformed canonical placement decision: {error}"),
-                Some(record.run_id.clone()),
-                None,
-            )
-        })?;
     // A submission stamp is a placeholder authored in the absence of routing.
     // Reconciliation holds no routing decision of its own, so it has nothing to
     // supersede the stamp with — and verifying a Lab result against a

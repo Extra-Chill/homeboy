@@ -881,7 +881,7 @@ pub fn adopt_cook_candidate(
             return Err(error);
         }
     };
-    project_execution_placement(&mut finalization, &record.metadata);
+    project_execution_placement(&mut finalization, &record);
     let (status, publication_succeeded) = super::cook_delivery::publication_status(&finalization);
     lifecycle_store.finish_candidate_adoption(&record.run_id, None, publication_succeeded)?;
     let exit_code = if publication_succeeded { 0 } else { 1 };
@@ -952,11 +952,14 @@ fn adoption_gate_identity(gates: &crate::agent_task_gate::VerifyGateOptions) -> 
 
 /// PR/finalization evidence is a projection of the durable decision, never a
 /// fresh interpretation of runner or environment metadata.
-fn project_execution_placement(finalization: &mut Value, metadata: &Value) {
-    if let Some(decision) = metadata.get("execution_placement_decision") {
-        finalization["execution_placement_decision"] = decision.clone();
+fn project_execution_placement(
+    finalization: &mut Value,
+    record: &agent_task_lifecycle::AgentTaskRunRecord,
+) {
+    if let Some(decision) = record.execution_placement_decision() {
+        finalization["execution_placement_decision"] = serde_json::json!(decision);
     }
-    if let Some(outcome) = metadata.get("execution_placement_outcome") {
+    if let Some(outcome) = record.metadata.get("execution_placement_outcome") {
         finalization["execution_placement_outcome"] = outcome.clone();
     }
 }

@@ -428,12 +428,6 @@ pub(crate) fn record_local_outcome(request: &LabOffloadRequest<'_>) -> Result<()
         return Ok(());
     };
     let run_id = target.agent_task_run_id();
-    // Replace the current submission stamp with the authoritative routed decision.
-    homeboy_agents::agent_task_lifecycle::normalize_missing_execution_placement_decision_in_store(
-        &homeboy_agents::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?,
-        run_id,
-        &request.placement_decision,
-    )?;
     let outcome = request
         .placement_decision
         .outcome(
@@ -448,7 +442,11 @@ pub(crate) fn record_local_outcome(request: &LabOffloadRequest<'_>) -> Result<()
                 None,
             )
         })?;
-    homeboy_agents::agent_task_lifecycle::record_execution_placement_outcome(run_id, outcome)
+    homeboy_agents::agent_task_lifecycle::record_execution_placement_outcome(
+        run_id,
+        &request.placement_decision,
+        outcome,
+    )
 }
 
 fn should_skip_managed_runner_placement(
