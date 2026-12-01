@@ -1315,7 +1315,8 @@ fn compare_failed_gates_to_verified_base(
 fn refuse_unconsumed_feedback(
     ctx: &mut CookDeliveryContext<'_, '_>,
 ) -> Result<Option<AgentTaskRunResult<AgentTaskCookReport>>> {
-    let pending = crate::agent_task_feedback::unconsumed(ctx.lifecycle_store, ctx.cook_id);
+    let pending =
+        crate::agent_task_feedback::unconsumed(ctx.lifecycle_store, ctx.cook_id, Some(ctx.run_id));
     if pending.is_empty() {
         return Ok(None);
     }

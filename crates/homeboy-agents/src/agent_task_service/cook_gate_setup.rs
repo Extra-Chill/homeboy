@@ -66,46 +66,51 @@ pub(super) fn promote_with_gate_setup_retries(
 ) -> Result<AgentTaskPromotionReport> {
     let (mut setup_retry, mut regate) = (0, 0);
     loop {
-        let (cause, retry, budget, delay) =
-            match side_effects.promote(lifecycle_store, options, run_id) {
-                Err(error)
-                    if is_gate_setup_failure(&error)
-                        && setup_retry < GATE_SETUP_PROMOTION_RETRIES =>
-                {
-                    setup_retry += 1;
-                    (
-                        format!("gate setup failed: {}", error.message),
-                        setup_retry,
-                        GATE_SETUP_PROMOTION_RETRIES,
-                        gate_setup_retry_delay(setup_retry),
-                    )
-                }
-                // Gates that could not execute (environment, capacity, a
-                // supervision stop) never judged the candidate: re-gate the same
-                // candidate before settling it (#19693). The cook deadline still
-                // bounds the wait.
-                Ok(report)
-                    if report.status.gate_deferred()
-                        && regate < GATE_UNAVAILABLE_REGATES
-                        && expired_cook_deadline().is_none() =>
-                {
-                    regate += 1;
-                    (
-                        format!(
-                            "gates unavailable: {}",
-                            unavailable_gate_names(&report).join(", ")
-                        ),
-                        regate,
-                        GATE_UNAVAILABLE_REGATES,
-                        gate_unavailable_regate_delay(regate),
-                    )
-                }
-                result => return result,
-            };
+        // The loop owns re-gating gates that never reached a verdict, so a
+        // gate does not also re-run itself inside each promotion.
+        let promoted = crate::agent_task_gate::with_caller_regating_unavailable(|| {
+            side_effects.promote(lifecycle_store, options, run_id)
+        });
+        let (blocking_reason, cause, retry, budget, delay) = match promoted {
+            Err(error)
+                if is_gate_setup_failure(&error) && setup_retry < GATE_SETUP_PROMOTION_RETRIES =>
+            {
+                setup_retry += 1;
+                (
+                    "gate_setup",
+                    format!("gate setup failed: {}", error.message),
+                    setup_retry,
+                    GATE_SETUP_PROMOTION_RETRIES,
+                    gate_setup_retry_delay(setup_retry),
+                )
+            }
+            // Gates that could not execute (environment, capacity, a
+            // supervision stop) never judged the candidate: re-gate the same
+            // candidate before settling it (#19693). The cook deadline still
+            // bounds the wait.
+            Ok(report)
+                if report.status.gate_deferred()
+                    && regate < GATE_UNAVAILABLE_REGATES
+                    && expired_cook_deadline().is_none() =>
+            {
+                regate += 1;
+                (
+                    "gate_unavailable",
+                    format!(
+                        "gates unavailable: {}",
+                        unavailable_gate_names(&report).join(", ")
+                    ),
+                    regate,
+                    GATE_UNAVAILABLE_REGATES,
+                    gate_unavailable_regate_delay(regate),
+                )
+            }
+            result => return result,
+        };
         on_retry(&cause, retry, budget, delay);
         let _wait = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
             .into_guard("promote.retry_backoff")
-            .with_blocking_reason("gate_setup");
+            .with_blocking_reason(blocking_reason);
         std::thread::sleep(delay);
     }
 }

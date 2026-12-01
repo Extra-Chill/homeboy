@@ -1880,7 +1880,7 @@ use execution::*;
 pub(crate) use execution::{
     cached_gate, run_declared_test_with_timeout,
     run_gate_command_with_policy_and_runtime_tmpdir_and_environment, run_gate_command_with_timeout,
-    with_recorded_base_failure, RecordedBaseFailure,
+    with_caller_regating_unavailable, with_recorded_base_failure, RecordedBaseFailure,
 };
 pub use execution::{
     component_lint_base, run_declared_test_with_supervision, run_gate_command_with_supervision,

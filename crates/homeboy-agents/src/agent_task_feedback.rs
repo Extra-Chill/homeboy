@@ -619,25 +619,40 @@ fn project(request: &mut crate::agent_task::AgentTaskRequest, pending: &[CookFee
     }
 }
 
-/// Whether the Cook has operator feedback no provider attempt has consumed.
+/// Whether the Cook has operator feedback that still owes a provider attempt:
+/// pending and not carried by the Cook's latest attempt, whose candidate owes
+/// its publication instead (#19693).
 pub(crate) fn has_pending(
     lifecycle: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
     cook_id: &str,
 ) -> bool {
-    !unconsumed(lifecycle, cook_id).is_empty()
+    let latest = crate::agent_task_service::CookRecipeStore::for_lifecycle_store(lifecycle)
+        .load_recipe(cook_id)
+        .ok()
+        .and_then(|recipe| {
+            recipe
+                .attempts
+                .into_iter()
+                .max_by_key(|attempt| attempt.attempt)
+        })
+        .map(|attempt| attempt.run_id);
+    !unconsumed(lifecycle, cook_id, latest.as_deref()).is_empty()
 }
 
-/// The Cook's operator feedback no provider attempt has consumed. A finding
-/// an attempt received whose candidate never published is pending but not
-/// unconsumed: that candidate carries it and owes its publication (#19693).
+/// The Cook's pending operator feedback, except the findings `carrier`
+/// received: a candidate of `carrier` carries those, and publishing it
+/// delivers them (#19693). Any other attempt's candidate never saw them.
 pub(crate) fn unconsumed(
     lifecycle: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
     cook_id: &str,
+    carrier: Option<&str>,
 ) -> Vec<CookFeedback> {
     CookFeedbackStore::new(lifecycle.data_root())
         .pending(cook_id)
         .unwrap_or_default()
         .into_iter()
-        .filter(|feedback| feedback.consumed_by_attempt_id.is_none())
+        .filter(|feedback| {
+            carrier.is_none() || feedback.consumed_by_attempt_id.as_deref() != carrier
+        })
         .collect()
 }

@@ -291,6 +291,29 @@ pub(crate) fn with_recorded_base_failure<T>(
     operation()
 }
 
+thread_local! {
+    static CALLER_REGATES_UNAVAILABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `operation` with its caller owning the re-gate of a gate that never
+/// reached a verdict (#19693). The Cook re-runs the whole promotion of the
+/// same candidate with backoff, so an inner immediate re-run would only
+/// multiply gate runs on a host that is already overloaded.
+pub(crate) fn with_caller_regating_unavailable<T>(operation: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CALLER_REGATES_UNAVAILABLE.with(|slot| slot.set(self.0));
+        }
+    }
+    let _restore = Restore(CALLER_REGATES_UNAVAILABLE.with(|slot| slot.replace(true)));
+    operation()
+}
+
+fn caller_regates_unavailable() -> bool {
+    CALLER_REGATES_UNAVAILABLE.with(std::cell::Cell::get)
+}
+
 fn failure_explained_by_recorded_base(report: &AgentTaskGateReport) -> bool {
     let explains = RECORDED_BASE_FAILURE.with(|slot| slot.borrow().clone());
     explains.is_some_and(|explains| explains(report))
@@ -306,7 +329,9 @@ fn failure_explained_by_recorded_base(report: &AgentTaskGateReport) -> bool {
 /// failure (#17958, #18554). A gate whose environment failed before a verdict
 /// (for example a nested Homeboy command whose setup failed) is re-gated once
 /// the same way; a repeat keeps its environment classification, which stops
-/// the Cook at `gate_environment_unavailable`.
+/// the Cook at `gate_environment_unavailable`. A caller that re-gates the
+/// candidate itself ([`with_caller_regating_unavailable`]) gets the first
+/// result instead.
 fn regate_after_supervision_stop(
     run: impl Fn() -> Result<AgentTaskGateReport>,
     cancelled: impl Fn() -> bool,
@@ -314,7 +339,10 @@ fn regate_after_supervision_stop(
 ) -> Result<AgentTaskGateReport> {
     let mut report = run()?;
     let mut supervision_regate = None;
-    if (report.stopped_by_supervision() || report.environment_unavailable()) && !cancelled() {
+    if (report.stopped_by_supervision() || report.environment_unavailable())
+        && !caller_regates_unavailable()
+        && !cancelled()
+    {
         supervision_regate = report.failure_evidence.take();
         report = run()?;
     }

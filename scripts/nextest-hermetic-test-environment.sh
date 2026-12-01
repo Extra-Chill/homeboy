@@ -162,7 +162,7 @@ unset hermetic_git_system_config
 #
 # Two deadlines bound the binary (#19693). A slow suite on a loaded host is not
 # a hung one, so the tight bound is a stall: no test completed (no libtest
-# `... ok|FAILED|ignored` result on stdout) for HOMEBOY_TEST_STALL_SECONDS
+# result on stdout, in its pretty, quiet or JSON format) for HOMEBOY_TEST_STALL_SECONDS
 # (default 900). HOMEBOY_TEST_TIMEOUT_SECONDS (default 3600) is the generous
 # absolute backstop. HOMEBOY_TEST_ALLOW_UNBOUNDED=1 with
 # HOMEBOY_TEST_TIMEOUT_SECONDS=unbounded disables both.
@@ -294,7 +294,13 @@ exec perl -MPOSIX=setsid,WNOHANG -MTime::HiRes=time -MIO::Handle -e '
     pipe(my $wake, my $waker) or die "pipe: $!\n";
     $_->blocking(0) for $wake, $waker;
     $SIG{CHLD} = sub { syswrite $waker, "x" };
-    my ($last_completion, $tail) = (time, "");
+    # A test completed when libtest reports a result: a pretty `... ok`
+    # line, a JSON test event, or under `-q` a `.`, `F` or `i` mark that
+    # extends a line made only of marks (with its ` N/M` count). The current
+    # line is carried across reads so a result split between them counts.
+    my $result = qr/\.\.\. (?:ok|FAILED|ignored)\b|"type": ?"test",.*"event": ?"(?:ok|failed|ignored)"/;
+    my $quiet = qr/^[.Fi]+(?: \d+\/\d+)?$/;
+    my ($last_completion, $line) = (time, "");
     # Forward available output: 1 when some was forwarded, 0 at end of
     # output, undef when none is available yet.
     my $forward = sub {
@@ -305,11 +311,13 @@ exec perl -MPOSIX=setsid,WNOHANG -MTime::HiRes=time -MIO::Handle -e '
             last unless defined $written;
             $offset += $written;
         }
-        my $window = $tail . $chunk;
-        if ($window =~ /\.\.\. (?:ok|FAILED|ignored)\b/) {
-            ($last_completion, $tail) = (time, "");
-        } else {
-            $tail = substr($window, -64);
+        my @parts = split /\n/, $chunk, -1;
+        for my $index (0 .. $#parts) {
+            my $current = $line . $parts[$index];
+            $last_completion = time
+                if ($current =~ $result && $line !~ $result)
+                || ($parts[$index] =~ /[.Fi]/ && $current =~ $quiet);
+            $line = $index < $#parts ? "" : substr($current, -4096);
         }
         return 1;
     };
