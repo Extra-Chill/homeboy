@@ -3306,8 +3306,6 @@ fn decide_cook_attempt(
     }))
 }
 
-/// Whether the operator cancelled the Cook while its provider workspace lookup
-/// was waiting.
 /// A candidate that settles with gates that never executed was not published,
 /// so the operator feedback its attempt received did not reach the PR: it
 /// returns to pending, carried by the candidate a re-gate publishes (#19693).
@@ -3321,6 +3319,8 @@ fn requeue_unpublished_feedback(
         .map(|_| ())
 }
 
+/// Whether the operator cancelled the Cook while its provider workspace lookup
+/// was waiting.
 fn provider_lookup_cancelled(
     lifecycle_store: &AgentTaskLifecycleStore,
     cook_id: &str,

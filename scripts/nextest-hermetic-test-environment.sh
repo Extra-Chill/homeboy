@@ -279,8 +279,11 @@ exec perl -MPOSIX=setsid,WNOHANG -MTime::HiRes=time -MIO::Handle -e '
     };
     # Block on the child instead of polling: on macOS a short poll sleep is
     # coalesced to ~100ms or more, which every test process would pay. Child
-    # exits wake the wait through a self-pipe, so an exit between the reap and
-    # the wait cannot be missed; the backstop is an alarm.
+    # exits wake the wait through a self-pipe. Perl defers signal handlers to
+    # op boundaries, so a SIGCHLD landing just before select enters the kernel
+    # runs only after select returns; each wait is therefore capped at one
+    # second, which bounds that rare missed wake instead of leaving it to the
+    # stall bound. The backstop is an alarm.
     my $binary = $ARGV[0] // "test binary";
     if (defined $timeout_seconds) {
         $SIG{ALRM} = sub {
@@ -342,6 +345,7 @@ exec perl -MPOSIX=setsid,WNOHANG -MTime::HiRes=time -MIO::Handle -e '
                 exit 124;
             }
         }
+        $remaining = 1 if !defined $remaining || $remaining > 1;
         my $watched = "";
         vec($watched, fileno($wake), 1) = 1;
         vec($watched, fileno($output), 1) = 1 if $output_open;
