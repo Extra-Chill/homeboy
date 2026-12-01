@@ -1171,15 +1171,31 @@ fn quiet_cpu_descendant_survives_provider_liveness_window() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn idle_descendant_with_io_trickle_still_hits_provider_liveness_deadline() {
-    // Alive but idle, like an agent tree holding keepalive sockets: periodic
-    // wakeups grow rchar/wchar and spend a sliver of CPU, which is not work.
-    let temp = tempfile::tempdir().expect("external trickle directory");
-    let trickle = temp.path().join("keepalive.log");
+fn quiet_io_descendant_outside_workspace_survives_provider_liveness_window() {
+    let temp = tempfile::tempdir().expect("external evidence directory");
+    let evidence = temp.path().join("tool.log");
     let command = quiet_descendant_command(&format!(
-        "let fs=require('fs'); let log={}; setInterval(()=>fs.appendFileSync(log,'.'),100); setTimeout(()=>process.exit(0),10000);",
-        serde_json::to_string(&trickle).expect("external path JSON")
+        "let fs=require('fs'); let log={}; let timer=setInterval(()=>fs.appendFileSync(log,'working\\n'),100); setTimeout(()=>{{clearInterval(timer);}},3000);",
+        serde_json::to_string(&evidence).expect("external path JSON")
     ));
+    let (mut request, provider) = request("task-liveness-descendant-io", command);
+    request.limits.timeout_ms = Some(10_000);
+    request.limits.liveness_timeout_ms = Some(1_000);
+
+    let outcome = run_provider_command_once(&request, &provider);
+
+    assert_eq!(
+        outcome.status,
+        AgentTaskOutcomeStatus::Succeeded,
+        "{outcome:?}"
+    );
+    assert!(fs::metadata(evidence).expect("tool evidence").len() >= 100);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn quiet_idle_descendant_still_hits_provider_liveness_deadline() {
+    let command = quiet_descendant_command("setTimeout(()=>{},10000);");
     let (mut request, provider) = request("task-liveness-descendant-idle", command);
     request.limits.timeout_ms = Some(20_000);
     request.limits.liveness_timeout_ms = Some(1_000);

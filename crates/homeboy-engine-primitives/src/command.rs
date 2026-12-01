@@ -236,11 +236,7 @@ impl ExecutionOwner {
                 }
                 activity.counters.insert(
                     (pid, stat.starttime_ticks),
-                    [
-                        linux_cpu_ticks_to_nanos(stat.cpu_ticks),
-                        counter("rchar"),
-                        counter("wchar"),
-                    ],
+                    [stat.cpu_ticks, counter("rchar"), counter("wchar")],
                 );
             }
             // The supervisor is the subreaper for only this command, so its
@@ -372,12 +368,6 @@ impl Drop for ExecutionOwner {
     }
 }
 
-/// Share of one core, in percent, that a process tree must spend between two
-/// samples for [`DescendantActivity::worked_since`] to count it as work. Timer
-/// wakeups and socket keepalives of an idle-but-alive tree stay well below it.
-const MIN_WORK_CPU_PERCENT_OF_INTERVAL: u128 = 5;
-
-/// Per process identity: `[cpu nanoseconds, rchar, wchar]`.
 #[derive(Default)]
 pub struct DescendantActivity {
     counters: std::collections::BTreeMap<(u32, u64), [u64; 3]>,
@@ -395,61 +385,6 @@ impl DescendantActivity {
             })
         })
     }
-
-    /// Whether the tree did real work over `interval` since `previous`: its
-    /// CPU time advanced by at least a meaningful share of one core. I/O
-    /// counters alone are not work (keepalive reads trickle them forever). A
-    /// process first seen in this sample contributes all of its CPU time, which
-    /// it spent since `previous`.
-    pub fn worked_since(&self, previous: &Self, interval: std::time::Duration) -> bool {
-        let cpu_nanos: u128 = self
-            .counters
-            .iter()
-            .map(|(identity, [cpu, ..])| {
-                let before = previous
-                    .counters
-                    .get(identity)
-                    .map_or(0, |before| before[0]);
-                u128::from(cpu.saturating_sub(before))
-            })
-            .sum();
-        cpu_nanos > 0 && cpu_nanos * 100 >= interval.as_nanos() * MIN_WORK_CPU_PERCENT_OF_INTERVAL
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn linux_cpu_ticks_to_nanos(ticks: u64) -> u64 {
-    static TICKS_PER_SECOND: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let per_second = *TICKS_PER_SECOND.get_or_init(|| {
-        // SAFETY: sysconf has no preconditions.
-        let value = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-        u64::try_from(value).ok().filter(|v| *v > 0).unwrap_or(100)
-    });
-    ticks.saturating_mul(1_000_000_000 / per_second)
-}
-
-/// `proc_taskinfo` reports CPU time in Mach absolute time units, which are
-/// nanoseconds only on Intel.
-#[cfg(all(unix, not(target_os = "linux")))]
-fn mach_cpu_time_to_nanos(units: u64) -> u64 {
-    #[cfg(target_os = "macos")]
-    {
-        static TIMEBASE: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
-        let (numer, denom) = *TIMEBASE.get_or_init(|| {
-            let mut info = libc::mach_timebase_info { numer: 0, denom: 0 };
-            // SAFETY: `info` is a valid, writable timebase struct.
-            #[allow(deprecated)]
-            let status = unsafe { libc::mach_timebase_info(&mut info) };
-            if status == 0 && info.numer > 0 && info.denom > 0 {
-                (u64::from(info.numer), u64::from(info.denom))
-            } else {
-                (1, 1)
-            }
-        });
-        u64::try_from(u128::from(units) * u128::from(numer) / u128::from(denom)).unwrap_or(u64::MAX)
-    }
-    #[cfg(not(target_os = "macos"))]
-    units
 }
 
 fn bounded_drain_wait_handle(
@@ -3166,10 +3101,9 @@ fn unix_descendant_activity(
         };
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         process.started_at.hash(&mut hasher);
-        activity.counters.insert(
-            (pid, hasher.finish()),
-            [mach_cpu_time_to_nanos(cpu_time), 0, 0],
-        );
+        activity
+            .counters
+            .insert((pid, hasher.finish()), [cpu_time, 0, 0]);
     }
     activity
 }
