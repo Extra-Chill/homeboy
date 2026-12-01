@@ -168,17 +168,28 @@ fn same_clippy_error_from_different_workspaces_has_equal_fingerprints() {
 fn bounded_baseline_gate_reaps_background_descendants_before_reader_join() {
     let temp = tempfile::tempdir().expect("tempdir");
     let pid_file = temp.path().join("descendant.pid");
+    // Publish the pid atomically: `>` creates the file before `echo` writes
+    // it, so a cancellation between the two would leave an empty pid file.
+    let staged_pid_file = temp.path().join("descendant.pid.tmp");
+    // The descendant's `$0` carries a marker unique to this tempdir, so the
+    // test can find it in the process table without trusting the pid file.
+    let marker = temp.path().join("gate-descendant-marker");
     let report = run_gate_command_with_timeout(
         temp.path(),
         1,
         &format!(
-            "sh -c 'trap \"\" TERM; while :; do sleep 1; done' & echo $! > '{}'; wait",
-            pid_file.display()
+            "sh -c 'trap \"\" TERM; while :; do sleep 1; done' '{marker}' & echo $! > '{staged}'; mv '{staged}' '{published}'; wait",
+            marker = marker.display(),
+            staged = staged_pid_file.display(),
+            published = pid_file.display(),
         ),
         AgentTaskGateVisibility::Visible,
         AgentTaskGateRevealPolicy::FullEvidence,
         temp.path(),
-        Duration::from_millis(20),
+        // Long enough that the shell always forks the descendant and publishes
+        // its pid before cancellation; `wait` never returns on its own, so the
+        // gate still always times out.
+        Duration::from_secs(2),
         &AgentTaskGateEnvironmentPolicy::default(),
         &[],
     )
@@ -187,14 +198,28 @@ fn bounded_baseline_gate_reaps_background_descendants_before_reader_join() {
     assert_eq!(report.status, AgentTaskGateStatus::Failed);
     assert_eq!(report.exit_code, 124);
     assert!(report.stderr.contains("was cancelled"));
-    let descendant_pid = std::fs::read_to_string(pid_file)
-        .expect("descendant pid")
+    let descendant_pid = std::fs::read_to_string(&pid_file)
+        .expect("descendant pid published before the gate timed out")
         .trim()
         .parse::<libc::pid_t>()
         .expect("numeric descendant pid");
     assert!(
         !homeboy_engine_primitives::command::process_is_running(descendant_pid as u32),
         "bounded baseline gate left descendant {descendant_pid} runnable"
+    );
+    let processes = Command::new("ps")
+        .args(["-A", "-o", "pid=,args="])
+        .output()
+        .expect("list processes");
+    let marker = marker.display().to_string();
+    let survivors: Vec<_> = String::from_utf8_lossy(&processes.stdout)
+        .lines()
+        .filter(|line| line.contains(&marker))
+        .map(str::to_string)
+        .collect();
+    assert!(
+        survivors.is_empty(),
+        "bounded baseline gate left marked descendants running: {survivors:?}"
     );
 }
 

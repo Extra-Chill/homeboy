@@ -12340,13 +12340,8 @@ impl crate::agent_task_service::CookRecoveryPerformer for RegatePublishRecoveryP
             hydrate_gate_proof_run_id: Some(run_id.to_string()),
             ..Default::default()
         };
-        let value = recover_cook_pr_with_backend_and_review_form(
-            run_id,
-            request.review_form.clone(),
-            request.review_overrides.clone(),
-            preflight,
-            &mut backend,
-        )?;
+        let value =
+            recover_cook_pr_with_backend_and_review_form(run_id, request, preflight, &mut backend)?;
         self.created.set(self.created.get() + backend.create_count);
         self.updated
             .set(self.updated.get() + usize::from(backend.updated));

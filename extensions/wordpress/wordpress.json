@@ -7,7 +7,7 @@
   "author": "Extra Chill",
   "wp_codebox": {
     "minimum_version": "0.21.0",
-    "ref": "v0.34.3"
+    "ref": "v0.34.4"
   },
   "env_provider": {
     "script": "scripts/env-provider.js"
