@@ -83,6 +83,14 @@ pub const RUNNER_WORKSPACE_DRY_RUN_PASSES: usize = 1;
 /// that let 9.2 GB accumulate unreclaimed (#11073).
 pub const LEAKED_TEST_HOME_MIN_AGE_HOURS: u64 = 1;
 
+/// Idle floor before a linked worktree discovered on disk with no Homeboy
+/// record is reclaimable by the cleanup sweep.
+///
+/// A fixed floor for the same reason as [`RUNNER_MIN_AGE_HOURS`]: Git proves
+/// nothing would be lost, and the floor only covers the window in which a
+/// worktree was just created or touched by an owner Homeboy cannot observe.
+pub const UNRECORDED_WORKTREE_MIN_IDLE_HOURS: u64 = 24;
+
 /// Ceiling on retained abandoned isolated test homes, in bytes.
 ///
 /// A day count cannot bound this directory. Each abandoned home can carry a
@@ -162,6 +170,7 @@ pub struct CleanupPolicy {
     pub runner_workspace_page_limit: usize,
     pub leaked_test_home_min_age_hours: u64,
     pub leaked_test_home_max_total_bytes: u64,
+    pub unrecorded_worktree_min_idle_hours: u64,
     pub limit: i64,
     pub terminal_run_guard: bool,
 }
@@ -316,6 +325,7 @@ pub fn cleanup_policy_from_retention(
         runner_workspace_page_limit: RUNNER_WORKSPACE_PAGE_LIMIT,
         leaked_test_home_min_age_hours: LEAKED_TEST_HOME_MIN_AGE_HOURS,
         leaked_test_home_max_total_bytes: LEAKED_TEST_HOME_MAX_TOTAL_BYTES,
+        unrecorded_worktree_min_idle_hours: UNRECORDED_WORKTREE_MIN_IDLE_HOURS,
         limit,
         terminal_run_guard: true,
     })

@@ -4872,6 +4872,29 @@ fn unrecorded_worktree_fixture() -> (tempfile::TempDir, tempfile::TempDir, PathB
     (source, remote, worktree)
 }
 
+/// Age the files that record a worktree's `HEAD` movement past the
+/// unrecorded idle floor.
+fn backdate_worktree_activity(worktree: &Path) {
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 86_400);
+    let git_dir = PathBuf::from(
+        String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "--path-format=absolute", "--git-dir"])
+                .current_dir(worktree)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim(),
+    );
+    for path in [git_dir.join("HEAD"), git_dir.join("logs/HEAD")] {
+        if let Ok(file) = fs::File::open(&path) {
+            let _ = file.set_modified(old);
+        }
+    }
+}
+
 fn unrecorded_store() -> (tempfile::TempDir, PathBuf) {
     let data_root = tempfile::tempdir().unwrap();
     let store = data_root.path().join("task-worktrees");
@@ -4975,20 +4998,32 @@ fn cleanup_offers_and_removes_unrecorded_worktrees_from_recorded_sources() {
         let mut anchor = fixture_record(source.path(), &source.path().join("gone"));
         anchor.state = TaskWorktreeState::Removed;
         write_record(&store, &anchor).unwrap();
-        let mut options = WorktreeCleanupOptions {
-            force: false,
-            dry_run: true,
-            cleanup_branches: false,
-            allow_unmerged_branches: false,
-            reaper: None,
+        let mut page = WorktreeCleanupPageOptions {
+            cleanup: WorktreeCleanupOptions {
+                force: false,
+                dry_run: true,
+                cleanup_branches: false,
+                allow_unmerged_branches: false,
+                reaper: None,
+            },
+            limit: usize::MAX,
+            cursor: None,
+            deadline: None,
         };
-        let mut plan = cleanup_with_store(options.clone(), &store).unwrap();
-        unrecorded::append_cleanup(&mut plan, &options, &store, None).unwrap();
+        let mut fresh = cleanup_with_store(page.cleanup.clone(), &store).unwrap();
+        unrecorded::append_cleanup(&mut fresh, &page, &store).unwrap();
+        assert!(
+            fresh.candidates.is_empty(),
+            "the idle floor protects new work"
+        );
+        backdate_worktree_activity(&worktree);
+        let mut plan = cleanup_with_store(page.cleanup.clone(), &store).unwrap();
+        unrecorded::append_cleanup(&mut plan, &page, &store).unwrap();
         assert_eq!(plan.candidates.len(), 1);
         assert!(worktree.exists());
-        options.dry_run = false;
-        let mut applied = cleanup_with_store(options.clone(), &store).unwrap();
-        unrecorded::append_cleanup(&mut applied, &options, &store, None).unwrap();
+        page.cleanup.dry_run = false;
+        let mut applied = cleanup_with_store(page.cleanup.clone(), &store).unwrap();
+        unrecorded::append_cleanup(&mut applied, &page, &store).unwrap();
         assert_eq!(applied.removed.len(), 1);
         assert!(!worktree.exists());
     });

@@ -258,10 +258,12 @@ pub(super) fn cleanup_with_store_page(
     let mut candidates = Vec::new();
     let mut removed = Vec::new();
     let mut skipped = Vec::new();
+    // A cursor into the unrecorded phase means every record was already
+    // processed by an earlier page.
     let mut records = scan_registry(store)?.0.into_iter().filter(|record| {
-        page.cursor
-            .as_ref()
-            .is_none_or(|cursor| record.id > *cursor)
+        page.cursor.as_ref().is_none_or(|cursor| {
+            !cursor.starts_with(unrecorded::UNRECORDED_CURSOR_PREFIX) && record.id > *cursor
+        })
     });
     let concurrency = std::thread::available_parallelism()
         .map_or(1, usize::from)
@@ -558,7 +560,10 @@ fn inspect_cleanup_record(
     }
 }
 
-fn cleanup_continuation(page: &WorktreeCleanupPageOptions, cursor: Option<&str>) -> String {
+pub(super) fn cleanup_continuation(
+    page: &WorktreeCleanupPageOptions,
+    cursor: Option<&str>,
+) -> String {
     let cursor = cursor
         .map(|cursor| format!(" --cursor {}", shell_arg(cursor)))
         .unwrap_or_default();
@@ -571,7 +576,7 @@ fn cleanup_continuation(page: &WorktreeCleanupPageOptions, cursor: Option<&str>)
     )
 }
 
-fn deadline_exhausted(deadline: Option<std::time::Instant>) -> bool {
+pub(super) fn deadline_exhausted(deadline: Option<std::time::Instant>) -> bool {
     deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline)
 }
 
