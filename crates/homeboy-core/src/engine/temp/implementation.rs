@@ -2589,11 +2589,15 @@ mod tests {
     fn remote_shell_owner_protects_active_workload_and_reclaims_terminal_bytes() {
         with_isolated_home(|home| {
             let ready = home.path().join("ready");
+            let ready_partial = home.path().join("ready.partial");
             let release = home.path().join("release");
+            // Publish the readiness file with a rename so the test never reads it
+            // between the shell creating it and writing the path into it.
             let command = format!(
-                "printf '%s' \"$TMPDIR\" > {} && mkdir -p \"$TMPDIR/compiler-target\" && printf target > \"$TMPDIR/compiler-target/object\" && n=0; while [ ! -f {} ] && [ $n -lt 12000 ]; do sleep 0.01; n=$((n+1)); done",
-                crate::error::posix_quote_arg(&ready.display().to_string()),
-                crate::error::posix_quote_arg(&release.display().to_string()),
+                "mkdir -p \"$TMPDIR/compiler-target\" && printf target > \"$TMPDIR/compiler-target/object\" && printf '%s' \"$TMPDIR\" > {partial} && mv {partial} {ready} && n=0; while [ ! -f {release} ] && [ $n -lt 12000 ]; do sleep 0.01; n=$((n+1)); done",
+                partial = crate::error::posix_quote_arg(&ready_partial.display().to_string()),
+                ready = crate::error::posix_quote_arg(&ready.display().to_string()),
+                release = crate::error::posix_quote_arg(&release.display().to_string()),
             );
             let wrapper = RuntimeTempOwner::remote_shell_command(
                 &command,
@@ -2606,7 +2610,7 @@ mod tests {
                 .spawn()
                 .expect("launch representative remote shell workload");
 
-            for _ in 0..100 {
+            for _ in 0..3_000 {
                 if ready.exists() {
                     break;
                 }

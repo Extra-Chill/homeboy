@@ -612,8 +612,8 @@ pub(super) fn enforce_declared_legal_set(
 }
 
 /// A `--verify-ci` Cook's CI receipt is part of its diagnosis. While CI is
-/// pending the driver polls it on its own, so watching is the only legal next
-/// action and no recovery is offered.
+/// pending the receipt's own next actions are the legal ones: watching while
+/// the driver polls, `recover` once the driver stopped waiting.
 fn attach_verify_ci(value: &mut Value, run_id: &str) {
     let Ok(Some(ci)) = agent_task_service::cook_ci_status(run_id) else {
         return;

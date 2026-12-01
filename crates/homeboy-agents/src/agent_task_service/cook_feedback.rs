@@ -1,9 +1,10 @@
 //! `agent-task cook-feedback`: record review feedback and admit the
 //! continuation that consumes it, or refuse.
 //!
-//! Feedback is never left pending without a consumer: either the recovery
-//! planner admits a continuation and its run ID is returned, or the finding is
-//! withdrawn and the submission fails with the planner's refusal.
+//! Feedback is never left pending without a consumer: a Cook driver waiting
+//! on required CI takes it on its next poll, or the recovery planner admits a
+//! continuation and its run ID is returned, or the finding is withdrawn and
+//! the submission fails with the planner's refusal.
 
 use serde_json::Value;
 
@@ -96,6 +97,26 @@ pub fn submit_cook_feedback(submission: CookFeedbackSubmission) -> Result<Value>
                 Value::Null,
             ))
         }
+    }
+    // A driver waiting on CI holds the continuation claim for the whole wait;
+    // the wait yields to the feedback and dispatches the next attempt itself.
+    let recipes = super::CookRecipeStore::from_current_data_root()?;
+    if super::cook_ci::driver_awaits_ci(&recipes, cook_id)? {
+        let watch = format!(
+            "homeboy agent-task status {} --watch",
+            homeboy_core::error::posix_quote_arg(cook_id)
+        );
+        return Ok(result(
+            None,
+            serde_json::json!({
+                "step": {
+                    "kind": "none",
+                    "reason": "The Cook driver is waiting on required CI; it stops waiting on its next poll and dispatches the next attempt with this feedback",
+                },
+                "next_action": watch,
+            }),
+            feedback,
+        ));
     }
     match admit_continuation(cook_id) {
         Ok((run_id, recovery)) => Ok(result(Some(run_id), recovery, feedback)),

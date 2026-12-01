@@ -57,64 +57,77 @@ impl CookCiSource for FakeChecks {
     }
 }
 
-#[test]
-fn verify_ci_red_check_dispatches_a_feedback_attempt_and_cancelled_check_repolls() {
-    homeboy_core::test_support::with_isolated_home(|home| {
-        // Recovery confirms the published PR is still open before it admits
-        // a revision on its branch.
-        let bin = home.path().join("fake-gh-bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        homeboy_test_support::write_executable(
-            &bin.join("gh"),
-            r#"#!/bin/sh
+/// A `--verify-ci` Cook whose first attempt published `pr` and whose CI
+/// receipt reads `awaiting_ci`, with a `gh` that reports the PR open. Returns
+/// the published attempt and the guard that keeps the fake `gh` on `PATH`.
+fn published_awaiting_ci_cook(
+    home: &tempfile::TempDir,
+    cook_id: &str,
+    pr: &str,
+) -> (String, homeboy_core::test_support::EnvVarGuard) {
+    // Recovery confirms the published PR is still open before it admits
+    // a revision on its branch.
+    let bin = home.path().join("fake-gh-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    homeboy_test_support::write_executable(
+        &bin.join("gh"),
+        r#"#!/bin/sh
 case "$*" in
   *'--json state') echo '{"state":"OPEN"}' ;;
   *) printf 'unexpected gh call: %s\n' "$*" >&2; exit 1 ;;
 esac
 "#,
-            0o755,
+        0o755,
+    )
+    .unwrap();
+    let path = homeboy_core::test_support::EnvVarGuard::set(
+        "PATH",
+        format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+    );
+    let mut options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
+    options.retry_policy.max_attempts = 2;
+    options.gates.verify_ci = true;
+    persist_initial_recipe(&options).unwrap();
+    crate::agent_task_service::cook_pre_execution::materialize_initial_cook_attempt(&options)
+        .unwrap();
+    let first = options.identity.initial_run_id.clone();
+    agent_task_lifecycle::rewrite_record_for_test(&first, |record| {
+        record.set_state_for_test(RunExecutionState::Succeeded);
+        record.lifecycle.execution.state = record.state().into();
+    })
+    .unwrap();
+    let store = test_lifecycle_store();
+    let worktree = home.path().join("published-worktree");
+    store
+        .record_promotion(
+            &first,
+            serde_json::to_value(promotion_with_existing_path(&first, &worktree)).unwrap(),
         )
         .unwrap();
-        let _path = homeboy_core::test_support::EnvVarGuard::set(
-            "PATH",
-            format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
-        );
+    agent_task_lifecycle::record_cook_finalization_in_store(
+        &store,
+        &first,
+        serde_json::json!({"status": "draft_published", "pr_url": pr}),
+    )
+    .unwrap();
+    // The receipt publication writes for a `--verify-ci` Cook.
+    save(
+        &CookRecipeStore::for_lifecycle_store(&store),
+        cook_id,
+        &serde_json::json!({"cook_id": cook_id, "pr_url": pr, "status": "awaiting_ci"}),
+    )
+    .unwrap();
+    (first, path)
+}
+
+#[test]
+fn verify_ci_red_check_dispatches_a_feedback_attempt_and_cancelled_check_repolls() {
+    homeboy_core::test_support::with_isolated_home(|home| {
         let cook_id = "cook-verify-ci-red";
         let pr = "https://github.com/example/fixture/pull/1";
-        let mut options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
-        options.retry_policy.max_attempts = 2;
-        options.gates.verify_ci = true;
-        persist_initial_recipe(&options).unwrap();
-        crate::agent_task_service::cook_pre_execution::materialize_initial_cook_attempt(&options)
-            .unwrap();
-        let first = options.identity.initial_run_id.clone();
-        agent_task_lifecycle::rewrite_record_for_test(&first, |record| {
-            record.set_state_for_test(RunExecutionState::Succeeded);
-            record.lifecycle.execution.state = record.state().into();
-        })
-        .unwrap();
+        let (first, _path) = published_awaiting_ci_cook(home, cook_id, pr);
         let store = test_lifecycle_store();
-        let worktree = home.path().join("published-worktree");
-        store
-            .record_promotion(
-                &first,
-                serde_json::to_value(promotion_with_existing_path(&first, &worktree)).unwrap(),
-            )
-            .unwrap();
-        agent_task_lifecycle::record_cook_finalization_in_store(
-            &store,
-            &first,
-            serde_json::json!({"status": "draft_published", "pr_url": pr}),
-        )
-        .unwrap();
-        // The receipt publication writes for a `--verify-ci` Cook.
         let recipes = CookRecipeStore::for_lifecycle_store(&store);
-        save(
-            &recipes,
-            cook_id,
-            &serde_json::json!({"cook_id": cook_id, "pr_url": pr, "status": "awaiting_ci"}),
-        )
-        .unwrap();
 
         let checks = FakeChecks {
             states: Mutex::new(vec!["CANCELLED", "FAILURE"]),
@@ -155,10 +168,7 @@ esac
                     &mut exit_code,
                     CookCiWait {
                         source: &checks,
-                        cadence: CookCiPollCadence {
-                            interval: Duration::from_secs(60),
-                            max_polls: 5,
-                        },
+                        cadence: CookCiPollCadence::DEFAULT,
                         sleep: &mut |_| sleeps += 1,
                         dispatch_retry: &dispatch_ci_retry_through_recovery,
                     },
@@ -255,5 +265,275 @@ esac
         assert_eq!(redispatched, None);
         assert_eq!(again.status, CookStatus::Queued);
         assert_eq!(load_recipe(cook_id).unwrap().attempts.len(), 2);
+    });
+}
+
+/// Review feedback submitted while the driver waits on CI is recorded, not
+/// refused as an in-flight continuation, and the wait yields to it: the next
+/// poll dispatches the follow-up attempt through the same claim hand-over red
+/// CI uses. Before the driver reaches its CI wait, feedback is still refused.
+#[test]
+fn review_feedback_during_the_ci_wait_dispatches_the_next_attempt() {
+    homeboy_core::test_support::with_isolated_home(|home| {
+        let cook_id = "cook-verify-ci-review";
+        let pr = "https://github.com/example/fixture/pull/2";
+        let (first, _path) = published_awaiting_ci_cook(home, cook_id, pr);
+        let store = test_lifecycle_store();
+        let recipes = CookRecipeStore::for_lifecycle_store(&store);
+        recipes
+            .enqueue_terminal_continuation(cook_id, &first)
+            .unwrap();
+        let submission = |text: &str| crate::agent_task_service::CookFeedbackSubmission {
+            cook_id: cook_id.into(),
+            candidate: Some("head-1".into()),
+            author: "reviewer".into(),
+            source: "review".into(),
+            text: text.into(),
+            idempotency_key: None,
+        };
+        let checks = FakeChecks {
+            states: Mutex::new(vec!["IN_PROGRESS"]),
+            reruns: AtomicUsize::new(0),
+        };
+        let mut report = crate::agent_task_notify::terminal_attempt_report(
+            cook_id,
+            &first,
+            CookStatus::AwaitingCi,
+        );
+        report.disposition = CookDisposition::InFlight;
+        let mut exit_code = 0;
+        let (mut sleeps, mut submitted) = (0, None);
+        let mut successor = None;
+        let detached: Arc<dyn AgentTaskCookAttemptDispatcher> =
+            Arc::new(AcceptedDetachedAttemptDispatcher);
+        let job = crate::agent_task_service::run_terminal_cook_continuation(
+            &recipes,
+            cook_id,
+            &first,
+            &|_| Ok(Some(detached.clone())),
+            |_, _| {
+                // The owner is not in its CI wait yet: still refused.
+                let refused =
+                    crate::agent_task_service::submit_cook_feedback(submission("Too early"))
+                        .expect_err("an owner outside the CI wait refuses feedback");
+                assert!(refused.message.contains("is in flight"), "{refused:?}");
+
+                crate::agent_task_service::cook::report_cook_progress(
+                    &store,
+                    None,
+                    cook_id,
+                    &first,
+                    crate::agent_task_service::cook_ci::AWAITING_CI_PHASE,
+                    1,
+                    Some("waiting for required PR checks"),
+                )?;
+                successor = settle_awaiting_ci(
+                    &recipes,
+                    &mut report,
+                    &mut exit_code,
+                    CookCiWait {
+                        source: &checks,
+                        cadence: CookCiPollCadence::DEFAULT,
+                        sleep: &mut |_| {
+                            sleeps += 1;
+                            if submitted.is_none() {
+                                submitted = Some(crate::agent_task_service::submit_cook_feedback(
+                                    submission("Rename the helper"),
+                                ));
+                            }
+                        },
+                        dispatch_retry: &dispatch_ci_retry_through_recovery,
+                    },
+                )?;
+                Ok((exit_code, report.disposition, None))
+            },
+            Value::Null,
+            Value::Null,
+        );
+        let accepted = submitted
+            .expect("feedback was submitted during the wait")
+            .expect("a CI-waiting owner records feedback");
+        assert!(accepted["run_id"].is_null(), "{accepted:#}");
+        assert_eq!(accepted["created"], true);
+        assert!(accepted["recovery"]["step"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("waiting on required CI"));
+
+        let receipt = cook_ci_status_in(&recipes, cook_id).unwrap().unwrap();
+        let successor = successor.unwrap_or_else(|| panic!("{receipt:#}"));
+        assert_eq!(sleeps, 1, "the poll after the feedback ends the wait");
+        assert_eq!(checks.reruns.load(Ordering::SeqCst), 0);
+        match job {
+            Ok(crate::agent_task_service::WorkJobStep::Complete(result)) => {
+                assert_eq!(result["exit_code"], 75, "{result:#}");
+            }
+            Ok(_) => panic!("the worker job keeps supervising a handed-over continuation"),
+            Err(error) => panic!("the worker job failed: {error:?}"),
+        }
+        assert_eq!(receipt["status"], "ci_retrying");
+        assert_eq!(receipt["retry_cause"], "review_feedback");
+        assert_eq!(receipt["successor_run_id"], successor.as_str());
+        assert_eq!(
+            crate::agent_task_service::cook_ci_next_actions(&receipt),
+            [format!("homeboy agent-task status {successor} --watch")]
+        );
+        assert!(
+            crate::agent_task_service::cook_ci_reason(&receipt).contains("review feedback arrived")
+        );
+        assert_eq!(report.status, CookStatus::Queued);
+        assert!(report
+            .stop_reason
+            .as_deref()
+            .unwrap()
+            .contains("Review feedback arrived"));
+        let recipe = load_recipe(cook_id).unwrap();
+        assert_eq!(recipe.attempts.len(), 2);
+        assert_eq!(recipe.attempts[1].run_id, successor);
+        let plan = store.read_controller_plan(&successor).unwrap();
+        assert_eq!(plan.tasks[0].inputs["cook_loop"]["operator_feedback"], true);
+        let feedback = crate::agent_task_feedback::CookFeedbackStore::new(store.data_root())
+            .list(cook_id)
+            .unwrap();
+        let pending = feedback
+            .iter()
+            .filter(|item| item.state == crate::agent_task_feedback::FeedbackState::Pending)
+            .collect::<Vec<_>>();
+        let [item] = pending.as_slice() else {
+            panic!("one pending review item: {feedback:?}");
+        };
+        assert_eq!(item.source, "review");
+        assert_eq!(item.text, "Rename the helper");
+    });
+}
+
+/// A check source whose poll records review feedback while it runs, the way
+/// a reviewer can submit while the driver's poll is in flight.
+struct SubmitDuringPoll<'a> {
+    inner: FakeChecks,
+    submit: std::cell::RefCell<Option<Box<dyn FnOnce() + 'a>>>,
+}
+
+impl CookCiSource for SubmitDuringPoll<'_> {
+    fn pull(&self, url: &str) -> Result<CookPrState> {
+        self.inner.pull(url)
+    }
+    fn checks(&self, url: &str) -> Result<(String, Vec<Value>)> {
+        if let Some(submit) = self.submit.borrow_mut().take() {
+            submit();
+        }
+        self.inner.checks(url)
+    }
+    fn log_excerpt(&self, url: &str, check: &Value) -> Result<Option<String>> {
+        self.inner.log_excerpt(url, check)
+    }
+    fn rerun(&self, url: &str, checks: &[Value]) -> Result<()> {
+        self.inner.rerun(url, checks)
+    }
+}
+
+/// Feedback admitted while a poll is in flight is consumed even when that
+/// poll comes back green: the Cook does not settle `review_ready` with the
+/// feedback pending, and the next attempt carries it.
+#[test]
+fn review_feedback_during_a_green_poll_dispatches_the_next_attempt() {
+    homeboy_core::test_support::with_isolated_home(|home| {
+        let cook_id = "cook-verify-ci-green-race";
+        let pr = "https://github.com/example/fixture/pull/3";
+        let (first, _path) = published_awaiting_ci_cook(home, cook_id, pr);
+        let store = test_lifecycle_store();
+        let recipes = CookRecipeStore::for_lifecycle_store(&store);
+        recipes
+            .enqueue_terminal_continuation(cook_id, &first)
+            .unwrap();
+        let submitted = std::cell::RefCell::new(None);
+        let checks = SubmitDuringPoll {
+            inner: FakeChecks {
+                states: Mutex::new(vec!["SUCCESS"]),
+                reruns: AtomicUsize::new(0),
+            },
+            submit: std::cell::RefCell::new(Some(Box::new(|| {
+                *submitted.borrow_mut() = Some(crate::agent_task_service::submit_cook_feedback(
+                    crate::agent_task_service::CookFeedbackSubmission {
+                        cook_id: cook_id.into(),
+                        candidate: Some("head-1".into()),
+                        author: "reviewer".into(),
+                        source: "review".into(),
+                        text: "Rename the helper".into(),
+                        idempotency_key: None,
+                    },
+                ));
+            }))),
+        };
+        let mut report = crate::agent_task_notify::terminal_attempt_report(
+            cook_id,
+            &first,
+            CookStatus::AwaitingCi,
+        );
+        report.disposition = CookDisposition::InFlight;
+        let mut exit_code = 0;
+        let mut successor = None;
+        let detached: Arc<dyn AgentTaskCookAttemptDispatcher> =
+            Arc::new(AcceptedDetachedAttemptDispatcher);
+        let job = crate::agent_task_service::run_terminal_cook_continuation(
+            &recipes,
+            cook_id,
+            &first,
+            &|_| Ok(Some(detached.clone())),
+            |_, _| {
+                crate::agent_task_service::cook::report_cook_progress(
+                    &store,
+                    None,
+                    cook_id,
+                    &first,
+                    crate::agent_task_service::cook_ci::AWAITING_CI_PHASE,
+                    1,
+                    Some("waiting for required PR checks"),
+                )?;
+                successor = settle_awaiting_ci(
+                    &recipes,
+                    &mut report,
+                    &mut exit_code,
+                    CookCiWait {
+                        source: &checks,
+                        cadence: CookCiPollCadence::DEFAULT,
+                        sleep: &mut |_| panic!("the green poll ends the wait"),
+                        dispatch_retry: &dispatch_ci_retry_through_recovery,
+                    },
+                )?;
+                Ok((exit_code, report.disposition, None))
+            },
+            Value::Null,
+            Value::Null,
+        );
+        let accepted = submitted
+            .take()
+            .expect("feedback was submitted during the poll")
+            .expect("a CI-waiting owner records feedback");
+        assert!(accepted["run_id"].is_null(), "{accepted:#}");
+
+        let receipt = cook_ci_status_in(&recipes, cook_id).unwrap().unwrap();
+        let successor = successor.unwrap_or_else(|| panic!("{receipt:#}"));
+        assert!(matches!(
+            job,
+            Ok(crate::agent_task_service::WorkJobStep::Complete(_))
+        ));
+        assert_eq!(receipt["status"], "ci_retrying");
+        assert_eq!(receipt["retry_cause"], "review_feedback");
+        assert_eq!(receipt["evidence"]["status"], "verified");
+        assert_eq!(receipt["successor_run_id"], successor.as_str());
+        assert_eq!(report.status, CookStatus::Queued);
+        let recipe = load_recipe(cook_id).unwrap();
+        assert_eq!(recipe.attempts.len(), 2);
+        assert_eq!(recipe.attempts[1].run_id, successor);
+        let plan = store.read_controller_plan(&successor).unwrap();
+        assert_eq!(plan.tasks[0].inputs["cook_loop"]["operator_feedback"], true);
+        let feedback = crate::agent_task_feedback::CookFeedbackStore::new(store.data_root())
+            .list(cook_id)
+            .unwrap();
+        let [item] = feedback.as_slice() else {
+            panic!("one review item: {feedback:?}");
+        };
+        assert_eq!(item.text, "Rename the helper");
     });
 }

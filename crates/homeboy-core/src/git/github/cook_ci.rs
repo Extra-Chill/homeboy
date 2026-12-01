@@ -39,8 +39,8 @@ impl CookPrState {
 pub trait CookCiSource {
     fn pull(&self, pr_url: &str) -> Result<CookPrState>;
     fn checks(&self, pr_url: &str) -> Result<(String, Vec<Value>)>;
-    /// Tail of a failing check's log, when the transport can read it. The
-    /// excerpt is what the next Cook attempt receives as CI feedback.
+    /// Failure excerpt of a failing check's log, when the transport can read
+    /// it. The excerpt is what the next Cook attempt receives as CI feedback.
     fn log_excerpt(&self, _pr_url: &str, _check: &Value) -> Result<Option<String>> {
         Ok(None)
     }
@@ -55,22 +55,185 @@ pub trait CookCiSource {
 pub const LOG_EXCERPT_MAX_LINES: usize = 60;
 pub const LOG_EXCERPT_MAX_BYTES: usize = 6_000;
 
-/// The bounded tail of `log`, with GitHub Actions timestamps stripped.
-pub fn log_excerpt_tail(log: &str) -> Option<String> {
+/// Characters kept of one log line; JSON test events embed whole captures.
+const LOG_EXCERPT_MAX_LINE_CHARS: usize = 400;
+
+/// Why a log line identifies a failure, which decides its context window and
+/// its claim on the excerpt budget: variants are listed most important first.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FailureLine {
+    /// A failed test (`FAIL [`, `"event":"failed"`, `... FAILED`, `---- t stdout ----`):
+    /// the lines after it are the test's captured panic or stdout.
+    Test,
+    /// A panic, stack overflow or compiler diagnostic.
+    Diagnostic,
+    /// A workflow `::error` or `##[error]` annotation at the start of a line.
+    /// Workflow script source that merely echoes one is not an annotation.
+    Annotation,
+    /// The run's verdict (`test result: FAILED`, `N passed; M failed`).
+    Summary,
+}
+
+impl FailureLine {
+    /// Lines of context kept before and after a matched line.
+    fn context(self, line: &str) -> (usize, usize) {
+        match self {
+            // A JSON test event carries its captured output inline.
+            Self::Test if line.starts_with('{') => (0, 0),
+            Self::Test => (1, 8),
+            Self::Diagnostic => (2, 3),
+            Self::Annotation | Self::Summary => (0, 0),
+        }
+    }
+}
+
+fn classify_failure_line(line: &str) -> Option<FailureLine> {
+    let trimmed = line.trim_start();
+    let test = ["FAIL [", "SIGABRT [", "SIGSEGV [", "TIMEOUT ["]
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+        || line.contains("\"event\":\"failed\"")
+        || (trimmed.starts_with("test ") && trimmed.ends_with(" FAILED"))
+        || (trimmed.starts_with("---- ") && trimmed.ends_with(" ----"));
+    if test {
+        return Some(FailureLine::Test);
+    }
+    if trimmed.starts_with("test result: FAILED")
+        || (line.contains("FAILED.") && line.contains(" passed;") && line.contains(" failed"))
+        || (line.contains(" tests run: ") && line.contains(" failed"))
+    {
+        return Some(FailureLine::Summary);
+    }
+    if line.contains("panicked at")
+        || line.contains("has overflowed its stack")
+        || trimmed.starts_with("error[E")
+        || trimmed.starts_with("error:")
+    {
+        return Some(FailureLine::Diagnostic);
+    }
+    (trimmed.starts_with("::error") || trimmed.starts_with("##[error]"))
+        .then_some(FailureLine::Annotation)
+}
+
+/// A log line without its GitHub Actions timestamp, ANSI colors or trailing
+/// whitespace, capped at [`LOG_EXCERPT_MAX_LINE_CHARS`].
+fn normalize_log_line(line: &str) -> String {
+    // `2026-01-01T00:00:00.0000000Z message`
+    let line = match line.split_once(' ') {
+        Some((stamp, rest)) if stamp.len() >= 20 && stamp.ends_with('Z') => rest,
+        _ => line,
+    };
+    let mut clean = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else if c != '\u{feff}' {
+            clean.push(c);
+        }
+    }
+    let clean = clean.trim_end();
+    match clean.char_indices().nth(LOG_EXCERPT_MAX_LINE_CHARS) {
+        Some((cut, _)) => format!("{}…", &clean[..cut]),
+        None => clean.to_owned(),
+    }
+}
+
+/// The lines of `log` that identify the failure, each with a little context,
+/// within [`LOG_EXCERPT_MAX_LINES`] and [`LOG_EXCERPT_MAX_BYTES`]. The budget
+/// is filled by priority: the summary verdict first, then failed tests with
+/// their captured output, then panics, stack overflows and compiler errors,
+/// then workflow error annotations, so early noise cannot push a real failure
+/// out. The excerpt keeps log order; repeated lines are kept once and skipped
+/// regions are marked `...`. A log with no such line yields its tail, because
+/// post-job cleanup is noise only when a failure line exists to show instead.
+pub fn failure_log_excerpt(log: &str) -> Option<String> {
     let lines = log
         .lines()
-        .map(|line| {
-            // `2026-01-01T00:00:00.0000000Z message`
-            match line.split_once(' ') {
-                Some((stamp, rest)) if stamp.len() >= 20 && stamp.ends_with('Z') => rest,
-                _ => line,
-            }
-            .trim_end()
-        })
-        .filter(|line| !line.is_empty())
+        .map(normalize_log_line)
+        .filter(|line| !line.trim().is_empty())
         .collect::<Vec<_>>();
+    let classes = lines
+        .iter()
+        .map(|line| classify_failure_line(line))
+        .collect::<Vec<_>>();
+    if classes.iter().all(Option::is_none) {
+        return log_tail(&lines);
+    }
+    let mut selected = std::collections::BTreeSet::new();
+    // A repeated failure line (nextest replays `FAIL` in its summary) adds no
+    // context of its own.
+    let mut anchors = std::collections::HashSet::new();
+    for tier in [
+        FailureLine::Summary,
+        FailureLine::Test,
+        FailureLine::Diagnostic,
+        FailureLine::Annotation,
+    ] {
+        for (index, _) in classes
+            .iter()
+            .enumerate()
+            .filter(|(_, class)| **class == Some(tier))
+        {
+            if !anchors.insert(lines[index].trim()) {
+                continue;
+            }
+            let (before, after) = tier.context(&lines[index]);
+            let window = index.saturating_sub(before)..=(index + after).min(lines.len() - 1);
+            // The whole window when it fits, else the matched line alone.
+            for candidate in [window, index..=index] {
+                let mut grown = selected.clone();
+                grown.extend(candidate);
+                if fits_excerpt_budget(&render_excerpt(&lines, &grown)) {
+                    selected = grown;
+                    break;
+                }
+            }
+        }
+    }
+    log_tail(&render_excerpt(&lines, &selected))
+}
+
+/// The selected lines in log order, each distinct line once, with `...`
+/// wherever lines were skipped between them.
+fn render_excerpt<'a>(
+    lines: &'a [String],
+    selected: &std::collections::BTreeSet<usize>,
+) -> Vec<&'a str> {
+    let mut seen = std::collections::HashSet::new();
+    let mut excerpt = Vec::new();
+    let mut previous: Option<usize> = None;
+    for &index in selected {
+        if !seen.insert(lines[index].trim()) {
+            continue;
+        }
+        if previous.is_some_and(|previous| index > previous + 1) {
+            excerpt.push("...");
+        }
+        excerpt.push(lines[index].as_str());
+        previous = Some(index);
+    }
+    excerpt
+}
+
+fn fits_excerpt_budget(excerpt: &[&str]) -> bool {
+    excerpt.len() <= LOG_EXCERPT_MAX_LINES
+        && excerpt.iter().map(|line| line.len() + 1).sum::<usize>() <= LOG_EXCERPT_MAX_BYTES + 1
+}
+
+/// The last [`LOG_EXCERPT_MAX_LINES`] lines within [`LOG_EXCERPT_MAX_BYTES`].
+fn log_tail<S: AsRef<str>>(lines: &[S]) -> Option<String> {
     let start = lines.len().saturating_sub(LOG_EXCERPT_MAX_LINES);
-    let mut excerpt = lines[start..].join("\n");
+    let mut excerpt = lines[start..]
+        .iter()
+        .map(AsRef::as_ref)
+        .collect::<Vec<_>>()
+        .join("\n");
     if excerpt.len() > LOG_EXCERPT_MAX_BYTES {
         let mut cut = excerpt.len() - LOG_EXCERPT_MAX_BYTES;
         while !excerpt.is_char_boundary(cut) {
@@ -137,7 +300,7 @@ impl CookCiSource for GithubCookCi {
         };
         let (client, repo) = Self::client(pr_url)?;
         let log = client.api_bytes(&format!("{repo}/actions/jobs/{id}/logs"))?;
-        Ok(log_excerpt_tail(&String::from_utf8_lossy(&log)))
+        Ok(failure_log_excerpt(&String::from_utf8_lossy(&log)))
     }
 
     fn rerun(&self, pr_url: &str, checks: &[Value]) -> Result<()> {
@@ -347,7 +510,7 @@ pub fn poll_cook_ci(source: &dyn CookCiSource, pr_url: &str) -> Result<CookCiEvi
                         crate::log_status!("agent-task", "CI log read failed: {}", error);
                         None
                     })
-                    .or_else(|| check["summary"].as_str().and_then(log_excerpt_tail));
+                    .or_else(|| check["summary"].as_str().and_then(failure_log_excerpt));
                 if let Some(excerpt) = excerpt {
                     check["log_excerpt"] = Value::String(excerpt);
                 }
@@ -523,7 +686,7 @@ mod tests {
             }
             fn log_excerpt(&self, _: &str, check: &Value) -> Result<Option<String>> {
                 Ok((check["name"] == "test")
-                    .then(|| log_excerpt_tail("2026-01-01T00:00:00.0000000Z assertion failed"))
+                    .then(|| failure_log_excerpt("2026-01-01T00:00:00.0000000Z assertion failed"))
                     .flatten())
             }
         }
@@ -533,9 +696,74 @@ mod tests {
         assert_eq!(evidence.checks[1]["log_excerpt"], "2 lint errors");
 
         let long = (0..500).map(|n| format!("line {n}")).collect::<Vec<_>>();
-        let tail = log_excerpt_tail(&long.join("\n")).unwrap();
+        let tail = failure_log_excerpt(&long.join("\n")).unwrap();
         assert_eq!(tail.lines().count(), LOG_EXCERPT_MAX_LINES);
         assert!(tail.ends_with("line 499"));
-        assert!(log_excerpt_tail("\n  \n").is_none());
+        assert!(failure_log_excerpt("\n  \n").is_none());
+    }
+    /// Homeboy's own CI (run 46483088810): the failure sits thousands of lines
+    /// above `post-pr-comment.sh` env and git cleanup noise.
+    #[test]
+    fn cook_ci_failure_excerpt_shows_the_failing_test_not_the_cleanup_tail() {
+        let log = include_str!("fixtures/cook-ci-failed-job.log");
+        let excerpt = failure_log_excerpt(log).unwrap();
+        let test = "cook_feedback_and_pre_execution_failure_recovery_queue_a_retry";
+        assert!(excerpt.contains(&format!("FAIL [   8.070s] ( 1699/11067) homeboy-agents agent_task_service::cook::tests::{test}")), "{excerpt}");
+        assert!(
+            excerpt.contains(&format!("{test}' (134206) has overflowed its stack")),
+            "{excerpt}"
+        );
+        assert!(excerpt.contains(
+            "panicked at crates/homeboy-agents/src/agent_task_service/cook_tests.rs:6376:17:"
+        ));
+        assert!(excerpt.contains("recovery test child failed: signal: 6 (SIGABRT)"));
+        assert!(excerpt.contains("test result: FAILED. 11066 passed; 1 failed; 32 ignored"));
+        assert!(!excerpt.contains("git config --local"), "{excerpt}");
+        assert!(!excerpt.contains("Cleaning up orphan processes"));
+        assert!(!excerpt.contains("HOMEBOY_FAILURE_DIGEST_FILE"));
+        // Workflow script source that echoes an annotation is not one.
+        assert!(!excerpt.contains("echo "), "{excerpt}");
+        assert!(excerpt.contains("##[error]Process completed with exit code 1."));
+        assert!(!excerpt.contains('\u{1b}'));
+        assert!(excerpt.lines().count() <= LOG_EXCERPT_MAX_LINES);
+        assert!(excerpt.len() <= LOG_EXCERPT_MAX_BYTES);
+        let lines = excerpt
+            .lines()
+            .filter(|line| *line != "...")
+            .collect::<Vec<_>>();
+        let unique = lines
+            .iter()
+            .map(|line| line.trim())
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(unique.len(), lines.len(), "repeated lines are kept once");
+    }
+
+    /// Annotations ahead of the failure on a multi-failure log yield the
+    /// budget to failed tests and panics.
+    #[test]
+    fn cook_ci_failure_excerpt_fills_the_budget_by_priority() {
+        let mut log = (0..80)
+            .map(|n| format!("##[error]step {n} reported a problem"))
+            .collect::<Vec<_>>();
+        for test in ["alpha", "beta"] {
+            log.push(format!("        FAIL [   1.000s] crate tests::{test}"));
+            log.push(format!(
+                "    thread 'tests::{test}' panicked at src/lib.rs:1:1:"
+            ));
+            log.push(format!("    {test} went wrong"));
+        }
+        log.push("error[E0308]: mismatched types".into());
+        let excerpt = failure_log_excerpt(&log.join("\n")).unwrap();
+        for test in ["alpha", "beta"] {
+            assert!(
+                excerpt.contains(&format!("crate tests::{test}")),
+                "{excerpt}"
+            );
+            assert!(excerpt.contains(&format!("{test} went wrong")), "{excerpt}");
+        }
+        assert!(excerpt.contains("error[E0308]: mismatched types"));
+        assert!(excerpt.contains("##[error]step 0 reported a problem"));
+        assert!(!excerpt.contains("##[error]step 60 reported a problem"));
+        assert!(excerpt.lines().count() <= LOG_EXCERPT_MAX_LINES);
     }
 }
