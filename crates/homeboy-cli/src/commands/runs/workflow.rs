@@ -287,14 +287,17 @@ mod tests {
                 enriched["counts"]["pending_admission"],
                 if done { 0 } else { 1 }
             );
-            assert_eq!(enriched["counts"]["succeeded"], if done { 3 } else { 2 });
+            // The items carry no Cook run, so their workflow `succeeded`
+            // stays unconfirmed (#19703); a settled batch still ends the watch.
+            assert_eq!(enriched["counts"]["succeeded"], 0);
+            assert_eq!(enriched["counts"]["unknown"], if done { 3 } else { 2 });
             Ok(snapshot)
         })
         .unwrap();
         assert_eq!(polls, 2);
         assert_eq!(code, 0);
         assert_eq!(view["all_terminal"], true);
-        assert_eq!(view["counts"]["succeeded"], 3);
+        assert_eq!(view["counts"]["unknown"], 3);
     }
 
     #[test]

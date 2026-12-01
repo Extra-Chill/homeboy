@@ -725,7 +725,13 @@ pub(crate) fn batch_status_view(view: &Value) -> Value {
         && children.iter().all(|child| {
             matches!(
                 child["phase"].as_str(),
-                Some("succeeded" | "failed" | "partial" | "candidate_recoverable")
+                Some(
+                    "succeeded"
+                        | "failed"
+                        | "partial"
+                        | "candidate_recoverable"
+                        | UNREADABLE_COOK_STATE
+                )
             )
         });
     let mut rollup = json!({
@@ -811,14 +817,15 @@ fn batch_child(instance: &str, item: &Value, status: &str, batch_reason: &str) -
         .as_str()
         .filter(|error| !error.trim().is_empty());
     let settled = item["phase"] == "done";
-    if let (Some(cook_id), Some("succeeded")) = (cook_id, outcome) {
+    if settled && outcome == Some("succeeded") {
         // Only the Cook says it succeeded (#19703): a workflow item outcome
         // whose Cook cannot be read is not a published result.
+        let cook = cook_id.unwrap_or(&declared_id);
         child["state"] = json!(UNREADABLE_COOK_STATE);
         child["reason"] = json!(format!(
-            "the workflow recorded `succeeded` but Cook `{cook_id}` has no readable run to confirm it"
+            "the workflow recorded `succeeded` but Cook `{cook}` has no readable run to confirm it"
         ));
-        child["next_action"] = json!(format!("homeboy agent-task status {cook_id}"));
+        child["next_action"] = json!(format!("homeboy agent-task status {cook}"));
         return child;
     }
     if !terminal && !settled {
