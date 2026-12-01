@@ -2617,8 +2617,10 @@ fn decide_cook_attempt(
         && persisted_promotion_for_attempt_in_store(lifecycle_store, &run_id)?
             .is_some_and(|promotion| promotion.applied_with_passing_verdict())
         && !matches!(review_form_from_aggregate(&aggregate), Ok(Some(form)) if form.validate(crate::agent_task_review_dossier::PrTitlePolicy::from_plan(&options.identity.initial_plan)).is_ok());
+    let recorded_status =
+        super::CookOutcome::from_run_metadata(&record.metadata).and_then(|outcome| outcome.status);
     if let Some(status @ (CookStatus::IntentionalNoChange | CookStatus::NoCandidate)) =
-        super::CookOutcome::from_run_metadata(&record.metadata).and_then(|outcome| outcome.status)
+        recorded_status
     {
         let declaration = intentional_no_change_from_aggregate(&aggregate).ok_or_else(|| {
             Error::validation_invalid_argument(
@@ -2687,8 +2689,7 @@ fn decide_cook_attempt(
                 crate::agent_task_provider::is_cargo_admission_failure(&diagnostic.class)
                     && diagnostic.data["pre_provider"] == Value::Bool(true)
             });
-        let status = if record.metadata["pre_execution_failure"].is_object()
-            && !record.has_cook_agent_progress()
+        let status = if recorded_status == Some(CookStatus::PreExecutionFailure)
             || cargo_admission_failure.is_some()
         {
             CookStatus::PreExecutionFailure

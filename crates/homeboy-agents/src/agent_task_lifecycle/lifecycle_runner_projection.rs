@@ -152,6 +152,7 @@ pub(crate) fn project_terminal_runner_record(
         record
             .ensure_metadata_object()
             .remove("pre_execution_failure");
+        crate::agent_task_service::CookOutcome::retire_pre_execution_failure(&mut record.metadata);
     }
     let aggregate = projected_runner_aggregate(record, &aggregate);
     record_verified_lab_placement_outcome(record)?;
@@ -754,6 +755,7 @@ fn project_terminal_runner_lifecycle_event_in_store(
         if let Some(failure) = metadata.remove("pre_execution_failure") {
             metadata.insert("recovered_controller_disconnect".to_string(), failure);
         }
+        crate::agent_task_service::CookOutcome::retire_pre_execution_failure(&mut record.metadata);
     }
     // The aggregate is the task result. A successful enclosing daemon job only
     // proves transport completion, not task success.

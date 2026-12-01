@@ -3412,13 +3412,14 @@ pub fn record_cook_progress_with_activity_in_store(
         let now = now_timestamp();
         // A Cook's settled terminal outcome freezes its progress until a
         // resumed Cook clears it; an outcome without a status is only an exit
-        // code, which the next progress write retires.
+        // code, which the next progress write retires. A status reported
+        // before the Cook settled carries no exit code and freezes nothing.
         match crate::agent_task_service::CookOutcome::from_run_metadata(&record.metadata) {
-            Some(outcome) if outcome.status.is_some() => return true,
-            Some(_) => {
+            Some(outcome) if outcome.is_settled() => return true,
+            Some(outcome) if outcome.status.is_none() => {
                 crate::agent_task_service::CookOutcome::write(&mut record.metadata, None);
             }
-            None => {}
+            _ => {}
         }
         {
             let metadata = record.ensure_metadata_object();
@@ -3659,7 +3660,7 @@ pub fn record_cook_terminal_result_in_store(
                     &mut record.metadata,
                     Some(crate::agent_task_service::CookOutcome {
                         status: Some(status),
-                        exit_code,
+                        exit_code: Some(exit_code),
                     }),
                 );
                 // A controller error after a completed provider is a Cook failure,

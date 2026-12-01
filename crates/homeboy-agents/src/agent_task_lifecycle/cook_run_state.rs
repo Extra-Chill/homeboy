@@ -766,43 +766,18 @@ pub(crate) fn transition_record(
     })
 }
 
-/// The status of a terminal attempt: delivery's typed read model first, then
-/// the attempt's own failure evidence and recorded Cook outcome, then its
-/// execution state.
-/// Labels that read as in flight are stale on a terminal record and ignored.
+/// The status of a terminal attempt: its recorded Cook outcome, which every
+/// outcome writer settles in the same commit (see
+/// [`crate::agent_task_service::CookOutcome`]), else its phase. A label that
+/// reads as in flight is stale on a terminal record and ignored.
 fn settled_status(record: &AgentTaskRunRecord, phase: CookRunPhase) -> CookRunStatus {
-    let settled = |status: CookStatus| (!status.is_in_flight()).then_some(status);
-    let delivery = crate::agent_task_service::CookDelivery::from_run_metadata(&record.metadata)
-        .and_then(|delivery| delivery.lifecycle().cook_status)
-        .and_then(settled);
-    if let Some(status) = delivery {
-        return CookRunStatus::Cook(status);
-    }
     let outcome = crate::agent_task_service::CookOutcome::from_run_metadata(&record.metadata)
         .and_then(|outcome| outcome.status)
-        .and_then(settled);
-    let pre_execution_failure = record.metadata["pre_execution_failure"].is_object();
-    if pre_execution_failure || outcome == Some(CookStatus::PreExecutionFailure) {
-        if !record.has_cook_agent_progress() {
-            return CookRunStatus::Cook(CookStatus::PreExecutionFailure);
-        }
-        // Old Cook exits can carry a pre-execution label next to the very
-        // candidate or provider evidence that disproves it.
-        if let Some(status) = outcome.filter(|status| *status != CookStatus::PreExecutionFailure) {
-            return CookRunStatus::Cook(status);
-        }
-        return CookRunStatus::Cook(if phase == CookRunPhase::CandidateRecoverable {
-            CookStatus::CandidateRecoverable
-        } else {
-            CookStatus::Failed
-        });
-    }
-    if let Some(status) = outcome {
-        return CookRunStatus::Cook(status);
-    }
-    match phase {
-        CookRunPhase::PartialFailure => CookRunStatus::Cook(CookStatus::Failed),
-        phase => CookRunStatus::of_phase(phase),
+        .filter(|status| !status.is_in_flight());
+    match (outcome, phase) {
+        (Some(status), _) => CookRunStatus::Cook(status),
+        (None, CookRunPhase::PartialFailure) => CookRunStatus::Cook(CookStatus::Failed),
+        (None, phase) => CookRunStatus::of_phase(phase),
     }
 }
 

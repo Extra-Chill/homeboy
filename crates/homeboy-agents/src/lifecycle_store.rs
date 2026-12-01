@@ -1471,6 +1471,10 @@ impl AgentTaskLifecycleStore {
             });
             rebound.metadata["controller_identity"] =
                 serde_json::json!(homeboy_core::build_identity::current().display);
+            // The rearmed run is no longer the pre-execution failure it was.
+            crate::agent_task_service::CookOutcome::retire_pre_execution_failure(
+                &mut rebound.metadata,
+            );
             // Rearming replaces the terminal record with the caller's queued
             // copy, so it commits only at the revision that copy was read at.
             // The synthetic pre-execution failure aggregate is dropped with it:

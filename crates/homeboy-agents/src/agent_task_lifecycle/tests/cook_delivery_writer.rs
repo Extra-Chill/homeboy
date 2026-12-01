@@ -406,3 +406,125 @@ fn a_candidate_recoverable_run_reads_the_same_before_and_after_delivery() {
     );
     assert!(recover_eligibility(&after));
 }
+
+/// #19681: a Cook's status label is stored once, on its outcome. Every path
+/// that settles a Cook reports the same label it reported when the label had
+/// four sources: delivery, the recorded outcome, pre-execution failure
+/// evidence and the phase.
+#[test]
+fn every_cook_outcome_path_reports_one_status_label() {
+    type Step = fn(&AgentTaskLifecycleStore, &str);
+    fn promote(
+        status: &'static str,
+        gate_status: &'static str,
+    ) -> impl Fn(&AgentTaskLifecycleStore, &str) {
+        move |store, run_id| {
+            record_promotion_in_store(store, run_id, promotion(run_id, status, gate(gate_status)))
+                .expect("promotion recorded");
+        }
+    }
+    fn settle(store: &AgentTaskLifecycleStore, run_id: &str, status: CookStatus, exit_code: i32) {
+        record_cook_terminal_result_in_store(store, run_id, status, exit_code)
+            .expect("Cook result recorded");
+    }
+    let provider_succeeded: Step = |store, run_id| {
+        store
+            .transition_when(run_id, |current| {
+                let mut prepared = current.clone();
+                set_run_state(&mut prepared, RunExecutionState::Succeeded);
+                Some(AgentTaskTransition::CommitRecord {
+                    prepared: Box::new(prepared),
+                })
+            })
+            .expect("provider succeeded");
+    };
+    let verified: Step = |store, run_id| promote("applied", "succeeded")(store, run_id);
+    let gate_failed: Step = |store, run_id| promote("gate_failed", "failed")(store, run_id);
+    let deferred: Step =
+        |store, run_id| promote("gate_environment_unavailable", "deferred")(store, run_id);
+    let published: Step = |store, run_id| {
+        record_cook_finalization_in_store(store, run_id, published()).expect("published");
+    };
+    let pre_execution_failure: Step = |store, run_id| {
+        record_pre_execution_failure_in_store(
+            store,
+            run_id,
+            &test_plan(),
+            "worktree_provider",
+            &Error::validation_invalid_argument("worktree", "worktree unavailable", None, None),
+        )
+        .expect("pre-execution failure recorded");
+    };
+    let settled_review_ready: Step =
+        |store, run_id| settle(store, run_id, CookStatus::ReviewReady, 0);
+    let settled_recoverable: Step =
+        |store, run_id| settle(store, run_id, CookStatus::CandidateRecoverable, 1);
+    let settled_pre_execution: Step =
+        |store, run_id| settle(store, run_id, CookStatus::PreExecutionFailure, 1);
+    let settled_deferred: Step = |store, run_id| {
+        settle(
+            store,
+            run_id,
+            CookStatus::Gate(GateVerdict::GateEnvironmentUnavailable),
+            1,
+        )
+    };
+    let cases: [(&str, &[Step], &str); 7] = [
+        (
+            "success",
+            &[
+                provider_succeeded,
+                verified,
+                published,
+                settled_review_ready,
+            ],
+            "review_ready",
+        ),
+        (
+            "gate failure before the Cook settles",
+            &[provider_succeeded, gate_failed],
+            "gate_failed",
+        ),
+        (
+            "gate failure",
+            &[provider_succeeded, gate_failed, settled_recoverable],
+            "gate_failed",
+        ),
+        (
+            "pre-execution failure before the Cook settles",
+            &[pre_execution_failure],
+            "pre_execution_failure",
+        ),
+        (
+            "pre-execution failure",
+            &[pre_execution_failure, settled_pre_execution],
+            "pre_execution_failure",
+        ),
+        (
+            "deferred delivery",
+            &[provider_succeeded, deferred, settled_deferred],
+            "gate_environment_unavailable",
+        ),
+        (
+            "superseded deferral",
+            &[provider_succeeded, deferred, settled_deferred, verified],
+            "succeeded",
+        ),
+    ];
+    for (name, steps, label) in cases {
+        let context = homeboy_core::test_support::HermeticTestContext::new();
+        let run_id = "run-cook-status-label";
+        let store = store_with_run(&context, run_id);
+        for step in steps {
+            step(&store, run_id);
+        }
+        let record = store.read_record(run_id).expect("record");
+        assert_eq!(
+            crate::agent_task_lifecycle::CookRunState::of(&record)
+                .status
+                .as_str(),
+            label,
+            "{name}"
+        );
+    }
+}
