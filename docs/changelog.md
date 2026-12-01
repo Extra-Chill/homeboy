@@ -4,6 +4,18 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.514.0] - 2026-12-01
+
+### Added
+- add recover --cancel-step/--replace-step and live recovery-step progress
+
+### Fixed
+- Wave 9.5: runner/job identity owned by lab_handoff; derive handoff authority from state
+- Wave 9.4: Cook status label stored once (settled_status from four sources → outcome)
+- post Cook tracker notes on pull request trackers
+- remove load- and env-race flakes from workspace lib tests
+- accept path-valued and session-context keys in printable runner env
+
 ## [0.513.0] - 2026-12-01
 
 ### Added
