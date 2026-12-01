@@ -13,8 +13,9 @@ value() { sed -n "s/^$1=//p" "$2" | tail -1; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
 digest() {
-  local mode="$1" restored="$2" out="$3"
+  local mode="$1" restored="$2" out="$3" ref="${4:-refs/heads/main}"
   CACHE_PATHS="${paths}" RESTORED_DIGEST="${restored}" GITHUB_OUTPUT="${out}" \
+    GITHUB_REF="${ref}" DEFAULT_BRANCH=main \
     bash "${SCRIPT_DIR}/extension-cache-digest.sh" "${mode}" >/dev/null
 }
 
@@ -34,6 +35,16 @@ filled="$(value digest "${tmp}/filled")"
 [[ "${filled}" =~ ^[0-9a-f]{64}$ ]] || fail "expected a sha256 digest, got '${filled}'"
 [ "$(value files "${tmp}/filled")" = "2" ] || fail 'expected two cached files'
 [ "$(value save "${tmp}/filled")" = "true" ] || fail 'filled stores must be saved'
+
+# Pull requests and feature branches never save: their ref-scoped entries
+# would only evict the default-branch caches every ref restores.
+digest plan-save "" "${tmp}/pr" refs/pull/7/merge
+[ "$(value save "${tmp}/pr")" = "false" ] || fail 'pull request refs must not save'
+digest plan-save "" "${tmp}/feature" refs/heads/feature
+[ "$(value save "${tmp}/feature")" = "false" ] || fail 'feature branches must not save'
+CACHE_PATHS="${paths}" GITHUB_OUTPUT="${tmp}/no-default" GITHUB_REF=refs/heads/main DEFAULT_BRANCH= \
+  bash "${SCRIPT_DIR}/extension-cache-digest.sh" plan-save >/dev/null
+[ "$(value save "${tmp}/no-default")" = "false" ] || fail 'an unknown default branch must not save'
 
 # Restored and unchanged: no duplicate save. Rewritten metadata (same paths,
 # different bytes) is not new content in a content-addressed store.

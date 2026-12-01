@@ -932,6 +932,7 @@ runs:
       env:
         CACHE_PATHS: ${{ steps.extension-cache.outputs.paths }}
         RESTORED_DIGEST: ${{ steps.rolling-cache-snapshot.outputs.digest }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       run: bash ${{ github.action_path }}/scripts/setup/extension-cache-digest.sh plan-save
 
     - name: Save rolling extension CI cache

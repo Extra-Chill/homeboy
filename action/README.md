@@ -1170,7 +1170,10 @@ manifest (`namespace`, `paths[]` with a `root` of `component`, `home` or
   `<os>-<namespace>-rolling-*` entry is restored (skipped when the store
   already holds files), and right after the commands run (whatever their
   outcome, dry runs included) the store is saved under a key derived from its
-  file listing, only when the commands added files. `key_files` are optional.
+  file listing, only when the commands added files and the run is on the
+  repository's default branch. Pull requests and other branches restore the
+  newest default-branch entry read-only, so their ref-scoped copies cannot
+  evict the caches every ref depends on. `key_files` are optional.
   Cache download stores only, never installed trees.
 
 ## Process Containment

@@ -10,10 +10,16 @@
 # content hash, so new downloads always add paths, while index rewrites, mtimes
 # and appended metadata do not trigger a new save.
 #
+# Only the repository's default branch saves. GitHub scopes caches by ref: an
+# entry saved on a pull request or feature branch can only be restored by that
+# ref, yet it counts toward the repository cache limit and evicts the
+# default-branch caches every ref depends on. Other refs restore read-only.
+#
 # Usage:
 #   CACHE_PATHS=<newline list> extension-cache-digest.sh snapshot
 #     -> digest=<sha256 or empty>, files=<count>
-#   CACHE_PATHS=<newline list> RESTORED_DIGEST=<digest> extension-cache-digest.sh plan-save
+#   CACHE_PATHS=<newline list> RESTORED_DIGEST=<digest> GITHUB_REF=<ref> \
+#     DEFAULT_BRANCH=<branch> extension-cache-digest.sh plan-save
 #     -> digest=<sha256 or empty>, files=<count>, save=true|false
 set -euo pipefail
 
@@ -56,12 +62,18 @@ case "${mode}" in
     ;;
   plan-save)
     save=false
+    default_ref=""
+    [ -z "${DEFAULT_BRANCH:-}" ] || default_ref="refs/heads/${DEFAULT_BRANCH}"
     if [ -n "${digest}" ] && [ "${digest}" != "${RESTORED_DIGEST:-}" ]; then
-      save=true
+      if [ -n "${default_ref}" ] && [ "${GITHUB_REF:-}" = "${default_ref}" ]; then
+        save=true
+      fi
     fi
     echo "save=${save}" >> "${GITHUB_OUTPUT}"
     if [ "${save}" = "true" ]; then
       echo "Rolling cache changed (${files} files); saving a new entry."
+    elif [ -n "${digest}" ] && [ "${digest}" != "${RESTORED_DIGEST:-}" ]; then
+      echo "Rolling cache changed (${files} files) on '${GITHUB_REF:-}', not the default branch; restore-only."
     else
       echo "Rolling cache unchanged (${files} files); nothing to save."
     fi

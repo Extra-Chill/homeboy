@@ -40,6 +40,8 @@ grep -q "if: \${{ !cancelled() && steps.rolling-cache-snapshot.outcome == 'succe
   || fail 'save plan must run after failed and dry-run commands too'
 grep -q 'RESTORED_DIGEST: ${{ steps.rolling-cache-snapshot.outputs.digest }}' <<<"${plan}" \
   || fail 'save plan must compare against the restored digest'
+grep -q 'DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}' <<<"${plan}" \
+  || fail 'save plan must know the default branch (only it saves)'
 
 save="$(step_block 'Save rolling extension CI cache')"
 grep -q 'uses: actions/cache/save@v5' <<<"${save}" || fail 'rolling save must use actions/cache/save'
