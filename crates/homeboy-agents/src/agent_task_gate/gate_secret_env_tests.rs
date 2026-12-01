@@ -120,3 +120,90 @@ fn shell_targets_follow_cd_and_subshell_scope() {
         ]
     );
 }
+
+/// #19774: Lab dependency hydration installs only what the declared verify
+/// gates need. A subproject Composer gate does not trigger the monorepo's root
+/// `pnpm install`; a root gate (no path signal) keeps every install.
+#[test]
+fn hydration_scope_follows_verify_gate_directories() {
+    use homeboy_core::deps::{
+        select_dependency_install_steps_for_scopes, DependencyInstallInvocation,
+        DependencyInstallPlanStep,
+    };
+    let step = |provider: &str, root: &str| DependencyInstallPlanStep {
+        provider_id: provider.to_string(),
+        invocation: DependencyInstallInvocation::Argv {
+            argv: vec![provider.to_string(), "install".to_string()],
+        },
+        workspace_relative_root: root.to_string(),
+        outputs: Vec::new(),
+        cache_key_files: Vec::new(),
+        download_cache_env: None,
+    };
+    let plan = vec![
+        step("pnpm", ""),
+        step("composer", ""),
+        step("composer", "projects/plugins/wpcomsh"),
+    ];
+    let root = Path::new("/workspace/jetpack");
+    for (gates, expected) in [
+        (
+            vec!["cd projects/plugins/wpcomsh && composer install && vendor/bin/phpunit"],
+            vec![("composer", ""), ("composer", "projects/plugins/wpcomsh")],
+        ),
+        (
+            vec!["composer --working-dir=projects/plugins/wpcomsh install && composer --working-dir projects/plugins/wpcomsh test"],
+            vec![("composer", ""), ("composer", "projects/plugins/wpcomsh")],
+        ),
+        (
+            vec!["( cd projects/plugins/wpcomsh && vendor/bin/phpunit )"],
+            vec![("composer", "projects/plugins/wpcomsh")],
+        ),
+        (
+            vec!["cd projects/js-packages/forms && pnpm test"],
+            vec![("pnpm", "")],
+        ),
+        (
+            vec!["pnpm install --frozen-lockfile && pnpm test"],
+            vec![
+                ("pnpm", ""),
+                ("composer", ""),
+                ("composer", "projects/plugins/wpcomsh"),
+            ],
+        ),
+        (
+            vec!["cd projects/plugins/wpcomsh && composer test", "pnpm lint"],
+            vec![
+                ("pnpm", ""),
+                ("composer", ""),
+                ("composer", "projects/plugins/wpcomsh"),
+            ],
+        ),
+        (
+            vec!["cd \"$PLUGIN\" && composer test"],
+            vec![
+                ("pnpm", ""),
+                ("composer", ""),
+                ("composer", "projects/plugins/wpcomsh"),
+            ],
+        ),
+    ] {
+        let gates = crate::agent_task_gate::VerifyGateOptions {
+            verify: gates.iter().map(|gate| gate.to_string()).collect(),
+            ..Default::default()
+        };
+        let selected = select_dependency_install_steps_for_scopes(
+            plan.clone(),
+            gates.dependency_scopes(root).as_deref(),
+        );
+        assert_eq!(
+            selected
+                .iter()
+                .map(|step| (step.provider_id.as_str(), step.workspace_relative_root.as_str()))
+                .collect::<Vec<_>>(),
+            expected,
+            "{:?}",
+            gates.verify
+        );
+    }
+}

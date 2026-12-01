@@ -44,17 +44,17 @@ pub(crate) const RECORDED_HYDRATION_STATUSES: [&str; 5] = [
 /// shape operators read from `homeboy runner job logs`: the provider that ran,
 /// the install command, how long it took, and its exit status.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub(crate) struct LabWorkspaceHydrationStep {
-    pub(crate) provider_id: String,
-    pub(crate) command: Vec<String>,
-    pub(crate) exit_code: i32,
-    pub(crate) stdout: String,
-    pub(crate) stderr: String,
+pub struct LabWorkspaceHydrationStep {
+    pub provider_id: String,
+    pub command: Vec<String>,
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) job_id: Option<String>,
+    pub job_id: Option<String>,
     /// Number of job events the hydration exec emitted into the runner job
     /// stream (`homeboy runner job logs`).
-    pub(crate) event_count: usize,
+    pub event_count: usize,
 }
 
 /// Aggregate hydration outcome for a single materialized workspace.
@@ -141,6 +141,7 @@ pub fn hydrate_runner_workspace_dependencies(
         None,
         true,
         None,
+        None,
     )
 }
 
@@ -183,15 +184,19 @@ fn hydrate_lab_workspace_dependencies_for_run(
         remote_path,
         parent_run_id,
         None,
+        None,
     )
 }
 
+/// `scopes` are the directories the workload's declared gates operate in;
+/// only the provider installs they need run. `None` keeps every install.
 pub(crate) fn hydrate_lab_workspace_dependencies_for_component(
     runner_id: &str,
     local_path: &str,
     remote_path: &str,
     parent_run_id: Option<&str>,
     component_id: Option<&str>,
+    scopes: Option<&[deps::DependencyScope]>,
 ) -> Result<LabWorkspaceHydrationOutput> {
     hydrate_lab_workspace_dependencies_with_policy(
         runner_id,
@@ -200,6 +205,7 @@ pub(crate) fn hydrate_lab_workspace_dependencies_for_component(
         parent_run_id,
         false,
         component_id,
+        scopes,
     )
 }
 
@@ -210,6 +216,7 @@ fn hydrate_lab_workspace_dependencies_with_policy(
     parent_run_id: Option<&str>,
     offline_only: bool,
     component_id: Option<&str>,
+    scopes: Option<&[deps::DependencyScope]>,
 ) -> Result<LabWorkspaceHydrationOutput> {
     let _timing = parent_run_id.and_then(|run_id| {
         match homeboy_core::observation::ObservationStore::open_initialized() {
@@ -233,6 +240,7 @@ fn hydrate_lab_workspace_dependencies_with_policy(
                 parent_run_id,
                 offline_only,
                 component_id,
+                scopes,
             )
         },
         |_| false,
@@ -250,11 +258,15 @@ fn hydrate_workspace(
     parent_run_id: Option<&str>,
     offline_only: bool,
     component_id: Option<&str>,
+    scopes: Option<&[deps::DependencyScope]>,
 ) -> Result<LabWorkspaceHydrationOutput> {
-    let plan = deps::dependency_install_plan_for_component(
-        std::path::Path::new(local_path),
-        component_id,
-    )?;
+    let plan = deps::select_dependency_install_steps_for_scopes(
+        deps::dependency_install_plan_for_component(
+            std::path::Path::new(local_path),
+            component_id,
+        )?,
+        scopes,
+    );
     if plan.is_empty() {
         return Ok(LabWorkspaceHydrationOutput::skipped_no_provider(
             remote_path,
@@ -784,16 +796,18 @@ fn hydration_cancellation_error(job: Option<&homeboy_core::api_jobs::Job>) -> Op
     )
 }
 
+/// Characters of provider output carried in the failure message itself, so
+/// the bounded `agent-task status`/`diagnose` message shows why it failed.
+const MESSAGE_OUTPUT_TAIL_CHARS: usize = 300;
+
 /// Build the pre-executor failure for a hydration step that exited non-zero.
 ///
-/// Classified as workspace setup (`classification = "workspace_setup"`) so it is
-/// distinct from a provider/agent execution failure: the workspace was not ready
-/// for the agent to run in, which is an actionable setup defect rather than a
-/// defect in the agent task itself.
-pub(crate) fn hydration_failure_error(
-    remote_path: &str,
-    step: &LabWorkspaceHydrationStep,
-) -> Error {
+/// A provider install that fails in the materialized runner workspace is a
+/// runner environment fault (`dependency_step_failed`, retryable), not a
+/// caller mistake. `classification = "workspace_setup"` keeps it distinct from
+/// a provider/agent execution failure. The message carries the bounded output
+/// tail so status and diagnose show the cause, not only the exit code.
+pub fn hydration_failure_error(remote_path: &str, step: &LabWorkspaceHydrationStep) -> Error {
     let (source, output) = if step.stderr.trim().is_empty() {
         ("stdout", &step.stdout)
     } else {
@@ -805,33 +819,40 @@ pub(crate) fn hydration_failure_error(
     } else {
         format!("{source} (last lines): {tail}")
     };
-    let mut error = Error::validation_invalid_argument(
-        "lab_workspace_dependency_hydration",
+    let message_tail = output_tail(tail, MESSAGE_OUTPUT_TAIL_CHARS);
+    let cause = if message_tail.is_empty() {
+        "with no output".to_string()
+    } else {
+        format!("({source}: {message_tail})")
+    };
+    let command = step.command.join(" ");
+    let mut error = Error::new(
+        ErrorCode::DependencyStepFailed,
         format!(
-            "Lab workspace dependency hydration failed: provider `{}` command `{}` exited {} in `{}`",
-            step.provider_id,
-            step.command.join(" "),
-            step.exit_code,
-            remote_path,
+            "Lab workspace dependency hydration failed: provider `{}` exited {} {cause} in `{remote_path}`",
+            step.provider_id, step.exit_code,
         ),
-        Some(remote_path.to_string()),
-        Some(vec![
-            format!("provider: {}", step.provider_id),
-            format!("command: {}", step.command.join(" ")),
-            format!("exit_code: {}", step.exit_code),
-            excerpt.clone(),
-            "Reproduce locally by running the provider install in the source checkout, then retry Lab offload.".to_string(),
-            "Pass --skip-deps-hydration only if the workspace is already hydrated or the job does not need installed dependencies.".to_string(),
-        ]),
-    );
-    error.details["classification"] = serde_json::json!("workspace_setup");
-    error.details["schema"] = serde_json::json!(HYDRATION_SCHEMA);
-    error.details["workspace"] = serde_json::json!(remote_path);
-    error.details["provider_id"] = serde_json::json!(step.provider_id);
-    error.details["command"] = serde_json::json!(step.command);
-    error.details["exit_code"] = serde_json::json!(step.exit_code);
-    error.details["output_tail"] = serde_json::json!(excerpt);
-    error.details["job_id"] = serde_json::json!(step.job_id);
+        serde_json::json!({
+            "field": "lab_workspace_dependency_hydration",
+            "classification": "workspace_setup",
+            "schema": HYDRATION_SCHEMA,
+            "workspace": remote_path,
+            "provider_id": step.provider_id,
+            "command": step.command,
+            "exit_code": step.exit_code,
+            "output_tail": excerpt,
+            "job_id": step.job_id,
+        }),
+    )
+    .with_retryable(true);
+    for hint in [
+        format!("command: {command}"),
+        excerpt,
+        "Reproduce locally by running the provider install in the source checkout, then retry Lab offload.".to_string(),
+        "Pass --skip-deps-hydration only if the workspace is already hydrated or the job does not need installed dependencies.".to_string(),
+    ] {
+        error = error.with_hint(hint);
+    }
     error
 }
 
@@ -913,12 +934,19 @@ fn hydrate_for_lab_workspace_exec_internal(
     let mut record = if skip_deps_hydration {
         LabWorkspaceHydrationRecord::NotApplied { reason: "opt_out" }
     } else {
+        // A Cook attempt installs only what its declared verify gates need.
+        let scopes = agent_task_run_id.and_then(|run_id| {
+            let root =
+                deps::dependency_install_workspace_root(std::path::Path::new(local_path)).ok()?;
+            homeboy_agents::agent_task_service::cook_attempt_gate_dependency_scopes(run_id, &root)
+        });
         LabWorkspaceHydrationRecord::Applied(hydrate_lab_workspace_dependencies_for_component(
             runner_id,
             local_path,
             remote_path,
             agent_task_run_id,
             component_id,
+            scopes.as_deref(),
         )?)
     };
 
@@ -1198,11 +1226,7 @@ mod tests {
             assert!(tail.chars().count() <= 2_000);
             assert!(tail.starts_with("npm warn "));
             assert!(tail.contains("dépendance 🦀"));
-            assert!(error.details["tried"]
-                .as_array()
-                .expect("tried entries")
-                .iter()
-                .any(|entry| entry.as_str() == Some(excerpt)));
+            assert!(error.hints.iter().any(|hint| hint.message == excerpt));
         }
     }
 
@@ -1275,6 +1299,7 @@ mod tests {
                 "/remote/blocks-engine",
                 None,
                 None,
+                None,
             )
             .expect("bare worktree path resolves to the root component");
             assert_eq!(bare.status, "skipped_no_provider");
@@ -1285,6 +1310,7 @@ mod tests {
                 "/remote/blocks-engine",
                 None,
                 Some("blocks-engine"),
+                None,
             )
             .expect("admitted --repo identity stages for lab execution");
             assert_eq!(staged.status, "skipped_no_provider");
@@ -1903,7 +1929,9 @@ mod tests {
             )
             .expect_err("failing install fails hydration");
 
-            assert_eq!(error.code, ErrorCode::ValidationInvalidArgument);
+            assert_eq!(error.code, ErrorCode::DependencyStepFailed);
+            assert_eq!(error.retryable, Some(true));
+            assert!(error.message.contains("(stderr: fixture failure)"));
             assert_eq!(error.details["classification"], "workspace_setup");
             assert_eq!(error.details["provider_id"], "declared-provider");
             assert_eq!(error.details["exit_code"], 2);

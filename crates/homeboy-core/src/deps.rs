@@ -1652,6 +1652,40 @@ pub fn dependency_install_step_workspace_root(
     Ok(workspace.join(root))
 }
 
+/// A directory a declared workload operates in, relative to the dependency
+/// workspace root, and the programs it runs there. Produced from a workload's
+/// commands (for example a Cook's verify gates) to scope which dependency
+/// installs it needs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DependencyScope {
+    pub relative_dir: PathBuf,
+    pub programs: std::collections::BTreeSet<String>,
+}
+
+/// Keep only the install steps a workload operating in `scopes` needs. A step
+/// is needed when its root is inside (or is) a scope directory, or when its
+/// root is an ancestor of a scope directory and that scope runs the step's
+/// provider (a workspace-wide `pnpm install` serving `cd pkg && pnpm test`).
+/// `None` means the workload gave no path signal: every step is kept.
+pub fn select_dependency_install_steps_for_scopes(
+    plan: Vec<DependencyInstallPlanStep>,
+    scopes: Option<&[DependencyScope]>,
+) -> Vec<DependencyInstallPlanStep> {
+    let Some(scopes) = scopes else {
+        return plan;
+    };
+    plan.into_iter()
+        .filter(|step| {
+            let root = Path::new(&step.workspace_relative_root);
+            scopes.iter().any(|scope| {
+                root.starts_with(&scope.relative_dir)
+                    || (scope.relative_dir.starts_with(root)
+                        && scope.programs.contains(&step.provider_id))
+            })
+        })
+        .collect()
+}
+
 /// Resolve a declared provider output within its validated workspace root.
 pub fn dependency_install_step_output_path(
     workspace: &Path,
