@@ -1889,6 +1889,28 @@ fn local_reservation_advances_heartbeat_to_execution_start() {
             Some(started_at),
             "the run's last write should advance to provider-execution start for a local cook"
         );
+
+        // Provider progress keeps advancing it, so a provider working past
+        // the workflow stall bound is not reported silent.
+        agent_task_lifecycle::rewrite_record_for_test("local-heartbeat", |record| {
+            record.updated_at = Some("2026-01-01T00:00:00Z".to_string());
+        })
+        .expect("age the heartbeat");
+        agent_task_lifecycle::record_provider_execution_progress(
+            "local-heartbeat",
+            &task.task_id,
+            1,
+            "runtime_output",
+        )
+        .expect("progress recorded");
+        let record = lifecycle_status("local-heartbeat").expect("durable record");
+        let heartbeat = record.metadata["provider_executions"][0]["heartbeat_at"]
+            .as_str()
+            .expect("provider heartbeat recorded");
+        assert_eq!(record.updated_at.as_deref(), Some(heartbeat));
+        let progress =
+            super::cook_step::workflow_cook_progress("local-heartbeat").expect("workflow progress");
+        assert_eq!(progress["updated_at"], heartbeat);
     });
 }
 
