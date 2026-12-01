@@ -2,6 +2,11 @@
 
 All notable changes to Homeboy Action will be documented in this file.
 
+## [2.28.6] - 2026-12-01
+
+### Fixed
+- save rolling extension cache only on the default branch
+
 ## [2.28.5] - 2026-11-30
 
 ### Fixed
