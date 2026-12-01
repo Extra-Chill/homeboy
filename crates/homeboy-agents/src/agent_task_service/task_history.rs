@@ -160,9 +160,12 @@ pub const ALLOW_CONCURRENT_TASK_FLAG: &str = "--allow-concurrent-task";
 
 /// The newest in-flight Cook admitted for `task_url`, other than
 /// `own_cook_id`. Terminal Cooks, including a `candidate_recoverable` Cook
-/// with no live owner, do not count (#19372).
+/// with no live owner, do not count (#19372). When both Cooks name an explicit
+/// head branch and the heads differ, they are separate slices of one task and
+/// do not conflict (#19715).
 pub fn in_flight_cook_for_task_url(
     task_url: &str,
+    head: Option<&str>,
     own_cook_id: Option<&str>,
 ) -> Result<Option<Value>> {
     let query = task_url.trim();
@@ -179,6 +182,7 @@ pub fn in_flight_cook_for_task_url(
             || seen.contains(&cook)
             || is_fixture_runner_record(&record)
             || !same_task_url(history_task_url(&record, &recipes).as_deref(), query)
+            || distinct_slice(&recipes, &cook, head)
         {
             return false;
         }
@@ -189,10 +193,28 @@ pub fn in_flight_cook_for_task_url(
     Ok(found)
 }
 
-/// Refuse a fresh Cook while another Cook for the same task URL is in flight.
-/// The error names the in-flight Cook and how to follow or cancel it.
-pub fn refuse_concurrent_task_cook(task_url: &str, own_cook_id: Option<&str>) -> Result<()> {
-    let Some(mut existing) = in_flight_cook_for_task_url(task_url, own_cook_id)? else {
+/// Whether `cook` pushes to an explicit head branch other than `head`. A Cook
+/// without an explicit head may rework the task's linked PR, so it always
+/// conflicts.
+fn distinct_slice(recipes: &CookRecipeStore, cook: &str, head: Option<&str>) -> bool {
+    let Some(head) = head.map(str::trim).filter(|head| !head.is_empty()) else {
+        return false;
+    };
+    recipes
+        .load_recipe(cook)
+        .ok()
+        .and_then(|recipe| recipe.finalization["head"].as_str().map(str::to_string))
+        .is_some_and(|existing| existing.trim() != head)
+}
+
+/// Refuse a fresh Cook while another Cook for the same task URL and head is
+/// in flight. The error names the in-flight Cook and how to follow or cancel it.
+pub fn refuse_concurrent_task_cook(
+    task_url: &str,
+    head: Option<&str>,
+    own_cook_id: Option<&str>,
+) -> Result<()> {
+    let Some(mut existing) = in_flight_cook_for_task_url(task_url, head, own_cook_id)? else {
         return Ok(());
     };
     let cook = existing["cook_id"].as_str().unwrap_or_default().to_string();
@@ -203,7 +225,7 @@ pub fn refuse_concurrent_task_cook(task_url: &str, own_cook_id: Option<&str>) ->
     let mut error = Error::validation_invalid_argument(
         "task_url",
         format!(
-            "Cook `{cook}` is already in flight for this task URL; follow it with `homeboy agent-task status {cook}`, cancel it with `homeboy agent-task cancel {cook}`, or pass {ALLOW_CONCURRENT_TASK_FLAG} to admit a second Cook"
+            "Cook `{cook}` is already in flight for this task URL and head; follow it with `homeboy agent-task status {cook}`, cancel it with `homeboy agent-task cancel {cook}`, or pass {ALLOW_CONCURRENT_TASK_FLAG} to admit a second Cook"
         ),
         Some(task_url.trim().to_string()),
         None,
@@ -400,6 +422,69 @@ fn history_entry(record: AgentTaskRunRecord, task_url: Option<String>) -> AgentT
 mod tests {
     use super::*;
     use crate::agent_task_lifecycle::{DetachedAdmission, DetachedHandoff};
+
+    const ROLL_UP: &str = "https://github.com/Extra-Chill/homeboy/issues/19715";
+
+    fn in_flight_slice(cook_id: &str, head: Option<&str>) {
+        let request = serde_json::from_value(serde_json::json!({
+            "schema": "homeboy/agent-task-request/v1",
+            "task_id": "task",
+            "executor": { "backend": "test" },
+            "instructions": "test",
+            "workspace": { "task_url": ROLL_UP }
+        }))
+        .expect("task request");
+        let plan = crate::agent_task_service::AgentTaskPlan::new("slice-plan", vec![request]);
+        crate::agent_task_lifecycle::submit_plan(&plan, Some(cook_id)).expect("submit");
+        CookRecipeStore::from_current_data_root()
+            .unwrap()
+            .persist_recipe(
+                &crate::agent_task_service::cook_recipe::AgentTaskCookRecipe {
+                    schema: "homeboy/agent-task-cook-recipe/v1".to_string(),
+                    cook_id: cook_id.to_string(),
+                    attempts: vec![
+                        crate::agent_task_service::cook_recipe::AgentTaskCookRecipeAttempt {
+                            attempt: 1,
+                            run_id: cook_id.to_string(),
+                            plan,
+                            lineage: None,
+                        },
+                    ],
+                    promotion_transport: serde_json::json!({}),
+                    gate_policy: serde_json::json!({}),
+                    retry_budget: serde_json::json!({"max_attempts": 1}),
+                    finalization: serde_json::json!({ "head": head }),
+                    source_refs: Vec::new(),
+                    runtime_generation: homeboy_core::build_identity::current().display,
+                    sensitive_mappings: Vec::new(),
+                    harvest_context: Default::default(),
+                    defaulted_gate_runner: false,
+                    preacceptance_fallback: None,
+                },
+            )
+            .expect("persist recipe");
+    }
+
+    /// Slices of one roll-up issue on different heads run in parallel; the
+    /// same head, or a Cook without an explicit head, still conflicts (#19715).
+    #[test]
+    fn concurrent_task_cook_is_keyed_on_task_url_and_head() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            in_flight_slice("slice-a", Some("slice/a"));
+            refuse_concurrent_task_cook(ROLL_UP, Some("slice/b"), None)
+                .expect("a different head is a separate slice");
+            let error = refuse_concurrent_task_cook(ROLL_UP, Some("slice/a"), None)
+                .expect_err("the same head is a duplicate");
+            assert_eq!(
+                error.details[CONCURRENT_TASK_COOK_DETAIL]["cook_id"],
+                "slice-a"
+            );
+            assert!(refuse_concurrent_task_cook(ROLL_UP, None, None).is_err());
+
+            in_flight_slice("unsliced", None);
+            assert!(refuse_concurrent_task_cook(ROLL_UP, Some("slice/b"), None).is_err());
+        });
+    }
 
     /// The typed handoff is the only root marker; the retired metadata key
     /// is not authority (#19364).

@@ -593,8 +593,10 @@ the same task URL is in flight. The validation error's
 `details.concurrent_task_cook` names that Cook's `cook_id`, `run_id`, `status`,
 `phase`, `status_command` and `cancel_command`. Task URLs match ignoring query,
 fragment, trailing slash and case. Terminal Cooks (succeeded, failed, cancelled,
-or `candidate_recoverable` with no live owner) do not block a fresh Cook. Pass
-`--allow-concurrent-task` to admit an intentional second Cook. Fanout workflow
+or `candidate_recoverable` with no live owner) do not block a fresh Cook. Cooks
+that both name an explicit `--head` and push different heads are separate slices
+of one task and run in parallel; a Cook without `--head` still conflicts with
+every in-flight Cook for the URL. Pass `--allow-concurrent-task` to admit an intentional second Cook. Fanout workflow
 Cook steps own their per-item identity and are not checked.
 
 #### Independent Acceptance

@@ -463,7 +463,8 @@ fn cook_refuses_a_second_cook_while_one_is_in_flight_for_the_task_url() {
         // A trailing slash or fragment names the same task.
         let alias = format!("{ISSUE_URL}/#top");
         assert!(
-            homeboy::agents::agent_task_service::refuse_concurrent_task_cook(&alias, None).is_err()
+            homeboy::agents::agent_task_service::refuse_concurrent_task_cook(&alias, None, None)
+                .is_err()
         );
 
         refuse(&cook_args(&["--allow-concurrent-task"])).expect("override admits");
@@ -471,6 +472,7 @@ fn cook_refuses_a_second_cook_while_one_is_in_flight_for_the_task_url() {
         refuse(&cook_args(&["--run-id", "inflight-cook"])).expect("own Cook re-enters");
         homeboy::agents::agent_task_service::refuse_concurrent_task_cook(
             "https://github.com/Extra-Chill/blocks-engine/issues/6001",
+            None,
             None,
         )
         .expect("another task admits");
