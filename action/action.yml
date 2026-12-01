@@ -936,12 +936,26 @@ runs:
       run: bash ${{ github.action_path }}/scripts/setup/extension-cache-digest.sh plan-save
 
     - name: Save rolling extension CI cache
+      id: rolling-cache-save
       if: ${{ !cancelled() && steps.rolling-cache-plan.outputs.save == 'true' }}
       continue-on-error: true
       uses: actions/cache/save@v5
       with:
         path: ${{ steps.extension-cache.outputs.paths }}
         key: ${{ runner.os }}-${{ steps.extension-cache.outputs.namespace }}-rolling-${{ steps.rolling-cache-plan.outputs.digest }}
+
+    # Restore only takes the newest rolling entry; older ones on this ref are
+    # unreachable but count toward the cache limit. Best-effort: without
+    # `actions: write` the prune logs and moves on.
+    - name: Prune superseded rolling extension CI caches
+      if: ${{ !cancelled() && steps.rolling-cache-save.outcome == 'success' }}
+      continue-on-error: true
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        CACHE_PREFIX: ${{ runner.os }}-${{ steps.extension-cache.outputs.namespace }}-rolling-
+        KEEP_KEY: ${{ runner.os }}-${{ steps.extension-cache.outputs.namespace }}-rolling-${{ steps.rolling-cache-plan.outputs.digest }}
+      run: bash ${{ github.action_path }}/scripts/setup/extension-cache-digest.sh prune
 
     # Re-check PR state just before enforcement/reporting. A PR can merge while
     # quality commands are still running, and merged/closed PR runs should not

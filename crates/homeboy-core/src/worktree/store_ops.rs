@@ -258,6 +258,7 @@ pub(super) fn cleanup_with_store_page(
     let mut candidates = Vec::new();
     let mut removed = Vec::new();
     let mut skipped = Vec::new();
+    let mut reclaimed_bytes = 0u64;
     // A cursor into the unrecorded phase means every record was already
     // processed by an earlier page.
     let mut records = scan_registry(store)?.0.into_iter().filter(|record| {
@@ -338,6 +339,10 @@ pub(super) fn cleanup_with_store_page(
                 let branch_cleanup =
                     branch_cleanup_unknown(&record, "missing path; branch preserved".to_string());
                 candidates.push(WorktreeCleanupCandidate {
+                    estimated_bytes: measure_cleanup_candidate(
+                        Path::new(&record.worktree_path),
+                        page.deadline,
+                    ),
                     record: record.clone(),
                     safety,
                     branch_cleanup,
@@ -446,10 +451,13 @@ pub(super) fn cleanup_with_store_page(
             continue;
         }
 
+        let estimated_bytes =
+            measure_cleanup_candidate(Path::new(&record.worktree_path), page.deadline);
         candidates.push(WorktreeCleanupCandidate {
             record: record.clone(),
             safety: safety.clone(),
             branch_cleanup: branch_cleanup.clone(),
+            estimated_bytes,
         });
 
         if !options.dry_run {
@@ -473,7 +481,10 @@ pub(super) fn cleanup_with_store_page(
                 store,
                 page.deadline,
             ) {
-                Ok(output) => removed.push(output),
+                Ok(output) => {
+                    reclaimed_bytes += estimated_bytes;
+                    removed.push(output);
+                }
                 Err(error) => skipped.push(WorktreeCleanupSkipped {
                     record: record.clone(),
                     safety: Some(safety),
@@ -516,6 +527,11 @@ pub(super) fn cleanup_with_store_page(
         branch_delete_candidates,
         branches_deleted,
         unmerged_branches,
+        estimated_bytes: candidates
+            .iter()
+            .map(|candidate| candidate.estimated_bytes)
+            .sum(),
+        reclaimed_bytes,
     };
     Ok(WorktreeCleanupOutput {
         dry_run: options.dry_run,
@@ -526,6 +542,26 @@ pub(super) fn cleanup_with_store_page(
         next_cursor,
         continuation,
     })
+}
+
+/// Size one cleanup candidate, recorded or unrecorded, so the plan reports
+/// what removal frees. A measurement the deadline cut short is a lower bound;
+/// a path that no longer exists measures zero.
+pub(super) fn measure_cleanup_candidate(
+    worktree: &Path,
+    deadline: Option<std::time::Instant>,
+) -> u64 {
+    crate::cleanup::path_usage::measure_path(
+        worktree,
+        crate::cleanup::path_usage::PathUsageOptions {
+            deadline,
+            allow_first_step: true,
+            ignore_errors: true,
+            ..Default::default()
+        },
+    )
+    .map(|measured| measured.usage.logical_bytes)
+    .unwrap_or_default()
 }
 
 struct CleanupProbe {

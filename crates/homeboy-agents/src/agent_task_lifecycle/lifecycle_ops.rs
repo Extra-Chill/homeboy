@@ -3853,6 +3853,13 @@ pub(crate) fn record_provider_execution_progress(
         }
         execution["heartbeat_at"] = json!(now);
         execution["heartbeat_source"] = json!(source);
+        // The run's heartbeat follows its provider's progress, as it does at
+        // provider-execution start: otherwise a provider working for longer
+        // than a stall bound looks silent to every `updated_at` reader. A
+        // runner-backed run's heartbeat is owned by the runner.
+        if !record.is_runner_backed() {
+            record.updated_at = Some(now);
+        }
         true
     })?;
     record.ok_or_else(|| {
@@ -7543,10 +7550,20 @@ pub fn record_cook_finalization_in_store(
     run_id: &str,
     finalization: Value,
 ) -> Result<AgentTaskRunRecord> {
-    record_cook_delivery(lifecycle_store, run_id, |_, draft| {
+    let record = record_cook_delivery(lifecycle_store, run_id, |_, draft| {
         draft.artifacts.finalization = Some(finalization.clone());
         Some(CookDeliveryCommit::FollowDelivery)
-    })
+    })?;
+    // Feedback this attempt received was returned to pending when its
+    // candidate settled unpublished (#19693); publishing that candidate
+    // delivers it.
+    let published = crate::agent_task_service::CookDelivery::from_run_metadata(&record.metadata)
+        .is_some_and(|delivery| delivery.published());
+    if let Some(cook_id) = record.metadata["cook_id"].as_str().filter(|_| published) {
+        crate::agent_task_feedback::CookFeedbackStore::new(lifecycle_store.data_root())
+            .acknowledge_carried(cook_id, run_id)?;
+    }
+    Ok(record)
 }
 
 pub fn record_cook_force_with_lease_receipt_in_store(

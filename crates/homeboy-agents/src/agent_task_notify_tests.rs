@@ -691,7 +691,10 @@ esac
 #[test]
 fn terminal_detached_handoff_failure_announces_without_polling() {
     homeboy_core::test_support::with_isolated_home(|_| {
-        install_transport("test.handoff", vec!["true"]);
+        install_transport(
+            "test.handoff",
+            homeboy_core::test_support::confirming_transport_command(),
+        );
         set_default_transport("test.handoff");
         let store = test_lifecycle_store();
         let cook_id = "failed-starting-daemon-handoff";
@@ -715,7 +718,10 @@ fn terminal_detached_handoff_failure_announces_without_polling() {
 #[test]
 fn expired_detached_parent_does_not_announce_a_handoff_failure() {
     homeboy_core::test_support::with_isolated_home(|_| {
-        install_transport("test.expiry", vec!["true"]);
+        install_transport(
+            "test.expiry",
+            homeboy_core::test_support::confirming_transport_command(),
+        );
         set_default_transport("test.expiry");
         let store = test_lifecycle_store();
         let cook_id = "expired-parent-anchor";
@@ -778,7 +784,10 @@ fn latest_delivery(cook_id: &str) -> Value {
 #[test]
 fn detached_attempt_terminal_preserves_cook_notification_for_final_report() {
     homeboy_core::test_support::with_isolated_home(|_| {
-        install_transport("test.cook", vec!["true"]);
+        install_transport(
+            "test.cook",
+            homeboy_core::test_support::confirming_transport_command(),
+        );
         set_default_transport("test.cook");
         let store = test_lifecycle_store();
         let cook_id = "cook-detached-notify";
@@ -847,7 +856,10 @@ fn pending_gate_fix_and_finalization_rejection_do_not_announce_success() {
 #[test]
 fn terminal_delivery_records_success_and_confirms_the_once_marker() {
     homeboy_core::test_support::with_isolated_home(|_| {
-        install_transport("test.cook", vec!["true"]);
+        install_transport(
+            "test.cook",
+            homeboy_core::test_support::confirming_transport_command(),
+        );
         set_default_transport("test.cook");
 
         cook_terminal(&report("review_ready", None), None, 0);
@@ -908,6 +920,22 @@ fn transport_spawn_failure_is_queued_with_typed_diagnostic() {
         let spawned = latest_delivery("cook-spawn");
         assert_eq!(spawned["error_class"], "transport_spawn_failed");
         assert_eq!(spawned["status"], "queued");
+    });
+}
+
+/// #19751: a transport that exits 0 without a result envelope confirmed
+/// nothing, so the outcome is queued as unconfirmed rather than `delivered`.
+#[test]
+fn silent_exit_zero_transport_is_recorded_as_unconfirmed_not_delivered() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        install_transport("test.silent", vec!["sh", "-c", "exit 0"]);
+        set_default_transport("test.silent");
+        cook_terminal(&report("durable_failure", None), None, 1);
+        let outcome = latest_delivery("cook-abc");
+        assert_eq!(outcome["status"], "queued");
+        assert_eq!(outcome["error_class"], "transport_unconfirmed");
+        assert!(outcome["transport_result"].is_null());
+        assert_eq!(homeboy_core::notify_outbox::pending_entries().len(), 1);
     });
 }
 
@@ -975,7 +1003,10 @@ fn a_terminal_outcome_survives_a_transport_outage() {
 
         // The transport comes back. The daemon tick's drain delivers it,
         // and no producer had to be alive for that to happen.
-        install_transport("test.outage", vec!["true"]);
+        install_transport(
+            "test.outage",
+            homeboy_core::test_support::confirming_transport_command(),
+        );
         let drained =
             homeboy_core::notify_outbox::drain(chrono::Utc::now() + chrono::Duration::seconds(60));
         assert_eq!(drained.delivered, 1, "{drained:?}");
@@ -986,7 +1017,10 @@ fn a_terminal_outcome_survives_a_transport_outage() {
 #[test]
 fn resumed_terminal_delivery_uses_the_durable_route_and_stays_deduplicated() {
     homeboy_core::test_support::with_isolated_home(|_| {
-        install_transport("extension", vec!["true"]);
+        install_transport(
+            "extension",
+            homeboy_core::test_support::confirming_transport_command(),
+        );
         seed_run_with_route("cook-resumed-attempt-1-aaaa", "secret-destination");
         let mut resumed = report("review_ready", None);
         resumed.cook_id = "cook-resumed".to_string();
@@ -1072,7 +1106,10 @@ fn continuation_failed_payload_names_the_stop_and_the_rearm_command() {
 #[test]
 fn failed_terminal_continuation_is_announced_once_without_consuming_cook_terminal() {
     homeboy_core::test_support::with_isolated_home(|_| {
-        install_transport("test.cook", vec!["true"]);
+        install_transport(
+            "test.cook",
+            homeboy_core::test_support::confirming_transport_command(),
+        );
         set_default_transport("test.cook");
         let store = test_lifecycle_store();
         let cook_id = "cook-continuation-failed";
@@ -1210,7 +1247,10 @@ fn undelivered_continuation_failure_stays_eligible() {
 /// that was withheld from one that reached the operator.
 fn install_counting_transport(home: &std::path::Path) -> std::path::PathBuf {
     let marker = home.join("deliveries");
-    let script = format!("echo delivered >> '{}'", marker.display());
+    let script = format!(
+        "echo delivered >> '{}'; printf '{{\"status\":\"delivered\"}}'",
+        marker.display()
+    );
     install_transport("test.cook", vec!["sh", "-c", &script]);
     set_default_transport("test.cook");
     marker

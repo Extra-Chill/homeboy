@@ -21,9 +21,68 @@
 #   CACHE_PATHS=<newline list> RESTORED_DIGEST=<digest> GITHUB_REF=<ref> \
 #     DEFAULT_BRANCH=<branch> extension-cache-digest.sh plan-save
 #     -> digest=<sha256 or empty>, files=<count>, save=true|false
+#   GH_TOKEN=<token> GITHUB_REPOSITORY=<owner/repo> GITHUB_REF=<ref> \
+#     CACHE_PREFIX=<os>-<namespace>-rolling- KEEP_KEY=<saved key> \
+#     extension-cache-digest.sh prune
+#
+# Prune: restore only ever takes the newest entry under the prefix, so every
+# older entry on the same ref is unreachable yet still counts toward the
+# repository cache limit. After a successful save, delete the entries under
+# the prefix on this ref that were created before the one just saved. Newer
+# entries (a concurrent matrix job's save) are left alone so two jobs cannot
+# delete each other's entries. Pruning needs `actions: write`; it is
+# best-effort and never fails the run.
 set -euo pipefail
 
 mode="${1:-snapshot}"
+
+prune() {
+  local prefix="${CACHE_PREFIX:-}" keep="${KEEP_KEY:-}" ref="${GITHUB_REF:-}" repo="${GITHUB_REPOSITORY:-}"
+  if [ -z "${prefix}" ] || [ -z "${keep}" ] || [ -z "${ref}" ] || [ -z "${repo}" ]; then
+    echo "Rolling cache prune skipped: missing prefix, key, ref or repository."
+    return 0
+  fi
+  if ! command -v gh >/dev/null 2>&1; then
+    echo "Rolling cache prune skipped: gh CLI unavailable."
+    return 0
+  fi
+  local listing
+  if ! listing="$(gh api -X GET "repos/${repo}/actions/caches" --paginate \
+      -f key="${prefix}" -f ref="${ref}" -F per_page=100 \
+      --jq '.actions_caches[] | [(.id | tostring), .key, .created_at] | @tsv' 2>/dev/null)"; then
+    echo "::warning::Rolling cache prune skipped: could not list caches on '${ref}'."
+    return 0
+  fi
+  local kept_at
+  kept_at="$(awk -F'\t' -v k="${keep}" '$2 == k { print $3; exit }' <<< "${listing}")"
+  if [ -z "${kept_at}" ]; then
+    echo "Rolling cache prune skipped: saved entry '${keep}' not listed on '${ref}'."
+    return 0
+  fi
+  local id key created deleted=0 failed=0
+  while IFS=$'\t' read -r id key created; do
+    [ -n "${id}" ] || continue
+    [ "${key}" != "${keep}" ] || continue
+    [[ "${key}" == "${prefix}"* ]] || continue
+    [[ "${created}" < "${kept_at}" ]] || continue
+    if gh api -X DELETE "repos/${repo}/actions/caches/${id}" >/dev/null 2>&1; then
+      deleted=$((deleted + 1))
+    else
+      failed=$((failed + 1))
+    fi
+  done <<< "${listing}"
+  echo "Rolling cache prune: deleted ${deleted} superseded entries on '${ref}'."
+  if [ "${failed}" -gt 0 ]; then
+    echo "::warning::Rolling cache prune could not delete ${failed} entries (needs 'actions: write')."
+  fi
+  return 0
+}
+
+if [ "${mode}" = "prune" ]; then
+  prune
+  exit 0
+fi
+
 paths="${CACHE_PATHS:-}"
 
 sha256() {

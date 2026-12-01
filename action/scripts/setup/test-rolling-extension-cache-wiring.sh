@@ -52,6 +52,19 @@ grep -q 'key: ${{ runner.os }}-${{ steps.extension-cache.outputs.namespace }}-ro
 grep -q 'path: ${{ steps.extension-cache.outputs.paths }}' <<<"${save}" \
   || fail 'save paths must match restore paths (cache version)'
 
+grep -q 'id: rolling-cache-save' <<<"${save}" || fail 'save step id changed'
+
+prune="$(step_block 'Prune superseded rolling extension CI caches')"
+[ -n "${prune}" ] || fail 'missing rolling prune step'
+grep -q "steps.rolling-cache-save.outcome == 'success'" <<<"${prune}" || fail 'prune only after a successful save'
+grep -q 'continue-on-error: true' <<<"${prune}" || fail 'pruning must never fail the run'
+grep -q 'GH_TOKEN: ${{ github.token }}' <<<"${prune}" || fail 'prune uses the job token'
+grep -q 'CACHE_PREFIX: ${{ runner.os }}-${{ steps.extension-cache.outputs.namespace }}-rolling-$' <<<"${prune}" \
+  || fail 'prune must cover the rolling prefix restore reads'
+grep -q 'KEEP_KEY: ${{ runner.os }}-${{ steps.extension-cache.outputs.namespace }}-rolling-${{ steps.rolling-cache-plan.outputs.digest }}' <<<"${prune}" \
+  || fail 'prune must keep the key just saved'
+grep -q 'extension-cache-digest.sh prune' <<<"${prune}" || fail 'prune runs the digest script'
+
 # Order: restore -> snapshot -> every command step -> plan -> save -> enforcement.
 restore_line="$(step_line 'Restore rolling extension CI cache')"
 snapshot_line="$(step_line 'Snapshot rolling extension CI cache')"
@@ -65,7 +78,8 @@ for command_step in 'Run Homeboy commands' 'Run release' 'Run operations (deploy
 done
 enforce_line="$(step_line 'Enforce final status')"
 [ "${restore_line}" -lt "${snapshot_line}" ] || fail 'snapshot must follow the restore'
-[ "${plan_line}" -lt "${save_line}" ] && [ "${save_line}" -lt "${enforce_line}" ] \
-  || fail 'save must run before final status enforcement can fail the job'
+prune_line="$(step_line 'Prune superseded rolling extension CI caches')"
+[ "${plan_line}" -lt "${save_line}" ] && [ "${save_line}" -lt "${prune_line}" ] && [ "${prune_line}" -lt "${enforce_line}" ] \
+  || fail 'save then prune must run before final status enforcement can fail the job'
 
 echo 'Rolling extension cache wiring checks passed'

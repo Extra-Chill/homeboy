@@ -1695,6 +1695,35 @@ fn inventory(
     Ok(stores)
 }
 
+/// Whether `path` is (or directly holds) a Homeboy-managed Cargo store, proven
+/// by its lifecycle sidecars. Such stores belong to `shared-cargo-targets`.
+pub(super) fn is_homeboy_cargo_store(path: &Path) -> bool {
+    [path, path.parent().unwrap_or(path)].iter().any(|dir| {
+        [
+            LOCK_FILE,
+            LEASE_FILE,
+            OWNER_FILE,
+            LAST_USED_FILE,
+            EXPLICIT_TARGET_FILE,
+        ]
+        .iter()
+        .any(|sidecar| fs::symlink_metadata(dir.join(sidecar)).is_ok())
+    })
+}
+
+/// Caller-owned targets a managed run registered under `root`. The shared
+/// store's contract is that Homeboy never deletes these paths.
+pub(super) fn registered_explicit_cargo_targets(root: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| explicit_target_record(&entry.path()).ok().flatten())
+        .map(|record| PathBuf::from(record.path))
+        .collect()
+}
+
 fn explicit_target_record(
     path: &Path,
 ) -> std::result::Result<Option<ExplicitCargoTargetRecord>, ()> {

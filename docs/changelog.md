@@ -4,6 +4,36 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.517.1] - 2026-12-01
+
+### Fixed
+- re-gate unavailable gates before settling, and bound hermetic tests by stall
+- settle a published continuation owner before announcing its terminal outcome
+
+## [0.517.0] - 2026-12-01
+
+### Added
+- reclaim caller-created Cargo targets and size unrecorded worktrees
+
+### Fixed
+- show each failed gate's agent feedback above its output excerpt in the gate-fix prompt
+- count descendant activity as provider progress only when tree CPU does real work
+- host-wide transport env instead of runner unit env
+- provider progress keeps the run heartbeat and status agent time live
+
+## [0.516.0] - 2026-12-01
+
+### Added
+- announce a succeeded step's notify output once
+
+### Changed
+- the attempt record owns the execution placement decision, stored once
+- derive provider runtime from provider_executions as the one store
+
+### Fixed
+- make one agent-task cancel terminal for a continuing Cook
+- warn about an unconfigured transport only on delivery
+
 ## [0.515.1] - 2026-12-01
 
 ### Fixed

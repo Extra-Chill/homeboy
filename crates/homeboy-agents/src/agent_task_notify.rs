@@ -159,7 +159,9 @@ fn delivery_outcome(
             ..
         } => (
             Some(transport_id.clone()),
-            (!outcome.delivered).then_some(if exit_code.is_some() {
+            (!outcome.delivered).then_some(if outcome.unconfirmed() {
+                "transport_unconfirmed"
+            } else if exit_code.is_some() {
                 "transport_rejected"
             } else {
                 "transport_spawn_failed"
@@ -700,6 +702,18 @@ fn cook_terminal_in_store_with(
     exit_code: i32,
     resolved_tracker: impl FnOnce(&str) -> Option<String>,
 ) {
+    // A live continuation owner still carries the attempt (waiting on CI,
+    // consuming feedback), so the Cook has not stopped. Defer to the owner,
+    // which announces once it settles (#19370).
+    let record_id = report.latest_run_id.as_deref().unwrap_or(&report.cook_id);
+    if crate::agent_task_lifecycle::status_in_store(lifecycle_store, record_id).is_ok_and(
+        |record| {
+            crate::agent_task_lifecycle::CookRunState::of(&record).phase
+                == crate::agent_task_lifecycle::CookRunPhase::Continuing
+        },
+    ) {
+        return;
+    }
     // Claim before building the payload, and treat a failed claim the same as a
     // lost one: the runner-direct and daemon-backstop paths also decline to
     // dispatch when their marker cannot be established, because a duplicated

@@ -73,4 +73,48 @@ if CACHE_PATHS="${paths}" GITHUB_OUTPUT="${tmp}/bad" bash "${SCRIPT_DIR}/extensi
   fail 'unknown mode must be rejected'
 fi
 
+# Prune: after a save, delete the older entries under the prefix on this ref;
+# keep the saved entry and anything newer (a concurrent matrix job's save).
+fakebin="${tmp}/fakebin"
+mkdir -p "${fakebin}"
+cat > "${fakebin}/gh" <<'GH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${GH_LOG}"
+case "$*" in
+  *"-X DELETE"*) [ "${GH_DELETE_FAIL:-}" != "1" ] ;;
+  *"-X GET"*)
+    [ "${GH_LIST_FAIL:-}" != "1" ] || exit 1
+    printf '1\tLinux-deps-rolling-old\t2026-12-01T10:00:00Z\n'
+    printf '2\tLinux-deps-rolling-mine\t2026-12-01T12:00:00Z\n'
+    printf '3\tLinux-deps-rolling-newer\t2026-12-01T12:00:05Z\n'
+    printf '4\tLinux-deps-rolling-older\t2026-12-01T11:00:00Z\n'
+    printf '5\tLinux-deps-other\t2026-12-01T09:00:00Z\n'
+    ;;
+esac
+GH
+chmod +x "${fakebin}/gh"
+
+prune() {
+  PATH="${fakebin}:${PATH}" GH_LOG="${tmp}/gh-$1.log" GITHUB_REPOSITORY=acme/site GITHUB_REF=refs/heads/main \
+    CACHE_PREFIX=Linux-deps-rolling- KEEP_KEY=Linux-deps-rolling-mine \
+    bash "${SCRIPT_DIR}/extension-cache-digest.sh" prune >"${tmp}/prune-$1.out"
+}
+prune ok || fail 'prune must succeed'
+log="${tmp}/gh-ok.log"
+grep -q 'repos/acme/site/actions/caches .*-f key=Linux-deps-rolling- -f ref=refs/heads/main' "${log}" \
+  || fail 'prune must list caches by prefix on the current ref'
+grep -qx 'api -X DELETE repos/acme/site/actions/caches/1' "${log}" || fail 'oldest entry must be pruned'
+grep -qx 'api -X DELETE repos/acme/site/actions/caches/4' "${log}" || fail 'older entry must be pruned'
+! grep -q 'caches/2$' "${log}" || fail 'the entry just saved must be kept'
+! grep -q 'caches/3$' "${log}" || fail 'a newer concurrent entry must be kept'
+! grep -q 'caches/5$' "${log}" || fail 'entries outside the prefix must be kept'
+grep -q 'deleted 2 superseded' "${tmp}/prune-ok.out" || fail 'prune must report deletions'
+
+# Best-effort: a token without actions: write never fails the run.
+GH_DELETE_FAIL=1 prune delete-fail || fail 'failed deletes must not fail the run'
+grep -q 'could not delete 2 entries' "${tmp}/prune-delete-fail.out" || fail 'failed deletes must be logged'
+GH_LIST_FAIL=1 prune list-fail || fail 'a failed listing must not fail the run'
+grep -q 'could not list caches' "${tmp}/prune-list-fail.out" || fail 'a failed listing must be logged'
+! grep -q 'DELETE' "${tmp}/gh-list-fail.log" || fail 'nothing is deleted when listing fails'
+
 echo 'Extension cache digest tests passed'

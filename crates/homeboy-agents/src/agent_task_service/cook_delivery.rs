@@ -1157,7 +1157,7 @@ pub(super) fn ensure_verified(
         lifecycle_store,
         options,
         run_id,
-        |retry, delay, error| {
+        |cause, retry, budget, delay| {
             let _ = report_cook_progress(
                 lifecycle_store,
                 observer,
@@ -1166,9 +1166,8 @@ pub(super) fn ensure_verified(
                 "promotion",
                 attempt,
                 Some(&format!(
-                    "gate setup failed; retrying promotion automatically ({retry} of {GATE_SETUP_PROMOTION_RETRIES}) in {}s: {}",
+                    "{cause}; retrying promotion of the same candidate automatically ({retry} of {budget}) in {}s",
                     delay.as_secs(),
-                    error.message
                 )),
             );
         },
@@ -1316,7 +1315,8 @@ fn compare_failed_gates_to_verified_base(
 fn refuse_unconsumed_feedback(
     ctx: &mut CookDeliveryContext<'_, '_>,
 ) -> Result<Option<AgentTaskRunResult<AgentTaskCookReport>>> {
-    let pending = crate::agent_task_feedback::unconsumed(ctx.lifecycle_store, ctx.cook_id);
+    let pending =
+        crate::agent_task_feedback::unconsumed(ctx.lifecycle_store, ctx.cook_id, Some(ctx.run_id));
     if pending.is_empty() {
         return Ok(None);
     }

@@ -3129,6 +3129,7 @@ fn decide_cook_attempt(
                     ),
                     None => gate_environment_unavailable_stop_reason(&promotion, &cook_id),
                 };
+            requeue_unpublished_feedback(lifecycle_store, &cook_id, &run_id)?;
             return Ok(ControlFlow::Break(stores.report(CookReportInput {
                 cook_id,
                 status: CookStatus::Gate(GateVerdict::GateEnvironmentUnavailable),
@@ -3146,6 +3147,7 @@ fn decide_cook_attempt(
         // concrete re-gate step rather than `gate_failed`.
         AgentTaskCookLoopStatus::GateBudgetExceeded => {
             let stop_reason = gate_budget_exceeded_stop_reason(&promotion, &cook_id);
+            requeue_unpublished_feedback(lifecycle_store, &cook_id, &run_id)?;
             return Ok(ControlFlow::Break(stores.report(CookReportInput {
                 cook_id,
                 status: CookStatus::Gate(GateVerdict::GateEnvironmentUnavailable),
@@ -3289,6 +3291,19 @@ fn decide_cook_attempt(
         remediation_category_usage,
         transient_failures,
     }))
+}
+
+/// A candidate that settles with gates that never executed was not published,
+/// so the operator feedback its attempt received did not reach the PR: it
+/// returns to pending, carried by the candidate a re-gate publishes (#19693).
+fn requeue_unpublished_feedback(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    cook_id: &str,
+    run_id: &str,
+) -> Result<()> {
+    crate::agent_task_feedback::CookFeedbackStore::new(lifecycle_store.data_root())
+        .requeue_attempt(cook_id, run_id)
+        .map(|_| ())
 }
 
 /// Whether the operator cancelled the Cook while its provider workspace lookup

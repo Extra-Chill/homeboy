@@ -537,3 +537,147 @@ fn review_feedback_during_a_green_poll_dispatches_the_next_attempt() {
         assert_eq!(item.text, "Rename the helper");
     });
 }
+
+/// Install a default notification transport that appends each event's kind
+/// and payload to `log`, one line per event.
+fn capture_notifications(log: &std::path::Path) {
+    let mut manifest: homeboy_extension_contract::ExtensionManifest =
+        serde_json::from_value(serde_json::json!({
+            "name": "Capturing transport",
+            "version": "1.0.0",
+            "notification_transports": [{
+                "schema": homeboy_extension_contract::notification_transport_config::NOTIFICATION_TRANSPORT_SCHEMA,
+                "id": "test.capture",
+                "command": [
+                    "sh",
+                    "-c",
+                    format!(
+                        "printf '%s %s\\n' \"$HOMEBOY_NOTIFY_KIND\" \"$HOMEBOY_NOTIFY_PAYLOAD\" >> '{}'; printf '{{\"status\":\"delivered\"}}'",
+                        log.display()
+                    ),
+                ],
+            }]
+        }))
+        .unwrap();
+    manifest.id = "cook-verify-ci-capture".to_string();
+    homeboy_core::extension::catalog::save_manifest(&manifest).unwrap();
+    let mut config = homeboy_core::defaults::load_config();
+    config.notifications.default_transport = Some("test.capture".to_string());
+    homeboy_core::defaults::save_config(&config).unwrap();
+}
+
+/// #19370: a `--verify-ci` Cook published through its continuation owner
+/// stays continuing while that owner waits on CI, and no terminal
+/// announcement escapes in that window. Once CI passes and the owner
+/// finishes, the run settles as succeeded and the Cook announces Completed
+/// with its PR link.
+#[test]
+fn published_continuation_owner_settles_succeeded_and_announces_completed() {
+    homeboy_core::test_support::with_isolated_home(|home| {
+        let cook_id = "cook-verify-ci-green";
+        let pr = "https://github.com/example/fixture/pull/4";
+        let (first, _path) = published_awaiting_ci_cook(home, cook_id, pr);
+        let notifications = home.path().join("notifications.log");
+        capture_notifications(&notifications);
+        let store = test_lifecycle_store();
+        let recipes = CookRecipeStore::for_lifecycle_store(&store);
+        recipes
+            .enqueue_terminal_continuation(cook_id, &first)
+            .unwrap();
+        let checks = FakeChecks {
+            states: Mutex::new(vec!["SUCCESS"]),
+            reruns: AtomicUsize::new(0),
+        };
+        let mut report = crate::agent_task_notify::terminal_attempt_report(
+            cook_id,
+            &first,
+            CookStatus::AwaitingCi,
+        );
+        report.disposition = CookDisposition::InFlight;
+        report.finalization = Some(serde_json::json!({"status": "draft_published", "pr_url": pr}));
+        let mut exit_code = 0;
+        let detached: Arc<dyn AgentTaskCookAttemptDispatcher> =
+            Arc::new(AcceptedDetachedAttemptDispatcher);
+        let job = crate::agent_task_service::run_terminal_cook_continuation(
+            &recipes,
+            cook_id,
+            &first,
+            &|_| Ok(Some(detached.clone())),
+            |_, _| {
+                crate::agent_task_service::cook::report_cook_progress(
+                    &store,
+                    None,
+                    cook_id,
+                    &first,
+                    crate::agent_task_service::cook_ci::AWAITING_CI_PHASE,
+                    1,
+                    Some("waiting for required PR checks"),
+                )?;
+                // The owner waits on CI: the published run is still in flight.
+                let waiting = agent_task_lifecycle::CookRunState::of(&store.read_record(&first)?);
+                assert_eq!(
+                    waiting.phase,
+                    agent_task_lifecycle::CookRunPhase::Continuing
+                );
+                assert!(waiting.phase.is_in_flight());
+                // A terminal announcement for the attempt is deferred to the
+                // live owner instead of reporting where it stands.
+                let early = crate::agent_task_notify::terminal_attempt_report(
+                    cook_id,
+                    &first,
+                    CookStatus::from_status("durable_failure").unwrap(),
+                );
+                crate::agent_task_notify::cook_terminal_in_store(&store, &early, None, 1);
+                assert!(
+                    agent_task_lifecycle::cook_terminal_notification_outcome(cook_id)?.is_none(),
+                    "no terminal announcement while the owner is live"
+                );
+                assert!(!notifications.exists());
+
+                settle_awaiting_ci(
+                    &recipes,
+                    &mut report,
+                    &mut exit_code,
+                    CookCiWait {
+                        source: &checks,
+                        cadence: CookCiPollCadence::DEFAULT,
+                        sleep: &mut |_| panic!("the green poll ends the wait"),
+                        dispatch_retry: &|_| panic!("green CI dispatches no attempt"),
+                    },
+                )?;
+                assert!(report.disposition.is_terminal(), "{report:?}");
+                crate::agent_task_service::cook_driver::finish_cook_terminal_with_report(
+                    &store,
+                    cook_id,
+                    (&report, None, exit_code),
+                )?;
+                Ok((exit_code, report.disposition, None))
+            },
+            Value::Null,
+            Value::Null,
+        );
+        match job {
+            Ok(crate::agent_task_service::WorkJobStep::Complete(result)) => {
+                assert_eq!(result["exit_code"], 0, "{result:#}");
+            }
+            Ok(_) => panic!("the finished owner leaves nothing to supervise"),
+            Err(error) => panic!("the worker job failed: {error:?}"),
+        }
+        assert_eq!(
+            crate::agent_task_service::continuation_state_in_store(&recipes, cook_id, &first)
+                .unwrap(),
+            crate::agent_task_service::CookContinuationState::Completed
+        );
+        let settled = agent_task_lifecycle::CookRunState::of(&store.read_record(&first).unwrap());
+        assert_eq!(settled.phase.as_str(), "succeeded");
+
+        let log = std::fs::read_to_string(&notifications).unwrap();
+        let lines = log.lines().collect::<Vec<_>>();
+        let [announcement] = lines.as_slice() else {
+            panic!("one terminal announcement: {log}");
+        };
+        assert!(announcement.starts_with("completed "), "{announcement}");
+        assert!(announcement.contains(pr), "{announcement}");
+        assert!(!announcement.contains("Cook stopped at"), "{announcement}");
+    });
+}
