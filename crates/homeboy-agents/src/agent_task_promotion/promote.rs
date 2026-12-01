@@ -2570,11 +2570,11 @@ fn run_promotion_gates_inner(
                 }
             }
         }
+        // An unavailable gate never judged the candidate, so it must not stop
+        // later gates from producing evidence (#19718).
         Ok::<_, Error>(matches!(
             gate.status,
-            AgentTaskGateStatus::Failed
-                | AgentTaskGateStatus::Deferred
-                | AgentTaskGateStatus::Unavailable
+            AgentTaskGateStatus::Failed | AgentTaskGateStatus::Deferred
         ))
     };
     let mut deterministic_gates = Vec::new();
@@ -2877,14 +2877,14 @@ mod lab_gate_binding_tests {
     }
 
     #[test]
-    fn unavailable_lab_promotion_retains_checkout_and_blocks_ordered_successors() {
+    fn unavailable_lab_promotion_retains_checkout_and_still_runs_ordered_successors() {
         with_git_candidate(|repo, store| {
             let candidate =
                 crate::agent_task_promotion::candidate_fingerprint(&repo.display().to_string())
                     .unwrap();
             let options: AgentTaskPromotionRequest = serde_json::from_value(json!({
                 "source":"{}", "to_worktree":"fixture", "gates":{
-                    "verify":["printf must-not-run", "printf successor-must-not-run"], "hydrate_dependencies":false,
+                    "verify":["printf must-not-run", "printf successor-still-dispatched"], "hydrate_dependencies":false,
                     "gate_environment":{"lab_runner":"absent-fixture-runner", "hydrate_rust_cache":false}
                 }
             })).unwrap();
@@ -2934,18 +2934,12 @@ mod lab_gate_binding_tests {
                 report.gate_results[0].status,
                 homeboy_core::gate::HomeboyGateStatus::Blocked
             );
-            assert_eq!(
-                report.deterministic_gates[1].status,
-                AgentTaskGateStatus::Skipped
-            );
-            assert_eq!(
-                report.deterministic_gates[1]
-                    .skip_reason
-                    .as_ref()
-                    .unwrap()
-                    .blocking_gate_id,
-                unavailable.id
-            );
+            // An unavailable gate never judged the candidate, so the ordered
+            // successor is still dispatched rather than skipped (#19718).
+            let successor = &report.deterministic_gates[1];
+            assert_eq!(successor.status, AgentTaskGateStatus::Unavailable);
+            assert!(successor.skip_reason.is_none());
+            assert_eq!(successor.lab_receipt.as_ref().unwrap()["executed"], false);
             assert_eq!(
                 report.candidate_checkout.as_ref().unwrap().tree,
                 unavailable.candidate_checkout.as_ref().unwrap().tree

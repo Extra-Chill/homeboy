@@ -70,6 +70,7 @@ fn component_lint_gate_is_added_beside_explicit_test_gate() {
     // #15888: data-machine#3608 declared only `homeboy review test` and
     // published a PR that failed the component's required CI lint.
     // #17226: the gate checks only what changed since the Cook's base.
+    // #19718: it runs first, ahead of the slower test gates.
     let lint = "HOMEBOY_LINT_BASE=__HOMEBOY_COOK_BASE_SHA__ homeboy --placement local review lint data-machine --path . --changed-since __HOMEBOY_COOK_BASE_SHA__";
     assert_eq!(
         cook_gates(
@@ -78,11 +79,11 @@ fn component_lint_gate_is_added_beside_explicit_test_gate() {
             true,
             false
         ),
-        ["homeboy review test data-machine", lint]
+        [lint, "homeboy review test data-machine"]
     );
     assert_eq!(
         cook_gates(&[], &["cargo test"], true, false),
-        ["cargo test", lint]
+        [lint, "cargo test"]
     );
 }
 
@@ -158,7 +159,7 @@ fn repository_level_cook_skips_component_lint_gate_and_keeps_verify() {
     std::fs::write(dir.path().join("homeboy.json"), r#"{"id":"repository"}"#).unwrap();
     super::apply_component_lint_gate(&mut args, false, Some(&component)).expect("component gates");
     assert_eq!(args.gates.verify.len(), 2);
-    assert!(args.gates.verify[1].contains("review lint repository"));
+    assert!(args.gates.verify[0].contains("review lint repository"));
 }
 
 #[test]
@@ -187,8 +188,8 @@ fn nested_component_gates_use_candidate_relative_paths() {
     assert_eq!(
         args.gates.verify,
         [
-            "(cd 'plugins/users plugin' && homeboy review test users --path .)",
-            "HOMEBOY_LINT_BASE=__HOMEBOY_COOK_BASE_SHA__ homeboy --placement local review lint users --path 'plugins/users plugin' --changed-since __HOMEBOY_COOK_BASE_SHA__"
+            "HOMEBOY_LINT_BASE=__HOMEBOY_COOK_BASE_SHA__ homeboy --placement local review lint users --path 'plugins/users plugin' --changed-since __HOMEBOY_COOK_BASE_SHA__",
+            "(cd 'plugins/users plugin' && homeboy review test users --path .)"
         ]
     );
     assert!(!args
@@ -210,8 +211,8 @@ fn nested_component_gates_use_candidate_relative_paths() {
     assert_eq!(
         explicit.gates.verify,
         [
-            "echo repository gate",
-            "HOMEBOY_LINT_BASE=__HOMEBOY_COOK_BASE_SHA__ homeboy --placement local review lint users --path 'plugins/users plugin' --changed-since __HOMEBOY_COOK_BASE_SHA__"
+            "HOMEBOY_LINT_BASE=__HOMEBOY_COOK_BASE_SHA__ homeboy --placement local review lint users --path 'plugins/users plugin' --changed-since __HOMEBOY_COOK_BASE_SHA__",
+            "echo repository gate"
         ]
     );
 }
