@@ -5395,8 +5395,11 @@ mod tests {
             ..Default::default()
         };
         let delivery = super::super::CookDelivery::project(&artifacts, None);
-        record.metadata["cook_delivery"] =
-            super::super::CookDelivery::to_record(delivery.as_ref(), &Default::default());
+        super::super::CookDelivery::store(
+            &mut record.metadata,
+            delivery.as_ref(),
+            &Default::default(),
+        );
     }
 
     #[test]

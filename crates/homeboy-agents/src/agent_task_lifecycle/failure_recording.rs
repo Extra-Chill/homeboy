@@ -324,7 +324,7 @@ fn record_interrupted_local_owner_locked(
         &mut record.metadata,
         Some(crate::agent_task_service::CookOutcome {
             status: None,
-            exit_code: i32::from(!harvested),
+            exit_code: Some(i32::from(!harvested)),
         }),
     );
     // Decided under the lifecycle lock from the record read at `record.revision`;
@@ -700,6 +700,11 @@ fn record_pre_execution_failure_locked(
     );
     if let Some(circuit) = circuit {
         metadata.insert("lab_pre_execution_circuit".to_string(), circuit);
+    }
+    if !failed_record.has_cook_agent_progress() {
+        crate::agent_task_service::CookOutcome::record_pre_execution_failure(
+            &mut failed_record.metadata,
+        );
     }
     // Compare-and-swap at the revision this locked decision was read at (#15718).
     let failed_record = lifecycle_store

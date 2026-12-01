@@ -4,17 +4,15 @@
 //! force-with-lease receipts) commits through
 //! [`record_cook_delivery`]. The step records its artifact in the record it
 //! read; the writer projects the delivery facts from the result, stores both
-//! as the versioned `cook_delivery` record, and moves the run state the
-//! delivery asks for, all in one compare-and-swap commit (#15718). A step that
+//! as the versioned `cook_delivery` record with the Cook status the delivery
+//! reports, and moves the run state the delivery asks for, all in one
+//! compare-and-swap commit (#15718). A step that
 //! changes nothing commits nothing. A concurrent writer makes the commit
 //! conflict; the retry re-reads and re-projects, so neither writer's facts are
 //! lost.
 
 use super::*;
-use crate::agent_task_service::{
-    CookDelivery, CookDeliveryArtifacts, CookDeliveryBlockerCode, CookOutcome, COOK_DELIVERY_KEY,
-};
-use homeboy_core::cook_status::{CookStatus, GateVerdict};
+use crate::agent_task_service::{CookDelivery, CookDeliveryArtifacts};
 
 /// How a delivery receipt decides the run state it commits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,8 +28,6 @@ pub(crate) struct CookDeliveryDraft {
     /// The delivery the record held. A step that records a blocker without a
     /// receipt of its own sets it here (see [`CookDelivery::project`]).
     pub recorded: Option<CookDelivery>,
-    /// The Cook's recorded terminal outcome (see [`CookOutcome`]).
-    pub outcome: Option<CookOutcome>,
 }
 
 /// Commit a delivery step and the `cook_delivery` record it implies.
@@ -54,21 +50,11 @@ pub(crate) fn record_cook_delivery(
         let mut draft = CookDeliveryDraft {
             artifacts: CookDeliveryArtifacts::from_run_metadata(&current.metadata),
             recorded: previous.clone(),
-            outcome: CookOutcome::from_run_metadata(&current.metadata),
         };
         let commit = record_step(&mut prepared, &mut draft)?;
         let delivery = CookDelivery::project(&draft.artifacts, draft.recorded.as_ref());
-        let outcome = retire_superseded_deferral(draft.outcome, delivery.as_ref());
-        let metadata = prepared.ensure_metadata_object();
-        if delivery.is_none() && draft.artifacts == CookDeliveryArtifacts::default() {
-            metadata.remove(COOK_DELIVERY_KEY);
-        } else {
-            metadata.insert(
-                COOK_DELIVERY_KEY.to_string(),
-                CookDelivery::to_record(delivery.as_ref(), &draft.artifacts),
-            );
-        }
-        CookOutcome::write(&mut prepared.metadata, outcome);
+        prepared.ensure_metadata_object();
+        CookDelivery::store(&mut prepared.metadata, delivery.as_ref(), &draft.artifacts);
         let next_state = match commit {
             CookDeliveryCommit::FollowDelivery => {
                 delivery_run_state(previous.as_ref(), delivery.as_ref(), current)
@@ -121,32 +107,4 @@ fn delivery_run_state(
             && previous.is_some_and(CookDelivery::is_unverified)
             && run.candidate_adoption.is_none()))
     .then_some(state)
-}
-
-/// A `gate_environment_unavailable` Cook outcome describes deferred gates.
-/// Once a later gate run executes, the delivery is verified or rejected and
-/// that outcome no longer holds: replace it with the status the delivery
-/// reports, or clear it so the Cook records its next outcome, instead of
-/// latching an unverified status over an executed gate.
-fn retire_superseded_deferral(
-    outcome: Option<CookOutcome>,
-    delivery: Option<&CookDelivery>,
-) -> Option<CookOutcome> {
-    let deferred = CookStatus::Gate(GateVerdict::GateEnvironmentUnavailable);
-    if outcome.and_then(|outcome| outcome.status) != Some(deferred)
-        || delivery.is_some_and(|delivery| {
-            delivery.blocker_code()
-                == Some(CookDeliveryBlockerCode::Gate(
-                    GateVerdict::GateEnvironmentUnavailable,
-                ))
-        })
-    {
-        return outcome;
-    }
-    delivery
-        .and_then(|delivery| delivery.lifecycle().cook_status)
-        .map(|status| CookOutcome {
-            status: Some(status),
-            exit_code: i32::from(!status.is_success_exit()),
-        })
 }

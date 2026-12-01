@@ -1276,7 +1276,7 @@ fn cook_progress_is_durable_across_active_and_terminal_lifecycle_states() {
         .is_none());
     assert_eq!(
         crate::agent_task_service::CookOutcome::from_run_metadata(&terminal.metadata)
-            .map(|outcome| outcome.exit_code),
+            .and_then(|outcome| outcome.exit_code),
         Some(1)
     );
 
@@ -1483,7 +1483,7 @@ fn cook_write_siblings_persist_progress_and_delivery_evidence() {
     assert_eq!(persisted.metadata["cook_progress"]["phase"], "terminal");
     assert_eq!(
         crate::agent_task_service::CookOutcome::from_run_metadata(&persisted.metadata)
-            .map(|outcome| outcome.exit_code),
+            .and_then(|outcome| outcome.exit_code),
         Some(0)
     );
     assert_eq!(

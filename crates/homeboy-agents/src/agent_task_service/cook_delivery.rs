@@ -80,19 +80,24 @@ struct CookDeliveryRecord {
     outcome: Option<CookOutcome>,
 }
 
-/// The terminal outcome a Cook recorded on its latest attempt's
-/// `cook_delivery` record when it ended (#18920).
+/// The outcome a Cook's latest attempt records on its `cook_delivery` record
+/// (#18920): the one stored copy of the Cook's settled status label.
 ///
 /// It is the one durable outcome detail beside the run's
 /// `RunExecutionState` (the phase) and the delivery facts. `cook_progress`
-/// carries only live progress; nothing reads a verdict from it.
+/// carries only live progress; nothing reads a verdict from it. Every writer
+/// goes through [`CookOutcome::write`], which records the status the delivery
+/// reports in the same commit, so readers take `status` as the answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CookOutcome {
-    /// The Cook status the terminal report settled on, when one was recorded.
+    /// The settled Cook status, when one was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<CookStatus>,
-    /// The Cook's process exit code.
-    pub exit_code: i32,
+    /// The Cook's process exit code, once the Cook ended. `None` while the
+    /// status is one a delivery or pre-execution failure reported before the
+    /// Cook settled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
 }
 
 impl CookOutcome {
@@ -101,10 +106,71 @@ impl CookOutcome {
         CookDeliveryRecord::read(metadata).and_then(|record| record.outcome)
     }
 
+    /// The Cook settled: its terminal report recorded a status and exit code.
+    pub(crate) fn is_settled(&self) -> bool {
+        self.status.is_some() && self.exit_code.is_some()
+    }
+
+    /// Record the `pre_execution_failure` status of a run that failed before
+    /// any provider work, beside the failure the same commit records.
+    pub(crate) fn record_pre_execution_failure(metadata: &mut Value) {
+        Self::write(
+            metadata,
+            Some(Self {
+                status: Some(CookStatus::PreExecutionFailure),
+                exit_code: None,
+            }),
+        );
+    }
+
+    /// Retire a `pre_execution_failure` status once its failure no longer
+    /// describes the run: the run was rearmed, or runner evidence superseded
+    /// the controller's failure.
+    pub(crate) fn retire_pre_execution_failure(metadata: &mut Value) {
+        if Self::from_run_metadata(metadata)
+            .is_some_and(|outcome| outcome.status == Some(CookStatus::PreExecutionFailure))
+        {
+            Self::write(metadata, None);
+        }
+    }
+
+    /// `outcome` with the status `delivery` reports, when it reports one. A
+    /// settled outcome whose status changes takes that status's exit code.
+    fn reported_by(outcome: Option<Self>, delivery: Option<&CookDelivery>) -> Option<Self> {
+        let Some(status) = delivery.and_then(|delivery| delivery.lifecycle().cook_status) else {
+            return outcome;
+        };
+        if outcome.is_some_and(|outcome| outcome.status == Some(status)) {
+            return outcome;
+        }
+        Some(Self {
+            status: Some(status),
+            exit_code: outcome
+                .and_then(|outcome| outcome.exit_code)
+                .map(|_| i32::from(!status.is_success_exit())),
+        })
+    }
+
+    /// Whether a delivery change from `previous` to `next` retires this
+    /// outcome's status. A status the earlier delivery reported, or a
+    /// `gate_environment_unavailable` deferral, no longer holds once the
+    /// delivery stops reporting it; a later gate run verified or rejected the
+    /// candidate.
+    fn superseded(&self, previous: Option<&CookDelivery>, next: Option<&CookDelivery>) -> bool {
+        let reported = |delivery: Option<&CookDelivery>| {
+            delivery.and_then(|delivery| delivery.lifecycle().cook_status)
+        };
+        self.status.is_some()
+            && reported(next).is_none()
+            && ((self.exit_code.is_none() && self.status == reported(previous))
+                || self.status == Some(CookStatus::Gate(GateVerdict::GateEnvironmentUnavailable)))
+    }
+
     /// Record `outcome` (or clear it with `None`) on the run's `cook_delivery`
-    /// record, leaving its delivery facts and artifacts untouched. Returns
-    /// whether the metadata changed. A record written by a newer binary is
-    /// left alone.
+    /// record, leaving its delivery facts and artifacts untouched. The status
+    /// the record's delivery reports outranks the one given. Returns whether
+    /// the metadata changed. A record written by a newer binary is left
+    /// alone.
     pub(crate) fn write(metadata: &mut Value, outcome: Option<Self>) -> bool {
         if metadata.get(COOK_DELIVERY_KEY).is_some() && CookDeliveryRecord::read(metadata).is_none()
         {
@@ -116,6 +182,7 @@ impl CookOutcome {
             artifacts: CookDeliveryArtifacts::default(),
             outcome: None,
         });
+        let outcome = Self::reported_by(outcome, record.delivery.as_ref());
         if record.outcome == outcome {
             return false;
         }
@@ -400,16 +467,38 @@ impl CookDelivery {
         serde_json::from_value(record.get("delivery")?.clone()).ok()
     }
 
-    /// The versioned `cook_delivery` record persisting `delivery` and the
-    /// artifacts it was projected from.
-    pub(crate) fn to_record(delivery: Option<&Self>, artifacts: &CookDeliveryArtifacts) -> Value {
-        serde_json::to_value(CookDeliveryRecord {
-            schema: COOK_DELIVERY_SCHEMA.to_string(),
-            delivery: delivery.cloned(),
-            artifacts: artifacts.clone(),
-            outcome: None,
-        })
-        .expect("a Cook delivery always serializes")
+    /// Store `delivery` and the artifacts it was projected from as
+    /// `metadata`'s versioned `cook_delivery` record, with the outcome the
+    /// change leaves standing (see [`CookOutcome::write`]). Returns whether
+    /// the metadata changed.
+    pub(crate) fn store(
+        metadata: &mut Value,
+        delivery: Option<&Self>,
+        artifacts: &CookDeliveryArtifacts,
+    ) -> bool {
+        let before = metadata.get(COOK_DELIVERY_KEY).cloned();
+        let previous = Self::from_run_metadata(metadata);
+        let outcome = CookOutcome::from_run_metadata(metadata)
+            .filter(|outcome| !outcome.superseded(previous.as_ref(), delivery));
+        let Some(object) = metadata.as_object_mut() else {
+            return false;
+        };
+        if delivery.is_none() && *artifacts == CookDeliveryArtifacts::default() {
+            object.remove(COOK_DELIVERY_KEY);
+        } else {
+            object.insert(
+                COOK_DELIVERY_KEY.to_string(),
+                serde_json::to_value(CookDeliveryRecord {
+                    schema: COOK_DELIVERY_SCHEMA.to_string(),
+                    delivery: delivery.cloned(),
+                    artifacts: artifacts.clone(),
+                    outcome: None,
+                })
+                .expect("a Cook delivery always serializes"),
+            );
+        }
+        CookOutcome::write(metadata, outcome);
+        metadata.get(COOK_DELIVERY_KEY) != before.as_ref()
     }
 
     /// Project delivery facts from the artifacts the delivery steps recorded.
