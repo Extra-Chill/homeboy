@@ -1042,6 +1042,45 @@ mod tests {
         assert!(!unit.contains("inline-secret"));
     }
 
+    /// The documented Lab session-sender setup, as `runner set` runs it:
+    /// persisted in printable env and rendered into the service unit.
+    #[test]
+    fn documented_session_sender_runner_set_persists_and_renders_into_the_unit() {
+        crate::test_support::with_isolated_home(|_| {
+            homeboy_core::server::create(
+                r#"{"id":"homeboy-lab","host":"example.test","user":"runner"}"#,
+                false,
+            )
+            .expect("create server");
+            crate::create(r#"{"id":"homeboy-lab","kind":"ssh"}"#, false).expect("create runner");
+            crate::merge(
+                Some("homeboy-lab"),
+                r#"{"env":{"HOMEBOY_SESSION_SEND_URL":"http://100.96.229.5:29989/roadie/send","HOMEBOY_SESSION_SEND_TOKEN_FILE":"/home/chubes/.config/homeboy/roadie-send-token"}}"#,
+                &[],
+            )
+            .expect("the documented sender setup is accepted");
+            let unit = render_service_unit_with_env(
+                "t",
+                &daemon_policy_env(&crate::load("homeboy-lab").unwrap().env),
+            );
+            assert!(unit.contains(
+                "Environment=HOMEBOY_SESSION_SEND_URL=http://100.96.229.5:29989/roadie/send\n"
+            ));
+            assert!(unit.contains(
+                "Environment=HOMEBOY_SESSION_SEND_TOKEN_FILE=/home/chubes/.config/homeboy/roadie-send-token\n"
+            ));
+
+            // The inline token is still a secret.
+            let error = crate::merge(
+                Some("homeboy-lab"),
+                r#"{"env":{"HOMEBOY_SESSION_SEND_TOKEN":"secret-value"}}"#,
+                &[],
+            )
+            .expect_err("an inline sender token is refused");
+            assert!(error.message.contains("HOMEBOY_SESSION_SEND_TOKEN"));
+        });
+    }
+
     #[test]
     fn daemon_policy_env_rejects_values_that_could_inject_into_the_unit() {
         let env: std::collections::HashMap<String, String> = [
