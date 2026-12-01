@@ -947,12 +947,37 @@ fn cook_continue_reports_runner_capacity_without_offering_a_duplicate_dispatch()
                     "runner_id": "fixture-lab",
                     "runner_job_status": "queued",
                     "runner_queue": { "state": "waiting_for_capacity" },
-                    "execution_placement_decision": {
-                        "requested": "auto",
-                        "runner": { "source": "policy" },
-                        "override_authorization": { "authorized": false }
-                    },
                 });
+                use homeboy_lab_contract::*;
+                record.adopt_execution_placement(
+                    ExecutionPlacementDecision::new(
+                        "fixture-policy",
+                        "v1",
+                        ExecutionPlacementIdentity {
+                            repository: "fixture".to_string(),
+                            workspace: "fixture".to_string(),
+                            task: "task".to_string(),
+                            candidate: None,
+                            base: None,
+                        },
+                        Placement::Auto,
+                        ExecutionPlacementRequirement::Either,
+                        EffectiveExecutionPlacement::Lab,
+                        Some(ExecutionPlacementRunnerSelection {
+                            runner_id: "fixture-lab".to_string(),
+                            source: RunnerSelectionSource::Policy,
+                        }),
+                        ExecutionPlacementFallback {
+                            local_allowed: false,
+                            reason: None,
+                        },
+                        ExecutionPlacementOverrideAuthorization {
+                            authorized: false,
+                            authority: None,
+                        },
+                    ),
+                    homeboy::agents::agent_task_lifecycle::ExecutionPlacementSource::Route,
+                );
             },
         )
         .expect("record accepted queue ownership");

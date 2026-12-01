@@ -480,7 +480,7 @@ pub(crate) fn preflight_continue_cook(args: CookContinueArgs) -> CmdResult<Value
         let transport = match agent_task_service::cook_attempt_transport(
             &recipe,
             &run_id,
-            false,
+            None,
             &crate::commands::infra::route::reconstruct_cook_attempt_dispatcher,
         ) {
             Ok(transport) => {
@@ -581,7 +581,7 @@ pub(crate) fn preflight_continue_cook(args: CookContinueArgs) -> CmdResult<Value
     let transport = match agent_task_service::cook_attempt_transport(
         &recipe,
         &run_id,
-        true,
+        Some(&record),
         &crate::commands::infra::route::reconstruct_cook_attempt_dispatcher,
     ) {
         Ok(transport) => {
@@ -917,26 +917,21 @@ pub(super) fn cook_continuation_status(
         .get("runner_liveness")
         .and_then(Value::as_str)
         == Some("disconnected");
-    let placement_authority = record
-        .metadata
-        .get("execution_placement_decision")
-        .and_then(|decision| {
-            let requested = decision.get("requested").and_then(Value::as_str);
-            let runner_source = decision.pointer("/runner/source").and_then(Value::as_str);
-            let operator_override = decision
-                .pointer("/override_authorization/authorized")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            Some(if operator_override {
-                "operator_overridable"
-            } else if runner_source == Some("explicit") {
-                "operator_pinned"
-            } else if requested == Some("auto") || runner_source == Some("policy") {
-                "policy_pinned"
-            } else {
-                "recipe_pinned"
-            })
-        });
+    let placement_authority = record.execution_placement_decision().map(|decision| {
+        use homeboy_lab_contract::{Placement, RunnerSelectionSource};
+        let runner_source = decision.runner.as_ref().map(|runner| runner.source);
+        if decision.override_authorization.authorized {
+            "operator_overridable"
+        } else if runner_source == Some(RunnerSelectionSource::Explicit) {
+            "operator_pinned"
+        } else if decision.requested == Placement::Auto
+            || runner_source == Some(RunnerSelectionSource::Policy)
+        {
+            "policy_pinned"
+        } else {
+            "recipe_pinned"
+        }
+    });
     let (status, guidance) = if runner_disconnected {
         (
             "recovery_required",

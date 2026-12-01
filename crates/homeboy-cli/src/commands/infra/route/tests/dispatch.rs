@@ -99,12 +99,7 @@ fn detached_planless_handoff_persists_explicit_bench_label_idempotently() {
                 .expect("interrupted caller leaves a discoverable run");
             assert!(!record.state().is_terminal());
             assert_eq!(record.plan_id, handoff.plan.plan_id);
-            assert_eq!(
-                agent_task_lifecycle::load_controller_plan(&handoff.run_id)
-                    .expect("durable controller plan")
-                    .metadata["execution_placement_decision"]["decision_id"],
-                decision.decision_id,
-            );
+            assert_eq!(record.execution_placement_decision(), Some(&decision));
         });
     }
 }
@@ -587,6 +582,7 @@ fn durable_placement_identity_survives_workspace_exception_retry_continuation_an
             agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("persist attempt");
             homeboy_agents::agent_task_lifecycle::record_execution_placement_outcome(
                 run_id,
+                &decision,
                 decision
                     .outcome(
                         homeboy_lab_contract::EffectiveExecutionPlacement::Lab,
@@ -597,8 +593,10 @@ fn durable_placement_identity_survives_workspace_exception_retry_continuation_an
             .expect("persist verified outcome");
             let record = agent_task_lifecycle::reconcile_status(run_id).expect("durable attempt");
             assert_eq!(
-                record.metadata["execution_placement_decision"]["decision_id"],
-                initial.decision_id
+                record
+                    .execution_placement_decision()
+                    .map(|decision| decision.decision_id.as_str()),
+                Some(initial.decision_id.as_str())
             );
             assert_eq!(
                 record.metadata["execution_placement_outcome"]["decision_id"],
@@ -609,9 +607,6 @@ fn durable_placement_identity_survives_workspace_exception_retry_continuation_an
         // A replacement workspace is the declared transition where the old
         // identity becomes stale. Its outcome must bind to the replacement.
         let mut replacement_plan = template;
-        replacement_plan.metadata = serde_json::json!({
-            "execution_placement_decision": initial,
-        });
         let replacement = resolve_cook_attempt_placement_decision(
             &mut replacement_plan,
             "workspace-replacement",
@@ -649,6 +644,7 @@ fn durable_placement_identity_survives_workspace_exception_retry_continuation_an
         );
         homeboy_agents::agent_task_lifecycle::record_execution_placement_outcome(
             "workspace-replacement",
+            &replacement,
             replacement
                 .outcome(
                     homeboy_lab_contract::EffectiveExecutionPlacement::Lab,
@@ -825,12 +821,13 @@ fn cook_dispatch_stages_runner_identity_without_starting_handoff_lease() {
                 .contains(&serde_json::json!("workspace_changed")),
             "materializing the planned destination replaces the pre-admission placement identity"
         );
+        let placement_decision = record
+            .execution_placement_decision()
+            .cloned()
+            .expect("materialized placement decision");
+        assert_eq!(placement_decision.identity.task, "task");
         assert_eq!(
-            record.metadata["execution_placement_decision"]["identity"]["task"],
-            "task"
-        );
-        assert_eq!(
-            record.metadata["execution_placement_decision"]["identity"]["workspace"],
+            placement_decision.identity.workspace,
             materialized_workspace.path().display().to_string(),
             "the dispatch plan's post-admission workspace is the ordinary Lab staging source"
         );
@@ -838,14 +835,7 @@ fn cook_dispatch_stages_runner_identity_without_starting_handoff_lease() {
         let serialized_plan = serde_json::to_string(&plan).expect("serialize materialized plan");
         let provider_args = lab_cook_attempt_args(serialized_plan, "cook-preacceptance-order");
         let provider_cli = Cli::try_parse_from(&provider_args).expect("parse provider attempt");
-        let placement_decision =
-            serde_json::from_value(record.metadata["execution_placement_decision"].clone())
-                .expect("materialized placement decision");
-        let staged_source = PathBuf::from(
-            record.metadata["execution_placement_decision"]["identity"]["workspace"]
-                .as_str()
-                .expect("materialized placement workspace"),
-        );
+        let staged_source = PathBuf::from(&placement_decision.identity.workspace);
         let staging_request = homeboy_lab_runner::LabOffloadRequest {
             placement_decision,
             command: Some(
@@ -1632,8 +1622,10 @@ fn cook_lab_source_uses_the_recorded_execution_worktree_not_controller_context()
             .expect("durable attempt");
 
         assert_eq!(
-            record.metadata["execution_placement_decision"]["identity"]["workspace"],
-            execution_workspace.path().display().to_string(),
+            record
+                .execution_placement_decision()
+                .map(|decision| decision.identity.workspace.clone()),
+            Some(execution_workspace.path().display().to_string()),
             "the resolved Cook execution worktree takes priority over baseline and controller context"
         );
     });

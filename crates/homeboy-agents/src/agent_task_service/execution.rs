@@ -1100,7 +1100,7 @@ fn retry_reservation_metadata(
     let value = serde_json::to_value(&preparation)
         .map_err(|error| Error::internal_json(error.to_string(), None))?;
     let recipe = recipes.load_recipe(&retry.cook_id)?;
-    let mut metadata = serde_json::Map::from_iter([
+    let metadata = serde_json::Map::from_iter([
         ("cook_id".into(), json!(retry.cook_id)),
         ("execution_retry_preparation".into(), value),
         (
@@ -1108,7 +1108,6 @@ fn retry_reservation_metadata(
             recipe.promotion_transport["attempt_dispatch"].clone(),
         ),
     ]);
-    super::cook_pre_execution::extend_inherited_placement(&recipe, &mut metadata);
     Ok((preparation, metadata))
 }
 
@@ -1166,7 +1165,7 @@ fn consume_claimed_continuation(
         .and_then(Value::as_str)
         .and_then(agent_task_lifecycle::trusted_dispatcher_kind);
     let unsupported_dispatcher_kind = dispatcher_value.is_some() && dispatcher_kind.is_none();
-    if let Err(error) = super::cook_attempt_transport(&recipe, &run_id, false, dispatcher)
+    if let Err(error) = super::cook_attempt_transport(&recipe, &run_id, None, dispatcher)
         .and_then(|transport| super::cook_attempt_request(&recipe, &run_id, &transport))
     {
         super::cook_recipe::settle_continuation(
@@ -1438,10 +1437,7 @@ fn lab_placed_retry_refusal(
     {
         return None;
     }
-    let decision = serde_json::from_value::<homeboy_lab_contract::ExecutionPlacementDecision>(
-        source.metadata.get("execution_placement_decision")?.clone(),
-    )
-    .ok()?;
+    let decision = source.execution_placement_decision()?;
     if decision.selected != EffectiveExecutionPlacement::Lab
         || decision.required != ExecutionPlacementRequirement::Lab
         || decision.fallback.local_allowed
@@ -2771,10 +2767,7 @@ pub(super) fn cook_retry_plans_match(expected: &AgentTaskPlan, observed: &AgentT
 }
 
 /// Plan metadata Lab routing records after a Cook recipe froze the attempt.
-const PLACEMENT_EVIDENCE_METADATA: [&str; 2] = [
-    "execution_placement_decision",
-    "execution_placement_invalidated",
-];
+const PLACEMENT_EVIDENCE_METADATA: [&str; 1] = ["execution_placement_invalidated"];
 
 /// Task metadata a dispatch adds when it moves an attempt into a
 /// controller-owned baseline workspace.
@@ -3452,7 +3445,7 @@ mod tests {
             "state": "failed",
             "submitted_at": "2026-10-31T00:00:00Z",
             "plan_path": "plan.json",
-            "metadata": { "execution_placement_decision": decision },
+            "execution_placement_decision": decision,
         }))
         .expect("record")
     }
@@ -4209,8 +4202,6 @@ mod tests {
         if !dispatched.metadata.is_object() {
             dispatched.metadata = json!({});
         }
-        dispatched.metadata["execution_placement_decision"] =
-            json!({ "decision_id": "epd-1", "fallback": { "local_allowed": false } });
         dispatched.metadata["execution_placement_invalidated"] =
             json!({ "lifecycle_transition": "pre_staging_replacement" });
         assert!(cook_retry_plans_match(&recipe_plan, &dispatched));

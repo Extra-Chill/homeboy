@@ -22,10 +22,10 @@ pub(super) fn resolve_before_provisioning(
         // Replay after a recorded fallback repairs the lifecycle projection
         // from the recipe without contacting Lab again.
         lifecycle.record_lab_preacceptance(run_id, fallback.clone())?;
-        agent_task_lifecycle::inherit_cook_execution_placement_decision_in_store(
-            lifecycle,
+        lifecycle.adopt_execution_placement(
             run_id,
             &fallback.decision,
+            agent_task_lifecycle::ExecutionPlacementSource::CookMission,
         )?;
         return record_local_outcome(lifecycle, run_id, &fallback.decision);
     }
@@ -41,7 +41,9 @@ pub(super) fn resolve_before_provisioning(
         })?;
     let record = lifecycle.read_record(run_id)?;
     if live_decision != &decision
-        || record.metadata["execution_placement_decision"]["decision_id"] != decision.decision_id
+        || record
+            .execution_placement_decision()
+            .is_none_or(|recorded| recorded.decision_id != decision.decision_id)
     {
         return Err(Error::validation_invalid_argument(
             "execution_placement_decision",
@@ -127,5 +129,7 @@ fn record_local_outcome(
         .ok_or_else(|| {
             Error::internal_unexpected("persisted Cook policy does not allow local fallback")
         })?;
-    agent_task_lifecycle::record_execution_placement_outcome_in_store(lifecycle, run_id, outcome)
+    agent_task_lifecycle::record_execution_placement_outcome_in_store(
+        lifecycle, run_id, decision, outcome,
+    )
 }

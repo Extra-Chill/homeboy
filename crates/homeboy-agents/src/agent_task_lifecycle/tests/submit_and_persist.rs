@@ -1940,8 +1940,8 @@ impl AgentTaskAcceptanceVerifier for RootedAcceptanceVerifier {
 
 /// A routed placement decision that a controller-local outcome verifies.
 ///
-/// Deliberately *not* a submission stamp: `normalize_missing_execution_placement_decision_in_store`
-/// only supersedes a stamp, and the outcome recorder compares `decision_id`,
+/// Deliberately *not* a submission stamp: a routed decision only supersedes a
+/// stamp, and the outcome recorder compares `decision_id`,
 /// which is a deterministic content identity and therefore identical in both
 /// roots.
 fn rooted_placement_decision() -> homeboy_lab_contract::ExecutionPlacementDecision {
@@ -2060,9 +2060,11 @@ fn run_outcome_siblings_record_placement_and_acceptance() {
         );
     }
 
+    let mut stale = outcome.clone();
+    stale.decision_id = "stale".to_string();
     let contradicted =
-        record_execution_placement_outcome_in_store(&seeded, run_id, outcome.clone())
-            .expect_err("the submission decision contradicts this outcome");
+        record_execution_placement_outcome_in_store(&seeded, run_id, &decision, stale)
+            .expect_err("a stale outcome contradicts the routed decision");
     assert_eq!(
         contradicted.code.as_str(),
         ErrorCode::ValidationInvalidArgument.as_str()
@@ -2073,14 +2075,8 @@ fn run_outcome_siblings_record_placement_and_acceptance() {
         "verified placement outcome contradicts the durable routing decision"
     );
 
-    // Adopt the routed decision over the submission stamp.
-    assert!(
-        normalize_missing_execution_placement_decision_in_store(&seeded, run_id, &decision)
-            .expect("adopt a canonical decision in the injected store"),
-        "a submission stamp is superseded by a routed decision"
-    );
-
-    record_execution_placement_outcome_in_store(&seeded, run_id, outcome.clone())
+    // The routed decision supersedes the submission stamp as it is verified.
+    record_execution_placement_outcome_in_store(&seeded, run_id, &decision, outcome.clone())
         .expect("the injected store owns the decision this outcome verifies");
 
     record_provider_execution_process_in_store(&seeded, run_id, "task-a", 1, 515_151)
@@ -2111,14 +2107,7 @@ fn run_outcome_siblings_record_placement_and_acceptance() {
     let persisted = seeded
         .read_record(run_id)
         .expect("read the seeded record back");
-    assert_eq!(
-        persisted.metadata["execution_placement_decision"]["decision_id"],
-        decision.decision_id
-    );
-    assert_eq!(
-        persisted.metadata["execution_placement_normalized"]["reason"],
-        "durable run carried a submission-derived placement decision"
-    );
+    assert_eq!(persisted.execution_placement_decision(), Some(&decision));
     assert_eq!(
         persisted.metadata["execution_placement_outcome"]["decision_id"],
         decision.decision_id
@@ -2137,7 +2126,12 @@ fn run_outcome_siblings_record_placement_and_acceptance() {
     assert!(persisted.metadata.get("cook_controller_failure").is_none());
 
     assert!(
-        !normalize_missing_execution_placement_decision_in_store(&seeded, run_id, &decision)
+        !seeded
+            .adopt_execution_placement(
+                run_id,
+                &decision,
+                crate::agent_task_lifecycle::ExecutionPlacementSource::Route,
+            )
             .expect("re-offering the adopted decision is answered, not errored"),
         "the injected store already carries this exact decision"
     );

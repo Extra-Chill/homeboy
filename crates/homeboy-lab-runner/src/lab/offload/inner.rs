@@ -769,14 +769,6 @@ pub(crate) fn exec_lab_context(
     };
     context.plan = with_step(context.plan, exec_step);
     if let Some(run_id) = context.agent_task_run_id.as_deref() {
-        // This route's decision is the authoritative one for the execution
-        // being verified. Adopt it when the record carries none, or carries
-        // only a submission-derived placeholder (#11600).
-        agent_task_lifecycle::normalize_missing_execution_placement_decision_in_store(
-            &lab_lifecycle_store,
-            run_id,
-            &request.placement_decision,
-        )?;
         let outcome = request
             .placement_decision
             .outcome(
@@ -791,9 +783,12 @@ pub(crate) fn exec_lab_context(
                     None,
                 )
             })?;
+        // This route's decision is the authoritative one for the execution
+        // being verified; the record adopts it before verifying the outcome.
         agent_task_lifecycle::record_execution_placement_outcome_in_store(
             &lab_lifecycle_store,
             run_id,
+            &request.placement_decision,
             outcome,
         )?;
     }
@@ -3249,11 +3244,8 @@ mod tests {
 
         crate::test_support::with_isolated_home(|_| {
             let run_id = "late-identity-drift-fallback";
-            let mut durable_plan =
+            let durable_plan =
                 homeboy_agents::agent_task_scheduler::AgentTaskPlan::new(run_id, Vec::new());
-            durable_plan.metadata = serde_json::json!({
-                "execution_placement_decision": decision,
-            });
             homeboy_agents::agent_task_lifecycle::submit_plan(&durable_plan, Some(run_id))
                 .expect("persist durable run");
             let request = LabOffloadRequest {

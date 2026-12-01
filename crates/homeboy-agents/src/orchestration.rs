@@ -4711,10 +4711,7 @@ fn location(record: &AgentTaskRunRecord) -> Option<ControlPlaneLocation> {
 fn placement(record: &AgentTaskRunRecord) -> Option<ControlPlaneRunPlacement> {
     use homeboy_lab_contract::{EffectiveExecutionPlacement, Placement};
 
-    let decision = serde_json::from_value::<homeboy_lab_contract::ExecutionPlacementDecision>(
-        record.metadata.get("execution_placement_decision")?.clone(),
-    )
-    .ok()?;
+    let decision = record.execution_placement_decision()?.clone();
     if !decision.is_valid() {
         return None;
     }
@@ -9966,13 +9963,13 @@ mod tests {
         ];
         for (case, decision, outcome, admission, expected) in cases {
             let mut record = record(AGENT_TASK_RUN);
-            for (key, value) in [
-                ("execution_placement_decision", decision),
-                ("execution_placement_outcome", outcome),
-            ] {
-                if let Some(value) = value {
-                    record.metadata[key] = value;
-                }
+            if let Some(decision) = decision {
+                let mut value = to_value(&record);
+                value["execution_placement_decision"] = decision;
+                record = serde_json::from_value(value).expect("record with placement decision");
+            }
+            if let Some(outcome) = outcome {
+                record.metadata["execution_placement_outcome"] = outcome;
             }
             if let Some(admission) = admission {
                 record.set_unmaterialized_admission_for_test(

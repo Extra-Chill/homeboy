@@ -171,7 +171,7 @@ pub fn cook_recovery_placement_decision(
 fn recorded_placement_decision(
     record: &agent_task_lifecycle::AgentTaskRunRecord,
 ) -> Option<homeboy_lab_contract::ExecutionPlacementDecision> {
-    serde_json::from_value(record.metadata["execution_placement_decision"].clone()).ok()
+    record.execution_placement_decision().cloned()
 }
 
 pub(super) fn cook_recovery_command_prefix_for_decision(

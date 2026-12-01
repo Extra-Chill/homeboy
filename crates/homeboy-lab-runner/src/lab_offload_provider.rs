@@ -35,16 +35,6 @@ impl LabOffloadProvider for RunnerLabOffload {
             })?;
         if let Some(plan) = durable_agent_task_plan.as_mut() {
             validate_runner_plan(plan)?;
-            if !plan.metadata.is_object() {
-                plan.metadata = serde_json::json!({ "legacy_metadata": plan.metadata });
-            }
-            plan.metadata["execution_placement_decision"] =
-                serde_json::to_value(&request.placement_decision).map_err(|error| {
-                    homeboy_core::error::Error::internal_json(
-                        error.to_string(),
-                        Some("serialize execution placement decision".to_string()),
-                    )
-                })?;
         }
         crate::execute_lab_offload(LabOffloadRequest {
             placement_decision: request.placement_decision,

@@ -196,6 +196,7 @@ pub fn record_detached_cook_handoff_parent_in_store(
         None,
         None,
         None,
+        None,
         Some(handoff),
     )?;
     record_cook_progress_in_store(
@@ -374,6 +375,7 @@ fn submit_unmaterialized_cook_root(
         Some(cook_id),
         execution_runner_id(),
         Some(metadata),
+        None,
         None,
         Some(|_: &str| Ok(homeboy_core::controller_runtime::current())),
         Some(handoff),
@@ -1538,141 +1540,20 @@ fn controller_local_placement_decision(
     )
 }
 
-/// Replace a current submission stamp with the canonical routing decision.
-/// Never overwrites a routed decision.
-
-/// Adopt a canonical placement decision inside an explicitly rooted store.
-///
-/// The persisted-decision read and the adoption write are one decision, so they
-/// share one store. Read ambiently, a decision already recorded in another home
-/// could veto an adoption here, or a supersedable submission stamp found there
-/// could authorize a write into this store that its own record never justified.
-pub fn normalize_missing_execution_placement_decision_in_store(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    run_id: &str,
-    decision: &homeboy_lab_contract::ExecutionPlacementDecision,
-) -> Result<bool> {
-    let mut record = lifecycle_store.read_record(&sanitize_run_id(run_id))?;
-    let persisted = serde_json::from_value::<homeboy_lab_contract::ExecutionPlacementDecision>(
-        record.metadata["execution_placement_decision"].clone(),
-    )
-    .map_err(|error| {
-        Error::validation_invalid_argument(
-            "execution_placement_decision",
-            error.to_string(),
-            Some(run_id.to_string()),
-            None,
-        )
-    })?;
-    if persisted.decision_id == decision.decision_id {
-        return Ok(false);
-    }
-    // A Cook attempt inherits its mission's routed decision at
-    // materialization. The route that actually dispatches the attempt owns the
-    // authoritative decision for this execution, so it supersedes the inherited
-    // one (for example, by selecting a different Lab runner) — but never by
-    // downgrading a Lab placement onto the controller.
-    let inherited = record.metadata["execution_placement_inherited"]["decision_id"]
-        .as_str()
-        .is_some_and(|id| id == persisted.decision_id);
-    let persisted_lab = persisted.selected
-        == homeboy_lab_contract::EffectiveExecutionPlacement::Lab
-        || persisted.required == homeboy_lab_contract::ExecutionPlacementRequirement::Lab;
-    let lab_to_local_downgrade = persisted_lab
-        && decision.selected == homeboy_lab_contract::EffectiveExecutionPlacement::Local;
-    let reason = if persisted.is_submission_stamp() {
-        "durable run carried a submission-derived placement decision"
-    } else if inherited && !lab_to_local_downgrade {
-        "durable run carried a placement decision inherited from its Cook mission"
-    } else {
-        return Ok(false);
-    };
-    record.metadata["execution_placement_decision"] =
-        serde_json::to_value(decision).map_err(|error| {
-            Error::internal_json(
-                error.to_string(),
-                Some("serialize normalized placement decision".to_string()),
-            )
-        })?;
-    record.metadata["execution_placement_normalized"] = json!({
-        "at": now_timestamp(),
-        "reason": reason,
-        "adopted_decision_id": decision.decision_id,
-    });
-    lifecycle_store.commit_record(&mut record)?;
-    Ok(true)
-}
-
-/// Bind a Cook attempt to its mission's persisted routing decision.
-///
-/// Attempt plans are submitted without a routing decision, so submission stamps
-/// them as controller-local (`requested: automatic, selected: controller`).
-/// For a Lab-dispatched Cook that stamp is wrong: status, diagnose, retry and
-/// local-continuation guards would all read the attempt as controller-owned and
-/// offer (or perform) a controller fallback the mission forbade. Replace only a
-/// submission stamp, and only before any placement outcome was verified.
-pub fn inherit_cook_execution_placement_decision_in_store(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    run_id: &str,
-    decision: &homeboy_lab_contract::ExecutionPlacementDecision,
-) -> Result<bool> {
-    if !decision.is_valid() {
-        return Ok(false);
-    }
-    let mut record = lifecycle_store.read_record(&sanitize_run_id(run_id))?;
-    let persisted = record
-        .metadata
-        .get("execution_placement_decision")
-        .filter(|value| !value.is_null())
-        .map(|value| {
-            serde_json::from_value::<homeboy_lab_contract::ExecutionPlacementDecision>(
-                value.clone(),
-            )
-        });
-    match persisted {
-        None => {}
-        Some(Ok(persisted)) if persisted.is_submission_stamp() => {
-            // An operator's explicit local override is only honored when the
-            // mission itself does not require the Lab.
-            if persisted.decision_id == decision.decision_id
-                || (persisted.override_authorization.authorized
-                    && decision.required
-                        != homeboy_lab_contract::ExecutionPlacementRequirement::Lab)
-            {
-                return Ok(false);
-            }
-        }
-        Some(_) => return Ok(false),
-    }
-    if record
-        .metadata
-        .get("execution_placement_outcome")
-        .is_some_and(|outcome| !outcome.is_null())
-    {
-        return Ok(false);
-    }
-    record.metadata["execution_placement_decision"] =
-        serde_json::to_value(decision).map_err(|error| {
-            Error::internal_json(
-                error.to_string(),
-                Some("serialize inherited placement decision".to_string()),
-            )
-        })?;
-    record.metadata["execution_placement_inherited"] =
-        crate::agent_task_service::cook_pre_execution::inherited_placement_evidence(decision);
-    lifecycle_store.commit_record(&mut record)?;
-    Ok(true)
-}
-
 /// Append a provider-verified placement outcome to the durable run without
-/// re-evaluating policy. A mismatched decision id is a stale/replayed attempt
-/// and fails closed.
+/// re-evaluating policy.
+///
+/// `routed` is the decision of the route that executed the run. It is offered
+/// to the record's placement owner first, so a run submitted before routing
+/// (#11600) carries the decision its outcome is verified against. A decision
+/// id the record did not adopt is a stale/replayed attempt and fails closed.
 pub fn record_execution_placement_outcome(
     run_id: &str,
+    routed: &homeboy_lab_contract::ExecutionPlacementDecision,
     outcome: homeboy_lab_contract::ExecutionPlacementOutcome,
 ) -> Result<()> {
     let lifecycle_store = AgentTaskLifecycleStore::from_environment()?;
-    record_execution_placement_outcome_in_store(&lifecycle_store, run_id, outcome)
+    record_execution_placement_outcome_in_store(&lifecycle_store, run_id, routed, outcome)
 }
 
 /// Append a provider-verified placement outcome inside an explicitly rooted
@@ -1686,16 +1567,15 @@ pub fn record_execution_placement_outcome(
 pub fn record_execution_placement_outcome_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     run_id: &str,
+    routed: &homeboy_lab_contract::ExecutionPlacementDecision,
     outcome: homeboy_lab_contract::ExecutionPlacementOutcome,
 ) -> Result<()> {
     let mut record = lifecycle_store.read_record(&sanitize_run_id(run_id))?;
-    let decision: homeboy_lab_contract::ExecutionPlacementDecision = serde_json::from_value(
-        record.metadata["execution_placement_decision"].clone(),
-    )
-    .map_err(|error| {
+    record.adopt_execution_placement(routed.clone(), ExecutionPlacementSource::Route);
+    let decision = record.execution_placement_decision().ok_or_else(|| {
         Error::validation_invalid_argument(
             "execution_placement_decision",
-            format!("durable run has no valid canonical placement decision: {error}"),
+            "durable run has no canonical placement decision",
             Some(run_id.to_string()),
             None,
         )
@@ -1736,17 +1616,17 @@ pub fn transition_execution_placement_for_continuation_in_store(
     use homeboy_lab_contract::ExecutionPlacementRequirement;
 
     let mut record = lifecycle_store.read_record(&sanitize_run_id(run_id))?;
-    let prior: homeboy_lab_contract::ExecutionPlacementDecision = serde_json::from_value(
-        record.metadata["execution_placement_decision"].clone(),
-    )
-    .map_err(|error| {
-        Error::validation_invalid_argument(
-            "execution_placement_decision",
-            format!("durable run has no valid canonical placement decision: {error}"),
-            Some(run_id.to_string()),
-            None,
-        )
-    })?;
+    let prior = record
+        .execution_placement_decision()
+        .cloned()
+        .ok_or_else(|| {
+            Error::validation_invalid_argument(
+                "execution_placement_decision",
+                "durable run has no canonical placement decision",
+                Some(run_id.to_string()),
+                None,
+            )
+        })?;
     let pre_provider_failure = record.metadata["pre_execution_failure"].is_object()
         && record.metadata["provider_executions"]
             .as_array()
@@ -1768,22 +1648,13 @@ pub fn transition_execution_placement_for_continuation_in_store(
         ));
     }
 
-    let mut plan = load_controller_plan_in_store(lifecycle_store, &record.run_id)?;
-    plan.metadata["execution_placement_decision"] =
-        serde_json::to_value(&replacement).map_err(|error| {
-            Error::internal_json(
-                error.to_string(),
-                Some("serialize continuation placement".to_string()),
-            )
-        })?;
-    persist_controller_plan_in_store(lifecycle_store, &record.run_id, &plan)?;
-    record.metadata["execution_placement_decision"] =
-        plan.metadata["execution_placement_decision"].clone();
+    let replacement_decision_id = replacement.decision_id.clone();
+    record.adopt_execution_placement(replacement, ExecutionPlacementSource::LocalContinuation);
     record.metadata["execution_placement_outcome"] = Value::Null;
     record.metadata["execution_placement_transition"] = json!({
         "kind": "explicit_local_continuation",
         "prior_decision_id": prior.decision_id,
-        "replacement_decision_id": replacement.decision_id,
+        "replacement_decision_id": replacement_decision_id,
         "reason": "pre_provider_failure",
     });
     // This is a one-shot admission reset, not a retry-budget reset. The
@@ -1791,7 +1662,7 @@ pub fn transition_execution_placement_for_continuation_in_store(
     record.metadata["transport_admission_reset"] = json!({
         "kind": "placement_transition",
         "prior_decision_id": prior.decision_id,
-        "replacement_decision_id": replacement.decision_id,
+        "replacement_decision_id": replacement_decision_id,
         "reason": "explicit_local_continuation_after_pre_provider_failure",
     });
     lifecycle_store.commit_record(&mut record)
@@ -1867,7 +1738,7 @@ mod execution_placement_tests {
     #[test]
     fn explicit_local_continuation_replaces_only_pre_provider_auto_lab_placement() {
         homeboy_core::test_support::with_isolated_home(|_| {
-            let mut plan = super::super::tests::test_plan();
+            let plan = super::super::tests::test_plan();
             let lab = decision();
             let prior = homeboy_lab_contract::ExecutionPlacementDecision::new(
                 lab.policy_id,
@@ -1883,7 +1754,6 @@ mod execution_placement_tests {
                 },
                 lab.override_authorization,
             );
-            plan.metadata = json!({ "execution_placement_decision": prior });
             submit_plan_with_runtime_admission_in_store(
                 &AgentTaskLifecycleStore::from_environment().unwrap(),
                 &plan,
@@ -1894,6 +1764,14 @@ mod execution_placement_tests {
                 |_| Ok(json!({})),
             )
             .expect("submit routed Lab attempt");
+            AgentTaskLifecycleStore::from_environment()
+                .unwrap()
+                .adopt_execution_placement(
+                    "local-continuation",
+                    &prior,
+                    ExecutionPlacementSource::Route,
+                )
+                .expect("route the attempt");
             record_pre_execution_failure(
                 "local-continuation",
                 &plan,
@@ -1936,19 +1814,10 @@ mod execution_placement_tests {
             .expect("explicit local continuation is authorized");
 
             let record = status("local-continuation").expect("read transitioned attempt");
-            assert_eq!(
-                record.metadata["execution_placement_decision"]["decision_id"],
-                replacement.decision_id
-            );
+            assert_eq!(record.execution_placement_decision(), Some(&replacement));
             assert_eq!(
                 record.metadata["execution_placement_transition"]["prior_decision_id"],
                 prior.decision_id
-            );
-            assert_eq!(
-                load_controller_plan("local-continuation")
-                    .expect("read transitioned controller plan")
-                    .metadata["execution_placement_decision"]["decision_id"],
-                replacement.decision_id
             );
             assert_eq!(
                 record.metadata["transport_admission_reset"]["replacement_decision_id"],
@@ -1966,9 +1835,8 @@ mod execution_placement_tests {
     #[test]
     fn explicit_local_continuation_rejects_lab_required_policy() {
         homeboy_core::test_support::with_isolated_home(|_| {
-            let mut plan = super::super::tests::test_plan();
+            let plan = super::super::tests::test_plan();
             let prior = decision();
-            plan.metadata = json!({ "execution_placement_decision": prior });
             submit_plan_with_runtime_admission_in_store(
                 &AgentTaskLifecycleStore::from_environment().unwrap(),
                 &plan,
@@ -1979,6 +1847,14 @@ mod execution_placement_tests {
                 |_| Ok(json!({})),
             )
             .expect("submit Lab-required attempt");
+            AgentTaskLifecycleStore::from_environment()
+                .unwrap()
+                .adopt_execution_placement(
+                    "lab-only-continuation",
+                    &prior,
+                    ExecutionPlacementSource::Route,
+                )
+                .expect("route the attempt");
             record_pre_execution_failure(
                 "lab-only-continuation",
                 &plan,
@@ -1997,8 +1873,8 @@ mod execution_placement_tests {
             assert_eq!(
                 status("lab-only-continuation")
                     .expect("read unchanged attempt")
-                    .metadata["execution_placement_decision"]["decision_id"],
-                prior.decision_id
+                    .execution_placement_decision(),
+                Some(&prior)
             );
         });
     }
@@ -2006,10 +1882,9 @@ mod execution_placement_tests {
     #[test]
     fn verified_outcome_keeps_one_decision_identity_and_stale_outcomes_fail_closed() {
         homeboy_core::test_support::with_isolated_home(|_| {
-            let mut plan = super::super::tests::test_plan();
+            let plan = super::super::tests::test_plan();
             let placement = decision();
-            plan.metadata = json!({ "execution_placement_decision": placement });
-            let record = submit_plan_with_runtime_admission_in_store(
+            submit_plan_with_runtime_admission_in_store(
                 &AgentTaskLifecycleStore::from_environment().unwrap(),
                 &plan,
                 Some("placement-run"),
@@ -2019,12 +1894,23 @@ mod execution_placement_tests {
                 |_| Ok(json!({ "runtime": "test" })),
             )
             .expect("submit plan");
+            AgentTaskLifecycleStore::from_environment()
+                .unwrap()
+                .adopt_execution_placement(
+                    "placement-run",
+                    &placement,
+                    ExecutionPlacementSource::Route,
+                )
+                .expect("route the attempt");
             assert_eq!(
-                record.metadata["execution_placement_decision"]["decision_id"],
-                decision().decision_id
+                status("placement-run")
+                    .expect("status")
+                    .execution_placement_decision(),
+                Some(&decision())
             );
             record_execution_placement_outcome(
                 "placement-run",
+                &decision(),
                 decision()
                     .outcome(EffectiveExecutionPlacement::Lab, Some("lab-a".to_string()))
                     .expect("Lab is authorized"),
@@ -2037,6 +1923,7 @@ mod execution_placement_tests {
             );
             let error = record_execution_placement_outcome(
                 "placement-run",
+                &decision(),
                 homeboy_lab_contract::ExecutionPlacementOutcome {
                     decision_id: "stale".to_string(),
                     effective: EffectiveExecutionPlacement::Local,
@@ -2067,9 +1954,10 @@ mod execution_placement_tests {
             )
             .expect("submit plan");
 
-            let decision: homeboy_lab_contract::ExecutionPlacementDecision =
-                serde_json::from_value(record.metadata["execution_placement_decision"].clone())
-                    .expect("a controller-local run records a decodable canonical decision");
+            let decision = record
+                .execution_placement_decision()
+                .cloned()
+                .expect("a controller-local run records a canonical decision");
             assert!(decision.is_submission_stamp());
             assert_eq!(decision.selected, EffectiveExecutionPlacement::Local);
             assert!(decision.runner.is_none());
@@ -2079,6 +1967,7 @@ mod execution_placement_tests {
             // The whole point of recording it: the local outcome now verifies.
             record_execution_placement_outcome(
                 "local-run",
+                &decision,
                 decision
                     .outcome(EffectiveExecutionPlacement::Local, None)
                     .expect("a controller-local decision authorizes a local outcome"),
@@ -2107,8 +1996,10 @@ mod execution_placement_tests {
             .expect("submit plan");
             let stamped = store::read_record("stamped-run").expect("read record");
             assert_eq!(
-                stamped.metadata["execution_placement_decision"]["policy_id"],
-                json!(homeboy_lab_contract::CONTROLLER_LOCAL_SUBMISSION_POLICY_ID)
+                stamped
+                    .execution_placement_decision()
+                    .map(|d| d.policy_id.as_str()),
+                Some(homeboy_lab_contract::CONTROLLER_LOCAL_SUBMISSION_POLICY_ID)
             );
 
             let routed = homeboy_lab_contract::ExecutionPlacementDecision::controller_local(
@@ -2123,14 +2014,9 @@ mod execution_placement_tests {
                 },
                 Placement::Local,
             );
-            assert!(normalize_missing_execution_placement_decision_in_store(
-                &AgentTaskLifecycleStore::from_environment().expect("lifecycle store"),
-                "stamped-run",
-                &routed
-            )
-            .expect("supersede the submission stamp"));
             record_execution_placement_outcome(
                 "stamped-run",
+                &routed,
                 routed
                     .outcome(EffectiveExecutionPlacement::Local, None)
                     .expect("local outcome"),
@@ -2170,6 +2056,36 @@ where
         requested_run_id,
         execution_runner_id,
         submission_metadata,
+        None,
+        admission_status,
+        Some(admit_runtime),
+        None,
+    )
+}
+
+/// Submit a Cook attempt whose record inherits `mission_placement`, the
+/// mission's recorded Lab dispatch decision, in its first commit.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn submit_cook_attempt_in_store<F>(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    plan: &AgentTaskPlan,
+    run_id: &str,
+    execution_runner_id: Option<String>,
+    submission_metadata: serde_json::Map<String, Value>,
+    mission_placement: Option<&homeboy_lab_contract::ExecutionPlacementDecision>,
+    admission_status: Option<&dyn Fn(&str) -> Option<Value>>,
+    admit_runtime: F,
+) -> Result<AgentTaskRunRecord>
+where
+    F: FnOnce(&str) -> Result<Value>,
+{
+    submit_plan_with_runtime_admission_in_store_optional(
+        lifecycle_store,
+        plan,
+        Some(run_id),
+        execution_runner_id,
+        Some(submission_metadata),
+        mission_placement,
         admission_status,
         Some(admit_runtime),
         None,
@@ -2209,6 +2125,7 @@ fn submit_plan_with_runtime_admission_in_store_without_runtime(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -2219,6 +2136,7 @@ fn submit_plan_with_runtime_admission_in_store_optional<F>(
     requested_run_id: Option<&str>,
     execution_runner_id: Option<String>,
     submission_metadata: Option<serde_json::Map<String, Value>>,
+    mission_placement: Option<&homeboy_lab_contract::ExecutionPlacementDecision>,
     admission_status: Option<&dyn Fn(&str) -> Option<Value>>,
     admit_runtime: Option<F>,
     detached_handoff: Option<DetachedHandoff>,
@@ -2371,31 +2289,27 @@ where
             project_runner_execution_context(&mut metadata, &execution_context)?;
         }
     }
-    // The plan is the immutable cross-process carrier. Project the identical
-    // decision onto the run record so status, finalization, and PR evidence do
-    // not infer placement from ambient runner metadata.
-    match plan.metadata.get("execution_placement_decision") {
-        Some(decision) if !decision.is_null() => {
-            metadata["execution_placement_decision"] = decision.clone();
-        }
-        // A plan that carries no routing decision was not routed anywhere: this
-        // controller is submitting a run it is about to execute itself. That is
-        // a placement, and it has to be *recorded* rather than inferred later.
-        //
-        // Leaving it null is what made an explicitly local Cook unrecoverable —
-        // retry decodes the originating record's canonical decision, and there
-        // was nothing there to decode (#11600).
-        //
-        // A submission carrying `execution_runner_id` is a runner-side
-        // projection of a decision the controller already owns; it is not this
-        // process's to author.
-        _ if execution_runner_id.is_none() => {
-            metadata["execution_placement_decision"] =
-                serde_json::to_value(controller_local_placement_decision(plan))
-                    .expect("controller-local placement decision is serializable");
-        }
-        _ => {}
-    }
+    // The placement decision this submission offers the record, its only
+    // owner. A Cook attempt inherits its mission's; a routed run's route
+    // offers its decision to the record after submission.
+    let offered_placement = mission_placement
+        .cloned()
+        .map(|decision| (decision, ExecutionPlacementSource::CookMission))
+        // Without a mission, this controller is submitting a run it is about
+        // to execute itself unless a route later supersedes the stamp. That
+        // is a placement, and it has to be *recorded* rather than inferred
+        // later, or retry of an explicitly local Cook has no decision to
+        // decode (#11600). A submission carrying
+        // `execution_runner_id` is a runner-side projection of a decision
+        // the controller already owns; it is not this process's to author.
+        .or_else(|| {
+            execution_runner_id.is_none().then(|| {
+                (
+                    controller_local_placement_decision(plan),
+                    ExecutionPlacementSource::Submission,
+                )
+            })
+        });
     // A replacement decision is only reviewable after it reaches the durable
     // run record. Keep its invalidation evidence alongside the decision rather
     // than leaving it in the transient plan file.
@@ -2515,6 +2429,9 @@ where
         if let Some(receipt) = existing.lab_preacceptance() {
             *record.lab_preacceptance_mut() = Some(receipt.clone());
         }
+        // The record owns its placement decision; a resubmission only offers
+        // one (below).
+        record.execution_placement_decision = existing.execution_placement_decision.clone();
         for key in ["cook_id", "cook_attempt", "cook_progress"] {
             if let Some(value) = existing.metadata.get(key) {
                 record.metadata[key] = value.clone();
@@ -2525,22 +2442,6 @@ where
                 record.metadata["control_plane_submission"] = value.clone();
             }
         }
-        if existing.metadata["cook_id"].is_string()
-            && existing.metadata["execution_placement_decision"]["selected"] == "lab"
-            && plan.metadata["execution_placement_decision"].is_null()
-        {
-            // A controller-side resubmission before Lab handoff may still be
-            // using the unstamped recipe plan. Its local submission default
-            // has no authority over the Cook's recorded Lab selection.
-            for key in [
-                "execution_placement_decision",
-                "execution_placement_inherited",
-            ] {
-                if let Some(value) = existing.metadata.get(key) {
-                    record.metadata[key] = value.clone();
-                }
-            }
-        }
         if execution_runner_id.is_none()
             && existing
                 .lab_preacceptance()
@@ -2548,12 +2449,8 @@ where
         {
             // Local dispatch re-submits the plan, but cannot undo the Cook's
             // durable placement outcome selected before provisioning.
-            for key in [
-                "execution_placement_decision",
-                "execution_placement_outcome",
-            ] {
-                record.metadata[key] = existing.metadata[key].clone();
-            }
+            record.metadata["execution_placement_outcome"] =
+                existing.metadata["execution_placement_outcome"].clone();
         }
         if pre_execution_recovery {
             // Placement transition is durable continuation authority, not
@@ -2561,7 +2458,6 @@ where
             // attempt must not restore its exhausted route over an operator's
             // explicit local recovery decision (#11897).
             for key in [
-                "execution_placement_decision",
                 "execution_placement_transition",
                 "transport_admission_reset",
             ] {
@@ -2610,6 +2506,13 @@ where
             && existing.workspace_lifecycle_revision == record.workspace_lifecycle_revision
         {
             record.workspace_owner_lease = existing.workspace_owner_lease;
+        }
+    }
+    // A recovery resubmission replays the original attempt; its plan has no
+    // authority over the decision the record already holds (#11897).
+    if let Some((decision, source)) = offered_placement {
+        if !pre_execution_recovery || record.execution_placement_decision().is_none() {
+            record.adopt_execution_placement(decision, source);
         }
     }
     if matches!(record.execution_supervisor(),
@@ -5977,14 +5880,26 @@ where
     if let Some(reservation_metadata) = reservation_metadata {
         metadata.extend(reservation_metadata);
     }
-    let mut record = submit_plan_with_runtime_admission_in_store(
+    // A Cook retry inherits its mission's routed decision (#19181).
+    let mission_placement = source.metadata["cook_id"]
+        .as_str()
+        .and_then(|cook_id| {
+            crate::agent_task_service::CookRecipeStore::for_lifecycle_store(lifecycle_store)
+                .load_recipe(cook_id)
+                .ok()
+        })
+        .as_ref()
+        .and_then(crate::agent_task_service::cook_pre_execution::recipe_attempt_dispatch_placement);
+    let mut record = submit_plan_with_runtime_admission_in_store_optional(
         lifecycle_store,
         &plan,
         requested_run_id,
         execution_runner_id(),
         Some(metadata),
+        mission_placement.as_ref(),
         admission_status,
-        admit_runtime,
+        Some(admit_runtime),
+        None,
     )?;
     if let Some(mut acceptance) = source.acceptance.clone() {
         // A repair is a new candidate, but it retains the rejected verdict and

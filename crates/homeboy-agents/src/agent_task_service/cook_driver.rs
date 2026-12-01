@@ -246,12 +246,12 @@ impl CookService {
         runtime: CookRuntime<'_>,
     ) -> Result<AgentTaskRunResult<AgentTaskCookReport>> {
         let recipe = runtime.store.load_recipe(cook_id)?;
-        let transport = cook_attempt_transport(
-            &recipe,
-            run_id,
-            runtime.operator_continue_route,
-            resolve_dispatcher,
-        )?;
+        let continued = runtime
+            .operator_continue_route
+            .then(|| runtime.lifecycle_store.read_record(run_id))
+            .transpose()?;
+        let transport =
+            cook_attempt_transport(&recipe, run_id, continued.as_ref(), resolve_dispatcher)?;
         let request = cook_attempt_request(&recipe, run_id, &transport)?;
         if let CookAttemptTransport::OperatorLocal(decision) = transport {
             agent_task_lifecycle::transition_execution_placement_for_continuation_in_store(
@@ -281,18 +281,18 @@ pub enum CookAttemptTransport {
 }
 
 /// The dispatcher/local-placement rule for advancing one recorded attempt.
-/// Only the operator continuation route honors `--placement local`; every
-/// other path binds the recipe's recorded dispatcher.
+/// Only the operator continuation route, which names the attempt record it
+/// continues, honors `--placement local`; every other path binds the recipe's
+/// recorded dispatcher.
 pub fn cook_attempt_transport(
     recipe: &super::AgentTaskCookRecipe,
     run_id: &str,
-    operator_continue_route: bool,
+    operator_continue: Option<&agent_task_lifecycle::AgentTaskRunRecord>,
     resolve_dispatcher: &CookDispatcherResolver<'_>,
 ) -> Result<CookAttemptTransport> {
-    if operator_continue_route {
-        if let Some(decision) =
-            explicit_local_continuation_decision(&recipe_attempt(recipe, run_id)?.plan)?
-        {
+    if let Some(record) = operator_continue {
+        recipe_attempt(recipe, run_id)?;
+        if let Some(decision) = explicit_local_continuation_decision(record)? {
             return Ok(CookAttemptTransport::OperatorLocal(decision));
         }
     }
@@ -318,11 +318,6 @@ pub fn cook_attempt_request(
     };
     request.identity.initial_run_id = attempt.run_id.clone();
     request.identity.initial_plan = attempt.plan.clone();
-    if let CookAttemptTransport::OperatorLocal(decision) = transport {
-        request.identity.initial_plan.metadata["execution_placement_decision"] =
-            serde_json::to_value(decision)
-                .map_err(|error| Error::internal_json(error.to_string(), None))?;
-    }
     Ok(request)
 }
 
@@ -347,24 +342,24 @@ fn recipe_attempt<'a>(
 /// The replacement placement an operator's explicit `--placement local`
 /// requests for a recorded attempt, if this process carries one.
 fn explicit_local_continuation_decision(
-    plan: &crate::agent_task_scheduler::AgentTaskPlan,
+    record: &agent_task_lifecycle::AgentTaskRunRecord,
 ) -> Result<Option<homeboy_lab_contract::ExecutionPlacementDecision>> {
     if !homeboy_core::resource_policy_context::captured_context()
         .is_some_and(|context| context.local_override)
     {
         return Ok(None);
     }
-    let prior: homeboy_lab_contract::ExecutionPlacementDecision = serde_json::from_value(
-        plan.metadata["execution_placement_decision"].clone(),
-    )
-    .map_err(|error| {
-        Error::validation_invalid_argument(
-            "execution_placement_decision",
-            format!("durable Cook attempt has no valid placement decision: {error}"),
-            None,
-            None,
-        )
-    })?;
+    let prior = record
+        .execution_placement_decision()
+        .cloned()
+        .ok_or_else(|| {
+            Error::validation_invalid_argument(
+                "execution_placement_decision",
+                "durable Cook attempt has no placement decision",
+                Some(record.run_id.clone()),
+                None,
+            )
+        })?;
     Ok(Some(homeboy_lab_contract::ExecutionPlacementDecision::new(
         prior.policy_id,
         prior.policy_revision,
