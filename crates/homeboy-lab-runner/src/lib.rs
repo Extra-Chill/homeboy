@@ -491,8 +491,8 @@ pub use evidence::{
     download_remote_artifact, download_remote_artifact_with_intent, is_remote_runner_artifact_path,
     is_reportable_artifact_evidence_path, is_retrievable_runner_artifact,
     mirror_connected_runner_run, mirrored_runner_job_identity, refresh_mirrored_daemon_evidence,
-    reportable_artifact_evidence_path, runner_job_log_snapshot, RemoteArtifactDownload,
-    RunnerJobLogSnapshot,
+    reportable_artifact_evidence_path, runner_job_live_output, runner_job_log_snapshot,
+    RemoteArtifactDownload, RunnerJobLogSnapshot,
 };
 pub(crate) use execution::exec_with_status_snapshot;
 pub use execution::{

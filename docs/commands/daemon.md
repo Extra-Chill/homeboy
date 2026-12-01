@@ -313,6 +313,7 @@ contract and return the same JSON envelope shape as other daemon responses.
 - `GET /jobs`
 - `GET /jobs/:id`
 - `GET /jobs/:id/events`
+- `GET /jobs/:id/output` (redacted, bounded stdout/stderr tails while a runner exec child is still running; `live_output` is `null` otherwise)
 - `GET /jobs/:id/watch?after_sequence=<n>&limit=<n>`
 - `POST /jobs/:id/cancel`
 - `GET /tools`

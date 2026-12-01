@@ -240,11 +240,9 @@ fn job_cancel(runner_id: &str, job_id: &str) -> CmdResult<RunnerJobOutput> {
         }
     };
     let next_cursor = events.iter().map(|event| event.sequence).max().unwrap_or(0);
-    let runner_job = homeboy::runner::runners::RunnerJob::from_job(
+    let runner_job = homeboy::runner::runners::RunnerJob::from_recorded_job(
         runner_id,
         "runner.job.cancel",
-        &[],
-        None,
         &job,
     );
 
@@ -263,6 +261,7 @@ fn job_cancel(runner_id: &str, job_id: &str) -> CmdResult<RunnerJobOutput> {
             orchestration_provenance: None,
             stdout: None,
             stderr: None,
+            events_note: None,
             next_cursor,
             resume_command: None,
         },
@@ -344,19 +343,36 @@ fn job_logs(
         };
         emit_new_job_events(&snapshot.events, &mut emitted_sequence, stream_human_events);
     }
-    let runner_job = homeboy::runner::runners::RunnerJob::from_job(
+    let runner_job = homeboy::runner::runners::RunnerJob::from_recorded_job(
         runner_id,
         "runner.job.logs",
-        &[],
-        None,
         &snapshot.job,
     );
+    // A running job's output reaches its events only when it finishes; until
+    // then the daemon serves the live tail. Best effort: a daemon without the
+    // route still answers with the job's events.
+    let live_output = (!runner_job_terminal(snapshot.job.status))
+        .then(|| {
+            runner::runner_job_live_output(runner_id, job_id)
+                .ok()
+                .flatten()
+        })
+        .flatten();
 
     let tail_bytes = tail_kb.map(|kb| kb.saturating_mul(1024));
+    let recorded_event_count = snapshot.events.len();
     let events = job_events_after_cursor(snapshot.events, requested_cursor);
     let human_events =
         (!json && !stream_human_events && !compact && tail_bytes.is_none()).then(|| events.clone());
-    let projection = super::log_projection::project_job_log(events, compact, tail_bytes);
+    let projection =
+        super::log_projection::project_job_log(events, compact, tail_bytes, live_output.as_ref());
+    let events_note = job_log_events_note(
+        &snapshot.job,
+        recorded_event_count,
+        requested_cursor,
+        json,
+        projection.events.len(),
+    );
     if !json {
         if !stream_human_events {
             eprint!(
@@ -392,8 +408,15 @@ fn job_logs(
             events: job_log_payload_events(json, projection.events),
             exit_code: projection.exit_code,
             orchestration_provenance: projection.orchestration_provenance,
-            stdout: json.then_some(projection.stdout).flatten(),
-            stderr: json.then_some(projection.stderr).flatten(),
+            // The output tail is part of every payload, except where the
+            // structured event page already carries the full output.
+            stdout: (!(json && projection.streams_in_events))
+                .then_some(projection.stdout)
+                .flatten(),
+            stderr: (!(json && projection.streams_in_events))
+                .then_some(projection.stderr)
+                .flatten(),
+            events_note,
             next_cursor: emitted_sequence,
             resume_command: Some(resume_command(runner_id, job_id, emitted_sequence, poll_ms)),
         },
@@ -490,6 +513,10 @@ fn render_human_job_events(
     if !rendered.is_empty() {
         rendered.push('\n');
     }
+    // Rendered events that carry the output already printed it in full.
+    if projection.streams_in_events {
+        return rendered;
+    }
     for (label, stream) in [
         ("stdout", projection.stdout.as_ref()),
         ("stderr", projection.stderr.as_ref()),
@@ -511,6 +538,40 @@ fn render_human_job_events(
         }
     }
     rendered
+}
+
+/// Why the payload's event page is empty, so an empty `events` array is never
+/// mistaken for a job that recorded nothing.
+fn job_log_events_note(
+    job: &homeboy::core::api_jobs::Job,
+    recorded_event_count: usize,
+    cursor: u64,
+    json: bool,
+    page_len: usize,
+) -> Option<String> {
+    if recorded_event_count == 0 {
+        return Some(match job.status {
+            JobStatus::Queued => "the job has not started; it has recorded no events yet".to_string(),
+            JobStatus::Running => {
+                "the job is running and has recorded no events yet; output appears in stdout/stderr while the daemon supervises it".to_string()
+            }
+            _ if job.event_count > 0 => format!(
+                "the daemon recorded {} event(s) for this job but no longer retains them (event retention expired)",
+                job.event_count
+            ),
+            _ => "the daemon holds no events for this job: they were not retained, or the job's events live on another daemon store".to_string(),
+        });
+    }
+    if page_len == 0 && cursor > 0 {
+        return Some(format!(
+            "no events after cursor {cursor}; {recorded_event_count} earlier event(s) are recorded"
+        ));
+    }
+    (!json).then(|| {
+        format!(
+            "{recorded_event_count} event(s) rendered to stderr; pass --json for the structured event page"
+        )
+    })
 }
 
 fn job_log_payload_events(json: bool, events: Vec<JobEvent>) -> Vec<JobEvent> {
@@ -910,7 +971,8 @@ mod tests {
                 ..event(2)
             },
         ];
-        let projection = super::super::log_projection::project_job_log(events.clone(), false, None);
+        let projection =
+            super::super::log_projection::project_job_log(events.clone(), false, None, None);
 
         let human = render_human_job_events(Some(&events), &projection);
         assert_eq!(human.matches("unique-failure-output").count(), 200);
@@ -922,6 +984,25 @@ mod tests {
         assert_eq!(
             job_log_payload_events(true, projection.events.clone()).len(),
             projection.events.len()
+        );
+    }
+
+    #[test]
+    fn empty_event_page_states_why() {
+        let note = |status, event_count, recorded, cursor, json, page| {
+            job_log_events_note(&job(status, event_count), recorded, cursor, json, page)
+                .unwrap_or_default()
+        };
+
+        assert!(note(JobStatus::Queued, 0, 0, 0, true, 0).contains("has not started"));
+        assert!(note(JobStatus::Running, 0, 0, 0, true, 0).contains("recorded no events yet"));
+        assert!(note(JobStatus::Succeeded, 7, 0, 0, true, 0).contains("retention expired"));
+        assert!(note(JobStatus::Succeeded, 0, 0, 0, true, 0).contains("another daemon store"));
+        assert!(note(JobStatus::Succeeded, 3, 3, 3, true, 0).contains("after cursor 3"));
+        assert!(note(JobStatus::Succeeded, 3, 3, 0, false, 3).contains("--json"));
+        assert_eq!(
+            job_log_events_note(&job(JobStatus::Succeeded, 3), 3, 0, true, 3),
+            None
         );
     }
 
@@ -944,7 +1025,7 @@ mod tests {
                 ..event(2)
             },
         ];
-        let projection = super::super::log_projection::project_job_log(events, true, None);
+        let projection = super::super::log_projection::project_job_log(events, true, None, None);
 
         let human = render_human_job_events(None, &projection);
 

@@ -9,7 +9,9 @@ use crate::agent_task_lifecycle_event::{
     agent_task_run_plan_lifecycle_event_from_job_events,
     agent_task_run_plan_lifecycle_event_from_value,
 };
-use homeboy_core::api_jobs::{Job, JobArtifactMetadata, JobEvent, JobStatus, RunnerJobLogSnapshot};
+use homeboy_core::api_jobs::{
+    Job, JobArtifactMetadata, JobEvent, JobStatus, RunnerJobLiveOutput, RunnerJobLogSnapshot,
+};
 use homeboy_core::error::{Error, ErrorCode, Result};
 use homeboy_core::execution_contract::encode_uri_component;
 use homeboy_core::notification_route::NotificationRoute;
@@ -598,6 +600,23 @@ pub fn runner_job_log_snapshot(runner_id: &str, job_id: &str) -> Result<RunnerJo
     Ok(RunnerJobLogSnapshot {
         job: fetch_daemon_job(runner_id, job_id)?,
         events: fetch_daemon_events(runner_id, job_id)?,
+    })
+}
+
+/// Redacted output tails of a runner exec job that is still running on the
+/// runner's daemon. `None` when the daemon holds no live output for it: the
+/// job finished (its result event then carries the output) or never spawned.
+pub fn runner_job_live_output(
+    runner_id: &str,
+    job_id: &str,
+) -> Result<Option<RunnerJobLiveOutput>> {
+    let data = daemon_api_get(runner_id, &format!("/jobs/{job_id}/output"))?;
+    let body = canonical_daemon_body(&data, "daemon job output response")?;
+    serde_json::from_value(body["live_output"].clone()).map_err(|error| {
+        Error::internal_json(
+            error.to_string(),
+            Some("parse daemon job output".to_string()),
+        )
     })
 }
 

@@ -145,6 +145,9 @@ pub enum HttpEndpoint {
     JobEvents {
         id: String,
     },
+    JobOutput {
+        id: String,
+    },
     JobWatch {
         id: String,
         request: homeboy_runner_contract::RunnerApiWatchRequest,
@@ -280,6 +283,7 @@ impl HttpEndpoint {
             Self::Jobs => "jobs.list",
             Self::Job { .. } => "jobs.show",
             Self::JobEvents { .. } => "jobs.events",
+            Self::JobOutput { .. } => "jobs.output",
             Self::JobWatch { .. } => "jobs.watch",
             Self::JobCancel { .. } => "jobs.cancel",
             Self::JobObserve { .. } => "jobs.observe",

@@ -277,9 +277,61 @@ impl RunnerJob {
     }
 }
 
+impl RunnerJob {
+    /// Project a job read back from its daemon, whose argv this caller never
+    /// held: command, cwd, and lifecycle come from the daemon's recorded
+    /// (already redacted) runner-job projection.
+    pub fn from_recorded_job(runner_id: &str, source: &str, job: &Job) -> Self {
+        let mut runner_job = Self::from_job(runner_id, source, &[], None, job);
+        if let Some(projection) = &job.runner_job_projection {
+            runner_job.command = projection.command.clone();
+            runner_job.cwd = projection.cwd.clone();
+            runner_job.lifecycle = projection.lifecycle.clone();
+            runner_job.durable_run_id = projection
+                .lifecycle
+                .as_ref()
+                .and_then(|lifecycle| lifecycle.durable_run_id.clone());
+        }
+        runner_job
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recorded_job_projection_carries_the_daemon_command() {
+        let mut job: Job = serde_json::from_value(serde_json::json!({
+            "id": uuid::Uuid::nil(),
+            "operation": "runner.exec",
+            "status": "succeeded",
+            "created_at_ms": 1,
+            "updated_at_ms": 2,
+            "event_count": 0,
+        }))
+        .expect("job");
+        assert_eq!(
+            RunnerJob::from_recorded_job("lab", "runner.job.logs", &job).command,
+            ""
+        );
+        job.runner_job_projection = Some(homeboy_core::api_jobs::RunnerJobProjection {
+            runner_id: "lab".to_string(),
+            command: "homeboy review test homeboy --token '[REDACTED]'".to_string(),
+            cwd: Some("/work".to_string()),
+            source: "runner-daemon".to_string(),
+            kind: "runner.exec".to_string(),
+            lifecycle: None,
+        });
+
+        let projected = RunnerJob::from_recorded_job("lab", "runner.job.logs", &job);
+
+        assert_eq!(
+            projected.command,
+            "homeboy review test homeboy --token '[REDACTED]'"
+        );
+        assert_eq!(projected.cwd.as_deref(), Some("/work"));
+    }
 
     #[test]
     fn active_runner_job_projection_uses_redacted_shell_display() {

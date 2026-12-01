@@ -9,11 +9,11 @@
 
 use serde_json::Value;
 
-use homeboy::core::api_jobs::{JobEvent, JobEventKind};
+use homeboy::core::api_jobs::{JobEvent, JobEventKind, RunnerJobLiveOutput};
 
 use super::types::RunnerJobLogStream;
 
-/// Default tail size (bytes) applied to stdout/stderr in compact mode when no
+/// Default tail size (bytes) applied to the stdout/stderr stream views when no
 /// explicit `--tail` is supplied.
 pub(super) const DEFAULT_COMPACT_TAIL_BYTES: usize = 4096;
 
@@ -27,10 +27,16 @@ pub(super) const COMPACT_MAX_EVENTS: usize = 40;
 /// Outcome of projecting a job-log snapshot's events.
 pub(super) struct JobLogProjection {
     pub events: Vec<JobEvent>,
+    /// Exit code from the job's structured result, once it has one.
     pub exit_code: Option<i32>,
     pub orchestration_provenance: Option<Value>,
+    /// Bounded tail of everything the job printed: its result or output
+    /// events, or the daemon's live output while it still runs.
     pub stdout: Option<RunnerJobLogStream>,
     pub stderr: Option<RunnerJobLogStream>,
+    /// The retained `events` already carry the full output, so a payload that
+    /// keeps them must not repeat it through the stream views.
+    pub streams_in_events: bool,
 }
 
 /// Project `events` into the CLI payload.
@@ -38,19 +44,27 @@ pub(super) struct JobLogProjection {
 /// - `compact`: keep only lifecycle events (status/progress/error), drop the
 ///   stdout/stderr/result blobs, and surface exit code + bounded tails.
 /// - `tail_bytes`: bound the stdout/stderr tail. When set (or in compact mode)
-///   the stdout/stderr payload is lifted out of `events` entirely and returned
-///   via the stream fields. When `None` and not compact, stdout stays once in
-///   the structured result event (raw duplicate `Stdout` events are still
-///   dropped).
+///   the stdout/stderr payload is lifted out of `events` entirely. When `None`
+///   and not compact, stdout stays once in the structured result event (raw
+///   duplicate `Stdout` events are still dropped).
+/// - `live_output`: the daemon's output tail for a job that is still running
+///   and has recorded no output events yet.
+///
+/// The exit code and the bounded stream views are always returned, so every
+/// payload states how the job exited and what it printed (#19680).
 pub(super) fn project_job_log(
     mut events: Vec<JobEvent>,
     compact: bool,
     tail_bytes: Option<usize>,
+    live_output: Option<&RunnerJobLiveOutput>,
 ) -> JobLogProjection {
     let result_data = last_result_data(&events);
+    let live_text = |text: &str| (!text.is_empty()).then(|| text.to_string());
 
-    let stdout_full = stream_text(&events, &result_data, JobEventKind::Stdout, "stdout");
-    let stderr_full = stream_text(&events, &result_data, JobEventKind::Stderr, "stderr");
+    let stdout_full = stream_text(&events, &result_data, JobEventKind::Stdout, "stdout")
+        .or_else(|| live_output.and_then(|live| live_text(&live.stdout)));
+    let stderr_full = stream_text(&events, &result_data, JobEventKind::Stderr, "stderr")
+        .or_else(|| live_output.and_then(|live| live_text(&live.stderr)));
     let exit_code = result_data
         .as_ref()
         .and_then(|data| data.get("exit_code"))
@@ -68,13 +82,13 @@ pub(super) fn project_job_log(
                 .cloned()
         });
 
-    // Bound tails when compacting or when an explicit --tail was given.
-    let effective_tail = tail_bytes.or(if compact {
-        Some(DEFAULT_COMPACT_TAIL_BYTES)
-    } else {
-        None
-    });
+    let effective_tail = tail_bytes.or(Some(DEFAULT_COMPACT_TAIL_BYTES));
     let lift_streams = compact || tail_bytes.is_some();
+    let streams_in_events = !lift_streams
+        && (result_data.is_some()
+            || events
+                .iter()
+                .any(|event| matches!(event.kind, JobEventKind::Stdout | JobEventKind::Stderr)));
 
     if compact {
         // Lifecycle only: status/progress/error. The blobs are surfaced via the
@@ -111,21 +125,13 @@ pub(super) fn project_job_log(
         }
     }
 
-    let (stdout, stderr) = if lift_streams {
-        (
-            stdout_full.map(|text| bound_stream(&text, effective_tail)),
-            stderr_full.map(|text| bound_stream(&text, effective_tail)),
-        )
-    } else {
-        (None, None)
-    };
-
     JobLogProjection {
         events,
-        exit_code: if lift_streams { exit_code } else { None },
+        exit_code,
         orchestration_provenance,
-        stdout,
-        stderr,
+        stdout: stdout_full.map(|text| bound_stream(&text, effective_tail)),
+        stderr: stderr_full.map(|text| bound_stream(&text, effective_tail)),
+        streams_in_events,
     }
 }
 
@@ -339,7 +345,7 @@ mod tests {
     #[test]
     fn default_projection_dedups_raw_stdout_event() {
         let blob = "x".repeat(12_000);
-        let projection = project_job_log(snapshot(&blob), false, None);
+        let projection = project_job_log(snapshot(&blob), false, None, None);
 
         // The raw Stdout event is gone; stdout survives once inside the result.
         assert!(projection
@@ -358,15 +364,43 @@ mod tests {
                 .len(),
             12_000
         );
-        // Default mode does not lift streams or exit code to the top level.
-        assert!(projection.stdout.is_none());
-        assert!(projection.exit_code.is_none());
+        // Default mode keeps the full output in the result event, and still
+        // states the exit code and a bounded tail for payloads that drop it.
+        assert!(projection.streams_in_events);
+        assert_eq!(projection.exit_code, Some(1));
+        let stdout = projection.stdout.expect("bounded stdout tail");
+        assert_eq!(stdout.returned_bytes, DEFAULT_COMPACT_TAIL_BYTES);
+        assert_eq!(stdout.total_bytes, 12_000);
+    }
+
+    #[test]
+    fn running_job_without_output_events_surfaces_the_live_tail() {
+        let events = vec![event(
+            1,
+            JobEventKind::Progress,
+            None,
+            Some(json!({"phase": "local_child_command_spawn_attempted"})),
+        )];
+        let live = RunnerJobLiveOutput {
+            stdout: "compiling homeboy\n".to_string(),
+            stderr: String::new(),
+        };
+
+        let projection = project_job_log(events, false, None, Some(&live));
+
+        assert!(!projection.streams_in_events);
+        assert_eq!(projection.exit_code, None);
+        assert_eq!(
+            projection.stdout.expect("live stdout tail").tail,
+            "compiling homeboy\n"
+        );
+        assert!(projection.stderr.is_none());
     }
 
     #[test]
     fn compact_projection_keeps_lifecycle_and_bounded_tail() {
         let blob = "abcdefghij".repeat(1_000); // 10_000 bytes
-        let projection = project_job_log(snapshot(&blob), true, None);
+        let projection = project_job_log(snapshot(&blob), true, None, None);
 
         // Only lifecycle events remain — no stdout/stderr/result blobs.
         assert!(projection.events.iter().all(|event| matches!(
@@ -389,7 +423,7 @@ mod tests {
     #[test]
     fn tail_without_compact_strips_result_blob_and_keeps_structure() {
         let blob = "y".repeat(5_000);
-        let projection = project_job_log(snapshot(&blob), false, Some(1024));
+        let projection = project_job_log(snapshot(&blob), false, Some(1024), None);
 
         let result = projection
             .events
@@ -425,7 +459,7 @@ mod tests {
             }
         }));
 
-        let projection = project_job_log(events, true, None);
+        let projection = project_job_log(events, true, None, None);
 
         assert_eq!(
             projection.orchestration_provenance.unwrap()["selected_runner_id"],
@@ -470,7 +504,7 @@ mod tests {
             Some(json!({ "exit_code": 0, "stdout": "done", "stderr": "" })),
         ));
 
-        let projection = project_job_log(events, true, None);
+        let projection = project_job_log(events, true, None, None);
 
         // All 50 heartbeats collapse to exactly one progress sample.
         let heartbeats: Vec<&JobEvent> = projection
@@ -527,7 +561,7 @@ mod tests {
             event(7, JobEventKind::Error, Some("gate failed"), None),
         ];
 
-        let projection = project_job_log(events, true, None);
+        let projection = project_job_log(events, true, None, None);
 
         // Two separate heartbeat runs → two coalesced samples.
         assert_eq!(
@@ -564,7 +598,7 @@ mod tests {
             ));
         }
 
-        let projection = project_job_log(events, true, None);
+        let projection = project_job_log(events, true, None, None);
 
         assert!(
             projection.events.len() <= COMPACT_MAX_EVENTS,

@@ -259,6 +259,9 @@ pub fn route(method: HttpMethod, path: &str) -> Result<HttpEndpoint> {
         (HttpMethod::Get, ["jobs", id, "events"]) => Ok(HttpEndpoint::JobEvents {
             id: (*id).to_string(),
         }),
+        (HttpMethod::Get, ["jobs", id, "output"]) => Ok(HttpEndpoint::JobOutput {
+            id: (*id).to_string(),
+        }),
         (HttpMethod::Get, ["jobs", id, "watch"]) => Ok(HttpEndpoint::JobWatch {
             id: (*id).to_string(),
             request: {
@@ -332,6 +335,7 @@ pub fn route(method: HttpMethod, path: &str) -> Result<HttpEndpoint> {
                 "GET /jobs".to_string(),
                 "GET /jobs/:id".to_string(),
                 "GET /jobs/:id/events".to_string(),
+                "GET /jobs/:id/output".to_string(),
                 "GET /jobs/:id/watch".to_string(),
                 "POST /jobs/:id/cancel".to_string(),
                 "POST /jobs/:id/observe".to_string(),
@@ -679,6 +683,11 @@ where
             "command": "api.jobs.events",
             "job_id": id,
             "events": job_store.events(parse_job_id(id)?)?,
+        }),
+        HttpEndpoint::JobOutput { id } => json!({
+            "command": "api.jobs.output",
+            "job_id": id,
+            "live_output": crate::daemon::runner_exec_job::live_output(parse_job_id(id)?),
         }),
         HttpEndpoint::JobWatch { id, request } => {
             // The SSH tunnel is this surface's trust boundary, so the local
