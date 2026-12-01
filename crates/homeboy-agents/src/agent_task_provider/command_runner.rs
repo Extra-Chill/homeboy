@@ -1254,7 +1254,6 @@ pub(super) fn run_materialized_provider_command_once(
     let mut workspace_progress_events = 0_u64;
     let mut next_workspace_progress_check_ms = 0_u64;
     let mut descendant_activity = child.descendant_activity();
-    let mut descendant_activity_sampled_ms = 0_u64;
     let mut descendant_activity_events = 0_u64;
 
     let (stdout_runtime_capture, stderr_runtime_capture) =
@@ -1383,16 +1382,7 @@ pub(super) fn run_materialized_provider_command_once(
                     next_workspace_progress_check_ms =
                         elapsed_ms.saturating_add(workspace_progress_check_interval_ms);
                     let current_activity = child.descendant_activity();
-                    // Judge CPU against at least the regular cadence, so an
-                    // early sample at liveness expiry cannot turn one clock
-                    // tick of an idle tree into progress.
-                    let activity_interval = Duration::from_millis(
-                        elapsed_ms
-                            .saturating_sub(descendant_activity_sampled_ms)
-                            .max(workspace_progress_check_interval_ms),
-                    );
-                    descendant_activity_sampled_ms = elapsed_ms;
-                    if current_activity.worked_since(&descendant_activity, activity_interval) {
+                    if current_activity.advanced_since(&descendant_activity) {
                         progressed = true;
                         progress_source = "descendant_activity";
                         descendant_activity_events = descendant_activity_events.saturating_add(1);
