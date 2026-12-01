@@ -1157,7 +1157,7 @@ pub(super) fn ensure_verified(
         lifecycle_store,
         options,
         run_id,
-        |retry, delay, error| {
+        |cause, retry, budget, delay| {
             let _ = report_cook_progress(
                 lifecycle_store,
                 observer,
@@ -1166,9 +1166,8 @@ pub(super) fn ensure_verified(
                 "promotion",
                 attempt,
                 Some(&format!(
-                    "gate setup failed; retrying promotion automatically ({retry} of {GATE_SETUP_PROMOTION_RETRIES}) in {}s: {}",
+                    "{cause}; retrying promotion of the same candidate automatically ({retry} of {budget}) in {}s",
                     delay.as_secs(),
-                    error.message
                 )),
             );
         },

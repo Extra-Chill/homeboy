@@ -152,6 +152,29 @@ if ! perl -0777 -ne 'exit(/must be a positive integer/ ? 0 : 1)' "$scratch/zero.
     exit 1
 fi
 
+# Stall versus slow (#19693): a binary that keeps printing but completes no
+# test is stopped at the stall bound, well inside the backstop; a suite that
+# runs past the stall bound while still completing tests finishes and keeps
+# its forwarded output.
+set +e
+started="$(date +%s)"
+HOMEBOY_TEST_STALL_SECONDS=1 HOMEBOY_TEST_TIMEOUT_SECONDS=30 run_bounded sh -c 'echo "running 1 test"; while :; do echo "still working"; sleep 0.2; done' >"$scratch/stall.stdout" 2>"$scratch/stall.stderr"
+status=$?
+set -e
+[ "$status" -eq 124 ]
+[ $(( $(date +%s) - started )) -lt 5 ]
+if ! perl -0777 -ne 'exit(/test binary .* completed no test for 1s/ ? 0 : 1)' "$scratch/stall.stderr"; then
+    echo "stall diagnostic did not name the binary and stall bound" >&2
+    exit 1
+fi
+HOMEBOY_TEST_STALL_SECONDS=2 HOMEBOY_TEST_TIMEOUT_SECONDS=30 run_bounded sh -c 'for case in 1 2 3 4 5; do sleep 1; echo "test case_$case ... ok"; done' >"$scratch/slow.stdout"
+[ "$(grep -c ' \.\.\. ok$' "$scratch/slow.stdout")" -eq 5 ]
+set +e
+HOMEBOY_TEST_STALL_SECONDS=0 run_bounded sh -c 'exit 0' 2>"$scratch/zero-stall.stderr"
+status=$?
+set -e
+[ "$status" -eq 2 ]
+
 # Linux only: the runner is a child subreaper, so orphaned descendants are
 # reparented to it. It must reap them while the test binary is still running;
 # otherwise they accumulate as zombies for the whole suite and a runner

@@ -1649,6 +1649,143 @@ fn cook_root_waits_for_terminal_disposition_without_masking_attempt_state() {
     });
 }
 
+/// #19693: gates that could not execute (a suite deadline under host load, a
+/// runner that never ran the job) say nothing about the candidate. The Cook
+/// re-gates the same candidate with backoff and publishes it once the gates
+/// pass. When they stay unavailable it settles recoverable: it names the gate,
+/// `recover` re-gates that candidate without a provider attempt, and the
+/// review feedback the attempt received is pending again.
+#[test]
+fn unavailable_gates_regate_the_same_candidate_before_settling() {
+    for (case, unavailable_promotions, expect_published) in [
+        ("passes on re-gate", 1, true),
+        (
+            "stays unavailable",
+            1 + super::GATE_UNAVAILABLE_REGATES,
+            false,
+        ),
+    ] {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let cook_id = "cook-19693";
+            let run_id = "cook-19693-attempt-1";
+            let (options, applied) = seed_moving_base_attempt(cook_id, run_id);
+            let mut unavailable = applied.clone();
+            unavailable.status =
+                AgentTaskPromotionStatus::Gate(GateVerdict::GateEnvironmentUnavailable);
+            for gate in &mut unavailable.deterministic_gates {
+                gate.status = crate::agent_task_gate::AgentTaskGateStatus::Unavailable;
+                gate.exit_code = 124;
+            }
+            unavailable.normalize_gate_outcome();
+            let feedback_store =
+                crate::agent_task_feedback::CookFeedbackStore::from_current_data_root().unwrap();
+            let (feedback, _) = feedback_store
+                .submit(
+                    cook_id,
+                    "patch",
+                    "reviewer",
+                    "review",
+                    "Fix the review",
+                    "review-1",
+                )
+                .unwrap();
+            feedback_store
+                .acknowledge_attempt(cook_id, &[feedback], Some(run_id))
+                .unwrap();
+            let promotions = std::cell::Cell::new(0);
+            let finalizations = std::cell::Cell::new(0);
+            let report = run_cook(CookContext {
+                side_effects: Some(CookSideEffects::for_test(
+                    |_, _, id| {
+                        promotions.set(promotions.get() + 1);
+                        let promoted = if promotions.get() > unavailable_promotions {
+                            applied.clone()
+                        } else {
+                            unavailable.clone()
+                        };
+                        agent_task_lifecycle::record_promotion(
+                            id,
+                            serde_json::to_value(&promoted).unwrap(),
+                        )?;
+                        Ok(promoted)
+                    },
+                    |_, _, _, _| {
+                        finalizations.set(finalizations.get() + 1);
+                        let receipt = serde_json::json!({"status":"review_ready", "run_id":run_id, "pr_url":"https://github.com/example/repo/pull/1"});
+                        agent_task_lifecycle::record_cook_finalization_in_store(
+                            &agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?,
+                            run_id,
+                            receipt.clone(),
+                        )?;
+                        Ok(receipt)
+                    },
+                )),
+                ..CookContext::new(options, Arc::new(UnusedExecutor))
+            })
+            .unwrap();
+            let feedback = feedback_store.list(cook_id).unwrap();
+            assert_eq!(report.value.attempts.len(), 1, "{case}: {report:#?}");
+            if expect_published {
+                assert_eq!(report.exit_code, 0, "{case}: {report:#?}");
+                assert_eq!(report.value.status, CookStatus::ReviewReady, "{case}");
+                assert_eq!(promotions.get(), 2, "{case}");
+                assert_eq!(finalizations.get(), 1, "{case}");
+                assert_eq!(
+                    feedback[0].state,
+                    crate::agent_task_feedback::FeedbackState::Consumed,
+                    "{case}"
+                );
+                return;
+            }
+            assert_eq!(
+                promotions.get(),
+                1 + super::GATE_UNAVAILABLE_REGATES,
+                "{case}"
+            );
+            assert_eq!(finalizations.get(), 0, "{case}");
+            assert_eq!(
+                report.value.status,
+                CookStatus::Gate(GateVerdict::GateEnvironmentUnavailable),
+                "{case}"
+            );
+            let reason = report.value.stop_reason.as_deref().unwrap_or_default();
+            assert!(reason.contains("gate `gate`"), "{case}: {reason}");
+            assert!(
+                reason.contains(&format!("homeboy agent-task recover {cook_id}")),
+                "{case}: {reason}"
+            );
+            let context = report
+                .value
+                .failure_context
+                .as_ref()
+                .expect("failure context");
+            assert_eq!(
+                context.recovery_step,
+                Some(crate::agent_task_service::CookRecoveryStep::Regate),
+                "{case}: {context:#?}"
+            );
+            assert!(
+                context.legal_actions.iter().any(|action| action
+                    .command
+                    .starts_with(&format!("homeboy agent-task recover {cook_id}"))),
+                "{case}: {context:#?}"
+            );
+            assert_eq!(
+                feedback[0].state,
+                crate::agent_task_feedback::FeedbackState::Pending,
+                "{case}: {feedback:#?}"
+            );
+            assert_eq!(
+                crate::agent_task_service::plan_cook_recovery(cook_id)
+                    .unwrap()
+                    .step,
+                crate::agent_task_service::CookRecoveryStep::Regate,
+                "{case}"
+            );
+        });
+    }
+}
+
 #[test]
 fn terminal_cook_recovery_settles_rows_and_one_span_in_both_directions() {
     homeboy_core::test_support::with_isolated_home(|_| {
@@ -12188,8 +12325,10 @@ fn supervision_stopped_gate_is_regated_once_and_ends_as_unavailable_verification
             crate::agent_task_gate::AgentTaskGateTermination::NoProgress
         );
         assert!(gate.supervision_regate.is_some(), "{gate:#?}");
-        // Exactly one automatic re-gate in the candidate worktree, plus the
-        // single base-checkout observation before provider dispatch (#18557).
+        // Each promotion re-gates a supervision stop once in the candidate
+        // worktree, and the Cook re-gates the unavailable candidate a bounded
+        // number of times (#19693); plus the single base-checkout observation
+        // before provider dispatch (#18557).
         let ledger = std::fs::read_to_string(&ledger).unwrap();
         let mut runs = std::collections::BTreeMap::<&str, usize>::new();
         for dir in ledger.lines() {
@@ -12197,7 +12336,8 @@ fn supervision_stopped_gate_is_regated_once_and_ends_as_unavailable_verification
         }
         let mut counts: Vec<_> = runs.values().copied().collect();
         counts.sort_unstable();
-        assert_eq!(counts, [1, 2], "{ledger}");
+        let candidate_runs = 2 * (1 + super::GATE_UNAVAILABLE_REGATES as usize);
+        assert_eq!(counts, [1, candidate_runs], "{ledger}");
         let reason = result.value.stop_reason.as_deref().unwrap_or_default();
         assert!(reason.contains("gate infrastructure timeout"), "{reason}");
         assert!(reason.contains("homeboy agent-task recover"), "{reason}");
@@ -14428,7 +14568,7 @@ fn promotion_setup_retry_policy() {
             &store,
             &options,
             "retry-run",
-            |_, _, _| {},
+            |_, _, _, _| {},
         );
         assert_eq!(result.is_ok(), expected_ok, "{case}: {result:?}");
         assert_eq!(calls.get(), expected_calls, "{case}");
