@@ -797,6 +797,8 @@ and the daemon lease it holds. See
 homeboy runner job list <runner-id>
 homeboy runner job list <runner-id> --all
 homeboy runner job list <runner-id> --json
+homeboy runner job show <runner-id> <job-id>
+homeboy runner job show <runner-id> <job-id> --events 25
 homeboy runner job logs <runner-id> <job-id>
 homeboy runner job logs <runner-id> <job-id> --follow --poll-ms 1000
 homeboy runner job logs <runner-id> <job-id> --follow --cursor 65028
@@ -823,6 +825,13 @@ or human mode rendered them to stderr.
 Use `homeboy runner job list <runner-id>` (singular `job`, not `runner jobs`)
 for a compact table of live daemon jobs. Use `--all` to include observed terminal
 jobs, and `--json` for the structured response, including the live job count.
+
+`show` answers "what is this job?" in one read: status, operation, the owning
+durable run (Cook/agent-task run) ID as `run_id`, the full command, its working
+directory, timings (`created_at_ms`, `started_at_ms`, `finished_at_ms`,
+`updated_at_ms`, `elapsed_ms`), the exit code once known, and the last
+`--events` lifecycle events (default 10) without the stdout/stderr payload. It
+also prints the `logs` command and, for a non-terminal job, the `cancel` command.
 
 `cancel` requests cancellation for a queued or running durable runner daemon job
 through the connected runner daemon.

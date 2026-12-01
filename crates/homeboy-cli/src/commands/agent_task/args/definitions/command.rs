@@ -145,7 +145,7 @@ pub enum AgentTaskCommand {
     Run(RunArgs),
     /// Validate a plan and provider readiness without creating a lifecycle record.
     ValidatePlan(ValidatePlanArgs),
-    /// Read durable run status.
+    /// Read-only: a run's durable state and the next command to run. Changes nothing.
     Status(StatusArgs),
     /// Read the indexed active checkout ownership for an opaque caller context.
     ActiveScope(ActiveScopeArgs),
@@ -159,11 +159,12 @@ pub enum AgentTaskCommand {
     Reconcile(ReconcileArgs),
     /// Discover or attach selected outputs retained in a terminal Lab Cook workspace.
     RetainedArtifacts(RetainedArtifactsArgs),
-    /// Compute a root cause, causal chain, and next actions for a failed run.
+    /// Read-only: why a failed run failed (root cause, causal chain, next actions).
     ///
     /// Next actions are derived from the failure classification, not from prose.
     Diagnose(DiagnoseArgs),
-    /// Mark a queued or stale-running durable run as cancelled.
+    /// Terminal stop: mark a queued or stale-running run cancelled; nothing resumes it.
+    ///
     /// The durable run metadata retains cancellation_actor (PID and redacted argv).
     Cancel(CancelArgs),
     /// Change an unexecuted queued Cook's placement after explicit confirmation.
@@ -175,7 +176,7 @@ pub enum AgentTaskCommand {
     /// --run` performs the Cook's recovery step through `recover`; any other
     /// retry of a Cook ID or a superseded attempt targets its latest attempt.
     Retry(RetryArgs),
-    /// Perform the one correct next recovery step for a stopped Cook.
+    /// Act: perform the one next recovery step a stopped Cook's state names.
     ///
     /// Accepts a Cook ID, attempt ID or batch-child run ID and performs the
     /// step its durable state names: continue, continue with the canonical

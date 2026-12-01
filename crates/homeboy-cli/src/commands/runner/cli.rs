@@ -588,6 +588,18 @@ pub(super) enum RunnerJobCommand {
         #[arg(long)]
         correlation: Option<String>,
     },
+    /// Show one daemon job: status, run ID, full command, timings, and its last events
+    Show {
+        /// Runner ID with an active daemon connection
+        runner_id: String,
+
+        /// Runner daemon job ID from `runner job list`, runner exec/Lab output, or error details
+        job_id: String,
+
+        /// Number of trailing lifecycle events to include
+        #[arg(long, default_value_t = 10)]
+        events: usize,
+    },
     /// Show or follow durable runner daemon job events
     Logs {
         /// Runner ID with an active daemon connection

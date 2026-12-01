@@ -552,6 +552,7 @@ pub enum RunnerCommandOutput {
     Lifecycle(Box<lifecycle::RunnerLifecycleOutput>),
     JobList(Box<RunnerJobListOutput>),
     Job(Box<RunnerJobOutput>),
+    JobShow(Box<RunnerJobShowOutput>),
     RefreshHomeboy(Box<RunnerRefreshHomeboyCommandOutput>),
     DevSync(Box<homeboy::runner::runners::RunnerDevSyncOutput>),
     CachePrune(Box<homeboy::runner::runners::RunnerBinaryCachePruneOutput>),
@@ -666,6 +667,49 @@ pub struct RunnerBrokerCredentialSummary {
     pub scopes: Vec<String>,
     pub revoked: bool,
     pub created_at: String,
+}
+
+/// `runner job show`: one daemon job's identity, command, timings, and its
+/// most recent lifecycle events, without the stdout/stderr payload.
+#[derive(Debug, Serialize)]
+pub struct RunnerJobShowOutput {
+    pub variant: &'static str,
+    pub command: &'static str,
+    pub runner_id: String,
+    pub job_id: String,
+    pub status: JobStatus,
+    pub operation: String,
+    /// Durable Homeboy run (Cook/agent-task run) that owns this job, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    /// Full command line the daemon is executing for this job.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    pub timings: RunnerJobShowTimings,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale_reason: Option<String>,
+    pub event_count: usize,
+    pub last_events: Vec<JobEvent>,
+    pub logs_command: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancel_command: Option<String>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct RunnerJobShowTimings {
+    pub created_at_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished_at_ms: Option<u64>,
+    pub updated_at_ms: u64,
+    /// Wall time from start to finish, or to the last update while running.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
