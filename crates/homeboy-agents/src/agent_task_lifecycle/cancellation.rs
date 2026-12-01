@@ -222,10 +222,7 @@ fn retire_cook_continuation_claims_in_store(
         if lifecycle_store.read_record(&attempt.run_id).is_err() {
             continue;
         }
-        lifecycle_store.advance_cook_continuation(&attempt.run_id, |record| {
-            let Some(mut continuation) = record.cook_continuation().cloned() else {
-                return false;
-            };
+        lifecycle_store.advance_cook_continuation(&attempt.run_id, |_, continuation| {
             let Some(work) = continuation.work.as_mut() else {
                 return false;
             };
@@ -235,7 +232,6 @@ fn retire_cook_continuation_claims_in_store(
             work.stage = CookContinuationStage::Failed {
                 diagnostic: "Cook mission cancelled".to_string(),
             };
-            record.set_cook_continuation(Some(continuation));
             true
         })?;
     }
@@ -1402,7 +1398,7 @@ pub fn cancel(run_id: &str) -> Result<AgentTaskRunRecord> {
     };
     // Decide from the stored record and commit at its revision, so a terminal
     // result committed after an earlier read is never overwritten (#15718).
-    let committed = lifecycle_store.transition_when(&run_id, |current| {
+    let committed = lifecycle_store.transition_when(&run_id, |current, _| {
         if refuses_cancellation(current) {
             return None;
         }

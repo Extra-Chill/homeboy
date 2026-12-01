@@ -504,7 +504,7 @@ fn settle_missing_launch_index(
 ) -> Result<Option<agent_task_lifecycle::AgentTaskCookIndex>> {
     let mut read_error = None;
     let mut repaired_index = None;
-    store.transition_when(cook_id, |record| {
+    store.transition_when(cook_id, |record, _| {
         if record.state() == homeboy_lifecycle_contract::RunExecutionState::Cancelled
             || record.detached_admission() != Some(&DetachedAdmission::Materialized)
         {

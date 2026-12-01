@@ -225,14 +225,14 @@ fn transition_when_redecides_from_the_fresh_record_and_skips_a_terminal_run() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let store = seeded(&context);
     let committed = store
-        .transition_when(RUN_ID, |record| {
+        .transition_when(RUN_ID, |record, _| {
             (!record.state().is_terminal()).then(|| failed_with("first"))
         })
         .unwrap()
         .expect("live run terminalizes");
     assert_eq!(committed.state(), RunExecutionState::Failed);
     let second = store
-        .transition_when(RUN_ID, |record| {
+        .transition_when(RUN_ID, |record, _| {
             (!record.state().is_terminal()).then(|| failed_with("second"))
         })
         .unwrap();

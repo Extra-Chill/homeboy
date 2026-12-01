@@ -213,7 +213,7 @@ mod tests {
                 "plan.json",
                 "2026-01-01T00:00:00Z",
             );
-            record.set_cook_continuation(Some(continuation.clone()));
+            record.set_cook_continuation_for_test(Some(continuation.clone()));
             let value = serde_json::to_value(&record).unwrap();
             let decoded: super::super::AgentTaskRunRecord = serde_json::from_value(value).unwrap();
             assert_eq!(decoded.cook_continuation(), Some(&continuation), "{label}");

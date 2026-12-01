@@ -301,6 +301,7 @@ impl AgentTaskTransition {
         self,
         stored: AgentTaskRunRecord,
         stored_aggregate: Option<AgentTaskAggregate>,
+        write: &super::SealedWrite,
     ) -> Result<(AgentTaskRunRecord, Option<AgentTaskAggregate>)> {
         match self {
             Self::EndDetachedHandoff { handoff, metadata } => {
@@ -327,8 +328,8 @@ impl AgentTaskTransition {
                     ));
                 }
                 let (mut record, aggregate) =
-                    Self::Terminate { outcome, metadata }.apply(stored, stored_aggregate)?;
-                record.set_detached_handoff(Some(handoff));
+                    Self::Terminate { outcome, metadata }.apply(stored, stored_aggregate, write)?;
+                record.set_detached_handoff(write, Some(handoff));
                 Ok((record, aggregate))
             }
             Self::Terminate { outcome, metadata } => {
@@ -364,9 +365,7 @@ impl AgentTaskTransition {
                     "an aggregate projection",
                 )?;
                 let mut record = *prepared;
-                record.preserve_execution_custody_from(Some(&stored));
-                record.set_detached_handoff(stored.detached_handoff().cloned());
-                record.set_cook_continuation(stored.cook_continuation().cloned());
+                record.keep_sealed_state_from(write, Some(&stored));
                 Ok((
                     keep_committed_cancellation(&stored, record),
                     Some(*aggregate),
@@ -380,9 +379,7 @@ impl AgentTaskTransition {
                     "a terminal record commit",
                 )?;
                 let mut record = *prepared;
-                record.preserve_execution_custody_from(Some(&stored));
-                record.set_detached_handoff(stored.detached_handoff().cloned());
-                record.set_cook_continuation(stored.cook_continuation().cloned());
+                record.keep_sealed_state_from(write, Some(&stored));
                 Ok((
                     keep_committed_cancellation(&stored, record),
                     stored_aggregate,

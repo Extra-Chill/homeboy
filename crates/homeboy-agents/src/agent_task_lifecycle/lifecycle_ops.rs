@@ -493,11 +493,10 @@ fn record_unmaterialized_cook_admission_locked(
     let _ = record_detached_cook_handoff_parent_in_store(lifecycle_store, &cook_id)?;
     let reason = homeboy_core::redaction::redact_string(reason);
     let binding_for_write = binding.clone();
-    let record = mutate_with_execution_intent(
+    let record = advance_detached_handoff_with_execution_intent(
         lifecycle_store,
         &cook_id,
-        Some(AgentTaskAdvance::DetachedHandoff),
-        |record| {
+        |record, write| {
             if record.state().is_terminal() {
                 return Ok(false);
             }
@@ -525,7 +524,7 @@ fn record_unmaterialized_cook_admission_locked(
                 &reason,
             ));
             handoff.deadline = None;
-            record.set_detached_handoff(Some(handoff));
+            record.set_detached_handoff(write, Some(handoff));
             Ok(true)
         },
     )?;
@@ -666,14 +665,16 @@ pub fn recover_unmaterialized_cook_input_publication_in_store(
                 Error::internal_io(error.to_string(), Some(staging.display().to_string()))
             })?;
         }
-        let updated =
-            store.transition_when_locked_without_terminal_projection(&cook_id, |stored| {
+        let updated = store.transition_when_locked_without_terminal_projection(
+            &cook_id,
+            |stored, write| {
                 let mut prepared = stored.clone();
-                let admission = prepared
-                    .unmaterialized_admission_mut()
-                    .filter(|admission| {
-                        admission.state == UnmaterializedAdmissionState::PreparingInputs
-                    })?;
+                let admission =
+                    prepared
+                        .unmaterialized_admission_mut(write)
+                        .filter(|admission| {
+                            admission.state == UnmaterializedAdmissionState::PreparingInputs
+                        })?;
                 admission.state = admission.requested_state;
                 admission.binding["input_publication"]["state"] = json!("published");
                 admission.binding["input_publication"]["published_at"] =
@@ -683,7 +684,8 @@ pub fn recover_unmaterialized_cook_input_publication_in_store(
                     kind: AgentTaskAdvance::DetachedHandoff,
                     prepared: Box::new(prepared),
                 })
-            })?;
+            },
+        )?;
         Ok(updated.unwrap_or(current))
     })
 }
@@ -724,19 +726,18 @@ pub fn rearm_unmaterialized_cook_admission(cook_id: &str) -> Result<AgentTaskRun
             return Ok(updated.unwrap_or(current));
         }
     }
-    let updated = mutate_with_execution_intent(
-        &store,
-        &cook_id,
-        Some(AgentTaskAdvance::DetachedHandoff),
-        |record| {
+    let updated =
+        advance_detached_handoff_with_execution_intent(&store, &cook_id, |record, write| {
             let queued = record.state() == RunExecutionState::Queued;
-            let Some(admission) = record.unmaterialized_admission_mut().filter(|_| queued) else {
+            let Some(admission) = record
+                .unmaterialized_admission_mut(write)
+                .filter(|_| queued)
+            else {
                 return Ok(false);
             };
             admission.reason = "explicit scoped resume requested".to_string();
             Ok(true)
-        },
-    )?;
+        })?;
     Ok(updated.unwrap_or(current))
 }
 
@@ -771,7 +772,7 @@ pub fn update_unmaterialized_cook_placement_in_store(
             })?;
     store.with_store_lock(|| {
         let mut intent_error = None;
-        let mut authorize_local = |record: &mut AgentTaskRunRecord| {
+        let mut authorize_local = |record: &mut AgentTaskRunRecord, write: &SealedWrite| {
             let execution_started = record.metadata["provider_executions"]
                 .as_array()
                 .is_some_and(|executions| !executions.is_empty())
@@ -780,7 +781,7 @@ pub fn update_unmaterialized_cook_placement_in_store(
             let already_local = record.metadata["placement_update"]["placement"] == "local";
             let queued = record.state() == RunExecutionState::Queued;
             let Some(admission) = record
-                .unmaterialized_admission_mut()
+                .unmaterialized_admission_mut(write)
                 .filter(|_| queued && !execution_started)
             else {
                 return false;
@@ -849,9 +850,9 @@ pub fn update_unmaterialized_cook_placement_in_store(
             record.updated_at = Some(now_timestamp());
             true
         };
-        let updated = store.transition_when_locked_without_terminal_projection(&cook_id, |stored| {
+        let updated = store.transition_when_locked_without_terminal_projection(&cook_id, |stored, write| {
             let mut prepared = stored.clone();
-            authorize_local(&mut prepared).then(|| AgentTaskTransition::Advance {
+            authorize_local(&mut prepared, write).then(|| AgentTaskTransition::Advance {
                 kind: AgentTaskAdvance::DetachedHandoff,
                 prepared: Box::new(prepared),
             })
@@ -1153,7 +1154,7 @@ pub(crate) fn apply_cook_handoff_event(
     let admits = |record: &AgentTaskRunRecord| {
         cook_handoff_event_admits(lifecycle_store, cook_id, record, event)
     };
-    let decide = |record: &AgentTaskRunRecord| {
+    let decide = |record: &AgentTaskRunRecord, write: &SealedWrite| {
         if !admits(record) {
             return None;
         }
@@ -1165,7 +1166,7 @@ pub(crate) fn apply_cook_handoff_event(
                 handoff.materializing_attempt_run_id = None;
                 let mut prepared = record.clone();
                 release_launcher_ownership(&mut prepared);
-                prepared.set_detached_handoff(Some(handoff));
+                prepared.set_detached_handoff(write, Some(handoff));
                 prepared.updated_at = Some(now_timestamp());
                 return Some(AgentTaskTransition::Advance {
                     kind: AgentTaskAdvance::DetachedHandoff,
@@ -1222,7 +1223,7 @@ pub(crate) fn apply_cook_handoff_event(
                     }
                     _ => {}
                 }
-                prepared.set_detached_handoff(Some(handoff));
+                prepared.set_detached_handoff(write, Some(handoff));
                 prepared.updated_at = Some(now_timestamp());
                 return Some(AgentTaskTransition::Advance {
                     kind: AgentTaskAdvance::DetachedHandoff,
@@ -1328,19 +1329,21 @@ pub fn reopen_cancelled_detached_cook_handoff_for_candidate_in_store(
         else {
             return Ok(false);
         };
-        let reopened = lifecycle_store.mutate_record_locked_without_terminal_projection(
+        let reopened = lifecycle_store.transition_when_locked_without_terminal_projection(
             &cook_id,
-            |parent| {
-                let Some(mut handoff) = parent.detached_handoff().cloned() else {
-                    return false;
-                };
+            |stored, write| {
+                let mut handoff = stored.detached_handoff()?.clone();
                 handoff.admission = DetachedAdmission::Materialized;
                 handoff.attempt_run_id = Some(child_run_id.clone());
                 handoff.materializing_attempt_run_id = None;
-                parent.set_detached_handoff(Some(handoff));
-                release_launcher_ownership(parent);
+                let mut parent = stored.clone();
+                parent.set_detached_handoff(write, Some(handoff));
+                release_launcher_ownership(&mut parent);
                 parent.updated_at = Some(now_timestamp());
-                true
+                Some(AgentTaskTransition::Advance {
+                    kind: AgentTaskAdvance::DetachedHandoff,
+                    prepared: Box::new(parent),
+                })
             },
         )?;
         Ok(reopened.is_some())
@@ -1438,7 +1441,7 @@ pub fn requeue_orphaned_unmaterialized_cook_admission_in_store(
         return Ok(false);
     };
     let mut intent_error = None;
-    let requeued = lifecycle_store.transition_when(&cook_id, |stored| {
+    let requeued = lifecycle_store.transition_when(&cook_id, |stored, write| {
         if !has_orphaned_unmaterialized_cook_admission(stored) {
             return None;
         }
@@ -1446,7 +1449,7 @@ pub fn requeue_orphaned_unmaterialized_cook_admission_in_store(
         reset_for_requeue(&mut prepared);
         let reason =
             "execution step exited before the Cook materialized; requeued for daemon admission";
-        let admission = prepared.unmaterialized_admission_mut()?;
+        let admission = prepared.unmaterialized_admission_mut(write)?;
         admission.state = UnmaterializedAdmissionState::Queued;
         admission.reason = reason.to_string();
         prepared.updated_at = Some(now_timestamp());
@@ -2345,13 +2348,22 @@ where
             .expect("submission metadata is an object")
             .extend(submission_metadata);
     }
-    let mut record = AgentTaskRunRecord::new_queued(
+    // A submission only needs `run_id`'s own row to merge forward, whether
+    // it is brand new or a resubmission of a record this same write path
+    // already committed to SQLite.
+    let existing = lifecycle_store.read_record_bounded(&run_id).ok();
+    // A resubmission keeps the detached admission the stored record holds.
+    let detached_handoff = match &existing {
+        Some(existing) => existing.detached_handoff().cloned(),
+        None => detached_handoff,
+    };
+    let mut record = AgentTaskRunRecord::new_submission(
         run_id.clone(),
         plan.plan_id.clone(),
         plan_path.display().to_string(),
         now_timestamp(),
+        detached_handoff,
     );
-    record.set_detached_handoff(detached_handoff);
     record.tasks = plan.tasks.iter().map(queued_task).collect();
     record.lifecycle = lifecycle_for_submitted_plan(plan);
     record.workspace_identity = plan.workspace_identity.clone();
@@ -2369,17 +2381,13 @@ where
     let mut preserved_controller_runtime = None;
     let mut pre_execution_recovery = false;
     let mut controller_pre_execution_recovery = false;
-    // A submission only needs `run_id`'s own row to merge forward, whether
-    // it is brand new or a resubmission of a record this same write path
-    // already committed to SQLite.
-    if let Ok(existing) = lifecycle_store.read_record_bounded(&run_id) {
+    if let Some(existing) = existing {
         if let Some(scheduling) = existing.metadata.get("execution_scheduling") {
             record.metadata["execution_scheduling"] = scheduling.clone();
         }
         // The submission replaces exactly this record: it is fenced at the
         // revision the merge below reads from (#15718).
         record.revision = existing.revision;
-        record.set_detached_handoff(existing.detached_handoff().cloned());
         // A resubmission for this exact run id always rebuilds `record` fresh
         // above, defaulting `state` to `Queued`. That discards a `Running`
         // existing record's state before the caller's subsequent
@@ -2857,7 +2865,7 @@ pub fn mark_running_in_store(
     let run_id = sanitize_run_id(run_id);
     let mut error = None;
     lifecycle_store
-        .transition_when(&run_id, |stored| {
+        .transition_when(&run_id, |stored, _| {
             let mut prepared = stored.clone();
             let record = &mut prepared;
             if record.state() == RunExecutionState::Queued
@@ -2913,39 +2921,33 @@ pub fn mark_running_in_store(
         })
 }
 
-/// `mutate_record` whose accepted mutation also commits a fresh execution
-/// intent in the same write. A failed draft aborts the write.
-fn mutate_with_execution_intent(
+/// A typed detached-handoff advance whose accepted change also commits a fresh
+/// execution intent in the same write. A failed draft aborts the write.
+fn advance_detached_handoff_with_execution_intent(
     store: &AgentTaskLifecycleStore,
     run_id: &str,
-    advance: Option<AgentTaskAdvance>,
-    mut mutate: impl FnMut(&mut AgentTaskRunRecord) -> Result<bool>,
+    mut mutate: impl FnMut(&mut AgentTaskRunRecord, &SealedWrite) -> Result<bool>,
 ) -> Result<Option<AgentTaskRunRecord>> {
     let mut failure = None;
-    let mut prepare = |record: &mut AgentTaskRunRecord| {
-        let prepared = mutate(record).and_then(|accepted| {
+    let record = store.transition_when(run_id, |stored, write| {
+        let mut prepared = stored.clone();
+        let accepted = mutate(&mut prepared, write).and_then(|accepted| {
             if accepted {
-                crate::agent_task_service::prepare_execution_intent(store, record, None)?;
-                record.updated_at = Some(now_timestamp());
+                crate::agent_task_service::prepare_execution_intent(store, &mut prepared, None)?;
+                prepared.updated_at = Some(now_timestamp());
             }
             Ok(accepted)
         });
-        prepared.unwrap_or_else(|error| {
-            failure = Some(error);
-            false
-        })
-    };
-    let record = if let Some(kind) = advance {
-        store.transition_when(run_id, |stored| {
-            let mut prepared = stored.clone();
-            prepare(&mut prepared).then(|| AgentTaskTransition::Advance {
-                kind,
+        accepted
+            .unwrap_or_else(|error| {
+                failure = Some(error);
+                false
+            })
+            .then(|| AgentTaskTransition::Advance {
+                kind: AgentTaskAdvance::DetachedHandoff,
                 prepared: Box::new(prepared),
             })
-        })?
-    } else {
-        store.mutate_record(run_id, prepare)?
-    };
+    })?;
     failure.map_or(Ok(record), Err)
 }
 
@@ -2982,7 +2984,7 @@ fn defer_cook_admission_in_store(
     let run_id = sanitize_run_id(run_id);
     let now = now_timestamp();
     let mut intent_error = None;
-    let deferred = lifecycle_store.transition_when(&run_id, |stored| {
+    let deferred = lifecycle_store.transition_when(&run_id, |stored, _| {
         let mut prepared = stored.clone();
         let record = &mut prepared;
         if !matches!(
@@ -3954,7 +3956,7 @@ pub fn record_detached_cook_handoff_child_in_store(
             start_identity: Some(start_identity),
         });
         handoff.deadline = Some(detached_admission_deadline());
-        record.set_detached_handoff(Some(handoff));
+        record.set_detached_handoff_for_test(Some(handoff));
         record.updated_at = Some(now_timestamp());
         true
     })?;
@@ -5034,7 +5036,7 @@ fn reconcile_resolved_run_state_in_store(
     // remediation) concluded resolves to the record's true terminal fact,
     // re-decided from the stored record under compare-and-swap.
     if candidate_adoption_terminal_state_is_known(lifecycle_store, &record) {
-        if let Some(committed) = lifecycle_store.transition_when(&record.run_id, |stored| {
+        if let Some(committed) = lifecycle_store.transition_when(&record.run_id, |stored, _| {
             candidate_adoption_terminal_state_is_known(lifecycle_store, stored).then(|| {
                 AgentTaskTransition::Terminate {
                     outcome: RunExecutionState::Failed,
@@ -5164,13 +5166,11 @@ fn record_continuation_scheduler(
     run_id: &str,
     scheduler: Option<super::CookContinuationScheduler>,
 ) -> Result<AgentTaskRunRecord> {
-    lifecycle_store.advance_cook_continuation(run_id, |record| {
-        let mut continuation = record.cook_continuation().cloned().unwrap_or_default();
+    lifecycle_store.advance_cook_continuation(run_id, |_, continuation| {
         if continuation.scheduler == scheduler {
             return false;
         }
         continuation.scheduler = scheduler;
-        record.set_cook_continuation(Some(continuation));
         true
     })?;
     lifecycle_store.read_record(run_id)

@@ -403,7 +403,7 @@ pub fn finish_candidate_adoption_in_store(
     let record = if error.is_none() && supersede_pre_execution_failure {
         // A terminal transition: decide from the stored record and commit at
         // its revision (#15718).
-        lifecycle_store.transition_when(&run_id, |current| {
+        lifecycle_store.transition_when(&run_id, |current, _| {
             let mut next = current.clone();
             if !finish_candidate_adoption_attempt(&mut next, &error) {
                 return None;

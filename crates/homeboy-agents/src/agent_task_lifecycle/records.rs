@@ -292,6 +292,8 @@ pub struct AgentTaskRunRecord {
     /// Custody is local to this execution; older rows have no recorded custody.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     execution_custody: Option<ExecutionCustody>,
+    /// Detached Cook admission; changes only inside a typed transition, the
+    /// one place holding the [`SealedWrite`] its setters require.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     detached_handoff: Option<DetachedHandoff>,
     /// Continuation a terminal Cook attempt owes; changes only through
@@ -779,6 +781,21 @@ impl AgentTaskRunRecord {
         }
     }
 
+    /// A run submitted with its detached Cook admission, the only way a new
+    /// record starts out holding one.
+    pub(crate) fn new_submission(
+        run_id: impl Into<String>,
+        plan_id: impl Into<String>,
+        plan_path: impl Into<String>,
+        submitted_at: impl Into<String>,
+        detached_handoff: Option<DetachedHandoff>,
+    ) -> Self {
+        Self {
+            detached_handoff,
+            ..Self::new_queued(run_id, plan_id, plan_path, submitted_at)
+        }
+    }
+
     /// Derive the terminal outcome from the current execution and delivery facts.
     pub fn terminal_outcome(&self) -> Option<CookTerminalOutcome> {
         use crate::agent_task_service::{CookDelivery, CookDeliveryBlockerCode};
@@ -1056,11 +1073,18 @@ impl AgentTaskRunRecord {
         self.detached_handoff()?.unmaterialized.as_ref()
     }
 
-    pub(crate) fn unmaterialized_admission_mut(&mut self) -> Option<&mut UnmaterializedAdmission> {
+    pub(crate) fn unmaterialized_admission_mut(
+        &mut self,
+        _: &SealedWrite,
+    ) -> Option<&mut UnmaterializedAdmission> {
         self.detached_handoff.as_mut()?.unmaterialized.as_mut()
     }
 
-    pub(crate) fn set_detached_handoff(&mut self, handoff: Option<DetachedHandoff>) {
+    pub(crate) fn set_detached_handoff(
+        &mut self,
+        _: &SealedWrite,
+        handoff: Option<DetachedHandoff>,
+    ) {
         self.detached_handoff = handoff;
     }
 
@@ -1090,7 +1114,7 @@ impl AgentTaskRunRecord {
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_detached_handoff_for_test(&mut self, handoff: Option<DetachedHandoff>) {
-        self.set_detached_handoff(handoff);
+        self.detached_handoff = handoff;
     }
 
     pub fn cook_continuation(&self) -> Option<&CookContinuation> {
@@ -1101,18 +1125,26 @@ impl AgentTaskRunRecord {
         self.cook_continuation()?.work.as_ref()
     }
 
-    /// Prepare the continuation for
-    /// [`super::AgentTaskLifecycleStore::advance_cook_continuation`], the only
-    /// commit path that accepts a change. An empty continuation is not stored.
-    pub(crate) fn set_cook_continuation(&mut self, continuation: Option<CookContinuation>) {
-        self.cook_continuation = continuation
-            .filter(|continuation| !continuation.is_empty())
-            .map(Box::new);
+    /// Store the continuation
+    /// [`super::AgentTaskLifecycleStore::advance_cook_continuation`] decided.
+    /// An empty continuation is not stored.
+    pub(crate) fn set_cook_continuation(
+        &mut self,
+        _: &SealedWrite,
+        continuation: Option<CookContinuation>,
+    ) {
+        self.store_cook_continuation(continuation);
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_cook_continuation_for_test(&mut self, continuation: Option<CookContinuation>) {
-        self.set_cook_continuation(continuation);
+        self.store_cook_continuation(continuation);
+    }
+
+    fn store_cook_continuation(&mut self, continuation: Option<CookContinuation>) {
+        self.cook_continuation = continuation
+            .filter(|continuation| !continuation.is_empty())
+            .map(Box::new);
     }
 
     pub fn execution_placement_decision(
@@ -1186,8 +1218,13 @@ impl AgentTaskRunRecord {
         self.execution_custody.as_ref()
     }
 
-    pub(crate) fn preserve_execution_custody_from(&mut self, stored: Option<&Self>) {
-        self.execution_custody = stored.and_then(Self::execution_custody).cloned();
+    /// Keep the stored record's execution custody, detached handoff and Cook
+    /// continuation on a record about to replace it. Only a typed transition
+    /// changes those, so a replacement that is not one carries them forward.
+    pub(crate) fn keep_sealed_state_from(&mut self, _: &SealedWrite, stored: Option<&Self>) {
+        self.execution_custody = stored.and_then(|stored| stored.execution_custody.clone());
+        self.detached_handoff = stored.and_then(|stored| stored.detached_handoff.clone());
+        self.cook_continuation = stored.and_then(|stored| stored.cook_continuation.clone());
     }
 
     /// Prepare custody for a typed lifecycle transition.

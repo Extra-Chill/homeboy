@@ -42,6 +42,13 @@ impl Drop for LifecycleLockGuard {
     }
 }
 
+/// Write access to a run record's sealed Cook fields: its detached handoff
+/// and Cook continuation (#19768). Only this store mints one, and only for the
+/// closures of typed transitions ([`AgentTaskLifecycleStore::transition_when`],
+/// [`AgentTaskLifecycleStore::advance_cook_continuation`]), so a
+/// `mutate_record` or `commit_record` caller cannot change those fields.
+pub(crate) struct SealedWrite(());
+
 /// Durable agent-task lifecycle storage bound to immutable filesystem roots.
 ///
 /// Record writes keep workspace owner renewal, terminal workspace authority,
@@ -1335,19 +1342,7 @@ impl AgentTaskLifecycleStore {
             let stored = self.read_record(&record.run_id).ok();
             record.revision = stored.as_ref().map_or(0, |stored| stored.revision);
             // Remote execution identity is not custody on this controller.
-            record.preserve_execution_custody_from(stored.as_ref());
-            record.set_detached_handoff(
-                stored
-                    .as_ref()
-                    .and_then(AgentTaskRunRecord::detached_handoff)
-                    .cloned(),
-            );
-            record.set_cook_continuation(
-                stored
-                    .as_ref()
-                    .and_then(AgentTaskRunRecord::cook_continuation)
-                    .cloned(),
-            );
+            record.keep_sealed_state_from(&SealedWrite(()), stored.as_ref());
             let committed = write_record_fenced(
                 self,
                 record,
@@ -1494,9 +1489,7 @@ impl AgentTaskLifecycleStore {
             }
 
             let mut rebound = record.clone();
-            rebound.preserve_execution_custody_from(Some(&existing));
-            rebound.set_detached_handoff(existing.detached_handoff().cloned());
-            rebound.set_cook_continuation(existing.cook_continuation().cloned());
+            rebound.keep_sealed_state_from(&SealedWrite(()), Some(&existing));
             rebound.metadata["pre_execution_recovery"] = serde_json::json!({
                 "schema": "homeboy/pre-execution-recovery/v1",
                 "reason": "retryable_pre_execution_failure",
@@ -1529,21 +1522,24 @@ impl AgentTaskLifecycleStore {
 
     /// The only writer of [`AgentTaskRunRecord::cook_continuation`].
     ///
-    /// `decide` runs on the record read under the lifecycle lock, sets the
-    /// continuation with [`AgentTaskRunRecord::set_cook_continuation`] and may
-    /// annotate metadata beside it; returning `false` writes nothing. The
-    /// commit is a typed [`AgentTaskAdvance::CookContinuation`], so it cannot
-    /// change run state or ownership.
+    /// `decide` runs on the record read under the lifecycle lock and its
+    /// stored continuation (empty when it has none). It changes the
+    /// continuation and may annotate metadata beside it; returning `false`
+    /// writes nothing. The commit is a typed
+    /// [`AgentTaskAdvance::CookContinuation`], so it cannot change run state or
+    /// ownership.
     pub(crate) fn advance_cook_continuation(
         &self,
         run_id: &str,
-        decide: impl FnOnce(&mut AgentTaskRunRecord) -> bool,
+        decide: impl FnOnce(&mut AgentTaskRunRecord, &mut super::CookContinuation) -> bool,
     ) -> Result<Option<AgentTaskRunRecord>> {
         let committed = self.with_store_lock(|| {
             let mut record = self.read_record(run_id)?;
-            if !decide(&mut record) {
+            let mut continuation = record.cook_continuation().cloned().unwrap_or_default();
+            if !decide(&mut record, &mut continuation) {
                 return Ok(None);
             }
+            record.set_cook_continuation(&SealedWrite(()), Some(continuation));
             record.updated_at = Some(super::now_timestamp());
             self.commit_prepared_locked(&record, Some(AgentTaskAdvance::CookContinuation), true)
                 .map(Some)
@@ -1580,23 +1576,12 @@ impl AgentTaskLifecycleStore {
         // committed at the revision it was read at, so it can never replace a
         // write it did not see (#15718). It is not validated as an annotation:
         // the decision is made from the fresh record, which is what a typed
-        // transition would validate against.
+        // transition would validate against. The detached handoff and Cook
+        // continuation cannot change here: their setters need a SealedWrite.
         let mut record = self.read_record(run_id)?;
         let custody = record.execution_custody().cloned();
-        let handoff = record.detached_handoff().cloned();
-        let continuation = record.cook_continuation().cloned();
         if !mutate(&mut record) {
             return Ok(None);
-        }
-        if record.cook_continuation() != continuation.as_ref()
-            && !cfg!(any(test, feature = "test-support"))
-        {
-            return Err(super::terminal_transition::illegal_transition(
-                &record,
-                record.state(),
-                "mutate_record",
-                "the Cook continuation must change through advance_cook_continuation",
-            ));
         }
         if record.execution_custody() != custody.as_ref() {
             return Err(super::terminal_transition::illegal_transition(
@@ -1604,16 +1589,6 @@ impl AgentTaskLifecycleStore {
                 record.state(),
                 "mutate_record",
                 "execution custody must change through a typed transition",
-            ));
-        }
-        if record.detached_handoff() != handoff.as_ref()
-            && !cfg!(any(test, feature = "test-support"))
-        {
-            return Err(super::terminal_transition::illegal_transition(
-                &record,
-                record.state(),
-                "mutate_record",
-                "detached handoff must change through a typed transition",
             ));
         }
         write_record_fenced(
@@ -1660,14 +1635,15 @@ impl AgentTaskLifecycleStore {
     /// Decide a terminal transition from the current record and commit it at
     /// that record's revision, all under the lifecycle lock.
     ///
-    /// `decide` returning `None` is a successful no-op. A conflict re-reads and
+    /// `decide` gets the [`SealedWrite`] a typed transition needs to prepare a
+    /// sealed-field change. Returning `None` is a successful no-op. A conflict re-reads and
     /// re-decides, which is safe because the decision is re-evaluated against
     /// the fresh record; after [`TRANSITION_RETRY_ATTEMPTS`] the conflict is
     /// surfaced.
     pub(crate) fn transition_when(
         &self,
         run_id: &str,
-        decide: impl FnMut(&AgentTaskRunRecord) -> Option<AgentTaskTransition>,
+        decide: impl FnMut(&AgentTaskRunRecord, &SealedWrite) -> Option<AgentTaskTransition>,
     ) -> Result<Option<AgentTaskRunRecord>> {
         let run_id = sanitize_run_id(run_id);
         let committed = self.with_store_lock(|| {
@@ -1685,12 +1661,12 @@ impl AgentTaskLifecycleStore {
     pub(crate) fn transition_when_locked_without_terminal_projection(
         &self,
         run_id: &str,
-        mut decide: impl FnMut(&AgentTaskRunRecord) -> Option<AgentTaskTransition>,
+        mut decide: impl FnMut(&AgentTaskRunRecord, &SealedWrite) -> Option<AgentTaskTransition>,
     ) -> Result<Option<AgentTaskRunRecord>> {
         let mut attempts = 0;
         loop {
             let current = self.read_record(run_id)?;
-            let Some(transition) = decide(&current) else {
+            let Some(transition) = decide(&current, &SealedWrite(())) else {
                 return Ok(None);
             };
             match self.transition_locked_without_terminal_projection(
@@ -1862,7 +1838,7 @@ impl AgentTaskLifecycleStore {
         }
         let from = stored.state();
         let stored_aggregate = read_mirrored_aggregate_in_store(self, run_id)?;
-        let (next, aggregate) = transition.apply(stored, stored_aggregate)?;
+        let (next, aggregate) = transition.apply(stored, stored_aggregate, &SealedWrite(()))?;
         let guard = RecordWriteGuard {
             expected_revision,
             from,

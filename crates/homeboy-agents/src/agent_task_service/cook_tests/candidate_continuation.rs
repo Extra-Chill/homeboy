@@ -570,7 +570,7 @@ fn stalled_continuation_owner_is_fenced_so_recovery_takes_it_over() {
             {
                 *owner_pid = stale_owner.id();
             }
-            record.set_cook_continuation(Some(continuation));
+            record.set_cook_continuation_for_test(Some(continuation));
             let progress = &mut record.metadata["promotion_progress"];
             progress["updated_at"] = serde_json::json!(silent_since);
             progress["phase_started_at"] = serde_json::json!(silent_since);

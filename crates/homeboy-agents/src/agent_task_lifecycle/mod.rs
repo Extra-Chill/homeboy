@@ -111,7 +111,7 @@ pub use lifecycle_ops::*;
 pub use lifecycle_record_ops::cook_attempt_run_id;
 pub use lifecycle_runner_projection::*;
 pub use lifecycle_store::AgentTaskLifecycleStore;
-pub(crate) use lifecycle_store::{snapshot_from_run, AgentTaskRecordPageRecord};
+pub(crate) use lifecycle_store::{snapshot_from_run, AgentTaskRecordPageRecord, SealedWrite};
 pub use lifecycle_transport_proxy::*;
 pub use logs_projection::*;
 pub use private_attachment::*;
