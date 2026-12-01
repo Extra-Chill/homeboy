@@ -181,6 +181,36 @@ fn bare_cleanup_apply_reclaims_clean_pushed_unrecorded_worktrees_and_their_targe
         }
         write_component_registration(home.path(), "repo", &repo);
 
+        // Clean, pushed, and recorded in the task-worktree registry.
+        let recorded = base.join("repo@recorded");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "recorded",
+                recorded.to_str().unwrap(),
+            ],
+        );
+        git(&recorded, &["push", "-u", "origin", "recorded"]);
+        std::fs::write(recorded.join("payload.bin"), vec![3u8; 16 * 1024]).unwrap();
+        git(&recorded, &["add", "payload.bin"]);
+        git(&recorded, &["commit", "-m", "payload"]);
+        git(&recorded, &["push"]);
+        homeboy::core::worktree::import(homeboy::core::worktree::WorktreeImportOptions {
+            component_id: "repo".to_string(),
+            handle: "repo@recorded".to_string(),
+            path: recorded.display().to_string(),
+            branch: "recorded".to_string(),
+            base_ref: "origin/main".to_string(),
+            task_url: None,
+            owner_run_ref: None,
+            cleanup_policy: homeboy::core::worktree::CleanupPolicy::RemoveWhenSafe,
+            created_at: None,
+        })
+        .expect("record the worktree");
+
         let plan = cleanup_inventory_with_deadline(args(false), None)
             .expect("dry-run cleanup")
             .output;
@@ -189,16 +219,30 @@ fn bare_cleanup_apply_reclaims_clean_pushed_unrecorded_worktrees_and_their_targe
             artifacts["estimated_bytes"].as_u64().unwrap_or(0) >= 64 * 1024,
             "repo_artifacts must count the clean worktree's target: {plan:#}"
         );
-        let planned = planned_worktrees(category(&plan, "task_worktrees"));
-        assert_eq!(planned, vec![clean.clone()], "{plan:#}");
+        let planned_category = category(&plan, "task_worktrees");
+        let planned = planned_worktrees(planned_category);
+        assert_eq!(planned, vec![recorded.clone(), clean.clone()], "{plan:#}");
+        let candidate_bytes: Vec<u64> = planned_category["output"]["candidates"]
+            .as_array()
+            .expect("task worktree candidates")
+            .iter()
+            .map(|candidate| candidate["estimated_bytes"].as_u64().unwrap_or(0))
+            .collect();
         assert!(
-            category(&plan, "task_worktrees")["estimated_bytes"]
-                .as_u64()
-                .unwrap_or(0)
-                > 0,
-            "an unrecorded worktree candidate is sized in the plan: {plan:#}"
+            candidate_bytes.iter().all(|bytes| *bytes > 0),
+            "recorded and unrecorded candidates are both sized in the plan: {plan:#}"
+        );
+        assert!(
+            candidate_bytes[0] >= 16 * 1024,
+            "the recorded candidate's size includes its files: {plan:#}"
+        );
+        assert_eq!(
+            planned_category["estimated_bytes"].as_u64(),
+            Some(candidate_bytes.iter().sum::<u64>()),
+            "the category total is the sum of its candidates: {plan:#}"
         );
         assert!(clean.exists(), "a dry run must not remove anything");
+        assert!(recorded.exists(), "a dry run must not remove anything");
 
         let applied = cleanup_inventory_with_deadline(args(true), None)
             .expect("apply cleanup")
@@ -211,7 +255,10 @@ fn bare_cleanup_apply_reclaims_clean_pushed_unrecorded_worktrees_and_their_targe
             "{applied:#}"
         );
         let task_worktrees = category(&applied, "task_worktrees");
-        assert_eq!(planned_worktrees(task_worktrees), vec![clean.clone()]);
+        assert_eq!(
+            planned_worktrees(task_worktrees),
+            vec![recorded.clone(), clean.clone()]
+        );
         assert_eq!(
             task_worktrees["reclaimed_bytes"], task_worktrees["estimated_bytes"],
             "the summary reports what apply freed: {applied:#}"
@@ -219,6 +266,7 @@ fn bare_cleanup_apply_reclaims_clean_pushed_unrecorded_worktrees_and_their_targe
         assert!(task_worktrees["reclaimed_bytes"].as_u64().unwrap_or(0) > 0);
         assert!(task_worktrees["applied_count"].as_u64().unwrap_or(0) >= 1);
         assert!(!clean.exists(), "{applied:#}");
+        assert!(!recorded.exists(), "{applied:#}");
         assert!(unpushed.join("work.txt").exists());
         assert!(dirty.join("notes.txt").exists());
         assert!(
