@@ -196,8 +196,9 @@ pub fn get_committed_files_changed_between(
         path,
         &[
             "diff",
-            "--name-only",
+            "--name-status",
             "-z",
+            "-M",
             "--diff-filter=ACMR",
             "--end-of-options",
             &range,
@@ -212,10 +213,31 @@ pub fn get_committed_files_changed_between(
         )));
     }
 
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .split_terminator('\0')
-        .map(str::to_owned)
-        .collect())
+    Ok(parse_changed_name_status(&output.stdout))
+}
+
+/// Parse `git diff --name-status -z` output into the changed paths in scope.
+///
+/// A pure rename (`R100`) moves a file without touching its content, so it
+/// is not a change to that file and stays out of scope. Renames with edits,
+/// copies, additions, and modifications report their destination path.
+fn parse_changed_name_status(stdout: &[u8]) -> Vec<String> {
+    let output = String::from_utf8_lossy(stdout);
+    let mut fields = output.split_terminator('\0');
+    let mut files = Vec::new();
+    while let Some(status) = fields.next() {
+        let path = if status.starts_with('R') || status.starts_with('C') {
+            fields.next();
+            fields.next()
+        } else {
+            fields.next()
+        };
+        let Some(path) = path else { break };
+        if status != "R100" {
+            files.push(path.to_owned());
+        }
+    }
+    files
 }
 
 /// Ensure a ref's merge base with HEAD is reachable, then return it.
@@ -373,8 +395,15 @@ fn get_working_tree_files_for_changed_since(path: &str) -> Result<Vec<String>> {
     let _ = execute_git(path, &["update-index", "--refresh"]);
     let mut files = std::collections::BTreeSet::new();
     for args in [
-        vec!["diff", "--name-only", "--diff-filter=ACMR"],
-        vec!["diff", "--cached", "--name-only", "--diff-filter=ACMR"],
+        vec!["diff", "--name-status", "-z", "-M", "--diff-filter=ACMR"],
+        vec![
+            "diff",
+            "--cached",
+            "--name-status",
+            "-z",
+            "-M",
+            "--diff-filter=ACMR",
+        ],
         // Match the repository-relative paths emitted by git diff.
         vec!["ls-files", "--others", "--exclude-standard", "--full-name"],
     ] {
@@ -387,7 +416,11 @@ fn get_working_tree_files_for_changed_since(path: &str) -> Result<Vec<String>> {
                 String::from_utf8_lossy(&output.stderr).trim()
             )));
         }
-        files.extend(parse_changed_since_output(&output.stdout));
+        if args[0] == "diff" {
+            files.extend(parse_changed_name_status(&output.stdout));
+        } else {
+            files.extend(parse_changed_since_output(&output.stdout));
+        }
     }
     Ok(files.into_iter().collect())
 }
@@ -739,6 +772,38 @@ mod tests {
         let files = get_files_changed_since(path, "main").expect("changed files");
 
         assert_eq!(files, vec!["tests/NewTest.php", "tests/kept.php"]);
+    }
+
+    #[test]
+    fn get_files_changed_since_excludes_pure_renames() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().to_str().unwrap();
+        init_repo_with_initial_commit(path);
+        let body: String = (0..40).map(|line| format!("line {line}\n")).collect();
+        for name in ["moved.php", "edited.php", "staged.php"] {
+            fs::write(dir.path().join(name), &body).unwrap();
+        }
+        git(path, &["add", "."]);
+        git(path, &["commit", "-qm", "base files"]);
+        git(path, &["checkout", "-qb", "candidate"]);
+        fs::create_dir(dir.path().join("lib")).unwrap();
+
+        git(path, &["mv", "moved.php", "lib/moved.php"]);
+        git(path, &["mv", "edited.php", "lib/edited.php"]);
+        fs::write(
+            dir.path().join("lib/edited.php"),
+            format!("{body}line edited\n"),
+        )
+        .unwrap();
+        fs::write(dir.path().join("lib/new.php"), "<?php\n").unwrap();
+        git(path, &["add", "-A"]);
+        git(path, &["commit", "-qm", "move files"]);
+        // A pure rename that is only staged is out of scope too.
+        git(path, &["mv", "staged.php", "lib/staged.php"]);
+
+        let files = get_files_changed_since(path, "main").expect("changed files");
+
+        assert_eq!(files, vec!["lib/edited.php", "lib/new.php"]);
     }
 
     #[test]
