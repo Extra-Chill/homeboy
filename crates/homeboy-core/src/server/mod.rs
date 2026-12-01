@@ -302,7 +302,17 @@ pub fn validate_runner_env(env: &HashMap<String, String>, field: &str) -> Result
 /// so public names are not false positives.
 pub fn is_likely_secret_env_key(key: &str) -> bool {
     let normalized = key.trim().to_ascii_lowercase().replace('-', "_");
+    // `HOMEBOY_SESSION_*` is the session-context namespace (thread, sender);
+    // `session` there names the chat session, not a credential.
+    let normalized = normalized
+        .strip_prefix("homeboy_session_")
+        .unwrap_or(&normalized)
+        .to_string();
     let segments = normalized.split('_').collect::<Vec<_>>();
+    // A `*_FILE` or `*_PATH` key holds where a secret lives, not the secret.
+    if matches!(segments.last(), Some(&("file" | "path"))) {
+        return false;
+    }
     matches!(
         normalized.as_str(),
         "apikey" | "api_key" | "access_token" | "refresh_token" | "client_secret"
