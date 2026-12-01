@@ -1660,8 +1660,13 @@ fn claim_family_siblings_skip_expire_and_notify() {
         .expect("a held claim is answered, not errored"),
         "the injected store's claim is exactly-once within that store"
     );
-    confirm_cook_terminal_notification_in_store(&seeded, notification_cook_id, "fixture-notifier")
-        .expect("confirm the delivery in the injected store");
+    confirm_cook_terminal_notification_in_store(
+        &seeded,
+        notification_cook_id,
+        "fixture-notifier",
+        "delivered",
+    )
+    .expect("confirm the delivery in the injected store");
     assert!(!claim_cook_terminal_notification_in_store(
         &seeded,
         notification_cook_id,

@@ -243,8 +243,9 @@ fn project_summary(record: &AgentTaskRunRecord) -> CookSummary {
     }
 }
 
-/// `<status>` or `<status>: <reason>` from the Cook's persisted terminal
-/// notification outcome, so a rejected or unconfigured notification is visible
+/// `<status>` or `<status>: <reason>` from the Cook's persisted notification
+/// outcome (its start until a terminal outcome replaces it), so a rejected or
+/// unconfigured notification is visible
 /// on every Cook read instead of only in the transport's dead letters.
 fn notification_line(
     store: &AgentTaskLifecycleStore,

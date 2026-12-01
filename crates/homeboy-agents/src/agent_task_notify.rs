@@ -122,15 +122,31 @@ pub fn cook_terminal_announced(cook_id: &str) -> bool {
         .ok()
         .flatten()
         .is_some_and(|outcome| {
-            matches!(
-                outcome["status"].as_str(),
-                Some("delivered" | "queued" | "suppressed")
-            )
+            outcome["event_id"] == "terminal"
+                && matches!(
+                    outcome["status"].as_str(),
+                    Some("delivered" | "queued" | "suppressed")
+                )
         })
 }
 
-fn terminal_outcome(
+/// What a dispatch did to the exactly-once claim it held: the marker state
+/// that consumes it, or `None` when nothing durable exists and the claim must
+/// be released for a later observer. Only a transport-confirmed delivery is
+/// recorded as `delivered`; a durably queued event is `queued`.
+fn consumed_state(disposition: &NotifyOutboxDisposition) -> Option<&'static str> {
+    match disposition {
+        NotifyOutboxDisposition::Delivered => Some("delivered"),
+        NotifyOutboxDisposition::Queued { .. } => Some("queued"),
+        NotifyOutboxDisposition::Dropped | NotifyOutboxDisposition::Rejected { .. } => None,
+    }
+}
+
+/// The persisted, secret-safe outcome of one Cook lifecycle announcement
+/// (`started` or `terminal`), read back by `agent-task status`.
+fn delivery_outcome(
     cook_id: &str,
+    event_id: &str,
     explicit_route: bool,
     outcome: &NotifyOutcome,
     disposition: &NotifyOutboxDisposition,
@@ -172,7 +188,7 @@ fn terminal_outcome(
     json!({
         "schema": "homeboy/cook-notification-delivery/v1",
         "cook_id": cook_id,
-        "event_id": "terminal",
+        "event_id": event_id,
         "event_kind": outcome.event_kind,
         "transport": transport,
         "route_classification": if explicit_route { "explicit" } else { "default" },
@@ -292,11 +308,11 @@ pub(crate) fn cook_started(
     base: &str,
     max_attempts: u32,
     provider: &str,
-    previously_started: bool,
 ) {
     // Re-entry through an existing recipe reaches this boundary too. Claim by
-    // Cook identity, not attempt or recipe creation: a crash before delivery
-    // may retry, but a delivered (or queued) start must not be announced again.
+    // Cook identity, not attempt or recipe creation: a crash or a rejected
+    // delivery may retry, but a delivered (or queued) start must not be
+    // announced again.
     let Some(route) = notification_route::current().or_else(|| {
         crate::agent_task_lifecycle::durable_notification_route_in_store(lifecycle_store, run_id)
     }) else {
@@ -306,13 +322,6 @@ pub(crate) fn cook_started(
         .claim_cook_started_notification(cook_id)
         .unwrap_or(false)
     {
-        return;
-    }
-    // Cooks admitted before the started marker existed may already have sent
-    // this announcement. A later durable progress phase proves the Cook passed
-    // the start boundary; seed its marker instead of waking its old thread.
-    if previously_started {
-        let _ = lifecycle_store.confirm_cook_started_notification(cook_id);
         return;
     }
     let payload = started_payload(
@@ -335,11 +344,31 @@ pub(crate) fn cook_started(
             "cook-started",
         )),
     );
-    match dispatch.disposition {
-        NotifyOutboxDisposition::Delivered | NotifyOutboxDisposition::Queued { .. } => {
-            let _ = lifecycle_store.confirm_cook_started_notification(cook_id);
+    // Until the Cook has a terminal outcome, the start's outcome is the one
+    // `agent-task status` reports, so a rejected route is visible while the
+    // Cook runs rather than only in the transport's dead letters.
+    let terminal_recorded = lifecycle_store
+        .read_cook_notification_outcome(cook_id)
+        .ok()
+        .flatten()
+        .is_some_and(|outcome| outcome["event_id"] == "terminal");
+    if !terminal_recorded {
+        let _ = lifecycle_store.write_cook_notification_outcome(
+            cook_id,
+            &delivery_outcome(
+                cook_id,
+                "started",
+                true,
+                &dispatch.outcome,
+                &dispatch.disposition,
+            ),
+        );
+    }
+    match consumed_state(&dispatch.disposition) {
+        Some(state) => {
+            let _ = lifecycle_store.confirm_cook_started_notification(cook_id, state);
         }
-        NotifyOutboxDisposition::Dropped | NotifyOutboxDisposition::Rejected { .. } => {
+        None => {
             let _ = lifecycle_store.release_cook_started_notification_claim(cook_id);
         }
     }
@@ -728,6 +757,7 @@ fn cook_terminal_in_store_with(
                 &lifecycle_store,
                 &report.cook_id,
                 COOK_TERMINAL_DELIVERED_BY,
+                "suppressed",
             );
             return;
         }
@@ -748,8 +778,9 @@ fn cook_terminal_in_store_with(
             COOK_TERMINAL_DELIVERED_BY,
         )),
     );
-    let persisted = terminal_outcome(
+    let persisted = delivery_outcome(
         &report.cook_id,
+        "terminal",
         route.is_some(),
         &dispatch.outcome,
         &dispatch.disposition,
@@ -759,7 +790,7 @@ fn cook_terminal_in_store_with(
         &report.cook_id,
         persisted,
     );
-    match dispatch.disposition {
+    match consumed_state(&dispatch.disposition) {
         // Delivered, or durably queued: either way this cook's outcome will
         // reach its destination without another observer producing it. The
         // claim's exactly-once eligibility is consumed, which is precisely
@@ -767,17 +798,18 @@ fn cook_terminal_in_store_with(
         // event alive through a transport outage: the claim lease is five
         // minutes and the retry budget is twenty, so leaving the claim merely
         // *held* would let it expire mid-retry and produce a duplicate.
-        NotifyOutboxDisposition::Delivered | NotifyOutboxDisposition::Queued { .. } => {
+        Some(state) => {
             let _ = crate::agent_task_lifecycle::confirm_cook_terminal_notification_in_store(
                 &lifecycle_store,
                 &report.cook_id,
                 COOK_TERMINAL_DELIVERED_BY,
+                state,
             );
         }
-        // Nothing durable exists — no transport is configured, or the queue
-        // could not be written. Release the claim so a later
-        // terminal observer is eligible to try again.
-        NotifyOutboxDisposition::Dropped | NotifyOutboxDisposition::Rejected { .. } => {
+        // Nothing durable exists — no transport is configured, the transport
+        // rejected the event, or the queue could not be written. Release the
+        // claim so a later terminal observer is eligible to try again.
+        None => {
             let _ = crate::agent_task_lifecycle::release_cook_terminal_notification_claim_in_store(
                 &lifecycle_store,
                 &report.cook_id,
@@ -887,7 +919,11 @@ fn cook_continuation_failed_with(
         return;
     }
     if resolved_tracker(cook_id).is_some() {
-        let _ = lifecycle_store.confirm_cook_continuation_failed_notification(cook_id, run_id);
+        let _ = lifecycle_store.confirm_cook_continuation_failed_notification(
+            cook_id,
+            run_id,
+            "suppressed",
+        );
         return;
     }
     let payload = continuation_failed_payload(cook_id, run_id, diagnostic);
@@ -895,11 +931,12 @@ fn cook_continuation_failed_with(
         .with_title(format!("cook needs attention — {cook_id}"))
         .with_payload(payload);
     let dispatch = notify_outbox::dispatch_with_outbox(&event, None);
-    match dispatch.disposition {
-        NotifyOutboxDisposition::Delivered | NotifyOutboxDisposition::Queued { .. } => {
-            let _ = lifecycle_store.confirm_cook_continuation_failed_notification(cook_id, run_id);
+    match consumed_state(&dispatch.disposition) {
+        Some(state) => {
+            let _ = lifecycle_store
+                .confirm_cook_continuation_failed_notification(cook_id, run_id, state);
         }
-        NotifyOutboxDisposition::Dropped | NotifyOutboxDisposition::Rejected { .. } => {
+        None => {
             let _ = lifecycle_store
                 .release_cook_continuation_failed_notification_claim(cook_id, run_id);
         }
@@ -992,15 +1029,16 @@ pub fn run_reconciled(run_id: &str, state: &str, liveness: &str, reason: Option<
             RUN_RECONCILED_DELIVERED_BY,
         )),
     );
-    match dispatch.disposition {
-        NotifyOutboxDisposition::Delivered | NotifyOutboxDisposition::Queued { .. } => {
+    match consumed_state(&dispatch.disposition) {
+        Some(state) => {
             let _ = crate::agent_task_lifecycle::confirm_cook_terminal_notification_in_store(
                 &lifecycle_store,
                 run_id,
                 RUN_RECONCILED_DELIVERED_BY,
+                state,
             );
         }
-        NotifyOutboxDisposition::Dropped | NotifyOutboxDisposition::Rejected { .. } => {
+        None => {
             let _ = crate::agent_task_lifecycle::release_cook_terminal_notification_claim_in_store(
                 &lifecycle_store,
                 run_id,

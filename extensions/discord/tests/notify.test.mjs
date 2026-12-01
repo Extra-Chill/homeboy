@@ -25,6 +25,7 @@ await testRouteLessBotFailsClosed();
 await testWebhookDelivery();
 await testRateLimitRetry();
 await testMalformedRouteBeforeNetwork();
+await testLinkedInstallRejectsMalformedRoute();
 await testCrossModeRouteBeforeNetwork();
 await testAuthFailureClassification();
 await testTruncation();
@@ -595,6 +596,21 @@ async function withServer(test, responder = (_request, response) => response.wri
   }
 }
 
+// `homeboy extension install <path>` links the extension, so Homeboy runs this
+// script through a symlink. It must still validate and report, not exit 0
+// silently, which Homeboy recorded as a delivery.
+async function testLinkedInstallRejectsMalformedRoute() {
+  const linked = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'discord-linked-')), 'discord');
+  fs.symlinkSync(extensionPath, linked);
+  for (const dryRun of [true, false]) {
+    const run = await notifyRaw({}, { route: '1577038563906818199', dryRun }, [], path.join(linked, 'scripts/notify.mjs'));
+    assert.equal(run.code, 1, run.stderr);
+    const result = JSON.parse(run.stdout);
+    assert.equal(result.status, 'rejected');
+    assert.equal(result.terminal_rejection.reason_code, 'invalid_route');
+  }
+}
+
 function notify(env, overrides = {}) {
   return notifyRaw(env, overrides).then((run) => {
     assert.equal(run.code, 0, run.stderr);
@@ -602,7 +618,7 @@ function notify(env, overrides = {}) {
   });
 }
 
-function notifyRaw(env, overrides = {}, extraArgs = []) {
+function notifyRaw(env, overrides = {}, extraArgs = [], script = helper) {
   const args = ['--run-id', overrides.runId || 'run-123', '--status', overrides.status || 'pass', '--title', 'homeboy run pass', '--body', overrides.body || 'Run completed'];
   if (overrides.transport !== undefined) args.push('--transport', overrides.transport);
   if (overrides.route !== undefined) args.push('--route', overrides.route);
@@ -613,7 +629,7 @@ function notifyRaw(env, overrides = {}, extraArgs = []) {
     for (const name of Object.keys(childEnv)) {
       if (/^(DISCORD_|HOMEBOY_SESSION_|HOMEBOY_NOTIFY_|KIMAKI_|ROADIE_)/.test(name)) delete childEnv[name];
     }
-    const child = spawn(process.execPath, [helper, ...args], { env: { ...childEnv, ...env } });
+    const child = spawn(process.execPath, [script, ...args], { env: { ...childEnv, ...env } });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (chunk) => { stdout += chunk; });

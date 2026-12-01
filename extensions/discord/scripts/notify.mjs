@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { deprecatedBotToken, deprecation, sessionSender, value } from './session.mjs';
 
 const DISCORD_CONTENT_LIMIT = 2000;
@@ -426,4 +428,7 @@ function sleep(milliseconds) {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
-if (process.argv[1] && new URL(import.meta.url).pathname === process.argv[1]) await main();
+// Run only when executed, not when imported. Compare resolved paths: a linked
+// extension install runs this file through a symlink, and a skipped `main()`
+// exits 0 with no result, which Homeboy cannot tell from a delivery.
+if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) await main();
