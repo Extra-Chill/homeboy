@@ -272,10 +272,7 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
         summary = Some(super::cook_summary::of_record(outcome));
         value["terminal_outcome"] = json!(outcome.terminal_outcome());
         value["recoverable"] = json!(recoverable);
-        if record
-            .metadata
-            .get("unmaterialized_cook_admission")
-            .is_some()
+        if agent_task_lifecycle::is_unmaterialized_cook_admission(&record)
             && matches!(value["state"].as_str(), Some("running" | "queued"))
         {
             if let Ok(status) = homeboy::core::daemon::read_status() {

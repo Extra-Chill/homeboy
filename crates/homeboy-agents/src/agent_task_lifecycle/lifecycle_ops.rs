@@ -291,22 +291,24 @@ pub fn prepare_unmaterialized_cook_admission(
     requested_state: &str,
     reason: &str,
 ) -> Result<AgentTaskRunRecord> {
-    validate_unmaterialized_admission_input(&binding, requested_state)?;
+    let requested_state = validate_unmaterialized_admission_input(&binding, requested_state)?;
     let store = AgentTaskLifecycleStore::from_environment()?;
     let cook_id = sanitize_run_id(cook_id);
     store.with_store_lock(|| {
-        if let Some(existing) =
-            require_unmaterialized_cook_id(&store, &cook_id, |a| a["binding"] == binding)?
-        {
+        if let Some(existing) = require_unmaterialized_cook_id(&store, &cook_id, |a| {
+            a.is_some_and(|a| a.binding == binding)
+        })? {
             return Ok(existing);
         }
         submit_unmaterialized_cook_root(
             &store,
             &cook_id,
-            binding,
-            "preparing_inputs",
-            requested_state,
-            reason,
+            unmaterialized_admission(
+                binding,
+                UnmaterializedAdmissionState::PreparingInputs,
+                requested_state,
+                reason,
+            ),
             serde_json::Map::new(),
             None,
         )
@@ -319,7 +321,7 @@ pub fn prepare_unmaterialized_cook_admission(
 fn require_unmaterialized_cook_id(
     store: &AgentTaskLifecycleStore,
     cook_id: &str,
-    admission_matches: impl Fn(&Value) -> bool,
+    admission_matches: impl Fn(Option<&UnmaterializedAdmission>) -> bool,
 ) -> Result<Option<AgentTaskRunRecord>> {
     let invalid = |problem: &str| {
         Err(Error::validation_invalid_argument(
@@ -338,7 +340,7 @@ fn require_unmaterialized_cook_id(
     if record.detached_handoff().is_none() {
         return invalid("detached Cook id collides with an existing non-handoff run");
     }
-    if !admission_matches(&record.metadata["unmaterialized_cook_admission"]) {
+    if !admission_matches(record.unmaterialized_admission()) {
         return Err(unmaterialized_binding_conflict(cook_id));
     }
     Ok(Some(record))
@@ -355,23 +357,17 @@ fn unmaterialized_binding_conflict(cook_id: &str) -> Error {
 
 /// Submit a fresh detached handoff root that carries its unmaterialized
 /// admission binding in the first durable write.
-#[allow(clippy::too_many_arguments)]
 fn submit_unmaterialized_cook_root(
     store: &AgentTaskLifecycleStore,
     cook_id: &str,
-    binding: Value,
-    state: &str,
-    requested_state: &str,
-    reason: &str,
-    mut metadata: serde_json::Map<String, Value>,
+    admission: UnmaterializedAdmission,
+    metadata: serde_json::Map<String, Value>,
     caller_workspace: Option<Value>,
 ) -> Result<AgentTaskRunRecord> {
     let mut plan = AgentTaskPlan::new(format!("detached-cook-handoff-{cook_id}"), Vec::new());
     plan.metadata["caller_workspace"] = caller_workspace.unwrap_or(Value::Null);
-    metadata.insert(
-        "unmaterialized_cook_admission".to_string(),
-        unmaterialized_admission_value(cook_id, binding, state, requested_state, reason),
-    );
+    let mut handoff = DetachedHandoff::new(DetachedAdmission::Unmaterialized);
+    handoff.unmaterialized = Some(admission);
     submit_plan_with_runtime_admission_in_store_optional(
         store,
         &plan,
@@ -380,22 +376,22 @@ fn submit_unmaterialized_cook_root(
         Some(metadata),
         None,
         Some(|_: &str| Ok(homeboy_core::controller_runtime::current())),
-        Some(DetachedHandoff::new(DetachedAdmission::Unmaterialized)),
+        Some(handoff),
     )
 }
 
-fn validate_unmaterialized_admission_input(binding: &Value, state: &str) -> Result<()> {
-    if !matches!(
-        state,
-        "queued" | "blocked_runner_unavailable" | "blocked_runner_stale"
-    ) {
+fn validate_unmaterialized_admission_input(
+    binding: &Value,
+    state: &str,
+) -> Result<UnmaterializedAdmissionState> {
+    let Some(state) = UnmaterializedAdmissionState::parse_requested(state) else {
         return Err(Error::validation_invalid_argument(
             "cook_admission.state",
             "unmaterialized Cook admission requires a typed queued or runner-blocked state",
             Some(state.to_string()),
             None,
         ));
-    }
+    };
     if !binding.is_object() {
         return Err(Error::validation_invalid_argument(
             "cook_admission.binding",
@@ -404,38 +400,27 @@ fn validate_unmaterialized_admission_input(binding: &Value, state: &str) -> Resu
             None,
         ));
     }
-    Ok(())
+    Ok(state)
 }
 
-fn unmaterialized_admission_value(
-    cook_id: &str,
+fn unmaterialized_admission(
     binding: Value,
-    state: &str,
-    requested_state: &str,
+    state: UnmaterializedAdmissionState,
+    requested_state: UnmaterializedAdmissionState,
     reason: &str,
-) -> Value {
-    json!({
-        "schema": "homeboy/unmaterialized-cook-admission/v1",
-        "state": state,
-        "requested_state": requested_state,
-        "reason": homeboy_core::redaction::redact_string(reason),
-        "binding": binding,
-        "commands": {
-            "status": format!("homeboy agent-task status {cook_id}"),
-            "watch": format!("homeboy agent-task status {cook_id} --watch"),
-            "cancel": format!("homeboy agent-task cancel {cook_id}"),
-            "resume": format!("homeboy agent-task recover {cook_id}"),
-        },
-    })
+) -> UnmaterializedAdmission {
+    UnmaterializedAdmission {
+        state,
+        requested_state,
+        reason: homeboy_core::redaction::redact_string(reason),
+        binding,
+    }
 }
 
 /// An unmaterialized admission has no executable task plan. It can progress
 /// only through its fenced admission reconciler.
 pub fn is_unmaterialized_cook_admission(record: &AgentTaskRunRecord) -> bool {
-    record
-        .metadata
-        .get("unmaterialized_cook_admission")
-        .is_some_and(Value::is_object)
+    record.unmaterialized_admission().is_some()
 }
 
 pub fn record_unmaterialized_cook_admission_in_store(
@@ -483,7 +468,7 @@ fn record_unmaterialized_cook_admission_locked(
     reason: &str,
     metadata: serde_json::Map<String, Value>,
 ) -> Result<AgentTaskRunRecord> {
-    validate_unmaterialized_admission_input(&binding, state)?;
+    let state = validate_unmaterialized_admission_input(&binding, state)?;
 
     let cook_id = sanitize_run_id(cook_id);
     if lifecycle_store.read_record(&cook_id).is_err() {
@@ -491,23 +476,19 @@ fn record_unmaterialized_cook_admission_locked(
         let record = submit_unmaterialized_cook_root(
             lifecycle_store,
             &cook_id,
-            binding,
-            state,
-            state,
-            reason,
+            unmaterialized_admission(binding, state, state, reason),
             metadata,
             Some(caller_workspace),
         )?;
         return record_cook_progress_in_store(
             lifecycle_store,
             &record.run_id,
-            state,
+            state.as_str(),
             0,
             Some(reason),
         );
     }
     let _ = record_detached_cook_handoff_parent_in_store(lifecycle_store, &cook_id)?;
-    let state = state.to_string();
     let reason = homeboy_core::redaction::redact_string(reason);
     let binding_for_write = binding.clone();
     let record = mutate_with_execution_intent(
@@ -518,8 +499,7 @@ fn record_unmaterialized_cook_admission_locked(
             if record.state().is_terminal() {
                 return Ok(false);
             }
-            let existing = &record.metadata["unmaterialized_cook_admission"];
-            if existing.is_object() {
+            if is_unmaterialized_cook_admission(record) {
                 // The first immutable admission owns retry/lease state. An
                 // idempotent duplicate must not erase active execution ownership.
                 return Ok(false);
@@ -529,13 +509,6 @@ fn record_unmaterialized_cook_admission_locked(
                     record.metadata["caller_workspace"] = workspace.clone();
                 }
             }
-            record.metadata["unmaterialized_cook_admission"] = unmaterialized_admission_value(
-                &cook_id,
-                binding_for_write.clone(),
-                &state,
-                &state,
-                &reason,
-            );
             // Unlike the short pre-spawn lease, this admission is daemon-owned and
             // remains live until cancellation, exhaustion, or materialization.
             let mut handoff = record
@@ -543,6 +516,12 @@ fn record_unmaterialized_cook_admission_locked(
                 .expect("admitted detached parent")
                 .clone();
             handoff.admission = DetachedAdmission::Unmaterialized;
+            handoff.unmaterialized = Some(unmaterialized_admission(
+                binding_for_write.clone(),
+                state,
+                state,
+                &reason,
+            ));
             handoff.deadline = None;
             record.set_detached_handoff(Some(handoff));
             Ok(true)
@@ -550,12 +529,21 @@ fn record_unmaterialized_cook_admission_locked(
     )?;
     let Some(record) = record else {
         let existing = lifecycle_store.read_record(&cook_id)?;
-        if existing.metadata["unmaterialized_cook_admission"]["binding"] != binding {
+        if existing
+            .unmaterialized_admission()
+            .is_none_or(|admission| admission.binding != binding)
+        {
             return Err(unmaterialized_binding_conflict(&cook_id));
         }
         return Ok(existing);
     };
-    record_cook_progress_in_store(lifecycle_store, &record.run_id, &state, 0, Some(&reason))
+    record_cook_progress_in_store(
+        lifecycle_store,
+        &record.run_id,
+        state.as_str(),
+        0,
+        Some(&reason),
+    )
 }
 
 /// Validate immutable Cook admission ownership before the CLI snapshots any
@@ -569,7 +557,7 @@ pub fn precheck_unmaterialized_cook_admission(
     let cook_id = sanitize_run_id(cook_id);
     store.with_store_lock(|| {
         let record = require_unmaterialized_cook_id(&store, &cook_id, |a| {
-            !a.is_object() || a["binding"]["request_ref"].as_str() == Some(request_ref)
+            a.is_none_or(|a| a.binding["request_ref"].as_str() == Some(request_ref))
         })?;
         Ok(record.filter(is_unmaterialized_cook_admission))
     })
@@ -585,11 +573,13 @@ pub fn recover_unmaterialized_cook_input_publication_in_store(
     let cook_id = sanitize_run_id(cook_id);
     store.with_store_lock(|| {
         let current = store.read_record(&cook_id)?;
-        let admission = &current.metadata["unmaterialized_cook_admission"];
-        if admission["state"] != "preparing_inputs" {
+        let Some(admission) = current
+            .unmaterialized_admission()
+            .filter(|admission| admission.state == UnmaterializedAdmissionState::PreparingInputs)
+        else {
             return Ok(current);
-        }
-        let publication = &admission["binding"]["input_publication"];
+        };
+        let publication = &admission.binding["input_publication"];
         let staging = publication["staging_root"].as_str().ok_or_else(|| {
             Error::validation_invalid_argument(
                 "cook_admission.input_publication",
@@ -654,7 +644,7 @@ pub fn recover_unmaterialized_cook_input_publication_in_store(
         }
         // Verify the immutable manifest and every input before discarding the
         // only remaining staged copy, including redelivery after rename.
-        crate::agent_task_service::prepare_admission_arguments(&admission["binding"], &cook_id)?;
+        crate::agent_task_service::prepare_admission_arguments(&admission.binding, &cook_id)?;
         for directory in [
             Some(published.as_path()),
             published.parent(),
@@ -675,27 +665,22 @@ pub fn recover_unmaterialized_cook_input_publication_in_store(
             })?;
         }
         let updated =
-            store.mutate_record_locked_without_terminal_projection(&cook_id, |record| {
-                let admission = &mut record.metadata["unmaterialized_cook_admission"];
-                if admission["state"] != "preparing_inputs" {
-                    return false;
-                }
-                let requested = admission["requested_state"]
-                    .as_str()
-                    .filter(|state| {
-                        matches!(
-                            *state,
-                            "queued" | "blocked_runner_unavailable" | "blocked_runner_stale"
-                        )
-                    })
-                    .unwrap_or("blocked_runner_unavailable")
-                    .to_string();
-                admission["state"] = json!(requested);
-                admission["binding"]["input_publication"]["state"] = json!("published");
-                admission["binding"]["input_publication"]["published_at"] =
+            store.transition_when_locked_without_terminal_projection(&cook_id, |stored| {
+                let mut prepared = stored.clone();
+                let admission = prepared
+                    .unmaterialized_admission_mut()
+                    .filter(|admission| {
+                        admission.state == UnmaterializedAdmissionState::PreparingInputs
+                    })?;
+                admission.state = admission.requested_state;
+                admission.binding["input_publication"]["state"] = json!("published");
+                admission.binding["input_publication"]["published_at"] =
                     json!(chrono::Utc::now().to_rfc3339());
-                record.updated_at = Some(now_timestamp());
-                true
+                prepared.updated_at = Some(now_timestamp());
+                Some(AgentTaskTransition::Advance {
+                    kind: AgentTaskAdvance::DetachedHandoff,
+                    prepared: Box::new(prepared),
+                })
             })?;
         Ok(updated.unwrap_or(current))
     })
@@ -737,15 +722,19 @@ pub fn rearm_unmaterialized_cook_admission(cook_id: &str) -> Result<AgentTaskRun
             return Ok(updated.unwrap_or(current));
         }
     }
-    let updated = mutate_with_execution_intent(&store, &cook_id, None, |record| {
-        let queued = record.state() == RunExecutionState::Queued;
-        let admission = &mut record.metadata["unmaterialized_cook_admission"];
-        if !queued || !admission.is_object() {
-            return Ok(false);
-        }
-        admission["reason"] = json!("explicit scoped resume requested");
-        Ok(true)
-    })?;
+    let updated = mutate_with_execution_intent(
+        &store,
+        &cook_id,
+        Some(AgentTaskAdvance::DetachedHandoff),
+        |record| {
+            let queued = record.state() == RunExecutionState::Queued;
+            let Some(admission) = record.unmaterialized_admission_mut().filter(|_| queued) else {
+                return Ok(false);
+            };
+            admission.reason = "explicit scoped resume requested".to_string();
+            Ok(true)
+        },
+    )?;
     Ok(updated.unwrap_or(current))
 }
 
@@ -780,7 +769,7 @@ pub fn update_unmaterialized_cook_placement_in_store(
             })?;
     store.with_store_lock(|| {
         let mut intent_error = None;
-        let updated = store.mutate_record_locked_without_terminal_projection(&cook_id, |record| {
+        let mut authorize_local = |record: &mut AgentTaskRunRecord| {
             let execution_started = record.metadata["provider_executions"]
                 .as_array()
                 .is_some_and(|executions| !executions.is_empty())
@@ -788,18 +777,17 @@ pub fn update_unmaterialized_cook_placement_in_store(
                     .is_some_and(|run_id| store.read_record(run_id).is_ok());
             let already_local = record.metadata["placement_update"]["placement"] == "local";
             let queued = record.state() == RunExecutionState::Queued;
-            let admission = &mut record.metadata["unmaterialized_cook_admission"];
-            if !queued
-                || !admission.is_object()
-                || execution_started
-            {
+            let Some(admission) = record
+                .unmaterialized_admission_mut()
+                .filter(|_| queued && !execution_started)
+            else {
                 return false;
-            }
-            if admission["binding"]["placement"]["requested"] == "local"
+            };
+            if admission.binding["placement"]["requested"] == "local"
                 && already_local {
                 return false;
             }
-            let Some(argv) = admission["binding"]["admission_inputs"]["argv"].as_array_mut() else {
+            let Some(argv) = admission.binding["admission_inputs"]["argv"].as_array_mut() else {
                 return false;
             };
             // Explicit local placement replaces a runner pin as well as the
@@ -840,11 +828,11 @@ pub fn update_unmaterialized_cook_placement_in_store(
             if !found {
                 argv.insert(1, json!("--placement=local"));
             }
-            admission["binding"]["placement"]["requested"] = json!("local");
-            admission["binding"]["placement"]["runner_ref"] = Value::Null;
-            admission["binding"]["placement"]["local_fallback"] = json!(true);
-            admission["state"] = json!("queued");
-            admission["reason"] = json!("explicit local placement authorized");
+            admission.binding["placement"]["requested"] = json!("local");
+            admission.binding["placement"]["runner_ref"] = Value::Null;
+            admission.binding["placement"]["local_fallback"] = json!(true);
+            admission.state = UnmaterializedAdmissionState::Queued;
+            admission.reason = "explicit local placement authorized".to_string();
             record.metadata["placement_update"] = json!({
                 "schema": "homeboy/unmaterialized-cook-placement-update/v1",
                 "placement": "local",
@@ -858,6 +846,13 @@ pub fn update_unmaterialized_cook_placement_in_store(
             }
             record.updated_at = Some(now_timestamp());
             true
+        };
+        let updated = store.transition_when_locked_without_terminal_projection(&cook_id, |stored| {
+            let mut prepared = stored.clone();
+            authorize_local(&mut prepared).then(|| AgentTaskTransition::Advance {
+                kind: AgentTaskAdvance::DetachedHandoff,
+                prepared: Box::new(prepared),
+            })
         })?;
         if let Some(error) = intent_error { return Err(error); }
         if let Some(updated) = updated {
@@ -1218,16 +1213,9 @@ pub(crate) fn apply_cook_handoff_event(
                     {
                         handoff.materializing_attempt_run_id = Some(attempt_run_id.to_owned());
                         release_launcher_ownership(&mut prepared);
-                        if let Some(admission) = prepared
-                            .metadata
-                            .get_mut("unmaterialized_cook_admission")
-                            .and_then(Value::as_object_mut)
-                        {
-                            admission.insert("state".to_string(), json!("materializing"));
-                            admission.insert(
-                                "reason".to_string(),
-                                json!(format!("materializing attempt {attempt_run_id}")),
-                            );
+                        if let Some(admission) = handoff.unmaterialized.as_mut() {
+                            admission.state = UnmaterializedAdmissionState::Materializing;
+                            admission.reason = format!("materializing attempt {attempt_run_id}");
                         }
                     }
                     _ => {}
@@ -1385,18 +1373,10 @@ pub fn detached_cook_admission_is_live(
         DetachedAdmission::Supervising | DetachedAdmission::StepAdmitted => true,
         DetachedAdmission::Unmaterialized => {
             record.state() == RunExecutionState::Queued
-                && record.metadata["unmaterialized_cook_admission"]["state"]
-                    .as_str()
-                    .is_some_and(|state| {
-                        matches!(
-                            state,
-                            "preparing_inputs"
-                                | "queued"
-                                | "blocked_runner_unavailable"
-                                | "blocked_runner_stale"
-                                | "replaying"
-                        )
-                    })
+                && handoff
+                    .unmaterialized
+                    .as_ref()
+                    .is_some_and(|admission| admission.state.is_waiting())
         }
         DetachedAdmission::ChildAttached => {
             detached_process_is_live(handoff.child.as_ref(), handoff, now)
@@ -1427,14 +1407,10 @@ pub fn has_expired_detached_cook_admission(
 /// behalf, so the admission goes back to the daemon's queue instead of
 /// expiring as an ownerless detached handoff.
 pub fn has_orphaned_unmaterialized_cook_admission(record: &AgentTaskRunRecord) -> bool {
-    matches!(
-        record.detached_admission(),
-        Some(DetachedAdmission::Unmaterialized)
-    ) && record
-        .detached_handoff()
-        .is_some_and(|handoff| handoff.materializing_attempt_run_id.is_none())
-        && is_unmaterialized_cook_admission(record)
-        && record.state() == RunExecutionState::Running
+    record.detached_handoff().is_some_and(|handoff| {
+        handoff.admission == DetachedAdmission::Unmaterialized
+            && handoff.materializing_attempt_run_id.is_none()
+    }) && record.state() == RunExecutionState::Running
         && record.metadata["execution_scheduling"]["current_intent_id"].is_string()
         && !record.has_live_execution_step_owner()
         && !record.owner_process_is_running()
@@ -1468,14 +1444,9 @@ pub fn requeue_orphaned_unmaterialized_cook_admission_in_store(
         reset_for_requeue(&mut prepared);
         let reason =
             "execution step exited before the Cook materialized; requeued for daemon admission";
-        prepared.metadata["unmaterialized_cook_admission"]["state"] = json!("queued");
-        prepared.metadata["unmaterialized_cook_admission"]["reason"] = json!(reason);
-        prepared.metadata["unmaterialized_cook_admission"]["owner_requeue"] = json!({
-            "reason": reason,
-            "previous_intent_id": stored.metadata["execution_scheduling"]["current_intent_id"],
-            "previous_owner_pid": stored.owner_pid(),
-            "requeued_at": now_timestamp(),
-        });
+        let admission = prepared.unmaterialized_admission_mut()?;
+        admission.state = UnmaterializedAdmissionState::Queued;
+        admission.reason = reason.to_string();
         prepared.updated_at = Some(now_timestamp());
         let not_before = Some((chrono::Utc::now() + chrono::Duration::seconds(2)).to_rfc3339());
         if let Err(error) = crate::agent_task_service::prepare_execution_intent(
@@ -5493,9 +5464,8 @@ pub fn unmaterialized_cook_retry_error(source: &AgentTaskRunRecord) -> Error {
 /// The recorded admission inputs of an unmaterialized Cook, when present.
 pub fn unmaterialized_cook_admission_inputs(source: &AgentTaskRunRecord) -> Option<&Value> {
     source
-        .metadata
-        .pointer("/unmaterialized_cook_admission/binding/admission_inputs")
-        .filter(|inputs| inputs.is_object())
+        .unmaterialized_admission()
+        .and_then(UnmaterializedAdmission::inputs)
 }
 
 /// Admit a fresh Cook from the recorded admission inputs of an unmaterialized
@@ -5528,12 +5498,13 @@ pub fn relaunch_unmaterialized_cook_in_store(
                 None,
             )
         };
-        if !is_unmaterialized_cook_admission(&source)
-            || unmaterialized_cook_admission_inputs(&source).is_none()
-        {
+        let Some(binding) = source
+            .unmaterialized_admission()
+            .filter(|admission| admission.inputs().is_some())
+            .map(|admission| &admission.binding)
+        else {
             return Err(refuse("the Cook has no recorded admission inputs".into()));
-        }
-        let binding = &source.metadata["unmaterialized_cook_admission"]["binding"];
+        };
         crate::agent_task_service::prepare_admission_arguments(binding, &source.run_id)
             .map_err(|error| refuse(error.message))?;
         let relaunch_id = format!("agent-task-{}", uuid::Uuid::new_v4());
@@ -5603,9 +5574,7 @@ pub fn unmaterialized_cook_relaunch_guidance(source: &AgentTaskRunRecord) -> Str
 /// token resolved to a value `cook` accepts: the stored prompt file as
 /// `@<path>`, and other recorded values inline.
 fn unmaterialized_cook_relaunch_command(source: &AgentTaskRunRecord) -> Option<String> {
-    let inputs = source
-        .metadata
-        .pointer("/unmaterialized_cook_admission/binding/admission_inputs")?;
+    let inputs = unmaterialized_cook_admission_inputs(source)?;
     let tokens = inputs["input_refs"]
         .as_array()
         .into_iter()

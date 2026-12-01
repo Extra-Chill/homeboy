@@ -100,3 +100,140 @@ fn detached_handoff_authority_table() {
         assert_eq!(restored.detached_handoff(), handoff);
     }
 }
+
+/// The typed unmaterialized admission alone decides liveness, orphan requeue
+/// and reclaim; the run metadata carries no copy of it.
+#[test]
+fn unmaterialized_admission_authority_table() {
+    use UnmaterializedAdmissionState::{
+        BlockedRunnerStale, BlockedRunnerUnavailable, Materializing, PreparingInputs,
+        Queued as AdmissionQueued,
+    };
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    let now = chrono::Utc::now();
+    let failed = DetachedAdmission::Failed {
+        reason: "exited".into(),
+        boundary: DetachedFailureBoundary::Launch,
+    };
+    let unmaterialized = DetachedAdmission::Unmaterialized;
+    let rows = [
+        // Run state, phase, sub-state, reserved attempt, live, orphaned, reclaimable.
+        (
+            Queued,
+            &unmaterialized,
+            PreparingInputs,
+            None,
+            true,
+            false,
+            false,
+        ),
+        (
+            Queued,
+            &unmaterialized,
+            AdmissionQueued,
+            None,
+            true,
+            false,
+            false,
+        ),
+        (
+            Queued,
+            &unmaterialized,
+            BlockedRunnerUnavailable,
+            None,
+            true,
+            false,
+            false,
+        ),
+        (
+            Queued,
+            &unmaterialized,
+            BlockedRunnerStale,
+            None,
+            true,
+            false,
+            false,
+        ),
+        (
+            Queued,
+            &unmaterialized,
+            Materializing,
+            None,
+            false,
+            false,
+            false,
+        ),
+        (
+            Queued,
+            &unmaterialized,
+            Materializing,
+            Some("a1"),
+            true,
+            false,
+            false,
+        ),
+        (
+            Running,
+            &unmaterialized,
+            AdmissionQueued,
+            None,
+            false,
+            true,
+            false,
+        ),
+        (
+            Running,
+            &unmaterialized,
+            Materializing,
+            Some("a1"),
+            true,
+            false,
+            false,
+        ),
+        (Failed, &failed, AdmissionQueued, None, false, false, false),
+    ];
+    for (state, phase, sub_state, reserved, live, orphaned, reclaimable) in rows {
+        let mut record = AgentTaskRunRecord::new_queued("cook", "plan", "/plan", now.to_rfc3339());
+        record.set_state_for_test(state);
+        record.set_unmaterialized_admission_for_test(sub_state, "waiting", json!({}));
+        let handoff = record.detached_handoff_for_test();
+        handoff.admission = phase.clone();
+        handoff.materializing_attempt_run_id = reserved.map(str::to_string);
+        record.metadata["execution_scheduling"] = json!({ "current_intent_id": "intent-1" });
+        let label = format!("{state:?} {phase:?} {sub_state:?} {reserved:?}");
+
+        let wire = serde_json::to_value(&record).unwrap();
+        assert_eq!(
+            wire["detached_handoff"]["unmaterialized"]["state"],
+            sub_state.as_str(),
+            "{label}"
+        );
+        assert!(wire["metadata"]
+            .get("unmaterialized_cook_admission")
+            .is_none());
+        let restored: AgentTaskRunRecord = serde_json::from_value(wire).unwrap();
+        assert_eq!(
+            restored
+                .unmaterialized_admission()
+                .map(|admission| admission.state),
+            Some(sub_state),
+            "{label}"
+        );
+        assert_eq!(
+            detached_cook_admission_is_live(&restored, now),
+            live,
+            "{label}"
+        );
+        assert_eq!(
+            has_orphaned_unmaterialized_cook_admission(&restored),
+            orphaned,
+            "{label}"
+        );
+        assert_eq!(
+            cook_handoff_event_admits(&store, "cook", &restored, Claim("l1")),
+            reclaimable,
+            "{label}"
+        );
+    }
+}

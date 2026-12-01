@@ -338,7 +338,6 @@ decisional timeout_recovery
 decisional transport_admission_reset
 decisional transport_follow_up_failure
 decisional transport_recovery
-decisional unmaterialized_cook_admission
 decisional verified_cook_baseline
 decisional workspace
 decisional workspace_root

@@ -257,10 +257,10 @@ pub(crate) fn prepare_execution_intent(
         .ok_or_else(|| invalid("execution scheduling epoch exhausted"))?;
     let id = intent_id(&record.run_id, epoch, 0);
     let previous = current_execution_intent(store, record)?;
-    let admission = &record.metadata["unmaterialized_cook_admission"];
-    let mode = if admission.is_object() {
+    let admission = record.unmaterialized_admission().cloned();
+    let mode = if let Some(admission) = &admission {
         ExecutionStepMode::Admission {
-            admission_request: admission["binding"].clone(),
+            admission_request: admission.binding.clone(),
         }
     } else {
         ExecutionStepMode::QueuedRun {
@@ -282,7 +282,9 @@ pub(crate) fn prepare_execution_intent(
         }
     };
     let retry_placement = &record.metadata["cook_retry_placement"];
-    let local = admission["binding"]["placement"]["requested"] == "local"
+    let local = admission
+        .as_ref()
+        .is_some_and(|admission| admission.binding["placement"]["requested"] == "local")
         || retry_placement["kind"] == "local";
     let retry_runner = retry_placement["runner_id"]
         .as_str()
@@ -294,15 +296,16 @@ pub(crate) fn prepare_execution_intent(
     } else if local {
         None
     } else {
-        admission["binding"]["placement"]["runner_ref"]
-            .as_str()
+        admission
+            .as_ref()
+            .and_then(crate::agent_task_lifecycle::UnmaterializedAdmission::runner_ref)
             .or_else(|| {
                 record.metadata["execution_placement_decision"]["runner"]["runner_id"].as_str()
             })
             .filter(|runner| *runner != "local")
             .map(str::to_string)
     };
-    let runner = if runner.is_none() && admission.is_object() && !local {
+    let runner = if runner.is_none() && admission.is_some() && !local {
         RUNNER_WAIT_TARGET
             .get()
             .map(|target| target())
@@ -312,7 +315,7 @@ pub(crate) fn prepare_execution_intent(
         runner
     };
     let not_before = not_before.or_else(|| {
-        (admission.is_object() && !local && runner.is_none())
+        (admission.is_some() && !local && runner.is_none())
             .then(|| (chrono::Utc::now() + chrono::Duration::seconds(15)).to_rfc3339())
     });
     let (program, cwd, mut env) = if let Some(previous) = &previous {

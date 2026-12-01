@@ -587,8 +587,8 @@ mod tests {
             // The relaunch admits the same request: its admission inputs equal
             // the source's except for the run identity.
             let without_run_id = |record: &agent_task_lifecycle::AgentTaskRunRecord, id: &str| {
-                let mut inputs = record.metadata["unmaterialized_cook_admission"]["binding"]
-                    ["admission_inputs"]
+                let mut inputs = serde_json::to_value(record.unmaterialized_admission()).unwrap()
+                    ["binding"]["admission_inputs"]
                     .clone();
                 inputs["cook_id"] = serde_json::Value::Null;
                 for argument in inputs["argv"].as_array_mut().unwrap() {

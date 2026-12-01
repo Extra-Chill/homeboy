@@ -36,11 +36,11 @@ macro_rules! active_task_scope_branch {
     SELECT id,
            COALESCE(
                json_extract(metadata_json, '$.agent_task_run.metadata.caller_workspace.repository'),
-               json_extract(metadata_json, '$.agent_task_run.metadata.unmaterialized_cook_admission.binding.caller_workspace.repository')
+               json_extract(metadata_json, '$.agent_task_run.detached_handoff.unmaterialized.binding.caller_workspace.repository')
            ),
            COALESCE(
                json_extract(metadata_json, '$.agent_task_run.metadata.caller_workspace.working_directory'),
-               json_extract(metadata_json, '$.agent_task_run.metadata.unmaterialized_cook_admission.binding.caller_workspace.working_directory')
+               json_extract(metadata_json, '$.agent_task_run.detached_handoff.unmaterialized.binding.caller_workspace.working_directory')
            )
     FROM runs INDEXED BY idx_agent_task_active_scope
     WHERE kind = 'agent-task'
@@ -51,18 +51,21 @@ macro_rules! active_task_scope_branch {
 }
 
 const ACTIVE_TASK_SCOPE_QUERY: &str = concat!(
-    active_task_scope_branch!("json_type(metadata_json, '$.agent_task_run.metadata.caller_workspace') IS NOT NULL"),
+    active_task_scope_branch!(
+        "json_type(metadata_json, '$.agent_task_run.metadata.caller_workspace') IS NOT NULL"
+    ),
     " UNION ALL ",
-    active_task_scope_branch!("json_type(metadata_json, '$.agent_task_run.metadata.unmaterialized_cook_admission') = 'object'
-        AND json_type(metadata_json, '$.agent_task_run.metadata.caller_workspace') IS NULL"),
-    " UNION ALL ",
-    active_task_scope_branch!("json_type(metadata_json, '$.agent_task_run.metadata.cook_id') = 'text'
-        AND json_type(metadata_json, '$.agent_task_run.metadata.caller_workspace') IS NULL
-        AND json_type(metadata_json, '$.agent_task_run.metadata.unmaterialized_cook_admission') IS NOT 'object'"),
+    active_task_scope_branch!(
+        "json_type(metadata_json, '$.agent_task_run.metadata.cook_id') = 'text'
+        AND json_type(metadata_json, '$.agent_task_run.metadata.caller_workspace') IS NULL"
+    ),
     " LIMIT 33",
 );
 
 /// Whether any live agent-task record holds an unmaterialized Cook admission.
+///
+/// A detached root always publishes a caller workspace slot, so that term
+/// selects the active-scope partial index in both existing and fresh stores.
 ///
 /// `INDEXED BY` is load-bearing. Without statistics the planner prefers the
 /// `kind = 'agent-task'` equality search, which decodes the metadata of every
@@ -74,7 +77,8 @@ const PENDING_UNMATERIALIZED_COOK_ADMISSION_QUERY: &str = r#"
         SELECT 1 FROM runs INDEXED BY idx_agent_task_active_scope
         WHERE kind = 'agent-task'
           AND json_extract(metadata_json, '$.agent_task_run.state') IN ('queued', 'running')
-          AND json_type(metadata_json, '$.agent_task_run.metadata.unmaterialized_cook_admission') = 'object'
+          AND json_type(metadata_json, '$.agent_task_run.metadata.caller_workspace') IS NOT NULL
+          AND json_type(metadata_json, '$.agent_task_run.detached_handoff.unmaterialized') = 'object'
     )
 "#;
 
@@ -2781,7 +2785,7 @@ mod tests {
                 "succeeded",
                 Some("old"),
             );
-            run.metadata_json["agent_task_run"]["metadata"]["unmaterialized_cook_admission"] =
+            run.metadata_json["agent_task_run"]["detached_handoff"]["unmaterialized"] =
                 serde_json::json!({ "binding": {} });
             store.upsert_imported_run(&run).unwrap();
         }
@@ -2935,7 +2939,7 @@ mod tests {
             // Terminal admissions are history, not pending work (#17673).
             assert!(!store.has_pending_unmaterialized_cook_admission().unwrap());
             let mut live = scoped_run("task-live", "caller", "running", Some("repo"));
-            live.metadata_json["agent_task_run"]["metadata"]["unmaterialized_cook_admission"] =
+            live.metadata_json["agent_task_run"]["detached_handoff"]["unmaterialized"] =
                 serde_json::json!({ "binding": {} });
             store.upsert_imported_run(&live).unwrap();
             assert!(store.has_pending_unmaterialized_cook_admission().unwrap());
@@ -3018,15 +3022,11 @@ mod tests {
                 ("admitted-unbound", None),
             ];
             for (id, workspace) in cases {
+                // The root's caller workspace slot is null until its checkout
+                // is known; the admission binding supplies it meanwhile.
                 let mut run = scoped_run(id, "caller", "queued", None);
-                let metadata = run.metadata_json["agent_task_run"]["metadata"]
-                    .as_object_mut()
-                    .unwrap();
-                metadata.remove("caller_workspace");
-                metadata.insert(
-                    "unmaterialized_cook_admission".into(),
-                    serde_json::json!({"binding": {"caller_workspace": workspace}}),
-                );
+                run.metadata_json["agent_task_run"]["detached_handoff"]["unmaterialized"] =
+                    serde_json::json!({"binding": {"caller_workspace": workspace}});
                 store.upsert_imported_run(&run).unwrap();
             }
 

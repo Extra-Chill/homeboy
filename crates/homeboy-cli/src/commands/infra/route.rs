@@ -1113,7 +1113,13 @@ fn admit_unmaterialized_cook(
         },
     }));
     let record = if let Some(existing) = existing {
-        if existing.metadata["unmaterialized_cook_admission"]["state"] == "preparing_inputs" {
+        if existing
+            .unmaterialized_admission()
+            .is_some_and(|admission| {
+                admission.state
+                    == agent_task_lifecycle::UnmaterializedAdmissionState::PreparingInputs
+            })
+        {
             agent_task_lifecycle::recover_unmaterialized_cook_input_publication_in_store(
                 &agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?,
                 &cook_id,
@@ -1169,16 +1175,22 @@ fn report_unmaterialized_cook_admission(
         println!("{stdout}");
         return Ok(exit_code);
     }
-    let admission = &record.metadata["unmaterialized_cook_admission"];
     let mut output = serde_json::json!({
         "schema": "homeboy/unmaterialized-cook-admission-result/v1",
         "status": "pending_resource_admission",
-        "admission_state": admission["state"],
+        "admission_state": record
+            .unmaterialized_admission()
+            .map(|admission| admission.state.as_str()),
         "cook_id": cook_id,
         "run_id": cook_id,
         "materialized": false,
         "runner_readiness": readiness_state,
-        "commands": admission["commands"],
+        "commands": {
+            "status": format!("homeboy agent-task status {cook_id}"),
+            "watch": format!("homeboy agent-task status {cook_id} --watch"),
+            "cancel": format!("homeboy agent-task cancel {cook_id}"),
+            "resume": format!("homeboy agent-task recover {cook_id}"),
+        },
         "execution_scheduling": record.metadata["execution_scheduling"],
         "admission_wait": homeboy::agents::agent_task_service::cook_admission_wait(record),
     });

@@ -141,7 +141,20 @@ impl AgentTaskAdvance {
         {
             return Some("this transition cannot change the execution supervisor");
         }
-        if prepared.detached_handoff() != stored.detached_handoff() && self != Self::DetachedHandoff
+        // A requeue returns an unmaterialized admission to the daemon queue,
+        // so it may move that admission's sub-state and nothing else.
+        let handoff_phase = |record: &AgentTaskRunRecord| {
+            record.detached_handoff().cloned().map(|mut handoff| {
+                handoff.unmaterialized = None;
+                handoff
+            })
+        };
+        if prepared.detached_handoff() != stored.detached_handoff()
+            && self != Self::DetachedHandoff
+            && !(self == Self::Requeue
+                && stored.unmaterialized_admission().is_some()
+                && prepared.unmaterialized_admission().is_some()
+                && handoff_phase(prepared) == handoff_phase(stored))
         {
             return Some("this transition cannot change detached admission");
         }

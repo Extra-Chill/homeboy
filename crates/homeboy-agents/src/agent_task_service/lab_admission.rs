@@ -121,14 +121,19 @@ pub fn cook_admission_wait(record: &agent_task_lifecycle::AgentTaskRunRecord) ->
     if let Some(wait) = execution_step_wait(record) {
         return wait;
     }
-    let admission = &record.metadata["unmaterialized_cook_admission"];
-    let runner = record.runner_id().or_else(|| {
-        record.metadata["unmaterialized_cook_admission"]["binding"]["placement"]["runner_ref"]
-            .as_str()
-    });
+    let admission = record.unmaterialized_admission();
+    fn admission_runner(record: &agent_task_lifecycle::AgentTaskRunRecord) -> Option<&str> {
+        record.runner_id().or_else(|| {
+            record
+                .unmaterialized_admission()
+                .and_then(agent_task_lifecycle::UnmaterializedAdmission::runner_ref)
+        })
+    }
+    let runner = admission_runner(record);
     let context = runner
         .map(homeboy_core::daemon::step_job::step_runner_wait_context)
         .unwrap_or(Value::Null);
+    let reason = admission.map(|admission| admission.reason.as_str());
     let position = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
         .ok()
         .and_then(|store| agent_task_lifecycle::list_records_in_store(&store).ok())
@@ -137,14 +142,12 @@ pub fn cook_admission_wait(record: &agent_task_lifecycle::AgentTaskRunRecord) ->
                 .iter()
                 .filter(|other| {
                     !other.state().is_terminal()
-                        && other.runner_id().or_else(|| {
-                            other.metadata["unmaterialized_cook_admission"]["binding"]["placement"]
-                                ["runner_ref"]
-                                .as_str()
-                        }) == runner
-                        && other.metadata["unmaterialized_cook_admission"]["state"] == "queued"
-                        && other.metadata["unmaterialized_cook_admission"]["reason"]
-                            == admission["reason"]
+                        && admission_runner(other) == runner
+                        && other.unmaterialized_admission().is_some_and(|other| {
+                            other.state
+                                == agent_task_lifecycle::UnmaterializedAdmissionState::Queued
+                                && Some(other.reason.as_str()) == reason
+                        })
                 })
                 .collect();
             queued.sort_by(|a, b| (&a.submitted_at, &a.run_id).cmp(&(&b.submitted_at, &b.run_id)));
@@ -157,9 +160,7 @@ pub fn cook_admission_wait(record: &agent_task_lifecycle::AgentTaskRunRecord) ->
         "queue_position": position,
         "queue_scope": "controller admissions for the same runner and reason",
         "retry_note": "waiting for runner eligibility; no fixed retry time unless next_attempt_at is recorded",
-        "next_attempt_at": admission["wait"]["not_before"].as_str()
-            .or_else(|| admission["next_attempt_at"].as_str())
-            .or_else(|| record.metadata["execution_scheduling"]["next_attempt_at"].as_str()),
+        "next_attempt_at": record.metadata["execution_scheduling"]["next_attempt_at"].as_str(),
         "pressure": context["pressure"],
         "pressure_thresholds": context["pressure_thresholds"],
         "pressure_holders": project_pressure_holders(&context["pressure_holders"], local_run_exists),

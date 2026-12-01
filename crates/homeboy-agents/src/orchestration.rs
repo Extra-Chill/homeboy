@@ -2464,124 +2464,118 @@ impl OrchestrationService<LifecycleStoreLookup> {
                 ));
             }
         }
-        Ok(
-            if record
-                .metadata
-                .get("unmaterialized_cook_admission")
-                .is_some_and(Value::is_object)
-            {
-                if record.state().is_terminal() {
-                    let terminal_error = record
-                        .metadata
-                        .get("cancel_reason")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_string)
-                        .or_else(|| {
-                            record.metadata["unmaterialized_cook_admission"]["reason"]
-                                .as_str()
-                                .map(str::to_string)
-                        });
-                    (
-                        ControlPlaneActionOutcome::AlreadySatisfied,
-                        project_in_store(&self.lookup.store, &record)?,
-                        ControlPlaneActionPayload {
-                            schema: "homeboy/unmaterialized-cook-resume/v1".to_string(),
-                            data: serde_json::json!({
-                                "schema": "homeboy/unmaterialized-cook-resume/v1",
-                                "status": record.metadata["unmaterialized_cook_admission"]["state"],
-                                "run_id": record.run_id,
-                                "idempotent": true,
-                                "terminal": true,
-                                "terminal_state": record.state(),
-                                "error": terminal_error,
-                            }),
-                        },
-                        None,
-                    )
-                } else {
-                    let resumed = (|| -> homeboy_core::Result<_> {
-                        let rearmed =
-                            crate::agent_task_lifecycle::rearm_unmaterialized_cook_admission(
-                                requested_id.as_str(),
-                            )?;
-                        let reconciliation = rearmed.metadata["execution_scheduling"].clone();
-                        let current = self.lookup.store.read_record(&resolved)?;
-                        Ok((current, reconciliation))
-                    })();
-                    match resumed {
-                        Ok((current, reconciliation)) => {
-                            // The re-armed admission waits on the local
-                            // controller daemon's scheduling.
-                            let data = with_scheduling_blocker(serde_json::json!({
-                                "schema": "homeboy/unmaterialized-cook-resume/v1",
-                                "status": current.metadata["unmaterialized_cook_admission"]["state"],
-                                "run_id": requested_id,
-                                "idempotent": true,
-                                "reconciliation": reconciliation,
-                                "execution_step_wait": crate::agent_task_service::execution_step_wait(&current),
-                            }));
-                            (
-                                ControlPlaneActionOutcome::Succeeded,
-                                project_in_store(&self.lookup.store, &current)?,
-                                ControlPlaneActionPayload {
-                                    schema: "homeboy/unmaterialized-cook-resume/v1".to_string(),
-                                    data,
-                                },
-                                None,
-                            )
-                        }
-                        Err(error) => (
-                            ControlPlaneActionOutcome::Failed,
-                            project_in_store(&self.lookup.store, &record)?,
-                            ControlPlaneActionPayload::empty(),
-                            Some(redacted_bounded(&error.attributed_message(), MESSAGE_BOUND)),
-                        ),
-                    }
-                }
+        Ok(if let Some(admission) = record.unmaterialized_admission() {
+            if record.state().is_terminal() {
+                let terminal_error = record
+                    .metadata
+                    .get("cancel_reason")
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| {
+                        record
+                            .detached_handoff()
+                            .and_then(crate::agent_task_lifecycle::DetachedHandoff::reason)
+                    })
+                    .map(str::to_string);
+                (
+                    ControlPlaneActionOutcome::AlreadySatisfied,
+                    project_in_store(&self.lookup.store, &record)?,
+                    ControlPlaneActionPayload {
+                        schema: "homeboy/unmaterialized-cook-resume/v1".to_string(),
+                        data: serde_json::json!({
+                            "schema": "homeboy/unmaterialized-cook-resume/v1",
+                            "status": admission.state.as_str(),
+                            "run_id": record.run_id,
+                            "idempotent": true,
+                            "terminal": true,
+                            "terminal_state": record.state(),
+                            "error": terminal_error,
+                        }),
+                    },
+                    None,
+                )
             } else {
-                let needs_transport_recovery =
-                    crate::agent_task_service::terminal_transport_recovery_required(
-                        requested_id.as_str(),
-                    );
-                let terminal_projection_recovery = record.state().is_terminal()
-                    && record.runner_id().is_some()
-                    && record.runner_job_id().is_some();
-                // A terminal runner-backed CandidateRecoverable record
-                // holds an unpromoted candidate. Re-reading its terminal
-                // evidence cannot verify or promote anything: the cook
-                // continuation owns that recovery. Name the cause instead
-                // of exiting 1 silently (#15668).
-                let candidate_recoverable_continuation = terminal_projection_recovery
-                    && record.state() == RunExecutionState::CandidateRecoverable;
                 let resumed = (|| -> homeboy_core::Result<_> {
-                    if terminal_projection_recovery {
-                        crate::agent_task_service::reconcile_terminal_artifact_projection(
-                            &resolved,
-                        )?;
-                        let result = crate::agent_task_service::terminal_run_result(&resolved)?
-                            .ok_or_else(|| {
-                                homeboy_core::Error::internal_unexpected(
-                                    "terminal transport recovery has no terminal result",
-                                )
-                            })?;
-                        let current = self.lookup.store.read_record(&resolved)?;
-                        return Ok((result, current));
-                    }
-                    if needs_transport_recovery {
-                        crate::agent_task_service::recover_terminal_transport_proxy_evidence(
-                            requested_id.as_str(),
-                        )?;
-                    }
-                    let result = resume(&resolved, request)?;
-                    if needs_transport_recovery {
-                        crate::agent_task_service::reconcile_terminal_artifact_projection(
-                            requested_id.as_str(),
-                        )?;
-                    }
+                    let rearmed = crate::agent_task_lifecycle::rearm_unmaterialized_cook_admission(
+                        requested_id.as_str(),
+                    )?;
+                    let reconciliation = rearmed.metadata["execution_scheduling"].clone();
                     let current = self.lookup.store.read_record(&resolved)?;
-                    Ok((result, current))
+                    Ok((current, reconciliation))
                 })();
                 match resumed {
+                    Ok((current, reconciliation)) => {
+                        // The re-armed admission waits on the local
+                        // controller daemon's scheduling.
+                        let data = with_scheduling_blocker(serde_json::json!({
+                            "schema": "homeboy/unmaterialized-cook-resume/v1",
+                            "status": current
+                                .unmaterialized_admission()
+                                .map(|admission| admission.state.as_str()),
+                            "run_id": requested_id,
+                            "idempotent": true,
+                            "reconciliation": reconciliation,
+                            "execution_step_wait": crate::agent_task_service::execution_step_wait(&current),
+                        }));
+                        (
+                            ControlPlaneActionOutcome::Succeeded,
+                            project_in_store(&self.lookup.store, &current)?,
+                            ControlPlaneActionPayload {
+                                schema: "homeboy/unmaterialized-cook-resume/v1".to_string(),
+                                data,
+                            },
+                            None,
+                        )
+                    }
+                    Err(error) => (
+                        ControlPlaneActionOutcome::Failed,
+                        project_in_store(&self.lookup.store, &record)?,
+                        ControlPlaneActionPayload::empty(),
+                        Some(redacted_bounded(&error.attributed_message(), MESSAGE_BOUND)),
+                    ),
+                }
+            }
+        } else {
+            let needs_transport_recovery =
+                crate::agent_task_service::terminal_transport_recovery_required(
+                    requested_id.as_str(),
+                );
+            let terminal_projection_recovery = record.state().is_terminal()
+                && record.runner_id().is_some()
+                && record.runner_job_id().is_some();
+            // A terminal runner-backed CandidateRecoverable record
+            // holds an unpromoted candidate. Re-reading its terminal
+            // evidence cannot verify or promote anything: the cook
+            // continuation owns that recovery. Name the cause instead
+            // of exiting 1 silently (#15668).
+            let candidate_recoverable_continuation = terminal_projection_recovery
+                && record.state() == RunExecutionState::CandidateRecoverable;
+            let resumed = (|| -> homeboy_core::Result<_> {
+                if terminal_projection_recovery {
+                    crate::agent_task_service::reconcile_terminal_artifact_projection(&resolved)?;
+                    let result = crate::agent_task_service::terminal_run_result(&resolved)?
+                        .ok_or_else(|| {
+                            homeboy_core::Error::internal_unexpected(
+                                "terminal transport recovery has no terminal result",
+                            )
+                        })?;
+                    let current = self.lookup.store.read_record(&resolved)?;
+                    return Ok((result, current));
+                }
+                if needs_transport_recovery {
+                    crate::agent_task_service::recover_terminal_transport_proxy_evidence(
+                        requested_id.as_str(),
+                    )?;
+                }
+                let result = resume(&resolved, request)?;
+                if needs_transport_recovery {
+                    crate::agent_task_service::reconcile_terminal_artifact_projection(
+                        requested_id.as_str(),
+                    )?;
+                }
+                let current = self.lookup.store.read_record(&resolved)?;
+                Ok((result, current))
+            })();
+            match resumed {
                         Ok((_, current)) if candidate_recoverable_continuation => (
                             ControlPlaneActionOutcome::Failed,
                             project_in_store(&self.lookup.store, &current)?,
@@ -2619,8 +2613,7 @@ impl OrchestrationService<LifecycleStoreLookup> {
                             Some(redacted_bounded(&error.attributed_message(), MESSAGE_BOUND)),
                         ),
                     }
-            },
-        )
+        })
     }
 }
 
@@ -2811,7 +2804,7 @@ fn recover_interrupted_action_acknowledgement(
                 )?
             }
         }
-        ControlPlaneAction::Recover if current.state().is_terminal() && current.metadata["unmaterialized_cook_admission"].is_object() => (
+        ControlPlaneAction::Recover if current.state().is_terminal() && crate::agent_task_lifecycle::is_unmaterialized_cook_admission(&current) => (
             ControlPlaneActionOutcome::Failed,
             project_in_store(store, &current)?,
             ControlPlaneActionPayload {
@@ -4715,15 +4708,13 @@ fn placement(record: &AgentTaskRunRecord) -> Option<ControlPlaneRunPlacement> {
     // reporting the transport placeholder as controller execution.
     if decision.is_submission_stamp() {
         if let Some(runner_id) = record
-            .metadata
-            .pointer("/unmaterialized_cook_admission/binding/placement/runner_ref")
-            .and_then(Value::as_str)
+            .unmaterialized_admission()
+            .and_then(crate::agent_task_lifecycle::UnmaterializedAdmission::runner_ref)
             .filter(|runner_id| !runner_id.trim().is_empty())
         {
             let requested = match record
-                .metadata
-                .pointer("/unmaterialized_cook_admission/binding/placement/requested")
-                .and_then(Value::as_str)
+                .unmaterialized_admission()
+                .and_then(|admission| admission.binding["placement"]["requested"].as_str())
             {
                 Some("lab") => ControlPlaneRunPlacementRequested::Runner,
                 Some("lab_or_local") => ControlPlaneRunPlacementRequested::LabOrLocal,
@@ -5022,7 +5013,7 @@ fn blocker(
             });
         }
     }
-    if let Some(admission) = record.metadata.get("unmaterialized_cook_admission") {
+    if let Some(admission) = record.unmaterialized_admission() {
         if let Some((state, reason, retry, daemon)) =
             unmaterialized_admission_blocker(record, admission)
         {
@@ -5314,28 +5305,27 @@ fn recorded_failure_blocker(
 
 fn unmaterialized_admission_blocker(
     record: &AgentTaskRunRecord,
-    admission: &Value,
+    admission: &crate::agent_task_lifecycle::UnmaterializedAdmission,
 ) -> Option<(
     String,
     String,
     Option<ControlPlaneAdmissionRetry>,
     Option<ControlPlaneBlockerDaemon>,
 )> {
+    use crate::agent_task_lifecycle::UnmaterializedAdmissionState as State;
     // Once a live step leaves the queue, its current wait (if any) is
     // authoritative, not the readiness snapshot taken at submission.
     if record.state() != RunExecutionState::Queued && record.has_live_execution_step_owner() {
         return None;
     }
-    let state = admission.get("state")?.as_str()?.trim();
     if !matches!(
-        state,
-        "queued" | "blocked_runner_unavailable" | "blocked_runner_stale" | "exhausted"
+        admission.state,
+        State::Queued | State::BlockedRunnerUnavailable | State::BlockedRunnerStale
     ) {
         return None;
     }
-    let reason = admission
-        .get("reason")
-        .and_then(Value::as_str)
+    let state = admission.state.as_str();
+    let reason = Some(admission.reason.as_str())
         .filter(|reason| !reason.trim().is_empty())
         .map(|reason| redacted_bounded(reason, MESSAGE_BOUND))
         .unwrap_or_else(|| redacted_bounded(state, MESSAGE_BOUND));
@@ -5343,12 +5333,10 @@ fn unmaterialized_admission_blocker(
         .as_u64()
         .unwrap_or_default();
     let max_attempts = 20;
-    let next_attempt_at = admission["wait"]["not_before"]
+    let next_attempt_at = record.metadata["execution_scheduling"]["next_attempt_at"]
         .as_str()
-        .or_else(|| admission["next_attempt_at"].as_str())
-        .or_else(|| record.metadata["execution_scheduling"]["next_attempt_at"].as_str())
         .map(str::to_string);
-    let disposition = if state == "exhausted" || attempts >= max_attempts {
+    let disposition = if attempts >= max_attempts {
         ControlPlaneAdmissionRetryDisposition::Exhausted
     } else {
         ControlPlaneAdmissionRetryDisposition::AutomaticReconciliationScheduled
@@ -9958,11 +9946,17 @@ mod tests {
             for (key, value) in [
                 ("execution_placement_decision", decision),
                 ("execution_placement_outcome", outcome),
-                ("unmaterialized_cook_admission", admission),
             ] {
                 if let Some(value) = value {
                     record.metadata[key] = value;
                 }
+            }
+            if let Some(admission) = admission {
+                record.set_unmaterialized_admission_for_test(
+                    crate::agent_task_lifecycle::UnmaterializedAdmissionState::Queued,
+                    "",
+                    admission["binding"].clone(),
+                );
             }
             let projected = project_record(&record, None, None).unwrap();
             let placement = serde_json::to_value(&projected.placement).unwrap();
@@ -10177,14 +10171,17 @@ mod tests {
     fn queued_unmaterialized_admission_projects_reason_retry_and_manual_rearm_presentation() {
         let mut record = record(AGENT_TASK_RUN);
         record.set_state_for_test(RunExecutionState::Queued);
-        record.metadata["unmaterialized_cook_admission"] = json!({
-            "schema": "homeboy/unmaterialized-cook-admission/v1",
-            "state": "queued",
-            "reason": "Lab admission predicate controller_version != job_command_binary_version failed token=secret-value",
-            "wait": {"not_before": "2099-01-01T00:00:00Z"},
+        record.set_unmaterialized_admission_for_test(
+            crate::agent_task_lifecycle::UnmaterializedAdmissionState::Queued,
+            "Lab admission predicate controller_version != job_command_binary_version failed token=secret-value",
+            json!({}),
+        );
+        record.metadata["execution_scheduling"] = json!({
+            "epoch": 1,
+            "current_intent_id": "step",
+            "recovery_failures": 3,
+            "next_attempt_at": "2099-01-01T00:00:00Z",
         });
-        record.metadata["execution_scheduling"] =
-            json!({"epoch": 1, "current_intent_id": "step", "recovery_failures": 3});
 
         let resource = project_record(&record, None, None).expect("project admission");
         let blocker = resource.blocker.expect("admission blocker");
@@ -10232,10 +10229,11 @@ mod tests {
         let metadata = record.metadata.as_object_mut().unwrap();
         metadata.remove("cook_controller_failure");
         crate::agent_task_lifecycle::record_execution_step_fixture(&mut record, "cook");
-        record.metadata["unmaterialized_cook_admission"] = json!({
-            "state": "blocked_runner_unavailable",
-            "reason": "daemon_freshness_unavailable",
-        });
+        record.set_unmaterialized_admission_for_test(
+            crate::agent_task_lifecycle::UnmaterializedAdmissionState::BlockedRunnerUnavailable,
+            "daemon_freshness_unavailable",
+            json!({}),
+        );
 
         let queued = project_record(&record, None, None).expect("project queued step");
         assert_eq!(queued.phase.as_deref(), Some("admission"));
@@ -10257,17 +10255,17 @@ mod tests {
     fn exhausted_unmaterialized_admission_projects_its_bounded_terminal_disposition() {
         let mut record = record(AGENT_TASK_RUN);
         record.set_state_for_test(RunExecutionState::Failed);
-        record.metadata["unmaterialized_cook_admission"] = json!({
-            "schema": "homeboy/unmaterialized-cook-admission/v1",
-            "state": "exhausted",
-            "reason": "bounded Lab admission retry budget exhausted",
-        });
+        record.set_unmaterialized_admission_for_test(
+            crate::agent_task_lifecycle::UnmaterializedAdmissionState::Queued,
+            "bounded Lab admission retry budget exhausted",
+            json!({}),
+        );
         record.metadata["execution_scheduling"] =
             json!({"epoch": 1, "current_intent_id": "step", "recovery_failures": 20});
 
         let resource = project_record(&record, None, None).expect("project exhausted admission");
         let blocker = resource.blocker.expect("admission blocker");
-        assert_eq!(blocker.code.as_deref(), Some("exhausted"));
+        assert_eq!(blocker.code.as_deref(), Some("queued"));
         assert_eq!(
             blocker.reason.as_deref(),
             Some("bounded Lab admission retry budget exhausted")

@@ -920,7 +920,7 @@ fn queued_cook_admission_survives_its_owner_exiting_and_dispatches_when_unblocke
         assert!(requeued.metadata.get("runner_pid").is_none());
         assert!(requeued.execution_step_process().is_none());
         assert_eq!(
-            requeued.metadata["unmaterialized_cook_admission"]["state"],
+            serde_json::to_value(requeued.unmaterialized_admission()).unwrap()["state"],
             "queued"
         );
         assert_eq!(
@@ -1279,8 +1279,13 @@ fn unmaterialized_admission_advances_as_its_first_attempt_materializes() {
             &store, parent, child,
         )
         .unwrap();
-        let admission =
-            &store.read_record(parent).unwrap().metadata["unmaterialized_cook_admission"];
+        let admission = &serde_json::to_value(
+            store
+                .read_record(parent)
+                .unwrap()
+                .unmaterialized_admission(),
+        )
+        .unwrap();
         assert_eq!(admission["state"], "materializing");
         assert_eq!(
             admission["reason"],
@@ -1292,7 +1297,7 @@ fn unmaterialized_admission_advances_as_its_first_attempt_materializes() {
         let parent_record = store.read_record(parent).unwrap();
         // Materialization is the derived phase; the admission keeps its last
         // pre-materialization step rather than a duplicate `materialized` label.
-        let admission = &parent_record.metadata["unmaterialized_cook_admission"];
+        let admission = &serde_json::to_value(parent_record.unmaterialized_admission()).unwrap();
         assert_eq!(admission["state"], "materializing");
         assert_eq!(
             parent_record.detached_admission(),
@@ -3463,7 +3468,7 @@ fn upgrade_admission_allows_unmaterialized_cook_blocked_on_runner_convergence() 
         assert_eq!(stale.state(), RunExecutionState::Queued);
         assert!(stale.tasks.is_empty());
         assert_eq!(
-            stale.metadata["unmaterialized_cook_admission"]["state"],
+            serde_json::to_value(stale.unmaterialized_admission()).unwrap()["state"],
             "blocked_runner_stale"
         );
 
