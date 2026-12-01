@@ -187,7 +187,7 @@ pub fn fence_cook_mission_in_store(
     reason: Option<&str>,
 ) -> Result<bool> {
     let cook_id = sanitize_run_id(cook_id);
-    lifecycle_store.with_store_lock(|| {
+    let fenced = lifecycle_store.with_store_lock(|| {
         let mut fenced = false;
         lifecycle_store.update_cook_index(&cook_id, |index| {
             if index.cancellation_fence.is_some() {
@@ -202,7 +202,44 @@ pub fn fence_cook_mission_in_store(
             true
         })?;
         Ok(fenced)
-    })
+    })?;
+    retire_cook_continuation_claims_in_store(lifecycle_store, &cook_id)?;
+    Ok(fenced)
+}
+
+/// Retire the continuation claims on a fenced Cook's attempts. A claimed
+/// continuation keeps the Cook in flight while its owner lives; retiring the
+/// claim releases the Cook, and the owner's next settlement finds the claim
+/// gone and exits instead of delivering a cancelled Cook (#19738).
+fn retire_cook_continuation_claims_in_store(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    cook_id: &str,
+) -> Result<()> {
+    let Ok(index) = lifecycle_store.read_cook_index(cook_id) else {
+        return Ok(());
+    };
+    for attempt in &index.attempts {
+        if lifecycle_store.read_record(&attempt.run_id).is_err() {
+            continue;
+        }
+        lifecycle_store.advance_cook_continuation(&attempt.run_id, |record| {
+            let Some(mut continuation) = record.cook_continuation().cloned() else {
+                return false;
+            };
+            let Some(work) = continuation.work.as_mut() else {
+                return false;
+            };
+            if !matches!(work.stage, CookContinuationStage::Claimed { .. }) {
+                return false;
+            }
+            work.stage = CookContinuationStage::Failed {
+                diagnostic: "Cook mission cancelled".to_string(),
+            };
+            record.set_cook_continuation(Some(continuation));
+            true
+        })?;
+    }
+    Ok(())
 }
 
 /// The candidates a fenced Cook mission keeps reachable, each with the command
