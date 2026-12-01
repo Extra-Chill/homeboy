@@ -859,8 +859,11 @@ fn project_terminal_runner_pre_provider_failure_in_store(
         let Some(data) = event.data.as_ref() else {
             return false;
         };
+        // A worker that lost the race to drive the Cook leaves the record to
+        // the live controller that owns it (#19709).
         let typed_child_failure = event.kind == homeboy_core::api_jobs::JobEventKind::Error
-            && data["phase"] == "local_child_worker_failed_before_child_identity";
+            && data["phase"] == "local_child_worker_failed_before_child_identity"
+            && !crate::agent_task_service::is_cook_driver_contention(&data["error_details"]);
         let retryable_pre_spawn_failure = event.kind
             == homeboy_core::api_jobs::JobEventKind::Status
             && data["status"] == "failed"

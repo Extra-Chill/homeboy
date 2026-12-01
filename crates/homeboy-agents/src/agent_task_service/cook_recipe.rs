@@ -12,6 +12,16 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::agent_task_lifecycle;
+
+/// Error detail naming a controller that lost the race to drive a Cook.
+const COOK_DRIVER_CONTENTION_DETAIL: &str = "cook_driver_contention";
+
+/// Whether error `details` say another live controller drives the Cook. The
+/// loser of that race exits without writing any Cook state; the live
+/// controller owns the outcome (#19709).
+pub(crate) fn is_cook_driver_contention(details: &Value) -> bool {
+    details[COOK_DRIVER_CONTENTION_DETAIL].is_object()
+}
 use crate::agent_task_lifecycle::{
     CookContinuation, CookContinuationScheduler, CookContinuationStage, CookContinuationWork,
 };
@@ -295,6 +305,32 @@ impl CookRecipeStore {
                 Some(key.display().to_string()),
             )),
         }
+    }
+
+    /// The refusal a controller returns when it loses the race to drive
+    /// `cook_id` to another live controller (#19709). The Cook belongs to the
+    /// winner, so this is never a Cook failure: see
+    /// [`is_cook_driver_contention`].
+    pub(crate) fn cook_driver_contention(&self, cook_id: &str) -> Result<Error> {
+        let owner = self.foreign_cook_driver(cook_id)?.unwrap_or_default();
+        let owner = owner.trim();
+        let mut error = Error::validation_invalid_argument(
+            "cook_id",
+            format!(
+                "Cook is already being driven by another live controller (pid {}); refusing to drive it concurrently",
+                if owner.is_empty() { "unknown" } else { owner }
+            ),
+            Some(cook_id.to_string()),
+            Some(vec![format!(
+                "Watch it with `homeboy agent-task status {cook_id}` instead of starting a second controller."
+            )]),
+        )
+        .with_retryable(true);
+        error.details[COOK_DRIVER_CONTENTION_DETAIL] = serde_json::json!({
+            "cook_id": cook_id,
+            "owner_pid": owner.parse::<u32>().ok(),
+        });
+        Ok(error)
     }
 
     /// Serialize the bounded base capture transaction for one durable recipe.
