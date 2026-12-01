@@ -4125,6 +4125,14 @@ fn detached_dispatch_carries_pending_operator_feedback_to_the_executing_engine()
             request.inputs["homeboy"]["cook_feedback"][0]["text"],
             "rebase onto main"
         );
+
+        // A feedback rework that arrives without its feedback fails before
+        // its provider re-runs the original prompt.
+        request.inputs["homeboy"]["cook_feedback"] = serde_json::json!([]);
+        request.inputs["cook_loop"] = serde_json::json!({"operator_feedback": true});
+        let error = crate::agent_task_feedback::prepare_request(&mut request, &context)
+            .expect_err("a rework without feedback is refused");
+        assert_eq!(error.details["field"], "cook_feedback");
     });
 }
 
@@ -16995,6 +17003,34 @@ esac
             assert_eq!(
                 feedback[0].state,
                 crate::agent_task_feedback::FeedbackState::Pending
+            );
+        });
+    }
+
+    #[test]
+    fn resending_feedback_leaves_it_pending_for_the_queued_rework() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let cook_id = "cook-feedback-resend";
+            let source = cook(cook_id, 2);
+            succeed(&source);
+            let send = || {
+                super::super::super::submit_cook_feedback(
+                    super::super::super::CookFeedbackSubmission {
+                        candidate: Some("reviewed".to_string()),
+                        ..submission(cook_id, "Fix the review")
+                    },
+                )
+            };
+            let rework = send().expect("feedback admits a rework");
+            let resend = send();
+            let feedback = crate::agent_task_feedback::CookFeedbackStore::from_current_data_root()
+                .unwrap()
+                .list(cook_id)
+                .unwrap();
+            assert_eq!(
+                feedback[0].state,
+                crate::agent_task_feedback::FeedbackState::Pending,
+                "rework {rework} resend {resend:?}"
             );
         });
     }
