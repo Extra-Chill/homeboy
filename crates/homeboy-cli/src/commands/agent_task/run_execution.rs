@@ -396,7 +396,7 @@ pub(crate) fn preflight_cook_execution_request(
 }
 
 /// Refuse a second Cook for a `--task-url` that already has a Cook in flight
-/// (#19372). `--allow-concurrent-task` admits it intentionally, and a workflow
+/// on the same head (#19372, #19715). `--allow-concurrent-task` admits it intentionally, and a workflow
 /// Cook step (fanout) owns its per-item identity. The Cook's own identity never
 /// blocks itself, so a detached or replayed admission re-entering here passes.
 pub(crate) fn refuse_concurrent_task_cook(args: &AgentTaskCookArgs) -> homeboy::core::Result<()> {
@@ -407,7 +407,7 @@ pub(crate) fn refuse_concurrent_task_cook(args: &AgentTaskCookArgs) -> homeboy::
         return Ok(());
     };
     let own_cook_id = args.dispatch.run_id.as_deref().or(args.cook_id.as_deref());
-    agent_task_service::refuse_concurrent_task_cook(task_url, own_cook_id)
+    agent_task_service::refuse_concurrent_task_cook(task_url, args.head.as_deref(), own_cook_id)
 }
 
 /// Non-interactive form of the model-override check every Cook admission path
