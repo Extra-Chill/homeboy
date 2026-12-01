@@ -1865,6 +1865,28 @@ impl AgentTaskLifecycleStore {
 
     /// Complete terminal projection after the record lock has been released:
     /// receipt first, then the workspace owner lease.
+    /// A detached Lab handoff returns before the runner executes the agent, so
+    /// no controller timer encloses the remote run. Its window — runner
+    /// acceptance to the terminal result — is recorded once here (#19716).
+    fn record_remote_run_span(&self, record: &AgentTaskRunRecord) {
+        let Some(accepted_at) = record
+            .lab_handoff
+            .as_ref()
+            .filter(|_| record.state().is_terminal())
+            .filter(|_| super::CookRunState::accepted_lab_handoff(record))
+            .and_then(|handoff| handoff.accepted_at.as_deref())
+        else {
+            return;
+        };
+        let failed = record.state() != RunExecutionState::Succeeded;
+        let result = self.open_observation_initialized().and_then(|store| {
+            store.finish_run_phase(&record.run_id, "stage.lab.remote_run", accepted_at, failed)
+        });
+        if let Err(error) = result {
+            homeboy_core::log_status!("observe", "phase timing persistence failed: {}", error);
+        }
+    }
+
     pub(crate) fn project_terminal_record_after_unlock(&self, run_id: &str) -> Result<()> {
         // Terminal projection reads back the row this same commit just wrote,
         // self-healing its own resource projection if missing.
@@ -1873,6 +1895,7 @@ impl AgentTaskLifecycleStore {
         if record.state().is_terminal() {
             super::run_processes::release(&record.run_id);
         }
+        self.record_remote_run_span(&record);
         self.workspace_terminal_authority_store()
             .persist_terminal_from_record(&record)
             .and_then(|_| {
