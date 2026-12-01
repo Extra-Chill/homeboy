@@ -3203,15 +3203,6 @@ pub(super) use partial_publication::{
     publish_operator_verified_cook_with, publish_partial_cook_with,
 };
 
-/// Recover publication from the durable Cook recipe and applied promotion.
-pub fn recover_cook_pr(
-    run_or_cook_id: &str,
-    overrides: Vec<AgentTaskReviewOverride>,
-    preflight: bool,
-) -> Result<Value> {
-    recover_cook_pr_with_review_form(run_or_cook_id, None, overrides, preflight)
-}
-
 /// Auditable authorship for a review form supplied outside provider execution.
 /// The Cook controller owns the surrounding deterministic dossier, while this
 /// records who authored the non-deterministic reviewer prose.
@@ -3260,14 +3251,12 @@ impl AgentTaskSuppliedReviewForm {
 /// candidate's historical provider outcome did not retain one.
 pub fn recover_cook_pr_with_review_form(
     run_or_cook_id: &str,
-    review_form: Option<AgentTaskSuppliedReviewForm>,
-    overrides: Vec<AgentTaskReviewOverride>,
+    request: &super::CookPublishRequest,
     preflight: bool,
 ) -> Result<Value> {
     recover_cook_pr_with_backend_and_review_form(
         run_or_cook_id,
-        review_form,
-        overrides,
+        request,
         preflight,
         &mut RealAgentTaskPrFinalizationBackend,
     )
@@ -3281,24 +3270,29 @@ pub fn recover_cook_pr_with_backend<B: AgentTaskPrFinalizationBackend>(
 ) -> Result<Value> {
     recover_cook_pr_with_backend_and_review_form(
         run_or_cook_id,
-        None,
-        overrides,
+        &super::CookPublishRequest {
+            review_overrides: overrides,
+            ..Default::default()
+        },
         preflight,
         backend,
     )
 }
 
+/// Publish the verified candidate with the operator's recovery inputs: a
+/// supplied review form, reviewer overrides, and a `--title` that replaces the
+/// recorded publication title (#19749).
 pub(crate) fn recover_cook_pr_with_backend_and_review_form<B: AgentTaskPrFinalizationBackend>(
     run_or_cook_id: &str,
-    review_form: Option<AgentTaskSuppliedReviewForm>,
-    overrides: Vec<AgentTaskReviewOverride>,
+    request: &super::CookPublishRequest,
     preflight: bool,
     backend: &mut B,
 ) -> Result<Value> {
     recover_cook_pr_with_receipt(
         run_or_cook_id,
-        review_form,
-        overrides,
+        request.review_form.clone(),
+        request.review_overrides.clone(),
+        request.title.as_deref(),
         preflight,
         backend,
         None,
@@ -3309,6 +3303,7 @@ fn recover_cook_pr_with_receipt<B: AgentTaskPrFinalizationBackend>(
     run_or_cook_id: &str,
     review_form: Option<AgentTaskSuppliedReviewForm>,
     overrides: Vec<AgentTaskReviewOverride>,
+    title: Option<&str>,
     preflight: bool,
     backend: &mut B,
     receipt: Option<&RecoveryPublicationReceipt>,
@@ -3400,6 +3395,11 @@ fn recover_cook_pr_with_receipt<B: AgentTaskPrFinalizationBackend>(
         )
     })?;
     let mut options = super::cook_recipe::reconstruct_options_without_dispatcher(&recipe)?;
+    // The operator's recovery `--title` is the operator title publication
+    // already ranks first; the title policy still validates it.
+    if let Some(title) = title.map(str::trim).filter(|title| !title.is_empty()) {
+        options.finalization.title = title.to_string();
+    }
     if recovered_retry {
         let verified_base = promotion.verified_base.as_ref().ok_or_else(|| {
             Error::validation_invalid_argument(

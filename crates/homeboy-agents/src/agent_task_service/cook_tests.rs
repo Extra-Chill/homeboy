@@ -13706,6 +13706,7 @@ struct CapturePublishRecoveryPerformer {
     pushed: std::cell::Cell<bool>,
     draft: std::cell::Cell<bool>,
     create_count: std::cell::Cell<usize>,
+    title: std::cell::RefCell<String>,
 }
 
 impl CapturePublishRecoveryPerformer {
@@ -13716,6 +13717,7 @@ impl CapturePublishRecoveryPerformer {
             pushed: Default::default(),
             draft: Default::default(),
             create_count: Default::default(),
+            title: Default::default(),
         }
     }
 }
@@ -13751,18 +13753,16 @@ impl crate::agent_task_service::CookRecoveryPerformer for CapturePublishRecovery
             synthetic_gate_proof: Some(self.gate_proof.clone()),
             ..Default::default()
         };
-        let value = recover_cook_pr_with_backend_and_review_form(
-            run_id,
-            request.review_form.clone(),
-            request.review_overrides.clone(),
-            preflight,
-            &mut backend,
-        )?;
+        let value =
+            recover_cook_pr_with_backend_and_review_form(run_id, request, preflight, &mut backend)?;
         self.created.set(self.created.get() || backend.created);
         self.pushed.set(self.pushed.get() || backend.pushed);
         self.draft.set(self.draft.get() || backend.draft);
         self.create_count
             .set(self.create_count.get() + backend.create_count);
+        if backend.created {
+            *self.title.borrow_mut() = backend.title;
+        }
         Ok((value, 0))
     }
 }
@@ -14206,6 +14206,99 @@ fn malformed_agent_review_form_recovers_by_publishing_a_supplied_form() {
             "Close the issue by guarding the reload path."
         );
         assert!(performer.created.get());
+    });
+}
+
+/// #19749: a gated candidate whose provider left no review-form title, under
+/// the conventional-commit policy, publishes through `recover --title`. No
+/// type is synthesized from the tracker or goal (#19674), so without the
+/// operator's title recovery refuses and names the `--title` command it runs.
+#[test]
+fn title_less_gated_candidate_publishes_through_recover_title() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let cook_id = "cook-19749";
+        let run_id = "cook-19749-attempt-1";
+        let target = tempfile::tempdir().expect("fixture target");
+        let mut options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
+        options.identity.initial_run_id = run_id.to_string();
+        options.identity.initial_plan.tasks[0].executor.model = Some("fixture-model".to_string());
+        // The Cook recorded no operator title and its goal is not conventional.
+        options.finalization.title = String::new();
+        options.identity.initial_plan.metadata =
+            serde_json::json!({ "cook_goal": "Move the harness out of the plugin" });
+        persist_initial_recipe(&options).expect("persist recipe");
+        agent_task_lifecycle::submit_plan(&options.identity.initial_plan, Some(run_id))
+            .expect("submit run");
+        agent_task_lifecycle::record_cook_attempt_in_store(
+            &test_lifecycle_store(),
+            cook_id,
+            1,
+            run_id,
+        )
+        .expect("link recipe attempt");
+        // The provider timed out after the gated candidate: no review form.
+        seed_substantive_candidate_aggregate(
+            run_id,
+            &options.identity.initial_plan,
+            &target.path().join("candidate.patch"),
+            "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n",
+        );
+        let applied = promotion_with_existing_path(run_id, target.path());
+        agent_task_lifecycle::record_promotion(run_id, serde_json::to_value(&applied).unwrap())
+            .expect("record verified promotion");
+        let performer = CapturePublishRecoveryPerformer::new(applied);
+
+        // (operator --title, published PR title; None = refused naming `--title`)
+        let cases = [
+            (None, None),
+            (Some("Move the harness"), None),
+            (
+                Some("refactor(lab): Move the harness"),
+                Some("refactor(lab): Move the harness"),
+            ),
+        ];
+        for (title, published_title) in cases {
+            let outcome = crate::agent_task_service::recover_cook(
+                cook_id,
+                crate::agent_task_service::CookRecoveryRequest {
+                    publish: crate::agent_task_service::CookPublishRequest {
+                        title: title.map(str::to_string),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                &performer,
+            );
+            match published_title {
+                Some(expected) => {
+                    let (report, exit_code) = outcome.expect("recover publishes");
+                    assert_eq!(exit_code, 0, "{:?}", report.failure);
+                    assert_eq!(
+                        report.step,
+                        crate::agent_task_service::CookRecoveryStep::Publish
+                    );
+                    assert_eq!(
+                        report.result.expect("publication")["status"],
+                        "draft_published"
+                    );
+                    assert_eq!(*performer.title.borrow(), expected);
+                }
+                None => {
+                    let refusal = match outcome {
+                        Err(error) => error.to_string(),
+                        Ok((report, _)) => format!("{:?}", report.failure),
+                    };
+                    assert!(refusal.contains("title"), "{title:?}: {refusal}");
+                    if title.is_none() {
+                        assert!(
+                            refusal.contains("homeboy agent-task recover <ID> --title"),
+                            "{refusal}"
+                        );
+                    }
+                    assert!(!performer.created.get(), "{title:?} must not publish");
+                }
+            }
+        }
     });
 }
 

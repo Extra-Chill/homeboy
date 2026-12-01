@@ -304,6 +304,10 @@ fn recovery_request(mut args: RecoverArgs) -> homeboy::core::Result<CookRecovery
             args.review_form_author.as_deref(),
         )?,
         review_overrides: super::review::parse_review_overrides(&args.review_overrides)?,
+        title: args
+            .title
+            .map(|title| title.trim().to_string())
+            .filter(|title| !title.is_empty()),
     };
     Ok(CookRecoveryRequest {
         preflight: args.preflight,
@@ -696,9 +700,19 @@ mod tests {
             vec!["--publish"],
             vec!["--evidence", "passed"],
             vec!["--publish", "--evidence", "passed", "--publish-partial"],
+            vec!["--title", "fix: x", "--publish-partial"],
         ] {
             assert!(parse(&extra).is_err());
         }
+        // `--title` is the publication title the refusal names (#19749).
+        let Commands::AgentTask(task) = parse(&["--title", " fix: x "]).unwrap().command else {
+            panic!("agent-task")
+        };
+        let AgentTaskCommand::Recover(args) = task.command else {
+            panic!("recover")
+        };
+        let request = super::recovery_request(args).unwrap();
+        assert_eq!(request.publish.title.as_deref(), Some("fix: x"));
         let temp = tempfile::tempdir().unwrap();
         let file = temp.path().join("evidence.txt");
         std::fs::write(&file, "Live acceptance passed.").unwrap();
