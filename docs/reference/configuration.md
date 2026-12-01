@@ -154,6 +154,7 @@ persisted default that would silently apply to every future sweep.
 ### `NotificationConfig`
 
 - `default_transport` — Optional installed extension transport used only when a completed operation has no persisted route.
+- `transport_env` — Non-secret environment every notification transport on this host runs with, whichever process delivers (CLI, local daemon, or runner service daemon). A variable the delivering process sets itself wins. Secret-looking keys are refused; pass secrets as `*_FILE` paths.
 
 ### `ResidentServiceConfig`
 
