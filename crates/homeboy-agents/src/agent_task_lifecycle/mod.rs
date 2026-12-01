@@ -19,7 +19,7 @@ use crate::agent_task_scheduler::{
 use homeboy_core::run_lifecycle_record::{
     ArtifactRetentionLifecycle, ArtifactRetentionStatus, CleanupLifecycle, CleanupState,
     ExternalRuntimeId, ProviderRuntimeLifecycle, ProviderRuntimeState, RunExecutionState,
-    RunHeartbeat, RunLifecycleRecord, RUN_LIFECYCLE_RECORD_SCHEMA,
+    RunLifecycleRecord, RUN_LIFECYCLE_RECORD_SCHEMA,
 };
 use homeboy_core::{paths, Error, ErrorCode, Result};
 

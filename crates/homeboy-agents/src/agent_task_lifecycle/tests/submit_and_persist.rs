@@ -1241,7 +1241,6 @@ fn cook_progress_is_durable_across_active_and_terminal_lifecycle_states() {
     );
     assert!(active.metadata["cook_progress"]["elapsed_ms"].is_u64());
     assert!(active.metadata["cook_progress"]["phase_started_at"].is_string());
-    assert!(active.lifecycle.heartbeat.is_some());
 
     for (phase, owner) in [
         ("queue_admission", "cook_queue"),
@@ -2986,16 +2985,12 @@ fn disconnected_proxy_projects_terminal_child_aggregate_once_reachable() {
     reconcile_runner_job_snapshot_in_store(&lifecycle_store, &mut record, &running_snapshot)
         .expect("remote process heartbeat is retained");
     assert_eq!(record.metadata["phase"], "executing");
-    let heartbeat = record
-        .lifecycle
-        .heartbeat
-        .clone()
-        .expect("confirmed heartbeat");
+    let heartbeat = record.updated_at.clone().expect("confirmed heartbeat");
 
     record.annotate_runner_disconnected();
     assert_eq!(record.metadata["runner_liveness"], "disconnected");
     assert_eq!(record.stale_running_reason(), Some("runner_disconnected"));
-    assert_eq!(record.lifecycle.heartbeat, Some(heartbeat));
+    assert_eq!(record.updated_at, Some(heartbeat));
 
     let child_plan = test_plan();
     let mut child_aggregate = succeeded_aggregate(&child_plan);
@@ -3840,7 +3835,6 @@ fn submitted_run_can_be_loaded_marked_running_and_completed() {
             running.lifecycle.execution.state,
             RunExecutionState::Running
         );
-        assert!(running.lifecycle.heartbeat.is_some());
         assert_eq!(completed.state(), RunExecutionState::Succeeded);
         assert_eq!(completed.tasks[0].state(), ControlPlaneState::Succeeded);
         assert_eq!(

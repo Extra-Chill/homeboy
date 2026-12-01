@@ -2019,7 +2019,7 @@ fn reachable_running_child_clears_disconnected_liveness_and_refreshes_heartbeat(
     )
     .expect("running proxy");
     record.annotate_runner_disconnected();
-    let disconnected_heartbeat = record.lifecycle.heartbeat.clone();
+    let disconnected_updated_at = record.updated_at.clone();
 
     let mut snapshot = terminal_child_snapshot(&succeeded_aggregate(&test_plan()));
     snapshot.job.status = homeboy_core::api_jobs::JobStatus::Running;
@@ -2031,7 +2031,7 @@ fn reachable_running_child_clears_disconnected_liveness_and_refreshes_heartbeat(
     assert_eq!(record.metadata["runner_liveness"], "reachable");
     assert!(!record.is_stale_running());
     assert!(record.metadata.get("retryable").is_none());
-    assert_ne!(record.lifecycle.heartbeat, disconnected_heartbeat);
+    assert_ne!(record.updated_at, disconnected_updated_at);
 }
 
 #[test]

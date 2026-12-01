@@ -1878,19 +1878,10 @@ fn local_reservation_advances_heartbeat_to_execution_start() {
         let started_at = record.metadata["provider_executions"][0]["started_at"]
             .as_str()
             .expect("running execution start recorded");
-        let heartbeat = record
-            .lifecycle
-            .heartbeat
-            .as_ref()
-            .expect("heartbeat advanced on reservation");
         assert_eq!(
-            heartbeat.last_seen_at, started_at,
-            "heartbeat should advance to provider-execution start for a local cook"
-        );
-        assert_eq!(
-            heartbeat.owner_pid,
-            Some(std::process::id()),
-            "a local cook's owner PID is the reserving process"
+            record.updated_at.as_deref(),
+            Some(started_at),
+            "the run's last write should advance to provider-execution start for a local cook"
         );
     });
 }

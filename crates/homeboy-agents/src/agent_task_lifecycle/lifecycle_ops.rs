@@ -3026,7 +3026,6 @@ pub fn mark_running_in_store(
             let reclaimed_stale = record.state() == RunExecutionState::Running;
             record.updated_at = Some(now_timestamp());
             start_run(record);
-            update_lifecycle_heartbeat(record);
             record.record_runner_metadata(reclaimed_stale);
             Some(AgentTaskTransition::Advance {
                 kind: AgentTaskAdvance::Start,
@@ -3221,7 +3220,6 @@ pub fn reserve_provider_execution_in_store(
         // heartbeat are owned by the runner, not the controller reserving here.
         if !record.is_runner_backed() {
             record.updated_at = Some(started_at);
-            update_lifecycle_heartbeat(record);
         }
         reservation = ProviderExecutionReservation::Acquired;
         true
@@ -3516,7 +3514,6 @@ pub fn record_cook_progress_with_activity_in_store(
             && (!record.is_runner_backed() || record.is_controller_pre_provider_phase())
         {
             record.updated_at = Some(now_timestamp());
-            update_lifecycle_heartbeat(record);
         }
         true
     })?;
@@ -3975,7 +3972,6 @@ pub(crate) fn record_provider_execution_progress(
         }
         execution["heartbeat_at"] = json!(now);
         execution["heartbeat_source"] = json!(source);
-        update_lifecycle_heartbeat(record);
         true
     })?;
     record.ok_or_else(|| {

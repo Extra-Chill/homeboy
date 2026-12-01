@@ -14,29 +14,27 @@ pub fn lifecycle_action_eligibility(
     record: &AgentTaskRunRecord,
     plan: Option<&AgentTaskPlan>,
 ) -> ControlPlaneActionEligibilityReport {
-    lifecycle_action_eligibility_with_roots(record, plan, None, false)
+    lifecycle_action_eligibility_fenced(record, plan, false)
 }
 
 /// `fenced` is the Cook index's mission fence ([`super::cook_cancellation_fence`]).
-pub(crate) fn lifecycle_action_eligibility_with_roots(
+pub(crate) fn lifecycle_action_eligibility_fenced(
     record: &AgentTaskRunRecord,
     plan: Option<&AgentTaskPlan>,
-    roots: Option<&homeboy_core::paths::PathRoots>,
     fenced: bool,
 ) -> ControlPlaneActionEligibilityReport {
-    let jobs = match roots {
-        Some(roots) => super::run_owner::SupervisorJobs::for_record_in_roots(record, roots),
-        None => super::run_owner::SupervisorJobs::default(),
-    };
-    let state =
-        CookRunState::of_at(record, chrono::Utc::now(), &jobs).with_cook_index_fence(fenced);
-    project_action_eligibility(record, plan, roots, &state)
+    let state = CookRunState::of_at(
+        record,
+        chrono::Utc::now(),
+        &super::run_owner::SupervisorJobs::default(),
+    )
+    .with_cook_index_fence(fenced);
+    project_action_eligibility(record, plan, &state)
 }
 
 fn project_action_eligibility(
     record: &AgentTaskRunRecord,
     plan: Option<&AgentTaskPlan>,
-    roots: Option<&homeboy_core::paths::PathRoots>,
     state: &CookRunState,
 ) -> ControlPlaneActionEligibilityReport {
     if record.metadata.get("cook_id").is_some() && super::legal_actions(state).is_empty() {
@@ -60,7 +58,7 @@ fn project_action_eligibility(
     };
     let resume = resume_availability(record, state);
     let placement_update = placement_update_availability(record, state);
-    let retry = retry_availability(record, state, plan, roots);
+    let retry = retry_availability(record, state, plan);
     let reconcile = reconcile_availability(record, state);
 
     ControlPlaneActionEligibilityReport {
@@ -336,7 +334,6 @@ fn retry_availability(
     record: &AgentTaskRunRecord,
     state: &CookRunState,
     plan: Option<&AgentTaskPlan>,
-    roots: Option<&homeboy_core::paths::PathRoots>,
 ) -> (ControlPlaneActionAvailability, String) {
     if resource_guard_blocks_replay(record, state) {
         return unavailable(
@@ -363,12 +360,7 @@ fn retry_availability(
         return unavailable(super::unmaterialized_cook_retry_error(record).message);
     }
     if record.metadata["cook_id"].is_string() {
-        // The projection reads the same installation the record came from.
-        let admission = match roots {
-            Some(roots) => Ok(super::AgentTaskLifecycleStore::new(roots.clone())),
-            None => super::AgentTaskLifecycleStore::from_environment(),
-        }
-        .and_then(|store| {
+        let admission = super::AgentTaskLifecycleStore::from_environment().and_then(|store| {
             crate::agent_task_service::retry_admission_for_projection(&store, &record.run_id)
         });
         match admission {
@@ -588,7 +580,7 @@ mod tests {
                 assert!(record.execution_custody().is_none());
             }
             let state = CookRunState::of_at(&record, now, &jobs);
-            let report = project_action_eligibility(&record, None, None, &state);
+            let report = project_action_eligibility(&record, None, &state);
             assert_eq!(classify_liveness(&record, now, &jobs), liveness, "{label}");
             assert_eq!(
                 decision(&report, ControlPlaneAction::Cancel),

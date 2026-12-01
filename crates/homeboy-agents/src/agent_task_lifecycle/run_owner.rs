@@ -143,21 +143,6 @@ pub(crate) struct SupervisorJobs {
 }
 
 impl SupervisorJobs {
-    pub(crate) fn for_record_in_roots(
-        record: &AgentTaskRunRecord,
-        roots: &homeboy_core::paths::PathRoots,
-    ) -> Self {
-        if supervisor_step_job_id(record).is_none() {
-            return Self::default();
-        }
-        let path = homeboy_core::paths::observation_db_in_root(roots.data());
-        let status = homeboy_core::daemon::read_status_at_paths(
-            homeboy_core::paths::daemon_state_file_in_root(roots.config()),
-            path.clone(),
-        );
-        Self::read_at(status, Ok(path))
-    }
-
     #[cfg(test)]
     pub(crate) fn observed(live: impl IntoIterator<Item = Uuid>) -> Self {
         Self {

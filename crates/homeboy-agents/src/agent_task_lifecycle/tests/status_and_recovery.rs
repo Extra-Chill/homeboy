@@ -998,15 +998,6 @@ fn detached_lab_handoff_persists_inspectable_running_record() {
             assert_eq!(loaded.metadata["runner_id"], "homeboy-lab");
             assert_eq!(loaded.metadata["runner_job_id"], "job-123");
             assert!(!loaded.is_stale_running());
-            assert!(loaded.lifecycle.heartbeat.is_some());
-            assert_eq!(
-                loaded
-                    .lifecycle
-                    .heartbeat
-                    .as_ref()
-                    .map(|heartbeat| heartbeat.last_seen_at.as_str()),
-                loaded.updated_at.as_deref()
-            );
             assert_eq!(log.events.len(), 1);
             assert!(artifacts.evidence_refs.is_empty());
         }
