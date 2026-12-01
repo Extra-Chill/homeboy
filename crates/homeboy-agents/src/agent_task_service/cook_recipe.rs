@@ -2890,6 +2890,20 @@ pub(crate) fn has_unambiguous_zero_execution(
         && !agent_task_lifecycle::CookRunState::accepted_lab_handoff(record)
 }
 
+/// The run that speaks for a Cook or attempt id: what `agent-task status
+/// <id>` reports, a workflow `cook` item settles with, and `workflow status`
+/// lists for that item (#19703). A Cook with a recipe follows continuation
+/// authority (its latest attempt); any other id resolves to its reader target.
+pub fn cook_subject_run_id(cook_or_attempt_id: &str) -> Result<String> {
+    if recipe_exists(cook_or_attempt_id)? {
+        return resolve_cook_continuation_run_id(cook_or_attempt_id);
+    }
+    agent_task_lifecycle::resolve_cook_reader_run_id_in_store(
+        &agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?,
+        cook_or_attempt_id,
+    )
+}
+
 /// Resolve a Cook identifier to its latest durable attempt. Candidate selection
 /// is promotion authority, not continuation authority: a failed gate-feedback
 /// attempt must remain the source of the next retry.

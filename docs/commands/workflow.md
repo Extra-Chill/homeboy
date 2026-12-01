@@ -14,7 +14,7 @@ homeboy runs list --kind workflow
 homeboy [--placement auto|lab|lab-or-local|local] workflow ab <component|path> --base <ref> --candidate <ref> --run <command> --compare <path-or-glob>... [--instance NAME] [--wait]
 ```
 
-`workflow status` is the compact view of one instance, read from the same snapshot as `runs show`: the instance state, each child Cook id (a fanout or cook-batch child, or a `cook` step's run) with its state and phase, its candidate or pull request, and the next action. `workflow run` and `agent-task fanout cook-batch --run-plan` name it as their `status_command`.
+`workflow status` is the compact view of one instance, read from the same snapshot as `runs show`: the instance state, each child Cook id (a fanout or cook-batch child, or a `cook` step's run) with its state and phase, its candidate or pull request (`pr_url` once the Cook has published), and the next action. Each Cook's `state` is the Cook's own state as `homeboy agent-task status <cook>` reports it: an item is `succeeded` only when its Cook is, never because the workflow item settled `succeeded`. An item whose Cook run cannot be read reports `unknown` with `homeboy agent-task status <cook>` as its next action, and cook-batch `counts` include `unknown`. `workflow run` and `agent-task fanout cook-batch --run-plan` name it as their `status_command`.
 
 A workflow pre-defines multi-step and repeating agent work and runs it mechanically: steps run in dependency order, and gates decide which step runs next. The definition format is `homeboy/workflow/v1` (JSON).
 
