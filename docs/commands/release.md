@@ -432,6 +432,14 @@ With `--dry-run`:
 }
 ```
 
+Every dry-run result also carries `commit_plan`, the commit-level reasoning behind the preview, read from local history only. It is present for CI-owned components and for blocked or invalid plans (`skipped_reason: "release-plan-invalid"`):
+
+- `latest_tag`, `range`: the release tag and the `<tag>..HEAD` range the commits come from
+- `commits`: each commit in the component's release pathspec, with `sha`, `subject`, `category` (`breaking`, `feature`, `fix`, `docs`, ...), `bump` (absent when the commit is skipped), and `reason`
+- `bump`, `bump_reason`: the effective bump and why the commits produce it
+- `current_version`, `new_version`: the version before and after the bump
+- `invalid_rules`: for an invalid plan, each validation rule (`rule`, `problem`) that rejected it
+
 ### CI / bot semver recommendation example
 
 For automation, run a dry-run and persist the structured payload with the global
@@ -523,11 +531,12 @@ A component whose CI cuts its releases (the reusable homeboy-action release work
 { "release": { "owner": "ci" } }
 ```
 
-`release.owner` defaults to `local`, the existing behaviour. With `"ci"`, `homeboy release <component>` (including `--dry-run` and `--project` batch selection) builds no plan, dispatches no preflight gate, records no readiness operation, and creates no commit, tag, or GitHub Release. It reads local git state only (no fetch) and exits `0` with:
+`release.owner` defaults to `local`, the existing behaviour. With `"ci"`, `homeboy release <component>` (including `--dry-run` and `--project` batch selection) builds no step plan, dispatches no preflight gate, records no readiness operation, and creates no commit, tag, or GitHub Release. It reads local git state only (no fetch) and exits `0` with:
 
 - `status: "ci_owned"` and `skipped_reason: "release-owned-by-ci"`
 - `tag`: the latest local release tag
 - `ci_release`: `owner`, `latest_tag`, `latest_tag_commit`, `head_commit`, `head_released` (whether the latest tag points at HEAD), `ci_release_url`, `next_action` (for example `gh run list --repo owner/repo --limit 5`), and `ci_caller_marker`
+- with `--dry-run`, `commit_plan` next to `ci_release` (see below), and `bump_type`, `releasable_commits`, and `new_version` taken from it
 
 Batch summaries count these components under `ci_owned`. They are not counted as skipped or failed, so a batch made up only of CI-owned components exits `0`.
 

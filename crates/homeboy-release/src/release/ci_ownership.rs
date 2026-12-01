@@ -113,17 +113,40 @@ pub(crate) fn ci_owned_release_result_for(
         (None, _) => summary.push("No local release tag found yet.".to_string()),
     }
     summary.push(format!("Follow the CI release: {}", ownership.next_action));
-    let new_version = super::version::read_component_version(component)
+    let mut new_version = super::version::read_component_version(component)
         .ok()
         .map(|info| info.version);
+    // A preview still renders the commit plan: ownership sits next to it, not
+    // in place of it (#19675).
+    let mut bump_type = "none".to_string();
+    let mut releasable_commits = 0;
+    let commit_plan = if input.dry_run {
+        match ReleaseScope::resolve(component, &input.component_id)
+            .and_then(|scope| super::commit_plan::build(input, component, &scope))
+        {
+            Ok((plan, releasable)) => {
+                summary.push(format!("Plan: {}", plan.bump_reason));
+                bump_type = plan.bump.clone();
+                releasable_commits = releasable;
+                new_version = plan.new_version.clone();
+                Some(plan)
+            }
+            Err(error) => {
+                summary.push(format!("Could not build the commit plan: {error}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     Some(ReleaseCommandResult {
         component_id: input.component_id.clone(),
         status: CI_OWNED_STATUS.to_string(),
         phase: super::workflow::release_execution_plan(input).phase,
-        bump_type: "none".to_string(),
+        bump_type,
         dry_run: input.dry_run,
-        releasable_commits: 0,
+        releasable_commits,
         new_version,
         tag: ownership.latest_tag.clone(),
         skipped_reason: Some(CI_OWNED_REASON.to_string()),
@@ -135,6 +158,7 @@ pub(crate) fn ci_owned_release_result_for(
         changelog_history_recovery: None,
         readiness: None,
         ci_release: Some(ownership),
+        commit_plan,
     })
 }
 

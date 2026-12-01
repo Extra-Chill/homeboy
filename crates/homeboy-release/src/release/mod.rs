@@ -3,6 +3,7 @@ mod cascade;
 mod cascade_graph;
 mod checkout_guard;
 mod ci_ownership;
+mod commit_plan;
 // "Is my fix released yet?" — commit→release containment and the inverse
 // installed-versus-latest gap (#11754). Public because the CLI surfaces it
 // directly and it is pure git plus release metadata.
@@ -88,7 +89,8 @@ pub use pipeline::run;
 pub use types::readiness_is_valid;
 pub use types::{
     BatchReleaseResult, CiReleaseOwnership, ReleaseCommandInput, ReleaseCommandResult,
-    ReleaseExecutionPlan, ReleasePhase, ReleasePipelineOptions, ReleasePreflightPlacement,
+    ReleaseCommitPlan, ReleaseCommitPlanEntry, ReleaseExecutionPlan, ReleasePhase,
+    ReleasePipelineOptions, ReleasePlanInvalidRule, ReleasePreflightPlacement,
     ReleasePreflightPlacementPolicy, ReleasePreflightSourceIdentity, ReleaseReadinessEnvelope,
     ReleaseReadinessGateResult, ReleaseReadinessLocalOnly, ReleaseReadinessProvenance,
     ReleaseWorkspaceOutput,

@@ -121,6 +121,7 @@ pub(super) fn run_recover(
                 changelog_history_recovery: Some(report),
                 readiness: None,
                 ci_release: None,
+                commit_plan: None,
             },
             None,
             0,
@@ -138,6 +139,7 @@ pub(super) fn run_recover(
             changelog_history_recovery: None,
             readiness: None,
             ci_release: None,
+            commit_plan: None,
         }, Some(super::workspace::output_from_record(&record)), 0));
     }
     if let Some(deployment) = super::deployment::resume_deployment(roots, &input.component_id)? {
@@ -161,6 +163,7 @@ pub(super) fn run_recover(
                 changelog_history_recovery: None,
                 readiness: None,
                 ci_release: None,
+                commit_plan: None,
             },
             None,
             if failed { 1 } else { 0 },
@@ -461,6 +464,7 @@ pub(super) fn run_recover(
                 changelog_history_recovery: None,
                 readiness: None,
                 ci_release: None,
+                commit_plan: None,
             },
             None,
             RECOVERY_INCOMPLETE_EXIT_CODE,
@@ -646,6 +650,7 @@ pub(super) fn run_recover(
             changelog_history_recovery: None,
             readiness: None,
             ci_release: None,
+            commit_plan: None,
         },
         None,
         RECOVERY_INCOMPLETE_EXIT_CODE,
@@ -921,6 +926,7 @@ where
         changelog_history_recovery: None,
         readiness: None,
         ci_release: None,
+        commit_plan: None,
     }))
 }
 
@@ -1071,6 +1077,7 @@ fn recovery_dry_run_result(
         changelog_history_recovery: None,
         readiness: None,
         ci_release: None,
+        commit_plan: None,
     }
 }
 

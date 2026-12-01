@@ -400,7 +400,7 @@ fn commit_rows(commits: &[git::CommitInfo]) -> Vec<ReleaseSemverCommit> {
         .collect()
 }
 
-fn commit_type(category: &git::CommitCategory) -> &'static str {
+pub(super) fn commit_type(category: &git::CommitCategory) -> &'static str {
     match category {
         git::CommitCategory::Breaking => "breaking",
         git::CommitCategory::Feature => "feature",
