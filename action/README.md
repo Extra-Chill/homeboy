@@ -1176,6 +1176,21 @@ manifest (`namespace`, `paths[]` with a `root` of `component`, `home` or
   evict the caches every ref depends on. `key_files` are optional.
   Cache download stores only, never installed trees.
 
+  Restore only ever takes the newest rolling entry, so after a successful
+  save the action deletes the older `<os>-<namespace>-rolling-*` entries on
+  the same ref through the Actions cache API with the job token (entries
+  created after the one just saved, such as a concurrent matrix job's, are
+  kept). This needs `actions: write` on the default-branch workflow:
+
+  ```yaml
+  permissions:
+    contents: read
+    actions: write
+  ```
+
+  Pruning is best-effort: without the permission, or when a delete fails, it
+  logs a warning and the run continues.
+
 ## Process Containment
 
 Every command runs under a supervisor that bounds it with `execution-timeout-seconds`
