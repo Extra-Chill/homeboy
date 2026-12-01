@@ -5738,6 +5738,10 @@ fn diagnose_reports_unavailable_process_streams_without_failing() {
             value["hydrated_evidence"][0]["summary"]["process_streams"][1]["status"],
             "unavailable"
         );
+        assert_eq!(
+            value["causal_chain"][0]["evidence"][0]["uri"],
+            format!("file://{}", evidence_path.display())
+        );
     });
 }
 

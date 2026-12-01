@@ -1158,7 +1158,9 @@ pub(super) fn causal_chain_from_aggregate(aggregate: &AgentTaskAggregate) -> Vec
                 "status": outcome.status,
                 "failure_classification": outcome.failure_classification,
                 "provider_summary": outcome.summary,
-                "evidence_kinds": outcome.evidence_refs.iter().map(|evidence| evidence.kind.clone()).collect::<Vec<_>>(),
+                // Full refs, not just kinds: a reader goes straight from the
+                // diagnosis to the transcript or stream it needs.
+                "evidence": outcome.evidence_refs,
             })
         })
         .collect()
