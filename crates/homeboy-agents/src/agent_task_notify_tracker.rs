@@ -30,11 +30,21 @@ pub(crate) struct GithubIssueRef {
 /// Owner and repo are restricted to GitHub's name charset, so the parsed parts
 /// are safe to place in a probe command line.
 pub(crate) fn github_issue_ref(url: &str) -> Option<GithubIssueRef> {
+    github_thread_ref(url, &["issues"])
+}
+
+/// Parse a GitHub issue or pull request URL. Both share one comment thread,
+/// so a draft PR used as a Cook's tracker receives its notes too.
+pub(crate) fn github_issue_or_pull_ref(url: &str) -> Option<GithubIssueRef> {
+    github_thread_ref(url, &["issues", "pull"])
+}
+
+fn github_thread_ref(url: &str, kinds: &[&str]) -> Option<GithubIssueRef> {
     let path = url.trim().strip_prefix("https://github.com/")?;
     let path = path.split(['#', '?']).next()?.trim_end_matches('/');
     let mut parts = path.split('/');
     let (owner, repo, kind, number) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
-    if kind != "issues" || parts.next().is_some() {
+    if !kinds.contains(&kind) || parts.next().is_some() {
         return None;
     }
     let valid = |name: &str| {

@@ -273,6 +273,12 @@ fn verdict_reason(run: &ControlPlaneRun, gates: &[CookVerdictGate]) -> Option<St
                 publication.unwrap_or("not attempted")
             ),
         }),
+        // The agent ran and deliberately left the worktree unchanged: its
+        // review summary is the outcome, not a missing diagnostic.
+        _ if candidate == Some("no_changes") => Some(format!(
+            "the agent finished without changing the worktree (candidate `no_changes`); its summary is the outcome: homeboy agent-task review {}",
+            run.mission.as_ref().map_or(run.run.as_str(), |cook| cook.as_str())
+        )),
         _ => Some(match run.phase.as_deref() {
             Some(phase) => format!("no failure diagnostic was recorded for `{}` during `{phase}`; inspect execution evidence", state_label(run.state)),
             None => format!("no failure diagnostic was recorded for `{}`; inspect execution evidence", state_label(run.state)),
@@ -452,6 +458,15 @@ mod tests {
             .reason
             .unwrap()
             .contains("no failure diagnostic was recorded"));
+        // A no-change terminal names the agent's summary as its outcome.
+        let mut run = resource(ControlPlaneState::PartialFailure);
+        run.candidate = Some(ControlPlaneStateSummary {
+            id: None,
+            state: "no_changes".to_string(),
+        });
+        let reason = cook_verdict(&run).reason.unwrap();
+        assert!(reason.contains("without changing the worktree"), "{reason}");
+        assert!(reason.contains("homeboy agent-task review agent-task-verdict"));
         let mut run = resource(ControlPlaneState::CandidateRecoverable);
         run.candidate = Some(ControlPlaneStateSummary {
             id: None,
