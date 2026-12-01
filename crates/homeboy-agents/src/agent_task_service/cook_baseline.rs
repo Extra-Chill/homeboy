@@ -657,6 +657,26 @@ fn base_observation_identity(
     serde_json::json!({ "repository": repository, "workspace": relative })
 }
 
+/// Cache key for one base admission. Gate input sources are keyed on content
+/// identity: each Cook snapshots its inputs under its own admission directory,
+/// so the snapshot path would give identical gates a different key per Cook
+/// and rerun the whole base observation (#19670).
+fn base_admission_key(
+    identity: &Value,
+    base_sha: &str,
+    gates: &crate::agent_task_gate::VerifyGateOptions,
+) -> String {
+    let mut gates = gates.clone();
+    for source in &mut gates.input_sources {
+        source.path = None;
+    }
+    let inputs = serde_json::json!([identity, base_sha, gates]);
+    format!(
+        "admission-{:x}",
+        Sha256::digest(inputs.to_string().as_bytes())
+    )
+}
+
 /// Observe all declared gates before paid provider work. The cache includes
 /// placement and gate inputs, not just the SHA, so hosts never share verdicts.
 /// It keys on repository identity rather than the per-Cook worktree path, so
@@ -694,11 +714,7 @@ pub(crate) fn admit_base_gates_observed(
         super::cook::cook_repository_identity_component_id(&options.identity.initial_plan);
     let component = environment.admitted_component_id.clone();
     let identity = base_observation_identity(root, root, component.as_deref());
-    let inputs = serde_json::json!([identity, base_sha, gates]);
-    let key = format!(
-        "admission-{:x}",
-        Sha256::digest(inputs.to_string().as_bytes())
-    );
+    let key = base_admission_key(&identity, base_sha, &gates);
     // Serialize identical admissions across controller processes. Recheck the
     // durable cache only after obtaining the lock; concurrent Cooks must not
     // both pay for the same base observation.
@@ -1643,6 +1659,45 @@ pub(crate) fn git_output_with_env(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn base_admission_key_ignores_per_cook_input_paths_but_not_content() {
+        use crate::agent_task_gate::{
+            AgentTaskGateInputSource, AgentTaskGateRevealPolicy, AgentTaskGateVisibility,
+            VerifyGateOptions,
+        };
+        let gates = |path: &str, program: &str| {
+            let mut gates: VerifyGateOptions =
+                serde_json::from_value(serde_json::json!({})).expect("default gate options");
+            gates.verify = vec![program.to_string()];
+            gates.input_sources = vec![AgentTaskGateInputSource {
+                visibility: AgentTaskGateVisibility::Visible,
+                source_kind: "file".into(),
+                path: Some(path.into()),
+                sha256: format!("sha256:{:x}", sha2::Sha256::digest(program.as_bytes())),
+                size_bytes: program.len() as u64,
+                redaction_policy: AgentTaskGateRevealPolicy::FullEvidence,
+            }];
+            gates
+        };
+        use sha2::Digest;
+        let identity = serde_json::json!({"repository": {"component": "demo"}});
+        let key = |gates| super::base_admission_key(&identity, "base", &gates);
+        let first = key(gates(
+            "/data/agent-task-cook-admissions/cook-a/inputs/1-verify.txt",
+            "cargo test",
+        ));
+        let second = key(gates(
+            "/data/agent-task-cook-admissions/cook-b/inputs/1-verify.txt",
+            "cargo test",
+        ));
+        assert_eq!(first, second);
+        let changed = key(gates(
+            "/data/agent-task-cook-admissions/cook-b/inputs/1-verify.txt",
+            "cargo test --all",
+        ));
+        assert_ne!(first, changed);
+    }
+
     #[test]
     fn lab_baseline_hydration_does_not_resolve_runner_environment_on_controller() {
         homeboy_core::test_support::with_isolated_home(|_| {
