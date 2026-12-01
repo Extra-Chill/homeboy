@@ -888,7 +888,8 @@ const GATE_FAILURE_PROMPT_HEADING_PREFIX: &str = "## Homeboy cook loop: ";
 const GATE_FAILURE_PROMPT_HEADING: &str = "## Homeboy cook loop: deterministic gate failure output";
 
 /// The gate-fix prompt section carrying each failed gate's bounded output
-/// excerpt (#16218), or `None` when no agent-visible excerpt exists.
+/// excerpt (#16218), preceded by its non-empty agent feedback (#19754), or
+/// `None` when no agent-visible excerpt exists.
 fn gate_failure_prompt_section(
     failed_gates: &[AgentTaskCookLoopGateFailure],
     candidate_sha: Option<&str>,
@@ -896,7 +897,13 @@ fn gate_failure_prompt_section(
     let excerpts = failed_gates
         .iter()
         .filter(|failure| !failure.failure_excerpt.is_empty())
-        .map(|failure| format!("```text\n{}\n```", failure.failure_excerpt))
+        .map(|failure| {
+            let excerpt = format!("```text\n{}\n```", failure.failure_excerpt);
+            match failure.agent_feedback.trim() {
+                "" => excerpt,
+                feedback => format!("{feedback}\n\n{excerpt}"),
+            }
+        })
         .collect::<Vec<_>>();
     let workspace = match candidate_sha {
         Some(sha) => format!(
@@ -1558,6 +1565,44 @@ mod tests {
                 .matches(GATE_FAILURE_PROMPT_HEADING)
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn workspace_mutation_gate_feedback_precedes_its_excerpt_in_gate_fix_prompt() {
+        let feedback = "The gate `npm run build` rewrote tracked candidate files (dist/app.js). Lab gates must leave the candidate tree unchanged: commit the regenerated output in the candidate.";
+        let mut gate = failed_gate();
+        gate.stderr = "the gate modified tracked files: dist/app.js".to_string();
+        gate.failure_evidence.as_mut().unwrap().agent_feedback = feedback.to_string();
+        gate.workspace_mutation = Some(crate::agent_task_gate::AgentTaskGateWorkspaceMutation {
+            differing_paths: vec!["dist/app.js".to_string()],
+            expected_tree: "aaa".to_string(),
+            actual_tree: "bbb".to_string(),
+            path_comparison_error: None,
+        });
+        let report = evaluate_cook_loop(AgentTaskCookLoopOptions {
+            source_request: source_request(),
+            promotion_report: promotion_report(
+                AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed),
+                vec![gate],
+            ),
+            attempt: 1,
+            max_attempts: 3,
+            source_run_id: Some("run-19754".to_string()),
+            current_diff: String::new(),
+            review_form: None,
+            metadata: Value::Null,
+        });
+        let request = report.follow_up_request.expect("follow-up request");
+        let excerpt = request.inputs["cook_loop"]["failed_gates"][0]["failure_excerpt"]
+            .as_str()
+            .expect("agent excerpt");
+        assert!(
+            request
+                .instructions
+                .contains(&format!("{feedback}\n\n```text\n{excerpt}\n```")),
+            "{}",
+            request.instructions
         );
     }
 
