@@ -4,6 +4,26 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.515.0] - 2026-12-01
+
+### Added
+- run small changed-since lint/test locally, add runner job show, clarify agent-task lifecycle help
+
+### Fixed
+- keep running ordered gates after an unavailable gate
+- record the detached Lab remote agent run as a span
+- key in-flight Cook dedupe on task URL plus head branch
+- title harvested candidate commits with the agent's review-form title
+- losing the race to drive a Cook is no longer recorded as a Cook failure
+- publish a pinned candidate without depending on the worktree checkout
+- honor --placement for recover --regate gates
+- default homeboy Cooks to a changed-crate test gate instead of the full review test suite
+- derive cook item state from the child Cook and treat cancelled gate jobs as one recoverable state
+- Running Cooks are opaque: live gate phase in status, stall diagnosis, publication deadline with recover takeover, cook IDs in runner job list
+- render one line per gate with a single plain candidate verdict
+- show command, exit code and output tail in runner job logs for running and finished jobs
+- render the commit plan on CI-owned and invalid dry-run previews
+
 ## [0.514.0] - 2026-12-01
 
 ### Added
