@@ -38,55 +38,50 @@ fn render_compact_job_table(payload: &serde_json::Value) -> String {
         .get("live_daemon_job_count")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
-    let mut rows = vec![(
-        "JOB ID".to_string(),
-        "STATE".to_string(),
-        "COMMAND".to_string(),
-    )];
+    let text = |job: &serde_json::Value, key: &str| {
+        job.get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("-")
+            .to_string()
+    };
+    let mut rows = vec![["JOB ID", "STATE", "RUN ID", "COMMAND"].map(str::to_string)];
     if let Some(jobs) = payload.get("jobs").and_then(serde_json::Value::as_array) {
         rows.extend(jobs.iter().filter_map(|job| {
-            Some((
+            Some([
                 job.get("job_id")?.as_str()?.to_string(),
-                job.get("state")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("-")
-                    .to_string(),
-                job.get("command")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("-")
-                    .chars()
-                    .take(60)
-                    .collect(),
-            ))
+                text(job, "state"),
+                text(job, "run_id"),
+                text(job, "command").chars().take(60).collect(),
+            ])
         }));
     }
     let widths = (0..3)
-        .map(|column| {
-            rows.iter()
-                .map(|row| [row.0.len(), row.1.len(), row.2.len()][column])
-                .max()
-                .unwrap_or(0)
-        })
+        .map(|column| rows.iter().map(|row| row[column].len()).max().unwrap_or(0))
         .collect::<Vec<_>>();
     let mut output = format!("Live: {live}\n");
     for (index, row) in rows.iter().enumerate() {
         output.push_str(&format!(
-            "{:<width0$}  {:<width1$}  {}\n",
-            row.0,
-            row.1,
-            row.2,
+            "{:<width0$}  {:<width1$}  {:<width2$}  {}\n",
+            row[0],
+            row[1],
+            row[2],
+            row[3],
             width0 = widths[0],
             width1 = widths[1],
+            width2 = widths[2],
         ));
         if index == 0 {
+            let command_width = rows.iter().map(|row| row[3].len()).max().unwrap_or(0);
             output.push_str(&format!(
-                "{:-<width0$}  {:-<width1$}  {:-<width2$}\n",
+                "{:-<width0$}  {:-<width1$}  {:-<width2$}  {:-<width3$}\n",
+                "",
                 "",
                 "",
                 "",
                 width0 = widths[0],
                 width1 = widths[1],
                 width2 = widths[2],
+                width3 = command_width,
             ));
         }
     }
@@ -188,6 +183,10 @@ fn project_job_list(
                 command: Some(job.command.clone()),
                 owner: job.claim.claimed_by_runner_id.clone(),
                 correlation: job.durable_run_id.clone(),
+                run_id: job.durable_run_id.clone().or_else(|| {
+                    homeboy::core::observation::runs_service::command_run_id_label(&job.command)
+                        .map(str::to_string)
+                }),
                 started_at_ms: job.started_at_ms,
                 logs_command: (!unknown_owner).then(|| {
                     format!(
@@ -825,6 +824,33 @@ mod tests {
         assert!(table.starts_with("Live: 1\n"));
         assert!(table.contains("JOB ID"));
         assert!(table.contains("job-running"));
+    }
+
+    #[test]
+    fn job_list_names_the_run_each_job_executes() {
+        let mut cook = runner_job(
+            "job-cook",
+            JobStatus::Running,
+            &format!(
+                "homeboy agent-task run {} --run-id agent-task-f2420e50-1111",
+                "x".repeat(80)
+            ),
+        );
+        // A job without a durable correlation still names its run.
+        cook.durable_run_id = None;
+        let jobs = project_job_list("lab", &[cook], &[], &JobListFilter::default());
+        assert_eq!(jobs[0].run_id.as_deref(), Some("agent-task-f2420e50-1111"));
+
+        let table = render_compact_job_table(&serde_json::json!({
+            "live_daemon_job_count": 1,
+            "jobs": [serde_json::to_value(&jobs[0]).expect("job entry")],
+        }));
+        let row = table
+            .lines()
+            .find(|line| line.starts_with("job-cook"))
+            .expect("row");
+        assert!(row.contains("agent-task-f2420e50-1111"), "{table}");
+        assert!(table.contains("RUN ID"));
     }
 
     #[test]

@@ -407,20 +407,19 @@ pub fn adopt_cook_candidate(
                     on_spawn: Arc::new({
                         let run_id = gate_run_id.clone();
                         let lifecycle_store = gate_lifecycle_store.clone();
+                        let gates = options.gates.clone();
                         move |pid, command| {
                             lifecycle_store.start_candidate_adoption_gate(
                                 &run_id,
                                 command,
                                 pid,
-                                options.gates.gate_timeout_seconds,
+                                gates.gate_timeout_seconds,
                             )?;
-                            agent_task_lifecycle::record_promotion_progress_in_store(
+                            agent_task_lifecycle::record_promotion_gate_start_in_store(
                                 &lifecycle_store,
                                 &run_id,
-                                "gate",
-                                Some(command),
-                                Some("gate process started"),
-                                None,
+                                command,
+                                gates.gate_position(command),
                             )
                         }
                     }),

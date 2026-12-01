@@ -32,6 +32,31 @@ impl AgentTaskCommand {
         }
     }
 
+    /// Expand an operator-typed run-ID prefix such as `agent-task-f2420e50`
+    /// to the one run or Cook it names, before placement routing reads the ID
+    /// (#19676). Exact reads, PR URLs and cook-batch workflow instances keep
+    /// the ID as typed.
+    pub(crate) fn resolve_run_id_prefix(&mut self) -> homeboy::core::Result<()> {
+        let id = match self {
+            Self::Status(args)
+                if !args.exact
+                    && !crate::agents::agent_task_service::is_github_pull_request_url(
+                        &args.run_id,
+                    ) =>
+            {
+                &mut args.run_id
+            }
+            Self::Diagnose(args) => &mut args.run_id,
+            Self::Cancel(args) => &mut args.run_id,
+            Self::Recover(args) => &mut args.id,
+            _ => return Ok(()),
+        };
+        if !super::super::super::cook_batch::is_workflow_instance(id) {
+            *id = homeboy::agents::agent_task_lifecycle::resolve_run_id_prefix(id)?;
+        }
+        Ok(())
+    }
+
     /// Internal adapters whose request is already exact: `promotion-provider`
     /// carries it on process stdin and `execution-step` names a recorded intent.
     /// The runtime dispatches them before preflight, placement routing or

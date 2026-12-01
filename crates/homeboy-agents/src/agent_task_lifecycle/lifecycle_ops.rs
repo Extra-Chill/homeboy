@@ -7030,6 +7030,78 @@ pub(crate) fn resolve_run_id_in_store(
     }
 }
 
+/// How many durable ids an operator-typed prefix is matched against.
+const RUN_ID_PREFIX_SCAN_LIMIT: i64 = 256;
+
+/// Resolve an operator-typed run or Cook ID, accepting an unambiguous prefix
+/// of one: operator messages abbreviate `agent-task-<uuid>` to its first
+/// segment (#19676). An exact durable run or Cook ID is returned unchanged,
+/// and so is an input no durable id starts with, so the caller's own
+/// not-found answer stands. A prefix of several runs or Cooks is refused
+/// with the candidates it matched.
+pub fn resolve_run_id_prefix(requested: &str) -> Result<String> {
+    resolve_run_id_prefix_in_store(&AgentTaskLifecycleStore::from_environment()?, requested)
+}
+
+/// [`resolve_run_id_prefix`] against explicitly injected durable lifecycle
+/// roots. A pure read: it opens the observation store read-only.
+pub fn resolve_run_id_prefix_in_store(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    requested: &str,
+) -> Result<String> {
+    let known = |id: &str| {
+        lifecycle_store.cook_index_exists(id)
+            || lifecycle_store.record_exists_readonly(id).unwrap_or(false)
+    };
+    if requested.trim().is_empty() || known(requested) {
+        return Ok(requested.to_string());
+    }
+    let Ok(observation) = lifecycle_store.open_observation_readonly() else {
+        return Ok(requested.to_string());
+    };
+    let mut candidates = std::collections::BTreeSet::new();
+    for id in observation.run_ids_with_prefix(requested, RUN_ID_PREFIX_SCAN_LIMIT)? {
+        // An attempt of a Cook resolves to the Cook the prefix names.
+        let cook = homeboy_control_plane_contract::resolve(
+            homeboy_control_plane_contract::IdentityKind::RunId,
+            &id,
+        )
+        .ok()
+        .and_then(|resolved| resolved.mission)
+        .map(|mission| mission.as_str().to_string())
+        .filter(|cook| cook.starts_with(requested) && known(cook));
+        match cook {
+            Some(cook) => {
+                candidates.insert(cook);
+            }
+            None if known(&id) => {
+                candidates.insert(id);
+            }
+            None => {}
+        }
+    }
+    let mut candidates = candidates.into_iter();
+    match (candidates.next(), candidates.next()) {
+        (None, _) => Ok(requested.to_string()),
+        (Some(only), None) => Ok(only),
+        (Some(first), Some(second)) => {
+            let mut matched = vec![first, second];
+            matched.extend(candidates.take(3));
+            Err(Error::validation_invalid_argument(
+                "run_id",
+                format!(
+                    "run ID prefix `{requested}` is ambiguous; it matches {}",
+                    matched.join(", ")
+                ),
+                Some(requested.to_string()),
+                Some(vec![
+                    "Pass more of the run or Cook ID so exactly one matches.".to_string(),
+                ]),
+            ))
+        }
+    }
+}
+
 /// Resolve a Cook ID to the attempt that owns the replayable candidate.
 ///
 /// Aggregate-backed selection stays authoritative. When a run has no

@@ -2136,6 +2136,25 @@ fn plan_recovery_step(
         plan.status = candidate_state.status.to_string();
         plan.step = CookRecoveryStep::Regate;
     }
+    // A live owner that stopped making progress, or outlived the
+    // continuation deadline, no longer owns the Cook: fence it and resume
+    // from the gated candidate through the abandoned-claim recovery (#19676).
+    if !preflight
+        && agent_task_lifecycle::exact_record(&plan.run_id)
+            .ok()
+            .is_some_and(|record| {
+                agent_task_lifecycle::CookRunState::of(&record).phase
+                    == agent_task_lifecycle::CookRunPhase::Continuing
+                    && agent_task_lifecycle::cook_continuation_stall(&record).is_some()
+            })
+        && agent_task_lifecycle::fence_stalled_cook_continuation_in_store(
+            &agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?,
+            &plan.run_id,
+        )?
+        .is_some()
+    {
+        plan = plan_cook_recovery(id)?;
+    }
     // Ownership wins over every operator override.
     // Report the durable claim and progress without touching admission or gates.
     let live_record = agent_task_lifecycle::exact_record(&plan.run_id)

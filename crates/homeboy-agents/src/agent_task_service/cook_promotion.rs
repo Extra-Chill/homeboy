@@ -597,14 +597,13 @@ fn cook_gate_supervision(
         on_spawn: Arc::new({
             let run_id = run_id.clone();
             let gate_store = gate_store.clone();
+            let gates = options.gates.clone();
             move |_, command| {
-                agent_task_lifecycle::record_promotion_progress_in_store(
+                agent_task_lifecycle::record_promotion_gate_start_in_store(
                     &gate_store,
                     &run_id,
-                    "gate",
-                    Some(command),
-                    Some("gate process started"),
-                    None,
+                    command,
+                    gates.gate_position(command),
                 )
             }
         }),

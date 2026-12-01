@@ -1126,6 +1126,33 @@ pub(crate) fn compare_gate_failures(
     base_sha: &str,
     timeout: std::time::Duration,
     component_id: Option<&str>,
+    checkpoint: impl FnMut(usize, usize) -> Result<()>,
+) -> Result<()> {
+    // Every gate started here replays on base; durable progress names it.
+    crate::agent_task_gate::execution_start::with_base_replay(|| {
+        replay_gate_failures_on_base(
+            store,
+            gates,
+            first_gate_index,
+            repro,
+            repository_root,
+            base_sha,
+            timeout,
+            component_id,
+            checkpoint,
+        )
+    })
+}
+
+fn replay_gate_failures_on_base(
+    store: &ObservationStore,
+    gates: &mut [AgentTaskGateReport],
+    first_gate_index: usize,
+    repro: &[String],
+    repository_root: &std::path::Path,
+    base_sha: &str,
+    timeout: std::time::Duration,
+    component_id: Option<&str>,
     mut checkpoint: impl FnMut(usize, usize) -> Result<()>,
 ) -> Result<()> {
     let unresolved = gates

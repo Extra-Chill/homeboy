@@ -991,3 +991,39 @@ fn without_cook_summary(mut value: Value) -> Value {
     value.as_object_mut().unwrap().remove("cook_summary");
     value
 }
+
+/// #19676: lifecycle commands accept the run-ID prefix operator messages print.
+#[test]
+fn lifecycle_commands_expand_an_unambiguous_run_id_prefix() {
+    use crate::commands::agent_task::AgentTaskCommand;
+    use clap::Parser;
+    crate::test_support::with_isolated_home(|_| {
+        let run_id = "agent-task-f2420e50-1c2d-4e5f-8a9b-000000000001";
+        agent_task_lifecycle::submit_plan(&AgentTaskPlan::new(run_id, Vec::new()), Some(run_id))
+            .expect("persist run");
+        for verb in ["status", "diagnose", "cancel", "recover"] {
+            let cli = crate::cli_surface::Cli::try_parse_from([
+                "homeboy",
+                "agent-task",
+                verb,
+                "agent-task-f2420e50",
+            ])
+            .expect("parse lifecycle command");
+            let crate::cli_surface::Commands::AgentTask(mut agent_task) = cli.command else {
+                panic!("agent-task command");
+            };
+            agent_task
+                .command
+                .resolve_run_id_prefix()
+                .expect("resolve prefix");
+            let resolved = match &agent_task.command {
+                AgentTaskCommand::Status(args) => &args.run_id,
+                AgentTaskCommand::Diagnose(args) => &args.run_id,
+                AgentTaskCommand::Cancel(args) => &args.run_id,
+                AgentTaskCommand::Recover(args) => &args.id,
+                _ => unreachable!(),
+            };
+            assert_eq!(resolved, run_id, "{verb}");
+        }
+    });
+}

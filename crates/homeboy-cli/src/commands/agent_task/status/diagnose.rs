@@ -173,6 +173,20 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
             },
         );
     }
+    // A live continuation owner that stopped making progress is the root
+    // cause of a Cook that reads `running` (#19676).
+    if let Some(stall) = agent_task_lifecycle::cook_continuation_stall(&record) {
+        ranked_reasons.insert(
+            0,
+            CollectedDiagnostic {
+                task_id: record.run_id.clone(),
+                class: "agent_task.cook_continuation_stalled".into(),
+                message: stall.message.clone(),
+                source: "cook_continuation".into(),
+                data: serde_json::to_value(&stall).unwrap_or(Value::Null),
+            },
+        );
+    }
     // The canonical Cook verdict, read exactly as `agent-task status --exact`
     // reads it (#15885). The raw lifecycle record can still say `succeeded`
     // for a Cook whose candidate was never verified or published; diagnose
