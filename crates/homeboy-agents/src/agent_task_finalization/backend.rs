@@ -1670,6 +1670,36 @@ mod remote_base_tests {
         }
     }
 
+    /// #19702: publication sets up its own branch from the candidate commit,
+    /// so a worktree an operator left on a detached HEAD still publishes and
+    /// stays where the operator left it.
+    #[test]
+    fn push_from_a_detached_worktree_sets_up_the_publication_branch() {
+        let (repo, _origin) = publication_repo();
+        let path = repo.path().to_str().unwrap().to_string();
+        let commit_sha = git_output(&path, &["rev-parse", "HEAD"]).unwrap();
+        git(repo.path(), &["checkout", "--detach", "main"]);
+        let detached_at = git_output(&path, &["rev-parse", "HEAD"]).unwrap();
+
+        let tracking = RealAgentTaskPrFinalizationBackend
+            .push_branch(&path, &commit_sha, "fix/cook")
+            .expect("detached worktree publishes");
+
+        assert_eq!(tracking.verified_remote_sha, commit_sha);
+        assert_eq!(
+            git_output(&path, &["rev-parse", "refs/heads/fix/cook"]).unwrap(),
+            commit_sha
+        );
+        assert_eq!(
+            git_output(&path, &["rev-parse", "fix/cook@{upstream}"]).unwrap(),
+            commit_sha
+        );
+        assert_eq!(
+            git_output(&path, &["rev-parse", "HEAD"]).unwrap(),
+            detached_at
+        );
+    }
+
     /// #17610: a base advanced on origin after the candidate was gated is
     /// counted from the gated base, fetching the live tip it has never seen.
     #[test]

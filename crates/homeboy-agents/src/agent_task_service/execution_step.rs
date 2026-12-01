@@ -602,6 +602,16 @@ pub fn recovery_step_projection(
         None if delivered => "failed",
         None => "in_flight",
     };
+    // A later publication of the candidate resolves what the failed step
+    // stopped on, so its failure is history rather than a blocker (#19702).
+    let state = if state == "failed"
+        && super::CookDelivery::from_run_metadata(&record.metadata)
+            .is_some_and(|delivery| delivery.published())
+    {
+        "superseded"
+    } else {
+        state
+    };
     let failure = (state == "failed")
         .then(|| {
             let message = job_id
@@ -1699,6 +1709,46 @@ mod input_tests {
             diagnostic_root_cause(&json!({"message": "specific cause"})).unwrap(),
             "specific cause"
         );
+    }
+
+    /// #19702: a recovery step that failed before a later publication of the
+    /// candidate is superseded history, not a blocker beside the PR.
+    #[test]
+    fn publication_supersedes_a_failed_recovery_step() {
+        let context = homeboy_core::test_support::HermeticTestContext::new();
+        let store = AgentTaskLifecycleStore::new(context.path_roots());
+        let mut record: AgentTaskRunRecord = serde_json::from_value(json!({
+            "schema": "homeboy/agent-task-run/v1", "run_id": "run", "plan_id": "plan",
+            "state": "succeeded", "submitted_at": "2026-01-01T00:00:00Z", "plan_path": "/plan",
+        }))
+        .unwrap();
+        record.metadata = json!({
+            "execution_scheduling": {"current_intent_id": "intent-1"},
+            "recovery_step_job": {"intent_id": "intent-1"},
+            "recovery_step_terminal": {
+                "intent_id": "intent-1", "exit_code": 1,
+                "error": {"message": "requested head does not match the checked-out branch"},
+            },
+        });
+        let failed = recovery_step_projection(&store, &record).unwrap();
+        assert_eq!(failed["state"], "failed");
+        assert!(failed["failure"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("requested head"));
+
+        super::super::set_cook_delivery_artifact_for_test(
+            &mut record.metadata,
+            "/finalization",
+            json!({
+                "status": "succeeded_partial",
+                "pr_number": 19686,
+                "pr_url": "https://github.com/Extra-Chill/homeboy/pull/19686",
+            }),
+        );
+        let superseded = recovery_step_projection(&store, &record).unwrap();
+        assert_eq!(superseded["state"], "superseded");
+        assert!(superseded["failure"].is_null());
     }
 
     #[test]

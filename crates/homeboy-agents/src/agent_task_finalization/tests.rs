@@ -1678,6 +1678,52 @@ fn durable_finalization_publishes_clean_synced_recovered_candidate() {
     assert!(backend.created);
 }
 
+/// #19702: a durable candidate publishes by commit to its requested head, so
+/// the worktree's checkout (detached by an operator inspection, or another
+/// branch) does not block it. Without a candidate or head to publish, a
+/// detached worktree names the `worktree_detached` recovery.
+#[test]
+fn durable_publication_owns_its_head_whatever_the_worktree_checkout() {
+    for checkout in ["HEAD", "main"] {
+        let mut gate_proof = successful_gate_proof();
+        gate_proof.promotion.changed_files = vec!["src/lib.rs".to_string()];
+        let mut backend = MockBackend {
+            branch: checkout.to_string(),
+            lifecycle: Some(successful_lifecycle("openai/gpt-5.6-terra")),
+            gate_proof: Some(gate_proof),
+            ..Default::default()
+        };
+        let mut finalization_options = options();
+        finalization_options.manual_finalization = false;
+        finalization_options.head = Some("fix/issue-19702-homeboy".to_string());
+        finalization_options.changed_files = vec!["src/lib.rs".to_string()];
+
+        let report = finalize_pr_with_backend(finalization_options, &mut backend)
+            .expect("durable candidate publishes from a detached worktree");
+
+        assert_eq!(report.status.as_str(), "review_ready", "{checkout}");
+        assert_eq!(
+            report.finalization_outcome.head, "fix/issue-19702-homeboy",
+            "{checkout}"
+        );
+        assert!(backend.pushed && backend.created, "{checkout}");
+    }
+
+    let mut backend = MockBackend {
+        branch: "HEAD".to_string(),
+        changed_files: vec!["src/lib.rs".to_string()],
+        ..Default::default()
+    };
+    let error = finalize_pr_with_backend(options(), &mut backend).expect_err("detached");
+    assert!(
+        error.message.contains("worktree_detached"),
+        "{}",
+        error.message
+    );
+    assert_eq!(error.details["recovery"], "worktree_detached");
+    assert!(!backend.committed && !backend.pushed);
+}
+
 #[test]
 fn durable_finalization_accepts_succeeded_generic_executor_outcome_once() {
     let mut gate_proof = successful_gate_proof();
