@@ -486,6 +486,43 @@ mod tests {
         });
     }
 
+    /// One cancel is terminal: a `candidate_recoverable` Cook whose
+    /// continuation is claimed by a live owner stops holding its task URL
+    /// once its mission is fenced, and the claim is retired (#19738).
+    #[test]
+    fn fenced_continuing_cook_frees_its_task_url() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let cook = "continuing-cook";
+            in_flight_slice(cook, None);
+            let store = AgentTaskLifecycleStore::from_environment().unwrap();
+            store.record_cook_attempt(cook, 1, cook).unwrap();
+            store
+                .mutate_record(cook, |record| {
+                    record.set_state_for_test(
+                        homeboy_lifecycle_contract::RunExecutionState::CandidateRecoverable,
+                    );
+                    record.set_cook_continuation_for_test(Some(
+                        crate::agent_task_lifecycle::CookContinuation::claimed_by_this_process_for_test(cook),
+                    ));
+                    true
+                })
+                .unwrap();
+            let error = refuse_concurrent_task_cook(ROLL_UP, None, None)
+                .expect_err("a live continuation keeps the Cook in flight");
+            assert_eq!(
+                error.details[CONCURRENT_TASK_COOK_DETAIL]["phase"],
+                "continuing"
+            );
+
+            crate::agent_task_lifecycle::fence_cook_mission_in_store(&store, cook, None).unwrap();
+
+            refuse_concurrent_task_cook(ROLL_UP, None, None)
+                .expect("a fenced Cook no longer holds its task URL");
+            let record = store.read_record(cook).unwrap();
+            assert!(crate::agent_task_service::live_cook_continuation(&record).is_none());
+        });
+    }
+
     /// The typed handoff is the only root marker; the retired metadata key
     /// is not authority (#19364).
     #[test]

@@ -93,13 +93,17 @@ pub(super) fn acquire(
 }
 
 /// The identity and status of `cook_id` while it is in flight. A Cook whose
-/// admission never became durable, or that is terminal, frees the key.
+/// admission never became durable, that is terminal, or whose mission is
+/// fenced frees the key: one cancel is terminal for the Cook (#19738).
 pub(super) fn in_flight_cook(
     store: &CookRecipeStore,
     lifecycle: &AgentTaskLifecycleStore,
     cook_id: &str,
 ) -> Option<Value> {
     let record = super::cook_observation_in_store(lifecycle, cook_id).ok()?;
+    if crate::agent_task_lifecycle::cook_cancellation_fence(lifecycle, &record).is_some() {
+        return None;
+    }
     let state = CookRunState::of(&record);
     let driven = store.cook_driver_held(cook_id).unwrap_or(false);
     if !driven && !state.phase.is_in_flight() {
