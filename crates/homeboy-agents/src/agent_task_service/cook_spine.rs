@@ -22,7 +22,6 @@ struct ResolvedCookAdmission {
     recipe: super::cook_recipe::AgentTaskCookRecipe,
     existing_recipe: bool,
     materialized_by_invocation: bool,
-    materialized_run: crate::agent_task_lifecycle::AgentTaskRunRecord,
     persisted_finalization: bool,
     verification_pending_continuation: bool,
 }
@@ -224,7 +223,6 @@ fn resolve_cook_admission(
         recipe,
         existing_recipe,
         materialized_by_invocation,
-        materialized_run,
         persisted_finalization,
         verification_pending_continuation,
     }))
@@ -248,19 +246,9 @@ fn admit_cook_spine(
         mut recipe,
         existing_recipe,
         materialized_by_invocation,
-        materialized_run,
         persisted_finalization,
         verification_pending_continuation,
     } = *resolved;
-    // Snapshot before report_cook_progress overwrites the phase. Older Cooks
-    // have no started notification marker, so a continuation must not label a
-    // previously running or completed attempt as newly started.
-    let previously_started = materialized_run
-        .metadata
-        .get("cook_progress")
-        .and_then(|progress| progress.get("phase"))
-        .and_then(Value::as_str)
-        .is_some_and(|phase| phase != "durable_identity");
     report_cook_progress(
         lifecycle_store,
         durable_observer,
@@ -286,7 +274,6 @@ fn admit_cook_spine(
             .first()
             .map(|task| task.executor.backend.clone())
             .unwrap_or_default(),
-        previously_started,
     );
     if !verification_pending_continuation
         && !persisted_finalization
