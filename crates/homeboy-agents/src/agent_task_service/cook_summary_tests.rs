@@ -274,3 +274,36 @@ fn attempt_without_a_candidate_carries_the_agents_bounded_reason() {
     assert_eq!(bounded.chars().count(), 160);
     assert!(bounded.ends_with('…'));
 }
+
+/// A Cook's terminal notification outcome is on its summary, so a rejected
+/// route is visible without opening the transport's dead letters.
+#[test]
+fn summary_carries_the_cooks_terminal_notification_outcome() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_data_root(
+        dir.path().to_path_buf(),
+    );
+    let failed = record(RunExecutionState::Failed, json!({ "cook_id": "cook-1" }));
+    assert_eq!(cook_summary_in_store(&store, &failed).notification, None);
+    for (outcome, line) in [
+        (
+            json!({ "status": "delivered", "error_class": null }),
+            "delivered",
+        ),
+        (
+            json!({ "status": "rejected", "error_class": "transport_rejected", "rejection_reason": "invalid_route" }),
+            "rejected: invalid_route",
+        ),
+        (
+            json!({ "status": "not_configured", "error_class": "not_configured" }),
+            "not_configured",
+        ),
+    ] {
+        store
+            .write_cook_notification_outcome("cook-1", &outcome)
+            .expect("write outcome");
+        let summary = cook_summary_in_store(&store, &failed);
+        summary.validate().expect("valid summary");
+        assert_eq!(summary.notification.as_deref(), Some(line));
+    }
+}

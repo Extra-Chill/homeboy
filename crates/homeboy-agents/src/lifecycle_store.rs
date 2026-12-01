@@ -791,6 +791,18 @@ impl AgentTaskLifecycleStore {
         write_private_json(&path, outcome)
     }
 
+    /// The persisted terminal notification outcome in this store's own Cook
+    /// directory, if one was recorded.
+    pub fn read_cook_notification_outcome(&self, cook_id: &str) -> Result<Option<Value>> {
+        let path = self
+            .cook_dir(&sanitize_run_id(cook_id))
+            .join("notification-outcome.json");
+        if !path.exists() {
+            return Ok(None);
+        }
+        read_json(&path).map(Some)
+    }
+
     /// Claim the one terminal notification this store's Cook may deliver.
     ///
     /// The `O_EXCL` marker is created in this store's own Cook directory, so
