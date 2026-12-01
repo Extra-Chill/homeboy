@@ -3581,7 +3581,7 @@ esac
                 >= 2,
             "{probes}\n{report:#}"
         );
-        let gate = recipe.gate_policy["verify"][1]
+        let gate = recipe.gate_policy["verify"][0]
             .as_str()
             .unwrap()
             .replace("__HOMEBOY_COOK_BASE_SHA__", &base);

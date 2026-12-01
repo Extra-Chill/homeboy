@@ -104,7 +104,9 @@ pub(super) fn apply_component_lint_gate(
     }
     // Promotion binds this token to the harvested candidate's recorded base SHA.
     let gate = changed_component_lint_gate(&siblings, "__HOMEBOY_COOK_BASE_SHA__")?;
-    args.gates.push_controller_verify(gate);
+    // Lint takes seconds and is what CI most often rejects, so it runs first
+    // rather than waiting behind long test gates (#19718).
+    args.gates.prepend_controller_verify(gate);
     Ok(())
 }
 

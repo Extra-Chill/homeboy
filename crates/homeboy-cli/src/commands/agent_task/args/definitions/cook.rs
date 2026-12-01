@@ -581,6 +581,23 @@ impl VerifyGateArgs {
         self.verify.push(program);
     }
 
+    /// Declare a controller-derived public gate ahead of every other gate, so
+    /// a cheap check produces evidence before long suites run (#19718).
+    pub(crate) fn prepend_controller_verify(&mut self, program: String) {
+        if self.verify.contains(&program) || self.private_verify.contains(&program) {
+            return;
+        }
+        self.input_sources.insert(
+            0,
+            inline_gate_source(
+                &program,
+                AgentTaskGateVisibility::Visible,
+                AgentTaskGateRevealPolicy::FullEvidence,
+            ),
+        );
+        self.verify.insert(0, program);
+    }
+
     /// Resolve file inputs while the controller invocation directory still owns
     /// relative-path semantics, before Cook can provision or dispatch anything.
     pub(crate) fn snapshot_file_inputs(&mut self) -> homeboy::core::Result<()> {
