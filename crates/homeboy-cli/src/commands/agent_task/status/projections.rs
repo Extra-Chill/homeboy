@@ -780,7 +780,6 @@ pub(super) fn enforce_compact_status_budget(mut value: Value) -> Value {
     // command always survive this final pass.
     for section in [
         "durable_candidate",
-        "notification_delivery",
         "notification_resolution",
         "transport_recovery",
         "waiting_for",

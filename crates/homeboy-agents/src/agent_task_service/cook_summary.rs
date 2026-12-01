@@ -32,7 +32,9 @@ pub(crate) fn cook_summary_in_store(
     store: &AgentTaskLifecycleStore,
     record: &AgentTaskRunRecord,
 ) -> CookSummary {
-    cook_summary_with_attempts(record, &cook_attempt_records(store, record))
+    let mut summary = cook_summary_with_attempts(record, &cook_attempt_records(store, record));
+    summary.notification = notification_line(store, record);
+    summary.bounded()
 }
 
 /// Project `record` with the Cook's attempt records, oldest first. With no
@@ -237,7 +239,31 @@ fn project_summary(record: &AgentTaskRunRecord) -> CookSummary {
         delivery: publication
             .map(|publication| publication.delivery.clone())
             .unwrap_or_default(),
+        notification: None,
     }
+}
+
+/// `<status>` or `<status>: <reason>` from the Cook's persisted terminal
+/// notification outcome, so a rejected or unconfigured notification is visible
+/// on every Cook read instead of only in the transport's dead letters.
+fn notification_line(
+    store: &AgentTaskLifecycleStore,
+    record: &AgentTaskRunRecord,
+) -> Option<String> {
+    let cook_id = record.metadata.get("cook_id").and_then(Value::as_str)?;
+    let outcome = store
+        .read_cook_notification_outcome(cook_id)
+        .ok()
+        .flatten()?;
+    let status = outcome.get("status").and_then(Value::as_str)?;
+    let reason = ["rejection_reason", "error_class", "suppression_reason"]
+        .iter()
+        .find_map(|key| outcome.get(*key).and_then(Value::as_str))
+        .filter(|_| status != "delivered");
+    Some(match reason {
+        Some(reason) if reason != status => format!("{status}: {reason}"),
+        _ => status.to_string(),
+    })
 }
 
 /// The summary of the run `run_id` names, read without initializing or

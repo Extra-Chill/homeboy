@@ -31,6 +31,9 @@ pub const COOK_SUMMARY_REASON_MAX_CHARS: usize = 512;
 /// Character bound of one gate's `reason`.
 pub const COOK_SUMMARY_GATE_REASON_MAX_CHARS: usize = 256;
 
+/// Character bound of `notification`.
+pub const COOK_SUMMARY_NOTIFICATION_MAX_CHARS: usize = 96;
+
 /// Bound on the task items the summary's delivery accounting reports.
 pub const COOK_SUMMARY_DELIVERY_LIMIT: usize = 16;
 
@@ -136,6 +139,12 @@ pub struct CookSummary {
     /// `not_delivered` item makes the Cook status `succeeded_partial`.
     #[serde(default)]
     pub delivery: Vec<CookDeliveryItem>,
+    /// The Cook's terminal notification outcome, as `<status>` or
+    /// `<status>: <reason>` (`delivered`, `queued`, `rejected: invalid_route`,
+    /// `not_configured`, ...). Absent until a terminal notification was
+    /// attempted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification: Option<String>,
 }
 
 impl CookSummary {
@@ -162,6 +171,7 @@ impl CookSummary {
             pr_url,
             why_no_pr,
             delivery: Vec::new(),
+            notification: None,
         }
         .bounded()
     }
@@ -199,6 +209,10 @@ impl CookSummary {
                 .as_deref()
                 .map(|reason| truncated(reason, COOK_SUMMARY_GATE_REASON_MAX_CHARS));
         }
+        self.notification = self
+            .notification
+            .as_deref()
+            .map(|notification| truncated(notification, COOK_SUMMARY_NOTIFICATION_MAX_CHARS));
         // Undelivered items are the accounting's point: keep them first.
         self.delivery.sort_by_key(CookDeliveryItem::is_delivered);
         self.delivery.truncate(COOK_SUMMARY_DELIVERY_LIMIT);
@@ -288,6 +302,9 @@ impl CookSummary {
             .why_no_pr
             .as_ref()
             .is_some_and(|reason| reason.chars().count() > COOK_SUMMARY_REASON_MAX_CHARS)
+            || self.notification.as_ref().is_some_and(|notification| {
+                notification.chars().count() > COOK_SUMMARY_NOTIFICATION_MAX_CHARS
+            })
             || self.serialized_len() > COOK_SUMMARY_MAX_BYTES
         {
             return Err("cook summary exceeds its size bounds".to_string());
@@ -336,8 +353,14 @@ mod tests {
                 status: CookDeliveryItemStatus::NotDelivered,
                 reason: Some("out of scope".to_string()),
             }],
+            notification: Some("rejected: invalid_route".to_string()),
         };
         summary.validate().expect("valid");
+        let mut long = summary.clone();
+        long.notification = Some("x".repeat(COOK_SUMMARY_NOTIFICATION_MAX_CHARS + 1));
+        assert!(long.validate().is_err());
+        long = long.bounded();
+        long.validate().expect("bounded notification is valid");
         let value = serde_json::to_value(&summary).expect("serialize");
         for key in [
             "schema",
