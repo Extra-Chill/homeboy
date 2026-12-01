@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.517.2] - 2026-12-01
+
+### Fixed
+- revert tree-CPU liveness threshold that killed working providers
+- let recover publish a title-less gated candidate with --title
+
 ## [0.517.1] - 2026-12-01
 
 ### Fixed
