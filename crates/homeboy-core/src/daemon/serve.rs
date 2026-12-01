@@ -62,12 +62,12 @@ where
     // The ledger is shared by every daemon of this Unix user; the scope keeps
     // this daemon's startup sweeps and counts to its own jobs (#16104).
     let scope = daemon_scope()?;
-    let job_store =
-        JobStore::open_without_reconciliation(paths::observation_db()?).map(|store| {
-            store
-                .with_daemon_lease(state.lease_id.clone())
-                .with_daemon_scope(scope.clone())
-        })?;
+    let observation_db = paths::observation_db()?;
+    let job_store = JobStore::open_without_reconciliation(observation_db.clone()).map(|store| {
+        store
+            .with_daemon_lease(state.lease_id.clone())
+            .with_daemon_scope(scope.clone())
+    })?;
     recover_at_startup(&job_store, &state.lease_id)?;
     // Direct runner jobs count toward their owner's share and queue ETAs.
     let holders_store = job_store.clone();
@@ -95,10 +95,9 @@ where
         spawn_orchestration_reconciler(job_store.clone(), stop)
     });
     helpers.spawn("work-intent-deliverer", |stop| {
-        spawn_work_intent_deliverer(job_store.clone(), stop)
+        spawn_work_intent_deliverer(job_store.clone(), observation_db.clone(), stop)
     });
     if let (Some(idle), Some(flag)) = (owned_lifetime, shutdown.as_ref()) {
-        let observation_db = paths::observation_db()?;
         helpers.spawn("daemon-lifetime", |stop| {
             lifetime::spawn_lifetime_monitor(
                 idle,

@@ -2016,13 +2016,16 @@ mod tests {
         let seeded = br#"{"settings":{"pi_agent_dir":"/operator/pi"},"github_hosts":{"x":{}}}"#;
         std::fs::write(&seeded_path, seeded).expect("seed operator config");
 
+        // Hold the one environment lock until the ambient roots are restored:
+        // while the operator config root is exported, any concurrent test
+        // resolving config paths would write into it.
         let lock = home_lock().lock().unwrap_or_else(|e| e.into_inner());
         let ambient = EnvRestore::capture(crate::paths::HOMEBOY_ROOT_ENV_VARS);
         std::env::set_var(crate::paths::HOMEBOY_CONFIG_ROOT_ENV, &config_root);
         std::env::set_var(crate::paths::HOMEBOY_DATA_DIR_ENV, &data_root);
         std::env::set_var(crate::paths::HOMEBOY_ARTIFACT_ROOT_ENV, &artifact_root);
 
-        let home = HomeGuard::new_with_guard(Some(lock));
+        let home = HomeGuard::new_with_guard(None);
         with_isolated_home_guard(home, |isolated| {
             for name in crate::paths::HOMEBOY_ROOT_ENV_VARS {
                 assert!(std::env::var_os(name).is_none(), "{name} must be cleared");
@@ -2047,10 +2050,8 @@ mod tests {
             Some(config_root.clone().into_os_string()),
             "the inherited config root is restored"
         );
-        {
-            let _lock = home_lock().lock().unwrap_or_else(|e| e.into_inner());
-            drop(ambient);
-        }
+        drop(ambient);
+        drop(lock);
         assert_eq!(
             std::fs::read(&seeded_path).expect("seeded config"),
             seeded.to_vec(),

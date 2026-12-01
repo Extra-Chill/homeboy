@@ -47,8 +47,10 @@ fn registry_read_lease_blocks_active_worktree_publication() {
 
         reader_release_tx.send(()).expect("release reader");
         reader.join().expect("join reader").expect("reader result");
+        // Wait on the condition, not a fixed budget: a loaded host may take
+        // arbitrarily long to schedule the writer once the lease is released.
         writer_done_rx
-            .recv_timeout(std::time::Duration::from_secs(1))
+            .recv()
             .expect("writer completes after read lease release");
         writer.join().expect("join writer");
         assert!(list()
@@ -3497,35 +3499,39 @@ fn cleanup_skips_dirty_worktree_without_force() {
 
 #[test]
 fn cleanup_force_still_skips_primary_checkout_hard_gate() {
-    let dir = tempfile::tempdir().unwrap();
-    let source = git_repo();
-    let store = dir.path().join("store");
-    let record = fixture_record(source.path(), source.path());
-    write_record(&store, &record).unwrap();
+    // Cleanup takes the registry lease under the ambient home; isolate it so a
+    // concurrent test's home teardown cannot race this one.
+    crate::test_support::with_isolated_home(|_| {
+        let dir = tempfile::tempdir().unwrap();
+        let source = git_repo();
+        let store = dir.path().join("store");
+        let record = fixture_record(source.path(), source.path());
+        write_record(&store, &record).unwrap();
 
-    let output = cleanup_with_store(
-        WorktreeCleanupOptions {
-            force: true,
-            dry_run: false,
-            cleanup_branches: false,
-            allow_unmerged_branches: false,
-            reaper: None,
-        },
-        &store,
-    )
-    .unwrap();
-    let updated = read_record(&store, &record.id).unwrap();
+        let output = cleanup_with_store(
+            WorktreeCleanupOptions {
+                force: true,
+                dry_run: false,
+                cleanup_branches: false,
+                allow_unmerged_branches: false,
+                reaper: None,
+            },
+            &store,
+        )
+        .unwrap();
+        let updated = read_record(&store, &record.id).unwrap();
 
-    assert_eq!(output.counts.candidates, 0);
-    assert_eq!(output.counts.removed, 0);
-    assert_eq!(output.counts.skipped, 1);
-    assert_eq!(output.counts.reconciliation_blockers, 0);
-    assert!(output.skipped[0]
-        .reasons
-        .iter()
-        .any(|reason| reason == "refuses to remove primary checkout"));
-    assert_eq!(updated.state, TaskWorktreeState::Active);
-    assert!(source.path().exists());
+        assert_eq!(output.counts.candidates, 0);
+        assert_eq!(output.counts.removed, 0);
+        assert_eq!(output.counts.skipped, 1);
+        assert_eq!(output.counts.reconciliation_blockers, 0);
+        assert!(output.skipped[0]
+            .reasons
+            .iter()
+            .any(|reason| reason == "refuses to remove primary checkout"));
+        assert_eq!(updated.state, TaskWorktreeState::Active);
+        assert!(source.path().exists());
+    });
 }
 
 #[test]

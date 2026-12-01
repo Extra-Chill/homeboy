@@ -100,8 +100,13 @@ pub fn reconcile_stale_active_runs() -> Result<Value> {
 /// source lifecycle write and intent share a SQLite transaction; the daemon
 /// job submission has its own idempotent key, so a crash after submission but
 /// before ACK replays the same job on restart.
-pub fn drain_work_intents() -> Result<Value> {
-    drain_work_intents_with(|intent| {
+///
+/// `observation_db` is the serving daemon's own database, resolved once when
+/// it started: a pass never re-resolves the ambient home, so a deliverer that
+/// outlives its daemon's drain deadline cannot drain another home's outbox.
+pub fn drain_work_intents(observation_db: &std::path::Path) -> Result<Value> {
+    let store = ObservationStore::open_initialized_at(observation_db)?;
+    drain_work_intents_in(&store, |intent| {
         let schedule = work_intent_schedulers()
             .lock()
             .expect("work intent schedulers lock")
@@ -126,9 +131,15 @@ pub fn drain_work_intents() -> Result<Value> {
 ///
 /// Returns `{"scheduled": [receipt...], "deferred": [WorkIntentDeferral...]}`.
 pub fn drain_work_intents_with(
+    schedule: impl FnMut(&WorkIntent) -> Result<Value>,
+) -> Result<Value> {
+    drain_work_intents_in(&ObservationStore::open_initialized()?, schedule)
+}
+
+fn drain_work_intents_in(
+    store: &ObservationStore,
     mut schedule: impl FnMut(&WorkIntent) -> Result<Value>,
 ) -> Result<Value> {
-    let store = ObservationStore::open_initialized()?;
     let now_ms = crate::api_jobs::timestamp_ms();
     let mut scheduled = Vec::new();
     let mut deferred = Vec::new();
