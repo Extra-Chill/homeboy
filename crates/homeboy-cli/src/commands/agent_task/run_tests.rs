@@ -1222,6 +1222,37 @@ fn component_test_gate_skips_explicitly_tested_component_only() {
     assert_eq!(opted_out.gates.verify, ["homeboy review test extrachill"]);
 }
 
+/// #19700: a component that declares `default_verify_gates` owns its Cook
+/// verification. Its changed-component test gate runs those defaults (bound
+/// to the Cook base) instead of the full `review test` suite, and defaults
+/// already applied as the Cook's gates are not added twice.
+#[test]
+fn component_test_gate_uses_declared_default_verify_gates() {
+    let (dir, mut components, base) = test_gate_monorepo(&["homeboy", "homeboy-rust"]);
+    components[0].default_verify_gates =
+        vec!["echo crates since __HOMEBOY_COOK_BASE_SHA__".to_string()];
+    let siblings = super::lint_components_in_checkout(&components[0], components.clone());
+    std::fs::write(dir.path().join("plugins/homeboy/homeboy.json"), "{ }\n").unwrap();
+
+    let gate = super::changed_component_test_gate(&siblings, &base).unwrap();
+    let output = run_recorded_gate(dir.path(), &gate);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("crates since {base}\n")
+    );
+    assert!(!gate.contains("review test homeboy "), "{gate}");
+
+    // Defaults the Cook already applied cover the component.
+    let mut args = parse_cook(&["homeboy", "agent-task", "cook"]);
+    super::apply_component_default_verify_gates(&mut args, Some(&components[0])).unwrap();
+    super::apply_component_test_gate_for_siblings(&mut args, &siblings).unwrap();
+    assert_eq!(args.gates.verify.len(), 2, "{:?}", args.gates.verify);
+    let inferred = &args.gates.verify[1];
+    assert!(inferred.contains("review test homeboy-rust --path plugins/homeboy-rust"));
+    assert!(!inferred.contains("crates since"), "{inferred}");
+}
+
 #[test]
 fn component_test_gate_leaves_single_component_and_retained_cooks_unchanged() {
     let (_dir, components, _base) = test_gate_monorepo(&["data-machine"]);
