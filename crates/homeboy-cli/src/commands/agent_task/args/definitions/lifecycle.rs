@@ -224,7 +224,10 @@ pub struct RecoverArgs {
     /// recorded in the candidate's gate evidence. `--gate-timeout-seconds` and
     /// `--gate-no-progress-timeout-seconds` (`0` disables it) replace the
     /// recorded per-gate budgets whenever passed; the override is recorded as
-    /// operator authority in the gate evidence.
+    /// operator authority in the gate evidence. `--placement local` runs the
+    /// gates on this controller and `--placement lab` on a ready Lab runner,
+    /// replacing the recorded placement; without it the regate keeps the
+    /// Cook's recorded gate placement.
     #[arg(
         long,
         conflicts_with_all = ["authorize_external_proof", "authorize_interrupted_rerun", "promotion"]
@@ -312,6 +315,10 @@ pub struct RecoverArgs {
     /// form. Overrides require a recorded or supplied review form.
     #[arg(long = "review-override", value_name = "TARGET=VALUE@PROVENANCE")]
     pub review_overrides: Vec<String>,
+    /// The global `--placement`, projected onto this command: it places a
+    /// regate's gates.
+    #[arg(skip)]
+    pub placement: crate::cli_surface::Placement,
 }
 
 impl RecoverArgs {

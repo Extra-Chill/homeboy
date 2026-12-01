@@ -81,6 +81,17 @@ fn render_recover_summary(payload: &Value) -> String {
             string_value(payload, &["status"]).unwrap_or("unknown")
         ),
     ];
+    // A regate's gates run where its recorded or operator-selected gate
+    // placement says, not where the step job runs (#19701).
+    if let Some(gates) = payload
+        .get("gate_placement")
+        .filter(|value| value.is_object())
+    {
+        lines.push(match string_value(gates, &["runner_id"]) {
+            Some(runner) => format!("Gate placement: lab (runner {runner})"),
+            None => "Gate placement: local (this controller)".to_string(),
+        });
+    }
     // An admitted step runs as a step job on the local controller daemon; it
     // is not a fresh execution placement awaiting a decision (#18657).
     if let Some(admission) = payload.get("admission").filter(|value| value.is_object()) {
@@ -149,6 +160,7 @@ fn recover_summary_names_the_admitted_step_job_and_how_to_watch_it() {
         AgentTaskSummaryKind::Recover,
         &serde_json::json!({
             "step": {"kind": "regate"}, "run_id": "cook-attempt-1", "status": "admitted",
+            "gate_placement": {"kind": "local"},
             "admission": {
                 "status": "admitted", "job_id": "job-1",
                 "status_command": "homeboy agent-task status cook-attempt-1 --watch"
@@ -160,6 +172,10 @@ fn recover_summary_names_the_admitted_step_job_and_how_to_watch_it() {
     assert!(summary.contains("Attempt: cook-attempt-1"), "{summary}");
     assert!(summary.contains("Status: admitted"), "{summary}");
     assert!(summary.contains("Step job: job-1"), "{summary}");
+    assert!(
+        summary.contains("Gate placement: local (this controller)"),
+        "{summary}"
+    );
     assert!(
         summary.contains("Next: homeboy agent-task status cook-attempt-1 --watch"),
         "{summary}"

@@ -119,6 +119,17 @@ fn scope_lab_cli_arguments_at_path(
                 command.arg(arg.clone().hide(false))
             }
         })
+    } else if PLACEMENT_VISIBLE_CONTROLLER_PATHS.contains(
+        &path
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice(),
+    ) {
+        lab_args
+            .iter()
+            .filter(|arg| arg.get_id() == "placement")
+            .fold(command, |command, arg| command.arg(arg.clone().hide(false)))
     } else {
         command
     };
@@ -208,6 +219,11 @@ const LAB_VISIBLE_COMMAND_PATHS: &[&[&str]] = &[
     &["extension", "dev-run"],
     &["extension", "show"],
 ];
+
+/// Controller-local command paths that are not Lab-portable themselves but
+/// consume `--placement` for work they run: `recover --regate` places its
+/// gates (#19701). Only `--placement` is advertised on them.
+const PLACEMENT_VISIBLE_CONTROLLER_PATHS: &[&[&str]] = &[&["agent-task", "recover"]];
 
 fn lab_cli_arguments_are_visible_for_path(path: &[String]) -> bool {
     let path = path.iter().map(String::as_str).collect::<Vec<_>>();

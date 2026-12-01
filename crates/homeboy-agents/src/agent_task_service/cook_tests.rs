@@ -11026,8 +11026,7 @@ fn stranded_candidate_after_gate_transport_failure_selects_regate() {
                         verify: vec!["test \"$(cat tracked.txt)\" = promoted".to_string()],
                         ..Default::default()
                     }),
-                    gate_timeout_seconds: None,
-                    gate_no_progress_timeout_seconds: None,
+                    ..Default::default()
                 },
                 ..Default::default()
             },
@@ -11453,8 +11452,7 @@ fn failing_regate_is_the_latest_gate_run_not_the_stale_receipt() {
                         verify: vec![command.to_string()],
                         ..Default::default()
                     }),
-                    gate_timeout_seconds: None,
-                    gate_no_progress_timeout_seconds: None,
+                    ..Default::default()
                 },
                 ..Default::default()
             },
@@ -11507,6 +11505,76 @@ fn failing_regate_is_the_latest_gate_run_not_the_stale_receipt() {
             .iter()
             .any(|promotion| promotion["status"] == "gate_environment_unavailable"));
         assert!(replacement_gate_fence(run_id).is_null());
+    });
+}
+
+/// #19701: a Lab Cook's regate follows its recorded Lab runner, and the
+/// recover report names it. An operator's local placement replaces it: the
+/// gates run on this controller and never wait in that runner's queue.
+#[test]
+fn regate_local_placement_overrides_the_recorded_lab_runner() {
+    use crate::agent_task_gate::placement;
+    use homeboy_control_plane_contract::ControlPlaneGatePlacement;
+    struct SaturatedLab;
+    impl placement::LabGateTransport for SaturatedLab {
+        fn execute(
+            &self,
+            _: &std::path::Path,
+            _: &placement::LabGateRequest,
+            _: Option<&crate::agent_task_gate::GateSupervision>,
+        ) -> Result<placement::LabGateReceipt> {
+            panic!("a locally placed regate must not dispatch to the Lab runner")
+        }
+    }
+    struct Restore(Arc<dyn placement::LabGateTransport>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            placement::register_lab_gate_transport(self.0.clone());
+        }
+    }
+    with_corrected_gate_failure(false, |options, _| {
+        let run_id = &options.identity.initial_run_id;
+        persist_deferred_fixture(run_id);
+        let recipes = CookRecipeStore::from_current_data_root().unwrap();
+        let mut recipe = recipes.load_recipe(&options.identity.cook_id).unwrap();
+        recipe.promotion_transport["attempt_dispatch"] =
+            serde_json::json!({ "kind": "lab", "runner_id": "saturated-lab" });
+        recipes.persist_recipe(&recipe).unwrap();
+        let _restore = Restore(placement::active_transport());
+        placement::register_lab_gate_transport(Arc::new(SaturatedLab));
+
+        let (preview, exit) = recover_regate(run_id, true);
+        assert_eq!(exit, 0, "{preview:#?}");
+        assert_eq!(
+            preview.gate_placement,
+            Some(ControlPlaneGatePlacement::Lab {
+                runner_id: "saturated-lab".to_string()
+            })
+        );
+
+        let (report, _) = crate::agent_task_service::recover_cook(
+            run_id,
+            crate::agent_task_service::CookRecoveryRequest {
+                regate: true,
+                regate_inputs: crate::agent_task_service::CookRegateInputs {
+                    gates: Some(VerifyGateOptions {
+                        verify: vec!["test \"$(cat tracked.txt)\" = promoted".to_string()],
+                        ..Default::default()
+                    }),
+                    placement: Some(ControlPlaneGatePlacement::Local),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            &ReplacementOnlyRecoveryPerformer,
+        )
+        .unwrap();
+        assert_eq!(
+            report.gate_placement,
+            Some(ControlPlaneGatePlacement::Local)
+        );
+        let latest = persisted_promotion_for_attempt(run_id).unwrap().unwrap();
+        assert!(latest.finalization_eligible(), "{latest:#?}");
     });
 }
 

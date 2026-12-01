@@ -53,6 +53,20 @@ pub struct ControlPlaneRecoverParameters<G = Value, P = Value, R = Value> {
     /// Per-gate no-progress window for a `regate`; `0` disables it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_no_progress_timeout_seconds: Option<u64>,
+    /// Operator-selected placement for a `regate`'s gates; omitted keeps the
+    /// recorded gate placement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_placement: Option<ControlPlaneGatePlacement>,
+}
+
+/// Where a recovery's deterministic gates execute.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ControlPlaneGatePlacement {
+    /// On this controller.
+    Local,
+    /// On this Lab runner.
+    Lab { runner_id: String },
 }
 
 pub const CONTROL_PLANE_ACTION_ID_BOUND: usize = 128;

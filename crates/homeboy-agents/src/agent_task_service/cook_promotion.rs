@@ -1802,10 +1802,14 @@ fn verify_replacement_gates_owned(
                 .as_str()
                 .map(str::to_owned);
         }
-        super::cook_recipe::default_gate_lab_runner_from_attempt_dispatch(
-            &mut gates,
-            &recipe.promotion_transport["attempt_dispatch"],
-        );
+        // A regate's gates already carry their placement, including an
+        // operator's explicit local placement (#19701).
+        if mode != ReplacementGateMode::Regate {
+            super::cook_recipe::default_gate_lab_runner_from_attempt_dispatch(
+                &mut gates,
+                &recipe.promotion_transport["attempt_dispatch"],
+            );
+        }
     }
     let gate_timeout = gates.gate_timeout();
     let component_id = gates.gate_environment.component_id().map(str::to_owned);
