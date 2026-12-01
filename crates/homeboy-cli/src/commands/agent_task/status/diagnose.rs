@@ -461,6 +461,16 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
             ));
             value["blocker"] = step["failure"].clone();
             value["failure"] = step["failure"].clone();
+        } else if step["state"] == "in_flight" {
+            // The live step is newer than the source attempt's verdict.
+            value["summary"] = json!(format!(
+                "Recovery step {} in flight{}",
+                step["step"].as_str().unwrap_or("recovery"),
+                step["progress"]["latest"]
+                    .as_str()
+                    .map(|line| format!(": {line}"))
+                    .unwrap_or_default()
+            ));
         }
         // Keep the planner's `recovery_step` vocabulary separate from the
         // actual admitted execution and its recorded outcome.

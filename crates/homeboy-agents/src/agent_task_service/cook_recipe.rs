@@ -3922,6 +3922,25 @@ mod tests {
                             homeboy_core::daemon::step_job::step_job_dir("test-recovery-job")
                                 .unwrap();
                         std::fs::create_dir_all(&job_dir).unwrap();
+                        // A live step's own log is its progress (#19576).
+                        std::fs::write(
+                            job_dir.join("step.log"),
+                            "gate 1 passed\n\ngate 2 candidate replay 1 running on Lab job lab-7\n",
+                        )
+                        .unwrap();
+                        let live = super::super::recovery_step_projection(&store, &record).unwrap();
+                        assert_eq!(live["state"], "in_flight");
+                        assert_eq!(
+                            live["progress"]["latest"],
+                            "gate 2 candidate replay 1 running on Lab job lab-7"
+                        );
+                        assert_eq!(
+                            live["progress"]["recent_lines"],
+                            serde_json::json!([
+                                "gate 1 passed",
+                                "gate 2 candidate replay 1 running on Lab job lab-7"
+                            ])
+                        );
                         std::fs::write(job_dir.join("step.log"), serde_json::json!({
                             "schema": "homeboy/command-result/v3", "success": false,
                             "exit_code": 2, "diagnostics": {
