@@ -335,6 +335,53 @@ fn agent_task_service_harvests_candidate_after_observation_write_loss() {
 }
 
 #[test]
+fn detached_terminal_projection_bills_the_remote_run_window_as_agent_time() {
+    with_isolated_home(|_| {
+        let mut record = accepted_detached_handoff("remote-run-window");
+        let accepted_at = record.lab_handoff.as_ref().unwrap().accepted_at.clone();
+        let store = test_lifecycle_store();
+        let source = retained_terminal_run(&record);
+        super::super::lifecycle_runner_projection::project_terminal_runner_record_in_store(
+            &store,
+            &mut record,
+            &source,
+        )
+        .unwrap();
+
+        let spans = store
+            .open_observation_readonly()
+            .unwrap()
+            .phase_spans(&record.run_id)
+            .unwrap()
+            .spans;
+        let remote: Vec<_> = spans
+            .iter()
+            .filter(|span| span.id == "stage.lab.remote_run")
+            .collect();
+        assert_eq!(remote.len(), 1, "{spans:?}");
+        let accepted = chrono::DateTime::parse_from_rfc3339(&accepted_at.unwrap()).unwrap();
+        assert_eq!(
+            chrono::DateTime::parse_from_rfc3339(&remote[0].started_at)
+                .unwrap()
+                .timestamp_millis(),
+            accepted.timestamp_millis()
+        );
+        // The remote window is the attempt's agent time.
+        let window = [remote[0].clone()];
+        let buckets = homeboy_core::performance_hotspots::usage_buckets(&window);
+        let agent = buckets
+            .iter()
+            .flat_map(|attempt| &attempt.buckets)
+            .find(|bucket| bucket.bucket == "agent")
+            .expect("agent bucket");
+        assert!(
+            (agent.wall_ms - remote[0].duration_ms.unwrap()).abs() < 0.01,
+            "{spans:?}"
+        );
+    });
+}
+
+#[test]
 fn durable_terminal_run_restores_failed_outcome_without_transport_job_or_plan_rebinding() {
     with_isolated_home(|_| {
         let mut record = accepted_detached_handoff("retained-proof");

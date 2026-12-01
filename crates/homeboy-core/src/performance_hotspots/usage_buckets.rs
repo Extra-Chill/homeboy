@@ -45,8 +45,8 @@ pub struct SpanClass {
     pub bucket: usize,
 }
 
-/// Classify a recorded span id. Lab observation and runner-job waits enclose
-/// the remote agent run, so they are agent time, not setup, and only own what
+/// Classify a recorded span id. Lab observation, runner-job waits and the
+/// detached remote run window enclose the remote agent run, so they are agent time, not setup, and only own what
 /// no more specific span claims (#19671).
 pub fn span_class(id: &str) -> SpanClass {
     let is = |name: &str| id == name || id.starts_with(&format!("{name}."));
@@ -58,6 +58,7 @@ pub fn span_class(id: &str) -> SpanClass {
         (2, 1)
     } else if is("stage.lab.observe")
         || is("stage.lab.wait_for_runner_job")
+        || is("stage.lab.remote_run")
         || id == "cook.execution"
     {
         (4, 1)
