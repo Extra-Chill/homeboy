@@ -495,18 +495,33 @@ pub(crate) fn prepare_request(
     let handed_off = projected(request)
         .and_then(|facts| serde_json::from_value::<Vec<CookFeedback>>(facts.clone()).ok())
         .filter(|handed_off| !handed_off.is_empty());
-    match local {
+    let prepared = match local {
         Some((store, cook_id, pending)) if !pending.is_empty() || handed_off.is_none() => {
             project(request, &pending);
-            Ok(Some((store, cook_id, pending)))
+            Some((store, cook_id, pending))
         }
         _ => {
             if let Some(handed_off) = handed_off {
                 project(request, &handed_off);
             }
-            Ok(None)
+            None
         }
+    };
+    // A rework admitted for operator feedback that reaches its provider
+    // without that feedback would re-run the original prompt and report a
+    // rework it never did.
+    let has_feedback = projected(request)
+        .and_then(Value::as_array)
+        .is_some_and(|items| !items.is_empty());
+    if request.inputs["cook_loop"]["operator_feedback"] == true && !has_feedback {
+        return Err(Error::validation_invalid_argument(
+            "cook_feedback",
+            "operator-feedback rework has no pending feedback to apply; resubmit it with `homeboy agent-task cook-feedback`",
+            None,
+            None,
+        ));
     }
+    Ok(prepared)
 }
 
 /// Hand the Cook's pending feedback to a detached dispatcher as the request's

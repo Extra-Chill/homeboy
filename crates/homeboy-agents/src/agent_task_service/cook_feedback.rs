@@ -99,8 +99,13 @@ pub fn submit_cook_feedback(submission: CookFeedbackSubmission) -> Result<Value>
     }
     match admit_continuation(cook_id) {
         Ok((run_id, recovery)) => Ok(result(Some(run_id), recovery, feedback)),
+        // Withdraw only feedback this submission recorded. A replay of
+        // pending feedback belongs to the continuation its first submission
+        // admitted; withdrawing it leaves that rework nothing to apply.
         Err(error) => {
-            store.withdraw(cook_id, &idempotency_key)?;
+            if created {
+                store.withdraw(cook_id, &idempotency_key)?;
+            }
             Err(error)
         }
     }
@@ -184,7 +189,7 @@ fn admit_continuation(cook_id: &str) -> Result<(String, Value)> {
 fn refusal(cook_id: &str, reason: String, recovery: Value) -> Error {
     let mut error = Error::validation_invalid_argument(
         "cook_feedback",
-        format!("Feedback was not recorded because no continuation can consume it: {reason}"),
+        format!("Feedback refused because no continuation can consume it: {reason}"),
         Some(cook_id.to_string()),
         None,
     );
