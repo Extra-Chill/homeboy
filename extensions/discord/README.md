@@ -83,6 +83,20 @@ export HOMEBOY_SESSION_SEND_URL='http://127.0.0.1:<port>/roadie/send'
 export HOMEBOY_SESSION_SEND_TOKEN_FILE=/path/to/roadie-service-token
 ```
 
+A Lab runner's service daemon delivers the outcomes of runs it starts, so it
+needs its own sender. Set it in the runner's `env`; Homeboy renders
+`HOMEBOY_SESSION_SEND_URL` and `HOMEBOY_SESSION_SEND_TOKEN_FILE` into the
+runner's service unit on the next `runner service install` or repoint
+(`homeboy upgrade` of the runner). Values must be a plain URL or path (no
+whitespace, quotes, `$`, `%` or `\`); an inline `HOMEBOY_SESSION_SEND_TOKEN` is
+never written to the unit.
+
+```sh
+homeboy runner set homeboy-lab --json '{"env":{
+  "HOMEBOY_SESSION_SEND_URL":"http://<controller-tailnet-ip>:29989/roadie/send",
+  "HOMEBOY_SESSION_SEND_TOKEN_FILE":"/home/<user>/.config/roadie/send-token"}}'
+```
+
 ### Deprecated names
 
 The bridge-specific names `KIMAKI_THREAD_ID`, `KIMAKI_CLI`, and

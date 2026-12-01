@@ -984,6 +984,11 @@ fn daemon_environment_is_allowlisted_not_a_caller_session() {
         ("PATH", "/usr/bin"),
         ("HOMEBOY_DATA_DIR", "/service/data"),
         ("HOMEBOY_SESSION_SEND_COMMAND", "/service/send"),
+        (
+            "HOMEBOY_SESSION_SEND_URL",
+            "http://100.64.0.1:29989/roadie/send",
+        ),
+        ("HOMEBOY_SESSION_SEND_TOKEN_FILE", "/service/send-token"),
         ("HOMEBOY_DAEMON_IDLE_TIMEOUT_SECS", "3"),
         ("HOMEBOY_TEST_DAEMON_NAMESPACE", "hermetic"),
         ("HOMEBOY_FIXTURE_PROVIDER_RELEASE_SOCKET", "/fixture/gate"),

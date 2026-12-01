@@ -700,6 +700,8 @@ fn configure_daemon_environment(
         "XDG_CACHE_HOME",
         "XDG_RUNTIME_DIR",
         "HOMEBOY_SESSION_SEND_COMMAND",
+        "HOMEBOY_SESSION_SEND_URL",
+        "HOMEBOY_SESSION_SEND_TOKEN_FILE",
         "HOMEBOY_NO_UPDATE_CHECK",
         // Runtime storage overrides belong to the serving daemon too. Dropping
         // these makes isolated callers sweep the host-wide fallback temp root.
