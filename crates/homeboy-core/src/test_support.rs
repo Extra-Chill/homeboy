@@ -1811,8 +1811,8 @@ pub fn run_child_test(
 }
 
 /// Run a test body in its own libtest process when it changes process-wide
-/// signal state that unrelated tests can also read or reset.
-#[cfg(all(test, unix))]
+/// signal or environment state that unrelated tests can also read or reset.
+#[cfg(test)]
 pub(crate) fn with_isolated_signal_test(module: &str, name: &str, body: impl FnOnce()) {
     const FIXTURE: &str = "HOMEBOY_ISOLATED_SIGNAL_TEST";
     let test = harness_test_name(module, name);
@@ -2007,65 +2007,75 @@ mod tests {
 
     #[test]
     fn with_isolated_home_ignores_inherited_isolated_config_root() {
-        let operator = tempfile::tempdir().expect("operator roots");
-        let config_root = operator.path().join("config");
-        let data_root = operator.path().join("data");
-        let artifact_root = operator.path().join("artifacts");
-        std::fs::create_dir_all(&config_root).expect("seed config root");
-        let seeded_path = config_root.join("homeboy.json");
-        let seeded = br#"{"settings":{"pi_agent_dir":"/operator/pi"},"github_hosts":{"x":{}}}"#;
-        std::fs::write(&seeded_path, seeded).expect("seed operator config");
+        // The operator roots below are exported process-wide. Unrelated tests
+        // that resolve the data or artifact root without the environment lock
+        // would create them while they are set, so the body owns its process.
+        with_isolated_signal_test(
+            module_path!(),
+            "with_isolated_home_ignores_inherited_isolated_config_root",
+            || {
+                let operator = tempfile::tempdir().expect("operator roots");
+                let config_root = operator.path().join("config");
+                let data_root = operator.path().join("data");
+                let artifact_root = operator.path().join("artifacts");
+                std::fs::create_dir_all(&config_root).expect("seed config root");
+                let seeded_path = config_root.join("homeboy.json");
+                let seeded =
+                    br#"{"settings":{"pi_agent_dir":"/operator/pi"},"github_hosts":{"x":{}}}"#;
+                std::fs::write(&seeded_path, seeded).expect("seed operator config");
 
-        // Hold the one environment lock until the ambient roots are restored:
-        // while the operator config root is exported, any concurrent test
-        // resolving config paths would write into it.
-        let lock = home_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let ambient = EnvRestore::capture(crate::paths::HOMEBOY_ROOT_ENV_VARS);
-        std::env::set_var(crate::paths::HOMEBOY_CONFIG_ROOT_ENV, &config_root);
-        std::env::set_var(crate::paths::HOMEBOY_DATA_DIR_ENV, &data_root);
-        std::env::set_var(crate::paths::HOMEBOY_ARTIFACT_ROOT_ENV, &artifact_root);
+                // Hold the one environment lock until the ambient roots are restored:
+                // while the operator config root is exported, any concurrent test
+                // resolving config paths would write into it.
+                let lock = home_lock().lock().unwrap_or_else(|e| e.into_inner());
+                let ambient = EnvRestore::capture(crate::paths::HOMEBOY_ROOT_ENV_VARS);
+                std::env::set_var(crate::paths::HOMEBOY_CONFIG_ROOT_ENV, &config_root);
+                std::env::set_var(crate::paths::HOMEBOY_DATA_DIR_ENV, &data_root);
+                std::env::set_var(crate::paths::HOMEBOY_ARTIFACT_ROOT_ENV, &artifact_root);
 
-        let home = HomeGuard::new_with_guard(None);
-        with_isolated_home_guard(home, |isolated| {
-            for name in crate::paths::HOMEBOY_ROOT_ENV_VARS {
-                assert!(std::env::var_os(name).is_none(), "{name} must be cleared");
-            }
-            crate::defaults::save_config(&crate::defaults::HomeboyConfig::default())
-                .expect("save isolated config");
-            let written = crate::paths::homeboy_json().expect("config path");
-            assert!(
-                written.starts_with(isolated.path()),
-                "{} must be inside the isolated home {}",
-                written.display(),
-                isolated.path().display()
-            );
-            assert!(written.is_file());
-            assert!(crate::paths::homeboy_data()
-                .expect("data root")
-                .starts_with(isolated.path()));
-        });
+                let home = HomeGuard::new_with_guard(None);
+                with_isolated_home_guard(home, |isolated| {
+                    for name in crate::paths::HOMEBOY_ROOT_ENV_VARS {
+                        assert!(std::env::var_os(name).is_none(), "{name} must be cleared");
+                    }
+                    crate::defaults::save_config(&crate::defaults::HomeboyConfig::default())
+                        .expect("save isolated config");
+                    let written = crate::paths::homeboy_json().expect("config path");
+                    assert!(
+                        written.starts_with(isolated.path()),
+                        "{} must be inside the isolated home {}",
+                        written.display(),
+                        isolated.path().display()
+                    );
+                    assert!(written.is_file());
+                    assert!(crate::paths::homeboy_data()
+                        .expect("data root")
+                        .starts_with(isolated.path()));
+                });
 
-        assert_eq!(
-            std::env::var_os(crate::paths::HOMEBOY_CONFIG_ROOT_ENV),
-            Some(config_root.clone().into_os_string()),
-            "the inherited config root is restored"
+                assert_eq!(
+                    std::env::var_os(crate::paths::HOMEBOY_CONFIG_ROOT_ENV),
+                    Some(config_root.clone().into_os_string()),
+                    "the inherited config root is restored"
+                );
+                drop(ambient);
+                drop(lock);
+                assert_eq!(
+                    std::fs::read(&seeded_path).expect("seeded config"),
+                    seeded.to_vec(),
+                    "the operator config must stay byte-identical"
+                );
+                assert_eq!(
+                    std::fs::read_dir(&config_root)
+                        .expect("config root")
+                        .count(),
+                    1,
+                    "nothing else is written to the operator config root"
+                );
+                assert!(!data_root.exists());
+                assert!(!artifact_root.exists());
+            },
         );
-        drop(ambient);
-        drop(lock);
-        assert_eq!(
-            std::fs::read(&seeded_path).expect("seeded config"),
-            seeded.to_vec(),
-            "the operator config must stay byte-identical"
-        );
-        assert_eq!(
-            std::fs::read_dir(&config_root)
-                .expect("config root")
-                .count(),
-            1,
-            "nothing else is written to the operator config root"
-        );
-        assert!(!data_root.exists());
-        assert!(!artifact_root.exists());
     }
 
     struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
