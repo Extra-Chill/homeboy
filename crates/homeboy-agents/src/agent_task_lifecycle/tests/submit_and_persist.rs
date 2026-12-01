@@ -3898,11 +3898,11 @@ fn completed_run_persists_opaque_provider_handles_from_outcome_metadata() {
             json!(["provider-run-123"])
         );
         assert_eq!(
-            record.lifecycle.provider_runtime[0].state,
+            record.provider_runtime()[0].state,
             ProviderRuntimeState::Succeeded
         );
         assert_eq!(
-            record.lifecycle.external_runtime_ids[0].value,
+            record.provider_runtime()[0].external_runtime_ids[0].value,
             "provider-run-123"
         );
         assert_eq!(

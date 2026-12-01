@@ -3108,7 +3108,9 @@ fn cook_finalization_options_with_receipt(
             lifecycle: lifecycle_store
                 .read_record(successful_run_id)
                 .ok()
-                .map(|record| record.lifecycle),
+                .map(|record| {
+                    crate::agent_task_finalization::AgentTaskPrDurableRun::from_record(&record)
+                }),
         },
         review_dossier,
         review_profile,

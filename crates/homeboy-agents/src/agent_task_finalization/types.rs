@@ -229,7 +229,7 @@ pub struct AgentTaskPrEvidence {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_contract_evidence: Option<AgentTaskPublicContractEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lifecycle: Option<RunLifecycleRecord>,
+    pub lifecycle: Option<AgentTaskPrDurableRun>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -357,6 +357,26 @@ pub struct AgentTaskPrDurableGateProof {
     pub promotion: AgentTaskPromotionReport,
 }
 
+/// The durable run finalization reads: its stored lifecycle plus the provider
+/// runtimes the run record derives on read. Serialized flat, so finalization
+/// evidence names the provider and model that ran beside the lifecycle.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentTaskPrDurableRun {
+    #[serde(flatten)]
+    pub lifecycle: RunLifecycleRecord,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_runtime: Vec<homeboy_core::run_lifecycle_record::ProviderRuntimeLifecycle>,
+}
+
+impl AgentTaskPrDurableRun {
+    pub fn from_record(record: &crate::agent_task_lifecycle::AgentTaskRunRecord) -> Self {
+        Self {
+            lifecycle: record.lifecycle.clone(),
+            provider_runtime: record.provider_runtime(),
+        }
+    }
+}
+
 pub trait AgentTaskPrFinalizationBackend {
     fn publication_route(&mut self, _path: &str) -> Result<Option<AgentTaskPublicationRoute>> {
         Ok(None)
@@ -365,7 +385,7 @@ pub trait AgentTaskPrFinalizationBackend {
         &mut self,
         lifecycle_store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
         run_id: &str,
-    ) -> Result<RunLifecycleRecord>;
+    ) -> Result<AgentTaskPrDurableRun>;
     fn hydrate_gate_proof_in_store(
         &mut self,
         lifecycle_store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,

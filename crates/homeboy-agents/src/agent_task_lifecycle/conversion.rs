@@ -218,18 +218,12 @@ pub(crate) fn tasks_for_aggregate(
             // A task with an outcome takes its state from that outcome; event
             // state only describes tasks that have not finished yet.
             if let Some(outcome) = outcome {
+                // The task keeps what was requested; what ran is recorded on
+                // its provider executions and executor evidence.
                 project_task_state(
                     &mut task,
                     crate::agent_task_schedule::from_outcome_status(outcome.status),
                 );
-                let (backend, selector, model) = terminal_executor_identity(outcome, request);
-                task.backend = backend;
-                task.selector = selector;
-                task.model = model;
-                task.provider_ref = task
-                    .selector
-                    .as_ref()
-                    .map(|selector| format!("{}:{selector}", task.backend));
             } else if let Some(event) = aggregate
                 .events
                 .iter()
@@ -435,18 +429,6 @@ pub(crate) fn run_provider_handle(
     outcome: &AgentTaskOutcome,
     handle: AgentTaskExecutionHandle,
 ) -> AgentTaskRunProviderHandle {
-    let mut metadata = handle.metadata;
-    if metadata.get("model").and_then(Value::as_str).is_none() {
-        if let Some(model) = outcome.selected_model() {
-            if !metadata.is_object() {
-                metadata = json!({});
-            }
-            metadata
-                .as_object_mut()
-                .expect("provider handle metadata object")
-                .insert("model".to_string(), json!(model));
-        }
-    }
     AgentTaskRunProviderHandle {
         kind: handle.kind,
         task_id: handle.task_id,
@@ -456,6 +438,6 @@ pub(crate) fn run_provider_handle(
         state: Some(crate::agent_task_schedule::from_outcome_status(
             outcome.status,
         )),
-        metadata,
+        metadata: handle.metadata,
     }
 }

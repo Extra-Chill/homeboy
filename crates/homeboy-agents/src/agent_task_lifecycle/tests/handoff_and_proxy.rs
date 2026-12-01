@@ -2473,11 +2473,9 @@ fn completed_run_exposes_latest_executor_input_output_and_expectations() {
     assert_eq!(evidence.backend, "pi");
     assert_eq!(evidence.selector.as_deref(), Some("pi.agent-task-executor"));
     assert_eq!(evidence.model.as_deref(), Some("openai/gpt-5.6-terra"));
-    assert_eq!(record.tasks[0].backend, "pi");
-    assert_eq!(
-        record.tasks[0].model.as_deref(),
-        Some("openai/gpt-5.6-terra")
-    );
+    // The task keeps the requested executor; the evidence names what ran.
+    assert_eq!(record.tasks[0].backend, "sandbox");
+    assert_eq!(record.tasks[0].model.as_deref(), Some("gpt-fixture"));
     assert_eq!(
         evidence.provider_run_id.as_deref(),
         Some("provider-run-123")

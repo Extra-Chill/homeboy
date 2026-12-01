@@ -1,3 +1,4 @@
+use super::AgentTaskPrDurableRun;
 use super::{
     AgentTaskPrDurableGateProof, AgentTaskPrFinalizationBackend, AgentTaskPrRef,
     AgentTaskPrResolvedBase, AgentTaskPublicationBinding, AgentTaskPublicationGitTracking,
@@ -10,7 +11,6 @@ use homeboy_core::git::{
     GitPushTransportClass, GitPushTransportKind, PrCreateOptions, PrEditOptions, PrFindOptions,
     PrState, PushOptions, DEFAULT_NON_INTERACTIVE_PUSH_TIMEOUT,
 };
-use homeboy_core::run_lifecycle_record::RunLifecycleRecord;
 use std::path::Path;
 
 fn publication_route(path: &str) -> Result<super::AgentTaskPublicationRoute> {
@@ -176,8 +176,10 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
         &mut self,
         lifecycle_store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
         run_id: &str,
-    ) -> Result<RunLifecycleRecord> {
-        Ok(lifecycle_store.read_record(run_id)?.lifecycle)
+    ) -> Result<AgentTaskPrDurableRun> {
+        Ok(AgentTaskPrDurableRun::from_record(
+            &lifecycle_store.read_record(run_id)?,
+        ))
     }
 
     fn hydrate_gate_proof_in_store(

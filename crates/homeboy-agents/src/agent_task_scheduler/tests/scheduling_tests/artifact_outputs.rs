@@ -154,7 +154,7 @@ fn harvested_candidate_commit_satisfies_required_change_evidence() {
 
         let record = crate::agent_task_lifecycle::reconcile_status("candidate-patch-run")
             .expect("lifecycle record");
-        assert!(record.lifecycle.provider_runtime.iter().all(|runtime| {
+        assert!(record.provider_runtime().iter().all(|runtime| {
             runtime.state == homeboy_core::run_lifecycle_record::ProviderRuntimeState::Succeeded
         }));
     });

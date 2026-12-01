@@ -1139,14 +1139,6 @@ fn merge_live_provider_handles(
             metadata: handle.metadata,
         });
     }
-    if !record.provider_handles.is_empty() {
-        record.lifecycle.provider_runtime = record
-            .provider_handles
-            .iter()
-            .map(provider_runtime_for_handle)
-            .collect();
-        record.lifecycle.refresh_external_runtime_ids();
-    }
 }
 
 pub(crate) fn validate_runner_job_snapshot(

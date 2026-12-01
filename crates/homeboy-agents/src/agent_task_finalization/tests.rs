@@ -73,7 +73,7 @@ pub(super) struct MockBackend {
     identity_error: bool,
     hydrate_error: bool,
     hydrate_run_id: Option<String>,
-    lifecycle: Option<RunLifecycleRecord>,
+    lifecycle: Option<AgentTaskPrDurableRun>,
     gate_proof: Option<AgentTaskPrDurableGateProof>,
     committed: bool,
     pushed: bool,
@@ -149,7 +149,7 @@ impl AgentTaskPrFinalizationBackend for MockBackend {
         &mut self,
         lifecycle_store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
         _run_id: &str,
-    ) -> Result<RunLifecycleRecord> {
+    ) -> Result<AgentTaskPrDurableRun> {
         if self.hydrate_error {
             return Err(Error::validation_invalid_argument(
                 "run_id",
@@ -1211,7 +1211,7 @@ fn durable_finalization_requires_successful_provider_run_and_proof() {
 
     let mut backend = MockBackend {
         changed_files: vec!["src/lib.rs".to_string()],
-        lifecycle: Some(RunLifecycleRecord::default()),
+        lifecycle: Some(AgentTaskPrDurableRun::default()),
         ..Default::default()
     };
     let mut queued_options = options();
@@ -1240,7 +1240,7 @@ fn durable_finalization_requires_successful_provider_run_and_proof() {
     assert!(finalize_pr_with_backend(mismatched_options, &mut backend).is_err());
 
     let mut failed = successful_lifecycle("openai/gpt-5.6-terra");
-    failed.execution.state = RunExecutionState::Failed;
+    failed.lifecycle.execution.state = RunExecutionState::Failed;
     let mut backend = MockBackend {
         changed_files: vec!["src/lib.rs".to_string()],
         lifecycle: Some(failed),
@@ -1452,15 +1452,7 @@ fn finalization_keeps_internal_durable_refs_for_operators_but_not_reviewers() {
 
 #[test]
 fn durable_finalization_accepts_only_authenticated_pre_provider_candidate_adoption_recovery() {
-    let recovery_lifecycle = RunLifecycleRecord {
-        execution: RunExecutionLifecycle {
-            state: RunExecutionState::Cancelled,
-            started_at: None,
-            finished_at: Some("2026-01-01T00:00:00Z".to_string()),
-            updated_at: None,
-        },
-        ..RunLifecycleRecord::default()
-    };
+    let recovery_lifecycle = terminal_run(RunExecutionState::Cancelled, Vec::new());
     let mut backend = MockBackend {
         changed_files: vec!["src/lib.rs".to_string()],
         lifecycle: Some(recovery_lifecycle.clone()),
@@ -1481,7 +1473,7 @@ fn durable_finalization_accepts_only_authenticated_pre_provider_candidate_adopti
     assert!(backend.committed && backend.pushed && backend.created);
 
     let mut failed_recovery_lifecycle = recovery_lifecycle.clone();
-    failed_recovery_lifecycle.execution.state = RunExecutionState::Failed;
+    failed_recovery_lifecycle.lifecycle.execution.state = RunExecutionState::Failed;
     failed_recovery_lifecycle
         .provider_runtime
         .push(ProviderRuntimeLifecycle {
@@ -1510,7 +1502,7 @@ fn durable_finalization_accepts_only_authenticated_pre_provider_candidate_adopti
     assert_eq!(failed_report.status.as_str(), "review_ready");
     assert!(failed_backend.committed && failed_backend.pushed && failed_backend.created);
 
-    let rejected = |lifecycle: RunLifecycleRecord, gate_proof: AgentTaskPrDurableGateProof| {
+    let rejected = |lifecycle: AgentTaskPrDurableRun, gate_proof: AgentTaskPrDurableGateProof| {
         let mut backend = MockBackend {
             changed_files: vec!["src/lib.rs".to_string()],
             lifecycle: Some(lifecycle),
@@ -1573,15 +1565,7 @@ fn durable_finalization_accepts_only_authenticated_pre_provider_candidate_adopti
 
 #[test]
 fn durable_finalization_accepts_only_authenticated_external_candidate_adoption() {
-    let partial_lifecycle = RunLifecycleRecord {
-        execution: RunExecutionLifecycle {
-            state: RunExecutionState::PartialFailure,
-            started_at: None,
-            finished_at: Some("2026-01-01T00:00:00Z".to_string()),
-            updated_at: None,
-        },
-        ..RunLifecycleRecord::default()
-    };
+    let partial_lifecycle = terminal_run(RunExecutionState::PartialFailure, Vec::new());
     let finalize = |gate_proof: AgentTaskPrDurableGateProof| {
         let mut backend = MockBackend {
             changed_files: vec!["src/lib.rs".to_string()],
@@ -1745,7 +1729,7 @@ fn durable_finalization_publishes_green_candidate_despite_failed_runtime_history
     timed_out.provider_runtime[0].state = ProviderRuntimeState::Failed;
     // An authenticated all-successful provider recovery stays eligible.
     let mut partial = successful_lifecycle("openai/gpt-5.6-terra");
-    partial.execution.state = RunExecutionState::PartialFailure;
+    partial.lifecycle.execution.state = RunExecutionState::PartialFailure;
     partial.provider_runtime[0].metadata["evidence_source"] = json!("durable_provider_execution");
 
     for (case, lifecycle) in [
@@ -1837,7 +1821,7 @@ fn durable_finalization_recovers_served_model_with_proven_inherited_gate() {
         normalized.status = HomeboyGateStatus::AcceptedInheritedFailure;
         gate_proof.promotion.gate_results.push(normalized);
         let mut lifecycle = successful_lifecycle("");
-        lifecycle.execution.state = RunExecutionState::CandidateRecoverable;
+        lifecycle.lifecycle.execution.state = RunExecutionState::CandidateRecoverable;
         lifecycle.provider_runtime[0].state = ProviderRuntimeState::Failed;
         lifecycle.provider_runtime[0].metadata =
             json!({ "served_models": served_model.into_iter().collect::<Vec<_>>() });
@@ -1891,12 +1875,12 @@ fn durable_finalization_rejects_model_less_terminal_record_without_mutation() {
         )
         .expect("terminal record");
         crate::agent_task_lifecycle::rewrite_record_for_test(&record.run_id, |record| {
-            record.lifecycle.provider_runtime.clear();
+            record.tasks.clear();
         })
         .expect("obsolete record persisted");
         let before = crate::agent_task_lifecycle::reconcile_status(&record.run_id)
             .expect("obsolete record loads");
-        assert!(before.lifecycle.provider_runtime.is_empty());
+        assert!(before.provider_runtime().is_empty());
 
         let mut backend = MockBackend {
             hydrate_run_id: Some(record.run_id.clone()),
@@ -1972,7 +1956,7 @@ fn durable_finalization_accepts_native_and_generic_evidence_but_omits_skipped_wo
         let record =
             crate::agent_task_lifecycle::record_completed_run(&plan, &aggregate, Some(run_id))
                 .expect("durable aggregate recorded");
-        let runtimes = &record.lifecycle.provider_runtime;
+        let runtimes = &record.provider_runtime();
 
         assert_eq!(
             record.state(),
@@ -1994,7 +1978,7 @@ fn durable_finalization_accepts_native_and_generic_evidence_but_omits_skipped_wo
         gate_proof.promotion.changed_files = vec!["src/lib.rs".to_string()];
         let mut backend = MockBackend {
             changed_files: vec!["src/lib.rs".to_string()],
-            lifecycle: Some(record.lifecycle),
+            lifecycle: Some(AgentTaskPrDurableRun::from_record(&record)),
             gate_proof: Some(gate_proof),
             ..Default::default()
         };
@@ -2147,15 +2131,29 @@ fn changed_file_order_and_duplicates_are_normalized() {
     .is_err());
 }
 
-fn successful_lifecycle(model: &str) -> RunLifecycleRecord {
-    RunLifecycleRecord {
-        execution: RunExecutionLifecycle {
-            state: RunExecutionState::Succeeded,
-            started_at: None,
-            finished_at: Some("2026-01-01T00:00:00Z".to_string()),
-            updated_at: None,
+/// A terminal durable run as the finalization backend hands it over.
+fn terminal_run(
+    state: RunExecutionState,
+    provider_runtime: Vec<ProviderRuntimeLifecycle>,
+) -> AgentTaskPrDurableRun {
+    AgentTaskPrDurableRun {
+        lifecycle: RunLifecycleRecord {
+            execution: RunExecutionLifecycle {
+                state,
+                started_at: None,
+                finished_at: Some("2026-01-01T00:00:00Z".to_string()),
+                updated_at: None,
+            },
+            ..RunLifecycleRecord::default()
         },
-        provider_runtime: vec![ProviderRuntimeLifecycle {
+        provider_runtime,
+    }
+}
+
+fn successful_lifecycle(model: &str) -> AgentTaskPrDurableRun {
+    terminal_run(
+        RunExecutionState::Succeeded,
+        vec![ProviderRuntimeLifecycle {
             task_id: "task".to_string(),
             backend: "provider".to_string(),
             state: ProviderRuntimeState::Succeeded,
@@ -2163,8 +2161,7 @@ fn successful_lifecycle(model: &str) -> RunLifecycleRecord {
             external_runtime_ids: Vec::new(),
             metadata: json!({ "model": model }),
         }],
-        ..RunLifecycleRecord::default()
-    }
+    )
 }
 
 fn rotated_lifecycle(
@@ -2172,7 +2169,7 @@ fn rotated_lifecycle(
     attempted_model: &str,
     producing_backend: &str,
     producing_model: &str,
-) -> RunLifecycleRecord {
+) -> AgentTaskPrDurableRun {
     let mut lifecycle = successful_lifecycle(producing_model);
     lifecycle.provider_runtime = vec![
         ProviderRuntimeLifecycle {
@@ -2195,15 +2192,10 @@ fn rotated_lifecycle(
     lifecycle
 }
 
-fn generic_executor_lifecycle(state: ProviderRuntimeState, model: &str) -> RunLifecycleRecord {
-    RunLifecycleRecord {
-        execution: RunExecutionLifecycle {
-            state: RunExecutionState::Succeeded,
-            started_at: None,
-            finished_at: Some("2026-01-01T00:00:00Z".to_string()),
-            updated_at: None,
-        },
-        provider_runtime: vec![ProviderRuntimeLifecycle {
+fn generic_executor_lifecycle(state: ProviderRuntimeState, model: &str) -> AgentTaskPrDurableRun {
+    terminal_run(
+        RunExecutionState::Succeeded,
+        vec![ProviderRuntimeLifecycle {
             task_id: "task".to_string(),
             backend: "pi".to_string(),
             state,
@@ -2215,8 +2207,7 @@ fn generic_executor_lifecycle(state: ProviderRuntimeState, model: &str) -> RunLi
                 "model": model,
             }),
         }],
-        ..RunLifecycleRecord::default()
-    }
+    )
 }
 
 fn durable_task(task_id: &str, backend: &str, model: Option<&str>) -> AgentTaskRequest {
@@ -2470,5 +2461,168 @@ fn changed_files_mismatch_error_reports_a_bounded_path_diff() {
         {
             assert!(message.contains(fragment), "{fragment}: {message}");
         }
+    }
+}
+
+/// #19730: the model a run actually executed is stored once, on its provider
+/// executions. Tasks keep what was requested, handles keep only their
+/// identity, and status and finalization both read the executed model through
+/// the runtime the record derives.
+#[test]
+fn executed_model_is_stored_once_and_named_by_status_and_finalization() {
+    struct Case {
+        name: &'static str,
+        requested: Option<&'static str>,
+        executions: serde_json::Value,
+        /// The model each stored execution names after the aggregate lands.
+        stored_models: [Option<&'static str>; 2],
+    }
+    let executed = "openai/gpt-5.6-terra";
+    let cases = [
+        Case {
+            name: "aggregate reroutes the requested model",
+            requested: Some("openai/gpt-5.6-sol"),
+            executions: json!([{ "key": "task:1", "task_id": "task", "attempt": 1,
+                "backend": "pi", "state": "succeeded", "model": "openai/gpt-5.6-sol" }]),
+            stored_models: [Some(executed), None],
+        },
+        Case {
+            name: "no model was requested",
+            requested: None,
+            executions: json!([{ "key": "task:1", "task_id": "task", "attempt": 1,
+                "backend": "pi", "state": "succeeded", "model": null }]),
+            stored_models: [Some(executed), None],
+        },
+        Case {
+            name: "a failed attempt keeps its own model",
+            requested: Some("openai/gpt-5.6-sol"),
+            executions: json!([
+                { "key": "task:1", "task_id": "task", "attempt": 1,
+                  "backend": "pi", "state": "failed", "model": "openai/failed-attempt" },
+                { "key": "task:2", "task_id": "task", "attempt": 2,
+                  "backend": "pi", "state": "succeeded", "model": null },
+            ]),
+            stored_models: [Some("openai/failed-attempt"), Some(executed)],
+        },
+    ];
+    for case in cases {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let store = ambient_store().unwrap();
+            let run_id = "executed-model-run";
+            let plan = AgentTaskPlan::new(
+                "executed-model-plan",
+                vec![durable_task("task", "pi", case.requested)],
+            );
+            let aggregate = AgentTaskAggregate {
+                schema: AGENT_TASK_AGGREGATE_SCHEMA.to_string(),
+                plan_id: plan.plan_id.clone(),
+                totals: AgentTaskAggregateTotals {
+                    succeeded: 1,
+                    ..Default::default()
+                },
+                outcomes: vec![durable_succeeded_outcome(
+                    "task",
+                    json!({
+                        "model": executed,
+                        "provider_handle": {
+                            "task_id": "task", "backend": "pi", "run_id": "provider-run-1",
+                            "metadata": { "provider_owned": true }
+                        }
+                    }),
+                )],
+                events: Vec::new(),
+                artifact_lineage: Vec::new(),
+                child_runs: Vec::new(),
+                artifact_bindings: Vec::new(),
+                queue: AgentTaskQueueStatus::default(),
+            };
+            store
+                .submit_plan_with_runtime_admission(&plan, run_id, |_| Ok(json!({})))
+                .unwrap();
+            let mut running = store
+                .mutate_record(run_id, |record| {
+                    crate::agent_task_lifecycle::set_run_state(record, RunExecutionState::Running);
+                    record.metadata["provider_executions"] = case.executions.clone();
+                    true
+                })
+                .unwrap()
+                .unwrap();
+            crate::agent_task_lifecycle::record_aggregate_in_store(
+                &store,
+                &mut running,
+                &plan,
+                &aggregate,
+            )
+            .unwrap();
+
+            // One stored copy: only the provider executions name what ran.
+            let stored = serde_json::to_value(store.read_record(run_id).unwrap()).unwrap();
+            assert_eq!(
+                stored["tasks"][0]["model"].as_str(),
+                case.requested,
+                "{}",
+                case.name
+            );
+            assert!(stored["provider_handles"][0]["metadata"]
+                .get("model")
+                .is_none());
+            assert!(stored["lifecycle"].get("provider_runtime").is_none());
+            let executions = stored["metadata"]["provider_executions"]
+                .as_array()
+                .unwrap();
+            for (index, model) in case.stored_models.iter().enumerate() {
+                assert_eq!(
+                    executions.get(index).and_then(|e| e["model"].as_str()),
+                    *model,
+                    "{}",
+                    case.name
+                );
+            }
+
+            let status = crate::agent_task_lifecycle::status_in_store(&store, run_id).unwrap();
+            let projected = crate::orchestration::project_record(&status, None, None).unwrap();
+            let provider = projected.provider.expect("status names the provider");
+            assert_eq!(provider.id, "pi", "{}", case.name);
+            assert_eq!(provider.model.as_deref(), Some(executed), "{}", case.name);
+
+            let mut gate_proof = successful_gate_proof();
+            gate_proof.run_id = run_id.to_string();
+            gate_proof.promotion.source.run_id = Some(run_id.to_string());
+            gate_proof.promotion.changed_files = vec!["src/lib.rs".to_string()];
+            let mut backend = MockBackend {
+                changed_files: vec!["src/lib.rs".to_string()],
+                hydrate_run_id: Some(run_id.to_string()),
+                gate_proof: Some(gate_proof),
+                ..Default::default()
+            };
+            let mut finalization_options = options();
+            finalization_options.run_id = run_id.to_string();
+            finalization_options.manual_finalization = false;
+            finalization_options.changed_files = vec!["src/lib.rs".to_string()];
+            let report =
+                super::finalize_pr_with_backend(finalization_options, &mut backend, &store)
+                    .expect(case.name);
+            let runtime = report
+                .evidence
+                .lifecycle
+                .clone()
+                .expect("finalization evidence");
+            let producing = runtime.provider_runtime.last().expect("executed runtime");
+            assert_eq!(producing.backend, "pi", "{}", case.name);
+            assert_eq!(producing.state, ProviderRuntimeState::Succeeded);
+            assert_eq!(producing.metadata["model"], executed, "{}", case.name);
+            // The published evidence keeps the lifecycle and runtime side by side.
+            let evidence = serde_json::to_value(&report.evidence).unwrap();
+            assert_eq!(evidence["lifecycle"]["execution"]["state"], "succeeded");
+            assert_eq!(
+                evidence["lifecycle"]["provider_runtime"]
+                    .as_array()
+                    .and_then(|runtime| runtime.last())
+                    .map(|runtime| runtime["metadata"]["model"].clone()),
+                Some(json!(executed)),
+                "{}",
+                case.name
+            );
+        });
     }
 }

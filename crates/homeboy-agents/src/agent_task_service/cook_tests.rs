@@ -9725,17 +9725,20 @@ impl AgentTaskPrFinalizationBackend for CaptureBackend {
         &mut self,
         lifecycle_store: &AgentTaskLifecycleStore,
         run_id: &str,
-    ) -> Result<RunLifecycleRecord> {
+    ) -> Result<crate::agent_task_finalization::AgentTaskPrDurableRun> {
         if self.hydrate_run_id.is_some() {
             return RealAgentTaskPrFinalizationBackend
                 .hydrate_run_in_store(lifecycle_store, run_id);
         }
-        Ok(RunLifecycleRecord {
-            execution: RunExecutionLifecycle {
-                state: RunExecutionState::Succeeded,
-                started_at: None,
-                finished_at: Some("2026-07-14T00:00:00Z".to_string()),
-                updated_at: None,
+        Ok(crate::agent_task_finalization::AgentTaskPrDurableRun {
+            lifecycle: RunLifecycleRecord {
+                execution: RunExecutionLifecycle {
+                    state: RunExecutionState::Succeeded,
+                    started_at: None,
+                    finished_at: Some("2026-07-14T00:00:00Z".to_string()),
+                    updated_at: None,
+                },
+                ..RunLifecycleRecord::default()
             },
             provider_runtime: vec![ProviderRuntimeLifecycle {
                 task_id: "task".to_string(),
@@ -9745,7 +9748,6 @@ impl AgentTaskPrFinalizationBackend for CaptureBackend {
                 external_runtime_ids: Vec::new(),
                 metadata: serde_json::json!({"model": "openai/gpt-5.6-terra"}),
             }],
-            ..RunLifecycleRecord::default()
         })
     }
     fn hydrate_gate_proof_in_store(
@@ -10892,13 +10894,13 @@ fn with_corrected_gate_failure(lab: bool, test: impl FnOnce(CookRequest, PathBuf
             .record_run_aggregate(run_id, &options.identity.initial_plan, &aggregate)
             .unwrap();
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.lifecycle.provider_runtime = vec![ProviderRuntimeLifecycle {
-                task_id: options.identity.initial_plan.tasks[0].task_id.clone(),
-                backend: "pi".to_string(), state: ProviderRuntimeState::Failed,
-                stream_uri: None, external_runtime_ids: Vec::new(),
-                metadata: serde_json::json!({"model": "openai/gpt-6.1-sol", "evidence_source": "durable_provider_execution"}),
-            }];
-        }).unwrap();
+            let task_id = &options.identity.initial_plan.tasks[0].task_id;
+            record.metadata["provider_executions"] = serde_json::json!([{
+                "key": format!("{task_id}:1"), "task_id": task_id, "attempt": 1,
+                "backend": "pi", "state": "failed", "model": "openai/gpt-6.1-sol",
+            }]);
+        })
+        .unwrap();
         let mut failed = persisted_promotion_for_attempt(run_id).unwrap().unwrap();
         failed.source.task_id = options.identity.initial_plan.tasks[0].task_id.clone();
         failed.verified_base.as_mut().unwrap().sha =

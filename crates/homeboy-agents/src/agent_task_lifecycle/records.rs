@@ -923,12 +923,6 @@ impl AgentTaskRunRecord {
             && self.provider_handles.is_empty()
             && self.latest_executor_evidence.is_none()
             && self.candidate_adoption.is_none()
-            && self.lifecycle.external_runtime_ids.is_empty()
-            && self
-                .lifecycle
-                .provider_runtime
-                .iter()
-                .all(|runtime| runtime.external_runtime_ids.is_empty())
             && self
                 .metadata
                 .get("provider_executions")

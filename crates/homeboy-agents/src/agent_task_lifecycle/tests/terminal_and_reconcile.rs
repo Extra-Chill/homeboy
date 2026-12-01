@@ -690,9 +690,10 @@ fn failed_lab_preacceptance_reconstructs_only_authenticated_zero_execution_recov
     assert_eq!(record.state(), RunExecutionState::Failed);
     assert!(record.totals.is_some());
     assert!(!record.artifact_refs.is_empty());
-    assert_eq!(record.lifecycle.provider_runtime.len(), 1);
+    let runtime = record.provider_runtime();
+    assert_eq!(runtime.len(), 1);
     assert_eq!(
-        record.lifecycle.provider_runtime[0].metadata["evidence_source"],
+        runtime[0].metadata["evidence_source"],
         "canonical_executor_outcome"
     );
     assert!(candidate_adoption_recovery_outcome(&record, &plan.tasks[0]).is_some());
@@ -722,17 +723,6 @@ fn failed_lab_preacceptance_reconstructs_only_authenticated_zero_execution_recov
     let mut runner_job = record.clone();
     runner_job.metadata["runner_job_id"] = json!("job-actual-provider");
     assert!(candidate_adoption_recovery_outcome(&runner_job, &plan.tasks[0]).is_none());
-
-    let mut provider_runtime = record.clone();
-    provider_runtime.lifecycle.provider_runtime[0]
-        .external_runtime_ids
-        .push(homeboy_core::run_lifecycle_record::ExternalRuntimeId {
-            kind: "provider_run_id".to_string(),
-            value: "provider-actual-run".to_string(),
-            provider: Some("test".to_string()),
-            url: None,
-        });
-    assert!(candidate_adoption_recovery_outcome(&provider_runtime, &plan.tasks[0]).is_none());
 
     let mut changed_recovery = record;
     changed_recovery.metadata["pre_execution_failure"]["candidate_adoption_recovery"]["reason"] =
@@ -3221,19 +3211,17 @@ fn completed_generic_executor_outcome_preserves_runtime_evidence_without_provide
         let record = record_completed_run(&plan, &aggregate, Some("generic-executor-outcome"))
             .expect("recorded");
         let runtime = record
-            .lifecycle
-            .provider_runtime
-            .first()
+            .provider_runtime()
+            .into_iter()
+            .next()
             .expect("canonical executor runtime evidence");
 
         assert!(record.provider_handles.is_empty());
         assert_eq!(record.metadata["provider_run_ids"], json!([]));
         assert_eq!(runtime.backend, "pi");
         assert_eq!(runtime.state, ProviderRuntimeState::Succeeded);
-        assert_eq!(
-            record.tasks[0].model.as_deref(),
-            Some("openai/gpt-5.6-terra")
-        );
+        // The task keeps what was requested; the runtime names what ran.
+        assert_eq!(record.tasks[0].model, None);
         assert!(runtime.external_runtime_ids.is_empty());
         assert_eq!(
             runtime.metadata["evidence_source"],
@@ -3248,87 +3236,6 @@ fn completed_generic_executor_outcome_preserves_runtime_evidence_without_provide
             .get("automatic_artifact_retention")
             .is_none());
     });
-}
-
-/// Terminal projection updates the succeeded attempt's model, not the failed
-/// attempt's. Status must leave all committed provider evidence intact.
-#[test]
-fn terminal_aggregate_projection_owns_provider_models_and_status_leaves_them() {
-    let context = homeboy_core::test_support::HermeticTestContext::new();
-    let lifecycle_store =
-        crate::agent_task_lifecycle::AgentTaskLifecycleStore::new(context.path_roots());
-    let mut plan = test_plan();
-    plan.tasks[0].executor.backend = "pi".to_string();
-    plan.tasks[0].executor.model = None;
-    let mut aggregate = succeeded_aggregate(&plan);
-    aggregate.outcomes[0].metadata = json!({ "model": "openai/gpt-5.6-terra" });
-    let run_id = "terminal-model-repair";
-    lifecycle_store
-        .submit_plan_with_runtime_admission(&plan, run_id, |_| Ok(json!({})))
-        .expect("submitted");
-    let mut running = lifecycle_store
-        .mutate_record(run_id, |record| {
-            set_run_state(record, RunExecutionState::Running);
-            crate::agent_task_service::set_cook_delivery_artifact_for_test(
-                &mut record.metadata,
-                "/promotion",
-                json!({ "status": "applied" }),
-            );
-            record.metadata["provider_executions"] = json!([
-                { "task_id": "task-a", "state": "failed", "model": "openai/failed-attempt" },
-                { "task_id": "task-a", "state": "succeeded", "model": null }
-            ]);
-            true
-        })
-        .expect("running record")
-        .expect("record written");
-
-    let terminal = record_aggregate_in_store(&lifecycle_store, &mut running, &plan, &aggregate)
-        .expect("terminal aggregate projection");
-
-    let committed = lifecycle_store.read_record(run_id).expect("committed");
-    assert_eq!(terminal.state(), RunExecutionState::Succeeded);
-    assert_eq!(committed.state(), RunExecutionState::Succeeded);
-    assert_eq!(
-        committed.metadata["cook_delivery"]["artifacts"]["promotion"]["status"],
-        "applied"
-    );
-    assert_eq!(
-        committed.tasks[0].model.as_deref(),
-        Some("openai/gpt-5.6-terra")
-    );
-    assert_eq!(
-        committed.lifecycle.provider_runtime[0].metadata["model"],
-        "openai/gpt-5.6-terra"
-    );
-    assert_eq!(
-        committed.lifecycle.provider_runtime[0].metadata["executor"]["model"],
-        "openai/gpt-5.6-terra"
-    );
-    assert_eq!(
-        committed.metadata["provider_executions"][0]["model"],
-        "openai/failed-attempt"
-    );
-    assert_eq!(
-        committed.metadata["provider_executions"][1]["model"],
-        "openai/gpt-5.6-terra"
-    );
-
-    let enriched = lifecycle_store
-        .mutate_record(run_id, |record| {
-            record.lifecycle.provider_runtime[0].metadata["evidence_source"] =
-                json!("native_provider");
-            true
-        })
-        .expect("persist native provider evidence")
-        .expect("updated record");
-    let observed = status_in_store(&lifecycle_store, run_id).expect("status");
-    assert_eq!(
-        observed.lifecycle.provider_runtime,
-        enriched.lifecycle.provider_runtime
-    );
-    assert_eq!(observed.revision, enriched.revision);
-    assert_eq!(observed, lifecycle_store.read_record(run_id).unwrap());
 }
 
 #[test]
