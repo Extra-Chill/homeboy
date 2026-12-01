@@ -116,6 +116,14 @@ atomic head guard; workflows do not need an `exec` polling/merge wrapper.
 
   Pass the global `--notification-transport TRANSPORT --notification-route ROUTE` flags to `workflow run` to bind a destination. Explicit flags win over `HOMEBOY_NOTIFICATION_TRANSPORT` / `HOMEBOY_NOTIFICATION_ROUTE`. The resolved route is persisted with the instance (or cadence template), propagated to all step processes, and inherited by workflows admitted from those steps. Recovery uses the persisted route rather than the daemon's ambient destination.
 
+### Step notifications
+
+A workflow run that succeeds sends no completion notification, so a step announces a milestone itself. When the instance has a notification route and a step succeeds with `{"notify": {"title": "…", "body": "…"}}` in its output, the controller sends that title and body through the route. Both fields are non-empty strings; the title is at most 256 characters and the body at most 4000. The announcement goes out once per instance, step, and iteration, even across controller replay and daemon recovery. A failed step, a step reused by `--resume-from`, and a malformed `notify` (logged once) send nothing.
+
+```json
+{"id":"report","exec":{"program":"sh","args":["-c","printf '{\"notify\":{\"title\":\"base44-imb solved\",\"body\":\"solved by base44-imb-s22\"}}' > \"$HOMEBOY_STEP_OUTPUT\""]}}
+```
+
 ### Gates
 
 A gate is a closed, deterministic predicate: a pure read of the outcomes and outputs of the steps in the same instance. There is no expression language and no side effect.

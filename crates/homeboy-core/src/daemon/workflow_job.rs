@@ -517,6 +517,7 @@ fn run_instance(
             job.progress(progress_summary(&state))?;
         }
         super::workflow_notify::awaiting_approvals(&request, &state);
+        super::workflow_notify::step_notifications(&request, &state);
         let now_ms = now_ms();
         for event in observe(&request, &state, job_id, store) {
             if super::intake_draining() {
@@ -536,6 +537,8 @@ fn run_instance(
             }
             state = next;
             super::workflow_notify::awaiting_approvals(&request, &state);
+            super::workflow_notify::step_notifications(&request, &state);
+            super::workflow_notify::step_notifications(&request, &state);
             job.progress(progress_summary(&state))?;
             if state.status.is_terminal() {
                 break;
