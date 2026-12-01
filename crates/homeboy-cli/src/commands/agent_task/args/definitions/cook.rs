@@ -448,6 +448,14 @@ pub struct VerifyGateArgs {
     /// candidate that fails the component's own CI lint cannot open a PR.
     #[arg(long = "no-component-lint-gate")]
     pub no_component_lint_gate: bool,
+    /// Do not add the changed-component test gate. By default, in a checkout
+    /// with several registered components, Cook runs
+    /// `homeboy review test <component> --path <repository-relative-component>`
+    /// for each component that declares test support and changed since the
+    /// Cook base, unless a caller gate already runs that component's
+    /// `review test`. Single-component checkouts are unaffected.
+    #[arg(long = "no-component-test-gate")]
+    pub no_component_test_gate: bool,
     /// Environment for gate commands: `inherit` (default) extends the current
     /// environment; `replace` starts from an empty environment plus `--gate-env`.
     #[arg(

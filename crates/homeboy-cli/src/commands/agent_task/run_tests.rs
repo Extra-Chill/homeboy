@@ -1066,3 +1066,192 @@ fn continuation_preflight_reports_a_read_only_rejection_without_creating_a_run()
         );
     });
 }
+
+/// Commit a temp monorepo with the given components (all declaring test and
+/// lint) and return (dir, components, base sha).
+fn test_gate_monorepo(
+    ids: &[&str],
+) -> (
+    tempfile::TempDir,
+    Vec<homeboy::core::component::Component>,
+    String,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success());
+    };
+    git(&["init", "-q"]);
+    let components = ids
+        .iter()
+        .map(|id| {
+            let path = dir.path().join("plugins").join(id);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("homeboy.json"), "{}").unwrap();
+            serde_json::from_value(serde_json::json!({
+                "id": id, "local_path": path,
+                "scripts": {"lint": ["echo lint"], "test": ["echo test"]}
+            }))
+            .unwrap()
+        })
+        .collect();
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-qm",
+        "base",
+    ]);
+    let base = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    (dir, components, base)
+}
+
+fn run_recorded_gate(dir: &std::path::Path, gate: &str) -> std::process::Output {
+    std::process::Command::new("sh")
+        .args([
+            "-ec",
+            &format!("homeboy() {{ printf '%s\\n' \"$*\"; }}; {gate}"),
+        ])
+        .current_dir(dir)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn component_test_gate_selects_changed_sibling_and_skips_unchanged() {
+    // #19565: CI tests every changed component; Cook must too.
+    let (dir, components, base) = test_gate_monorepo(&["data-machine", "data-machine-events"]);
+    let siblings = super::lint_components_in_checkout(&components[0], components.clone());
+    let gate = super::changed_component_test_gate(&siblings, &base).unwrap();
+    assert!(!gate.contains(dir.path().to_str().unwrap()));
+    assert!(
+        run_recorded_gate(dir.path(), &gate).stdout.is_empty(),
+        "unchanged siblings must not be tested"
+    );
+    std::fs::write(
+        dir.path().join("plugins/data-machine-events/homeboy.json"),
+        "{ }\n",
+    )
+    .unwrap();
+    let output = run_recorded_gate(dir.path(), &gate);
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "--placement local review test data-machine-events --path plugins/data-machine-events\n"
+    );
+    let failed = std::process::Command::new("sh")
+        .args(["-ec", &format!("homeboy() {{ return 23; }}; {gate}")])
+        .current_dir(dir.path())
+        .status()
+        .unwrap();
+    assert_eq!(failed.code(), Some(23), "test failures must propagate");
+    let broken = super::changed_component_test_gate(&siblings, "no-such-base").unwrap();
+    let infra = run_recorded_gate(dir.path(), &broken);
+    assert!(infra.stdout.is_empty());
+    assert!(
+        infra.status.code().unwrap_or(0) > 1,
+        "diff failure is infrastructure"
+    );
+}
+
+#[test]
+fn component_test_gate_skips_explicitly_tested_component_only() {
+    let (_dir, components, _base) = test_gate_monorepo(&[
+        "extrachill",
+        "extrachill-artist-platform",
+        "extrachill-shop",
+    ]);
+    let siblings = super::lint_components_in_checkout(&components[0], components.clone());
+    let mut args = parse_cook(&[
+        "homeboy",
+        "agent-task",
+        "cook",
+        "--verify",
+        "homeboy review test extrachill",
+    ]);
+    super::apply_component_test_gate_for_siblings(&mut args, &siblings).unwrap();
+    assert_eq!(args.gates.verify.len(), 2);
+    assert_eq!(args.gates.verify[0], "homeboy review test extrachill");
+    let inferred = &args.gates.verify[1];
+    assert!(!inferred.contains("review test extrachill "));
+    assert!(inferred.contains(
+        "review test extrachill-artist-platform --path plugins/extrachill-artist-platform"
+    ));
+    assert!(inferred.contains("review test extrachill-shop --path plugins/extrachill-shop"));
+
+    // Every component explicitly tested: nothing to infer.
+    let mut covered = parse_cook(&[
+        "homeboy",
+        "agent-task",
+        "cook",
+        "--verify",
+        "homeboy review test extrachill && homeboy review test 'extrachill-artist-platform'",
+        "--verify",
+        "homeboy review test extrachill-shop --path plugins/extrachill-shop",
+    ]);
+    super::apply_component_test_gate_for_siblings(&mut covered, &siblings).unwrap();
+    assert_eq!(covered.gates.verify.len(), 2);
+
+    // Opt-out.
+    let mut opted_out = parse_cook(&[
+        "homeboy",
+        "agent-task",
+        "cook",
+        "--no-component-test-gate",
+        "--verify",
+        "homeboy review test extrachill",
+    ]);
+    super::apply_component_test_gate_for_siblings(&mut opted_out, &siblings).unwrap();
+    assert_eq!(opted_out.gates.verify, ["homeboy review test extrachill"]);
+}
+
+#[test]
+fn component_test_gate_leaves_single_component_and_retained_cooks_unchanged() {
+    let (_dir, components, _base) = test_gate_monorepo(&["data-machine"]);
+    let siblings = super::lint_components_in_checkout(&components[0], components.clone());
+    assert_eq!(siblings.len(), 1);
+    let mut args = parse_cook(&["homeboy", "agent-task", "cook", "--verify", "cargo test"]);
+    super::apply_component_test_gate_for_siblings(&mut args, &siblings).unwrap();
+    assert_eq!(args.gates.verify, ["cargo test"]);
+    // The registry-backed entry point honours retained contracts and opt-out
+    // before consulting the registry.
+    super::apply_component_test_gate(&mut args, true, Some(&components[0])).unwrap();
+    assert_eq!(args.gates.verify, ["cargo test"]);
+}
+
+#[test]
+fn gate_runs_component_test_matches_exact_component_ids() {
+    assert!(super::gate_runs_component_test(
+        "homeboy review test data-machine",
+        "data-machine"
+    ));
+    assert!(super::gate_runs_component_test(
+        "(cd x && homeboy --placement local review test 'data-machine' --path .)",
+        "data-machine"
+    ));
+    assert!(!super::gate_runs_component_test(
+        "homeboy review test data-machine-events",
+        "data-machine"
+    ));
+    assert!(!super::gate_runs_component_test(
+        "homeboy review lint data-machine",
+        "data-machine"
+    ));
+}

@@ -294,7 +294,7 @@ pub(crate) struct ResolvedCookRepository {
     pub(super) source_checkout: PathBuf,
 }
 
-/// Preview and execution infer the lint gate only after PR/default base
+/// Preview and execution infer the lint and changed-component test gates only after PR/default base
 /// resolution, so the gate is scoped to the Cook's final base.
 pub(crate) fn resolve_cook_destination_with_component_lint_gate(
     args: AgentTaskCookArgs,
@@ -303,6 +303,11 @@ pub(crate) fn resolve_cook_destination_with_component_lint_gate(
 ) -> homeboy::core::Result<AgentTaskCookArgs> {
     let mut args = resolve_cook_destination(args, repository)?;
     apply_component_lint_gate(
+        &mut args,
+        retained_gate_contract,
+        repository.map(|repo| &repo.component),
+    )?;
+    apply_component_test_gate(
         &mut args,
         retained_gate_contract,
         repository.map(|repo| &repo.component),
