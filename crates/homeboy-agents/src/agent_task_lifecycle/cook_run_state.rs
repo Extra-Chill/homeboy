@@ -22,7 +22,9 @@ use homeboy_lifecycle_contract::RunExecutionState;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::run_owner::{run_owner_liveness, OwnerLiveness, RunOwner, SupervisorJobs};
+use super::run_owner::{
+    live_run_owner_pid, run_owner_liveness, OwnerLiveness, RunOwner, RunOwnerRole, SupervisorJobs,
+};
 use super::AgentTaskRunRecord;
 use crate::agent_task_service::AgentTaskLiveness;
 
@@ -81,13 +83,8 @@ pub(crate) fn continuation_child_owner(record: &AgentTaskRunRecord) -> Option<u3
             owner.live_pid()
         });
     let child_gate_owner_pid = (record.metadata["promotion_progress"]["active"] == true)
-        .then(|| {
-            record.metadata["promotion_progress"]["owner_pid"]
-                .as_u64()
-                .and_then(|pid| u32::try_from(pid).ok())
-        })
-        .flatten()
-        .filter(|pid| run_owner_liveness(&RunOwner::process(*pid)) == OwnerLiveness::Live);
+        .then(|| live_run_owner_pid(record, RunOwnerRole::Promotion))
+        .flatten();
     child_provider_owner_pid.or(child_gate_owner_pid)
 }
 
@@ -155,10 +152,7 @@ pub(crate) fn live_gate_owner_at(
     {
         return None;
     }
-    let owner_pid = progress["owner_pid"]
-        .as_u64()
-        .and_then(|pid| u32::try_from(pid).ok())
-        .filter(|pid| run_owner_liveness(&RunOwner::process(*pid)) == OwnerLiveness::Live)?;
+    let owner_pid = live_run_owner_pid(record, RunOwnerRole::Promotion)?;
     let heartbeat_at = progress["updated_at"].as_str()?.to_string();
     let heartbeat = chrono::DateTime::parse_from_rfc3339(&heartbeat_at).ok()?;
     if (now - heartbeat.with_timezone(&chrono::Utc)).num_seconds()
@@ -255,8 +249,7 @@ pub(crate) fn classify_liveness(
                 >= homeboy_core::observation::RUNNING_HEARTBEAT_STALE_MINUTES
         });
 
-    let has_owner_signal =
-        record.metadata.get("runner_pid").is_some() || record.runner_job_id().is_some();
+    let has_owner_signal = record.owner_pid().is_some() || record.runner_job_id().is_some();
 
     match (stale_by_age, has_owner_signal) {
         (true, true) => AgentTaskLiveness::Suspect,
@@ -855,23 +848,29 @@ mod tests {
     /// projection.
     #[test]
     fn owner_liveness_gates_recover_while_cancel_stays_available() {
-        for (metadata, liveness, recover) in [
-            (serde_json::json!({}), AgentTaskLiveness::Stale, true),
+        for (owner, metadata, liveness, recover) in [
+            (None, serde_json::json!({}), AgentTaskLiveness::Stale, true),
             (
-                serde_json::json!({"runner_pid": 99_999_999}),
+                Some(99_999_999),
+                serde_json::json!({}),
                 AgentTaskLiveness::Stale,
                 true,
             ),
             (
-                serde_json::json!({"runner_pid": std::process::id(), "stale_running": true}),
+                Some(std::process::id()),
+                serde_json::json!({"stale_running": true}),
                 AgentTaskLiveness::Active,
                 false,
             ),
         ] {
-            let state = CookRunState::of(&record(RunExecutionState::Running, metadata.clone()));
-            assert_eq!(state.liveness, liveness, "{metadata}");
-            assert!(state.allows(A::Cancel), "{metadata}");
-            assert_eq!(state.allows(A::Recover), recover, "{metadata}");
+            let mut record = record(RunExecutionState::Running, metadata.clone());
+            if let Some(pid) = owner {
+                record.set_runner_pid_for_test(pid);
+            }
+            let state = CookRunState::of(&record);
+            assert_eq!(state.liveness, liveness, "{owner:?} {metadata}");
+            assert!(state.allows(A::Cancel), "{owner:?} {metadata}");
+            assert_eq!(state.allows(A::Recover), recover, "{owner:?} {metadata}");
         }
     }
 
@@ -1386,7 +1385,6 @@ mod tests {
                     "gate": "cargo check",
                     "started_at": (now - chrono::Duration::seconds(204)).to_rfc3339(),
                     "updated_at": (now - chrono::Duration::seconds(heartbeat_age)).to_rfc3339(),
-                    "owner_pid": pid,
                 },
             });
             set_cook_delivery_artifact_for_test(
@@ -1394,7 +1392,13 @@ mod tests {
                 "/promotion",
                 serde_json::json!({ "status": promotion }),
             );
-            record(RunExecutionState::CandidateRecoverable, metadata)
+            let mut record = record(RunExecutionState::CandidateRecoverable, metadata);
+            record.set_run_owner_for_test(super::super::StoredRunOwner::for_test(
+                RunOwnerRole::Promotion,
+                u32::try_from(pid).unwrap(),
+                None,
+            ));
+            record
         };
         let gating = |phase: &str, pid: u64, heartbeat_age: i64| {
             gating_with("verification_pending", phase, pid, heartbeat_age)

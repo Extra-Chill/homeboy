@@ -574,7 +574,11 @@ fn stalled_continuation_owner_is_fenced_so_recovery_takes_it_over() {
             let progress = &mut record.metadata["promotion_progress"];
             progress["updated_at"] = serde_json::json!(silent_since);
             progress["phase_started_at"] = serde_json::json!(silent_since);
-            progress["owner_pid"] = serde_json::json!(stale_owner.id());
+            record.set_run_owner_for_test(agent_task_lifecycle::StoredRunOwner::for_test(
+                agent_task_lifecycle::RunOwnerRole::Promotion,
+                stale_owner.id(),
+                None,
+            ));
         })
         .unwrap();
 

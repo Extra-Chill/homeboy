@@ -2060,7 +2060,8 @@ fn mark_running_reclaims_stale_running_record() {
         .read_record("run-stale-dead-owner")
         .expect("record");
     record.set_state_for_test(RunExecutionState::Running);
-    record.metadata = json!({ "runner_pid": u32::MAX });
+    record.metadata = json!({});
+    record.set_runner_pid_for_test(u32::MAX);
     lifecycle_store
         .write_record(&record)
         .expect("stored stale record");
@@ -2070,7 +2071,12 @@ fn mark_running_reclaims_stale_running_record() {
 
     assert_eq!(running.state(), RunExecutionState::Running);
     assert_eq!(running.metadata["reclaimed_stale_running"], json!(true));
-    assert_eq!(running.metadata["runner_pid"], json!(std::process::id()));
+    assert_eq!(
+        running
+            .run_owner(crate::agent_task_lifecycle::RunOwnerRole::Runner)
+            .map(|owner| owner.process.pid),
+        Some(std::process::id())
+    );
 }
 
 #[cfg(unix)]
@@ -2108,8 +2114,11 @@ fn cancel_run_signals_live_running_record() {
     let mut running = lifecycle_store
         .read_record("run-cancel-live")
         .expect("running record");
-    running.metadata["runner_pid"] = json!(owner_pid);
-    running.metadata["runner_process_start_identity"] = json!(owner_identity);
+    running.set_run_owner_for_test(crate::agent_task_lifecycle::StoredRunOwner::for_test(
+        crate::agent_task_lifecycle::RunOwnerRole::Runner,
+        owner_pid,
+        Some(owner_identity),
+    ));
     lifecycle_store
         .write_record(&running)
         .expect("persist owned process identity");
@@ -2441,7 +2450,7 @@ fn live_verification_pending_promotion_heartbeat_is_visible_to_logs_and_status()
                     "state": "succeeded",
                     "task_id": "task-a"
                 }]);
-                record.metadata["runner_pid"] = json!(std::process::id());
+                record.set_runner_pid_for_test(std::process::id());
             })
         }
         .expect("prepare verification pending record");

@@ -3979,8 +3979,8 @@ fn cancel_run_emits_recovery_commands_for_runner_backed_run() {
     record.tasks[0].set_state_for_test(ControlPlaneState::Running);
     // Runner-backed: owner pid lives on the runner host (not running
     // here), so live cancellation must hand back recovery commands.
+    record.set_runner_pid_for_test(u32::MAX);
     record.metadata = json!({
-        "runner_pid": u32::MAX,
         "runner_id": "lab-a",
         "runner_job_id": "job-123",
     });

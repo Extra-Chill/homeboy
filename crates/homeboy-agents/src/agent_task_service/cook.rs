@@ -1809,7 +1809,7 @@ mod cook_deadline_tests {
                 "state": "candidate_recoverable",
                 "submitted_at": "2026-01-01T00:00:00Z",
                 "plan_path": "/plan",
-                "metadata": { "runner_pid": u32::MAX }
+                "run_owners": [{ "role": "runner", "pid": u32::MAX }]
             }))
             .expect("record");
         super::super::set_cook_delivery_artifact_for_test(
@@ -1830,7 +1830,7 @@ mod cook_deadline_tests {
                 "state": "candidate_recoverable",
                 "submitted_at": "2026-01-01T00:00:00Z",
                 "plan_path": "/plan",
-                "metadata": { "runner_pid": std::process::id() }
+                "run_owners": [{ "role": "runner", "pid": std::process::id() }]
             }))
             .expect("record");
 
@@ -1879,15 +1879,16 @@ mod cook_deadline_tests {
                 "submitted_at": "2026-01-01T00:00:00Z",
                 "plan_path": "/plan",
                 "metadata": {
-                    "runner_pid": coordinator.0.id(),
-                    "promotion_progress": {
-                        "active": true,
-                        "phase": "gate",
-                        "owner_pid": gate_owner_pid
-                    }
+                    "promotion_progress": { "active": true, "phase": "gate" }
                 }
             }))
             .expect("record");
+        record.set_runner_pid_for_test(coordinator.0.id());
+        record.set_run_owner_for_test(agent_task_lifecycle::StoredRunOwner::for_test(
+            agent_task_lifecycle::RunOwnerRole::Promotion,
+            gate_owner_pid,
+            None,
+        ));
 
         let error = live_owner_continuation_denial(&record).expect("live gate owner denial");
         assert_eq!(
@@ -1896,7 +1897,7 @@ mod cook_deadline_tests {
         );
         assert_eq!(error.details["continuation_admission"]["phase"], "gate");
 
-        record.metadata["runner_pid"] = serde_json::json!(u32::MAX);
+        record.set_runner_pid_for_test(u32::MAX);
         let error = live_owner_continuation_denial(&record)
             .expect("live exact-child gate owner fences a dead parent");
         assert_eq!(

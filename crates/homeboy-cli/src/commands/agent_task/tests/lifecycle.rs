@@ -3620,7 +3620,7 @@ fn continuation_preflight_rejects_legacy_patch_only_terminal_candidate() {
                     "state": "succeeded",
                     "task_id": "provider"
                 }]);
-                record.metadata["runner_pid"] = json!(std::process::id());
+                record.set_runner_pid_for_test(std::process::id());
                 true
             })
             .expect("persist live Cook owner");
@@ -5934,12 +5934,7 @@ fn diagnose_interrupted_local_owner_names_budget_and_duplication_instead_of_gene
                 "owner_identity": format!("{run_id}:task-a:1"),
             }]);
             // The interrupted observer is the run's local owner, as in a real Cook.
-            record.metadata["runner_pid"] = json!(owner.id());
-            record
-                .metadata
-                .as_object_mut()
-                .unwrap()
-                .remove("runner_process_start_identity");
+            record.set_runner_pid_for_test(owner.id());
         })
         .expect("observer fixture");
         owner.kill().expect("kill cook observer");
@@ -6436,7 +6431,12 @@ fn run_plan_record_run_id_persists_running_status_before_executor_runs() {
         assert!(value.get("outcomes").is_none());
         assert_eq!(observed.state(), RunExecutionState::Running);
         assert_eq!(observed.tasks[0].state(), ControlPlaneState::Running);
-        assert_eq!(observed.metadata["runner_pid"], std::process::id());
+        assert_eq!(
+            observed
+                .run_owner(homeboy::agents::agent_task_lifecycle::RunOwnerRole::Runner)
+                .map(|owner| owner.process.pid),
+            Some(std::process::id())
+        );
         assert!(observed.totals.is_none());
 
         let completed = lifecycle_status(run_id).expect("completed status loaded");

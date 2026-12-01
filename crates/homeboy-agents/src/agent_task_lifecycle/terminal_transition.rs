@@ -692,13 +692,9 @@ pub(crate) fn reset_for_requeue(record: &mut AgentTaskRunRecord) {
         task.write_state(ControlPlaneState::Queued, AUTHORITY);
     }
     record.clear_execution_step_process();
-    let metadata = record.ensure_metadata_object();
-    for key in [
-        "runner_pid",
-        "runner_process_start_identity",
-        "runner_started_at",
-    ] {
-        metadata.remove(key);
+    record.release_run_owner(super::RunOwnerRole::Runner);
+    if let Some(metadata) = record.metadata.as_object_mut() {
+        metadata.remove("runner_started_at");
     }
 }
 

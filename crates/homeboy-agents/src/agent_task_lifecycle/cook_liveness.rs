@@ -13,7 +13,9 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
 
-use super::run_owner::{run_owner_liveness, OwnerLiveness, RunOwner};
+use super::run_owner::{
+    live_run_owner_pid, run_owner_liveness, OwnerLiveness, RunOwner, RunOwnerRole,
+};
 use super::{AgentTaskRunRecord, CookRunState};
 
 pub const COOK_LIVE_PHASE_SCHEMA: &str = "homeboy/cook-live-phase/v1";
@@ -147,9 +149,9 @@ pub fn cook_live_phase_at(
     let last_progress = text(source, "detail");
     let owner_pid = continuation_owner
         .or_else(|| {
-            promotion
-                .and_then(|progress| progress["owner_pid"].as_u64())
-                .and_then(|pid| u32::try_from(pid).ok())
+            record
+                .run_owner(RunOwnerRole::Promotion)
+                .map(|owner| owner.process.pid)
         })
         .or_else(|| record.owner_pid());
     let owner_live = owner_pid.is_some_and(process_live);
@@ -333,9 +335,7 @@ pub fn fence_stalled_cook_continuation_in_store(
     };
     let owners = [
         stall.live_phase.owner_pid,
-        record.metadata["promotion_progress"]["owner_pid"]
-            .as_u64()
-            .and_then(|pid| u32::try_from(pid).ok()),
+        live_run_owner_pid(&record, RunOwnerRole::Promotion),
     ];
     for pid in owners.into_iter().flatten() {
         if pid == std::process::id() || !process_live(pid) {
