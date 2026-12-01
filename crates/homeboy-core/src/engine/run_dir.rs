@@ -355,6 +355,10 @@ mod tests {
         let _guard = crate::test_support::home_env_guard();
         let root = tempfile::tempdir().expect("runtime root");
         let _runtime = crate::test_support::EnvVarGuard::set("HOMEBOY_RUNTIME_TMPDIR", root.path());
+        // The machine-wide socket-safe fallback root (and its cleanup lock) is
+        // shared with concurrent test processes; pin it to this fixture.
+        let _invocation =
+            crate::test_support::EnvVarGuard::set("HOMEBOY_INVOCATION_RUNTIME_DIR", root.path());
         let run_dir = RunDir::create().expect("run dir");
         let path = run_dir.path().to_path_buf();
         std::fs::write(run_dir.step_file(files::TEST_FAILURES), b"failure evidence")
