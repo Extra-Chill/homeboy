@@ -265,7 +265,7 @@ fn project_job_show(
     event_limit: usize,
 ) -> RunnerJobShowOutput {
     let job = snapshot.job;
-    let projection = super::log_projection::project_job_log(snapshot.events, true, Some(0));
+    let projection = super::log_projection::project_job_log(snapshot.events, true, Some(0), None);
     let skip = projection.events.len().saturating_sub(event_limit);
     let last_events = projection.events.into_iter().skip(skip).collect();
     let projected = job.runner_job_projection.as_ref();
