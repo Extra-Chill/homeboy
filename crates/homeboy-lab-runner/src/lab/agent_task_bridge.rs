@@ -1073,11 +1073,9 @@ mod tests {
 
             let record =
                 agent_task_lifecycle::reconcile_status("run-remapped-model").expect("status");
-            assert_eq!(record.lifecycle.provider_runtime.len(), 1);
-            assert_eq!(
-                record.lifecycle.provider_runtime[0].metadata["model"],
-                "openai/gpt-5.6-terra"
-            );
+            let runtime = record.provider_runtime();
+            assert_eq!(runtime.len(), 1);
+            assert_eq!(runtime[0].metadata["model"], "openai/gpt-5.6-terra");
         });
     }
 

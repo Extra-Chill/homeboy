@@ -533,8 +533,7 @@ pub fn candidate_adoption_recovery_outcome(
     ) && record.provider_executions_consumed() == 0
         && record.provider_handles.is_empty()
         && no_runner_job_recorded(record)
-        && record.lifecycle.external_runtime_ids.is_empty()
-        && record.lifecycle.provider_runtime.iter().all(|runtime| {
+        && record.provider_runtime().iter().all(|runtime| {
             runtime.external_runtime_ids.is_empty()
                 && runtime.metadata["evidence_source"] == "canonical_executor_outcome"
         })

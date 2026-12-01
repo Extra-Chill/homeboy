@@ -31,14 +31,10 @@ fn make_multi_attempt(
     store
         .record_run_aggregate(run, &options.identity.initial_plan, &aggregate)
         .unwrap();
-    let execution = store
-        .read_record(original)
-        .unwrap()
-        .lifecycle
-        .provider_runtime;
+    let executions = store.read_record(original).unwrap().metadata["provider_executions"].clone();
     store
         .mutate_record(run, |record| {
-            record.lifecycle.provider_runtime = execution.clone();
+            record.metadata["provider_executions"] = executions.clone();
             true
         })
         .unwrap();
@@ -199,8 +195,7 @@ fn publication_failure_recover_publishes_same_candidate_without_provider_executi
         let before_runtime = test_lifecycle_store()
             .read_record(run)
             .unwrap()
-            .lifecycle
-            .provider_runtime;
+            .provider_runtime();
         let mut failed = CaptureBackend {
             hydrate_run_id: Some(run.clone()),
             commit_error: true,
@@ -233,8 +228,7 @@ fn publication_failure_recover_publishes_same_candidate_without_provider_executi
                 test_lifecycle_store()
                     .read_record(run)
                     .unwrap()
-                    .lifecycle
-                    .provider_runtime
+                    .provider_runtime()
             )
             .unwrap(),
             serde_json::to_value(before_runtime).unwrap()
@@ -416,7 +410,7 @@ fn with_own_green_gates(test: impl FnOnce(CookRequest, std::path::PathBuf)) {
             RunExecutionState::CandidateRecoverable
         );
         assert_eq!(
-            record.lifecycle.provider_runtime[0].state,
+            record.provider_runtime()[0].state,
             ProviderRuntimeState::Failed
         );
         test(options, target);
@@ -637,7 +631,11 @@ fn refused_publication_ends_the_terminal_continuation_without_regating() {
         // A recoverable candidate without its producing runtime's recovery
         // proof cannot publish.
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.lifecycle.provider_runtime.clear();
+            record.tasks.clear();
+            record.provider_handles.clear();
+            if let Some(metadata) = record.metadata.as_object_mut() {
+                metadata.remove("provider_executions");
+            }
         })
         .unwrap();
         let promotions = || {

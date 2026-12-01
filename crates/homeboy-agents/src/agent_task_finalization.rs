@@ -1360,11 +1360,12 @@ pub(crate) fn authorized_replacement_gate_proof(promotion: &AgentTaskPromotionRe
 }
 
 fn validate_durable_publication_eligibility(
-    lifecycle: &RunLifecycleRecord,
+    run: &AgentTaskPrDurableRun,
     promotion: &AgentTaskPromotionReport,
     gate_failed_draft: bool,
 ) -> Result<()> {
-    let producing_runtime = lifecycle
+    let lifecycle = &run.lifecycle;
+    let producing_runtime = run
         .provider_runtime
         .iter()
         .rev()
@@ -1388,8 +1389,8 @@ fn validate_durable_publication_eligibility(
     let green_gates = promotion.finalization_eligible();
     // Retry history is durable and intentionally retains failed attempts. It
     // must not veto publication when every recorded runtime succeeded.
-    let all_provider_runtimes_succeeded = !lifecycle.provider_runtime.is_empty()
-        && lifecycle
+    let all_provider_runtimes_succeeded = !run.provider_runtime.is_empty()
+        && run
             .provider_runtime
             .iter()
             .all(|runtime| runtime.state == ProviderRuntimeState::Succeeded);
@@ -1428,7 +1429,7 @@ fn validate_durable_publication_eligibility(
     let authenticated_adoption = matches!(
         lifecycle.execution.state,
         RunExecutionState::Cancelled | RunExecutionState::Failed
-    ) && no_real_provider_execution(lifecycle)
+    ) && no_real_provider_execution(&run.provider_runtime)
         && promotion.provenance["adoption"]["source_run_id"]
             == promotion.source.run_id.clone().unwrap_or_default()
         && candidate_ref.is_some_and(is_git_commit_identity)
@@ -1491,12 +1492,13 @@ fn validate_durable_publication_eligibility(
     )
 }
 
-fn no_real_provider_execution(lifecycle: &RunLifecycleRecord) -> bool {
-    lifecycle.external_runtime_ids.is_empty()
-        && lifecycle.provider_runtime.iter().all(|runtime| {
-            runtime.external_runtime_ids.is_empty()
-                && runtime.metadata["evidence_source"] == "canonical_executor_outcome"
-        })
+fn no_real_provider_execution(
+    provider_runtime: &[homeboy_core::run_lifecycle_record::ProviderRuntimeLifecycle],
+) -> bool {
+    provider_runtime.iter().all(|runtime| {
+        runtime.external_runtime_ids.is_empty()
+            && runtime.metadata["evidence_source"] == "canonical_executor_outcome"
+    })
 }
 
 fn is_git_commit_identity(value: &str) -> bool {

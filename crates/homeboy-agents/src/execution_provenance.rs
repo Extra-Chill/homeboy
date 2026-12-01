@@ -11,7 +11,7 @@ pub struct ExecutionProvenance {
 /// Tool and route come from the provider runtime Homeboy dispatched; served
 /// models are the runtime's `responseModel` receipt recorded on the run.
 pub fn execution_provenance(record: &AgentTaskRunRecord) -> ExecutionProvenance {
-    let Some(runtime) = record.lifecycle.provider_runtime.last() else {
+    let Some(runtime) = record.provider_runtime().pop() else {
         return ExecutionProvenance::default();
     };
     ExecutionProvenance {

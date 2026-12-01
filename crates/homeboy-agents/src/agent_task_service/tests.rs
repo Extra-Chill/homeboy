@@ -1791,13 +1791,14 @@ fn service_run_loaded_plan_persists_durable_lifecycle() {
         assert_eq!(record.tasks[0].state(), ControlPlaneState::Succeeded);
         assert!(record.totals.is_some());
         assert_eq!(record.provider_executions_consumed(), 1);
-        assert_eq!(record.lifecycle.provider_runtime.len(), 1);
+        let runtime = record.provider_runtime();
+        assert_eq!(runtime.len(), 1);
         assert_eq!(
-            record.lifecycle.provider_runtime[0].state,
+            runtime[0].state,
             homeboy_core::run_lifecycle_record::ProviderRuntimeState::Succeeded
         );
         assert_eq!(
-            record.lifecycle.provider_runtime[0].metadata["evidence_source"],
+            runtime[0].metadata["evidence_source"],
             "durable_provider_execution"
         );
     });
@@ -2269,7 +2270,7 @@ fn service_persists_timed_out_run_record_and_evidence_refs() {
             "timed_out"
         );
         assert_eq!(
-            record.lifecycle.provider_runtime[0].state,
+            record.provider_runtime()[0].state,
             homeboy_core::run_lifecycle_record::ProviderRuntimeState::TimedOut
         );
         assert!(record
