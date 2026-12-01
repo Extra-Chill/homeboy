@@ -611,6 +611,11 @@ fn record_pre_execution_failure_locked(
     phase: &str,
     error: &Error,
 ) -> Result<(AgentTaskRunRecord, Option<AgentTaskAggregate>)> {
+    // Losing the race to drive a Cook is not a failure of its attempt: the
+    // live controller owns this record and its outcome (#19709).
+    if crate::agent_task_service::is_cook_driver_contention(&error.details) {
+        return Ok((record, None));
+    }
     // A transport/handoff error that arrives AFTER a provider attempt was
     // already dispatched (or completed) on a runner is not a pre-execution
     // failure. Terminalizing it here would overwrite a succeeded candidate with

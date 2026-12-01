@@ -3840,6 +3840,46 @@ fn cleared_reserve_pressure_cook_context_offers_retry() {
 }
 
 #[test]
+fn losing_the_cook_driver_race_never_terminalizes_the_attempt() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let fixture = CandidateAdoptionFixture::new_without_recovery(
+            "cook-driver-race-loser",
+            2,
+            1,
+            false,
+            None,
+        );
+        super::super::materialize_initial_cook_attempt(&fixture.options)
+            .expect("materialize Cook attempt");
+        let store = CookRecipeStore::from_current_data_root().expect("recipe store");
+        let before = agent_task_lifecycle::exact_record(&fixture.run_id).expect("attempt");
+        // The live controller holds the Cook on another thread.
+        let _live = store
+            .try_acquire_cook_driver(&fixture.cook_id)
+            .unwrap()
+            .unwrap();
+        let contention = std::thread::scope(|scope| {
+            scope
+                .spawn(|| store.cook_driver_contention(&fixture.cook_id).unwrap())
+                .join()
+                .unwrap()
+        });
+
+        let after = agent_task_lifecycle::record_pre_execution_failure(
+            &fixture.run_id,
+            &fixture.options.identity.initial_plan,
+            "lab_runner_job_pre_provider",
+            &contention,
+        )
+        .expect("contention is not recorded");
+
+        assert_eq!(after.state(), before.state());
+        assert!(!after.state().is_terminal());
+        assert!(after.metadata.get("pre_execution_failure").is_none());
+    });
+}
+
+#[test]
 fn reserve_pressure_cook_context_forwards_only_read_only_inventory_actions() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let fixture = CandidateAdoptionFixture::new_without_recovery(

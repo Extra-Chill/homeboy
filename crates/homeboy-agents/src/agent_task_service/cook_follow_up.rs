@@ -327,17 +327,9 @@ pub(crate) fn dispatch_cook_follow_up(
             .into_guard("terminal.schedule_next_attempt")
     });
     validate_cook_follow_up_stores(recipe_store, lifecycle_store)?;
-    let _driver = recipe_store
-        .try_acquire_cook_driver(cook_id)?
-        .ok_or_else(|| {
-            Error::validation_invalid_argument(
-                "cook_id",
-                "Cook is already being driven by another controller",
-                Some(cook_id.to_string()),
-                None,
-            )
-            .with_retryable(true)
-        })?;
+    let Some(_driver) = recipe_store.try_acquire_cook_driver(cook_id)? else {
+        return Err(recipe_store.cook_driver_contention(cook_id)?);
+    };
     if let Some(reason) = remediation_tool_policy_error(&follow_up_request) {
         return Ok(CookFollowUpDispatch::PolicyFailure { reason });
     }

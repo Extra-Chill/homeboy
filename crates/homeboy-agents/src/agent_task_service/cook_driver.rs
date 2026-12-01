@@ -385,16 +385,22 @@ fn explicit_local_continuation_decision(
 }
 
 /// Re-drive only the already-admitted Cook. Non-workflow callers keep their
-/// one-report contract; workflow steps wait for a terminal disposition.
+/// one-report contract; workflow steps wait for a terminal disposition. A
+/// workflow step that finds another live controller driving the Cook observes
+/// it until it can drive again, instead of failing the Cook (#19709).
 fn drive_until_terminal<T>(
     workflow_step: bool,
     mut drive: impl FnMut() -> Result<(T, CookDisposition)>,
     mut wait: impl FnMut(),
 ) -> Result<T> {
     loop {
-        let (report, disposition) = drive()?;
-        if !workflow_step || disposition.is_terminal() {
-            return Ok(report);
+        match drive() {
+            Ok((report, disposition)) if !workflow_step || disposition.is_terminal() => {
+                return Ok(report)
+            }
+            Ok(_) => {}
+            Err(error) if workflow_step && super::is_cook_driver_contention(&error.details) => {}
+            Err(error) => return Err(error),
         }
         wait();
     }
@@ -426,6 +432,44 @@ mod workflow_step_tests {
     }
 
     #[test]
+    fn workflow_step_observes_a_live_controller_instead_of_failing() {
+        let root = tempfile::tempdir().unwrap();
+        let store = CookRecipeStore::from_data_root(root.path().to_path_buf());
+        // Another live controller (a daemon job thread here) drives the Cook.
+        let live = store.try_acquire_cook_driver("cook").unwrap().unwrap();
+        let drive = || match store.try_acquire_cook_driver("cook")? {
+            Some(_driver) => Ok(("succeeded", CookDisposition::Terminal)),
+            None => Err(store.cook_driver_contention("cook")?),
+        };
+
+        let foreground = std::thread::scope(|scope| {
+            scope
+                .spawn(|| drive_until_terminal(false, drive, || panic!("no wait")))
+                .join()
+                .unwrap()
+        });
+        let contention = foreground.expect_err("a foreground loser reports the contention");
+        assert!(super::super::is_cook_driver_contention(&contention.details));
+        assert!(contention.message.contains("already being driven"));
+
+        let (observed_tx, observed_rx) = std::sync::mpsc::channel();
+        let outcome = std::thread::scope(|scope| {
+            let step = scope.spawn(move || {
+                drive_until_terminal(true, drive, || {
+                    let _ = observed_tx.send(());
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                })
+            });
+            observed_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the workflow step observes the live controller");
+            drop(live);
+            step.join().unwrap()
+        });
+        assert_eq!(outcome.unwrap(), "succeeded");
+    }
+
+    #[test]
     fn foreground_cook_keeps_its_in_flight_report() {
         let report = drive_until_terminal(
             false,
@@ -450,23 +494,9 @@ pub(super) fn run_cook_with_runtime(
     options.gates.include_repro_in_candidate_gates();
     // One controller drives a Cook at a time (#15566). Held for the whole
     // run, released when this returns or the process dies.
+    // Losing that race writes nothing: the live controller owns the Cook.
     let Some(driver) = store.try_acquire_cook_driver(&options.identity.cook_id)? else {
-        let driver = store
-            .foreign_cook_driver(&options.identity.cook_id)?
-            .unwrap_or_default();
-        return Err(Error::validation_invalid_argument(
-            "cook_id",
-            format!(
-                "Cook is already being driven by another live controller (pid {}); refusing to drive it concurrently",
-                if driver.trim().is_empty() { "unknown" } else { driver.trim() }
-            ),
-            Some(options.identity.cook_id.clone()),
-            Some(vec![format!(
-                "Watch it with `homeboy agent-task status {}` instead of starting a second controller.",
-                options.identity.cook_id
-            )]),
-        )
-        .with_retryable(true));
+        return Err(store.cook_driver_contention(&options.identity.cook_id)?);
     };
     if options
         .gates
