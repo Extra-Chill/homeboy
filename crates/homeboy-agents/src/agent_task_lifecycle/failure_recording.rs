@@ -2692,22 +2692,15 @@ pub(crate) fn apply_aggregate_to_record(
     if record.state() != RunExecutionState::Cancelled {
         // A controller failure is durable terminal evidence. Never project an
         // aggregate as successful while that evidence remains attached.
-        set_run_state(
-            record,
-            if terminal_state == RunExecutionState::Succeeded
-                && record.metadata.get("cook_controller_failure").is_some()
-            {
-                RunExecutionState::Failed
-            } else if terminal_state == RunExecutionState::CandidateRecoverable
-                && super::cook_run_state::delivery_published(record)
-            {
-                // The aggregate's retained candidate was already published;
-                // re-projecting it never un-delivers the Cook (#19370).
-                RunExecutionState::Succeeded
-            } else {
-                terminal_state
-            },
-        );
+        let state = if terminal_state == RunExecutionState::Succeeded
+            && record.metadata.get("cook_controller_failure").is_some()
+        {
+            RunExecutionState::Failed
+        } else {
+            terminal_state
+        };
+        let state = super::cook_run_state::admitted_state(record, state);
+        set_run_state(record, state);
     }
     record.totals = Some(aggregate.totals.clone());
     record.tasks = tasks_for_aggregate(plan, aggregate);

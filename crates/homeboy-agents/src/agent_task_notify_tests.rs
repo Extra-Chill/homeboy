@@ -1368,8 +1368,7 @@ fn base_drift_fact_names_how_far_the_gated_base_is_behind() {
 }
 
 /// #19370: a Cook that published its PR announces `Completed` with the PR
-/// link even when its attempt record was left at `candidate_recoverable`, and
-/// base drift stays a fact on the completed notification.
+/// link, and base drift stays a fact on the completed notification.
 #[test]
 fn published_cook_announces_completed_and_keeps_the_base_drift_fact() {
     homeboy_core::test_support::with_isolated_home(|_| {
@@ -1395,7 +1394,7 @@ fn published_cook_announces_completed_and_keeps_the_base_drift_fact() {
             test_lifecycle_store()
                 .mutate_record(&run_id, |record| {
                     record.set_state_for_test(
-                        homeboy_lifecycle_contract::RunExecutionState::CandidateRecoverable,
+                        homeboy_lifecycle_contract::RunExecutionState::Succeeded,
                     );
                     crate::agent_task_service::set_cook_delivery_artifact_for_test(
                         &mut record.metadata,

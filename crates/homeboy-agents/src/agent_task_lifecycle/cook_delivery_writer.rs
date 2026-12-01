@@ -110,13 +110,8 @@ fn delivery_run_state(
 ) -> Option<RunExecutionState> {
     let next = next?;
     // A cancelled run keeps its cancellation (#16046), and a receipt that
-    // leaves the delivery unchanged moves nothing. A published delivery is
-    // the exception: a run a projection left short of `Succeeded` after its
-    // publication committed settles on the next receipt (#19370).
-    if run.state() == RunExecutionState::Cancelled
-        || (previous == Some(next)
-            && !(next.published() && run.state() != RunExecutionState::Succeeded))
-    {
+    // leaves the delivery unchanged moves nothing.
+    if run.state() == RunExecutionState::Cancelled || previous == Some(next) {
         return None;
     }
     let state = next.lifecycle().run_state?;

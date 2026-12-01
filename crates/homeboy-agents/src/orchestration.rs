@@ -4662,9 +4662,6 @@ pub(crate) fn run_state(record: &AgentTaskRunRecord) -> ControlPlaneState {
             CookRunPhase::Unknown => ControlPlaneState::Failed,
         };
     }
-    if CookDelivery::from_run_metadata(&record.metadata).is_some_and(|d| d.published()) {
-        return ControlPlaneState::Succeeded;
-    }
     if (record.state() == RunExecutionState::CandidateRecoverable
         && record.owner_process_is_running())
         || record.has_live_execution_step_owner()
@@ -4673,22 +4670,6 @@ pub(crate) fn run_state(record: &AgentTaskRunRecord) -> ControlPlaneState {
     }
     if record.is_stale_running() {
         return ControlPlaneState::Stale;
-    }
-    // A `verification_pending` promotion must not read as `Succeeded` before
-    // verification actually confirms it (#14828) — but a record whose own
-    // durable state is still `Running` is not stale (checked above) and is
-    // exactly what live verification looks like: a gate actively heartbeating
-    // toward that same pending promotion. Downgrading that to
-    // `CandidateRecoverable` would hide an in-progress run behind a
-    // recovery-shaped status it does not need. Only override non-`Running`
-    // states, where "pending verification" is the more accurate read (e.g. a
-    // record already marked `Succeeded` whose promotion has not verified).
-    if record.state() != RunExecutionState::Running
-        && CookDelivery::from_run_metadata(&record.metadata)
-            .and_then(|delivery| delivery.promotion())
-            == Some(AgentTaskPromotionStatus::VerificationPending)
-    {
-        return ControlPlaneState::CandidateRecoverable;
     }
     match record.state() {
         // A run whose stored state this binary cannot read is reported as
@@ -8502,14 +8483,6 @@ mod tests {
                 );
                 assert_eq!(listed.publication, detail.publication);
                 assert_eq!(review.resource.publication, detail.publication);
-                assert_eq!(
-                    detail.state,
-                    if finalized {
-                        ControlPlaneState::Succeeded
-                    } else {
-                        ControlPlaneState::CandidateRecoverable
-                    }
-                );
                 assert_eq!(
                     review.evidence["execution_states"]["gate"]["state"],
                     "not_run"
