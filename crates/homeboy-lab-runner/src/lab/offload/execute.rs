@@ -156,16 +156,15 @@ pub fn execute_lab_offload(request: LabOffloadRequest<'_>) -> Result<LabOffloadO
     // Cheap commands (`offload_only_when_hot`) require a genuinely `hot`
     // machine before auto-offloading, so a merely `warm` controller does not
     // pay the full Lab round-trip for work that finishes faster locally.
-    if !contract.routing_policy.default_lab_offload
+    let pressure_offload_severity = (!contract.routing_policy.default_lab_offload
         && placement == homeboy_lab_contract::Placement::Auto
         && contract.source_path_mode
-            != homeboy_core::lab_contract::LabSourcePathMode::RunnerResident
-        && homeboy_core::resource_policy_context::captured_context().is_some_and(|context| {
-            contract
-                .routing_policy
-                .should_pressure_offload(&context.severity)
-        })
-    {
+            != homeboy_core::lab_contract::LabSourcePathMode::RunnerResident)
+        .then(homeboy_core::resource_policy_context::captured_context)
+        .flatten()
+        .map(|context| context.severity)
+        .filter(|severity| contract.routing_policy.should_pressure_offload(severity));
+    if pressure_offload_severity.is_some() {
         contract.routing_policy.default_lab_offload = true;
     }
 
@@ -280,8 +279,13 @@ pub fn execute_lab_offload(request: LabOffloadRequest<'_>) -> Result<LabOffloadO
         } else {
             " Pass `--placement local` to run it locally instead."
         };
+        let offload_reason = auto_offload_reason(
+            placement,
+            pressure_offload_severity.as_deref(),
+            &contract.hot_label,
+        );
         let auto_offload_signal = format!(
-            "Lab offload: auto-selected default {} runner `{}`; this command will run REMOTELY on that runner, not on this machine.{local_hot_hint}",
+            "Lab offload: auto-selected default {} runner `{}`; this command will run REMOTELY on that runner, not on this machine. Reason: {offload_reason}.{local_hot_hint}",
             selection.mode.label(),
             selection.runner_id
         );
@@ -451,6 +455,22 @@ pub(crate) fn record_local_outcome(request: &LabOffloadRequest<'_>) -> Result<()
     homeboy_agents::agent_task_lifecycle::record_execution_placement_outcome(run_id, outcome)
 }
 
+/// Why a default-runner offload is leaving the controller, spelled out in the
+/// operator-facing offload announcement.
+fn auto_offload_reason(
+    placement: homeboy_lab_contract::Placement,
+    pressure_severity: Option<&str>,
+    hot_label: &str,
+) -> String {
+    if placement.requests_lab() {
+        return "`--placement lab` requested Lab execution".to_string();
+    }
+    if let Some(severity) = pressure_severity {
+        return format!("this controller is under `{severity}` resource pressure");
+    }
+    format!("`{hot_label}` routes this scope to Lab by default")
+}
+
 fn should_skip_managed_runner_placement(
     placement: homeboy_lab_contract::Placement,
     explicit_runner: Option<&str>,
@@ -464,6 +484,26 @@ fn should_skip_managed_runner_placement(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_offload_announcement_names_its_reason() {
+        assert_eq!(
+            auto_offload_reason(homeboy_lab_contract::Placement::Lab, None, "review lint"),
+            "`--placement lab` requested Lab execution"
+        );
+        assert_eq!(
+            auto_offload_reason(
+                homeboy_lab_contract::Placement::Auto,
+                Some("hot"),
+                "review lint"
+            ),
+            "this controller is under `hot` resource pressure"
+        );
+        assert!(
+            auto_offload_reason(homeboy_lab_contract::Placement::Auto, None, "review test")
+                .starts_with("`review test` routes this scope to Lab by default")
+        );
+    }
 
     #[test]
     fn explicit_runner_is_not_suppressed_by_resolved_automatic_placement() {

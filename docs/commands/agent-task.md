@@ -128,6 +128,13 @@ publication.
 
 ### Lifecycle
 
+Choosing between the commands that act on an existing run:
+
+- `status` is read-only: the run's durable state and the next command to run.
+- `diagnose` is read-only: why a failed run failed (root cause, causal chain, next actions).
+- `recover` acts: it performs the one next recovery step a stopped Cook's state names.
+- `cancel` is a terminal stop: a queued or stale-running run is marked cancelled and nothing resumes it.
+
 | Subcommand | Purpose |
 |---|---|
 | `run-plan` | Run an `AgentTaskPlan` through the built-in Pi executor. |

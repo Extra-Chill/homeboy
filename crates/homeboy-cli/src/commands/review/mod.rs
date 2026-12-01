@@ -364,12 +364,18 @@ impl ReviewArgs {
             return match command {
                 ReviewCommand::Ai(_) => Some(LabCommandContract::local_only(
                     "review ai", "AI reviewers use operator-installed packages and authentication on this host; invoke on the runner after installing its private provider")),
-                ReviewCommand::Lint(args) => args
-                    .lab_contract()
-                    .map(|contract| contract.with_hot_label("review lint")),
-                ReviewCommand::Test(args) => {
-                    Some(args.lab_contract().with_hot_label("review test"))
-                }
+                ReviewCommand::Lint(args) => args.lab_contract().map(|contract| {
+                    local_first_for_small_changed_scope(
+                        contract.with_hot_label("review lint"),
+                        &args.comp,
+                        &args.changed.lab.since,
+                    )
+                }),
+                ReviewCommand::Test(args) => Some(local_first_for_small_changed_scope(
+                    args.lab_contract().with_hot_label("review test"),
+                    &args.comp,
+                    &args.changed.since,
+                )),
                 ReviewCommand::Build(_) | ReviewCommand::Ci(_) => Some(LabCommandContract::local_only(
                     command.lab_label(),
                     "this nested review subcommand has no portable Lab contract",
@@ -394,6 +400,68 @@ impl ReviewArgs {
     pub(crate) fn effective_component_args(&self) -> &PositionalComponentArgs {
         self.nested_component_args().unwrap_or(&self.comp)
     }
+}
+
+/// Largest `--changed-since` diff (in changed files) that `review lint` /
+/// `review test` answer on the controller under `--placement auto`. A quick
+/// local check on a small diff finishes faster than a Lab round-trip;
+/// `--placement lab` still offloads explicitly.
+pub(crate) const LOCAL_FIRST_CHANGED_FILES_MAX: usize = 25;
+
+/// Keep a portable `review lint`/`review test` contract on the controller by
+/// default when its `--changed-since` scope is small. This is the single owner
+/// of the local-first decision: preflight placement, runner selection, and the
+/// offload executor all read the resulting contract.
+fn local_first_for_small_changed_scope(
+    mut contract: LabCommandContract,
+    comp: &PositionalComponentArgs,
+    since: &ChangedSinceArgs,
+) -> LabCommandContract {
+    if !contract.is_portable() || !contract.routing_policy.default_lab_offload {
+        return contract;
+    }
+    let Some(git_ref) = since.changed_since() else {
+        return contract;
+    };
+    if changed_since_file_count(comp, git_ref)
+        .is_some_and(|count| count <= LOCAL_FIRST_CHANGED_FILES_MAX)
+    {
+        contract.routing_policy.default_lab_offload = false;
+        // A small diff is cheap: only a genuinely hot controller promotes it.
+        contract.routing_policy.offload_only_when_hot = true;
+    }
+    contract
+}
+
+/// Changed-file count for a `--changed-since` scope, memoized per process
+/// because every placement consumer re-reads the review Lab contract. `None`
+/// when the target or ref cannot be resolved, which keeps the default Lab
+/// routing.
+fn changed_since_file_count(comp: &PositionalComponentArgs, git_ref: &str) -> Option<usize> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    type Key = (Option<String>, Option<String>, String);
+    static COUNTS: OnceLock<Mutex<HashMap<Key, Option<usize>>>> = OnceLock::new();
+    let key = (
+        comp.component.clone(),
+        comp.path.clone(),
+        git_ref.to_string(),
+    );
+    let counts = COUNTS.get_or_init(Default::default);
+    if let Some(count) = counts.lock().ok()?.get(&key) {
+        return *count;
+    }
+    let count = homeboy::core::component::resolve_target(
+        homeboy::core::component::TargetSpec::new(comp.component.as_deref(), comp.path.as_deref()),
+    )
+    .ok()
+    .and_then(|target| {
+        git::get_files_changed_since(&target.source_path.to_string_lossy(), git_ref).ok()
+    })
+    .map(|files| files.len());
+    counts.lock().ok()?.insert(key, count);
+    count
 }
 
 fn unsupported_nested_option(option: &str) -> homeboy::core::Error {
@@ -1987,6 +2055,85 @@ mod tests {
             contract.secret_env_sources,
             &[homeboy_core::lab_contract::LabSecretEnvSource::ComponentTest]
         );
+    }
+
+    /// A quick `--changed-since` check on a small diff stays on the controller
+    /// under `--placement auto`; a large diff keeps the default Lab offload.
+    #[test]
+    fn small_changed_since_scope_runs_review_lint_and_test_locally_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        git(&["init"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        std::fs::write(root.join("homeboy.json"), r#"{"id":"local-first-fixture"}"#).unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "base"]);
+        let base = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(root)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        let commit_files = |count: usize, prefix: &str| {
+            for index in 0..count {
+                std::fs::write(root.join(format!("{prefix}{index}.txt")), "x").unwrap();
+            }
+            git(&["add", "."]);
+            git(&["commit", "-m", prefix]);
+            String::from_utf8(
+                std::process::Command::new("git")
+                    .args(["rev-parse", "HEAD"])
+                    .current_dir(root)
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .unwrap()
+            .trim()
+            .to_string()
+        };
+        // Since `large_head` only the two small files changed; since `base`
+        // the diff also carries every large-scope file.
+        let large_head = commit_files(LOCAL_FIRST_CHANGED_FILES_MAX + 1, "large");
+        commit_files(2, "small");
+        let path = root.to_str().unwrap();
+        let contract = |action: &str, since: &str| {
+            projected_review(&[
+                "homeboy",
+                "review",
+                action,
+                "--path",
+                path,
+                "--changed-since",
+                since,
+            ])
+            .lab_contract()
+            .expect("review lab contract")
+        };
+
+        for action in ["lint", "test"] {
+            let small = contract(action, &large_head);
+            assert!(small.is_portable(), "{action}");
+            assert!(!small.routing_policy.default_lab_offload, "{action}");
+            assert!(small.routing_policy.offload_only_when_hot, "{action}");
+
+            let large = contract(action, &base);
+            assert!(large.routing_policy.default_lab_offload, "{action}");
+        }
     }
 
     #[test]

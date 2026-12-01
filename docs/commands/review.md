@@ -138,6 +138,17 @@ The standalone quality commands now live under `review`:
 | `homeboy build` | `homeboy review build` |
 | `homeboy ci ...` | `homeboy review ci ...` |
 
+### Placement of `review lint` and `review test`
+
+Under the default `--placement auto`, `review lint` and `review test` with a
+`--changed-since` scope of at most 25 changed files run locally: a quick check
+on a small diff finishes faster than a Lab round-trip. Only a `hot` controller
+still promotes them to Lab. Larger changed sets and full-component runs keep
+the default Lab offload. `--placement lab` (or `--runner <id>`) always
+offloads, and `--placement local` always stays local. When Homeboy auto-selects
+a Lab runner, it prints the offload and its reason (`--placement lab`,
+controller pressure, or the command's default Lab routing for that scope).
+
 ### `review lint`
 
 Runs the lint workflow. Common flags: `--summary`, `--file`, `--glob`,

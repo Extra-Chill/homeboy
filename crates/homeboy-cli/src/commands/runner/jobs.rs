@@ -9,10 +9,14 @@ use homeboy::runner::runners::{self as runner, runner_job_log_snapshot};
 
 use super::super::CmdResult;
 use super::cli::RunnerJobCommand;
-use super::types::{RunnerJobListEntry, RunnerJobListOutput, RunnerJobOutput};
+use super::types::{
+    RunnerJobListEntry, RunnerJobListOutput, RunnerJobOutput, RunnerJobShowOutput,
+    RunnerJobShowTimings,
+};
 
 pub(super) enum RunnerJobCommandOutput {
     List(Box<RunnerJobListOutput>),
+    Show(Box<RunnerJobShowOutput>),
     Daemon(Box<RunnerJobOutput>),
 }
 
@@ -109,6 +113,14 @@ pub(super) fn job(command: RunnerJobCommand) -> CmdResult<RunnerJobCommandOutput
                     correlation,
                 },
             )?)),
+            0,
+        )),
+        RunnerJobCommand::Show {
+            runner_id,
+            job_id,
+            events,
+        } => Ok((
+            RunnerJobCommandOutput::Show(Box::new(job_show(&runner_id, &job_id, events)?)),
             0,
         )),
         RunnerJobCommand::Logs {
@@ -223,6 +235,72 @@ fn job_matches_filter(job: &RunnerJobListEntry, filter: &JobListFilter) -> bool 
 
 fn map_daemon_job(result: CmdResult<RunnerJobOutput>) -> CmdResult<RunnerJobCommandOutput> {
     result.map(|(output, exit_code)| (RunnerJobCommandOutput::Daemon(Box::new(output)), exit_code))
+}
+
+fn job_show(
+    runner_id: &str,
+    job_id: &str,
+    event_limit: usize,
+) -> homeboy::core::Result<RunnerJobShowOutput> {
+    reject_unknown_daemon_owner(job_id)?;
+    let snapshot = match runner_job_log_snapshot(runner_id, job_id) {
+        Ok(snapshot) => snapshot,
+        Err(_) => {
+            let session =
+                runner::ensure_transport(runner_id, runner::TransportLifetime::Temporary)?;
+            let result = runner::runner_job_log_snapshot_for_session(&session, job_id);
+            runner::close_transport(&session);
+            result?
+        }
+    };
+    Ok(project_job_show(runner_id, job_id, snapshot, event_limit))
+}
+
+/// Project one job-log snapshot into the `runner job show` summary: identity,
+/// full command, timings, exit code, and only the trailing lifecycle events.
+fn project_job_show(
+    runner_id: &str,
+    job_id: &str,
+    snapshot: homeboy::runner::RunnerJobLogSnapshot,
+    event_limit: usize,
+) -> RunnerJobShowOutput {
+    let job = snapshot.job;
+    let projection = super::log_projection::project_job_log(snapshot.events, true, Some(0), None);
+    let skip = projection.events.len().saturating_sub(event_limit);
+    let last_events = projection.events.into_iter().skip(skip).collect();
+    let projected = job.runner_job_projection.as_ref();
+    let elapsed_ms = job.started_at_ms.map(|started| {
+        job.finished_at_ms
+            .unwrap_or(job.updated_at_ms)
+            .saturating_sub(started)
+    });
+    RunnerJobShowOutput {
+        variant: "job_show",
+        command: "runner.job.show",
+        runner_id: runner_id.to_string(),
+        job_id: job_id.to_string(),
+        status: job.status,
+        operation: job.operation.clone(),
+        run_id: projected
+            .and_then(|projection| projection.lifecycle.as_ref())
+            .and_then(|lifecycle| lifecycle.durable_run_id.clone()),
+        job_command: projected.map(|projection| projection.command.clone()),
+        cwd: projected.and_then(|projection| projection.cwd.clone()),
+        timings: RunnerJobShowTimings {
+            created_at_ms: job.created_at_ms,
+            started_at_ms: job.started_at_ms,
+            finished_at_ms: job.finished_at_ms,
+            updated_at_ms: job.updated_at_ms,
+            elapsed_ms,
+        },
+        exit_code: projection.exit_code,
+        stale_reason: job.stale_reason.clone(),
+        event_count: job.event_count,
+        last_events,
+        logs_command: format!("homeboy runner job logs {runner_id} {job_id} --follow"),
+        cancel_command: (!job.status.is_terminal())
+            .then(|| format!("homeboy runner job cancel {runner_id} {job_id}")),
+    }
 }
 
 fn job_cancel(runner_id: &str, job_id: &str) -> CmdResult<RunnerJobOutput> {
@@ -878,6 +956,79 @@ mod tests {
             "event_count": event_count,
         }))
         .expect("test job")
+    }
+
+    #[test]
+    fn job_show_projects_run_id_command_timings_and_last_events() {
+        let mut running: homeboy::core::api_jobs::Job = serde_json::from_value(serde_json::json!({
+            "id": Uuid::nil(),
+            "operation": "runner.exec",
+            "status": "running",
+            "created_at_ms": 100,
+            "started_at_ms": 150,
+            "updated_at_ms": 450,
+            "event_count": 12,
+            "runner_job_projection": {
+                "runner_id": "lab",
+                "command": "homeboy agent-task run run-7 --json",
+                "cwd": "/srv/work",
+                "source": "daemon",
+                "kind": "agent_task",
+                "lifecycle": { "durable_run_id": "cook-run-7" },
+            },
+        }))
+        .expect("running job");
+        let events = (1..=12).map(event).collect::<Vec<_>>();
+
+        let shown = project_job_show(
+            "lab",
+            "job-7",
+            homeboy::runner::RunnerJobLogSnapshot {
+                job: running.clone(),
+                events: events.clone(),
+            },
+            3,
+        );
+
+        assert_eq!(shown.status, JobStatus::Running);
+        assert_eq!(shown.run_id.as_deref(), Some("cook-run-7"));
+        assert_eq!(
+            shown.job_command.as_deref(),
+            Some("homeboy agent-task run run-7 --json")
+        );
+        assert_eq!(shown.cwd.as_deref(), Some("/srv/work"));
+        assert_eq!(shown.timings.elapsed_ms, Some(300));
+        assert_eq!(shown.event_count, 12);
+        assert_eq!(
+            shown
+                .last_events
+                .iter()
+                .map(|event| event.sequence)
+                .collect::<Vec<_>>(),
+            vec![10, 11, 12]
+        );
+        assert_eq!(
+            shown.cancel_command.as_deref(),
+            Some("homeboy runner job cancel lab job-7")
+        );
+        assert_eq!(
+            shown.logs_command,
+            "homeboy runner job logs lab job-7 --follow"
+        );
+
+        running.status = JobStatus::Succeeded;
+        running.finished_at_ms = Some(400);
+        let finished = project_job_show(
+            "lab",
+            "job-7",
+            homeboy::runner::RunnerJobLogSnapshot {
+                job: running,
+                events,
+            },
+            3,
+        );
+        assert_eq!(finished.timings.elapsed_ms, Some(250));
+        assert_eq!(finished.cancel_command, None);
     }
 
     fn session(url: String, tunnel_pid: Option<u32>) -> RunnerSession {
