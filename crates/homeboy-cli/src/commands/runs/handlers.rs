@@ -344,6 +344,8 @@ fn run_id_or_label_contains(run: &RunRecord, fragment: &str) -> bool {
                 "/agent_task_aggregate/plan_id",
                 "/agent_task_run/metadata/runner_id",
                 "/agent_task_run/metadata/runner_job_id",
+                "/agent_task_run/lab_handoff/runner_id",
+                "/agent_task_run/lab_handoff/runner_job_id",
             ],
         )
         .iter()
@@ -433,6 +435,8 @@ fn run_correlates_with(run: &RunRecord, correlation: &str) -> bool {
             "/agent_task_aggregate/plan_id",
             "/agent_task_run/metadata/runner_id",
             "/agent_task_run/metadata/runner_job_id",
+            "/agent_task_run/lab_handoff/runner_id",
+            "/agent_task_run/lab_handoff/runner_job_id",
         ],
     )
     .iter()

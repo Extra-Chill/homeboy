@@ -949,8 +949,8 @@ mod tests {
                 serde_json::from_str(&aggregate_source).expect("aggregate JSON");
 
             assert_eq!(record.state(), RunExecutionState::Succeeded);
-            assert_eq!(record.metadata["runner_id"], "lab-default");
-            assert_eq!(record.metadata["runner_job_id"], "job-completed-noop");
+            assert_eq!(record.runner_id(), Some("lab-default"));
+            assert_eq!(record.runner_job_id(), Some("job-completed-noop"));
             assert_eq!(
                 aggregate.outcomes[0].status,
                 homeboy_agents::agent_task::AgentTaskOutcomeStatus::NoOp

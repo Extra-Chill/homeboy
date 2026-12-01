@@ -3687,7 +3687,7 @@ mod tests {
             )
             .expect("daemon acceptance");
             assert_eq!(accepted.run_id, canonical_attempt_id);
-            assert_eq!(accepted.metadata["runner_job_id"], "job-8009");
+            assert_eq!(accepted.runner_job_id(), Some("job-8009"));
         });
     }
 

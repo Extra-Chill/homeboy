@@ -1262,8 +1262,8 @@ fn mirroring_lab_job_preserves_agent_task_lifecycle_metadata() {
 
         assert_eq!(run.kind, "agent-task");
         assert!(run.metadata_json.get("agent_task_run").is_some());
-        assert_eq!(lifecycle.metadata["runner_id"], "lab");
-        assert_eq!(lifecycle.metadata["runner_job_id"], job_id.to_string());
+        assert_eq!(lifecycle.runner_id(), Some("lab"));
+        assert_eq!(lifecycle.runner_job_id(), Some(job_id.to_string().as_str()));
         assert_eq!(
             run.metadata_json["lab"]["remote_job"]["id"],
             job_id.to_string()
@@ -1354,8 +1354,8 @@ fn transport_retry_lab_mirror_requires_and_preserves_the_controller_agent_task()
 
         assert_eq!(mirrored.kind, "agent-task");
         assert_eq!(lifecycle.run_id, run_id);
-        assert_eq!(lifecycle.metadata["runner_id"], "lab");
-        assert_eq!(lifecycle.metadata["runner_job_id"], job_id.to_string());
+        assert_eq!(lifecycle.runner_id(), Some("lab"));
+        assert_eq!(lifecycle.runner_job_id(), Some(job_id.to_string().as_str()));
         assert!(mirrored.metadata_json.get("agent_task_run").is_some());
     });
 }

@@ -5119,7 +5119,7 @@ fn blocker(
 fn recorded_terminal_cause_blocker(record: &AgentTaskRunRecord) -> Option<ControlPlaneBlocker> {
     match record.state() {
         RunExecutionState::Failed | RunExecutionState::PartialFailure => {
-            runner_job_failure_blocker(&record.metadata)
+            runner_job_failure_blocker(record)
         }
         RunExecutionState::Cancelled => cancellation_blocker(&record.metadata),
         _ => None,
@@ -5128,9 +5128,9 @@ fn recorded_terminal_cause_blocker(record: &AgentTaskRunRecord) -> Option<Contro
 
 /// The failing runner job's error event: the remote command's own envelope
 /// diagnostic when it printed one, else the error with its stderr tail.
-fn runner_job_failure_blocker(metadata: &Value) -> Option<ControlPlaneBlocker> {
+fn runner_job_failure_blocker(record: &AgentTaskRunRecord) -> Option<ControlPlaneBlocker> {
     const STDERR_TAIL_LINES: usize = 5;
-    let data = metadata["runner_job_events"]
+    let data = record.metadata["runner_job_events"]
         .as_array()?
         .iter()
         .rev()
@@ -5190,7 +5190,7 @@ fn runner_job_failure_blocker(metadata: &Value) -> Option<ControlPlaneBlocker> {
         details: Some(serde_json::json!({
             "exit_code": details["exit_code"],
             "error_code": data["error_code"],
-            "runner_job_id": metadata["runner_job_id"],
+            "runner_job_id": record.runner_job_id(),
             "stderr_tail": stderr_tail.map(|tail| homeboy_core::redaction::redact_string(&tail)),
         })),
         code: code.map(|code| bounded(&code, STATE_BOUND)),
@@ -7607,7 +7607,14 @@ mod tests {
             },
         }))
         .unwrap();
-        snapshot.record.metadata["runner_job_id"] = json!("job-1");
+        snapshot.record.lab_handoff = Some(
+            crate::agent_task_lifecycle::AgentTaskLabHandoff::pending(
+                "homeboy-lab",
+                "2026-01-01T00:00:00Z".to_string(),
+                "2026-01-01T00:02:00Z".to_string(),
+            )
+            .accepted("job-1", "2026-01-01T00:01:00Z".to_string()),
+        );
         snapshot.record.metadata["runner_job_events"] = json!([
             {"kind": "stdout", "message": "{}"},
             {"kind": "error", "message": "Remote command failed", "data": {

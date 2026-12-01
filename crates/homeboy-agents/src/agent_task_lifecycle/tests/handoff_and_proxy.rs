@@ -919,17 +919,14 @@ fn controller_proxy_is_queued_before_handoff_then_binds_runner_child() {
     )
     .expect("accepted child binds proxy");
     assert_eq!(running.state(), RunExecutionState::Running);
-    assert_eq!(running.metadata["runner_job_id"], "job-123");
+    assert_eq!(running.runner_job_id(), Some("job-123"));
     assert_eq!(running.metadata["lifecycle_store_owner"], "controller");
     assert!(running.metadata.get("handoff_acceptance").is_none());
     assert_eq!(
         running.lab_handoff.as_ref().map(|handoff| handoff.state),
         Some(AgentTaskLabHandoffState::Accepted)
     );
-    assert_eq!(
-        running.metadata["runner_execution_record"]["status"],
-        "running"
-    );
+    assert!(running.metadata.get("runner_execution_record").is_none());
 }
 
 #[test]
@@ -1254,12 +1251,10 @@ fn accepted_proxy_resume_rejects_a_different_runner_without_rewriting_legacy_pro
     )
     .expect("accepted record retained")
     .record;
-    assert_eq!(stored.metadata["runner_id"], "homeboy-lab");
-    assert_eq!(stored.metadata["runner_job_id"], "job-proxy");
-    assert_eq!(
-        stored.metadata["runner_execution_record"]["status"],
-        "running"
-    );
+    assert_eq!(stored.runner_id(), Some("homeboy-lab"));
+    assert_eq!(stored.runner_job_id(), Some("job-proxy"));
+    assert!(stored.metadata.get("runner_id").is_none());
+    assert!(stored.metadata.get("runner_execution_record").is_none());
 }
 
 #[test]
@@ -1307,29 +1302,26 @@ fn detached_cook_attempt_proxy_advances_after_daemon_acceptance() {
 
     assert_eq!(accepted.run_id, attempt_run_id);
     assert_eq!(accepted.state(), RunExecutionState::Running);
-    assert_eq!(accepted.metadata["runner_job_id"], "job-7970");
     assert_eq!(accepted.metadata["phase"], "awaiting_runner_result");
     assert_eq!(
         accepted.metadata["phase_activity"],
         "controller handoff complete; awaiting authoritative runner daemon result"
     );
-    assert!(
-        !accepted.state().is_terminal()
-            && accepted.metadata["runner_handoff"].get("state").is_none()
-    );
+    assert!(!accepted.state().is_terminal());
     assert!(accepted.metadata.get("runner_queue").is_none());
-    assert_eq!(
-        accepted.metadata["runner_handoff"]["continuation"]["intent"],
-        "reconcile_runner_job"
-    );
-    assert_eq!(
-        accepted.metadata["runner_handoff"]["identity"]["runner_job_id"],
-        "job-7970"
-    );
-    assert_eq!(
-        accepted.metadata["runner_execution_record"]["status"],
-        "running"
-    );
+    // The accepted handoff is the one owner of the runner and job identity.
+    let handoff = accepted.lab_handoff.as_ref().expect("accepted handoff");
+    assert_eq!(handoff.runner_id, "homeboy-lab");
+    assert_eq!(handoff.runner_job_id.as_deref(), Some("job-7970"));
+    assert_eq!(accepted.runner_job_id(), Some("job-7970"));
+    for copy in [
+        "runner_id",
+        "runner_job_id",
+        "runner_handoff",
+        "runner_execution_record",
+    ] {
+        assert!(accepted.metadata.get(copy).is_none(), "{copy}");
+    }
 }
 
 #[test]

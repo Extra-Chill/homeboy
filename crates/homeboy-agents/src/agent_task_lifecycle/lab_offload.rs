@@ -302,7 +302,6 @@ pub fn record_local_lab_identity_fallback(
         "runner_job_id",
         "runner_execution_record",
         "runner_submission_intent",
-        "runner_handoff",
         "handoff_acceptance",
         "lab_admission_reservation",
         "lab_staging_controller_job_id",
@@ -701,10 +700,11 @@ pub(crate) fn record_detached_lab_run_with_submission_locked_in_store(
             None,
         ));
     }
-    if let Some(pending) = record.lab_handoff.as_ref().filter(|handoff| {
-        handoff.state == AgentTaskLabHandoffState::Pending
-            && handoff.authority == AgentTaskLabHandoffAuthority::Controller
-    }) {
+    if let Some(pending) = record
+        .lab_handoff
+        .as_ref()
+        .filter(|handoff| handoff.state == AgentTaskLabHandoffState::Pending)
+    {
         if pending.runner_id != input.runner_id {
             return Err(Error::validation_invalid_argument(
                 "runner_id",
@@ -720,7 +720,6 @@ pub(crate) fn record_detached_lab_run_with_submission_locked_in_store(
     let expired_unaccepted_handoff = record.state() == RunExecutionState::Cancelled
         && record.lab_handoff.as_ref().is_some_and(|handoff| {
             handoff.state == AgentTaskLabHandoffState::Expired
-                && handoff.authority == AgentTaskLabHandoffAuthority::Controller
                 && handoff.runner_id == input.runner_id
         });
     if !expired_unaccepted_handoff
@@ -765,17 +764,11 @@ pub(crate) fn record_detached_lab_run_with_submission_locked_in_store(
             accepted_at.clone(),
         )
     });
-    let mut accepted_handoff = pending_handoff.accepted(input.runner_job_id, accepted_at.clone());
-    accepted_handoff.workspace_identity = record.workspace_identity.clone();
-    accepted_handoff.workspace_lifecycle_revision = record.workspace_lifecycle_revision;
-    accepted_handoff.workspace_owner_lease = record.workspace_owner_lease.clone();
-    accepted_handoff.workspace_claim = record.workspace_claim.clone();
-    record.lab_handoff = Some(accepted_handoff);
+    record.lab_handoff = Some(pending_handoff.accepted(input.runner_job_id, accepted_at.clone()));
     let metadata = record.ensure_metadata_object();
     metadata.insert("kind".to_string(), json!("lab_offload_detached_handoff"));
     if let Some(intent) = metadata.get_mut("runner_submission_intent") {
         intent["state"] = json!("accepted");
-        intent["runner_job_id"] = json!(input.runner_job_id);
         intent["accepted_at"] = json!(accepted_at);
     }
     record_lab_offload_phase_metadata(
@@ -792,46 +785,17 @@ pub(crate) fn record_detached_lab_run_with_submission_locked_in_store(
         json!("controller handoff complete; awaiting authoritative runner daemon result"),
     );
     metadata.insert("provider_state".to_string(), json!("active"));
-    let source_snapshot = metadata
-        .get("source_checkout")
-        .cloned()
-        .unwrap_or(Value::Null);
-    metadata.insert(
-        "runner_handoff".to_string(),
-        json!({
-            "authority": "runner_daemon",
-            "identity": {
-                "run_id": run_id,
-                "runner_id": input.runner_id,
-                "runner_job_id": input.runner_job_id,
-            },
-            "source_snapshot": source_snapshot,
-            "continuation": {
-                "intent": "reconcile_runner_job",
-                "on_active": "retain_running",
-                "on_terminal": "project_authoritative_daemon_result_once",
-            },
-        }),
-    );
-    metadata.insert("runner_id".to_string(), json!(input.runner_id));
-    metadata.insert("runner_job_id".to_string(), json!(input.runner_job_id));
+    // The accepted handoff is the one owner of the runner and job identity.
+    // Drop the proxy's pre-acceptance runner binding and planned execution so
+    // no second copy can disagree with it.
+    metadata.remove("runner_id");
+    metadata.remove("runner_job_id");
+    metadata.remove("runner_execution_record");
     metadata.insert(
         "remote_workspace".to_string(),
         json!(input.remote_workspace),
     );
     metadata.insert("remote_command".to_string(), json!(input.remote_command));
-    metadata.insert(
-        "runner_execution_record".to_string(),
-        serde_json::to_value(
-            homeboy_core::runner_execution_envelope::RunnerExecutionRecord::in_flight(
-                input.runner_job_id,
-                input.runner_id,
-                "daemon",
-            )
-            .with_job_id(input.runner_job_id),
-        )
-        .unwrap_or(Value::Null),
-    );
     record_pending_dispatch_acceptance_receipt(
         metadata,
         &run_id,

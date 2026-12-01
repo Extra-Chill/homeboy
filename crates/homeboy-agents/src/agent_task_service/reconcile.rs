@@ -2168,10 +2168,7 @@ mod tests {
                 }),
             ));
             let before = agent_task_lifecycle::exact_record(run_id).expect("before tick");
-            assert!(
-                !before.state().is_terminal()
-                    && before.metadata["runner_handoff"].get("state").is_none()
-            );
+            assert!(!before.state().is_terminal());
             assert!(!before.is_stale_running());
             let preview = reconcile_stale_active_runs(true).expect("preview");
             assert_eq!(preview.failed, 0);
@@ -2194,10 +2191,7 @@ mod tests {
             }
             let after = agent_task_lifecycle::exact_record(run_id).expect("after tick");
             if terminal {
-                assert!(
-                    after.state().is_terminal()
-                        && after.metadata["runner_handoff"].get("state").is_none()
-                );
+                assert!(after.state().is_terminal());
                 let continuation = after.cook_continuation().cloned();
                 assert!(
                     matches!(
@@ -2223,10 +2217,7 @@ mod tests {
                     continuation
                 );
             } else {
-                assert!(
-                    !after.state().is_terminal()
-                        && after.metadata["runner_handoff"].get("state").is_none()
-                );
+                assert!(!after.state().is_terminal());
                 assert!(after.cook_continuation().is_none());
                 assert!(after.metadata.get("cancel_reason").is_none());
                 assert_eq!(after.state(), before.state());

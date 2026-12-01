@@ -396,12 +396,13 @@ fn in_flight_daemon_disconnect_outcome_marks_durable_run_detached() {
                 && step.status == PlanStepStatus::PartialSuccess));
         let record = homeboy_agents::agent_task_lifecycle::reconcile_status("run-123")
             .expect("inspectable agent-task record");
-        assert_eq!(record.metadata["runner_id"], "homeboy-lab");
-        assert_eq!(record.metadata["runner_job_id"], "job-123");
+        assert_eq!(record.runner_id(), Some("homeboy-lab"));
+        assert_eq!(record.runner_job_id(), Some("job-123"));
         assert_eq!(record.metadata["phase"], "awaiting_runner_result");
-        assert_eq!(
-            record.metadata["runner_handoff"]["authority"],
-            "runner_daemon"
+        assert!(
+            homeboy_agents::agent_task_lifecycle::accepted_lab_runner_job_identity("run-123")
+                .expect("read accepted identity")
+                .is_some()
         );
     });
 }

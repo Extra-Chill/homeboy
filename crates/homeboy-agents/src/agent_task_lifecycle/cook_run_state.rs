@@ -1234,9 +1234,7 @@ mod tests {
 
     #[test]
     fn subsystem_receipts_drive_fenced_record_transitions() {
-        use super::super::{
-            AgentTaskLabHandoff, AgentTaskLabHandoffAuthority, AgentTaskLabHandoffState,
-        };
+        use super::super::{AgentTaskLabHandoff, AgentTaskLabHandoffState};
         for (wire_state, execution, phase, expected) in [
             (
                 AgentTaskLabHandoffState::Accepted,
@@ -1262,9 +1260,11 @@ mod tests {
             next.set_state_for_test(execution);
             next.lab_handoff = Some(AgentTaskLabHandoff {
                 state: wire_state,
-                authority: if wire_state == AgentTaskLabHandoffState::Accepted { AgentTaskLabHandoffAuthority::RunnerDaemon } else { AgentTaskLabHandoffAuthority::Controller },
-                runner_id: "lab".into(), runner_job_id: (wire_state == AgentTaskLabHandoffState::Accepted).then(|| "job".into()),
-                ..serde_json::from_value(serde_json::json!({"state":"pending","authority":"controller","runner_id":"lab"})).unwrap()
+                runner_id: "lab".into(),
+                runner_job_id: (wire_state == AgentTaskLabHandoffState::Accepted)
+                    .then(|| "job".into()),
+                ..serde_json::from_value(serde_json::json!({"state":"pending","runner_id":"lab"}))
+                    .unwrap()
             });
             // Use the wire fixture's real validity rules, including acceptance timestamps.
             next.lab_handoff.as_mut().unwrap().accepted_at = Some("2026-06-01T00:00:00Z".into());
