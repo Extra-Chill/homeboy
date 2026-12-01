@@ -4089,7 +4089,7 @@ fn cook_review_dossier_with_stores_and_review_form(
             cook_id: options.identity.cook_id.clone(),
             attempt_run_id: successful_run_id.to_string(),
         }),
-        failed_gate_output: promotion
+        failed_gates: promotion
             .deterministic_gates
             .iter()
             .filter(|gate| gate.status == crate::agent_task_gate::AgentTaskGateStatus::Failed)
@@ -4099,10 +4099,16 @@ fn cook_review_dossier_with_stores_and_review_form(
                     gate.stdout, gate.stderr
                 ));
                 let lines = output.lines().collect::<Vec<_>>();
-                (
-                    gate.id.clone(),
-                    lines[lines.len().saturating_sub(40)..].join("\n"),
-                )
+                crate::agent_task_review_dossier::AgentTaskReviewFailedGate {
+                    command: (gate.visibility
+                        == crate::agent_task_gate::AgentTaskGateVisibility::Visible)
+                        .then(|| gate.invocation().ok())
+                        .flatten()
+                        .map(|invocation| invocation.reviewer_command())
+                        .unwrap_or_else(|| gate.id.clone()),
+                    elapsed_ms: gate.verdict.as_ref().map(|verdict| verdict.elapsed_ms),
+                    output_tail: lines[lines.len().saturating_sub(40)..].join("\n"),
+                }
             })
             .collect(),
         inherited_failures: crate::agent_task_review_dossier::inherited_failures_from_promotion(

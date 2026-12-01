@@ -74,8 +74,6 @@ impl AgentTaskReviewEvidence {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentTaskReviewVerifiedCommand {
     #[serde(default)]
-    pub label: String,
-    #[serde(default)]
     pub elapsed_ms: Option<u128>,
     pub command: String,
     pub status: String,
@@ -103,15 +101,26 @@ pub struct AgentTaskReviewVerifiedCommand {
 /// failure the recorded base reproduces (`accepted_inherited_failure`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentTaskReviewInheritedFailure {
-    #[serde(default)]
-    pub label: String,
     pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u128>,
     /// The base commit the failure reproduced on.
     pub base_sha: String,
     /// Failing test identities shared with the base, in recorded order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failing_tests: Vec<String>,
     pub evidence_ref: String,
+}
+
+/// A deterministic gate that failed on the published candidate: the reviewer
+/// command (or the gate id when the gate is private) and its output tail.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentTaskReviewFailedGate {
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u128>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub output_tail: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -161,9 +170,9 @@ pub struct AgentTaskReviewDossier {
     /// The durable Cook and the attempt that supplied the published candidate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cook_run: Option<AgentTaskReviewCookRun>,
-    /// Orchestrator-owned plain-text tails of failed deterministic gates.
+    /// Orchestrator-owned failed deterministic gates with their output tails.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub failed_gate_output: Vec<(String, String)>,
+    pub failed_gates: Vec<AgentTaskReviewFailedGate>,
     /// Gates that failed on the candidate and reproduced on the base (#19642).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inherited_failures: Vec<AgentTaskReviewInheritedFailure>,
@@ -765,12 +774,6 @@ pub(crate) fn verified_commands_from_promotion(
             let test_evidence = gate.test_evidence();
             let counts = test_evidence.counts;
             Some(AgentTaskReviewVerifiedCommand {
-                label: promotion
-                    .gate_results
-                    .iter()
-                    .find(|result| result.id == gate.id && result.name != result.id)
-                    .map(|result| result.name.clone())
-                    .unwrap_or_default(),
                 elapsed_ms: gate.verdict.as_ref().map(|verdict| verdict.elapsed_ms),
                 command,
                 status: "succeeded".to_string(),
@@ -810,13 +813,8 @@ pub(crate) fn inherited_failures_from_promotion(
                     .collect()
             });
             Some(AgentTaskReviewInheritedFailure {
-                label: promotion
-                    .gate_results
-                    .iter()
-                    .find(|result| result.id == gate.id && result.name != result.id)
-                    .map(|result| result.name.clone())
-                    .unwrap_or_default(),
                 command,
+                elapsed_ms: gate.verdict.as_ref().map(|verdict| verdict.elapsed_ms),
                 base_sha: comparison
                     .map(|comparison| comparison.base_ref.clone())
                     .unwrap_or_default(),
@@ -1219,11 +1217,6 @@ pub fn enrich_dossier(
         }
     }
     for command in &mut dossier.verified_commands {
-        if let Some(gate) = gates.iter().find(|gate| gate.id == command.evidence_ref) {
-            if gate.name != gate.id && !gate.name.trim().is_empty() {
-                command.label = gate.name.clone();
-            }
-        }
         // Publication may supply a retained run artifact URL even when the
         // original gate record only carries its internal id.
         if !is_reviewer_url(&command.evidence_ref) {
@@ -1396,13 +1389,12 @@ fn render_summary(dossier: &AgentTaskReviewDossier) -> String {
     use homeboy_engine_primitives::test_execution::TestExecutionOutcome::*;
 
     let mut summary = prose(&dossier.summary);
-    if dossier.verified_commands.iter().any(|command| {
-        matches!(
-            command.test_execution_outcome,
-            Some(Skipped | Deferred | Unknown)
-        )
-    }) {
-        summary.push_str("\n\nSome successful commands did not confirm test execution. See the recorded gate outcomes for controller verification.");
+    if dossier
+        .verified_commands
+        .iter()
+        .any(|command| matches!(command.test_execution_outcome, Some(Skipped | Deferred)))
+    {
+        summary.push_str("\n\nSome gates skipped or deferred test execution. See the recorded gate outcomes for controller verification.");
     }
     summary
 }
@@ -1567,14 +1559,6 @@ fn meaningful_gate_commands(program: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Label for a gate with no declared name: its first meaningful command.
-fn gate_fallback_label(program: &str) -> String {
-    meaningful_gate_commands(program)
-        .first()
-        .map(|line| line.chars().take(80).collect())
-        .unwrap_or_else(|| "Gate".to_string())
-}
-
 /// Single-line, bounded rendering of a gate program's meaningful commands.
 fn gate_command_summary(program: &str) -> Option<String> {
     let commands = meaningful_gate_commands(program);
@@ -1592,18 +1576,10 @@ fn gate_command_summary(program: &str) -> Option<String> {
     Some(format!("{}…", truncated.trim_end()))
 }
 
-/// One visible entry per gate with its short label and result, followed
-/// by CI and one collapsed block for provenance identifiers.
+/// One plain verdict for the candidate, then one line per gate (command,
+/// pass/fail/inherited, duration), CI, and one collapsed provenance block.
 fn render_verification(dossier: &AgentTaskReviewDossier) -> Option<String> {
     let mut visible = Vec::new();
-    for (id, output) in &dossier.failed_gate_output {
-        let tail = output
-            .lines()
-            .map(|line| format!("    {line}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        visible.push(format!("Gate: {} — Failed\n\n{tail}", prose(id)));
-    }
     if !dossier.changed_public_contracts.is_empty() {
         visible.push(render_public_contract_evidence(dossier));
     }
@@ -1623,7 +1599,7 @@ fn render_verification(dossier: &AgentTaskReviewDossier) -> Option<String> {
                 None => " (publication state not recorded)".to_string(),
             };
             format!(
-                ". Base `{}`@`{}`{advanced}",
+                "Base `{}`@`{}`{advanced}.",
                 code(&base.branch),
                 short_sha(&base.sha)
             )
@@ -1635,36 +1611,14 @@ fn render_verification(dossier: &AgentTaskReviewDossier) -> Option<String> {
         .iter()
         .enumerate()
         .map(|(position, command)| {
-            let status = match command.status.as_str() {
-                "succeeded" | "passed" => {
-                    crate::agent_task_gate::command_success_label(command.test_execution_outcome)
-                        .to_string()
-                },
-                other => prose(other),
-            };
             let counts = match (command.passed, command.total) {
                 (Some(passed), Some(total)) => format!(" ({passed}/{total})"),
                 _ => String::new(),
             };
-            let result = format!(
-                "{status}{counts} on `{}`{base}.",
-                short_sha(&command.candidate_commit)
-            );
-            let label = if command.label.trim().is_empty() {
-                gate_fallback_label(&command.command)
-            } else {
-                command.label.clone()
+            let verdict = match command.status.as_str() {
+                "succeeded" | "passed" => passed_gate_verdict(command.test_execution_outcome),
+                other => prose(other),
             };
-            let label = prose(&label);
-            let rendered_command = gate_command_summary(&command.command)
-                .map(|summary| code(&summary))
-                .filter(|summary| !summary.is_empty() && *summary != label)
-                .map(|summary| format!(" (`{summary}`)"))
-                .unwrap_or_default();
-            let duration = command
-                .elapsed_ms
-                .map(|ms| format!("{ms} ms"))
-                .unwrap_or_else(|| "duration not recorded".to_string());
             // Cook has no external artifact publisher. Publish visible output
             // in the PR body itself, so Lab and local gates have an openable
             // evidence target rather than a controller-local gate id.
@@ -1685,7 +1639,11 @@ fn render_verification(dossier: &AgentTaskReviewDossier) -> Option<String> {
             } else {
                 "[retained gate metadata](#cook-run)".to_string()
             };
-            format!("- {label}{rendered_command}: {result} {duration}; {evidence}.")
+            format!(
+                "- {}: {verdict}{counts}, {}; {evidence}.",
+                gate_command(&command.command),
+                gate_duration(command.elapsed_ms)
+            )
         })
         .collect::<Vec<_>>();
     gate_lines.extend(
@@ -1694,23 +1652,126 @@ fn render_verification(dossier: &AgentTaskReviewDossier) -> Option<String> {
             .iter()
             .map(|failure| render_inherited_failure(dossier, failure)),
     );
+    gate_lines.extend(dossier.failed_gates.iter().map(|gate| {
+        let tail = gate
+            .output_tail
+            .lines()
+            .map(|line| format!("      {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let line = format!(
+            "- {}: failed, {}.",
+            gate_command(&gate.command),
+            gate_duration(gate.elapsed_ms)
+        );
+        if tail.is_empty() {
+            line
+        } else {
+            format!("{line}\n\n{tail}")
+        }
+    }));
     let repro = dossier
         .repro
         .map(|repro| format!("{}\n", repro.reviewer_line()))
         .unwrap_or_default();
+    let verdict = [candidate_verdict(dossier), base]
+        .into_iter()
+        .filter(|sentence| !sentence.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !verdict.is_empty() {
+        visible.push(verdict);
+    }
     if !gate_lines.is_empty() {
         // The CI entry continues the gate entries with no blank line so the
         // whole Verification section renders as one list. (#16316)
-        visible.push(format!("{}\n{repro}- CI: pending", gate_lines.join("\n\n")));
+        visible.push(format!("{}\n{repro}- CI: pending", gate_lines.join("\n")));
     } else {
-        if !base.is_empty() {
-            visible.push(format!("{}.", base.trim_start_matches(". ")));
-        }
         visible.push(format!("{repro}- CI: pending"));
     }
     visible.extend(output_blocks);
     visible.extend(render_cook_run(dossier));
     (!visible.is_empty()).then(|| visible.join("\n\n"))
+}
+
+/// The one plain verdict for the published candidate across all its gates.
+/// Empty when no gate ran.
+fn candidate_verdict(dossier: &AgentTaskReviewDossier) -> String {
+    let on_candidate = dossier
+        .verified_commands
+        .first()
+        .map(|command| format!(" on `{}`", short_sha(&command.candidate_commit)))
+        .unwrap_or_default();
+    let commands = |programs: Vec<&str>| {
+        let names = programs.into_iter().map(gate_command).collect::<Vec<_>>();
+        match names.as_slice() {
+            [] => String::new(),
+            [one] => one.clone(),
+            [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+        }
+    };
+    if !dossier.failed_gates.is_empty() {
+        let failed = dossier
+            .failed_gates
+            .iter()
+            .map(|gate| gate.command.as_str())
+            .collect::<Vec<_>>();
+        let verb = if failed.len() == 1 { "fails" } else { "fail" };
+        return format!("Failed{on_candidate}: {} {verb}.", commands(failed));
+    }
+    if !dossier.inherited_failures.is_empty() {
+        let inherited = dossier
+            .inherited_failures
+            .iter()
+            .map(|failure| failure.command.as_str())
+            .collect::<Vec<_>>();
+        let verb = if inherited.len() == 1 {
+            "fails"
+        } else {
+            "fail"
+        };
+        return format!(
+            "Passed{on_candidate}; {} {verb} identically on base.",
+            commands(inherited)
+        );
+    }
+    if dossier.verified_commands.is_empty() {
+        return String::new();
+    }
+    format!("All gates passed{on_candidate}.")
+}
+
+/// The reviewer-facing gate name: its meaningful commands, never a
+/// materialized input-file name.
+fn gate_command(program: &str) -> String {
+    let summary = gate_command_summary(program)
+        .map(|summary| code(&summary))
+        .filter(|summary| !summary.is_empty())
+        .unwrap_or_else(|| "gate".to_string());
+    format!("`{summary}`")
+}
+
+fn gate_duration(elapsed_ms: Option<u128>) -> String {
+    elapsed_ms
+        .map(|ms| format!("{ms} ms"))
+        .unwrap_or_else(|| "duration not recorded".to_string())
+}
+
+/// A successful gate passes. Only a reported non-pass test outcome qualifies
+/// it; an unconfirmed outcome stays in run evidence, not the PR body.
+fn passed_gate_verdict(
+    outcome: Option<homeboy_engine_primitives::test_execution::TestExecutionOutcome>,
+) -> String {
+    use homeboy_engine_primitives::test_execution::TestExecutionOutcome::*;
+    match outcome {
+        Some(Failed) => "passed; tests reported failures",
+        Some(Skipped) => "passed; tests skipped",
+        Some(Deferred) => "passed; tests deferred",
+        Some(TimedOut) => "passed; tests timed out",
+        Some(Cancelled) => "passed; tests cancelled",
+        Some(Passed | Unknown) | None => "passed",
+    }
+    .to_string()
 }
 
 const INHERITED_FAILURE_TEST_LIMIT: usize = 10;
@@ -1721,17 +1782,6 @@ fn render_inherited_failure(
     dossier: &AgentTaskReviewDossier,
     failure: &AgentTaskReviewInheritedFailure,
 ) -> String {
-    let label = if failure.label.trim().is_empty() {
-        gate_fallback_label(&failure.command)
-    } else {
-        failure.label.clone()
-    };
-    let label = prose(&label);
-    let rendered_command = gate_command_summary(&failure.command)
-        .map(|summary| code(&summary))
-        .filter(|summary| !summary.is_empty() && *summary != label)
-        .map(|summary| format!(" (`{summary}`)"))
-        .unwrap_or_default();
     let base_sha = short_sha(&failure.base_sha);
     let base = match dossier
         .verified_base
@@ -1748,7 +1798,9 @@ fn render_inherited_failure(
         count => format!("{count} tests also fail on base {base}"),
     };
     let mut lines = vec![format!(
-        "- {label}{rendered_command}: Accepted inherited failure: {summary}."
+        "- {}: inherited, {}; {summary}.",
+        gate_command(&failure.command),
+        gate_duration(failure.elapsed_ms)
     )];
     lines.extend(
         failure
@@ -2824,7 +2876,7 @@ mod tests {
             evidence: Vec::new(),
             verified_commands: Vec::new(),
             cook_run: None,
-            failed_gate_output: Vec::new(),
+            failed_gates: Vec::new(),
             inherited_failures: Vec::new(),
             changed_public_contracts: Vec::new(),
             public_contract_evidence: None,
@@ -3258,7 +3310,8 @@ mod tests {
         assert_eq!(value.verified_commands[0].evidence_ref, "gate-connection");
         let body = render_review_dossier(&value, &default_profile());
         for expected in [
-            "cargo test connection: tests passed (175/177) on `candidate-commit`.",
+            "All gates passed on `candidate-commit`.",
+            "- `cargo test connection`: passed (175/177), duration not recorded;",
             "<details><summary>Cook run</summary>",
             "- Gate 1: tree `candidate-tree`; 0 failed, 2 ignored",
         ] {
@@ -3320,8 +3373,9 @@ mod tests {
             .nth(1)
             .unwrap_or_else(|| panic!("no Verification section in {body}"));
         for expected in [
-            "cargo test connection: tests passed (175/177) on `candidate-commit`",
-            "- homeboy review test homeboy: Accepted inherited failure: 2 tests also fail on base `main`@`6229120`.",
+            "Passed on `candidate-commit`; `homeboy review test homeboy` fails identically on base. Base `main`@`6229120` (publication state not recorded).",
+            "- `cargo test connection`: passed (175/177), duration not recorded;",
+            "- `homeboy review test homeboy`: inherited, duration not recorded; 2 tests also fail on base `main`@`6229120`.",
             "  - `status_purity::status_leaves_every_lifecycle_state_byte_identical`",
             "  - `cook_cargo_gates_skip_fmt_and_reuse_check_without_seeding`",
         ] {
@@ -3360,12 +3414,13 @@ mod tests {
             "## Summary\n\n## AI assistance\n",
         )
         .unwrap();
-        for (program, structured, expected, label, counts) in [
+        for (program, structured, expected, label, body_label, counts) in [
             (
                 "echo 'WordPress site plan materializer smoke passed.'",
                 None,
                 None,
                 "command succeeded; test execution not confirmed",
+                "passed",
                 (None, None),
             ),
             (
@@ -3373,6 +3428,7 @@ mod tests {
                 None,
                 Some("skipped"),
                 "command succeeded; test execution reported skipped",
+                "passed; tests skipped",
                 (None, None),
             ),
             (
@@ -3380,6 +3436,7 @@ mod tests {
                 None,
                 Some("deferred"),
                 "command succeeded; test execution deferred",
+                "passed; tests deferred",
                 (None, None),
             ),
             (
@@ -3387,6 +3444,7 @@ mod tests {
                 Some(homeboy_engine_primitives::test_execution::TestExecutionOutcome::Unknown),
                 Some("unknown"),
                 "command succeeded; test execution not confirmed",
+                "passed",
                 (None, None),
             ),
             (
@@ -3394,6 +3452,7 @@ mod tests {
                 None,
                 Some("passed"),
                 "tests passed (3/4)",
+                "passed (3/4)",
                 (Some(3), Some(4)),
             ),
             (
@@ -3401,6 +3460,7 @@ mod tests {
                 None,
                 Some("skipped"),
                 "command succeeded; test execution reported skipped (0/4)",
+                "passed; tests skipped (0/4)",
                 (Some(0), Some(4)),
             ),
             (
@@ -3408,6 +3468,7 @@ mod tests {
                 None,
                 None,
                 "command succeeded; test execution not confirmed",
+                "passed",
                 (None, None),
             ),
         ] {
@@ -3439,9 +3500,16 @@ mod tests {
                 let body = render_review_dossier_for_worktree(&dossier, &default_profile(), worktree);
                 if matches!(expected, Some("skipped" | "deferred" | "unknown")) {
                     assert!(!promotion.has_visible_passed_gate_for_command(program));
-                    assert!(body.contains("Some successful commands did not confirm test execution."));
                 }
-                let result = format!(": {label} on `candidate-commit`.");
+                assert_eq!(
+                    body.contains("Some gates skipped or deferred test execution."),
+                    matches!(expected, Some("skipped" | "deferred")),
+                    "{body}"
+                );
+                // Unconfirmed test execution stays in run evidence (the gate
+                // summary above), not the reviewer body.
+                assert!(!body.contains("test execution not confirmed"), "{body}");
+                let result = format!("`: {body_label}, ");
                 assert_eq!(body.matches(&result).count(), 1, "{body}");
                 assert!(!body.contains("stale expectation"), "{body}");
             }
@@ -3575,7 +3643,6 @@ mod tests {
             url: None,
         });
         value.verified_commands = vec![AgentTaskReviewVerifiedCommand {
-            label: "Rust regression suite".into(),
             elapsed_ms: Some(1234),
             command: gate_command.into(),
             status: "succeeded".into(),
@@ -3613,7 +3680,9 @@ mod tests {
             }
             let rendered = render_review_dossier(&run, &default_profile());
             for fact in [
-                "Rust regression suite",
+                "All gates passed on `cf5ddd5`. Base `main`@`6229120` unchanged.",
+                "- `cargo fmt --all -- --check; out=$(cargo test",
+                "…`: passed (65/65), 1234 ms; [retained gate evidence](https://github.com/Extra-Chill/homeboy/actions/runs/123).",
                 "Implemented the guard and its regression test, under the direction of the Cook requester.",
                 "1234 ms",
                 "[retained gate evidence](https://github.com/Extra-Chill/homeboy/actions/runs/123)",
@@ -3749,7 +3818,7 @@ mod tests {
     }
 
     #[test]
-    fn verification_line_labels_verify_files_and_unwraps_shell_wrappers() {
+    fn verification_line_names_the_command_not_the_verify_file() {
         use crate::agent_task_gate::{
             apply_gate_input_source_labels, legacy_gate_argv, AgentTaskGateInputSource,
             AgentTaskGateReport, AgentTaskGateRevealPolicy, AgentTaskGateVisibility,
@@ -3757,33 +3826,31 @@ mod tests {
         use sha2::{Digest, Sha256};
 
         let studio_gate = "bash -c '\nset -e\nnpm ci\nnpm run test:unit\n'\n";
-        // (verify-file path, program, expected label, expected rendered line)
+        let materialized = format!("1-verify-{}.txt", "d2ce71".repeat(8));
+        // (verify-file path, program, expected rendered line)
         let cases = [
             (
-                Some("gates/studio-gate.sh"),
+                Some(format!("gates/{materialized}")),
                 studio_gate,
-                "studio-gate.sh",
-                "- studio-gate.sh (`npm ci; npm run test:unit`): command succeeded; test execution not confirmed on `565192a`. 1200 ms; [retained gate evidence](#cook-gate-output-1).",
+                "- `npm ci; npm run test:unit`: passed, 1200 ms; [retained gate evidence](#cook-gate-output-1).",
             ),
             (
                 None,
                 studio_gate,
-                "npm ci",
-                "- npm ci (`npm ci; npm run test:unit`): command succeeded; test execution not confirmed on `565192a`. 1200 ms; [retained gate evidence](#cook-gate-output-1)." ,
+                "- `npm ci; npm run test:unit`: passed, 1200 ms; [retained gate evidence](#cook-gate-output-1).",
             ),
             (
                 None,
                 "sh -c \"cargo test -p widget\"",
-                "cargo test -p widget",
-                "- cargo test -p widget: command succeeded; test execution not confirmed on `565192a`. 1200 ms; [retained gate evidence](#cook-gate-output-1).",
+                "- `cargo test -p widget`: passed, 1200 ms; [retained gate evidence](#cook-gate-output-1).",
             ),
         ];
-        for (path, program, expected_label, expected_line) in cases {
+        for (path, program, expected_line) in cases {
             let sources: Vec<AgentTaskGateInputSource> = path
                 .map(|path| AgentTaskGateInputSource {
                     visibility: AgentTaskGateVisibility::Visible,
                     source_kind: "file".into(),
-                    path: Some(path.into()),
+                    path: Some(path),
                     sha256: format!("sha256:{:x}", Sha256::digest(program.as_bytes())),
                     size_bytes: program.len() as u64,
                     redaction_policy: AgentTaskGateRevealPolicy::FullEvidence,
@@ -3810,7 +3877,6 @@ mod tests {
             let mut value = dossier();
             value.verified_base = None;
             value.verified_commands = vec![AgentTaskReviewVerifiedCommand {
-                label: String::new(),
                 elapsed_ms: Some(1200),
                 command: program.into(),
                 status: "succeeded".into(),
@@ -3825,20 +3891,15 @@ mod tests {
                 ignored: None,
             }];
             enrich_dossier(&mut value, &[], &results);
-            let label = if value.verified_commands[0].label.is_empty() {
-                gate_fallback_label(program)
-            } else {
-                value.verified_commands[0].label.clone()
-            };
-            assert_eq!(label, expected_label, "{program}");
 
             let body = render_review_dossier(&value, &default_profile());
             assert!(
                 body.lines().any(|line| line == expected_line),
                 "expected `{expected_line}` in:\n{body}"
             );
+            assert!(!body.contains("1-verify-"), "{body}");
             assert!(!body.contains("evidence link unavailable"), "{body}");
-            assert!(!body.contains("- bash -c '"), "{body}");
+            assert!(!body.contains("bash -c '"), "{body}");
             assert!(body.contains("<a id=\"cook-gate-output-1\"></a>"), "{body}");
             assert!(body.contains("<pre>unit tests passed</pre>"), "{body}");
 
@@ -3848,6 +3909,99 @@ mod tests {
             assert!(!without_output.contains("#cook-gate-output-1"));
             assert!(without_output.contains("[retained gate metadata](#cook-run)"));
         }
+    }
+
+    /// #19678: the rendered gate section for passed, inherited-failure and
+    /// failed gates — one verdict, then one line per gate.
+    #[test]
+    fn gate_section_snapshot_for_passed_inherited_and_failed_gates() {
+        let passed = AgentTaskReviewVerifiedCommand {
+            elapsed_ms: Some(1200),
+            command: "cargo test -p widget".into(),
+            status: "succeeded".into(),
+            test_execution_outcome: Some(
+                homeboy_engine_primitives::test_execution::TestExecutionOutcome::Passed,
+            ),
+            candidate_commit: "565192a0000000000000000000000000000000000".into(),
+            candidate_tree: "645eaae2998d0612cd2f08c977a31b49c06fec7d".into(),
+            evidence_ref: "https://github.com/Extra-Chill/homeboy/actions/runs/1".into(),
+            output: String::new(),
+            total: Some(4),
+            passed: Some(4),
+            failed: Some(0),
+            ignored: Some(0),
+        };
+        let unconfirmed = AgentTaskReviewVerifiedCommand {
+            command: "bash -c 'set -e\ncargo fmt --all --check\n'".into(),
+            test_execution_outcome: None,
+            elapsed_ms: Some(300),
+            total: None,
+            passed: None,
+            failed: None,
+            ignored: None,
+            ..passed.clone()
+        };
+        let inherited = AgentTaskReviewInheritedFailure {
+            command: "npm test".into(),
+            elapsed_ms: Some(4500),
+            base_sha: "6229120662bb1f753d8e8657c391d4875a31273f".into(),
+            failing_tests: vec!["suite::flaky".into()],
+            evidence_ref: "gate-3".into(),
+        };
+        let failed = AgentTaskReviewFailedGate {
+            command: "cargo clippy".into(),
+            elapsed_ms: Some(800),
+            output_tail: "error: unused variable".into(),
+        };
+        let section = |value: &AgentTaskReviewDossier| {
+            let body = render_review_dossier(value, &default_profile());
+            let verification = body
+                .split("## Verification\n")
+                .nth(1)
+                .unwrap_or_else(|| panic!("no Verification section in {body}"));
+            let end = verification.find("\n\n<a id=\"cook-run\"").unwrap();
+            verification[..end].to_string()
+        };
+        let mut value = dossier();
+        value.verified_base = Some(AgentTaskReviewVerifiedBase {
+            branch: "main".into(),
+            sha: inherited.base_sha.clone(),
+            publication_sha: Some(inherited.base_sha.clone()),
+            behind_by: None,
+        });
+        value.verified_commands = vec![passed, unconfirmed];
+
+        assert_eq!(
+            section(&value),
+            "All gates passed on `565192a`. Base `main`@`6229120` unchanged.\n\n\
+             - `cargo test -p widget`: passed (4/4), 1200 ms; [retained gate evidence](https://github.com/Extra-Chill/homeboy/actions/runs/1).\n\
+             - `cargo fmt --all --check`: passed, 300 ms; [retained gate evidence](https://github.com/Extra-Chill/homeboy/actions/runs/1).\n\
+             - CI: pending"
+        );
+
+        value.inherited_failures = vec![inherited];
+        assert_eq!(
+            section(&value),
+            "Passed on `565192a`; `npm test` fails identically on base. Base `main`@`6229120` unchanged.\n\n\
+             - `cargo test -p widget`: passed (4/4), 1200 ms; [retained gate evidence](https://github.com/Extra-Chill/homeboy/actions/runs/1).\n\
+             - `cargo fmt --all --check`: passed, 300 ms; [retained gate evidence](https://github.com/Extra-Chill/homeboy/actions/runs/1).\n\
+             - `npm test`: inherited, 4500 ms; 1 test also fails on base `main`@`6229120`.\n  \
+             - `suite::flaky`\n\
+             - CI: pending"
+        );
+
+        value.failed_gates = vec![failed];
+        assert_eq!(
+            section(&value),
+            "Failed on `565192a`: `cargo clippy` fails. Base `main`@`6229120` unchanged.\n\n\
+             - `cargo test -p widget`: passed (4/4), 1200 ms; [retained gate evidence](https://github.com/Extra-Chill/homeboy/actions/runs/1).\n\
+             - `cargo fmt --all --check`: passed, 300 ms; [retained gate evidence](https://github.com/Extra-Chill/homeboy/actions/runs/1).\n\
+             - `npm test`: inherited, 4500 ms; 1 test also fails on base `main`@`6229120`.\n  \
+             - `suite::flaky`\n\
+             - `cargo clippy`: failed, 800 ms.\n\n      \
+             error: unused variable\n\
+             - CI: pending"
+        );
     }
 
     #[test]
