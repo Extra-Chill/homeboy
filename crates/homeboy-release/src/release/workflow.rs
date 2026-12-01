@@ -414,6 +414,11 @@ fn run_planned_command(
     if options.dry_run {
         let mut options = options;
         super::execution_plan::infer_protected_head(&component, &input.component_id, &mut options)?;
+        // Every preview carries the commit-level reasoning, including blocked
+        // and invalid ones (#19675).
+        let mut commit_plan = super::commit_plan::build(&input, &component, &release_scope)
+            .ok()
+            .map(|(plan, _)| plan);
         if let Some(result) = prepared_tag_publish_recovery_result(
             &input,
             &component,
@@ -442,6 +447,16 @@ fn run_planned_command(
             let current_version = current_component_version(&component).ok().flatten();
             let remote_freshness = release_remote_freshness(&component);
             let mut summary = vec![error.to_string()];
+            let invalid_rules = super::commit_plan::invalid_rules(&error);
+            for rule in &invalid_rules {
+                summary.push(format!(
+                    "Plan invalid by rule `{}`: {}",
+                    rule.rule, rule.problem
+                ));
+            }
+            if let Some(plan) = commit_plan.as_mut() {
+                plan.invalid_rules = invalid_rules;
+            }
             if let Some((local, remote, behind)) = remote_freshness {
                 summary.push(format!(
                     "Local HEAD {local} is {behind} commit(s) behind remote default {remote}. Fast-forward the checkout and rerun the preview."
@@ -470,6 +485,7 @@ fn run_planned_command(
                         changelog_history_recovery: None,
                         readiness: None,
                         ci_release: None,
+                        commit_plan,
                     },
                     workspace: None,
                 },
@@ -506,6 +522,7 @@ fn run_planned_command(
                         changelog_history_recovery: None,
                         readiness: None,
                         ci_release: None,
+                        commit_plan,
                     },
                     workspace: None,
                 },
@@ -537,6 +554,7 @@ fn run_planned_command(
                         changelog_history_recovery: None,
                         readiness: None,
                         ci_release: None,
+                        commit_plan,
                     },
                     workspace: None,
                 },
@@ -578,6 +596,7 @@ fn run_planned_command(
                     changelog_history_recovery: None,
                     readiness: None,
                     ci_release: None,
+                    commit_plan,
                 },
                 workspace: None,
             },
@@ -693,6 +712,7 @@ fn run_planned_command(
                 changelog_history_recovery: None,
                 readiness: None,
                 ci_release: None,
+                commit_plan: None,
             },
             workspace,
         },
@@ -774,6 +794,7 @@ fn prepared_tag_publish_recovery_decision(
             changelog_history_recovery: None,
             readiness: None,
             ci_release: None,
+            commit_plan: None,
         }),
         Some(true) | None => None,
     }
@@ -2550,6 +2571,15 @@ mod tests {
             .release_summary
             .iter()
             .any(|line| line.contains(".github/workflows/release.yml")));
+        let plan = result
+            .commit_plan
+            .expect("invalid preview keeps the commit plan");
+        assert_eq!(plan.latest_tag.as_deref(), Some("v1.2.3"));
+        assert!(!plan.invalid_rules.is_empty(), "{plan:#?}");
+        assert!(result
+            .release_summary
+            .iter()
+            .any(|line| line.starts_with("Plan invalid by rule `")));
     }
 
     #[test]
@@ -2894,6 +2924,69 @@ mod tests {
             assert_eq!(ci.latest_tag.as_deref(), Some("v1.0.1"));
             assert!(ci.head_released);
             assert_eq!(ci.latest_tag_commit, ci.head_commit);
+        });
+    }
+
+    #[test]
+    fn ci_owned_dry_run_renders_commits_categories_and_bump() {
+        with_isolated_home(|_| {
+            let _caller = homeboy_core::test_support::EnvVarGuard::set(
+                super::super::ci_ownership::RELEASE_CALLER_ENV,
+                "local",
+            );
+            let remote = tempfile::tempdir().expect("remote tempdir");
+            let local = tempfile::tempdir().expect("local tempdir");
+            setup_release_owner_fixture(remote.path(), local.path(), r#"{ "owner": "ci" }"#);
+            for (file, message) in [
+                ("docs.md", "docs: explain widget"),
+                ("feature.txt", "feat: add gadget"),
+                ("api.txt", "feat!: drop legacy api"),
+            ] {
+                std::fs::write(local.path().join(file), message).expect("write change");
+                run_in(local.path(), &["git", "add", "."]);
+                run_in(local.path(), &["git", "commit", "-q", "-m", message]);
+            }
+
+            let (preview, exit_code) = run_command(ReleaseCommandInput {
+                component_id: "fixture".to_string(),
+                path_override: Some(local.path().to_string_lossy().to_string()),
+                dry_run: true,
+                ..Default::default()
+            })
+            .expect("CI-owned preview should render the plan");
+
+            assert_eq!(exit_code, 0);
+            assert_eq!(preview.status, "ci_owned");
+            assert!(
+                preview.ci_release.is_some(),
+                "ownership sits next to the plan"
+            );
+            assert_eq!(preview.bump_type, "major");
+            assert_eq!(preview.new_version.as_deref(), Some("2.0.0"));
+            let plan = preview.commit_plan.expect("commit plan");
+            assert_eq!(plan.latest_tag.as_deref(), Some("v1.0.0"));
+            assert_eq!(plan.range, "v1.0.0..HEAD");
+            assert_eq!(plan.bump, "major");
+            assert_eq!(plan.current_version.as_deref(), Some("1.0.0"));
+            assert_eq!(plan.new_version.as_deref(), Some("2.0.0"));
+            assert!(plan.invalid_rules.is_empty());
+            let rows: Vec<_> = plan
+                .commits
+                .iter()
+                .map(|c| (c.subject.as_str(), c.category.as_str(), c.bump.as_deref()))
+                .collect();
+            assert_eq!(
+                rows,
+                vec![
+                    ("feat!: drop legacy api", "breaking", Some("major")),
+                    ("feat: add gadget", "feature", Some("minor")),
+                    ("docs: explain widget", "docs", None),
+                    ("fix: repair widget", "fix", Some("patch")),
+                ]
+            );
+            assert!(plan.commits.iter().all(|c| !c.sha.is_empty()));
+            assert!(plan.commits[2].reason.contains("skipped"));
+            assert!(plan.bump_reason.starts_with("major"));
         });
     }
 

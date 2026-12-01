@@ -2393,6 +2393,7 @@ jobs:
             changelog_history_recovery: None,
             readiness: None,
             ci_release: None,
+            commit_plan: None,
         };
         let output = ReleaseOutput {
             variant: "single",

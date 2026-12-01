@@ -799,6 +799,10 @@ pub struct ReleaseCommandResult {
     /// invocation is not the CI release caller: the command deferred to CI.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ci_release: Option<CiReleaseOwnership>,
+    /// Considered commits, their categories, and the bump they produce.
+    /// Present on CI-owned previews and invalid-plan previews.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit_plan: Option<ReleaseCommitPlan>,
 }
 
 /// Structured report for a release deferred to the component's CI owner.
@@ -827,6 +831,57 @@ pub struct CiReleaseOwnership {
     pub next_action: String,
     /// How the CI release caller is recognized, so it is not deferred.
     pub ci_caller_marker: String,
+}
+
+/// The commit-level reasoning behind a release preview: which commits in the
+/// component's release pathspec were considered since the last tag, how each
+/// one was categorized, and the bump and version they produce.
+///
+/// Rendered by `--dry-run` whoever owns the release, and alongside an invalid
+/// plan so the operator can see why a merge would (not) release.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ReleaseCommitPlan {
+    /// Newest local release tag the range starts from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_tag: Option<String>,
+    /// Git revision range the commits were read from.
+    pub range: String,
+    /// Commits touching the release pathspec, newest first.
+    pub commits: Vec<ReleaseCommitPlanEntry>,
+    /// Effective bump (`none`, `patch`, `minor`, `major`, `head`, or an
+    /// explicit version).
+    pub bump: String,
+    /// Why the commits produce that bump.
+    pub bump_reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_version: Option<String>,
+    /// Version the bump produces; absent when nothing releases.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_version: Option<String>,
+    /// Rules that made the release plan invalid, when it is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invalid_rules: Vec<ReleasePlanInvalidRule>,
+}
+
+/// One considered commit and how it was categorized.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ReleaseCommitPlanEntry {
+    pub sha: String,
+    pub subject: String,
+    /// Conventional-commit category (`breaking`, `feature`, `fix`, `docs`, ...).
+    pub category: String,
+    /// Minimum bump this commit requires; absent when it is skipped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bump: Option<String>,
+    /// Why the commit drives that bump or is skipped.
+    pub reason: String,
+}
+
+/// A validation rule that rejected the release plan.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ReleasePlanInvalidRule {
+    pub rule: String,
+    pub problem: String,
 }
 
 /// Immutable tag evidence and the exact post-release entries it proves were
