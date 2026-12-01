@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.517.1] - 2026-12-01
+
+### Fixed
+- re-gate unavailable gates before settling, and bound hermetic tests by stall
+- settle a published continuation owner before announcing its terminal outcome
+
 ## [0.517.0] - 2026-12-01
 
 ### Added
