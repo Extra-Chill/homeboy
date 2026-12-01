@@ -1518,7 +1518,9 @@ completed or is blocked without spelunking Lab artifact paths.
 During promotion, each `--verify <command>` is treated as
 a visible deterministic gate in the promoted worktree. Gates run in declaration
 order and, by default, a failure records every remaining gate as `skipped` with
-its blocking gate ID without invoking its command; use
+its blocking gate ID without invoking its command. An `unavailable` gate (one
+that never ran because of its environment or transport) does not block the
+remaining gates, so they still report evidence. Use
 `--gate-execution-policy continue-all` for independent or exhaustive suites.
 Promotion reports gate results as `deterministic_gates[]` using
 `homeboy/agent-task-gate-report/v3`. Failed visible gates set promotion
