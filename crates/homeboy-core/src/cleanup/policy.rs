@@ -91,6 +91,14 @@ pub const LEAKED_TEST_HOME_MIN_AGE_HOURS: u64 = 1;
 /// worktree was just created or touched by an owner Homeboy cannot observe.
 pub const UNRECORDED_WORKTREE_MIN_IDLE_HOURS: u64 = 24;
 
+/// Idle floor before a Cargo target directory Homeboy did not create is
+/// reclaimable by the `caller-cargo-targets` sweep.
+///
+/// A fixed floor for the same reason as [`UNRECORDED_WORKTREE_MIN_IDLE_HOURS`]:
+/// a held Cargo build lock and a live `CARGO_TARGET_DIR` prove use, and the
+/// floor covers the window between builds of an owner Homeboy cannot observe.
+pub const CALLER_CARGO_TARGET_MIN_IDLE_HOURS: u64 = 24;
+
 /// Ceiling on retained abandoned isolated test homes, in bytes.
 ///
 /// A day count cannot bound this directory. Each abandoned home can carry a
@@ -171,6 +179,7 @@ pub struct CleanupPolicy {
     pub leaked_test_home_min_age_hours: u64,
     pub leaked_test_home_max_total_bytes: u64,
     pub unrecorded_worktree_min_idle_hours: u64,
+    pub caller_cargo_target_min_idle_hours: u64,
     pub limit: i64,
     pub terminal_run_guard: bool,
 }
@@ -235,6 +244,15 @@ impl CleanupPolicy {
     pub fn leaked_test_home_min_age(self) -> Duration {
         Duration::from_secs(
             self.leaked_test_home_min_age_hours
+                .saturating_mul(SECONDS_PER_HOUR),
+        )
+    }
+
+    /// Idle floor for Cargo target directories Homeboy did not create.
+    #[must_use]
+    pub fn caller_cargo_target_min_idle(self) -> Duration {
+        Duration::from_secs(
+            self.caller_cargo_target_min_idle_hours
                 .saturating_mul(SECONDS_PER_HOUR),
         )
     }
@@ -326,6 +344,7 @@ pub fn cleanup_policy_from_retention(
         leaked_test_home_min_age_hours: LEAKED_TEST_HOME_MIN_AGE_HOURS,
         leaked_test_home_max_total_bytes: LEAKED_TEST_HOME_MAX_TOTAL_BYTES,
         unrecorded_worktree_min_idle_hours: UNRECORDED_WORKTREE_MIN_IDLE_HOURS,
+        caller_cargo_target_min_idle_hours: CALLER_CARGO_TARGET_MIN_IDLE_HOURS,
         limit,
         terminal_run_guard: true,
     })

@@ -24,6 +24,11 @@ pub use cargo_targets::{
     CargoTargetCleanupOptions, CargoTargetCleanupOutput, CargoTargetCompatibility,
     CargoTargetStorageStatus, ManagedCargoTarget, SharedCargoTargetLease,
 };
+mod caller_cargo_targets;
+pub use caller_cargo_targets::{
+    caller_cargo_target_roots, cleanup_caller_cargo_targets, CallerCargoTarget,
+    CallerCargoTargetCleanupOptions, CallerCargoTargetCleanupOutput,
+};
 mod automatic_retention;
 pub use automatic_retention::{
     begin_automatic_retention_pass, run_automatic_cargo_retention,
@@ -52,9 +57,10 @@ pub use leaked_test_homes::{
 mod policy;
 pub use policy::{
     cleanup_policy_from_retention, resolve_cleanup_policy, CleanupPolicy, CleanupPolicyOverrides,
-    CLEANUP_POLICY_SCHEMA, LEAKED_TEST_HOME_MAX_TOTAL_BYTES, LEAKED_TEST_HOME_MIN_AGE_HOURS,
-    RUNNER_MIN_AGE_HOURS, RUNNER_WORKSPACE_APPLY_PASSES, RUNNER_WORKSPACE_DRY_RUN_PASSES,
-    RUNNER_WORKSPACE_PAGE_LIMIT, UNRECORDED_WORKTREE_MIN_IDLE_HOURS,
+    CALLER_CARGO_TARGET_MIN_IDLE_HOURS, CLEANUP_POLICY_SCHEMA, LEAKED_TEST_HOME_MAX_TOTAL_BYTES,
+    LEAKED_TEST_HOME_MIN_AGE_HOURS, RUNNER_MIN_AGE_HOURS, RUNNER_WORKSPACE_APPLY_PASSES,
+    RUNNER_WORKSPACE_DRY_RUN_PASSES, RUNNER_WORKSPACE_PAGE_LIMIT,
+    UNRECORDED_WORKTREE_MIN_IDLE_HOURS,
 };
 pub mod release_artifacts;
 pub use release_artifacts::{
