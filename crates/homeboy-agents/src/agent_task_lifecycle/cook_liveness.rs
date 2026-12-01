@@ -320,9 +320,8 @@ fn seconds_since(at: Option<&str>, now: DateTime<Utc>) -> Option<u64> {
 
 /// Fence a stalled continuation owner so recovery can take the continuation
 /// over (#19676). Re-reads `run_id`, and only when its continuation is still
-/// stalled terminates the owner's process tree, records the stall as the
-/// run's `cook_continuation_stall` diagnostic and closes its promotion
-/// progress. The claim it leaves behind is abandoned, so the ordinary
+/// stalled terminates the owner's process tree and closes its promotion
+/// progress with the stall as its detail. The claim it leaves behind is abandoned, so the ordinary
 /// continuation recovery resumes from the gated candidate.
 pub fn fence_stalled_cook_continuation_in_store(
     lifecycle_store: &super::AgentTaskLifecycleStore,
@@ -358,12 +357,6 @@ pub fn fence_stalled_cook_continuation_in_store(
             ));
         }
     }
-    let diagnostic = serde_json::to_value(&stall)
-        .map_err(|error| homeboy_core::Error::internal_json(error.to_string(), None))?;
-    lifecycle_store.mutate_record(run_id, |record| {
-        record.metadata["cook_continuation_stall"] = diagnostic.clone();
-        true
-    })?;
     super::record_promotion_progress_in_store(
         lifecycle_store,
         run_id,

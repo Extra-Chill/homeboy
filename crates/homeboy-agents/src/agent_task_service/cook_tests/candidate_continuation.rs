@@ -604,11 +604,18 @@ fn stalled_continuation_owner_is_fenced_so_recovery_takes_it_over() {
         let _ = stale_owner.wait();
 
         let record = store.read_record(run).unwrap();
+        let progress = &record.metadata["promotion_progress"];
+        assert_eq!(progress["active"], false);
         assert_eq!(
-            record.metadata["cook_continuation_stall"]["reason"],
-            "no_progress"
+            progress["detail"]
+                .as_str()
+                .map(|detail| detail.starts_with(&format!(
+                    "stalled continuation owner fenced by recover: {}",
+                    fenced.message
+                ))),
+            Some(true),
+            "{progress}"
         );
-        assert_eq!(record.metadata["promotion_progress"]["active"], false);
         assert!(crate::agent_task_service::cook_recipe::abandoned_cook_continuation(&record));
         assert_eq!(
             crate::agent_task_service::plan_cook_recovery(cook)
