@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [3.58.6] - 2026-12-01
+
+### Fixed
+- surface WP Codebox recipe validation errors and reject theme validation dependencies
+
 ## [3.58.5] - 2026-11-30
 
 ### Fixed
