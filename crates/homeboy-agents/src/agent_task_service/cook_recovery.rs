@@ -780,6 +780,9 @@ pub struct CookPublishRequest {
     pub review_form: Option<super::AgentTaskSuppliedReviewForm>,
     /// Explicit reviewer overrides applied to the hydrated dossier.
     pub review_overrides: Vec<crate::agent_task_review_dossier::AgentTaskReviewOverride>,
+    /// Operator publication title (`recover --title`). It outranks every
+    /// recorded title and must satisfy the component's title policy (#19749).
+    pub title: Option<String>,
 }
 
 impl CookPublishRequest {
@@ -788,6 +791,7 @@ impl CookPublishRequest {
             && self.evidence.is_none()
             && self.review_form.is_none()
             && self.review_overrides.is_empty()
+            && self.title.is_none()
     }
 }
 
@@ -995,12 +999,7 @@ pub trait CookRecoveryPerformer {
                 run_id, request, preflight,
             );
         }
-        let value = super::recover_cook_pr_with_review_form(
-            run_id,
-            request.review_form.clone(),
-            request.review_overrides.clone(),
-            preflight,
-        )?;
+        let value = super::recover_cook_pr_with_review_form(run_id, request, preflight)?;
         let success = value
             .get("status")
             .and_then(Value::as_str)

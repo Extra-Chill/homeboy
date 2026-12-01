@@ -1549,7 +1549,8 @@ pub(super) fn publish_latest_incomplete_draft(
 /// Under the conventional-commit policy the title's type drives the release
 /// bump, so no type is ever synthesized (#19674): an operator `--title` must
 /// itself be conventional, otherwise the first conventional agent, tracker, or
-/// goal title wins, and with none publication is refused with a recovery hint.
+/// goal title wins, and with none publication is refused with the
+/// `agent-task recover --title` command that supplies one (#19749).
 pub(super) fn draft_title(
     operator_title: Option<&str>,
     agent_title: Option<&str>,
@@ -1587,7 +1588,7 @@ pub(super) fn draft_title(
         Error::validation_invalid_argument(
             "title",
             format!(
-                "publication needs a conventional commit subject and none was declared; {}. Pass --title \"<type>(<scope>): <subject>\" to recover or publish",
+                "publication needs a conventional commit subject and none was declared; {}. Publish with `homeboy agent-task recover <ID> --title \"<type>(<scope>): <subject>\"`",
                 title_policy.violation()
             ),
             rejected.map(str::to_string),

@@ -315,6 +315,11 @@ pub struct RecoverArgs {
     /// form. Overrides require a recorded or supplied review form.
     #[arg(long = "review-override", value_name = "TARGET=VALUE@PROVENANCE")]
     pub review_overrides: Vec<String>,
+    /// Publish step: publication title (PR title and commit subject). It
+    /// replaces any recorded title and must satisfy the component's title
+    /// policy, e.g. `<type>(<scope>): <subject>` under conventional commits.
+    #[arg(long, value_name = "TITLE", conflicts_with_all = ["publish_partial", "publish", "regate", "candidate_ref", "cancel_step"])]
+    pub title: Option<String>,
     /// The global `--placement`, projected onto this command: it places a
     /// regate's gates.
     #[arg(skip)]

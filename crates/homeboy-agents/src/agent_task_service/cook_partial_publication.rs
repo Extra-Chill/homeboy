@@ -86,8 +86,15 @@ pub(crate) fn publish_operator_verified_cook_with<B: AgentTaskPrFinalizationBack
             "durable metadata already contains a different operator acceptance",
         ));
     }
-    let value =
-        recover_cook_pr_with_receipt(&id, None, Vec::new(), preflight, backend, Some(&receipt))?;
+    let value = recover_cook_pr_with_receipt(
+        &id,
+        None,
+        Vec::new(),
+        None,
+        preflight,
+        backend,
+        Some(&receipt),
+    )?;
     if preflight && value["status"] == "validated" {
         return Ok((
             json!({"status": "validated", "operator_verified": true, "evidence": evidence}),
@@ -210,6 +217,7 @@ pub(crate) fn publish_partial_cook_with<B: AgentTaskPrFinalizationBackend>(
             id,
             None,
             Vec::new(),
+            None,
             true,
             backend,
             Some(&receipt(source)),
@@ -278,6 +286,7 @@ pub(crate) fn publish_partial_cook_with<B: AgentTaskPrFinalizationBackend>(
         id,
         None,
         Vec::new(),
+        None,
         false,
         backend,
         Some(&receipt(&follow_up)),
