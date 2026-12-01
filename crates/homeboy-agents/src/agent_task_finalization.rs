@@ -323,19 +323,7 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
         validate_finalization_gates(&options.normalized_gate_results)?;
     }
     options.review_dossier.apply_overrides()?;
-    let current_branch = backend.current_branch(&options.path)?;
-    let head = options
-        .head
-        .clone()
-        .unwrap_or_else(|| current_branch.clone());
-    if head != current_branch {
-        return Err(Error::validation_invalid_argument(
-            "head",
-            "requested head does not match the checked-out branch; check out the requested branch before finalizing",
-            Some(head),
-            None,
-        ));
-    }
+    let head = publication_head(&options, backend)?;
     refuse_protected_head(&head, &options.protected_branches)?;
 
     let verified_base_sha = options.verified_base_sha.as_deref().ok_or_else(|| {
@@ -594,6 +582,49 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
     );
     report.pr_draft = Some(published_draft);
     Ok(report)
+}
+
+/// The branch a finalization publishes to.
+///
+/// A durable promotion publishes its pinned candidate by commit, so a
+/// requested head is set up from that candidate whatever the worktree has
+/// checked out (#19702). Otherwise the candidate comes from the worktree, so
+/// the head must be the checked-out branch.
+fn publication_head<B: AgentTaskPrFinalizationBackend + ?Sized>(
+    options: &AgentTaskPrFinalizationOptions,
+    backend: &mut B,
+) -> Result<String> {
+    if let (Some(head), Some(_), false) = (
+        options.head.as_ref(),
+        options.candidate.as_ref(),
+        options.manual_finalization,
+    ) {
+        return Ok(head.clone());
+    }
+    let current_branch = backend.current_branch(&options.path)?;
+    if current_branch == "HEAD" {
+        let mut error = Error::validation_invalid_argument(
+            "head",
+            "worktree_detached: the checkout is on a detached HEAD, so it names no publication branch; check out the publication branch or pass the head to publish to, then retry finalization",
+            options.head.clone(),
+            None,
+        );
+        error.details["recovery"] = serde_json::json!("worktree_detached");
+        return Err(error);
+    }
+    let head = options
+        .head
+        .clone()
+        .unwrap_or_else(|| current_branch.clone());
+    if head != current_branch {
+        return Err(Error::validation_invalid_argument(
+            "head",
+            "requested head does not match the checked-out branch; check out the requested branch before finalizing",
+            Some(head),
+            None,
+        ));
+    }
+    Ok(head)
 }
 
 /// Manual finalization deliberately has no promotion lineage. It still cannot
