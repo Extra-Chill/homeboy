@@ -131,6 +131,7 @@ pub fn cook_attempt_timeline_in_store(
                 &spans,
                 promotion.as_ref(),
                 record.as_ref().map(record_state),
+                record.as_ref().map_or(0, running_provider_ms),
             ))
         })
         .collect()
@@ -153,11 +154,30 @@ fn record_state(record: &crate::agent_task_lifecycle::AgentTaskRunRecord) -> Str
         .unwrap_or_else(|| "unknown".to_string())
 }
 
+/// Wall time of the attempt's provider executions still running. Their
+/// `agent` span is recorded only when they finish, so without this a Cook
+/// whose provider has worked for half an hour reports `agent 0.0m`.
+fn running_provider_ms(record: &crate::agent_task_lifecycle::AgentTaskRunRecord) -> u64 {
+    let now = chrono::Utc::now();
+    record.metadata["provider_executions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|execution| execution["state"] == "running")
+        .filter_map(|execution| {
+            let started = execution["started_at"].as_str()?;
+            let started = chrono::DateTime::parse_from_rfc3339(started).ok()?;
+            u64::try_from((now - started.with_timezone(&chrono::Utc)).num_milliseconds()).ok()
+        })
+        .sum()
+}
+
 fn attempt_timing(
     attempt: u32,
     spans: &[homeboy_engine_primitives::phase_timing::PhaseSpan],
     promotion: Option<&Value>,
     state: Option<String>,
+    running_provider_ms: u64,
 ) -> CookAttemptTiming {
     use homeboy_core::performance_hotspots::{exclusive_wall_ms, span_class, USAGE_BUCKETS};
     // Elapsed time each bucket owned, with the `setup` bucket split by the
@@ -213,7 +233,9 @@ fn attempt_timing(
         pre_dispatch_gates_ms: stage_ms(SetupStage::PreDispatchGates),
         materialize_ms: stage_ms(SetupStage::Materialize),
         setup_ms: setup_remainder_ms,
-        agent_ms: bucket_ms("agent"),
+        agent_ms: positive(
+            buckets.get("agent").copied().unwrap_or_default() + running_provider_ms as f64,
+        ),
         gate_ms: executed_gate_ms.or_else(|| bucket_ms("verify")),
         slowest_gate_phase: slowest_gate_phase(&phases).cloned(),
         finalize_ms: bucket_ms("finalize"),
@@ -422,6 +444,39 @@ mod tests {
             assert!(cook_attempt_timeline_in_store(&store, "no-such-cook")
                 .unwrap()
                 .is_empty());
+        });
+    }
+
+    #[test]
+    fn cook_attempt_timeline_counts_a_running_provider_as_agent_time() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let store = AgentTaskLifecycleStore::from_environment().expect("store");
+            let cook = "live-agent-cook";
+            let run_id = format!("{cook}-attempt-1");
+            let mut record = AgentTaskRunRecord::new_queued(
+                run_id.clone(),
+                "plan".to_string(),
+                store.controller_plan_path(&run_id).display().to_string(),
+                "2026-11-21T00:00:00Z".to_string(),
+            );
+            let started = chrono::Utc::now() - chrono::Duration::minutes(25);
+            record.metadata = json!({
+                "cook_id": cook,
+                "provider_executions": [
+                    {"key": "task:1", "state": "running", "started_at": started.to_rfc3339()},
+                ],
+            });
+            record.set_state_for_test(RunExecutionState::Running);
+            store.write_record(&record).expect("write running attempt");
+            store
+                .record_cook_attempt(cook, 1, &run_id)
+                .expect("index attempt");
+
+            let timeline = cook_attempt_timeline_in_store(&store, cook).expect("timeline");
+
+            let agent_ms = timeline[0].agent_ms.expect("running provider time");
+            assert!((25 * 60_000..26 * 60_000).contains(&agent_ms), "{agent_ms}");
+            assert!(timeline[0].summary_line().contains("agent 25.0m"));
         });
     }
 

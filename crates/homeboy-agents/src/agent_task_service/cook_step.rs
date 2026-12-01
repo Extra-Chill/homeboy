@@ -367,7 +367,7 @@ fn cook_terminal_reason(run: &homeboy_control_plane_contract::ControlPlaneRun) -
 
 /// The live state and phase of a Cook's latest attempt, `None` before its
 /// durable record exists.
-fn workflow_cook_progress(cook_id: &str) -> Option<Value> {
+pub(super) fn workflow_cook_progress(cook_id: &str) -> Option<Value> {
     let record = workflow_cook_record(cook_id).ok()?;
     let state = record.state();
     Some(json!({
