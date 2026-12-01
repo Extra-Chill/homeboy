@@ -77,7 +77,22 @@ fn execution_supervisor_runs_as_fresh_exec_image() {
         .trim()
         .parse()
         .unwrap();
-    let cmdline = fs::read(format!("/proc/{supervisor}/cmdline")).unwrap();
+    // The supervisor forks the workload root before it execs its fresh image,
+    // so the workload can record its parent while that parent still shows the
+    // controller's argv. Wait for the exec instead of sampling it once.
+    let mut cmdline = Vec::new();
+    let exec_deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        cmdline = fs::read(format!("/proc/{supervisor}/cmdline")).unwrap_or(cmdline);
+        if cmdline
+            .split(|byte| *byte == 0)
+            .any(|arg| arg == b"__execution_supervisor")
+            || Instant::now() >= exec_deadline
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
     let args: Vec<_> = cmdline.split(|byte| *byte == 0).collect();
     assert!(
         args.contains(&b"__execution_supervisor".as_slice()),

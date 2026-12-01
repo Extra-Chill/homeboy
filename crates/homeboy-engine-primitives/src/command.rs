@@ -2602,6 +2602,28 @@ fn execution_supervisor_loop(
     liveness_read_fd: RawFd,
     protocol_write_fd: RawFd,
 ) -> ! {
+    // Install teardown handling before publishing the identity. The
+    // controller's attach returns as soon as it reads the identity, and a
+    // cancellation that follows immediately sends SIGTERM here. Under the
+    // default disposition that signal killed the supervisor before it wrote a
+    // terminal record, so the owner saw a closed protocol and the workload
+    // tree lost its supervisor (#19728).
+    SUPERVISOR_TEARDOWN.store(0, std::sync::atomic::Ordering::Relaxed);
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = handle_supervisor_term as *const () as libc::sighandler_t;
+        if libc::sigemptyset(&mut action.sa_mask) != 0
+            || libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut()) != 0
+        {
+            libc::_exit(1);
+        }
+        if liveness_read_fd >= 0
+            && libc::fcntl(liveness_read_fd, libc::F_SETFL, libc::O_NONBLOCK) == -1
+        {
+            libc::_exit(1);
+        }
+    }
     // The supervisor is the root's parent and has not reaped it yet, so the
     // root's `/proc` entry exists even if it already exited. Reading the start
     // time here, rather than in the controller after `spawn` returns, keeps a
@@ -2629,22 +2651,6 @@ fn execution_supervisor_loop(
         n += 1;
     }
     close_inherited_descriptors_except(&keep[..n]);
-    SUPERVISOR_TEARDOWN.store(0, std::sync::atomic::Ordering::Relaxed);
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
-        let mut action: libc::sigaction = std::mem::zeroed();
-        action.sa_sigaction = handle_supervisor_term as *const () as libc::sighandler_t;
-        if libc::sigemptyset(&mut action.sa_mask) != 0
-            || libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut()) != 0
-        {
-            libc::_exit(1);
-        }
-        if liveness_read_fd >= 0
-            && libc::fcntl(liveness_read_fd, libc::F_SETFL, libc::O_NONBLOCK) == -1
-        {
-            libc::_exit(1);
-        }
-    }
 
     let mut liveness_fd = liveness_read_fd;
     let mut root_wait_status = 0;
@@ -5066,6 +5072,33 @@ mod tests {
             .expect("root exit 1 is a completed command status");
         assert_eq!(output.status.code(), Some(1));
         assert_eq!(identity.recovery_process_group(), identity.root_pid);
+    }
+
+    /// Cancellation sends SIGTERM to the supervisor as soon as the owner is
+    /// attached. A supervisor that published its identity before installing
+    /// its SIGTERM handler could be killed by that signal's default action,
+    /// closing the protocol without a terminal record (#19728).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn attached_supervisor_already_handles_term() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 30"]);
+        let mut owner = ExecutionOwner::spawn(&mut command).expect("spawn owner");
+        let wait_pid = owner.identity().wait_pid;
+        let status =
+            std::fs::read_to_string(format!("/proc/{wait_pid}/status")).expect("supervisor status");
+        let caught = status
+            .lines()
+            .find_map(|line| line.strip_prefix("SigCgt:"))
+            .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+            .expect("SigCgt mask");
+        owner.request_drain().expect("request drain");
+        owner.drain_and_reap().expect("drain owner");
+        assert_ne!(
+            caught & (1 << (libc::SIGTERM - 1)),
+            0,
+            "supervisor published its identity before handling SIGTERM"
+        );
     }
 
     #[cfg(unix)]
