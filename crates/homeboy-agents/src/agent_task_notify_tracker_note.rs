@@ -6,7 +6,7 @@
 //! Cook rewrites it in place. A published attempt posts nothing; its pull
 //! request is the record.
 
-use super::tracker::{github_issue_ref, GithubIssueRef};
+use super::tracker::{github_issue_or_pull_ref, GithubIssueRef};
 use crate::agent_task_review_dossier::AiFilledReviewForm;
 use crate::agent_task_service::CookDelivery;
 
@@ -18,8 +18,8 @@ pub(super) struct AttemptNote<'a> {
     pub disclosure: &'a str,
 }
 
-/// The note for `cook_id`'s first GitHub issue source ref, or `None` when it
-/// has no issue tracker or its attempt published a pull request.
+/// The note for `cook_id`'s first GitHub issue or pull request source ref, or
+/// `None` when it has no GitHub tracker or its attempt published a pull request.
 pub(super) fn note(
     cook_id: &str,
     source_refs: &[String],
@@ -30,7 +30,7 @@ pub(super) fn note(
     }
     let issue = source_refs
         .iter()
-        .find_map(|source| github_issue_ref(source))?;
+        .find_map(|source| github_issue_or_pull_ref(source))?;
     let form = attempt.form;
     let mut body = format!(
         "### Cook `{cook_id}` stopped without a pull request\n\nAttempt `{}`\n\n**Summary:** {}\n",
@@ -188,12 +188,15 @@ mod tests {
             assert!(body.contains(expected), "{expected}\n{body}");
         }
 
-        assert!(note(
+        // A draft PR used as the tracker carries the note on its own thread.
+        let (tracker, _) = note(
             "cook",
-            &["https://github.com/o/r/pull/7".into()],
-            &attempt(None)
+            &["https://github.com/o/r/pull/7618".into()],
+            &attempt(None),
         )
-        .is_none());
+        .expect("a pull request tracker receives the note");
+        assert_eq!(tracker.number, 7618);
+        assert!(note("cook", &["https://example.test/7".into()], &attempt(None)).is_none());
         let published: CookDelivery = serde_json::from_value(serde_json::json!({
             "state": "published",
             "publication": {"status": "created", "published": true, "draft": false}
