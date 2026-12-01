@@ -139,6 +139,8 @@ pub fn resolve_from_cli_or_env_with_evidence(
                     .declared_transport(&route.transport)
                     .map_err(with_invalid_resolution_evidence)?;
                 route.transport = declared.id.clone();
+                reject_route_the_transport_rejects(&route)
+                    .map_err(with_invalid_resolution_evidence)?;
             }
             let mut evidence = NotificationRouteResolution::new(if cli_transport.is_some() {
                 "explicit"
@@ -168,6 +170,39 @@ pub fn resolve_from_cli_or_env_with_evidence(
         }
     }
     Ok(resolved)
+}
+
+/// An operator-supplied route the transport itself refuses would be rejected
+/// on every delivery for the life of the run. Ask the transport once, at
+/// launch, through its dry run. Only a route rejection fails the launch: the
+/// route's form does not depend on which host later delivers, whereas
+/// credentials and senders do.
+fn reject_route_the_transport_rejects(route: &NotificationRoute) -> Result<()> {
+    let event = crate::notify::NotifyEvent::run_completed_with_route(
+        "notification-route-check",
+        "pass",
+        Some(route),
+    );
+    let outcome = crate::notify::dry_run(&event);
+    let Some(rejection) =
+        crate::notify::terminal_rejection_result(outcome.result.as_ref()).filter(|rejection| {
+            rejection.reason_code == "invalid_route"
+                || rejection.validation_field.as_deref() == Some("route")
+        })
+    else {
+        return Ok(());
+    };
+    Err(Error::validation_invalid_argument(
+        "notification_route",
+        format!(
+            "notification transport `{}` rejects this route ({}): {}",
+            route.transport,
+            rejection.reason_code,
+            outcome.error.as_deref().unwrap_or("no detail")
+        ),
+        None,
+        None,
+    ))
 }
 
 /// Resolve only the uniquely declared caller-selected transport. No resolver
@@ -592,6 +627,45 @@ mod tests {
                 Some("synthetic.completed")
             );
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_route_the_transport_rejects_fails_at_launch() {
+        crate::test_support::with_isolated_home(|_| {
+            // A transport that rejects any route but `thread:<id>`, and
+            // would record a send if it ever made one.
+            let script = r#"case " $* " in *" --dry-run "*) ;; *) touch "$HOME/sent";; esac
+case " $* " in *" --route thread:"*) printf '%s' '{"schema":"homeboy/notification-transport-result/v1","status":"dry_run","attempts":0}';;
+*) printf '%s' '{"schema":"homeboy/notification-transport-result/v1","status":"rejected","attempts":0,"terminal_rejection":{"schema":"homeboy/notification-transport-rejection/v1","reason_code":"invalid_route","validation_field":"route"}}'; exit 2;; esac"#;
+            install_transport_command("transport-test", vec!["sh", "-c", script, "sh"]);
+            let error =
+                resolve_from_cli_or_env_with_evidence(Some("synthetic.completed"), Some("42"))
+                    .unwrap_err();
+            assert!(error.message.contains("invalid_route"), "{}", error.message);
+            assert!(error.details["notification_resolution"].is_object());
+            let resolved = resolve_from_cli_or_env_with_evidence(
+                Some("synthetic.completed"),
+                Some("thread:42"),
+            )
+            .expect("a route the transport accepts launches");
+            assert_eq!(resolved.route.unwrap().route, "thread:42");
+            let home = std::path::PathBuf::from(std::env::var("HOME").unwrap());
+            assert!(!home.join("sent").exists(), "the launch check never sends");
+        });
+    }
+
+    #[cfg(unix)]
+    fn install_transport_command(id: &str, command: Vec<&str>) {
+        let mut manifest: homeboy_extension_contract::ExtensionManifest =
+            serde_json::from_value(serde_json::json!({
+                "name": "Transport test",
+                "version": "1.0.0",
+                "notification_transports": [{ "id": "synthetic.completed", "command": command }]
+            }))
+            .unwrap();
+        manifest.id = id.to_string();
+        crate::extension::catalog::save_manifest(&manifest).unwrap();
     }
 
     #[test]

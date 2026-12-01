@@ -457,6 +457,17 @@ pub(crate) fn declared_transport<'a>(
 /// Deliver an event through the route's installed extension transport. Route-less
 /// events use only the configured operations default and otherwise do nothing.
 pub fn dispatch(event: &NotifyEvent) -> NotifyOutcome {
+    run_transport(event, &[])
+}
+
+/// Ask `event`'s transport to validate it without sending, through the
+/// transport's `--dry-run` flag. A transport that does not know the flag
+/// rejects it as an unknown argument, so this never delivers.
+pub fn dry_run(event: &NotifyEvent) -> NotifyOutcome {
+    run_transport(event, &["--dry-run"])
+}
+
+fn run_transport(event: &NotifyEvent, extra_args: &[&str]) -> NotifyOutcome {
     let transport_id = event.transport.clone().or_else(|| {
         crate::defaults::load_config()
             .notifications
@@ -488,6 +499,7 @@ pub fn dispatch(event: &NotifyEvent) -> NotifyOutcome {
         .map(|arg| arg.replace("{extension_path}", &extension_path))
         .collect();
     argv.extend(event.argv());
+    argv.extend(extra_args.iter().map(|arg| arg.to_string()));
     let program = argv.first().expect("validated transport command").clone();
     let payload_env = event.payload_env();
     let payload_env_names = payload_env
