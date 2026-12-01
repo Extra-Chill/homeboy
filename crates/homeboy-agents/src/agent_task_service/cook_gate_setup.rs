@@ -5,6 +5,10 @@ use super::cook::*;
 /// Automatic promotion retries after a gate setup failure (#15364).
 pub(super) const GATE_SETUP_PROMOTION_RETRIES: u32 = 2;
 
+/// Automatic re-gates of the same candidate after its gates could not
+/// execute, before the Cook settles it recoverable (#19693).
+pub(super) const GATE_UNAVAILABLE_REGATES: u32 = 2;
+
 /// Whether a promotion error is dependency setup for the gates (install,
 /// submodules, toolchain materialization) rather than a verdict on the
 /// candidate. These are usually environmental (network, registry, a tool
@@ -48,28 +52,82 @@ pub(super) fn defer_gate_preflight_transport_failure(preflight: Result<()>) -> R
     }
 }
 
+/// Run promotion, retrying gate setup failures and re-gating a candidate
+/// whose gates could not execute, each a bounded number of times with
+/// backoff. `on_retry` receives the cause, the retry number, its budget and
+/// the delay. Any other result, and the last one once a budget is spent, is
+/// returned unchanged.
 pub(super) fn promote_with_gate_setup_retries(
     side_effects: &mut CookSideEffects<'_>,
     lifecycle_store: &AgentTaskLifecycleStore,
     options: &CookRequest,
     run_id: &str,
-    mut on_retry: impl FnMut(u32, std::time::Duration, &Error),
+    mut on_retry: impl FnMut(&str, u32, u32, std::time::Duration),
 ) -> Result<AgentTaskPromotionReport> {
-    let mut retry = 0;
+    let (mut setup_retry, mut regate) = (0, 0);
     loop {
-        match side_effects.promote(lifecycle_store, options, run_id) {
-            Err(error) if is_gate_setup_failure(&error) && retry < GATE_SETUP_PROMOTION_RETRIES => {
-                retry += 1;
-                let delay = gate_setup_retry_delay(retry);
-                on_retry(retry, delay, &error);
-                let _wait = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
-                    .into_guard("promote.retry_backoff")
-                    .with_blocking_reason("gate_setup");
-                std::thread::sleep(delay);
+        // The loop owns re-gating gates that never reached a verdict, so a
+        // gate does not also re-run itself inside each promotion.
+        let promoted = crate::agent_task_gate::with_caller_regating_unavailable(|| {
+            side_effects.promote(lifecycle_store, options, run_id)
+        });
+        let (blocking_reason, cause, retry, budget, delay) = match promoted {
+            Err(error)
+                if is_gate_setup_failure(&error) && setup_retry < GATE_SETUP_PROMOTION_RETRIES =>
+            {
+                setup_retry += 1;
+                (
+                    "gate_setup",
+                    format!("gate setup failed: {}", error.message),
+                    setup_retry,
+                    GATE_SETUP_PROMOTION_RETRIES,
+                    gate_setup_retry_delay(setup_retry),
+                )
+            }
+            // Gates that could not execute (environment, capacity, a
+            // supervision stop) never judged the candidate: re-gate the same
+            // candidate before settling it (#19693). The cook deadline still
+            // bounds the wait.
+            Ok(report)
+                if report.status.gate_deferred()
+                    && regate < GATE_UNAVAILABLE_REGATES
+                    && expired_cook_deadline().is_none() =>
+            {
+                regate += 1;
+                (
+                    "gate_unavailable",
+                    format!(
+                        "gates unavailable: {}",
+                        unavailable_gate_names(&report).join(", ")
+                    ),
+                    regate,
+                    GATE_UNAVAILABLE_REGATES,
+                    gate_unavailable_regate_delay(regate),
+                )
             }
             result => return result,
-        }
+        };
+        on_retry(&cause, retry, budget, delay);
+        let _wait = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+            .into_guard("promote.retry_backoff")
+            .with_blocking_reason(blocking_reason);
+        std::thread::sleep(delay);
     }
+}
+
+/// The declared gates that never reached a verdict on the candidate.
+pub(super) fn unavailable_gate_names(report: &AgentTaskPromotionReport) -> Vec<String> {
+    report
+        .finalization_blocking_gates()
+        .filter(|gate| {
+            matches!(
+                gate.status,
+                crate::agent_task_gate::AgentTaskGateStatus::Deferred
+                    | crate::agent_task_gate::AgentTaskGateStatus::Unavailable
+            )
+        })
+        .map(|gate| format!("`{}`", gate.id))
+        .collect()
 }
 
 /// Repair only the historical, unverified fallback. Explicit bases and transport
@@ -160,6 +218,20 @@ pub(super) fn gate_setup_retry_delay(retry: u32) -> std::time::Duration {
     #[cfg(not(test))]
     {
         std::time::Duration::from_secs(30 * u64::from(retry))
+    }
+}
+
+/// Backoff before re-gating a candidate whose gates could not execute: long
+/// enough for host load or runner capacity to change.
+pub(super) fn gate_unavailable_regate_delay(regate: u32) -> std::time::Duration {
+    #[cfg(test)]
+    {
+        let _ = regate;
+        std::time::Duration::ZERO
+    }
+    #[cfg(not(test))]
+    {
+        std::time::Duration::from_secs(120 * u64::from(regate))
     }
 }
 

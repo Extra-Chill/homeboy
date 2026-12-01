@@ -33,6 +33,9 @@ pub struct CookFeedback {
     pub submitted_at: String,
     #[serde(default)]
     pub consumed_at: Option<String>,
+    /// The attempt that received the finding. On a `Pending` finding it names
+    /// the attempt whose candidate carries the finding but never published
+    /// (#19693): that candidate owes a publication, not another attempt.
     #[serde(default)]
     pub consumed_by_attempt_id: Option<String>,
     #[serde(default)]
@@ -309,6 +312,61 @@ impl CookFeedbackStore {
         })
     }
 
+    /// Return the findings `attempt_id` consumed to `Pending` because its
+    /// candidate settled without publishing (#19693). They keep naming the
+    /// attempt, so publishing its candidate consumes them again
+    /// ([`Self::acknowledge_carried`]) and a fresh attempt still receives them.
+    pub fn requeue_attempt(&self, cook_id: &str, attempt_id: &str) -> Result<Vec<CookFeedback>> {
+        self.move_attempt_feedback(
+            cook_id,
+            attempt_id,
+            FeedbackState::Consumed,
+            FeedbackState::Pending,
+        )
+    }
+
+    /// Consume the findings `attempt_id`'s candidate carried once that
+    /// candidate is published.
+    pub fn acknowledge_carried(
+        &self,
+        cook_id: &str,
+        attempt_id: &str,
+    ) -> Result<Vec<CookFeedback>> {
+        self.move_attempt_feedback(
+            cook_id,
+            attempt_id,
+            FeedbackState::Pending,
+            FeedbackState::Consumed,
+        )
+    }
+
+    fn move_attempt_feedback(
+        &self,
+        cook_id: &str,
+        attempt_id: &str,
+        from: FeedbackState,
+        to: FeedbackState,
+    ) -> Result<Vec<CookFeedback>> {
+        self.with_lock(cook_id, || {
+            let mut document = self.load(cook_id)?;
+            let consumed_at = (to == FeedbackState::Consumed).then(|| Utc::now().to_rfc3339());
+            let mut moved = Vec::new();
+            for feedback in &mut document.feedback {
+                if feedback.state == from
+                    && feedback.consumed_by_attempt_id.as_deref() == Some(attempt_id)
+                {
+                    feedback.state = to.clone();
+                    feedback.consumed_at = consumed_at.clone();
+                    moved.push(feedback.clone());
+                }
+            }
+            if !moved.is_empty() {
+                self.persist(&document)?;
+            }
+            Ok(moved)
+        })
+    }
+
     /// Mark a pending finding superseded by a newer operator submission while
     /// retaining it for status and evidence history.
     pub fn supersede(
@@ -561,20 +619,40 @@ fn project(request: &mut crate::agent_task::AgentTaskRequest, pending: &[CookFee
     }
 }
 
-/// Whether the Cook has operator feedback no provider attempt has consumed.
+/// Whether the Cook has operator feedback that still owes a provider attempt:
+/// pending and not carried by the Cook's latest attempt, whose candidate owes
+/// its publication instead (#19693).
 pub(crate) fn has_pending(
     lifecycle: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
     cook_id: &str,
 ) -> bool {
-    !unconsumed(lifecycle, cook_id).is_empty()
+    let latest = crate::agent_task_service::CookRecipeStore::for_lifecycle_store(lifecycle)
+        .load_recipe(cook_id)
+        .ok()
+        .and_then(|recipe| {
+            recipe
+                .attempts
+                .into_iter()
+                .max_by_key(|attempt| attempt.attempt)
+        })
+        .map(|attempt| attempt.run_id);
+    !unconsumed(lifecycle, cook_id, latest.as_deref()).is_empty()
 }
 
-/// The Cook's operator feedback no provider attempt has consumed.
+/// The Cook's pending operator feedback, except the findings `carrier`
+/// received: a candidate of `carrier` carries those, and publishing it
+/// delivers them (#19693). Any other attempt's candidate never saw them.
 pub(crate) fn unconsumed(
     lifecycle: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
     cook_id: &str,
+    carrier: Option<&str>,
 ) -> Vec<CookFeedback> {
     CookFeedbackStore::new(lifecycle.data_root())
         .pending(cook_id)
         .unwrap_or_default()
+        .into_iter()
+        .filter(|feedback| {
+            carrier.is_none() || feedback.consumed_by_attempt_id.as_deref() != carrier
+        })
+        .collect()
 }

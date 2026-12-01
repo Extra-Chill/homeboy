@@ -159,7 +159,14 @@ unset hermetic_git_system_config
 # here would never fire, and an accumulating per-test directory under `target/`
 # would be a disk leak. Set HOMEBOY_TEST_KEEP_TMPDIR=1 to retain it for
 # debugging.
-exec perl -MPOSIX=setsid,WNOHANG -MTime::HiRes=time -e '
+#
+# Two deadlines bound the binary (#19693). A slow suite on a loaded host is not
+# a hung one, so the tight bound is a stall: no test completed (no libtest
+# result on stdout, in its pretty, quiet or JSON format) for HOMEBOY_TEST_STALL_SECONDS
+# (default 900). HOMEBOY_TEST_TIMEOUT_SECONDS (default 3600) is the generous
+# absolute backstop. HOMEBOY_TEST_ALLOW_UNBOUNDED=1 with
+# HOMEBOY_TEST_TIMEOUT_SECONDS=unbounded disables both.
+exec perl -MPOSIX=setsid,WNOHANG -MTime::HiRes=time -MIO::Handle -e '
     my $timeout_value = $ENV{HOMEBOY_TEST_TIMEOUT_SECONDS};
     my $unbounded = defined($timeout_value) && $timeout_value eq "unbounded"
         && ($ENV{HOMEBOY_TEST_ALLOW_UNBOUNDED} // "") eq "1";
@@ -167,16 +174,28 @@ exec perl -MPOSIX=setsid,WNOHANG -MTime::HiRes=time -e '
         print STDERR "hermetic test environment: HOMEBOY_TEST_TIMEOUT_SECONDS must be a positive integer; unbounded execution requires HOMEBOY_TEST_ALLOW_UNBOUNDED=1 and HOMEBOY_TEST_TIMEOUT_SECONDS=unbounded\n";
         exit 2;
     }
-    my $timeout_seconds = $unbounded ? undef : (defined($timeout_value) ? $timeout_value : 1500);
+    my $stall_value = $ENV{HOMEBOY_TEST_STALL_SECONDS};
+    if (defined($stall_value) && $stall_value !~ /^[1-9][0-9]*$/) {
+        print STDERR "hermetic test environment: HOMEBOY_TEST_STALL_SECONDS must be a positive integer\n";
+        exit 2;
+    }
+    my $timeout_seconds = $unbounded ? undef : (defined($timeout_value) ? $timeout_value : 3600);
+    my $stall_seconds = $unbounded ? undef : (defined($stall_value) ? $stall_value : 900);
     # Adopt descendants of a completed test group long enough to reap them.
     # CI containers commonly run a PID 1 that does not reap orphaned children.
     syscall(157, 36, 1, 0, 0, 0) if $^O eq "linux";
+    # The binary writes stdout through this process, which forwards it and
+    # reads test completions from it for the stall bound.
+    pipe(my $output, my $output_writer) or die "pipe: $!\n";
     my $child = fork();
     die "fork: $!\n" unless defined $child;
     if ($child == 0) {
         setsid() or die "setsid: $!\n";
+        open(STDOUT, ">&", $output_writer) or die "stdout: $!\n";
         exec @ARGV or die "exec: $!\n";
     }
+    close $output_writer;
+    $output->blocking(0);
     my $discard_tmpdir = sub {
         return if $ENV{HOMEBOY_TEST_KEEP_TMPDIR};
         my $tmpdir = $ENV{TMPDIR};
@@ -259,11 +278,15 @@ exec perl -MPOSIX=setsid,WNOHANG -MTime::HiRes=time -e '
         exit 143;
     };
     # Block on the child instead of polling: on macOS a short poll sleep is
-    # coalesced to ~100ms or more, which every test process would pay. The
-    # suite deadline is an alarm, so it still fires while waitpid blocks.
+    # coalesced to ~100ms or more, which every test process would pay. Child
+    # exits wake the wait through a self-pipe. Perl defers signal handlers to
+    # op boundaries, so a SIGCHLD landing just before select enters the kernel
+    # runs only after select returns; each wait is therefore capped at one
+    # second, which bounds that rare missed wake instead of leaving it to the
+    # stall bound. The backstop is an alarm.
+    my $binary = $ARGV[0] // "test binary";
     if (defined $timeout_seconds) {
         $SIG{ALRM} = sub {
-            my $binary = $ARGV[0] // "test binary";
             print STDERR "hermetic test environment: test binary $binary exceeded suite deadline ${timeout_seconds}s; terminating its process group\n";
             $cleanup->();
             $discard_tmpdir->();
@@ -271,19 +294,70 @@ exec perl -MPOSIX=setsid,WNOHANG -MTime::HiRes=time -e '
         };
         alarm $timeout_seconds;
     }
+    pipe(my $wake, my $waker) or die "pipe: $!\n";
+    $_->blocking(0) for $wake, $waker;
+    $SIG{CHLD} = sub { syswrite $waker, "x" };
+    # A test completed when libtest reports a result: a pretty `... ok`
+    # line, a JSON test event, or under `-q` a `.`, `F` or `i` mark that
+    # extends a line made only of marks (with its ` N/M` count). The current
+    # line is carried across reads so a result split between them counts.
+    my $result = qr/\.\.\. (?:ok|FAILED|ignored)\b|"type": ?"test",.*"event": ?"(?:ok|failed|ignored)"/;
+    my $quiet = qr/^[.Fi]+(?: \d+\/\d+)?$/;
+    my ($last_completion, $line) = (time, "");
+    # Forward available output: 1 when some was forwarded, 0 at end of
+    # output, undef when none is available yet.
+    my $forward = sub {
+        my $read = sysread($output, my $chunk, 65536);
+        return $read unless $read;
+        for (my $offset = 0; $offset < $read;) {
+            my $written = syswrite(STDOUT, $chunk, $read - $offset, $offset);
+            last unless defined $written;
+            $offset += $written;
+        }
+        my @parts = split /\n/, $chunk, -1;
+        for my $index (0 .. $#parts) {
+            my $current = $line . $parts[$index];
+            $last_completion = time
+                if ($current =~ $result && $line !~ $result)
+                || ($parts[$index] =~ /[.Fi]/ && $current =~ $quiet);
+            $line = $index < $#parts ? "" : substr($current, -4096);
+        }
+        return 1;
+    };
+    my ($exit, $output_open) = (undef, 1);
     # As a Linux subreaper this process inherits every orphaned descendant of
     # the test binary (for example a git child whose spawning wrapper exited).
     # Reap any child while waiting so those orphans cannot accumulate as
     # zombies for the whole suite; a resource guard counts them as processes.
-    my ($reaped, $exit);
-    while (1) {
-        $reaped = waitpid -1, 0;
-        if ($reaped == $child) { $exit = $?; last; }
-        next if $reaped > 0 || $!{EINTR};
-        $exit = $?;
-        last;
+    WAIT: while (1) {
+        while (1) {
+            my $reaped = waitpid -1, WNOHANG;
+            last if $reaped == 0;
+            if ($reaped == $child || $reaped < 0) { $exit = $?; last WAIT; }
+        }
+        my $remaining;
+        if (defined $stall_seconds) {
+            $remaining = $last_completion + $stall_seconds - time;
+            if ($remaining <= 0) {
+                print STDERR "hermetic test environment: test binary $binary completed no test for ${stall_seconds}s; terminating its process group\n";
+                $cleanup->();
+                $discard_tmpdir->();
+                exit 124;
+            }
+        }
+        $remaining = 1 if !defined $remaining || $remaining > 1;
+        my $watched = "";
+        vec($watched, fileno($wake), 1) = 1;
+        vec($watched, fileno($output), 1) = 1 if $output_open;
+        next unless select(my $ready = $watched, undef, undef, $remaining) > 0;
+        sysread($wake, my $drained, 4096) if vec($ready, fileno($wake), 1);
+        if ($output_open && vec($ready, fileno($output), 1)) {
+            my $forwarded = $forward->();
+            $output_open = 0 if defined $forwarded && !$forwarded;
+        }
     }
     alarm 0;
+    1 while $output_open && $forward->();
     $cleanup->();
     $discard_tmpdir->();
     exit($exit >> 8);
