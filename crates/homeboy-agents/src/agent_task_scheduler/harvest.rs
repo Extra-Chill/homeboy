@@ -16,7 +16,8 @@ pub(crate) const CANDIDATE_REF_PREFIX: &str = "refs/homeboy/candidates/";
 ///
 /// The tree is built in a temporary index so the provider's index is never
 /// written (#13448). The identity and message are the ones the request
-/// carries and the date is the parent's committer date, so the same tree on
+/// carries (titled by the agent's review form as publication would be) and
+/// the date is the parent's committer date, so the same tree on
 /// the same parent is the same sha. A
 /// tree equal to the base tree is `NoChanges`: no candidate is recorded.
 #[cfg(test)]
@@ -77,7 +78,19 @@ fn harvest_candidate_commit_with_bundle(
         return Ok(());
     };
     let run_id = running.run_id.as_deref().unwrap_or("unrecorded-run");
-    let commit = running.request.workspace.candidate_commit.as_ref();
+    let commit = running
+        .request
+        .workspace
+        .candidate_commit
+        .clone()
+        .unwrap_or_default()
+        .for_review_form(
+            &outcome.outputs,
+            crate::agent_task_review_dossier::PrTitlePolicy::from_declarations(
+                &running.request.output_declarations,
+            ),
+        );
+    let commit = Some(&commit);
     let feedback = (running.request.metadata["cook_loop"]["kind"] == "deterministic-gate-feedback")
         .then(|| {
             serde_json::json!({
@@ -2363,6 +2376,39 @@ mod committed_harvest_tests {
                 ]
             ),
             "Operator Person <operator@example.test>|Operator Person <operator@example.test>|Fix the widget sizing"
+        );
+    }
+
+    /// #19717: the candidate takes publication's subject, the agent's
+    /// conventional review-form title, not the tracker/goal title; a title
+    /// the policy refuses leaves the recorded subject in place.
+    #[test]
+    fn candidate_commit_subject_is_the_agents_conventional_review_form_title() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (workspace, base) = candidate_attempt_repo(temp.path());
+        std::fs::write(workspace.join("file.txt"), "agent change\n").unwrap();
+        let mut running = committed_harvest_running_task(temp.path(), &workspace, None, base);
+        let mut plan = AgentTaskPlan::new("title-plan", vec![running.request.clone()]);
+        plan.metadata = serde_json::json!({"cook_goal": "# Cook candidates use the tracker title"});
+        crate::agent_task_service::record_cook_candidate_commit(&mut plan, &workspace, None);
+        running.request = plan.tasks[0].clone();
+        let subject = |title: &str| {
+            let mut outcome = committed_harvest_preflight_outcome(running.task_id.clone());
+            outcome.status = AgentTaskOutcomeStatus::Succeeded;
+            outcome.outputs =
+                serde_json::json!({"review_form": {"pr_title": title, "summary": "s"}});
+            harvest_candidate_commit(&mut outcome, &running).expect("harvest");
+            let sha = outcome.candidate.expect("candidate").candidate_sha;
+            git(&workspace, &["show", "-s", "--format=%B", &sha])
+        };
+
+        assert_eq!(
+            subject("fix(cook): title candidates like publication"),
+            "fix(cook): title candidates like publication"
+        );
+        assert_eq!(
+            subject("Title candidates like publication"),
+            "Cook candidates use the tracker title"
         );
     }
 
