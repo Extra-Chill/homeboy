@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.517.8] - 2026-12-02
+
+### Changed
+- run-again recovery steps 5 → 3 (Continue{rearm}, Retry{replaces_checkpoint}, Relaunch)
+
 ## [0.517.7] - 2026-12-02
 
 ### Changed
