@@ -4,6 +4,15 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.517.7] - 2026-12-02
+
+### Changed
+- one derived CandidateProof decides every publish entry
+
+### Fixed
+- admit Lab gates by reserved CPU weight, not one slot per job
+- admit distinct-prompt Cooks on one task URL as derived slices and refuse duplicates at submit
+
 ## [0.517.6] - 2026-12-02
 
 ### Fixed
