@@ -419,6 +419,7 @@ fn remote_runner_job_enqueue_persists_run_ref_metadata() {
         durable_run_id: Some("agent-task-run-123".to_string()),
         active_child_count: None,
         active_cell_count: None,
+        setup_step: None,
     });
 
     let job = store

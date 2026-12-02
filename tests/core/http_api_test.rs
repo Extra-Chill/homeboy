@@ -1643,6 +1643,7 @@ fn queued_local_runner_job(store: &JobStore, durable_run_id: Option<&str>) -> cr
             durable_run_id: durable_run_id.map(str::to_string),
             active_child_count: None,
             active_cell_count: None,
+            setup_step: None,
         }),
         workspace_owner_lease: None,
     }))

@@ -44,9 +44,10 @@ pub(crate) fn refresh_homeboy_uses_bounded_output(args: &RunnerArgs) -> bool {
 }
 
 /// A runner invocation whose default stdout is compact plain text: `runner
-/// exec` without `--json`/`--raw`, and `runner job list` without `--json`.
+/// exec` without `--json`/`--raw`, and `runner job list` or `logs` without `--json`.
 pub(crate) enum PlainTextRunner {
     JobList(RunnerArgs),
+    JobLogs(RunnerArgs),
     Exec(exec_args::RunnerExecArgs),
 }
 
@@ -57,6 +58,9 @@ pub(crate) fn into_plain_text(args: RunnerArgs) -> Result<PlainTextRunner, Runne
         command @ cli::RunnerCommand::Job {
             command: cli::RunnerJobCommand::List { json: false, .. },
         } => Ok(PlainTextRunner::JobList(RunnerArgs { command })),
+        command @ cli::RunnerCommand::Job {
+            command: cli::RunnerJobCommand::Logs { json: false, .. },
+        } => Ok(PlainTextRunner::JobLogs(RunnerArgs { command })),
         cli::RunnerCommand::Exec(args) if !args.json && !args.raw => {
             Ok(PlainTextRunner::Exec(args))
         }
@@ -71,6 +75,21 @@ impl PlainTextRunner {
                 let (stdout_result, exit_code) =
                     crate::commands::utils::response::map_cmd_result_to_json(dispatch::run(args));
                 jobs::compact_list_command_run(stdout_result, exit_code)
+            }
+            Self::JobLogs(args) => {
+                let (payload, exit_code) =
+                    crate::commands::utils::response::map_cmd_result_to_json(dispatch::run(args));
+                // The log renderer already wrote the human output to stderr.
+                let stdout = payload
+                    .as_ref()
+                    .map(|_| String::new())
+                    .map_err(Clone::clone);
+                super::output_runtime::CommandRun::from_raw_stdout(
+                    "runner",
+                    stdout,
+                    exit_code,
+                    Some(payload),
+                )
             }
             Self::Exec(args) => dispatch::run_exec_command(args.into(), false),
         }

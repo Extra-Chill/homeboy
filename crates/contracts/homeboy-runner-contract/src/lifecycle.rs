@@ -36,6 +36,9 @@ pub struct RunnerJobLifecycleMetadata {
     pub active_child_count: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_cell_count: Option<u64>,
+    /// Stable identifier for internal runner setup, rather than workload execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_step: Option<String>,
 }
 
 #[cfg(test)]
@@ -55,6 +58,7 @@ mod tests {
             durable_run_id: Some("run-1".to_string()),
             active_child_count: Some(2),
             active_cell_count: Some(3),
+            setup_step: None,
         };
 
         assert_eq!(

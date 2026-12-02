@@ -132,6 +132,7 @@ fn runner_capacity_is_claimed_before_reserving_an_agent_task_child() {
             durable_run_id: None,
             active_child_count: None,
             active_cell_count: None,
+            setup_step: None,
         }),
         workspace_owner_lease: None,
     };

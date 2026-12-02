@@ -279,6 +279,7 @@ pub(crate) fn run_extension_dev_run_with(
             detach_after_handoff: false,
             mirror_evidence: true,
             print_handoff: true,
+            setup_step: None,
             read_only_artifact_access: false,
         },
     )?;
@@ -350,6 +351,7 @@ pub(crate) fn run_extension_dev_run_with(
             detach_after_handoff: false,
             mirror_evidence: true,
             print_handoff: true,
+            setup_step: None,
             read_only_artifact_access: false,
         },
     )?;
@@ -623,6 +625,7 @@ fn probe_runner_extension_state(
             detach_after_handoff: false,
             mirror_evidence: false,
             print_handoff: false,
+            setup_step: None,
             read_only_artifact_access: false,
         },
     ) {

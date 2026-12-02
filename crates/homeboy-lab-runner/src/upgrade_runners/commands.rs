@@ -63,6 +63,7 @@ pub fn runner_exec_options(runner: &Runner, command: Vec<String>) -> RunnerExecO
         allow_concurrent: false,
         mirror_evidence: true,
         print_handoff: true,
+        setup_step: None,
         read_only_artifact_access: false,
     }
 }

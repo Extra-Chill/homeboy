@@ -658,6 +658,7 @@ fn daemon_exec_refuses_duplicate_detached_sleep() {
                 false,
                 false,
                 None,
+                None,
                 false,
             )
         };
@@ -724,6 +725,7 @@ fn daemon_exec_reuses_one_run_and_closes_it_at_the_daemon_finish_time() {
                 false,
                 true,
                 false,
+                None,
                 None,
                 false,
             )
@@ -803,6 +805,7 @@ fn zero_wait_direct_daemon_preserves_accepted_running_handoff() {
             true,
             false,
             None,
+            None,
             false,
         )
         .expect("zero-wait direct daemon handoff");
@@ -865,6 +868,7 @@ fn zero_wait_direct_daemon_cancels_unset_agent_task_workload() {
             false,
             true,
             false,
+            None,
             None,
             false,
         )
@@ -1214,6 +1218,7 @@ fn routed_slow_child_streams_promotion_progress_and_replays_it_after_completion(
             false,
             false,
             None,
+            None,
             false,
         )
         .expect("detached direct-daemon handoff");
@@ -1403,6 +1408,7 @@ fn foreground_portable_run_binds_the_daemon_job_before_terminal_projection(run_i
             true,
             false,
             false,
+            None,
             None,
             false,
         )
@@ -1782,6 +1788,7 @@ fn daemon_exec_failure_without_error_field_is_actionable() {
             false,
             true,
             true,
+            None,
             None,
             false,
         )
@@ -2365,6 +2372,7 @@ fn daemon_exec_empty_envelope_over_http_is_actionable_not_null() {
             false,
             true,
             true,
+            None,
             None,
             false,
         )

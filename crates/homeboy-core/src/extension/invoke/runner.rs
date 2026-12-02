@@ -398,7 +398,16 @@ impl ExtensionRunner {
             !secret_env.is_empty(),
         )?;
         let output = redact_runner_output(output, &secret_env);
+        // Secret-bearing children cannot tee raw bytes. Honor the caller's
+        // requested passthrough after capture and redaction instead.
         if self.execution_context.capability == ExtensionCapability::Test {
+            if self.passthrough
+                && !secret_env.is_empty()
+                && homeboy_core::lab_routing::is_lab_offload_subprocess()
+            {
+                print!("{}", output.stdout);
+                eprint!("{}", output.stderr);
+            }
             if let Some(run_dir_path) = &self.run_dir_path {
                 normalize_declared_test_failures(run_dir_path, &declared_sidecars)?;
             }
