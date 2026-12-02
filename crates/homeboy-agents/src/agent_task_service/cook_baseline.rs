@@ -715,9 +715,12 @@ pub(crate) fn admit_base_gates_observed(
     let component = environment.admitted_component_id.clone();
     let identity = base_observation_identity(root, root, component.as_deref());
     let key = base_admission_key(&identity, base_sha, &gates);
-    // Serialize identical admissions across controller processes. Recheck the
-    // durable cache only after obtaining the lock; concurrent Cooks must not
-    // both pay for the same base observation.
+    // Completed admissions are immutable. A warm hit needs neither a lock nor
+    // a base checkout. On a miss, recheck after taking the lock so concurrent
+    // Cooks don't both pay for the same base observation.
+    if let Some(record) = store.coordination_record(BASELINE_RECORDS, &key)? {
+        return Ok(record.payload);
+    }
     let lock_root = homeboy_core::artifacts::root()?.join("cook-baseline-locks");
     std::fs::create_dir_all(&lock_root)
         .map_err(|error| Error::internal_unexpected(error.to_string()))?;
@@ -1751,37 +1754,32 @@ mod tests {
             AgentTaskGateInputSource, AgentTaskGateRevealPolicy, AgentTaskGateVisibility,
             VerifyGateOptions,
         };
-        let gates = |path: &str, program: &str| {
-            let mut gates: VerifyGateOptions =
-                serde_json::from_value(serde_json::json!({})).expect("default gate options");
-            gates.verify = vec![program.to_string()];
-            gates.input_sources = vec![AgentTaskGateInputSource {
-                visibility: AgentTaskGateVisibility::Visible,
-                source_kind: "file".into(),
-                path: Some(path.into()),
-                sha256: format!("sha256:{:x}", sha2::Sha256::digest(program.as_bytes())),
-                size_bytes: program.len() as u64,
-                redaction_policy: AgentTaskGateRevealPolicy::FullEvidence,
-            }];
-            gates
-        };
-        use sha2::Digest;
+        let program = "cargo test";
+        let mut first: VerifyGateOptions =
+            serde_json::from_value(serde_json::json!({})).expect("default gate options");
+        first.verify = vec![program.into()];
+        first.input_sources = vec![AgentTaskGateInputSource {
+            visibility: AgentTaskGateVisibility::Visible,
+            source_kind: "file".into(),
+            path: Some("/data/agent-task-cook-admissions/cook-a/inputs/1-verify.txt".into()),
+            sha256: format!("sha256:{:x}", Sha256::digest(program.as_bytes())),
+            size_bytes: program.len() as u64,
+            redaction_policy: AgentTaskGateRevealPolicy::FullEvidence,
+        }];
         let identity = serde_json::json!({"repository": {"component": "demo"}});
-        let key = |gates| super::base_admission_key(&identity, "base", &gates);
-        let first = key(gates(
-            "/data/agent-task-cook-admissions/cook-a/inputs/1-verify.txt",
-            "cargo test",
-        ));
-        let second = key(gates(
-            "/data/agent-task-cook-admissions/cook-b/inputs/1-verify.txt",
-            "cargo test",
-        ));
-        assert_eq!(first, second);
-        let changed = key(gates(
-            "/data/agent-task-cook-admissions/cook-b/inputs/1-verify.txt",
-            "cargo test --all",
-        ));
-        assert_ne!(first, changed);
+        let key = |gates: &VerifyGateOptions| super::base_admission_key(&identity, "base", gates);
+        let mut second = first.clone();
+        second.input_sources[0].path =
+            Some("/data/agent-task-cook-admissions/cook-b/inputs/1-verify.txt".into());
+        assert_eq!(key(&first), key(&second));
+
+        // Hold the executable command fixed to isolate the provenance fields.
+        second.input_sources[0].sha256 = format!("sha256:{:x}", Sha256::digest(b"cargo lint"));
+        assert_ne!(key(&first), key(&second), "input digest must be keyed");
+
+        second.input_sources[0].sha256 = first.input_sources[0].sha256.clone();
+        second.input_sources[0].size_bytes += 1;
+        assert_ne!(key(&first), key(&second), "input size must be keyed");
     }
 
     #[test]

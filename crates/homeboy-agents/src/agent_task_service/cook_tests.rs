@@ -4565,7 +4565,12 @@ impl CandidateAdoptionFixture {
 }
 
 #[test]
-fn baseline_admission_records_failure_set_and_reuses_base_observation() {
+fn cook_baseline_admission_reuses_completed_observation_across_cooks() {
+    use crate::agent_task_gate::{
+        AgentTaskGateInputSource, AgentTaskGateRevealPolicy, AgentTaskGateVisibility,
+    };
+    use sha2::{Digest, Sha256};
+
     homeboy_core::test_support::with_isolated_home(|_| {
         let mut fixture = CandidateAdoptionFixture::new("baseline-admission", 1, 0, true, None);
         let counter = fixture.source.parent().unwrap().join("baseline-counter");
@@ -4576,6 +4581,15 @@ fn baseline_admission_records_failure_set_and_reuses_base_observation() {
             "echo run >> '{}'; printf 'test A ... FAILED\\n'; exit 1",
             counter.display()
         )];
+        let program = &fixture.options.gates.verify[0];
+        fixture.options.gates.input_sources = vec![AgentTaskGateInputSource {
+            visibility: AgentTaskGateVisibility::Visible,
+            source_kind: "file".into(),
+            path: Some("cook-a/inputs/1-verify.txt".into()),
+            sha256: format!("sha256:{:x}", Sha256::digest(program.as_bytes())),
+            size_bytes: program.len() as u64,
+            redaction_policy: AgentTaskGateRevealPolicy::FullEvidence,
+        }];
         let base = git_output(&fixture.source, &["rev-parse", "HEAD"]).unwrap();
         let store = homeboy_core::observation::store::ObservationStore::open_initialized_at(
             fixture.source.parent().unwrap().join("baseline.sqlite"),
@@ -4589,9 +4603,24 @@ fn baseline_admission_records_failure_set_and_reuses_base_observation() {
             .unwrap()
             .iter()
             .any(|record| record.as_str().unwrap().contains("A")));
+        let mut second_cook = fixture.options.clone();
+        second_cook.identity.cook_id = "baseline-admission-b".into();
+        second_cook.identity.initial_run_id = "baseline-admission-b-attempt-1".into();
+        second_cook.gates.input_sources[0].path = Some("cook-b/inputs/1-verify.txt".into());
+
+        // Make taking an admission lock impossible. The second Cook must hit
+        // the complete admission record, not just reuse individual gate results
+        // after preparing a base checkout.
+        let lock_root = homeboy_core::artifacts::root()
+            .unwrap()
+            .join("cook-baseline-locks");
+        std::fs::remove_dir_all(&lock_root).unwrap();
+        std::fs::write(&lock_root, []).unwrap();
         let second =
-            super::super::cook_baseline::admit_base_gates(&fixture.options, &store, &base).unwrap();
+            super::super::cook_baseline::admit_base_gates(&second_cook, &store, &base).unwrap();
         assert_eq!(first, second);
+        std::fs::remove_file(&lock_root).unwrap();
+
         // Admission policy changes must not execute an unchanged gate again.
         fixture.options.gates.baseline_policy = crate::agent_task_gate::BaselinePolicy::Strict;
         let strict =
