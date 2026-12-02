@@ -20,6 +20,7 @@ pub mod agent_task_executor_evidence;
 pub mod agent_task_feedback;
 pub mod agent_task_finalization;
 pub mod agent_task_gate;
+mod agent_task_generated_paths;
 pub mod agent_task_lifecycle;
 pub mod agent_task_model;
 pub mod caller_context;

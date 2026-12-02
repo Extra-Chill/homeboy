@@ -307,6 +307,7 @@ impl LabGateRequest {
         };
         let mut mutation = AgentTaskGateWorkspaceMutation {
             differing_paths: Vec::new(),
+            generated_paths_restored: Vec::new(),
             expected_tree: expected.tree.clone(),
             actual_tree: actual.tree.clone(),
             path_comparison_error: None,
@@ -1272,7 +1273,7 @@ fn fail_for_workspace_mutation(
             Some(homeboy_engine_primitives::test_execution::TestExecutionOutcome::Failed);
     }
     let feedback = format!(
-        "The gate `{command}` rewrote tracked candidate files ({paths}). Lab gates must leave the candidate tree unchanged: commit the regenerated output in the candidate (for example a rebuilt `dist/`) or change the gate so it does not write tracked files."
+        "The gate `{command}` rewrote tracked candidate files ({paths}). Lab gates must leave non-generated candidate files unchanged. Change the gate to check those files without rewriting them."
     );
     match report.failure_evidence.as_mut() {
         Some(evidence) => {
@@ -1751,14 +1752,40 @@ fn execute_with_context_and_resources(
     if let Some((name, source)) = playwright_provenance {
         report.environment.preserved.insert(name, source);
     }
-    // The gate already ran: a changed tree fails it with its evidence intact.
-    // Without an executed gate (or a typed tree diff) the mismatch stays fatal.
+    // The gate already ran: any change left after generated-path restoration
+    // fails it with its evidence intact. Without an executed gate the mismatch
+    // stays fatal.
     if let Some(mismatch) = request.materialized_candidate_mismatch(root)? {
-        match mismatch.mutation {
-            Some(mutation) if readiness.is_none() => {
-                fail_for_workspace_mutation(&mut report, &request.label, mutation)
-            }
-            _ => return Err(mismatch.error),
+        let Some(mut mutation) = mismatch.mutation.filter(|_| readiness.is_none()) else {
+            return Err(mismatch.error);
+        };
+        // A changed HEAD must still fail, even if its tree differs only in generated output.
+        let restored = if mutation.path_comparison_error.is_none()
+            && mismatch.error.details["expected_head"] == mismatch.error.details["actual_head"]
+        {
+            crate::agent_task_generated_paths::restore_gate_generated_paths(
+                root,
+                &mutation.expected_tree,
+                &mutation.actual_tree,
+            )?
+        } else {
+            Vec::new()
+        };
+        let changed = if restored.is_empty() {
+            true
+        } else if let Some(remaining) = request.materialized_candidate_mismatch(root)? {
+            mutation = remaining.mutation.ok_or(remaining.error)?;
+            true
+        } else {
+            mutation.differing_paths.clear();
+            false
+        };
+        mutation.generated_paths_restored = restored;
+        if changed {
+            fail_for_workspace_mutation(&mut report, &request.label, mutation);
+        } else {
+            report.workspace_mutation = Some(mutation);
+            rebuild_terminal_step(&mut report);
         }
     }
     Ok(LabGateReceipt {
@@ -3563,6 +3590,69 @@ mod tests {
                 !marker.exists(),
                 "a mismatched workspace never runs the gate"
             );
+        });
+    }
+
+    #[test]
+    fn agent_task_gate_restores_generated_paths() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            repository(root);
+            fs::create_dir(root.join("dist")).unwrap();
+            fs::create_dir(root.join("src")).unwrap();
+            fs::write(
+                root.join(".gitattributes"),
+                "dist/x.mjs linguist-generated\n",
+            )
+            .unwrap();
+            fs::write(root.join("dist/x.mjs"), "committed bundle").unwrap();
+            fs::write(root.join("src/a.ts"), "committed source").unwrap();
+            git(root, &["add", "."]);
+            git(root, &["commit", "-m", "bundle and source"]);
+
+            for (script, status, differing) in [
+                (
+                    "printf rebuilt > dist/x.mjs; git add dist/x.mjs",
+                    AgentTaskGateStatus::Succeeded,
+                    vec![],
+                ),
+                (
+                    "printf rebuilt > dist/x.mjs; exit 3",
+                    AgentTaskGateStatus::Failed,
+                    vec![],
+                ),
+                (
+                    "printf rebuilt > dist/x.mjs; printf changed > src/a.ts",
+                    AgentTaskGateStatus::Failed,
+                    vec!["src/a.ts"],
+                ),
+            ] {
+                let mut request = request(root);
+                request.argv[2] = script.into();
+                let receipt = execute_with_context(request, root, &lab_context()).unwrap();
+                assert_eq!(receipt.report.status, status);
+                let mutation = receipt.report.workspace_mutation.unwrap();
+                assert_eq!(mutation.generated_paths_restored, ["dist/x.mjs"]);
+                assert_eq!(mutation.differing_paths, differing);
+                assert_eq!(
+                    fs::read(root.join("dist/x.mjs")).unwrap(),
+                    b"committed bundle"
+                );
+                assert_eq!(
+                    homeboy_core::git::run_git(root, &["show", ":dist/x.mjs"], "read index")
+                        .unwrap(),
+                    "committed bundle"
+                );
+                if status == AgentTaskGateStatus::Failed && differing.is_empty() {
+                    assert_eq!(receipt.report.exit_code, 3);
+                }
+                if !differing.is_empty() {
+                    let evidence = receipt.report.failure_evidence.unwrap();
+                    assert!(evidence.agent_feedback.contains("src/a.ts"));
+                    assert!(!evidence.agent_feedback.contains("dist/x.mjs"));
+                }
+            }
         });
     }
 
