@@ -58,7 +58,8 @@ assertIsolatedDatabaseTarget({
 const discoveryOnly = process.env.HOMEBOY_WORDPRESS_PHPUNIT_DISCOVERY_ONLY === '1';
 const phpunitTimeoutSeconds = configuredWpCodeboxPhpunitTimeoutSeconds(process.env, settings);
 const runtimeCrashGraceSeconds = configuredWpCodeboxRuntimeCrashGraceSeconds(process.env, settings);
-const componentPath = required(process.env.HOMEBOY_COMPONENT_PATH, 'HOMEBOY_COMPONENT_PATH');
+const requestedComponentPath = required(process.env.HOMEBOY_COMPONENT_PATH, 'HOMEBOY_COMPONENT_PATH');
+const { componentPath, root, subpath, pluginSourceDirectory } = resolvePluginSource(requestedComponentPath, settings);
 const scriptDirectory = path.dirname(fileURLToPath(import.meta.url));
 const extensionRoot = path.resolve(scriptDirectory, '../..');
 const harnessSource = path.join(extensionRoot, 'vendor');
@@ -71,10 +72,7 @@ const wpCliBootstrapTarget = '/wp-codebox-wp-cli-bootstrap.php';
 let wpCodeboxCommandCache;
 const NATIVE_MARIADB_CAPABILITY = 'runtime-service:mysql:native:mariadb';
 const RUNTIME_SERVICE_CAPABILITIES_SCHEMA = 'wp-codebox/runtime-service-capabilities/v1';
-const slug = process.env.HOMEBOY_COMPONENT_ID || process.env.COMPONENT_ID || path.basename(componentPath);
-const root = settings.wp_codebox_source_root || componentPath;
-const subpath = settings.wp_codebox_source_subpath || undefined;
-const pluginSourceDirectory = subpath ? path.join(root, subpath) : root;
+const slug = process.env.HOMEBOY_COMPONENT_ID || process.env.COMPONENT_ID || path.basename(requestedComponentPath);
 // Where a declared suite executes. `sandbox` runs it inside WP Codebox;
 // `host` runs it against the component checkout with the project's own
 // PHPUnit, which is what components with WordPress-free unit suites otherwise
@@ -225,10 +223,11 @@ if (!discoveryOnly) {
 // target's own activation hooks observe the topology it declares. The target
 // is activated last and never omitted: an inactive target is excluded from WP
 // Codebox's activation phase and from Composer autoloader preloading, which
-// yields a sandbox that reports zero executed tests.
+// yields a sandbox that reports zero executed tests. A nested target's
+// sourceRoot bounds readonly symlink resolution, not the plugin mount itself.
 const activationPlan = [
   ...dependencies.map(({ source, slug: dependencySlug, composer }) => ({ role: 'validation-dependency', source, slug: dependencySlug, composer })),
-  { role: 'target', source: root, sourceSubpath: subpath, slug },
+  { role: 'target', source: root, sourceSubpath: subpath, sourceRoot: subpath ? root : undefined, slug },
 ];
 if (!discoveryOnly) {
   await requireHarness(harnessSource);
@@ -753,6 +752,50 @@ function parseCommandArgv(value) {
 }
 
 function required(value, name) { if (!value) { throw new Error(`${name} is required`); } return value; }
+function resolvePluginSource(componentPath, configuration) {
+  const configuredRoot = configuration.wp_codebox_source_root;
+  const workTree = configuredRoot ? undefined : gitWorkTreeSource(componentPath);
+  const root = configuredRoot || workTree?.root || componentPath;
+  const subpath = workTree?.subpath || configuration.wp_codebox_source_subpath || undefined;
+  const pluginSourceDirectory = subpath ? path.join(root, subpath) : root;
+  if (configuredRoot || workTree) {
+    assertPluginSourceDirectory(root, 'wp_codebox_source_root');
+    if (subpath) {
+      assertPluginSourceDirectory(pluginSourceDirectory, 'wp_codebox_source_root/wp_codebox_source_subpath');
+    }
+  }
+  return { componentPath: workTree ? pluginSourceDirectory : componentPath, root, subpath, pluginSourceDirectory };
+}
+function gitWorkTreeSource(componentPath) {
+  // Git reports the physical work tree path. Use the same spelling for the
+  // component so suite paths still translate when invoked via a symlink.
+  let resolvedComponent;
+  try {
+    resolvedComponent = realpathSync(componentPath);
+  } catch {
+    return undefined;
+  }
+  const result = spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd: resolvedComponent, encoding: 'utf8' });
+  if (result.status !== 0) {
+    return undefined;
+  }
+  const root = result.stdout.replace(/\r?\n$/, '');
+  const subpath = path.relative(root, resolvedComponent);
+  if (!subpath || subpath === '..' || subpath.startsWith(`..${path.sep}`) || path.isAbsolute(subpath)) {
+    return undefined;
+  }
+  return { root, subpath };
+}
+function assertPluginSourceDirectory(directory, setting) {
+  try {
+    if (statSync(directory).isDirectory()) {
+      return;
+    }
+  } catch {
+    // A host path may be absent on an offloaded runner.
+  }
+  throw new Error(`PHPUNIT_SOURCE_DIRECTORY_INVALID: ${setting} resolves to '${directory}', which is not a directory on this runner.`);
+}
 async function resolveWordPressTopology(configuration, pluginDirectory) {
   const fromEnv = process.env.HOMEBOY_WORDPRESS_MULTISITE;
   if (fromEnv !== undefined && fromEnv !== '') {

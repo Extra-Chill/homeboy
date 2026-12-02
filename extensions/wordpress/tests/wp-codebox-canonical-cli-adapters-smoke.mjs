@@ -9,6 +9,8 @@ import { spawnSync } from 'node:child_process';
 
 const root = await mkdtemp(path.join(os.tmpdir(), 'wp-codebox-canonical-adapter-'));
 const component = path.join(root, 'canonical-plugin@managed-worktree');
+const sourceRoot = path.join(root, 'monorepo');
+const sourceSubpath = 'plugins/canonical-plugin';
 const dependency = path.join(root, 'db-touching-dependency');
 const observed = path.join(root, 'observed.jsonl');
 const cli = path.join(root, 'wp-codebox');
@@ -17,6 +19,7 @@ const testResults = path.join(root, 'results', 'test.json');
 const writeResults = path.join(root, 'write-test-results.sh');
 await mkdir(component, { recursive: true });
 await mkdir(dependency, { recursive: true });
+await mkdir(path.join(sourceRoot, sourceSubpath), { recursive: true });
 await writeFile(writeResults, `homeboy_write_test_results() { printf '{"total":%s,"passed":%s,"failed":%s,"skipped":%s}\n' "$1" "$2" "$3" "$4" > "$HOMEBOY_TEST_RESULTS_FILE"; }
 `);
 await writeFile(cli, `#!/usr/bin/env node
@@ -48,8 +51,8 @@ try {
     HOMEBOY_WP_CODEBOX_BIN: cli,
     OBSERVED: observed,
     HOMEBOY_SETTINGS_JSON: JSON.stringify({
-      wp_codebox_source_root: '/workspace/monorepo',
-      wp_codebox_source_subpath: 'plugins/canonical-plugin',
+      wp_codebox_source_root: sourceRoot,
+      wp_codebox_source_subpath: sourceSubpath,
       validation_dependencies: [component, dependency, dependency],
       wordpress_runtime_workloads: [{ id: 'canonical-workload', run: [] }],
       wordpress_runtime_blueprint: { steps: [] },
@@ -73,7 +76,7 @@ try {
   // A relative extra-plugin source resolves inside the component checkout.
   const harnessMu = { source: path.join(component, 'tests/support/harness-mu'), slug: 'harness-mu', loadAs: 'mu-plugin' };
   assert.deepEqual(options[0].extra_plugins, [
-    { source: '/workspace/monorepo', sourceSubpath: 'plugins/canonical-plugin', slug: 'canonical-plugin', activate: false },
+    { source: sourceRoot, sourceSubpath, slug: 'canonical-plugin', activate: false },
     harnessMu,
   ]);
   assert.deepEqual(options[0].mounts, [
@@ -85,7 +88,7 @@ try {
   // preloading, which produces a sandbox where nothing can execute.
   assert.deepEqual(options[1].extra_plugins, [
     { source: dependency, slug: 'db-touching-dependency', activate: true, composer: 'install' },
-    { source: '/workspace/monorepo', sourceSubpath: 'plugins/canonical-plugin', slug: 'canonical-plugin', activate: true },
+    { source: sourceRoot, sourceSubpath, sourceRoot, slug: 'canonical-plugin', activate: true },
     harnessMu,
   ]);
   // dependencyMounts is the managed PHPUnit bootstrap's load/activation order:
