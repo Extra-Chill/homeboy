@@ -795,7 +795,7 @@ fn cook_dispatch_stages_runner_identity_without_starting_handoff_lease() {
         assert_eq!(error.retryable, Some(true));
         let record = agent_task_lifecycle::reconcile_status("cook-preacceptance-order")
             .expect("controller record remains inspectable after preacceptance failure");
-        assert!(record.lab_handoff.is_none());
+        assert!(record.lab_handoff().is_none());
         assert_eq!(record.metadata["runner_id"], "missing-homeboy-lab");
         assert_eq!(
             record.metadata["runner_execution_record"]["status"],
@@ -2270,7 +2270,7 @@ fn detached_retry_materializes_failed_plan_and_persists_bounded_preacceptance_fa
         assert_eq!(replacement.metadata["kind"], "lab_offload_controller_proxy");
         assert_eq!(replacement.metadata["runner_id"], "homeboy-lab");
         assert!(
-            replacement.lab_handoff.is_none(),
+            replacement.lab_handoff().is_none(),
             "staging must not claim a handoff the submission has not made"
         );
 

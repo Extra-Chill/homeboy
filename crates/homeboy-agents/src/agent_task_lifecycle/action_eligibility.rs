@@ -590,12 +590,16 @@ mod tests {
             }
             record.metadata["execution_scheduling"] = json!({"current_intent_id": "step"});
             if let Some(step) = step {
-                record.execution_custody_mut().step = Some(step);
+                record
+                    .execution_custody_mut(&crate::agent_task_lifecycle::SealedWrite::for_test())
+                    .step = Some(step);
             }
             if jobs.is_some() {
                 let supervisor =
                     ExecutionSupervisor::supervising(job_id.to_string(), &record.run_id);
-                record.execution_custody_mut().supervisor = Some(supervisor);
+                record
+                    .execution_custody_mut(&crate::agent_task_lifecycle::SealedWrite::for_test())
+                    .supervisor = Some(supervisor);
             }
             let legacy = record.execution_custody().is_none();
             if legacy {

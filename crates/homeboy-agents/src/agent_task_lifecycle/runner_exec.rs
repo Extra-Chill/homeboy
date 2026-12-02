@@ -67,8 +67,7 @@ pub(crate) fn accepted_lab_runner_job_identity_from_record(
     record: &AgentTaskRunRecord,
 ) -> Option<homeboy_core::lab_contract::RunnerJobIdentity> {
     let handoff = record
-        .lab_handoff
-        .as_ref()
+        .lab_handoff()
         .filter(|_| CookRunState::accepted_lab_handoff(record))?;
     let identity = homeboy_core::lab_contract::RunnerJobIdentity::new(
         &record.run_id,
@@ -1266,11 +1265,11 @@ pub fn record_lab_offload_submission_intent_in_store(
     let _lock = LabHandoffLock::lock_in_store(lifecycle_store, &run_id)?;
     let mut record = lifecycle_store.read_record(&run_id)?;
     let submission_key = format!("agent-task:v1:{runner_id}:{run_id}");
-    let handoff_before = record.lab_handoff.clone();
-    if let Some(handoff) = record.lab_handoff.as_mut() {
+    let keyed_handoff = record.lab_handoff().cloned().map(|mut handoff| {
         handoff.submission_key = Some(submission_key.clone());
         handoff.payload_fingerprint = None;
-    }
+        handoff
+    });
     let metadata = record.ensure_metadata_object();
     metadata.insert(
         "runner_submission_intent".to_string(),
@@ -1291,10 +1290,17 @@ pub fn record_lab_offload_submission_intent_in_store(
         "phase_activity".to_string(),
         json!("durable runner submission intent recorded; waiting for runner capacity"),
     );
-    if record.lab_handoff == handoff_before {
+    if record.lab_handoff() == keyed_handoff.as_ref() {
         lifecycle_store.commit_record(&mut record)?;
     } else {
-        lifecycle_store.advance_record(&mut record, AgentTaskAdvance::PendLabHandoff)?;
+        lifecycle_store.advance_record(
+            &mut record,
+            AgentTaskAdvance::PendLabHandoff,
+            |record, write| {
+                record.set_lab_handoff(write, keyed_handoff);
+                Ok(())
+            },
+        )?;
     }
     Ok(record)
 }

@@ -952,7 +952,7 @@ pub(super) fn consume_execution_terminal_in_store(
                             || error["details"]["step_outcome"] == "exit_status_unknown"
                     }))));
     let mut interrupted_attempt = None;
-    let committed = store.transition_when(subject, |stored, _| {
+    let committed = store.transition_when(subject, |stored, write| {
         if stored.metadata["execution_scheduling"]["current_intent_id"].as_str()
             != Some(&delivery.key)
             || (stored.state().is_terminal()
@@ -1137,7 +1137,7 @@ pub(super) fn consume_execution_terminal_in_store(
         };
         let mut prepared = stored.clone();
         prepared.updated_at = Some(chrono::Utc::now().to_rfc3339());
-        crate::agent_task_lifecycle::reset_for_requeue(&mut prepared);
+        crate::agent_task_lifecycle::reset_for_requeue(&mut prepared, write);
         prepared.metadata[PENDING_EXECUTION_INTENT] = work;
         prepared.metadata["execution_scheduling"]["current_intent_id"] = json!(next.intent_id);
         prepared.metadata["execution_scheduling"]["epoch"] = json!(next.epoch);

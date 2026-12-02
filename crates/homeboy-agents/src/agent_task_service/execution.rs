@@ -3830,7 +3830,10 @@ mod tests {
                     store.roots().data(),
                 );
                 agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-                    record.release_run_owner(crate::agent_task_lifecycle::RunOwnerRole::Runner);
+                    record.release_run_owner(
+                        &crate::agent_task_lifecycle::SealedWrite::for_test(),
+                        crate::agent_task_lifecycle::RunOwnerRole::Runner,
+                    );
                     record.metadata["cook_id"] = json!(cook_id);
                     record.metadata["cook_attempt"] = json!(1);
                     // The runner job this Lab attempt named is gone from the

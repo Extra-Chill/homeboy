@@ -948,39 +948,43 @@ fn cook_continue_reports_runner_capacity_without_offering_a_duplicate_dispatch()
                     "runner_job_status": "queued",
                     "runner_queue": { "state": "waiting_for_capacity" },
                 });
-                use homeboy_lab_contract::*;
-                record.adopt_execution_placement(
-                    ExecutionPlacementDecision::new(
-                        "fixture-policy",
-                        "v1",
-                        ExecutionPlacementIdentity {
-                            repository: "fixture".to_string(),
-                            workspace: "fixture".to_string(),
-                            task: "task".to_string(),
-                            candidate: None,
-                            base: None,
-                        },
-                        Placement::Auto,
-                        ExecutionPlacementRequirement::Either,
-                        EffectiveExecutionPlacement::Lab,
-                        Some(ExecutionPlacementRunnerSelection {
-                            runner_id: "fixture-lab".to_string(),
-                            source: RunnerSelectionSource::Policy,
-                        }),
-                        ExecutionPlacementFallback {
-                            local_allowed: false,
-                            reason: None,
-                        },
-                        ExecutionPlacementOverrideAuthorization {
-                            authorized: false,
-                            authority: None,
-                        },
-                    ),
-                    homeboy::agents::agent_task_lifecycle::ExecutionPlacementSource::Route,
-                );
             },
         )
         .expect("record accepted queue ownership");
+        use homeboy_lab_contract::*;
+        homeboy::agents::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
+            .expect("lifecycle store")
+            .adopt_execution_placement(
+                "cook-queue-attempt-1",
+                &ExecutionPlacementDecision::new(
+                    "fixture-policy",
+                    "v1",
+                    ExecutionPlacementIdentity {
+                        repository: "fixture".to_string(),
+                        workspace: "fixture".to_string(),
+                        task: "task".to_string(),
+                        candidate: None,
+                        base: None,
+                    },
+                    Placement::Auto,
+                    ExecutionPlacementRequirement::Either,
+                    EffectiveExecutionPlacement::Lab,
+                    Some(ExecutionPlacementRunnerSelection {
+                        runner_id: "fixture-lab".to_string(),
+                        source: RunnerSelectionSource::Policy,
+                    }),
+                    ExecutionPlacementFallback {
+                        local_allowed: false,
+                        reason: None,
+                    },
+                    ExecutionPlacementOverrideAuthorization {
+                        authorized: false,
+                        authority: None,
+                    },
+                ),
+                homeboy::agents::agent_task_lifecycle::ExecutionPlacementSource::Route,
+            )
+            .expect("record queued placement");
         let record = homeboy::agents::agent_task_lifecycle::status("cook-queue-attempt-1")
             .expect("read queued attempt");
 

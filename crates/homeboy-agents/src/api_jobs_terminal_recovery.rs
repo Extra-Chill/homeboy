@@ -158,17 +158,20 @@ mod tests {
                 );
                 record.lifecycle =
                     RunLifecycleRecord::with_execution_state(RunExecutionState::Running);
-                record.lab_handoff = Some(AgentTaskLabHandoff {
-                    state: AgentTaskLabHandoffState::Accepted,
-                    runner_id: "homeboy-lab".to_string(),
-                    submission_key: None,
-                    payload_fingerprint: None,
-                    runner_job_id: Some("runner-job".to_string()),
-                    submitted_at: None,
-                    acceptance_deadline_at: None,
-                    accepted_at: Some("2026-09-12T00:00:01Z".to_string()),
-                    expired_at: None,
-                });
+                record.set_lab_handoff(
+                    &crate::agent_task_lifecycle::SealedWrite::for_test(),
+                    Some(AgentTaskLabHandoff {
+                        state: AgentTaskLabHandoffState::Accepted,
+                        runner_id: "homeboy-lab".to_string(),
+                        submission_key: None,
+                        payload_fingerprint: None,
+                        runner_job_id: Some("runner-job".to_string()),
+                        submitted_at: None,
+                        acceptance_deadline_at: None,
+                        accepted_at: Some("2026-09-12T00:00:01Z".to_string()),
+                        expired_at: None,
+                    }),
+                );
                 record.metadata = json!({});
                 record.set_state_for_test(RunExecutionState::Running);
                 record

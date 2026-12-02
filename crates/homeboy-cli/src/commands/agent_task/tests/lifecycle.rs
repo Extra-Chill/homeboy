@@ -1005,7 +1005,7 @@ fn lab_preacceptance_io_is_structured_in_diagnose_and_durable_evidence() {
         let aggregate = test_lifecycle_store()
             .read_aggregate(run_id)
             .expect("durable aggregate");
-        assert!(record.lab_handoff.is_none());
+        assert!(record.lab_handoff().is_none());
         assert!(record.runner_job_id().is_none());
         assert_eq!(record.runner_id(), Some("homeboy-lab"));
         assert!(record.provider_handles.is_empty());
@@ -3477,25 +3477,24 @@ fn persist_candidateless_cook(cook_id: &str, run_id: &str, runtime_generation: O
         },
     )
     .expect("persist terminal legacy candidate");
+    let identity = homeboy_lab_contract::ExecutionPlacementIdentity {
+        repository: "fixture".to_string(),
+        workspace: "fixture".to_string(),
+        task: "provider".to_string(),
+        candidate: None,
+        base: None,
+    };
     test_lifecycle_store()
-        .mutate_record(run_id, |record| {
-            let identity = homeboy_lab_contract::ExecutionPlacementIdentity {
-                repository: "fixture".to_string(),
-                workspace: "fixture".to_string(),
-                task: "provider".to_string(),
-                candidate: None,
-                base: None,
-            };
-            record.adopt_execution_placement(
-                homeboy_lab_contract::ExecutionPlacementDecision::controller_local(
-                    "fixture",
-                    "v1",
-                    identity,
-                    homeboy_lab_contract::Placement::Local,
-                ),
-                homeboy::agents::agent_task_lifecycle::ExecutionPlacementSource::Route,
-            )
-        })
+        .adopt_execution_placement(
+            run_id,
+            &homeboy_lab_contract::ExecutionPlacementDecision::controller_local(
+                "fixture",
+                "v1",
+                identity,
+                homeboy_lab_contract::Placement::Local,
+            ),
+            homeboy::agents::agent_task_lifecycle::ExecutionPlacementSource::Route,
+        )
         .expect("persist local continuation placement");
     if let Some(runtime_generation) = runtime_generation {
         let recipe_path = homeboy::core::paths::homeboy_data()

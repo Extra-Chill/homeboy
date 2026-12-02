@@ -7629,13 +7629,16 @@ mod tests {
             },
         }))
         .unwrap();
-        snapshot.record.lab_handoff = Some(
-            crate::agent_task_lifecycle::AgentTaskLabHandoff::pending(
-                "homeboy-lab",
-                "2026-01-01T00:00:00Z".to_string(),
-                "2026-01-01T00:02:00Z".to_string(),
-            )
-            .accepted("job-1", "2026-01-01T00:01:00Z".to_string()),
+        snapshot.record.set_lab_handoff(
+            &crate::agent_task_lifecycle::SealedWrite::for_test(),
+            Some(
+                crate::agent_task_lifecycle::AgentTaskLabHandoff::pending(
+                    "homeboy-lab",
+                    "2026-01-01T00:00:00Z".to_string(),
+                    "2026-01-01T00:02:00Z".to_string(),
+                )
+                .accepted("job-1", "2026-01-01T00:01:00Z".to_string()),
+            ),
         );
         snapshot.record.metadata["runner_job_events"] = json!([
             {"kind": "stdout", "message": "{}"},
