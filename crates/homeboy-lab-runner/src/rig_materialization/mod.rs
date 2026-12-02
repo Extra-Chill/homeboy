@@ -1617,7 +1617,6 @@ fn push_unique<T: PartialEq>(items: &mut Vec<T>, item: T) {
 #[cfg(test)]
 mod tests {
 
-    use std::process::Command;
     use std::sync::Arc;
 
     use super::*;
@@ -1662,10 +1661,9 @@ mod tests {
     }
 
     fn initialize_git_checkout(checkout_root: &Path) {
-        let status = Command::new("git")
-            .args(["init", "--quiet"])
-            .current_dir(checkout_root)
-            .status()
+        let status = homeboy_test_support::git::GitFixture::new(checkout_root.as_ref())
+            .try_execute(&["init", "--quiet"])
+            .map(|output| output.status)
             .expect("run git init");
         assert!(status.success(), "initialize git checkout");
     }

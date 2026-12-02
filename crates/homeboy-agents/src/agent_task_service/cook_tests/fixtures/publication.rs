@@ -11,11 +11,7 @@ pub(super) fn normal_cook_promotion_fixture(cancel_gate: bool) {
         let repository = tempfile::tempdir().expect("repository");
         let path = repository.path();
         let git = |args: &[&str]| {
-            let output = Command::new("git")
-                .args(args)
-                .current_dir(path)
-                .output()
-                .unwrap();
+            let output = homeboy_test_support::git::GitFixture::new(path).execute(args);
             assert!(output.status.success(), "git {:?}: {:?}", args, output);
         };
         git(&["init", "-b", "main"]);
@@ -27,7 +23,7 @@ pub(super) fn normal_cook_promotion_fixture(cancel_gate: bool) {
         std::fs::write(path.join("tracked.txt"), "base\n").unwrap();
         git(&["add", "."]);
         git(&["commit", "-m", "base"]);
-        let admitted_head = git_output(path, &["rev-parse", "HEAD"]).unwrap();
+        let admitted_head = homeboy_test_support::git::output(path, &["rev-parse", "HEAD"]);
         let policy = path
             .join(".git")
             .join(homeboy_core::repository_integrity::OPERATOR_POLICY_FILE);
@@ -53,11 +49,8 @@ pub(super) fn normal_cook_promotion_fixture(cancel_gate: bool) {
 
         std::fs::write(path.join("tracked.txt"), "candidate\n").unwrap();
         let patch = path.join("candidate.patch");
-        let output = Command::new("git")
-            .args(["diff", "--binary"])
-            .current_dir(path)
-            .output()
-            .unwrap();
+        let output =
+            homeboy_test_support::git::GitFixture::new(path).execute(&["diff", "--binary"]);
         assert!(output.status.success());
         let patch_contents = String::from_utf8(output.stdout).unwrap();
         std::fs::write(&patch, &patch_contents).unwrap();
@@ -65,8 +58,8 @@ pub(super) fn normal_cook_promotion_fixture(cancel_gate: bool) {
         git(&["commit", "-m", "harvested candidate"]);
         let candidate = crate::agent_task::AgentTaskCandidate {
             base_sha: admitted_head.clone(),
-            candidate_sha: git_output(path, &["rev-parse", "HEAD"]).unwrap(),
-            tree_sha: git_output(path, &["rev-parse", "HEAD^{tree}"]).unwrap(),
+            candidate_sha: homeboy_test_support::git::output(path, &["rev-parse", "HEAD"]),
+            tree_sha: homeboy_test_support::git::output(path, &["rev-parse", "HEAD^{tree}"]),
         };
         git(&["reset", "--hard", &admitted_head]);
         std::fs::remove_file(&patch).unwrap();
@@ -284,11 +277,7 @@ pub(super) fn exercise_real_git_base_advance(conflicting: bool, rewritten: bool)
         let destination = temp.path().join("destination");
         let advance = temp.path().join("advance");
         let git = |path: &std::path::Path, args: &[&str]| {
-            let output = Command::new("git")
-                .args(args)
-                .current_dir(path)
-                .output()
-                .expect("run git");
+            let output = homeboy_test_support::git::GitFixture::new(path).execute(args);
             assert!(
                 output.status.success(),
                 "git {:?} failed: {}",
@@ -326,20 +315,17 @@ pub(super) fn exercise_real_git_base_advance(conflicting: bool, rewritten: bool)
         git(&destination, &["config", "user.email", "test@example.com"]);
         std::fs::write(destination.join("src/lib.rs"), "new\n").unwrap();
         let patch = temp.path().join("candidate.patch");
-        let patch_output = Command::new("git")
-            .args(["diff", "--binary"])
-            .current_dir(&destination)
-            .output()
-            .unwrap();
+        let patch_output =
+            homeboy_test_support::git::GitFixture::new(&destination).execute(&["diff", "--binary"]);
         assert!(patch_output.status.success());
         std::fs::write(&patch, patch_output.stdout).unwrap();
         let candidate =
             crate::agent_task_promotion::candidate_fingerprint(destination.to_str().unwrap())
                 .unwrap();
-        let verified_base = git_output(&destination, &["rev-parse", "HEAD"]).unwrap();
+        let verified_base = homeboy_test_support::git::output(&destination, &["rev-parse", "HEAD"]);
         git(&destination, &["add", "."]);
-        let candidate_tree = git_output(&destination, &["write-tree"]).unwrap();
-        let candidate_sha = git_output(
+        let candidate_tree = homeboy_test_support::git::output(&destination, &["write-tree"]);
+        let candidate_sha = homeboy_test_support::git::output(
             &destination,
             &[
                 "commit-tree",
@@ -349,8 +335,7 @@ pub(super) fn exercise_real_git_base_advance(conflicting: bool, rewritten: bool)
                 "-m",
                 "candidate",
             ],
-        )
-        .unwrap();
+        );
 
         std::fs::create_dir(&advance).unwrap();
         git(
@@ -551,7 +536,7 @@ pub(super) fn exercise_real_git_base_advance(conflicting: bool, rewritten: bool)
             delivery_of(run_id).blocker
         );
         assert_eq!(
-            git_output(&destination, &["rev-parse", "HEAD"]).unwrap(),
+            homeboy_test_support::git::output(&destination, &["rev-parse", "HEAD"]),
             verified_base,
             "{case}: the destination is not rebased"
         );
@@ -791,11 +776,7 @@ pub(super) fn adopt_green_candidate_missing_review_form_with_scope(
     let target = temp.join("target");
     std::fs::create_dir(&source).expect("create source repository");
     let git = |cwd: &std::path::Path, args: &[&str]| {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(cwd)
-            .output()
-            .expect("run git");
+        let output = homeboy_test_support::git::GitFixture::new(cwd).execute(args);
         assert!(
             output.status.success(),
             "git {:?} failed: {}",
@@ -803,22 +784,13 @@ pub(super) fn adopt_green_candidate_missing_review_form_with_scope(
             String::from_utf8_lossy(&output.stderr)
         );
     };
-    let git_output = |cwd: &std::path::Path, args: &[&str]| {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(cwd)
-            .output()
-            .expect("read git output");
-        assert!(output.status.success());
-        String::from_utf8(output.stdout).unwrap().trim().to_string()
-    };
     git(&source, &["init", "-b", "main"]);
     git(&source, &["config", "user.email", "agent@example.test"]);
     git(&source, &["config", "user.name", "Agent"]);
     std::fs::write(source.join("lib.rs"), "base\n").unwrap();
     git(&source, &["add", "lib.rs"]);
     git(&source, &["commit", "-m", "base"]);
-    let base = git_output(&source, &["rev-parse", "HEAD"]);
+    let base = homeboy_test_support::git::output(&source, &["rev-parse", "HEAD"]);
     git(
         &source,
         &["remote", "add", "origin", source.to_str().unwrap()],
@@ -837,7 +809,7 @@ pub(super) fn adopt_green_candidate_missing_review_form_with_scope(
     );
     std::fs::write(target.join("lib.rs"), "candidate\n").unwrap();
     git(&target, &["commit", "-am", "candidate"]);
-    let candidate = git_output(&target, &["rev-parse", "HEAD"]);
+    let candidate = homeboy_test_support::git::output(&target, &["rev-parse", "HEAD"]);
     let provider = temp.join("promotion-provider.sh");
     homeboy_test_support::write_executable(&provider, format!(
             "#!/bin/sh\ncat >/dev/null\ngit -C {target} reset --hard --quiet {candidate}\nprintf '{{\"schema\":\"homeboy/agent-task-promotion-apply-response/v1\",\"workspace_path\":\"{target}\",\"command_evidence\":[]}}'\n",
@@ -908,7 +880,7 @@ pub(super) fn adopt_green_candidate_missing_review_form_with_scope(
     let candidate_checkout = serde_json::json!({
         "schema": "homeboy/agent-task-gate-candidate-checkout/v2",
         "commit": candidate,
-        "tree": git_output(&target, &["rev-parse", "HEAD^{tree}"]),
+        "tree": homeboy_test_support::git::output(&target, &["rev-parse", "HEAD^{tree}"]),
     });
     gate_proof["deterministic_gates"][0]["command"] =
         serde_json::json!(["sh", "-c", "test \"$(cat lib.rs)\" = candidate"]);
@@ -918,7 +890,7 @@ pub(super) fn adopt_green_candidate_missing_review_form_with_scope(
     gate_proof["candidate"] = serde_json::json!({
         "base_sha": base,
         "candidate_sha": candidate,
-        "tree_sha": git_output(&target, &["rev-parse", "HEAD^{tree}"]),
+        "tree_sha": homeboy_test_support::git::output(&target, &["rev-parse", "HEAD^{tree}"]),
     });
     let mut backend = CaptureBackend {
         hydrate_gate_proof_run_id: Some(run_id.clone()),
@@ -992,11 +964,11 @@ pub(super) fn record_tracked_promotion_continuation_in_stores(
     checkpoint["deterministic_gates"][0]["status"] = serde_json::json!("failed");
     checkpoint["deterministic_gates"][0]["exit_code"] = serde_json::json!(1);
     checkpoint["gate_results"][0]["status"] = serde_json::json!("failed");
-    let patch = Command::new("git")
-        .args(["diff", "--binary", "--full-index"])
-        .current_dir(target)
-        .output()
-        .expect("capture promoted patch");
+    let patch = homeboy_test_support::git::GitFixture::new(target).execute(&[
+        "diff",
+        "--binary",
+        "--full-index",
+    ]);
     assert!(patch.status.success());
     let patch = String::from_utf8(patch.stdout).expect("patch is UTF-8");
     let patch_path = target
@@ -1014,12 +986,8 @@ pub(super) fn record_tracked_promotion_continuation_in_stores(
     let index = tempfile::NamedTempFile::new().unwrap();
     let index_path = index.path().display().to_string();
     let run_git = |args: &[&str]| {
-        let output = Command::new("git")
-            .args(args)
-            .env("GIT_INDEX_FILE", &index_path)
-            .current_dir(target)
-            .output()
-            .unwrap();
+        let output = homeboy_test_support::git::GitFixture::new(target)
+            .execute_with_env(args, &[("GIT_INDEX_FILE", &index_path)]);
         assert!(
             output.status.success(),
             "{}",

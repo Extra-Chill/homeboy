@@ -18,7 +18,6 @@ use super::{
     RunnerWorkspaceSyncMode, RunnerWorkspaceSyncOptions, RunnerWorkspaceSyncOutput,
 };
 use crate::rig_materialization::LabStackComponentMaterialization;
-use crate::workspace::git_output;
 use provider_agent_dir_staging::{plan_provider_agent_dir_staging, ProviderAgentDirStagingReceipt};
 
 pub(super) const LAB_EXTRA_WORKSPACES_JSON_ENV: &str = "HOMEBOY_LAB_EXTRA_WORKSPACES_JSON";
@@ -270,7 +269,8 @@ fn is_provider_agent_dir(extra: &ExtraLabWorkspace, local_path: &Path) -> bool {
 
 fn extra_workspace_sync_mode(path: &Path) -> RunnerWorkspaceSyncMode {
     if matches!(
-        git_output(path, &["rev-parse", "--is-inside-work-tree"]).as_deref(),
+        homeboy_core::git::run_git_trimmed(path, &["rev-parse", "--is-inside-work-tree"])
+            .as_deref(),
         Ok("true")
     ) {
         RunnerWorkspaceSyncMode::SnapshotGit
@@ -869,11 +869,13 @@ pub(crate) fn agent_task_plan_workspace_base_pins(
             .ok_or_else(|| unavailable("gate-feedback candidate has no valid commit".into()))?;
         let control = crate::workspace::WorkspaceControl::default();
         control
-            .git(
+            .read_git_evidence(
                 &root,
                 &["rev-parse", "--verify", &format!("{sha}^{{commit}}")],
             )
-            .and_then(|_| control.git(&root, &["rev-list", "--objects", "--missing=error", sha]))
+            .and_then(|_| {
+                control.read_git_evidence(&root, &["rev-list", "--objects", "--missing=error", sha])
+            })
             .map_err(|error| {
                 unavailable(format!(
                     "cannot ship gate-feedback candidate {sha}: {error}"
@@ -883,7 +885,7 @@ pub(crate) fn agent_task_plan_workspace_base_pins(
         // immutable candidate a transport ref in the same source bundle.
         let reference = format!("refs/homeboy/source-pins/{sha}");
         control
-            .git(&root, &["update-ref", &reference, sha])
+            .read_git_evidence(&root, &["update-ref", &reference, sha])
             .map_err(|error| unavailable(format!("cannot pin gate-feedback candidate: {error}")))?;
         pins.push((root, reference));
     }
@@ -1208,21 +1210,17 @@ fn runtime_refresh_source_arg(args: &[String]) -> Option<String> {
 }
 
 fn runtime_refresh_source_provenance(path: &Path) -> serde_json::Value {
-    let git_branch = super::workspace::git_output(path, &["branch", "--show-current"])
+    let git_branch = homeboy_core::git::run_git_trimmed(path, &["branch", "--show-current"])
         .ok()
         .filter(|value| !value.is_empty())
         .or_else(|| {
-            super::workspace::git_output(path, &["rev-parse", "--abbrev-ref", "HEAD"]).ok()
+            homeboy_core::git::run_git_trimmed(path, &["rev-parse", "--abbrev-ref", "HEAD"]).ok()
         });
-    let git_sha = super::workspace::git_output(path, &["rev-parse", "HEAD"])
-        .ok()
-        .filter(|value| !value.is_empty());
-    let git_remote = super::workspace::git_output(path, &["config", "--get", "remote.origin.url"])
-        .ok()
-        .filter(|value| !value.is_empty());
-    let dirty = super::workspace::git_output(path, &["status", "--porcelain=v1"])
-        .ok()
-        .map(|status| !status.is_empty());
+    let git_sha = homeboy_core::git::head_sha(path).filter(|value| !value.is_empty());
+    let git_remote =
+        homeboy_core::git::output_allow_empty(path, &["config", "--get", "remote.origin.url"])
+            .filter(|value| !value.is_empty());
+    let dirty = homeboy_core::git::status_porcelain(path).map(|status| !status.is_empty());
 
     serde_json::json!({
         "schema": "homeboy/runtime-refresh-source/v1",

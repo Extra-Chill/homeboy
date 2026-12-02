@@ -16,15 +16,12 @@ fn release_pr_output(component: &Component, args: &[&str]) -> Result<std::proces
         .and_then(parse_github_url)
         .or_else(|| detect_remote_url(cwd).as_deref().and_then(parse_github_url))
     {
-        let client = GhClient::for_repo_with_config(&repo, &component.github);
-        let repo_arg = format!("{}/{}/{}", repo.host, repo.owner, repo.repo);
-        let mut args = args.to_vec();
-        args.extend(["--repo", &repo_arg]);
-        return client.output_in(cwd, &args);
+        return GhClient::for_repo_with_config(&repo, &component.github)
+            .output_in_checkout(args, cwd);
     }
     // When no remote can be resolved, let gh discover its repository from the checkout.
     GhClient::for_host(std::env::var("GH_HOST").unwrap_or_else(|_| "github.com".into()))
-        .output_in(cwd, args)
+        .output_in_checkout(args, cwd)
 }
 
 /// Open the review boundary for a protected-default-branch release. GitHub owns
@@ -190,7 +187,7 @@ mod tests {
         let bin = tempfile::tempdir().unwrap();
         homeboy_test_support::write_executable(
             &bin.path().join("gh"),
-            "#!/bin/sh\nprintf '%s\\n' \"$GH_HOST\" \"$HTTPS_PROXY\" \"$PWD\" \"$@\"\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$GH_HOST\" \"$GH_REPO\" \"$HTTPS_PROXY\" \"$PWD\" \"$@\"\n",
             0o755,
         )
         .unwrap();
@@ -216,12 +213,11 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 "github.enterprise.test",
+                "github.enterprise.test/acme/widgets",
                 proxy,
                 checkout.path().to_str().unwrap(),
                 "pr",
                 "list",
-                "--repo",
-                "github.enterprise.test/acme/widgets",
             ]
         );
     }

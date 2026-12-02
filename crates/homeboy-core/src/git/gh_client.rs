@@ -86,6 +86,20 @@ impl GhClient {
         }
     }
 
+    /// Select the host encoded in an issue, PR, or repository URL.
+    pub fn for_url(url: &str) -> Result<Self> {
+        super::release_download::parse_github_url(url)
+            .map(|repo| Self::for_repo(&repo))
+            .ok_or_else(|| {
+                Error::validation_invalid_argument("url", "expected a GitHub URL", None, None)
+            })
+    }
+
+    /// Use the ambient host when the caller has no repository context.
+    pub fn ambient() -> Self {
+        Self::for_host(std::env::var("GH_HOST").unwrap_or_else(|_| "github.com".into()))
+    }
+
     pub fn from_repo_arg(repo: &str) -> Result<Self> {
         let repo = repo.trim();
         let parts: Vec<&str> = repo.split('/').collect();
@@ -190,15 +204,36 @@ impl GhClient {
         Ok(stdout)
     }
 
+    /// Select the configured host for a checkout-relative GitHub invocation.
+    pub fn for_checkout(path: &std::path::Path) -> Self {
+        super::remote_origin_url(path)
+            .as_deref()
+            .and_then(super::remote_host)
+            .map(Self::for_host)
+            .unwrap_or_else(Self::for_default_host)
+    }
+
+    pub fn for_default_host() -> Self {
+        Self::for_host(
+            std::env::var("GH_HOST")
+                .ok()
+                .filter(|host| !host.trim().is_empty())
+                .unwrap_or_else(|| "github.com".into()),
+        )
+    }
+
     pub fn output(&self, args: &[&str]) -> Result<Output> {
         retry_transient_github_failures(|| gh_output(self.command(args)))
     }
 
-    /// Capture one invocation in a checkout without retrying a failed command.
-    pub fn output_in(&self, cwd: &std::path::Path, args: &[&str]) -> Result<Output> {
+    /// Run from a checkout and pin its repository rather than inferring a fork parent.
+    pub fn output_in_checkout(&self, args: &[&str], cwd: &std::path::Path) -> Result<Output> {
         let mut command = self.command(args);
         command.current_dir(cwd);
-        gh_output(command)
+        if let Some(repo) = &self.repo {
+            command.env("GH_REPO", format!("{}/{repo}", self.host));
+        }
+        retry_transient_github_failures(|| gh_output_ref(&mut command))
     }
 
     pub fn api_json<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
@@ -234,6 +269,16 @@ impl GhClient {
     }
 
     pub fn output_until(&self, args: &[&str], deadline: Instant) -> Result<Output> {
+        self.output_noninteractive_until(args, deadline, API_CAPTURE_LIMIT_BYTES)
+    }
+
+    /// Capture a noninteractive invocation within a deadline and per-stream output budget.
+    pub fn output_noninteractive_until(
+        &self,
+        args: &[&str],
+        deadline: Instant,
+        capture_limit: usize,
+    ) -> Result<Output> {
         if Instant::now() >= deadline {
             return Err(Error::internal_io(
                 "GitHub API deadline exhausted before invocation",
@@ -241,7 +286,11 @@ impl GhClient {
             ));
         }
         let mut command = self.command(args);
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        command
+            .env("GH_PROMPT_DISABLED", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         let mut owner = ExecutionOwner::spawn(&mut command).map_err(|e| {
             Error::internal_io(format!("Failed to invoke gh: {e}"), Some("gh".into()))
         })?;
@@ -249,11 +298,11 @@ impl GhClient {
         let stderr = owner.take_stderr().expect("piped stderr");
         let (stdout_tx, stdout_rx) = mpsc::channel();
         let stdout_reader = std::thread::spawn(move || {
-            let _ = stdout_tx.send(read_bounded(stdout, API_CAPTURE_LIMIT_BYTES));
+            let _ = stdout_tx.send(read_bounded(stdout, capture_limit));
         });
         let (stderr_tx, stderr_rx) = mpsc::channel();
         let stderr_reader = std::thread::spawn(move || {
-            let _ = stderr_tx.send(read_bounded(stderr, API_CAPTURE_LIMIT_BYTES));
+            let _ = stderr_tx.send(read_bounded(stderr, capture_limit));
         });
         let status = loop {
             match owner.try_wait() {
@@ -318,7 +367,7 @@ impl GhClient {
             return Err(Error::internal_io(
                 format!(
                     "GitHub API stdout exceeded the {} byte capture limit",
-                    API_CAPTURE_LIMIT_BYTES
+                    capture_limit
                 ),
                 Some("gh api".into()),
             ));
@@ -327,7 +376,7 @@ impl GhClient {
             return Err(Error::internal_io(
                 format!(
                     "GitHub API stderr exceeded the {} byte capture limit",
-                    API_CAPTURE_LIMIT_BYTES
+                    capture_limit
                 ),
                 Some("gh api".into()),
             ));
@@ -363,6 +412,10 @@ impl GhClient {
 }
 
 fn gh_output(mut command: Command) -> Result<Output> {
+    gh_output_ref(&mut command)
+}
+
+fn gh_output_ref(command: &mut Command) -> Result<Output> {
     command
         .output()
         .map_err(|e| Error::internal_io(format!("Failed to invoke gh: {e}"), Some("gh".into())))
@@ -577,6 +630,31 @@ mod tests {
 
         assert_eq!(client.host(), "github.example.com");
         assert_eq!(client.repo(), Some("acme/widgets"));
+    }
+
+    #[test]
+    fn for_checkout_targets_origin_host() {
+        let checkout = tempfile::tempdir().unwrap();
+        homeboy_test_support::git::init(checkout.path());
+        homeboy_test_support::git::run(
+            checkout.path(),
+            &[
+                "remote",
+                "add",
+                "origin",
+                "git@github.example.test:acme/widgets.git",
+            ],
+        );
+
+        let client = GhClient::for_checkout(checkout.path());
+        assert_eq!(client.host(), "github.example.test");
+        assert_eq!(
+            client
+                .command(&["pr", "view"])
+                .get_envs()
+                .find(|(key, _)| *key == "GH_HOST"),
+            Some(("GH_HOST".as_ref(), Some("github.example.test".as_ref())))
+        );
     }
 
     #[test]

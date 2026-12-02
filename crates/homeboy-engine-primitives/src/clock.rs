@@ -14,7 +14,12 @@ pub fn now_secs() -> u64 {
 
 /// Current Unix time in milliseconds, or zero on a clock error.
 pub fn now_ms() -> u64 {
-    elapsed(SystemTime::now()).as_millis().min(u64::MAX as u128) as u64
+    unix_ms(SystemTime::now())
+}
+
+/// Convert an injected clock reading to Unix milliseconds.
+pub fn unix_ms(time: SystemTime) -> u64 {
+    elapsed(time).as_millis().min(u64::MAX as u128) as u64
 }
 
 /// Current UTC time in RFC 3339 format, or the Unix epoch on a clock error.

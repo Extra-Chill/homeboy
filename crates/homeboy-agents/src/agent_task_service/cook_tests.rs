@@ -79,7 +79,6 @@ use super::super::cook_adoption::{
     adopt_cook_candidate, candidate_adoption_source_in_store, resolve_adoption_target,
     resolve_adoption_target_with_attempt_in_stores, AgentTaskCandidateAdoptionOptions,
 };
-use super::super::cook_baseline::git_output;
 use super::super::cook_pre_execution::recover_recipe_attempt_with_stores;
 use super::super::cook_promotion::{
     canonical_cook_recovery_run_id, cook_finalization_options,
@@ -845,12 +844,12 @@ fn committed_fixture_candidate(
         vec!["config", "user.name", "Test"],
         vec!["config", "user.email", "test@example.test"],
     ] {
-        git_output(root, &args).unwrap();
+        homeboy_test_support::git::output(root, &args);
     }
     std::fs::write(root.join("candidate.txt"), "old\n").unwrap();
-    git_output(root, &["add", "."]).unwrap();
-    git_output(root, &["commit", "-qm", "base"]).unwrap();
-    let base = git_output(root, &["rev-parse", "HEAD"]).unwrap();
+    homeboy_test_support::git::output(root, &["add", "."]);
+    homeboy_test_support::git::output(root, &["commit", "-qm", "base"]);
+    let base = homeboy_test_support::git::output(root, &["rev-parse", "HEAD"]);
     std::fs::write(root.join("candidate.txt"), "new\n").unwrap();
     crate::agent_task_scheduler::candidate_from_workspace(root, &base, run_id, None)
         .unwrap()
@@ -3212,11 +3211,7 @@ fn behind_explicit_cwd_destination() -> (
     let remote = tempfile::tempdir().unwrap();
     let source = tempfile::tempdir().unwrap();
     let git = |path: &std::path::Path, args: &[&str]| {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(path)
-            .output()
-            .unwrap();
+        let output = homeboy_test_support::git::GitFixture::new(path).execute(&args);
         assert!(
             output.status.success(),
             "{}",
@@ -3224,14 +3219,12 @@ fn behind_explicit_cwd_destination() -> (
         );
     };
     git(remote.path(), &["init", "--bare"]);
-    let output = Command::new("git")
-        .args([
+    let output = homeboy_test_support::git::GitFixture::new(&std::env::current_dir().unwrap())
+        .execute(&[
             "clone",
             remote.path().to_str().unwrap(),
             source.path().to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
+        ]);
     assert!(output.status.success());
     git(source.path(), &["config", "user.email", "test@example.com"]);
     git(source.path(), &["config", "user.name", "Test"]);
@@ -3395,11 +3388,8 @@ fn lab_preflight_failure_stops_the_cook_only_for_configuration_errors() {
 }
 
 fn porcelain_status(path: &std::path::Path) -> String {
-    let output = Command::new("git")
-        .args(["status", "--porcelain=v1"])
-        .current_dir(path)
-        .output()
-        .unwrap();
+    let output =
+        homeboy_test_support::git::GitFixture::new(path).execute(&["status", "--porcelain=v1"]);
     assert!(output.status.success());
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
@@ -3590,11 +3580,7 @@ fn native_explicit_cwd_persists_its_managed_handle_and_rejects_mismatch() {
         let primary = tempfile::tempdir_in(home.path()).expect("primary repository");
         let target = home.path().join("native-cook-cwd");
         let git = |cwd: &std::path::Path, args: &[&str]| {
-            let output = Command::new("git")
-                .args(args)
-                .current_dir(cwd)
-                .output()
-                .expect("run git");
+            let output = homeboy_test_support::git::GitFixture::new(cwd).execute(&args);
             assert!(output.status.success(), "git {:?} failed", args);
         };
         git(primary.path(), &["init", "--initial-branch=main"]);
@@ -3655,11 +3641,7 @@ fn dirty_explicit_cwd_blocks_detached_provider_dispatch() {
             let target_root = tempfile::tempdir().expect("target root");
             let target = target_root.path().join("task");
             let git = |cwd: &std::path::Path, args: &[&str]| {
-                let output = Command::new("git")
-                    .args(args)
-                    .current_dir(cwd)
-                    .output()
-                    .expect("run git");
+                let output = homeboy_test_support::git::GitFixture::new(cwd).execute(&args);
                 assert!(output.status.success(), "git {:?} failed", args);
             };
             git(primary.path(), &["init", "--initial-branch=main"]);
@@ -3823,11 +3805,7 @@ fn dirty_destination_recovery_actions_commit_review_and_adopt_through_publicatio
         );
 
         let git = |args: &[&str]| {
-            let output = Command::new("git")
-                .args(args)
-                .current_dir(&fixture.source)
-                .output()
-                .expect("run generated commit step");
+            let output = homeboy_test_support::git::GitFixture::new(&fixture.source).execute(&args);
             assert!(
                 output.status.success(),
                 "git {:?} failed: {}",
@@ -3837,8 +3815,8 @@ fn dirty_destination_recovery_actions_commit_review_and_adopt_through_publicatio
         };
         git(&["add", "-A"]);
         git(&["commit", "-m", "test"]);
-        fixture.candidate = git_output(&fixture.source, &["rev-parse", "HEAD"])
-            .expect("resolve committed candidate");
+        fixture.candidate =
+            homeboy_test_support::git::output(&fixture.source, &["rev-parse", "HEAD"]);
         std::fs::write(
             &fixture.provider,
             format!(
@@ -4418,26 +4396,13 @@ impl CandidateAdoptionFixture {
         let target = temp.path().join("target");
         std::fs::create_dir(&source).expect("create source repository");
         let git = |cwd: &std::path::Path, args: &[&str]| {
-            let output = Command::new("git")
-                .args(args)
-                .current_dir(cwd)
-                .output()
-                .expect("run git");
+            let output = homeboy_test_support::git::GitFixture::new(cwd).execute(&args);
             assert!(
                 output.status.success(),
                 "git {:?} failed: {}",
                 args,
                 String::from_utf8_lossy(&output.stderr)
             );
-        };
-        let git_output = |cwd: &std::path::Path, args: &[&str]| {
-            let output = Command::new("git")
-                .args(args)
-                .current_dir(cwd)
-                .output()
-                .expect("read git output");
-            assert!(output.status.success());
-            String::from_utf8(output.stdout).unwrap().trim().to_string()
         };
         // The fixture declares `base: "main"`, and promotion verifies that base
         // exists on origin. Without an explicit initial branch this repo inherits
@@ -4450,7 +4415,7 @@ impl CandidateAdoptionFixture {
         std::fs::write(source.join("lib.rs"), "base\n").unwrap();
         git(&source, &["add", "lib.rs"]);
         git(&source, &["commit", "-m", "base"]);
-        let base = git_output(&source, &["rev-parse", "HEAD"]);
+        let base = homeboy_test_support::git::output(&source, &["rev-parse", "HEAD"]);
         git(
             &source,
             &["remote", "add", "origin", source.to_str().unwrap()],
@@ -4475,7 +4440,7 @@ impl CandidateAdoptionFixture {
         .expect("register adopted candidate target workspace");
         std::fs::write(source.join("lib.rs"), "candidate\n").unwrap();
         git(&source, &["commit", "-am", "candidate"]);
-        let candidate = git_output(&source, &["rev-parse", "HEAD"]);
+        let candidate = homeboy_test_support::git::output(&source, &["rev-parse", "HEAD"]);
         let provider = temp.path().join("promotion-provider.sh");
         homeboy_test_support::write_executable(&provider, format!(
                 "#!/bin/sh\ncat >/dev/null\ngit -C {target} fetch origin {candidate}\ngit -C {target} reset --hard --quiet FETCH_HEAD\nprintf '{{\"schema\":\"homeboy/agent-task-promotion-apply-response/v1\",\"workspace_path\":\"{target}\",\"command_evidence\":[]}}'\n",
@@ -4637,7 +4602,7 @@ fn cook_baseline_admission_reuses_completed_observation_across_cooks() {
             size_bytes: program.len() as u64,
             redaction_policy: AgentTaskGateRevealPolicy::FullEvidence,
         }];
-        let base = git_output(&fixture.source, &["rev-parse", "HEAD"]).unwrap();
+        let base = homeboy_test_support::git::output(&fixture.source, &["rev-parse", "HEAD"]);
         let store = homeboy_core::observation::store::ObservationStore::open_initialized_at(
             fixture.source.parent().unwrap().join("baseline.sqlite"),
         )
@@ -4703,7 +4668,7 @@ fn candidate_failure_resolves_from_the_admission_baseline_without_retry_or_repla
             counter.display()
         );
         fixture.options.gates.verify = vec![command.clone()];
-        let base = git_output(&fixture.source, &["rev-parse", "HEAD"]).unwrap();
+        let base = homeboy_test_support::git::output(&fixture.source, &["rev-parse", "HEAD"]);
         let store = homeboy_core::observation::store::ObservationStore::open_initialized_at(
             fixture.source.parent().unwrap().join("baseline.sqlite"),
         )
@@ -4800,7 +4765,7 @@ fn concurrent_base_observation_does_not_block_dispatch_and_attributes_red_base()
             release.display()
         );
         fixture.options.gates.verify = vec![command.clone()];
-        let base = git_output(&fixture.source, &["rev-parse", "HEAD"]).unwrap();
+        let base = homeboy_test_support::git::output(&fixture.source, &["rev-parse", "HEAD"]);
         let database = scratch.join("baseline.sqlite");
         let store =
             homeboy_core::observation::store::ObservationStore::open_initialized_at(&database)
@@ -4963,20 +4928,19 @@ fn adoption_replays_candidate_and_baseline_gates_from_the_repository_root() {
         let component = fixture.source.join("component");
         std::fs::create_dir(&component).expect("create component workspace");
         std::fs::write(component.join("marker"), "unchanged\n").expect("write component baseline");
-        git_output(&fixture.source, &["add", "component/marker"])
-            .expect("stage component baseline");
-        git_output(&fixture.source, &["commit", "-m", "component baseline"])
-            .expect("commit component baseline");
-        let component_base = git_output(&fixture.source, &["rev-parse", "HEAD"])
-            .expect("read component baseline revision");
+        homeboy_test_support::git::output(&fixture.source, &["add", "component/marker"]);
+        homeboy_test_support::git::output(&fixture.source, &["commit", "-m", "component baseline"]);
+        let component_base =
+            homeboy_test_support::git::output(&fixture.source, &["rev-parse", "HEAD"]);
         std::fs::write(fixture.source.join("candidate.txt"), "candidate\n")
             .expect("write unrelated candidate change");
-        git_output(&fixture.source, &["add", "candidate.txt"])
-            .expect("stage unrelated candidate change");
-        git_output(&fixture.source, &["commit", "-m", "component candidate"])
-            .expect("commit component candidate");
-        fixture.candidate = git_output(&fixture.source, &["rev-parse", "HEAD"])
-            .expect("read component candidate revision");
+        homeboy_test_support::git::output(&fixture.source, &["add", "candidate.txt"]);
+        homeboy_test_support::git::output(
+            &fixture.source,
+            &["commit", "-m", "component candidate"],
+        );
+        fixture.candidate =
+            homeboy_test_support::git::output(&fixture.source, &["rev-parse", "HEAD"]);
         fixture.options.workspace.task_base_sha = Some(component_base.clone());
         std::fs::write(
             &fixture.provider,
@@ -5106,21 +5070,22 @@ fn adoption_does_not_enter_a_baseline_component_symlink() {
         std::fs::create_dir(&external).expect("create external workspace");
         let component = fixture.source.join("component");
         symlink(&external, &component).expect("create baseline component symlink");
-        git_output(&fixture.source, &["add", "component"]).expect("stage baseline symlink");
-        git_output(
+        homeboy_test_support::git::output(&fixture.source, &["add", "component"]);
+        homeboy_test_support::git::output(
             &fixture.source,
             &["commit", "-m", "baseline component symlink"],
-        )
-        .expect("commit baseline symlink");
-        let baseline = git_output(&fixture.source, &["rev-parse", "HEAD"]).expect("baseline SHA");
+        );
+        let baseline = homeboy_test_support::git::output(&fixture.source, &["rev-parse", "HEAD"]);
         std::fs::remove_file(&component).expect("remove baseline symlink");
         std::fs::create_dir(&component).expect("create candidate component");
         std::fs::write(component.join("marker"), "candidate\n").expect("write candidate component");
-        git_output(&fixture.source, &["add", "-A"]).expect("stage candidate component");
-        git_output(&fixture.source, &["commit", "-m", "candidate component"])
-            .expect("commit candidate component");
+        homeboy_test_support::git::output(&fixture.source, &["add", "-A"]);
+        homeboy_test_support::git::output(
+            &fixture.source,
+            &["commit", "-m", "candidate component"],
+        );
         fixture.candidate =
-            git_output(&fixture.source, &["rev-parse", "HEAD"]).expect("candidate SHA");
+            homeboy_test_support::git::output(&fixture.source, &["rev-parse", "HEAD"]);
         fixture.options.workspace.task_base_sha = Some(baseline.clone());
         std::fs::write(
             &fixture.provider,
@@ -5188,13 +5153,13 @@ fn adoption_blocks_inherited_failure_when_candidate_package_artifact_differs_fro
         let artifact = fixture.source.join("fixtures/input.bin");
         std::fs::create_dir_all(artifact.parent().unwrap()).unwrap();
         std::fs::write(&artifact, b"candidate package input").unwrap();
-        git_output(&fixture.source, &["add", "fixtures/input.bin"]).unwrap();
-        git_output(
+        homeboy_test_support::git::output(&fixture.source, &["add", "fixtures/input.bin"]);
+        homeboy_test_support::git::output(
             &fixture.source,
             &["commit", "-m", "candidate package input"],
-        )
-        .unwrap();
-        fixture.candidate = git_output(&fixture.source, &["rev-parse", "HEAD"]).unwrap();
+        );
+        fixture.candidate =
+            homeboy_test_support::git::output(&fixture.source, &["rev-parse", "HEAD"]);
         std::fs::write(
             &fixture.provider,
             format!(
@@ -5327,12 +5292,7 @@ fn pending_cook_ensures_native_destination_after_durable_admission_idempotently(
         let recipe_store = CookRecipeStore::new(recipe_context.path_roots());
         let lifecycle_store = AgentTaskLifecycleStore::new(recipe_context.path_roots());
         let remote = tempfile::tempdir().expect("bare origin");
-        assert!(Command::new("git")
-            .args(["init", "--bare", "--quiet"])
-            .current_dir(remote.path())
-            .status()
-            .expect("initialize bare origin")
-            .success());
+        homeboy_test_support::git::run(remote.path(), &["init", "--bare", "--quiet"]);
         let source = home.path().join("Developer/fixture");
         std::fs::create_dir_all(&source).expect("source directory");
         for args in [
@@ -5340,94 +5300,51 @@ fn pending_cook_ensures_native_destination_after_durable_admission_idempotently(
             vec!["config", "user.email", "test@example.com"],
             vec!["config", "user.name", "Homeboy Test"],
         ] {
-            assert!(Command::new("git")
-                .args(args)
-                .current_dir(&source)
-                .status()
-                .expect("git runs")
-                .success());
+            homeboy_test_support::git::run(&source, &args);
         }
         std::fs::write(source.join("homeboy.json"), r#"{"id":"fixture"}"#)
             .expect("component manifest");
-        assert!(Command::new("git")
-            .args(["add", "."])
-            .current_dir(&source)
-            .status()
-            .expect("git add")
-            .success());
-        assert!(Command::new("git")
-            .args(["commit", "--quiet", "-m", "base"])
-            .current_dir(&source)
-            .status()
-            .expect("git commit")
-            .success());
-        assert!(Command::new("git")
-            .args([
+        homeboy_test_support::git::run(&source, &["add", "."]);
+        homeboy_test_support::git::run(&source, &["commit", "--quiet", "-m", "base"]);
+        homeboy_test_support::git::run(
+            &source,
+            &[
                 "remote",
                 "add",
                 "origin",
-                remote.path().to_str().expect("origin path")
-            ])
-            .current_dir(&source)
-            .status()
-            .expect("add origin")
-            .success());
-        assert!(Command::new("git")
-            .args(["push", "--quiet", "-u", "origin", "main"])
-            .current_dir(&source)
-            .status()
-            .expect("push base")
-            .success());
+                remote.path().to_str().expect("origin path"),
+            ],
+        );
+        homeboy_test_support::git::run(&source, &["push", "--quiet", "-u", "origin", "main"]);
         let upstream = tempfile::tempdir().expect("upstream checkout");
-        assert!(Command::new("git")
-            .args([
+        homeboy_test_support::git::run(
+            &std::env::current_dir().unwrap(),
+            &[
                 "clone",
                 "--quiet",
                 "--branch",
                 "main",
                 remote.path().to_str().expect("origin path"),
                 upstream.path().to_str().expect("upstream path"),
-            ])
-            .status()
-            .expect("clone origin")
-            .success());
+            ],
+        );
         for args in [
             vec!["config", "user.email", "test@example.com"],
             vec!["config", "user.name", "Homeboy Test"],
         ] {
-            assert!(Command::new("git")
-                .args(args)
-                .current_dir(upstream.path())
-                .status()
-                .expect("configure upstream checkout")
-                .success());
+            homeboy_test_support::git::run(upstream.path(), &args);
         }
         std::fs::write(upstream.path().join("moving-base.txt"), "new base\n")
             .expect("advance upstream base");
-        assert!(Command::new("git")
-            .args(["add", "moving-base.txt"])
-            .current_dir(upstream.path())
-            .status()
-            .expect("stage moving base")
-            .success());
-        assert!(Command::new("git")
-            .args(["commit", "--quiet", "-m", "advance base"])
-            .current_dir(upstream.path())
-            .status()
-            .expect("commit moving base")
-            .success());
-        assert!(Command::new("git")
-            .args(["push", "--quiet"])
-            .current_dir(upstream.path())
-            .status()
-            .expect("push moving base")
-            .success());
+        homeboy_test_support::git::run(upstream.path(), &["add", "moving-base.txt"]);
+        homeboy_test_support::git::run(
+            upstream.path(),
+            &["commit", "--quiet", "-m", "advance base"],
+        );
+        homeboy_test_support::git::run(upstream.path(), &["push", "--quiet"]);
         let moving_base = String::from_utf8(
-            Command::new("git")
-                .args(["rev-parse", "HEAD"])
-                .current_dir(upstream.path())
-                .output()
-                .expect("resolve moving base")
+            homeboy_test_support::git::GitFixture::new(upstream.path())
+                .execute(&["rev-parse", "HEAD"])
                 .stdout,
         )
         .expect("moving base SHA is UTF-8")
@@ -5484,11 +5401,8 @@ fn pending_cook_ensures_native_destination_after_durable_admission_idempotently(
             "native destination remains valid during the second post-materialization preflight",
         );
         let destination_head = String::from_utf8(
-            Command::new("git")
-                .args(["rev-parse", "HEAD"])
-                .current_dir(&first_path)
-                .output()
-                .expect("resolve native destination HEAD")
+            homeboy_test_support::git::GitFixture::new(&first_path)
+                .execute(&["rev-parse", "HEAD"])
                 .stdout,
         )
         .expect("native destination SHA is UTF-8")
@@ -5952,12 +5866,7 @@ fn a_second_cook_provisioning_a_destination_a_live_cook_claimed_follows_it() {
                 vec!["push", "--quiet", "-u", "origin", "main"],
             ),
         ] {
-            assert!(Command::new("git")
-                .args(args)
-                .current_dir(dir)
-                .status()
-                .expect("git runs")
-                .success());
+            homeboy_test_support::git::run(dir, &args);
         }
         let handle = "fixture@fix-issue-6145-fixture";
         let pending = |cook_id: &str, dispatcher: Arc<dyn AgentTaskCookAttemptDispatcher>| {
@@ -7111,7 +7020,7 @@ fn recover_published_cook_from_feedback() {
         let source = format!("{cook_id}-attempt-1");
         options.identity.initial_run_id = source.clone();
         let (remote, primary, root, destination) = behind_explicit_cwd_destination();
-        let git = |path: &Path, args: &[&str]| git_output(path, args).unwrap();
+        let git = |path: &Path, args: &[&str]| homeboy_test_support::git::output(path, args);
         std::fs::write(destination.join("published"), "original work\n").unwrap();
         std::fs::write(
             destination.join("homeboy.json"),
@@ -7276,10 +7185,13 @@ impl AgentTaskExecutorAdapter for PublishedFeedbackExecutor {
             "Address findings"
         );
         let root = Path::new(request.workspace.root.as_deref().unwrap());
-        assert_eq!(git_output(root, &["rev-parse", "HEAD"]).unwrap(), self.0);
+        assert_eq!(
+            homeboy_test_support::git::output(root, &["rev-parse", "HEAD"]),
+            self.0
+        );
         std::fs::write(root.join("addressed"), "feedback addressed\n").unwrap();
-        git_output(root, &["add", "addressed"]).unwrap();
-        git_output(root, &["commit", "-m", "Address findings"]).unwrap();
+        homeboy_test_support::git::output(root, &["add", "addressed"]);
+        homeboy_test_support::git::output(root, &["commit", "-m", "Address findings"]);
         crate::agent_task::AgentTaskOutcome {
             task_id: request.task_id,
             status: crate::agent_task::AgentTaskOutcomeStatus::Succeeded,
@@ -8535,7 +8447,7 @@ fn retry_after_admission_failure_restores_managed_workspace_after_baseline_clean
             let source = temp.path().join("source");
             std::fs::create_dir(&primary).expect("create primary");
             let git = |args: &[&str]| {
-                git_output(&primary, &args).unwrap();
+                homeboy_test_support::git::output(&primary, &args);
             };
             git(&["init", "--initial-branch=main"]);
             git(&["config", "user.email", "agent@example.test"]);
@@ -8645,11 +8557,8 @@ fn retry_after_admission_failure_restores_managed_workspace_after_baseline_clean
                 panic!("Cook workspace recovery must commit complete execution preparation")
             };
             assert!(
-                Command::new("git")
-                    .args(["rev-parse", "--is-inside-work-tree"])
-                    .current_dir(&source)
-                    .output()
-                    .expect("inspect the restored Git workspace")
+                homeboy_test_support::git::GitFixture::new(&source)
+                    .execute(&["rev-parse", "--is-inside-work-tree"])
                     .status
                     .success(),
                 "{case}"
@@ -9099,7 +9008,7 @@ fn first_attempt_initial_baseline_outlives_detached_dispatch() {
         let primary = temp.path().join("primary");
         let source = temp.path().join("source");
         std::fs::create_dir(&primary).expect("create primary repository");
-        let git = |path: &Path, args: &[&str]| git_output(path, args).unwrap();
+        let git = |path: &Path, args: &[&str]| homeboy_test_support::git::output(path, args);
         git(&primary, &["init", "--initial-branch=main"]);
         git(&primary, &["config", "user.email", "agent@example.test"]);
         git(&primary, &["config", "user.name", "Agent"]);
@@ -10350,7 +10259,7 @@ impl AgentTaskPrFinalizationBackend for CaptureBackend {
                 }
             },
             remote_sha: if self.push_real {
-                git_output(
+                homeboy_core::git::run_git_trimmed(
                     Path::new(_path),
                     &["ls-remote", "origin", &format!("refs/heads/{_head}")],
                 )?
@@ -10572,28 +10481,12 @@ fn verified_empty_attempt_dispatches_the_next_rotation_route() {
             vec!["config", "user.name", "Test"],
             vec!["config", "user.email", "test@example.com"],
         ] {
-            assert!(Command::new("git")
-                .args(args)
-                .current_dir(&repo)
-                .status()
-                .expect("git init")
-                .success());
+            homeboy_test_support::git::run(&repo, &args);
         }
         std::fs::write(repo.join("base.txt"), "base\n").expect("base file");
-        assert!(Command::new("git")
-            .args(["add", "."])
-            .current_dir(&repo)
-            .status()
-            .expect("git add")
-            .success());
-        assert!(Command::new("git")
-            .args(["commit", "-m", "base"])
-            .current_dir(&repo)
-            .status()
-            .expect("git commit")
-            .success());
-        let target_head = git_output(&repo, &["rev-parse", "HEAD"])
-            .expect("fixture HEAD")
+        homeboy_test_support::git::run(&repo, &["add", "."]);
+        homeboy_test_support::git::run(&repo, &["commit", "-m", "base"]);
+        let target_head = homeboy_test_support::git::output(&repo, &["rev-parse", "HEAD"])
             .trim()
             .to_string();
         // The PR advances after the previous promotion was recorded.
@@ -10603,9 +10496,9 @@ fn verified_empty_attempt_dispatches_the_next_rotation_route() {
             &run_id,
         );
         std::fs::write(repo.join("unrelated.txt"), "maintainer change\n").unwrap();
-        git_output(&repo, &["add", "."]).unwrap();
-        git_output(&repo, &["commit", "-m", "advance published PR"]).unwrap();
-        let advanced_head = git_output(&repo, &["rev-parse", "HEAD"]).unwrap();
+        homeboy_test_support::git::output(&repo, &["add", "."]);
+        homeboy_test_support::git::output(&repo, &["commit", "-m", "advance published PR"]);
+        let advanced_head = homeboy_test_support::git::output(&repo, &["rev-parse", "HEAD"]);
         let provenance_worktree = repo.display().to_string();
         let finalizations = Arc::new(AtomicUsize::new(0));
         let finalize_count = Arc::clone(&finalizations);
@@ -10663,7 +10556,7 @@ fn verified_empty_attempt_dispatches_the_next_rotation_route() {
         let follow_up_task = &follow_up.plan.tasks[0];
         let admitted_root = std::path::Path::new(follow_up_task.workspace.root.as_deref().unwrap());
         assert_eq!(
-            git_output(admitted_root, &["rev-parse", "HEAD"]).unwrap(),
+            homeboy_test_support::git::output(admitted_root, &["rev-parse", "HEAD"]),
             advanced_head
         );
         assert_eq!(
@@ -11316,12 +11209,7 @@ fn with_corrected_gate_failure(lab: bool, test: impl FnOnce(CookRequest, PathBuf
             vec!["config", "user.email", "test@example.com"],
             vec!["config", "user.name", "Homeboy Test"],
         ] {
-            assert!(Command::new("git")
-                .args(args)
-                .current_dir(&target)
-                .status()
-                .unwrap()
-                .success());
+            homeboy_test_support::git::run(&target, &args);
         }
         std::fs::write(target.join("Cargo.toml"), "[package]\nname = \"corrected-gate-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n").unwrap();
         std::fs::write(target.join(".gitignore"), "target/\nCargo.lock\n").unwrap();
@@ -11332,21 +11220,13 @@ fn with_corrected_gate_failure(lab: bool, test: impl FnOnce(CookRequest, PathBuf
             vec!["commit", "--quiet", "-m", "base"],
             vec!["checkout", "--quiet", "-b", "fix/8058"],
         ] {
-            assert!(Command::new("git")
-                .args(args)
-                .current_dir(&target)
-                .status()
-                .unwrap()
-                .success());
+            homeboy_test_support::git::run(&target, &args);
         }
         let invalid = "cargo test -p corrected-gate-fixture missing_provider";
-        assert!(Command::new("git")
-            .args(["remote", "add", "origin"])
-            .arg(&target)
-            .current_dir(&target)
-            .status()
-            .unwrap()
-            .success());
+        homeboy_test_support::git::run(
+            &target,
+            &["remote", "add", "origin", &target.to_string_lossy()],
+        );
         let invalid_gate = crate::agent_task_gate::run_gate_command(&target, 0, invalid).unwrap();
         assert_eq!(
             invalid_gate
@@ -11404,7 +11284,7 @@ fn with_corrected_gate_failure(lab: bool, test: impl FnOnce(CookRequest, PathBuf
         let mut failed = persisted_promotion_for_attempt(run_id).unwrap().unwrap();
         failed.source.task_id = options.identity.initial_plan.tasks[0].task_id.clone();
         failed.verified_base.as_mut().unwrap().sha =
-            git_output(&target, &["rev-parse", "HEAD"]).unwrap();
+            homeboy_test_support::git::output(&target, &["rev-parse", "HEAD"]);
         failed.deterministic_gates = vec![invalid_gate];
         failed.normalize_gate_outcome();
         store
@@ -11636,7 +11516,7 @@ fn stranded_candidate_after_gate_transport_failure_selects_regate() {
         let mut recipe = recipe_store.load_recipe(cook).unwrap();
         recipe.finalization["to_worktree"] = serde_json::json!(target.display().to_string());
         recipe_store.persist_recipe(&recipe).unwrap();
-        git_output(&target, &["checkout", "--", "tracked.txt"]).unwrap();
+        homeboy_test_support::git::output(&target, &["checkout", "--", "tracked.txt"]);
         let (performed, exit) = crate::agent_task_service::recover_cook(
             cook,
             crate::agent_task_service::CookRecoveryRequest {
@@ -13195,15 +13075,14 @@ fn unavailable_gates_regate_the_same_candidate_before_settling() {
                 store
                     .record_run_aggregate(&successor, &plan, &store.read_aggregate(&first).unwrap())
                     .unwrap();
-                git_output(
+                homeboy_test_support::git::output(
                     &target,
                     &[
                         "update-ref",
                         &format!("refs/homeboy/candidates/{successor}"),
                         &format!("refs/homeboy/candidates/{first}"),
                     ],
-                )
-                .unwrap();
+                );
                 let first_record = store.read_record(&first).unwrap();
                 agent_task_lifecycle::rewrite_record_for_test(&successor, |record| {
                     record.candidate = first_record.candidate.clone();
@@ -13776,7 +13655,7 @@ fn corrected_gate_recovery_rejects_missing_authority_history_and_candidate_drift
             .unwrap();
         std::fs::write(target.join("tracked.txt"), "drift\n").unwrap();
         assert!(promote_or_load_attempt_in_store(&store, &options, run_id).is_err());
-        let candidate = git_output(&target, &["rev-parse", "HEAD"]).unwrap();
+        let candidate = homeboy_test_support::git::output(&target, &["rev-parse", "HEAD"]);
         assert!(adopt_cook_candidate(
             &options.identity.cook_id,
             &candidate,
@@ -14131,7 +14010,8 @@ fn cook_publishes_task_worktree_that_predates_controller_manifest() {
         let repo = tempfile::tempdir().unwrap();
         let primary = repo.path().join("fixture");
         std::fs::create_dir(&primary).unwrap();
-        let git = |path: &std::path::Path, args: &[&str]| git_output(path, args).unwrap();
+        let git =
+            |path: &std::path::Path, args: &[&str]| homeboy_test_support::git::output(path, args);
         git(&primary, &["init", "-b", "main"]);
         git(&primary, &["config", "user.name", "Test"]);
         git(&primary, &["config", "user.email", "test@example.com"]);
@@ -16024,12 +15904,12 @@ fn tracked_candidate_destination_is_not_converged_to_a_newer_pinned_base() {
         let remote = tempfile::tempdir().expect("bare origin");
         let workspace = tempfile::tempdir().expect("workspace");
         let git = |cwd: &std::path::Path, args: &[&str]| {
-            let output = Command::new("git")
-                .args(["-c", "user.email=t@example.com", "-c", "user.name=T"])
-                .args(args)
-                .current_dir(cwd)
-                .output()
-                .expect("run git");
+            let output = homeboy_test_support::git::GitFixture::new(cwd).execute(
+                &["-c", "user.email=t@example.com", "-c", "user.name=T"]
+                    .into_iter()
+                    .chain(args.iter().copied())
+                    .collect::<Vec<_>>(),
+            );
             assert!(
                 output.status.success(),
                 "git {:?} failed: {}",
@@ -16106,11 +15986,7 @@ fn prior_candidate_destination(
     let primary = tempfile::tempdir_in(home).expect("primary repository");
     let target = home.join("recook-destination");
     let git = |cwd: &std::path::Path, args: &[&str]| {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(cwd)
-            .output()
-            .expect("run git");
+        let output = homeboy_test_support::git::GitFixture::new(cwd).execute(&args);
         assert!(output.status.success(), "git {:?} failed", args);
     };
     git(primary.path(), &["init", "--initial-branch=main"]);
@@ -16178,11 +16054,11 @@ fn leave_prior_candidate(target: &std::path::Path) {
 }
 
 fn porcelain(target: &std::path::Path) -> String {
-    let output = Command::new("git")
-        .args(["status", "--porcelain=v1", "--untracked-files=all"])
-        .current_dir(target)
-        .output()
-        .expect("git status");
+    let output = homeboy_test_support::git::GitFixture::new(target).execute(&[
+        "status",
+        "--porcelain=v1",
+        "--untracked-files=all",
+    ]);
     String::from_utf8_lossy(&output.stdout).to_string()
 }
 
@@ -16272,7 +16148,8 @@ fn a_destination_whose_cook_is_still_driving_supersedes_another_cook_before_disp
             materialize_prior_cook_attempt("old-provisioner", RunExecutionState::Succeeded);
         let (_primary, target) = prior_candidate_destination(home.path(), handle, &provisioner);
         crate::agent_task_promotion::destination::record(&target, prior_cook).unwrap();
-        let git_dir = git_output(&target, &["rev-parse", "--absolute-git-dir"]).unwrap();
+        let git_dir =
+            homeboy_test_support::git::output(&target, &["rev-parse", "--absolute-git-dir"]);
         let marker = std::path::Path::new(&git_dir).join("homeboy-cook-owner.json");
         let marker_before = std::fs::read(&marker).unwrap();
         leave_prior_candidate(&target);
@@ -16428,11 +16305,10 @@ fn recook_preservation_is_a_noop_for_a_clean_prior_destination() {
             .expect("classify clean destination"),
             None
         );
-        let refs = git_output(
+        let refs = homeboy_test_support::git::output(
             &target,
             &["for-each-ref", "refs/homeboy/preserved-candidates"],
-        )
-        .expect("list preserved refs");
+        );
         assert_eq!(refs, "");
     });
 }
@@ -16445,7 +16321,7 @@ fn run_cook_preserves_prior_failed_candidate_before_detached_dispatch() {
             materialize_prior_cook_attempt("cook-15775-spine-prior", RunExecutionState::Failed);
         let (_primary, target) = prior_candidate_destination(home.path(), handle, &prior_run);
         leave_prior_candidate(&target);
-        let head_before = git_output(&target, &["rev-parse", "HEAD"]).expect("HEAD");
+        let head_before = homeboy_test_support::git::output(&target, &["rev-parse", "HEAD"]);
 
         let dispatches = Arc::new(AtomicUsize::new(0));
         let mut options = batch_cook_options(
@@ -16469,7 +16345,7 @@ fn run_cook_preserves_prior_failed_candidate_before_detached_dispatch() {
         // The destination is clean at its unchanged base.
         assert_eq!(porcelain(&target), "");
         assert_eq!(
-            git_output(&target, &["rev-parse", "HEAD"]).expect("HEAD"),
+            homeboy_test_support::git::output(&target, &["rev-parse", "HEAD"]),
             head_before
         );
         assert_eq!(evidence["action"], "preserved_and_reset");
@@ -16486,20 +16362,21 @@ fn run_cook_preserves_prior_failed_candidate_before_detached_dispatch() {
         let reference = evidence["ref"].as_str().expect("ref").to_string();
         assert!(reference.starts_with(&format!("refs/homeboy/preserved-candidates/{prior_run}/")));
         assert_eq!(
-            git_output(&target, &["rev-parse", &reference]).expect("resolve ref"),
+            homeboy_test_support::git::output(&target, &["rev-parse", &reference]),
             evidence["commit"].as_str().expect("commit")
         );
         assert_eq!(
-            git_output(&target, &["show", &format!("{reference}:tracked.txt")])
-                .expect("show tracked"),
+            homeboy_test_support::git::output(
+                &target,
+                &["show", &format!("{reference}:tracked.txt")]
+            ),
             "prior attempt edit"
         );
         assert_eq!(
-            git_output(
+            homeboy_test_support::git::output(
                 &target,
                 &["show", &format!("{reference}:tests/runtime-smoke.php")]
-            )
-            .expect("show untracked"),
+            ),
             "<?php // prior"
         );
 
@@ -16561,8 +16438,8 @@ fn finalization_options_for_task(
         );
     }
     if let Some(origin) = origin {
-        git_output(target.path(), &["init", "-q"]).expect("init destination checkout");
-        git_output(target.path(), &["remote", "add", "origin", origin]).expect("add origin");
+        homeboy_test_support::git::output(target.path(), &["init", "-q"]);
+        homeboy_test_support::git::output(target.path(), &["remote", "add", "origin", origin]);
     }
     recipe_store
         .persist_initial_recipe(&options)
@@ -16812,11 +16689,7 @@ fn exhausted_gate_failure_publishes_incomplete_draft_but_still_fails() {
             let repository = tempfile::tempdir().unwrap();
             let path = repository.path();
             let git = |cwd: &Path, args: &[&str]| {
-                let output = Command::new("git")
-                    .current_dir(cwd)
-                    .args(args)
-                    .output()
-                    .unwrap();
+                let output = homeboy_test_support::git::GitFixture::new(cwd).execute(&args);
                 assert!(output.status.success(), "{output:?}");
                 String::from_utf8_lossy(&output.stdout).trim().to_string()
             };
@@ -17072,11 +16945,7 @@ fn repro_cook_fixture(
     let repository = tempfile::tempdir().expect("repository");
     let path = repository.path();
     let git = |args: &[&str]| {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(path)
-            .output()
-            .expect("run git");
+        let output = homeboy_test_support::git::GitFixture::new(path).execute(&args);
         assert!(output.status.success(), "git {args:?}: {output:?}");
     };
     git(&["init", "-q", "-b", "main"]);
@@ -17667,11 +17536,7 @@ fn diverged_workspace_base_ancestry_preflight_is_deterministic_not_transport_ret
         let remote = tempfile::tempdir().expect("bare origin");
         let workspace = tempfile::tempdir().expect("workspace");
         let git = |cwd: &std::path::Path, args: &[&str]| {
-            let output = Command::new("git")
-                .args(args)
-                .current_dir(cwd)
-                .output()
-                .expect("run git");
+            let output = homeboy_test_support::git::GitFixture::new(cwd).execute(&args);
             assert!(
                 output.status.success(),
                 "git {:?} failed: {}",
@@ -17681,14 +17546,12 @@ fn diverged_workspace_base_ancestry_preflight_is_deterministic_not_transport_ret
             String::from_utf8_lossy(&output.stdout).trim().to_string()
         };
         git(remote.path(), &["init", "--bare"]);
-        let status = Command::new("git")
-            .args([
+        let status = homeboy_test_support::git::GitFixture::new(&std::env::current_dir().unwrap())
+            .execute(&[
                 "clone",
                 remote.path().to_str().unwrap(),
                 workspace.path().to_str().unwrap(),
-            ])
-            .output()
-            .expect("clone workspace");
+            ]);
         assert!(status.status.success());
         git(
             workspace.path(),
@@ -17703,16 +17566,14 @@ fn diverged_workspace_base_ancestry_preflight_is_deterministic_not_transport_ret
 
         let destination_root = tempfile::tempdir().expect("candidate worktree root");
         let destination = destination_root.path().join("candidate");
-        let status = Command::new("git")
-            .args([
+        let status = homeboy_test_support::git::GitFixture::new(&std::env::current_dir().unwrap())
+            .execute(&[
                 "clone",
                 "--branch",
                 "main",
                 remote.path().to_str().unwrap(),
                 destination.to_str().expect("candidate path"),
-            ])
-            .output()
-            .expect("clone candidate");
+            ]);
         assert!(status.status.success());
         git(&destination, &["config", "user.email", "test@example.com"]);
         git(&destination, &["config", "user.name", "Test"]);
@@ -17788,11 +17649,7 @@ fn workspace_snapshot_fence_invalidation_is_retryable_without_provider_execution
         let remote = tempfile::tempdir().unwrap();
         let source = tempfile::tempdir().unwrap();
         let git = |path: &std::path::Path, args: &[&str]| {
-            let output = Command::new("git")
-                .args(args)
-                .current_dir(path)
-                .output()
-                .unwrap();
+            let output = homeboy_test_support::git::GitFixture::new(path).execute(&args);
             assert!(
                 output.status.success(),
                 "{}",
@@ -17800,14 +17657,12 @@ fn workspace_snapshot_fence_invalidation_is_retryable_without_provider_execution
             );
         };
         git(remote.path(), &["init", "--bare"]);
-        let output = Command::new("git")
-            .args([
+        let output = homeboy_test_support::git::GitFixture::new(&std::env::current_dir().unwrap())
+            .execute(&[
                 "clone",
                 remote.path().to_str().unwrap(),
                 source.path().to_str().unwrap(),
-            ])
-            .output()
-            .unwrap();
+            ]);
         assert!(output.status.success());
         git(source.path(), &["config", "user.email", "test@example.com"]);
         git(source.path(), &["config", "user.name", "Test"]);
@@ -18078,12 +17933,7 @@ fn concurrent_missing_task_base_capture_serializes_and_reuses_its_sha() {
         let repository = temp.path().join("repository");
         std::fs::create_dir(&repository).expect("create repository");
         let git = |args: &[&str]| {
-            assert!(Command::new("git")
-                .args(args)
-                .current_dir(&repository)
-                .status()
-                .expect("run git")
-                .success());
+            homeboy_test_support::git::run(&repository, &args);
         };
         git(&["init", "-b", "main"]);
         std::fs::write(repository.join("fixture.txt"), "base\n").expect("write base");
@@ -18292,12 +18142,7 @@ fn cook_base_pin_keeps_checkout_boundary_when_no_origin_is_configured() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let temp = tempfile::tempdir().expect("temporary repository");
         let (repository, head) = unreachable_origin_repository(temp.path(), false);
-        assert!(Command::new("git")
-            .args(["remote", "remove", "origin"])
-            .current_dir(&repository)
-            .status()
-            .expect("remove origin")
-            .success());
+        homeboy_test_support::git::run(&repository, &["remote", "remove", "origin"]);
         assert!(!workspace_has_origin_remote(&repository));
 
         let mut options = batch_cook_options(
@@ -18325,12 +18170,7 @@ fn unreachable_origin_repository(temp: &Path, with_tracking_ref: bool) -> (PathB
     let repository = temp.join("repository");
     std::fs::create_dir(&repository).expect("create repository");
     let git = |args: &[&str]| {
-        assert!(Command::new("git")
-            .args(args)
-            .current_dir(&repository)
-            .status()
-            .expect("run git")
-            .success());
+        homeboy_test_support::git::run(&repository, &args);
     };
     git(&["init", "-b", "main"]);
     std::fs::write(repository.join("fixture.txt"), "base\n").expect("write base");
@@ -18345,11 +18185,8 @@ fn unreachable_origin_repository(temp: &Path, with_tracking_ref: bool) -> (PathB
         "base",
     ]);
     let head = String::from_utf8(
-        Command::new("git")
-            .args(["rev-parse", "HEAD"])
-            .current_dir(&repository)
-            .output()
-            .expect("resolve HEAD")
+        homeboy_test_support::git::GitFixture::new(&repository)
+            .execute(&["rev-parse", "HEAD"])
             .stdout,
     )
     .expect("HEAD is UTF-8")

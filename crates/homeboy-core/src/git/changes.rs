@@ -5,7 +5,7 @@ use serde::Serialize;
 
 use crate::error::{Error, Result};
 
-use super::{execute_git, fetch_remote_tracking_refs_until, resolve_default_remote};
+use super::{fetch_remote_tracking_refs_until, resolve_default_remote, run_git_output};
 
 const VERBOSE_UNTRACKED_THRESHOLD: usize = 200;
 
@@ -35,8 +35,8 @@ pub struct UncommittedChanges {
 ///
 /// Disable optional index writes: status is also used by read-only planners.
 pub fn get_uncommitted_changes(path: &str) -> Result<UncommittedChanges> {
-    let output = execute_git(
-        path,
+    let output = run_git_output(
+        std::path::Path::new(path),
         &[
             "--no-optional-locks",
             "status",
@@ -44,8 +44,8 @@ pub fn get_uncommitted_changes(path: &str) -> Result<UncommittedChanges> {
             "-z",
             "--untracked-files=normal",
         ],
-    )
-    .map_err(|e| Error::git_command_failed(e.to_string()))?;
+        "git operation",
+    )?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -114,14 +114,15 @@ fn build_untracked_hint(path: &str, untracked_count: usize) -> Option<String> {
         return None;
     }
 
-    let ignored_output = execute_git(
-        path,
+    let ignored_output = run_git_output(
+        std::path::Path::new(path),
         &[
             "--no-optional-locks",
             "status",
             "--ignored",
             "--porcelain=v1",
         ],
+        "git operation",
     )
     .ok()?;
     if !ignored_output.status.success() {
@@ -192,8 +193,8 @@ pub fn get_committed_files_changed_between(
 ) -> Result<Vec<String>> {
     ensure_ancestry_for_ref(path, base, head)?;
     let range = format!("{base}...{head}");
-    let output = execute_git(
-        path,
+    let output = run_git_output(
+        std::path::Path::new(path),
         &[
             "diff",
             "--name-status",
@@ -204,8 +205,8 @@ pub fn get_committed_files_changed_between(
             &range,
             "--",
         ],
-    )
-    .map_err(|error| Error::git_command_failed(error.to_string()))?;
+        "git operation",
+    )?;
     if !output.status.success() {
         return Err(Error::git_command_failed(format!(
             "git diff {range} failed: {}",
@@ -251,8 +252,11 @@ fn parse_changed_name_status(stdout: &[u8]) -> Vec<String> {
 pub fn resolve_merge_base(path: &str, git_ref: &str) -> Result<String> {
     ensure_ancestry_for_ref(path, git_ref, "HEAD")?;
 
-    let output = execute_git(path, &["merge-base", git_ref, "HEAD"])
-        .map_err(|e| Error::git_command_failed(e.to_string()))?;
+    let output = run_git_output(
+        std::path::Path::new(path),
+        &["merge-base", git_ref, "HEAD"],
+        "git operation",
+    )?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -364,7 +368,7 @@ fn fetch_ancestry_for_ref(path: &str, git_ref: &str, head: &str) -> Result<()> {
 fn remote_and_ref(path: &str, git_ref: &str) -> (String, String) {
     let remote_ref = git_ref.strip_prefix("refs/remotes/").unwrap_or(git_ref);
     if let Some((remote, reference)) = remote_ref.split_once('/') {
-        let remotes = execute_git(path, &["remote"])
+        let remotes = run_git_output(std::path::Path::new(path), &["remote"], "git operation")
             .ok()
             .filter(|output| output.status.success())
             .map(|output| {
@@ -383,32 +387,30 @@ fn remote_and_ref(path: &str, git_ref: &str) -> (String, String) {
 }
 
 fn remote_exists(path: &str, remote: &str) -> bool {
-    execute_git(path, &["remote"])
-        .ok()
-        .filter(|output| output.status.success())
-        .is_some_and(|output| {
-            String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .map(str::trim)
-                .any(|name| name == remote)
-        })
+    super::output_optional(std::path::Path::new(path), &["remote"])
+        .is_some_and(|names| names.lines().any(|name| name.trim() == remote))
 }
 
 fn is_shallow_repo(path: &str) -> bool {
-    execute_git(path, &["rev-parse", "--is-shallow-repository"])
-        .ok()
-        .filter(|output| output.status.success())
-        .is_some_and(|output| String::from_utf8_lossy(&output.stdout).trim() == "true")
+    super::is_shallow_repository(std::path::Path::new(path)).unwrap_or(false)
 }
 
 fn has_merge_base(path: &str, git_ref: &str, head: &str) -> bool {
-    execute_git(path, &["merge-base", "--end-of-options", git_ref, head])
-        .ok()
-        .is_some_and(|output| output.status.success())
+    run_git_output(
+        std::path::Path::new(path),
+        &["merge-base", "--end-of-options", git_ref, head],
+        "git operation",
+    )
+    .ok()
+    .is_some_and(|output| output.status.success())
 }
 
 fn get_working_tree_files_for_changed_since(path: &str) -> Result<Vec<String>> {
-    let _ = execute_git(path, &["update-index", "--refresh"]);
+    let _ = run_git_output(
+        std::path::Path::new(path),
+        &["update-index", "--refresh"],
+        "git operation",
+    );
     let mut files = std::collections::BTreeSet::new();
     for args in [
         vec!["diff", "--name-status", "-z", "-M", "--diff-filter=ACMR"],
@@ -423,8 +425,7 @@ fn get_working_tree_files_for_changed_since(path: &str) -> Result<Vec<String>> {
         // Match the repository-relative paths emitted by git diff.
         vec!["ls-files", "--others", "--exclude-standard", "--full-name"],
     ] {
-        let output = execute_git(path, &args)
-            .map_err(|error| Error::git_command_failed(error.to_string()))?;
+        let output = run_git_output(std::path::Path::new(path), &args, "git operation")?;
         if !output.status.success() {
             return Err(Error::git_command_failed(format!(
                 "git {} failed: {}",
@@ -470,8 +471,11 @@ pub fn discard_worktree_changes(path: &str, files: &[String]) -> Result<()> {
         validate_repo_relative_path(file)?;
 
         if is_tracked_file(path, file)? {
-            let output = execute_git(path, &["checkout", "--", file])
-                .map_err(|e| Error::git_command_failed(e.to_string()))?;
+            let output = run_git_output(
+                std::path::Path::new(path),
+                &["checkout", "--", file],
+                "git operation",
+            )?;
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 return Err(Error::git_command_failed(format!(
@@ -510,8 +514,11 @@ pub fn discard_worktree_changes(path: &str, files: &[String]) -> Result<()> {
 }
 
 fn is_tracked_file(path: &str, file: &str) -> Result<bool> {
-    let output = execute_git(path, &["ls-files", "--error-unmatch", "--", file])
-        .map_err(|e| Error::git_command_failed(e.to_string()))?;
+    let output = run_git_output(
+        std::path::Path::new(path),
+        &["ls-files", "--error-unmatch", "--", file],
+        "git operation",
+    )?;
     Ok(output.status.success())
 }
 
@@ -538,10 +545,12 @@ fn validate_repo_relative_path(file: &str) -> Result<()> {
 /// Get diff of uncommitted changes.
 pub fn get_diff(path: &str) -> Result<String> {
     // Get both staged and unstaged diff
-    let staged = execute_git(path, &["diff", "--cached"])
-        .map_err(|e| Error::git_command_failed(e.to_string()))?;
-    let unstaged =
-        execute_git(path, &["diff"]).map_err(|e| Error::git_command_failed(e.to_string()))?;
+    let staged = run_git_output(
+        std::path::Path::new(path),
+        &["diff", "--cached"],
+        "git operation",
+    )?;
+    let unstaged = run_git_output(std::path::Path::new(path), &["diff"], "git operation")?;
 
     let staged_diff = String::from_utf8_lossy(&staged.stdout);
     let unstaged_diff = String::from_utf8_lossy(&unstaged.stdout);
@@ -574,8 +583,11 @@ pub fn get_diff(path: &str) -> Result<String> {
 /// [`base_advance_warning`] for surfacing how far the base has moved.
 pub fn get_range_diff(path: &str, baseline_ref: &str) -> Result<String> {
     let merge_base = resolve_merge_base(path, baseline_ref)?;
-    let output = execute_git(path, &["diff", &format!("{}..HEAD", merge_base), "--", "."])
-        .map_err(|e| Error::git_command_failed(e.to_string()))?;
+    let output = run_git_output(
+        std::path::Path::new(path),
+        &["diff", &format!("{}..HEAD", merge_base), "--", "."],
+        "git operation",
+    )?;
 
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
@@ -593,13 +605,14 @@ pub fn get_range_diff(path: &str, baseline_ref: &str) -> Result<String> {
 /// whatever landed on the base branch since.
 pub fn base_advance_warning(path: &str, baseline_ref: &str) -> Option<String> {
     let merge_base = resolve_merge_base(path, baseline_ref).ok()?;
-    let tip_output = execute_git(
-        path,
+    let tip_output = run_git_output(
+        std::path::Path::new(path),
         &[
             "rev-parse",
             "--verify",
             &format!("{baseline_ref}^{{commit}}"),
         ],
+        "git operation",
     )
     .ok()?;
     if !tip_output.status.success() {
@@ -612,9 +625,10 @@ pub fn base_advance_warning(path: &str, baseline_ref: &str) -> Option<String> {
         return None;
     }
 
-    let count_output = execute_git(
-        path,
+    let count_output = run_git_output(
+        std::path::Path::new(path),
         &["rev-list", "--count", &format!("{merge_base}..{tip}")],
+        "git operation",
     )
     .ok()?;
     if !count_output.status.success() {
@@ -638,7 +652,6 @@ pub fn base_advance_warning(path: &str, baseline_ref: &str) -> Option<String> {
 mod tests {
     use super::*;
     use std::fs;
-    use std::process::Command;
 
     /// Regression: get_uncommitted_changes runs `git update-index --refresh`
     /// before reading status so stale stat info from upstream tooling
@@ -648,40 +661,36 @@ mod tests {
     #[test]
     fn get_uncommitted_changes_treats_stat_only_touches_as_clean() {
         use std::fs;
-        use std::process::Command;
+
         use tempfile::TempDir;
 
         let dir = TempDir::new().expect("tempdir");
         let path = dir.path().to_str().unwrap();
 
         // Init repo, commit a file, then touch it without changing content.
-        let init = Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(path)
-            .output();
+        let init =
+            homeboy_test_support::git::GitFixture::new(path.as_ref()).try_execute(&["init", "-q"]);
         if init.is_err() || !init.unwrap().status.success() {
             // Test environment lacks git — skip rather than fail.
             return;
         }
-        let _ = Command::new("git")
-            .args(["config", "user.email", "test@example.com"])
-            .current_dir(path)
-            .output();
-        let _ = Command::new("git")
-            .args(["config", "user.name", "test"])
-            .current_dir(path)
-            .output();
+        let _ = homeboy_test_support::git::GitFixture::new(path.as_ref()).try_execute(&[
+            "config",
+            "user.email",
+            "test@example.com",
+        ]);
+        let _ = homeboy_test_support::git::GitFixture::new(path.as_ref()).try_execute(&[
+            "config",
+            "user.name",
+            "test",
+        ]);
 
         let file = dir.path().join("hello.txt");
         fs::write(&file, "content\n").expect("write");
-        let _ = Command::new("git")
-            .args(["add", "hello.txt"])
-            .current_dir(path)
-            .output();
-        let _ = Command::new("git")
-            .args(["commit", "-q", "-m", "init"])
-            .current_dir(path)
-            .output();
+        let _ = homeboy_test_support::git::GitFixture::new(path.as_ref())
+            .try_execute(&["add", "hello.txt"]);
+        let _ = homeboy_test_support::git::GitFixture::new(path.as_ref())
+            .try_execute(&["commit", "-q", "-m", "init"]);
 
         // Rewrite the file with identical content via `touch`-then-rewrite
         // to bump mtime/size cache state without changing the bytes. On
@@ -689,7 +698,7 @@ mod tests {
         // stale-index condition that `git pull` + prior tooling can leave
         // behind in CI. Without the index refresh, `git status --porcelain`
         // would report it as modified.
-        let touch = Command::new("touch")
+        let touch = std::process::Command::new("touch")
             .args(["-c", "-m", "-t", "203012010101"])
             .arg(&file)
             .output();
@@ -710,7 +719,6 @@ mod tests {
     #[test]
     fn get_uncommitted_changes_reports_both_rename_paths_without_porcelain_quoting() {
         use std::fs;
-        use std::process::Command;
 
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().to_str().unwrap();
@@ -719,35 +727,30 @@ mod tests {
             ["config", "user.email", "test@example.com"].as_slice(),
             ["config", "user.name", "test"].as_slice(),
         ] {
-            assert!(Command::new("git")
-                .args(args)
-                .current_dir(path)
-                .status()
+            assert!(homeboy_test_support::git::GitFixture::new(path.as_ref())
+                .try_execute(args)
+                .map(|output| output.status)
                 .unwrap()
                 .success());
         }
         fs::write(dir.path().join("old name.txt"), "one\n").unwrap();
         fs::write(dir.path().join("delete.txt"), "delete\n").unwrap();
-        Command::new("git")
-            .args(["add", "."])
-            .current_dir(path)
-            .status()
+        homeboy_test_support::git::GitFixture::new(path.as_ref())
+            .try_execute(&["add", "."])
+            .map(|output| output.status)
             .unwrap();
-        Command::new("git")
-            .args(["commit", "-qm", "base"])
-            .current_dir(path)
-            .status()
+        homeboy_test_support::git::GitFixture::new(path.as_ref())
+            .try_execute(&["commit", "-qm", "base"])
+            .map(|output| output.status)
             .unwrap();
 
-        Command::new("git")
-            .args(["mv", "old name.txt", "new name.txt"])
-            .current_dir(path)
-            .status()
+        homeboy_test_support::git::GitFixture::new(path.as_ref())
+            .try_execute(&["mv", "old name.txt", "new name.txt"])
+            .map(|output| output.status)
             .unwrap();
-        Command::new("git")
-            .args(["add", "-A"])
-            .current_dir(path)
-            .status()
+        homeboy_test_support::git::GitFixture::new(path.as_ref())
+            .try_execute(&["add", "-A"])
+            .map(|output| output.status)
             .unwrap();
         let staged = get_uncommitted_changes(path).unwrap();
         assert!(staged.staged.contains(&"old name.txt".to_string()));
@@ -875,8 +878,8 @@ mod tests {
         );
         git(source_path, &["push", "-q", "upstream", "main", "feature"]);
 
-        let clone = Command::new("git")
-            .args([
+        let clone = homeboy_test_support::git::GitFixture::new(std::path::Path::new("."))
+            .try_execute(&[
                 "clone",
                 "--depth=1",
                 "--branch",
@@ -884,7 +887,6 @@ mod tests {
                 &format!("file://{}", remote.display()),
                 checkout.to_str().expect("utf-8 checkout path"),
             ])
-            .output()
             .expect("clone shallow checkout");
         assert!(clone.status.success(), "shallow clone must succeed");
         let checkout_path = checkout.to_str().expect("utf-8 checkout path");
@@ -944,8 +946,8 @@ mod tests {
         );
         git(source_path, &["push", "-q", "origin", "main", "feature"]);
 
-        let clone = Command::new("git")
-            .args([
+        let clone = homeboy_test_support::git::GitFixture::new(std::path::Path::new("."))
+            .try_execute(&[
                 "clone",
                 "-q",
                 "--branch",
@@ -953,7 +955,6 @@ mod tests {
                 &format!("file://{}", remote.display()),
                 checkout.to_str().expect("utf-8 checkout path"),
             ])
-            .output()
             .expect("clone full checkout");
         assert!(clone.status.success(), "full clone must succeed");
         let checkout_path = checkout.to_str().expect("utf-8 checkout path");
@@ -996,10 +997,9 @@ mod tests {
             ["config", "user.email", "test@example.com"].as_slice(),
             ["config", "user.name", "Test"].as_slice(),
         ] {
-            assert!(Command::new("git")
-                .args(args)
-                .current_dir(path)
-                .status()
+            assert!(homeboy_test_support::git::GitFixture::new(path.as_ref())
+                .try_execute(args)
+                .map(|output| output.status)
                 .unwrap()
                 .success());
         }
@@ -1008,10 +1008,9 @@ mod tests {
             ["add", "."].as_slice(),
             ["commit", "-q", "-m", "initial"].as_slice(),
         ] {
-            assert!(Command::new("git")
-                .args(args)
-                .current_dir(path)
-                .status()
+            assert!(homeboy_test_support::git::GitFixture::new(path.as_ref())
+                .try_execute(args)
+                .map(|output| output.status)
                 .unwrap()
                 .success());
         }

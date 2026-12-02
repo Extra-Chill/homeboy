@@ -1191,11 +1191,8 @@ mod tests {
     fn component_changed_raw_matrix() {
         let dir = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
-            let output = std::process::Command::new("git")
-                .arg("-C")
-                .arg(dir.path())
-                .args(args)
-                .output()
+            let output = homeboy_test_support::git::GitFixture::new(dir.path())
+                .try_execute(&args)
                 .unwrap();
             assert!(
                 output.status.success(),
@@ -1377,10 +1374,9 @@ mod tests {
                 let repo = temp.path().join(name);
                 fs::create_dir_all(&repo).unwrap();
                 for args in [vec!["init", "-q"], vec!["remote", "add", "origin", remote]] {
-                    assert!(std::process::Command::new("git")
-                        .args(args)
-                        .current_dir(&repo)
-                        .status()
+                    assert!(homeboy_test_support::git::GitFixture::new(&repo)
+                        .try_execute(&args)
+                        .map(|output| output.status)
                         .unwrap()
                         .success());
                 }

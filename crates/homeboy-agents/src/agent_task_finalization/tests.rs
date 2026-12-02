@@ -16,7 +16,6 @@ use homeboy_core::run_lifecycle_record::{
     ExternalRuntimeId, ProviderRuntimeLifecycle, ProviderRuntimeState, RunExecutionLifecycle,
 };
 use homeboy_lifecycle_contract::RunExecutionState;
-use std::process::Command;
 
 /// Finalization reads `options.run_id`'s durable lifecycle record from the
 /// ambient store. Without its own isolated home a test resolves that store
@@ -2152,26 +2151,11 @@ fn real_git_repo() -> tempfile::TempDir {
         ["config", "user.email", "test@example.com"].as_slice(),
         ["config", "user.name", "Test"].as_slice(),
     ] {
-        assert!(Command::new("git")
-            .args(args)
-            .current_dir(dir.path())
-            .status()
-            .unwrap()
-            .success());
+        homeboy_test_support::git::run(dir.path(), args);
     }
     std::fs::write(dir.path().join("base"), "base").unwrap();
-    assert!(Command::new("git")
-        .args(["add", "base"])
-        .current_dir(dir.path())
-        .status()
-        .unwrap()
-        .success());
-    assert!(Command::new("git")
-        .args(["commit", "-m", "base"])
-        .current_dir(dir.path())
-        .status()
-        .unwrap()
-        .success());
+    homeboy_test_support::git::run(dir.path(), &["add", "base"]);
+    homeboy_test_support::git::run(dir.path(), &["commit", "-m", "base"]);
     dir
 }
 
@@ -2179,11 +2163,7 @@ fn real_git_repo() -> tempfile::TempDir {
 fn evidence_additions_use_real_candidate_tree_not_worktree_or_deletions() {
     let repo = real_git_repo();
     let git = |args: &[&str]| {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(repo.path())
-            .output()
-            .unwrap();
+        let output = homeboy_test_support::git::GitFixture::new(repo.path()).execute(args);
         assert!(output.status.success());
         String::from_utf8(output.stdout).unwrap().trim().to_string()
     };

@@ -587,7 +587,6 @@ mod tests {
     use crate::extension::trace::run::run_trace_workflow;
     use homeboy_core::engine::run_dir::RunDir;
     use homeboy_extension_contract::ExtensionCapability;
-    use std::process::Command;
 
     #[test]
     fn canonical_trace_refuses_dirty_checkout_before_workload_execution() {
@@ -742,7 +741,9 @@ mod tests {
         let source = tempfile::tempdir().unwrap();
         let target = tempfile::tempdir().unwrap();
         init_git_repo(source.path());
-        let sha = git_stdout(source.path(), &["rev-parse", "HEAD"]).unwrap();
+        let sha = homeboy_test_support::git::GitFixture::new(source.path())
+            .optional_output(&["rev-parse", "HEAD"])
+            .unwrap();
         git(
             source.path(),
             &[
@@ -773,7 +774,9 @@ mod tests {
         let source = tempfile::tempdir().unwrap();
         let target = tempfile::tempdir().unwrap();
         init_git_repo(source.path());
-        let sha = git_stdout(source.path(), &["rev-parse", "HEAD"]).unwrap();
+        let sha = homeboy_test_support::git::GitFixture::new(source.path())
+            .optional_output(&["rev-parse", "HEAD"])
+            .unwrap();
         git(
             source.path(),
             &[
@@ -809,7 +812,9 @@ mod tests {
         let source = tempfile::tempdir().unwrap();
         let target = tempfile::tempdir().unwrap();
         init_git_repo(source.path());
-        let sha = git_stdout(source.path(), &["rev-parse", "HEAD"]).unwrap();
+        let sha = homeboy_test_support::git::GitFixture::new(source.path())
+            .optional_output(&["rev-parse", "HEAD"])
+            .unwrap();
         git(
             source.path(),
             &[
@@ -1005,16 +1010,4 @@ mod tests {
     }
 
     use crate::test_support::run_git_command as git;
-
-    fn git_stdout(path: &std::path::Path, args: &[&str]) -> Option<String> {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(path)
-            .output()
-            .ok()?;
-        output
-            .status
-            .success()
-            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
-    }
 }

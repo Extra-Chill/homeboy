@@ -121,12 +121,12 @@ pub use primitives::{
     clone_repo, clone_repo_at_ref, clone_repo_at_ref_with_timeout, commit_staged_with_author,
     default_branch_name, default_remote_branch, default_remote_branch_until,
     fetch_and_merge_upstream_ff_only, fetch_remote_tracking_refs_until, get_component_path_prefix,
-    get_git_root, get_git_root_with_timeout, git_probe_path, has_staged_changes,
+    get_git_root, get_git_root_with_timeout, git_command, git_probe_path, has_staged_changes,
     is_workdir_clean_or_not_git, pull_repo, remote_revision, resolve_default_remote,
-    resolve_default_remote_until, run_git, run_git_bytes_with_env, run_git_output,
-    run_git_output_with_env, run_git_output_with_env_timeout,
-    run_git_remote_tracking_operation_until, run_git_with_env, run_git_with_env_timeout, stage_all,
-    update_to_remote_default_branch,
+    resolve_default_remote_until, run_git, run_git_bytes_with_env, run_git_complete_output_timeout,
+    run_git_output, run_git_output_with_env, run_git_output_with_env_timeout,
+    run_git_remote_tracking_operation_until, run_git_trimmed, run_git_trimmed_with_env,
+    run_git_with_env, run_git_with_env_timeout, stage_all, update_to_remote_default_branch,
 };
 pub use primitives::{is_git_repo, is_tracked_path};
 pub use primitives_query::{
@@ -150,14 +150,6 @@ pub use transport::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::Path;
-use std::process::Command;
-
-fn execute_git(path: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
-    let mut command = Command::new("git");
-    command.args(args).current_dir(path);
-    transport::apply_configured_transport(&mut command, Path::new(path), args, &[]);
-    command.output()
-}
 
 /// Well-known bot identity for CI commits.
 pub const BOT_NAME: &str = "homeboy-ci[bot]";
@@ -352,7 +344,7 @@ fn effective_identity(path: &str, variable: &str) -> crate::error::Result<GitIde
 }
 
 fn git_config(path: &str, args: &[&str]) -> crate::error::Result<String> {
-    let output = execute_git(path, args)
+    let output = run_git_output(Path::new(path), args, "git config")
         .map_err(|error| crate::error::Error::git_command_failed(error.to_string()))?;
     if output.status.success() {
         return Ok(String::from_utf8_lossy(&output.stdout).trim().to_string());
@@ -485,7 +477,7 @@ pub(crate) fn run_resolved_git(
     args: &[&str],
 ) -> crate::error::Result<operation_output::GitOutput> {
     let (id, path) = resolve_target(component_id, path_override)?;
-    let output = execute_git(&path, args)
+    let output = run_git_output(Path::new(&path), args, "git operation")
         .map_err(|e| crate::error::Error::git_command_failed(e.to_string()))?;
     Ok(operation_output::GitOutput::from_output(
         id, path, operation, output,
@@ -498,7 +490,7 @@ mod identity_tests {
     use crate::defaults::{save_config, GitHostConfig, HomeboyConfig};
     use crate::test_support::with_isolated_home;
     use std::collections::HashMap;
-    use std::process::Command;
+
     use std::sync::{Mutex, MutexGuard, OnceLock};
 
     #[test]
@@ -538,10 +530,9 @@ mod identity_tests {
                 vec!["config", "user.name", "Existing Author"],
                 vec!["config", "user.email", "author@example.test"],
             ] {
-                let status = Command::new("git")
-                    .args(args)
-                    .current_dir(repo)
-                    .status()
+                let status = homeboy_test_support::git::GitFixture::new(repo.as_ref())
+                    .try_execute(&args)
+                    .map(|output| output.status)
                     .expect("run git");
                 assert!(status.success());
             }
@@ -751,10 +742,9 @@ mod identity_tests {
     }
 
     fn run_identity_git(path: &Path, args: &[&str]) {
-        let status = Command::new("git")
-            .args(args)
-            .current_dir(path)
-            .status()
+        let status = homeboy_test_support::git::GitFixture::new(path.as_ref())
+            .try_execute(&args)
+            .map(|output| output.status)
             .expect("run git");
         assert!(status.success());
     }
@@ -866,10 +856,8 @@ mod resolve_target_tests {
         .unwrap();
 
         // git init so detect_git_root can find the root.
-        std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&repo)
-            .output()
+        homeboy_test_support::git::GitFixture::new(&repo)
+            .try_execute(&["init", "-q"])
             .expect("git init");
 
         let subdir = repo.join("subdir");

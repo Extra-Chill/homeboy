@@ -11,7 +11,7 @@ use crate::error::{Error, Result};
 use super::operation_output::GitOutput;
 use super::operations::execute_git_for_release;
 use super::primitives_query::short_head_revision;
-use super::{execute_git, resolve_target};
+use super::{resolve_target, run_git_output};
 
 pub fn tag(
     component_id: Option<&str>,
@@ -257,8 +257,11 @@ pub fn is_ancestor(path: &str, ancestor: &str, descendant: &str) -> Result<bool>
 /// Delete a local tag. No-op-safe: returns the git output for inspection.
 pub fn delete_local_tag(path: &str, tag_name: &str) -> Result<GitOutput> {
     let (id, resolved) = resolve_target(None, Some(path))?;
-    let output = execute_git(&resolved, &["tag", "-d", tag_name])
-        .map_err(|e| Error::git_command_failed(e.to_string()))?;
+    let output = run_git_output(
+        std::path::Path::new(&resolved),
+        &["tag", "-d", tag_name],
+        "git operation",
+    )?;
     Ok(GitOutput::from_output(id, resolved, "tag.delete", output))
 }
 
@@ -267,8 +270,11 @@ pub fn delete_remote_tag(path: &str, tag_name: &str) -> Result<GitOutput> {
     let (id, resolved) = resolve_target(None, Some(path))?;
     let remote = super::resolve_default_remote(Path::new(&resolved));
     let refspec = format!(":refs/tags/{}", tag_name);
-    let output = execute_git(&resolved, &["push", &remote, &refspec])
-        .map_err(|e| Error::git_command_failed(e.to_string()))?;
+    let output = run_git_output(
+        std::path::Path::new(&resolved),
+        &["push", &remote, &refspec],
+        "git operation",
+    )?;
     Ok(GitOutput::from_output(
         id,
         resolved,
@@ -302,10 +308,8 @@ mod is_ancestor_tests {
     }
 
     fn rev(dir: &std::path::Path, refname: &str) -> String {
-        let output = Command::new("git")
-            .args(["rev-parse", refname])
-            .current_dir(dir)
-            .output()
+        let output = homeboy_test_support::git::GitFixture::new(dir.as_ref())
+            .try_execute(&["rev-parse", refname])
             .expect("spawn git");
         String::from_utf8_lossy(&output.stdout).trim().to_string()
     }

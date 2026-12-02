@@ -3423,7 +3423,6 @@ mod terminal_exit_code_tests {
 mod tests {
     use std::collections::HashMap;
     use std::path::Path;
-    use std::process::Command;
     use std::sync::Arc;
 
     use super::*;
@@ -3690,11 +3689,7 @@ mod tests {
 
     fn initialize_workspace(path: &Path) {
         let git = |args: &[&str]| {
-            let output = Command::new("git")
-                .args(args)
-                .current_dir(path)
-                .output()
-                .expect("run git fixture command");
+            let output = homeboy_test_support::git::GitFixture::new(path).execute(args);
             assert!(
                 output.status.success(),
                 "git {args:?} failed: {}",

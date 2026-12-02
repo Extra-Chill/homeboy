@@ -17,19 +17,6 @@ struct CandidateRepoProbe {
     path: PathBuf,
 }
 
-fn git(path: &Path, args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(path)
-        .args(args)
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
 /// The candidate commit the record names: the harvested commit first, then
 /// the promotion report's candidate.
 fn candidate_sha(record: &AgentTaskRunRecord) -> Option<String> {
@@ -101,13 +88,18 @@ fn probes(record: &AgentTaskRunRecord, recipe_source: Option<&str>) -> Vec<Candi
 }
 
 fn holds_commit(path: &Path, sha: &str) -> bool {
-    path.is_dir() && git(path, &["cat-file", "-e", &format!("{sha}^{{commit}}")]).is_some()
+    path.is_dir()
+        && homeboy_core::git::output_allow_empty(
+            path,
+            &["cat-file", "-e", &format!("{sha}^{{commit}}")],
+        )
+        .is_some()
 }
 
 /// The worktree root for `path`, so the reported location is a directory an
 /// operator can `git -C` into from any cwd.
 fn worktree_root(path: &Path) -> PathBuf {
-    git(path, &["rev-parse", "--show-toplevel"])
+    homeboy_core::git::output_allow_empty(path, &["rev-parse", "--show-toplevel"])
         .map(PathBuf::from)
         .or_else(|| path.canonicalize().ok())
         .unwrap_or_else(|| path.to_path_buf())
@@ -141,7 +133,11 @@ pub(crate) fn candidate_location_from(
     let root = worktree_root(&found.path);
     let display = root.to_string_lossy().into_owned();
     let ref_resolves = reference.is_some_and(|reference| {
-        git(&root, &["rev-parse", "--verify", "--quiet", reference]).is_some()
+        homeboy_core::git::output_allow_empty(
+            &root,
+            &["rev-parse", "--verify", "--quiet", reference],
+        )
+        .is_some()
     });
     let mut location = json!({
         "candidate_repo_path": display,
@@ -162,7 +158,7 @@ pub(crate) fn candidate_location_from(
             ));
         }
     }
-    if let Some(git_dir) = git(
+    if let Some(git_dir) = homeboy_core::git::output_allow_empty(
         &root,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     ) {
@@ -206,23 +202,12 @@ mod tests {
     use super::*;
     use crate::commands::agent_task::tests::support::with_isolated_home;
 
-    fn run_git(path: &Path, args: &[&str]) -> String {
-        let output = std::process::Command::new("git")
-            .arg("-C")
-            .arg(path)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "git {args:?}: {output:?}");
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
-    }
-
     fn repo(path: &Path) {
         std::fs::create_dir_all(path).unwrap();
-        run_git(path, &["init", "-q"]);
-        run_git(path, &["config", "user.email", "t@example.com"]);
-        run_git(path, &["config", "user.name", "t"]);
-        run_git(path, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        homeboy_test_support::git::output(path, &["init", "-q"]);
+        homeboy_test_support::git::output(path, &["config", "user.email", "t@example.com"]);
+        homeboy_test_support::git::output(path, &["config", "user.name", "t"]);
+        homeboy_test_support::git::output(path, &["commit", "-q", "--allow-empty", "-m", "base"]);
     }
 
     /// A real durable lifecycle record, so the projection reads exactly what
@@ -247,16 +232,15 @@ mod tests {
             let source = home.path().join("cook-source");
             repo(&source);
             std::fs::write(source.join("change.txt"), "candidate").unwrap();
-            run_git(&source, &["add", "change.txt"]);
-            run_git(&source, &["commit", "-q", "-m", "candidate"]);
-            let sha = run_git(&source, &["rev-parse", "HEAD"]);
+            homeboy_test_support::git::output(&source, &["add", "change.txt"]);
+            homeboy_test_support::git::output(&source, &["commit", "-q", "-m", "candidate"]);
+            let sha = homeboy_test_support::git::output(&source, &["rev-parse", "HEAD"]);
             // The caller's cwd is a third repository that knows nothing of it.
             let caller = home.path().join("caller-cwd");
             repo(&caller);
-            assert!(std::process::Command::new("git")
-                .current_dir(&caller)
-                .args(["cat-file", "-e", &sha])
-                .status()
+            assert!(homeboy_test_support::git::GitFixture::new(&caller)
+                .try_execute(&["cat-file", "-e", &sha])
+                .map(|output| output.status)
                 .unwrap()
                 .code()
                 .is_some_and(|code| code != 0));
@@ -280,10 +264,9 @@ mod tests {
             assert!(location["candidate_repo_note"].is_string());
             assert_eq!(location["candidate_ref_resolves"], false);
             // The reported path proves the object from the caller's cwd.
-            assert!(std::process::Command::new("git")
-                .current_dir(&caller)
-                .args(["-C", path, "cat-file", "-e", &sha])
-                .status()
+            assert!(homeboy_test_support::git::GitFixture::new(&caller)
+                .try_execute(&["-C", path, "cat-file", "-e", &sha])
+                .map(|output| output.status)
                 .unwrap()
                 .success());
             assert!(location["candidate_inspect_command"]
@@ -298,8 +281,8 @@ mod tests {
         with_isolated_home(|home| {
             let destination = home.path().join("destination");
             repo(&destination);
-            let sha = run_git(&destination, &["rev-parse", "HEAD"]);
-            run_git(
+            let sha = homeboy_test_support::git::output(&destination, &["rev-parse", "HEAD"]);
+            homeboy_test_support::git::output(
                 &destination,
                 &["update-ref", "refs/homeboy/candidates/cook", &sha],
             );

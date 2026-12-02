@@ -1,3 +1,4 @@
+use homeboy_core::git::run_git_trimmed;
 use std::path::Path;
 
 use super::*;
@@ -45,7 +46,7 @@ pub(super) fn validate_and_apply_candidate_adoption(
     }
     crate::agent_task_promotion::validate_candidate_commit(Path::new(root), candidate)
         .map_err(|error| candidate_adoption_failure(error.message))?;
-    super::git_output(
+    run_git_trimmed(
         Path::new(root),
         &["checkout", "--detach", &candidate.candidate_sha],
     )

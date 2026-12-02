@@ -2548,10 +2548,9 @@ mod tests {
                     "candidate",
                 ],
             ] {
-                assert!(std::process::Command::new("git")
-                    .args(args)
-                    .current_dir(temp.path())
-                    .status()
+                assert!(homeboy_test_support::git::GitFixture::new(temp.path())
+                    .try_execute(&args)
+                    .map(|output| output.status)
                     .unwrap()
                     .success());
             }

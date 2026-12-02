@@ -25,23 +25,69 @@ impl<'a> GitFixture<'a> {
     }
 
     pub fn execute(&self, args: &[&str]) -> Output {
-        self.execute_with_env(args, &[])
+        self.try_execute(args).expect("git fixture command")
     }
 
-    pub fn execute_with_env(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
+    pub fn succeeds(&self, args: &[&str]) -> bool {
+        self.try_execute(args)
+            .is_ok_and(|output| output.status.success())
+    }
+
+    pub fn optional_output(&self, args: &[&str]) -> Option<String> {
+        let output = self.try_execute(args).ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+
+    pub fn output(&self, args: &[&str]) -> String {
+        let output = self.execute(args);
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    pub fn run(&self, args: &[&str]) {
+        self.output(args);
+    }
+
+    pub fn execute_with_env(
+        &self,
+        args: &[&str],
+        env: &[(&str, impl AsRef<std::ffi::OsStr>)],
+    ) -> Output {
+        self.try_execute_with_env(args, env)
+            .expect("git fixture command")
+    }
+
+    pub fn try_execute(&self, args: &[&str]) -> std::io::Result<Output> {
+        self.try_execute_with_env(args, &[] as &[(&str, &str)])
+    }
+
+    fn try_execute_with_env(
+        &self,
+        args: &[&str],
+        env: &[(&str, impl AsRef<std::ffi::OsStr>)],
+    ) -> std::io::Result<Output> {
         let mut command = Command::new("git");
-        command.args(args).current_dir(self.repo);
+        command.current_dir(self.repo);
+        // A leading `-c` identity is a default: repository config is outranked,
+        // but a caller's own later `-c user.*` (e.g. a Cook author) still wins.
         if let Some((name, email)) = self.identity {
             command
-                .env("GIT_AUTHOR_NAME", name)
-                .env("GIT_AUTHOR_EMAIL", email)
-                .env("GIT_COMMITTER_NAME", name)
-                .env("GIT_COMMITTER_EMAIL", email);
+                .arg("-c")
+                .arg(format!("user.name={name}"))
+                .arg("-c")
+                .arg(format!("user.email={email}"));
         }
+        command.args(args);
         command
-            .envs(env.iter().copied())
+            .envs(env.iter().map(|(key, value)| (key, value.as_ref())))
             .output()
-            .expect("git fixture command")
     }
 }
 

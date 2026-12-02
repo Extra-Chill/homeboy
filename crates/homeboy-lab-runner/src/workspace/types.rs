@@ -84,11 +84,7 @@ pub(crate) fn default_excludes_for(path: &std::path::Path) -> Vec<String> {
 }
 
 fn git_paths(path: &std::path::Path, args: &[&str]) -> Option<Vec<String>> {
-    let output = std::process::Command::new("git")
-        .args(args)
-        .current_dir(path)
-        .output()
-        .ok()?;
+    let output = homeboy_core::git::run_git_output(path.as_ref(), args, "git").ok()?;
     if !output.status.success() {
         return None;
     }

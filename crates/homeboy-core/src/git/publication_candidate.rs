@@ -13,11 +13,7 @@ pub fn publication_candidate(path: &str, revision: &str, title: &str) -> Result<
     }
     let identity = super::validate_publication_identity(path)?;
     let git = |args: &[&str]| -> Result<String> {
-        let output = std::process::Command::new("git")
-            .arg("-C")
-            .arg(path)
-            .args(args)
-            .output()
+        let output = crate::git::run_git_output(path.as_ref(), args, "git")
             .map_err(|e| Error::internal_io(e.to_string(), None))?;
         if !output.status.success() {
             return Err(Error::validation_invalid_argument(
@@ -36,16 +32,24 @@ pub fn publication_candidate(path: &str, revision: &str, title: &str) -> Result<
         args.extend(["-p", parent]);
     }
     args.extend(["-m", title]);
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(path)
-        .args(args)
-        .env("GIT_AUTHOR_NAME", &identity.name)
-        .env("GIT_AUTHOR_EMAIL", &identity.email)
-        .env("GIT_COMMITTER_NAME", &identity.committer_name)
-        .env("GIT_COMMITTER_EMAIL", &identity.committer_email)
-        .output()
-        .map_err(|e| Error::internal_io(e.to_string(), None))?;
+    let output = crate::git::run_git_output_with_env(
+        path.as_ref(),
+        &args,
+        "git",
+        &[
+            ("GIT_AUTHOR_NAME".to_string(), identity.name.to_string()),
+            ("GIT_AUTHOR_EMAIL".to_string(), identity.email.to_string()),
+            (
+                "GIT_COMMITTER_NAME".to_string(),
+                identity.committer_name.to_string(),
+            ),
+            (
+                "GIT_COMMITTER_EMAIL".to_string(),
+                identity.committer_email.to_string(),
+            ),
+        ],
+    )
+    .map_err(|e| Error::internal_io(e.to_string(), None))?;
     if !output.status.success() {
         return Err(Error::validation_invalid_argument(
             "candidate",

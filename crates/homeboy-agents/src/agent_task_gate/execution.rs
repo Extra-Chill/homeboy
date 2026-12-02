@@ -429,11 +429,12 @@ pub(super) fn run_gate_argv(
     declared_plan: Option<&homeboy_engine_primitives::test_execution::TestExecutionPlan>,
 ) -> Result<AgentTaskGateReport> {
     if let Some(base) = component_lint_base(command) {
-        if !Command::new("git")
-            .args(["cat-file", "-e", &format!("{base}^{{commit}}")])
-            .current_dir(cwd)
-            .output()
-            .is_ok_and(|output| output.status.success())
+        if !homeboy_core::git::run_git_output(
+            cwd,
+            &["cat-file", "-e", &format!("{base}^{{commit}}")],
+            "resolve gate base",
+        )
+        .is_ok_and(|output| output.status.success())
         {
             return Ok(placement::gate_non_execution_report(
                 index,
@@ -586,10 +587,11 @@ pub(super) fn run_gate_argv_local(
     declared_plan: Option<&homeboy_engine_primitives::test_execution::TestExecutionPlan>,
 ) -> Result<AgentTaskGateReport> {
     if let Some(base) = component_lint_base(command) {
-        let resolved = Command::new("git")
-            .args(["cat-file", "-e", &format!("{base}^{{commit}}")])
-            .current_dir(cwd)
-            .output();
+        let resolved = homeboy_core::git::run_git_output(
+            cwd,
+            &["cat-file", "-e", &format!("{base}^{{commit}}")],
+            "resolve gate base",
+        );
         if !resolved.is_ok_and(|output| output.status.success()) {
             let error = Error::invalid_argument(
                 "gate.base",

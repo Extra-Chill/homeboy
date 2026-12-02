@@ -58,7 +58,14 @@ pub fn candidate_fingerprint(path: &str) -> Result<AgentTaskPromotionCandidate> 
         });
     }
 
-    let git = |args: &[&str]| run_git(path, args);
+    let git = |args: &[&str]| {
+        homeboy_core::git::run_git_bytes_with_env(
+            Path::new(path),
+            args,
+            "fingerprint candidate workspace",
+            &[],
+        )
+    };
     let head = text(git(&["rev-parse", "HEAD"])?).trim().to_string();
     reject_gitlinks(&git)?;
     let untracked = paths(git(&["ls-files", "--others", "--exclude-standard", "-z"])?);
@@ -101,9 +108,11 @@ pub fn candidate_fingerprint(path: &str) -> Result<AgentTaskPromotionCandidate> 
 /// stat data, so every working-tree file is re-hashed.
 fn candidate_tree(path: &str) -> Result<String> {
     let scratch = || homeboy_core::git::private_index(Path::new(path));
-    let real_index = text(run_git(
-        path,
+    let real_index = text(homeboy_core::git::run_git_bytes_with_env(
+        Path::new(path),
         &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+        "fingerprint candidate workspace",
+        &[],
     )?);
     let real_index = Path::new(real_index.trim());
     let candidate = scratch()?;
@@ -232,19 +241,9 @@ fn validate_untracked(root: &str, relative: &str) -> Result<()> {
 fn text(bytes: Vec<u8>) -> String {
     String::from_utf8_lossy(&bytes).to_string()
 }
-fn run_git(path: &str, args: &[&str]) -> Result<Vec<u8>> {
-    homeboy_core::git::run_git_bytes_with_env(
-        Path::new(path),
-        args,
-        "fingerprint Cook candidate",
-        &[],
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
     fn repo() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         for args in [
@@ -252,26 +251,20 @@ mod tests {
             ["config", "user.email", "test@example.com"].as_slice(),
             ["config", "user.name", "Test"].as_slice(),
         ] {
-            Command::new("git")
-                .args(args)
-                .current_dir(dir.path())
-                .status()
-                .unwrap();
+            homeboy_test_support::git::GitFixture::new(dir.path())
+                .execute(args)
+                .status;
         }
         dir
     }
     fn commit(dir: &tempfile::TempDir, name: &str) {
         std::fs::write(dir.path().join(name), "one").unwrap();
-        Command::new("git")
-            .args(["add", name])
-            .current_dir(dir.path())
-            .status()
-            .unwrap();
-        Command::new("git")
-            .args(["commit", "-m", name])
-            .current_dir(dir.path())
-            .status()
-            .unwrap();
+        homeboy_test_support::git::GitFixture::new(dir.path())
+            .execute(&["add", name])
+            .status;
+        homeboy_test_support::git::GitFixture::new(dir.path())
+            .execute(&["commit", "-m", name])
+            .status;
     }
     fn fingerprint(dir: &tempfile::TempDir) -> AgentTaskCandidateFingerprint {
         let AgentTaskPromotionCandidate::Git { fingerprint } =
@@ -288,8 +281,13 @@ mod tests {
         commit(&dir, "a");
         std::fs::write(dir.path().join("a"), "two").unwrap();
 
-        let error = run_git(dir.path().to_str().unwrap(), &["diff", "--quiet"])
-            .expect_err("dirty tree makes diff --quiet fail");
+        let error = homeboy_core::git::run_git_bytes_with_env(
+            Path::new(dir.path().to_str().unwrap()),
+            &["diff", "--quiet"],
+            "fingerprint candidate workspace",
+            &[],
+        )
+        .expect_err("dirty tree makes diff --quiet fail");
 
         assert!(!error.message.trim().is_empty());
         assert_eq!(error.details["command"], "git diff --quiet");
@@ -322,9 +320,11 @@ mod tests {
         .unwrap();
         assert_eq!(calls, 2);
         let entries = text(
-            run_git(
-                dir.path().to_str().unwrap(),
+            homeboy_core::git::run_git_bytes_with_env(
+                Path::new(dir.path().to_str().unwrap()),
                 &["ls-tree", "-r", "--name-only", tree.as_deref().unwrap()],
+                "fingerprint candidate workspace",
+                &[],
             )
             .unwrap(),
         );
@@ -401,12 +401,7 @@ mod tests {
             let clean = fingerprint(&dir);
             std::fs::write(dir.path().join(name), "one").unwrap();
             if staged {
-                assert!(Command::new("git")
-                    .args(["add", "-f", name])
-                    .current_dir(dir.path())
-                    .status()
-                    .unwrap()
-                    .success());
+                homeboy_test_support::git::run(dir.path(), &["add", "-f", name]);
             }
             let added = fingerprint(&dir);
             assert_ne!(clean.tree, added.tree, "{name}");
@@ -453,24 +448,21 @@ mod tests {
     fn tracked_gitlink_is_rejected() {
         let dir = repo();
         commit(&dir, "base");
-        let hash = Command::new("git")
-            .args(["hash-object", "-w", "--stdin"])
-            .current_dir(dir.path())
-            .stdin(std::process::Stdio::piped())
-            .output()
-            .unwrap();
+        let hash = homeboy_test_support::git::GitFixture::new(dir.path()).execute(&[
+            "hash-object",
+            "-w",
+            "--stdin",
+        ]);
         // `hash-object` without input deterministically creates the empty blob.
         let hash = String::from_utf8(hash.stdout).unwrap();
-        Command::new("git")
-            .args([
+        homeboy_test_support::git::GitFixture::new(dir.path())
+            .execute(&[
                 "update-index",
                 "--add",
                 "--cacheinfo",
                 &format!("160000,{},module", hash.trim()),
             ])
-            .current_dir(dir.path())
-            .status()
-            .unwrap();
+            .status;
         assert!(candidate_fingerprint(dir.path().to_str().unwrap()).is_err());
     }
 

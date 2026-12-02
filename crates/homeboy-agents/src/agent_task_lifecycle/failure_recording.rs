@@ -3,7 +3,6 @@ use super::*;
 use homeboy_engine_primitives::content_hash;
 use sha2::Digest;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 const HARVEST_GIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -470,7 +469,14 @@ fn harvest_git_workspace_candidate(
     let Ok(root) = root.canonicalize() else {
         return;
     };
-    let Ok(top_level) = git_output(&root, &["rev-parse", "--show-toplevel"]) else {
+    let Ok(top_level) = homeboy_core::git::run_git_complete_output_timeout(
+        &root,
+        &["rev-parse", "--show-toplevel"],
+        "harvest git metadata",
+        HARVEST_GIT_TIMEOUT,
+        MAX_GIT_METADATA_BYTES,
+    )
+    .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned()) else {
         return;
     };
     let Ok(top_level) = PathBuf::from(top_level).canonicalize() else {
@@ -479,7 +485,14 @@ fn harvest_git_workspace_candidate(
     if top_level != root {
         return;
     }
-    let Ok(base) = git_output(&root, &["rev-parse", "HEAD"]) else {
+    let Ok(base) = homeboy_core::git::run_git_complete_output_timeout(
+        &root,
+        &["rev-parse", "HEAD"],
+        "harvest git metadata",
+        HARVEST_GIT_TIMEOUT,
+        MAX_GIT_METADATA_BYTES,
+    )
+    .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned()) else {
         return;
     };
     outcome.candidate = crate::agent_task_scheduler::candidate_from_workspace(
@@ -490,58 +503,6 @@ fn harvest_git_workspace_candidate(
     )
     .ok()
     .flatten();
-}
-
-fn git_output(root: &Path, args: &[&str]) -> Result<String> {
-    let output = bounded_harvest_git(root, args, MAX_GIT_METADATA_BYTES, HARVEST_GIT_TIMEOUT)?;
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
-fn bounded_harvest_git(
-    root: &Path,
-    args: &[&str],
-    byte_limit: usize,
-    timeout: Duration,
-) -> Result<Output> {
-    use homeboy_engine_primitives::command::{
-        wait_with_bounded_output_supervised_owned, ExecutionOwner, SupervisedCommandTermination,
-    };
-
-    let io_error = |error: std::io::Error| {
-        Error::internal_io(error.to_string(), Some("harvest git output".to_string()))
-    };
-    let mut command = Command::new("git");
-    command
-        .current_dir(root)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut owner = ExecutionOwner::spawn(&mut command).map_err(io_error)?;
-    let result = wait_with_bounded_output_supervised_owned(
-        &mut owner,
-        byte_limit,
-        timeout,
-        timeout,
-        || false,
-        |_, _| Ok(()),
-    )
-    .map_err(io_error)?;
-    // Capture retains only a bounded tail while reading. A tail is never a
-    // complete patch (or trustworthy metadata), even when Git exits successfully.
-    if result.termination != SupervisedCommandTermination::Completed
-        || !result.output.status.success()
-        || result.output.capture.stdout.truncated
-        || result.output.capture.stderr.truncated
-    {
-        return Err(Error::validation_invalid_argument(
-            "workspace.root",
-            "Git harvest failed, timed out, or exceeded its output budget",
-            Some(root.display().to_string()),
-            None,
-        ));
-    }
-    Ok(result.output.into_output())
 }
 
 /// Replace only a scheduler-terminal snapshot fence failure with Cook's normal
@@ -2751,15 +2712,16 @@ mod tests {
     fn interrupted_git_timeout_reaps_descendant() {
         let workspace = tempfile::tempdir().unwrap();
         let started = std::time::Instant::now();
-        let result = bounded_harvest_git(
+        let result = homeboy_core::git::run_git_complete_output_timeout(
             workspace.path(),
             &[
                 "-c",
                 "alias.hang=!sleep 60 & child=$!; printf '%s\\n' $child > child.pid; wait $child",
                 "hang",
             ],
-            MAX_GIT_METADATA_BYTES,
+            "harvest git metadata",
             Duration::from_secs(1),
+            MAX_GIT_METADATA_BYTES,
         );
         assert!(
             result.is_err(),
@@ -2785,19 +2747,21 @@ mod tests {
             "alias.overflow=!printf 123456789",
             "alias.overflow=!printf 123456789 >&2",
         ] {
-            assert!(bounded_harvest_git(
+            assert!(homeboy_core::git::run_git_complete_output_timeout(
                 workspace.path(),
                 &["-c", alias, "overflow"],
-                8,
+                "harvest git metadata",
                 HARVEST_GIT_TIMEOUT,
+                8
             )
             .is_err());
         }
-        let output = bounded_harvest_git(
+        let output = homeboy_core::git::run_git_complete_output_timeout(
             workspace.path(),
             &["-c", "alias.exact=!printf 12345678", "exact"],
-            8,
+            "harvest git metadata",
             HARVEST_GIT_TIMEOUT,
+            8,
         )
         .expect("exactly the budget is complete output");
         assert_eq!(output.stdout, b"12345678");
@@ -2872,10 +2836,14 @@ mod tests {
         let candidate = outcome.candidate.unwrap();
         crate::agent_task_promotion::validate_candidate_commit(workspace.path(), &candidate)
             .unwrap();
-        assert!(git_output(
+        assert!(homeboy_core::git::run_git_complete_output_timeout(
             workspace.path(),
-            &["show", &format!("{}:tracked.txt", candidate.candidate_sha)]
+            &["show", &format!("{}:tracked.txt", candidate.candidate_sha)],
+            "harvest git metadata",
+            HARVEST_GIT_TIMEOUT,
+            MAX_GIT_METADATA_BYTES
         )
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
         .unwrap()
         .contains("after"));
     }

@@ -1723,7 +1723,7 @@ mod tests {
     use super::*;
     use homeboy_extension_contract::{TestDriftConfig, TestSettingStringPredicate};
     use std::fs;
-    use std::process::Command;
+
     use tempfile::TempDir;
 
     fn projection(optional: bool) -> TestSecretEnvProjection {
@@ -2453,10 +2453,8 @@ mod tests {
         let root = dir.path();
         let component_root = root.join("wordpress");
         fs::create_dir_all(&component_root).expect("component dir");
-        Command::new("git")
-            .args(["init"])
-            .current_dir(root)
-            .output()
+        homeboy_test_support::git::GitFixture::new(root.as_ref())
+            .try_execute(&["init"])
             .expect("git init");
 
         let nested_component = Component::new(
@@ -2511,10 +2509,8 @@ mod tests {
             vec!["add", "."],
             vec!["commit", "-m", "init"],
         ] {
-            Command::new("git")
-                .args(&args)
-                .current_dir(root)
-                .output()
+            homeboy_test_support::git::GitFixture::new(root.as_ref())
+                .try_execute(&args)
                 .expect("git setup command");
         }
 
@@ -2636,10 +2632,8 @@ mod tests {
             fs::write(root.join(rel), contents).expect("write change");
         }
         for args in [vec!["add", "."], vec!["commit", "-m", "change"]] {
-            Command::new("git")
-                .args(&args)
-                .current_dir(root)
-                .output()
+            homeboy_test_support::git::GitFixture::new(root.as_ref())
+                .try_execute(&args)
                 .expect("git change command");
         }
     }

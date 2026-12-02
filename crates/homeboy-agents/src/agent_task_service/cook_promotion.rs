@@ -6148,43 +6148,32 @@ fn no_changes_adoption_candidate(recipe: &super::AgentTaskCookRecipe) -> Option<
 /// means at least one commit between the two; unrelated histories and a HEAD
 /// equal to base are not adoptable candidates.
 pub(crate) fn head_ahead_of_base(worktree: &std::path::Path, base: &str) -> Option<String> {
-    let head = git_stdout(worktree, &["rev-parse", "--verify", "HEAD^{commit}"])?
-        .trim()
-        .to_string();
-    git_success(worktree, &["merge-base", "--is-ancestor", base, &head])?;
-    let ahead = git_stdout(
+    let head = homeboy_core::git::run_git(
+        worktree,
+        &["rev-parse", "--verify", "HEAD^{commit}"],
+        "inspect Cook candidate history",
+    )
+    .ok()?
+    .trim()
+    .to_string();
+    homeboy_core::git::run_git(
+        worktree,
+        &["merge-base", "--is-ancestor", base, &head],
+        "check Cook candidate ancestry",
+    )
+    .ok()?;
+    let ahead = homeboy_core::git::run_git(
         worktree,
         &["rev-list", "--count", &format!("{base}..{head}")],
-    )?;
+        "inspect Cook candidate history",
+    )
+    .ok()?;
     ahead
         .trim()
         .parse::<u64>()
         .ok()
         .filter(|count| *count > 0)?;
     Some(head)
-}
-
-fn git_success(dir: &std::path::Path, args: &[&str]) -> Option<()> {
-    std::process::Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .status()
-        .ok()
-        .filter(|status| status.success())
-        .map(|_| ())
-}
-
-fn git_stdout(dir: &std::path::Path, args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8(output.stdout).ok())
-        .flatten()
 }
 
 fn delivered_candidate_facts(

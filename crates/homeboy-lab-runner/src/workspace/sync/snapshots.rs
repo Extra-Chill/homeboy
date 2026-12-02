@@ -191,13 +191,13 @@ fn local_workspace_is_reusable(path: &Path) -> bool {
     if !path.join(".git").exists() {
         return true;
     }
-    std::process::Command::new("git")
-        .args(["-C"])
-        .arg(path)
-        .args(["rev-parse", "--verify", "-q", "HEAD"])
-        .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false)
+    homeboy_core::git::run_git_output(
+        path.as_ref(),
+        &["rev-parse", "--verify", "-q", "HEAD"],
+        "git",
+    )
+    .map(|output| output.status.success())
+    .unwrap_or(false)
 }
 
 fn list_local_lab_workspaces(root: &Path, limit: usize) -> Result<Vec<String>> {

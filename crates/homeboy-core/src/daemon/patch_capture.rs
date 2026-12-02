@@ -4,7 +4,6 @@ use serde_json::json;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use crate::error::{Error, Result};
 use crate::observation::{ArtifactRecord, ObservationStore, RunRecord};
@@ -294,14 +293,23 @@ fn persist_patch_run(input: PatchRunInput<'_>) -> Result<()> {
 }
 
 fn normalized_no_index_diff(baseline: &Path, after: &Path) -> Result<String> {
-    let output = Command::new("git")
-        .args(["diff", "--no-index", "--binary", "--"])
-        .arg(baseline)
-        .arg(after)
-        .output()
-        .map_err(|err| {
-            Error::internal_io(err.to_string(), Some("run git diff --no-index".to_string()))
-        })?;
+    let output = crate::git::run_git_output(
+        std::path::Path::new("."),
+        &["diff", "--no-index", "--binary", "--"]
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .chain(
+                [baseline]
+                    .into_iter()
+                    .map(std::ffi::OsString::from)
+                    .chain([after].into_iter().map(std::ffi::OsString::from)),
+            )
+            .collect::<Vec<_>>(),
+        "git",
+    )
+    .map_err(|err| {
+        Error::internal_io(err.to_string(), Some("run git diff --no-index".to_string()))
+    })?;
     let code = output.status.code().unwrap_or(1);
     if code > 1 {
         return Err(Error::internal_unexpected(format!(
@@ -317,17 +325,26 @@ fn normalized_no_index_diff(baseline: &Path, after: &Path) -> Result<String> {
 }
 
 fn no_index_modified_files(baseline: &Path, after: &Path) -> Result<Vec<String>> {
-    let output = Command::new("git")
-        .args(["diff", "--no-index", "--name-only", "--"])
-        .arg(baseline)
-        .arg(after)
-        .output()
-        .map_err(|err| {
-            Error::internal_io(
-                err.to_string(),
-                Some("run git diff --name-only".to_string()),
+    let output = crate::git::run_git_output(
+        std::path::Path::new("."),
+        &["diff", "--no-index", "--name-only", "--"]
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .chain(
+                [baseline]
+                    .into_iter()
+                    .map(std::ffi::OsString::from)
+                    .chain([after].into_iter().map(std::ffi::OsString::from)),
             )
-        })?;
+            .collect::<Vec<_>>(),
+        "git",
+    )
+    .map_err(|err| {
+        Error::internal_io(
+            err.to_string(),
+            Some("run git diff --name-only".to_string()),
+        )
+    })?;
     let code = output.status.code().unwrap_or(1);
     if code > 1 {
         return Err(Error::internal_unexpected(format!(

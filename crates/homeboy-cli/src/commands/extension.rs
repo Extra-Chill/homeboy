@@ -2037,37 +2037,50 @@ mod tests {
             let remote = root.join("remote.git");
             let seed = root.join("seed");
             let linked = root.join("linked");
-            assert!(git(
-                &root,
-                &["init", "--bare", "--quiet", remote.to_str().unwrap()]
-            ));
-            assert!(git(&root, &["init", "--quiet", seed.to_str().unwrap()]));
-            assert!(git(&seed, &["checkout", "--quiet", "-b", "main"]));
+            assert!(
+                homeboy_test_support::git::GitFixture::new(&root).succeeds(&[
+                    "init",
+                    "--bare",
+                    "--quiet",
+                    remote.to_str().unwrap()
+                ])
+            );
+            assert!(
+                homeboy_test_support::git::GitFixture::new(&root).succeeds(&[
+                    "init",
+                    "--quiet",
+                    seed.to_str().unwrap()
+                ])
+            );
+            assert!(homeboy_test_support::git::GitFixture::new(&seed)
+                .succeeds(&["checkout", "--quiet", "-b", "main"]));
             write_convergence_manifest(&seed, ">=0.0.0");
-            assert!(git(
-                &seed,
-                &["remote", "add", "origin", remote.to_str().unwrap()]
-            ));
+            assert!(
+                homeboy_test_support::git::GitFixture::new(&seed).succeeds(&[
+                    "remote",
+                    "add",
+                    "origin",
+                    remote.to_str().unwrap()
+                ])
+            );
             commit_and_push(&seed, "initial");
-            assert!(git(
-                &root,
-                &[
+            assert!(
+                homeboy_test_support::git::GitFixture::new(&root).succeeds(&[
                     "--git-dir",
                     remote.to_str().unwrap(),
                     "symbolic-ref",
                     "HEAD",
                     "refs/heads/main"
-                ]
-            ));
-            assert!(git(
-                &root,
-                &[
+                ])
+            );
+            assert!(
+                homeboy_test_support::git::GitFixture::new(&root).succeeds(&[
                     "clone",
                     "--quiet",
                     remote.to_str().unwrap(),
                     linked.to_str().unwrap()
-                ]
-            ));
+                ])
+            );
 
             let extensions = root.join(".config/homeboy/extensions");
             fs::create_dir_all(&extensions).expect("extensions dir");
@@ -2177,32 +2190,26 @@ mod tests {
 
     #[cfg(unix)]
     fn commit_and_push(repo: &Path, message: &str) {
-        assert!(git(repo, &["add", "."]));
-        assert!(git(
-            repo,
-            &[
-                "-c",
-                "user.email=test@example.com",
-                "-c",
-                "user.name=test",
-                "commit",
-                "--quiet",
-                "-m",
-                message
-            ]
-        ));
-        assert!(git(repo, &["push", "--quiet", "origin", "HEAD:main"]));
+        assert!(homeboy_test_support::git::GitFixture::new(repo).succeeds(&["add", "."]));
+        assert!(homeboy_test_support::git::GitFixture::new(repo).succeeds(&[
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "user.name=test",
+            "commit",
+            "--quiet",
+            "-m",
+            message
+        ]));
+        assert!(homeboy_test_support::git::GitFixture::new(repo).succeeds(&[
+            "push",
+            "--quiet",
+            "origin",
+            "HEAD:main"
+        ]));
     }
 
     #[cfg(unix)]
-    fn git(path: &Path, args: &[&str]) -> bool {
-        Command::new("git")
-            .args(args)
-            .current_dir(path)
-            .status()
-            .is_ok_and(|status| status.success())
-    }
-
     struct BlockedControllerAdmission;
 
     impl homeboy_upgrade::upgrade::ControllerUpgradeAdmissionProvider for BlockedControllerAdmission {
@@ -2749,11 +2756,11 @@ mod tests {
                 r#"{"name":"Worktree Runtime","version":"1.0.0"}"#,
             )
             .expect("manifest");
-            assert!(git(&worktree, &["init", "--quiet"]));
-            assert!(git(&worktree, &["add", "."]));
-            assert!(git(
-                &worktree,
-                &[
+            assert!(homeboy_test_support::git::GitFixture::new(&worktree)
+                .succeeds(&["init", "--quiet"]));
+            assert!(homeboy_test_support::git::GitFixture::new(&worktree).succeeds(&["add", "."]));
+            assert!(
+                homeboy_test_support::git::GitFixture::new(&worktree).succeeds(&[
                     "-c",
                     "user.email=test@example.com",
                     "-c",
@@ -2762,8 +2769,8 @@ mod tests {
                     "--quiet",
                     "-m",
                     "initial"
-                ]
-            ));
+                ])
+            );
             fs::create_dir_all(&extensions_dir).expect("extensions dir");
             symlink(&worktree, extensions_dir.join(extension_id)).expect("extension link");
 
@@ -2792,10 +2799,9 @@ mod tests {
                     format!(r#"{{"name":"Demo","version":"{version}"}}"#),
                 )
                 .expect("extension manifest");
-                assert!(git(&repo, &["add", "."]));
-                assert!(git(
-                    &repo,
-                    &[
+                assert!(homeboy_test_support::git::GitFixture::new(&repo).succeeds(&["add", "."]));
+                assert!(
+                    homeboy_test_support::git::GitFixture::new(&repo).succeeds(&[
                         "-c",
                         "user.email=test@example.com",
                         "-c",
@@ -2804,10 +2810,12 @@ mod tests {
                         "--quiet",
                         "-m",
                         version
-                    ]
-                ));
+                    ])
+                );
             };
-            assert!(git(&repo, &["init", "--quiet"]));
+            assert!(
+                homeboy_test_support::git::GitFixture::new(&repo).succeeds(&["init", "--quiet"])
+            );
             write_version("1.0.0");
             let source_arg = repo.to_string_lossy();
             let (first, _) = run(ExtensionArgs {

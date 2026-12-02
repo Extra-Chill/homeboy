@@ -1,6 +1,8 @@
 //! Scheduler dispatch, concurrency, retry, dependency-binding, matrix, and
 //! cancellation behavior.
 
+use homeboy_core::git::run_git_trimmed;
+
 use super::shared::*;
 use homeboy_lifecycle_contract::RunExecutionState;
 
@@ -208,7 +210,7 @@ mod timeout_tests {
             );
             let candidate = outcome.candidate.as_ref().expect("immutable candidate");
             assert_retained_candidate_patch(outcome, candidate);
-            assert!(git_output(
+            assert!(run_git_trimmed(
                 &source,
                 &[
                     "show",
@@ -218,7 +220,7 @@ mod timeout_tests {
             .unwrap()
             .contains("partial work"));
             assert_eq!(
-                git_output(
+                run_git_trimmed(
                     &source,
                     &[
                         "rev-parse",
@@ -417,7 +419,7 @@ mod timeout_tests {
             let temp = tempfile::tempdir().expect("tempdir");
             let workspace = temp.path().join("workspace");
             init_git_workspace(&workspace);
-            let base_sha = git_stdout(&workspace, &["rev-parse", "HEAD"]);
+            let base_sha = homeboy_test_support::git::output(&workspace, &["rev-parse", "HEAD"]);
             let artifact_root = temp.path().join("task-1-artifacts");
             fs::create_dir_all(&artifact_root).expect("artifact root");
             let mut plan = plan_with_required_artifacts(&["agent_result", "transcript"]);
@@ -452,14 +454,14 @@ mod timeout_tests {
             assert_eq!(candidate.base_sha, base_sha);
             assert_ne!(candidate.candidate_sha, base_sha);
             assert_eq!(
-                git_stdout(
+                homeboy_test_support::git::output(
                     &workspace,
                     &["show", &format!("{}:base.txt", candidate.candidate_sha)]
                 ),
                 "new"
             );
             assert_eq!(
-                git_stdout(
+                homeboy_test_support::git::output(
                     &workspace,
                     &[
                         "rev-parse",
@@ -495,16 +497,6 @@ mod timeout_tests {
         assert!(!bytes.is_empty());
         assert_eq!(patch.size_bytes, Some(bytes.len() as u64));
         bytes
-    }
-
-    fn git_stdout(root: &std::path::Path, args: &[&str]) -> String {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(root)
-            .output()
-            .expect("git");
-        assert!(output.status.success(), "git {args:?}");
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
 
     #[test]

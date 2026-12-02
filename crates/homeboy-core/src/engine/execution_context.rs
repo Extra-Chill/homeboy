@@ -586,7 +586,7 @@ mod tests {
     use super::*;
     use crate::test_support::with_isolated_home;
     use std::fs;
-    use std::process::Command;
+
     use tempfile::TempDir;
 
     fn write_extension(home: &TempDir, extension_id: &str, capabilities: &str) {
@@ -631,10 +631,8 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let root = dir.path();
 
-        Command::new("git")
-            .args(["init"])
-            .current_dir(root)
-            .output()
+        homeboy_test_support::git::GitFixture::new(root.as_ref())
+            .try_execute(&["init"])
             .expect("git init");
 
         let sub = root.join("src");

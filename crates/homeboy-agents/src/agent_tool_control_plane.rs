@@ -392,14 +392,13 @@ mod tools {
     ) -> Result<Value, AgentTaskDiagnostic> {
         let root = workspace_root(input)?;
         let patch = required_string(input, &["patch", "diff"])?;
-        let mut child = Command::new("git")
-            .args(["apply", "--whitespace=nowarn", "-"])
-            .current_dir(&root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| command_spawn_error("workspace_apply_patch", error))?;
+        let mut child =
+            homeboy_core::git::git_command(&root, &["apply", "--whitespace=nowarn", "-"], &[])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|error| command_spawn_error("workspace_apply_patch", error))?;
         child
             .stdin
             .as_mut()
@@ -472,10 +471,7 @@ mod tools {
         input: &serde_json::Map<String, Value>,
     ) -> Result<Value, AgentTaskDiagnostic> {
         let root = workspace_root_for(input, true)?;
-        let output = Command::new("git")
-            .args(["diff"])
-            .current_dir(&root)
-            .output()
+        let output = homeboy_core::git::run_git_output(&root, &["diff"], "inspect agent workspace")
             .map_err(|error| command_spawn_error("workspace_git_diff", error))?;
         if !output.status.success() {
             return Err(command_error("workspace_git_diff", output));
@@ -490,11 +486,12 @@ mod tools {
         let paths = optional_string_array(input, "paths").unwrap_or_else(|| vec![".".to_string()]);
         let mut args = vec!["add".to_string(), "--".to_string()];
         args.extend(paths.clone());
-        let output = Command::new("git")
-            .args(&args)
-            .current_dir(&root)
-            .output()
-            .map_err(|error| command_spawn_error("workspace_git_add", error))?;
+        let output = homeboy_core::git::run_git_output(
+            &root,
+            &args.iter().map(String::as_str).collect::<Vec<_>>(),
+            "inspect agent workspace",
+        )
+        .map_err(|error| command_spawn_error("workspace_git_add", error))?;
         if !output.status.success() {
             return Err(command_error("workspace_git_add", output));
         }
@@ -529,15 +526,18 @@ mod tools {
     ) -> Result<Value, AgentTaskDiagnostic> {
         let repo = required_string(input, &["repo"])?;
         let number = required_u64(input, &["number", "issue_number"])?;
-        run_gh_json(&[
-            "issue",
-            "view",
-            &number.to_string(),
-            "-R",
+        run_gh_json(
             repo,
-            "--json",
-            "number,title,body,url,state,labels",
-        ])
+            &[
+                "issue",
+                "view",
+                &number.to_string(),
+                "-R",
+                repo,
+                "--json",
+                "number,title,body,url,state,labels",
+            ],
+        )
     }
 
     pub(crate) fn github_issue_create(
@@ -562,7 +562,7 @@ mod tools {
             args.push("--label".to_string());
             args.push(label);
         }
-        run_gh_url(&args, "issue.create")
+        run_gh_url(repo, &args, "issue.create")
     }
 
     pub(crate) fn github_pulls_list(
@@ -570,16 +570,19 @@ mod tools {
     ) -> Result<Value, AgentTaskDiagnostic> {
         let repo = required_string(input, &["repo"])?;
         let limit = optional_u64(input, &["limit"]).unwrap_or(30).to_string();
-        run_gh_json(&[
-            "pr",
-            "list",
-            "-R",
+        run_gh_json(
             repo,
-            "--limit",
-            &limit,
-            "--json",
-            "number,title,url,state,baseRefName,headRefName",
-        ])
+            &[
+                "pr",
+                "list",
+                "-R",
+                repo,
+                "--limit",
+                &limit,
+                "--json",
+                "number,title,url,state,baseRefName,headRefName",
+            ],
+        )
     }
 
     pub(crate) fn github_pull_create(
@@ -609,7 +612,7 @@ mod tools {
         if bool_input(input, "draft") {
             args.push("--draft".to_string());
         }
-        run_gh_url(&args, "pr.create")
+        run_gh_url(repo, &args, "pr.create")
     }
 
     pub(crate) fn github_pull_comment(
@@ -629,17 +632,16 @@ mod tools {
         git::push_markdown_body_file_arg(&mut args, &mut body_files, "--body-file", body).map_err(
             |error| validation_error("github_body_file", &error.to_string(), Value::Null),
         )?;
-        run_gh_url(&args, "pr.comment")
+        run_gh_url(repo, &args, "pr.comment")
     }
 }
 
 mod gh_helpers {
     use super::*;
 
-    pub(crate) fn run_gh_json(args: &[&str]) -> Result<Value, AgentTaskDiagnostic> {
-        let output = Command::new("gh")
-            .args(args)
-            .output()
+    pub(crate) fn run_gh_json(repo: &str, args: &[&str]) -> Result<Value, AgentTaskDiagnostic> {
+        let output = git::GhClient::from_repo_arg(repo)
+            .and_then(|client| client.output(args))
             .map_err(|error| command_spawn_error("github", error))?;
         if !output.status.success() {
             return Err(command_error("github", output));
@@ -648,10 +650,13 @@ mod gh_helpers {
             .map_err(|error| validation_error("github_json", &error.to_string(), Value::Null))
     }
 
-    pub(crate) fn run_gh_url(args: &[String], action: &str) -> Result<Value, AgentTaskDiagnostic> {
-        let output = Command::new("gh")
-            .args(args)
-            .output()
+    pub(crate) fn run_gh_url(
+        repo: &str,
+        args: &[String],
+        action: &str,
+    ) -> Result<Value, AgentTaskDiagnostic> {
+        let output = git::GhClient::from_repo_arg(repo)
+            .and_then(|client| client.output(&args.iter().map(String::as_str).collect::<Vec<_>>()))
             .map_err(|error| command_spawn_error(action, error))?;
         if !output.status.success() {
             return Err(command_error(action, output));
@@ -845,7 +850,7 @@ mod errors {
     pub(crate) fn io_error(
         operation: &str,
         path: &Path,
-        error: std::io::Error,
+        error: impl std::fmt::Display,
     ) -> AgentTaskDiagnostic {
         AgentTaskDiagnostic {
             class: "agent_tool.io".to_string(),
@@ -856,7 +861,7 @@ mod errors {
 
     pub(crate) fn command_spawn_error(
         operation: &str,
-        error: std::io::Error,
+        error: impl std::fmt::Display,
     ) -> AgentTaskDiagnostic {
         AgentTaskDiagnostic {
             class: "agent_tool.command_spawn".to_string(),

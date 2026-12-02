@@ -8,7 +8,7 @@ use crate::output::BulkResult;
 
 use super::operation_output::{run_bulk_ids, GitOutput};
 use super::primitives::{fetch_and_merge_upstream_ff_only, is_git_repo};
-use super::{execute_git, resolve_target};
+use super::{resolve_target, run_git_output};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RepoSnapshot {
@@ -28,7 +28,7 @@ pub(crate) struct BulkIdsInput {
 }
 
 pub fn execute_git_for_release(path: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
-    execute_git(path, args)
+    run_git_output(Path::new(path), args, "git operation").map_err(std::io::Error::other)
 }
 
 pub fn get_repo_snapshot(path: &str) -> Result<RepoSnapshot> {
@@ -234,8 +234,7 @@ pub fn rebase_at(
         a
     };
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let output =
-        execute_git(&path, &arg_refs).map_err(|e| Error::git_command_failed(e.to_string()))?;
+    let output = run_git_output(std::path::Path::new(&path), &arg_refs, "git operation")?;
     Ok(GitOutput::from_output(id, path, "rebase", output))
 }
 
@@ -273,13 +272,19 @@ pub fn cherry_pick_at(
     let (id, path) = resolve_target(component_id, path_override)?;
 
     if options.abort {
-        let output = execute_git(&path, &["cherry-pick", "--abort"])
-            .map_err(|e| Error::git_command_failed(e.to_string()))?;
+        let output = run_git_output(
+            std::path::Path::new(&path),
+            &["cherry-pick", "--abort"],
+            "git operation",
+        )?;
         return Ok(GitOutput::from_output(id, path, "cherry-pick", output));
     }
     if options.continue_ {
-        let output = execute_git(&path, &["cherry-pick", "--continue"])
-            .map_err(|e| Error::git_command_failed(e.to_string()))?;
+        let output = run_git_output(
+            std::path::Path::new(&path),
+            &["cherry-pick", "--continue"],
+            "git operation",
+        )?;
         return Ok(GitOutput::from_output(id, path, "cherry-pick", output));
     }
 
@@ -309,18 +314,16 @@ pub fn cherry_pick_at(
     let mut args: Vec<String> = vec!["cherry-pick".into()];
     args.extend(refs);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let output =
-        execute_git(&path, &arg_refs).map_err(|e| Error::git_command_failed(e.to_string()))?;
+    let output = run_git_output(std::path::Path::new(&path), &arg_refs, "git operation")?;
     Ok(GitOutput::from_output(id, path, "cherry-pick", output))
 }
 
 /// Resolve a GitHub PR number to its list of commit SHAs (oldest first)
 /// using `gh pr view`. Used by [`cherry_pick`] to expand `--pr <n>`.
 fn resolve_pr_commits(path: &str, pr: u64) -> Result<Vec<String>> {
-    let output = std::process::Command::new("gh")
-        .args(["pr", "view", &pr.to_string(), "--json", "commits"])
-        .current_dir(path)
-        .output()
+    let path = Path::new(path);
+    let output = super::GhClient::for_checkout(path)
+        .output_in_checkout(&["pr", "view", &pr.to_string(), "--json", "commits"], path)
         .map_err(|e| {
             Error::git_command_failed(format!(
                 "gh pr view {}: {} (is `gh` installed and authenticated?)",
@@ -436,8 +439,11 @@ pub fn fetch_and_fast_forward(path: &str) -> Result<Option<u32>> {
                 &["rev-parse", "--abbrev-ref", "@{upstream}"],
             )
             .ok_or_else(|| Error::git_command_failed("resolve git upstream"))?;
-            let output = execute_git(path, &["merge", "--ff-only", upstream.trim()])
-                .map_err(|e| Error::git_command_failed(e.to_string()))?;
+            let output = run_git_output(
+                std::path::Path::new(path),
+                &["merge", "--ff-only", upstream.trim()],
+                "git operation",
+            )?;
 
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);

@@ -1,6 +1,5 @@
 use homeboy_core::error::posix_quote_arg;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use homeboy_core::observation::{LAB_OFFLOAD_METADATA_ENV, SOURCE_SNAPSHOT_METADATA_ENV};
 use homeboy_core::source_snapshot::SourceSnapshot;
@@ -61,7 +60,7 @@ pub(crate) fn materialize_verified_lab_snapshot_git_baseline(
                 // already materialized its deterministic baseline. Reuse it only after
                 // validating every provenance and Git-root invariant.
                 verify_lab_workspace_git_root(materialized_workspace_path, &provenance)?;
-                return git(materialized_workspace_path, &["rev-parse", "HEAD"]);
+                return git_with_env(materialized_workspace_path, &["rev-parse", "HEAD"], &[]);
             }
             Err(_) if git_path.is_file() && provenance.materialization_mode != "snapshot-git" => {
                 // A leftover linked-worktree gitfile whose gitdir was not
@@ -86,16 +85,17 @@ pub(crate) fn materialize_verified_lab_snapshot_git_baseline(
         ));
     }
 
-    git(
+    git_with_env(
         materialized_workspace_path,
         &[
             "init",
             "--quiet",
             "--initial-branch=homeboy-snapshot-baseline",
         ],
+        &[],
     )?;
     stage_synthetic_baseline(materialized_workspace_path)?;
-    let tree = git(materialized_workspace_path, &["write-tree"])?;
+    let tree = git_with_env(materialized_workspace_path, &["write-tree"], &[])?;
     let message = synthetic_snapshot_baseline_message(&provenance);
     let commit = git_with_env(
         materialized_workspace_path,
@@ -109,9 +109,10 @@ pub(crate) fn materialize_verified_lab_snapshot_git_baseline(
             ("GIT_COMMITTER_DATE", "1970-01-01T00:00:00Z"),
         ],
     )?;
-    git(
+    git_with_env(
         materialized_workspace_path,
         &["update-ref", SYNTHETIC_SNAPSHOT_BASELINE_REF, &commit],
+        &[],
     )?;
     Ok(commit)
 }
@@ -142,9 +143,13 @@ fn verify_materialized_snapshot_git_checkout(
     let root = workspace
         .canonicalize()
         .map_err(|error| format!("could not canonicalize workspace: {error}"))?;
-    let git_root = PathBuf::from(git(workspace, &["rev-parse", "--show-toplevel"])?)
-        .canonicalize()
-        .map_err(|error| format!("could not canonicalize Git root: {error}"))?;
+    let git_root = PathBuf::from(git_with_env(
+        workspace,
+        &["rev-parse", "--show-toplevel"],
+        &[],
+    )?)
+    .canonicalize()
+    .map_err(|error| format!("could not canonicalize Git root: {error}"))?;
     if root != git_root {
         return Err("Git top-level does not exactly match the managed workspace root".to_string());
     }
@@ -183,45 +188,49 @@ fn verify_materialized_snapshot_git_checkout(
         .as_deref()
         .filter(|value| is_git_revision(value))
         .ok_or("snapshot-git provenance is missing a valid synthetic checkout tree")?;
-    if git(workspace, &["symbolic-ref", "--quiet", "HEAD"])? != expected_ref {
+    if git_with_env(workspace, &["symbolic-ref", "--quiet", "HEAD"], &[])? != expected_ref {
         return Err("snapshot-git HEAD is not on the recorded synthetic checkout ref".to_string());
     }
-    if git(workspace, &["rev-parse", "HEAD"])? != expected_commit
-        || git(workspace, &["rev-parse", expected_ref])? != expected_commit
+    if git_with_env(workspace, &["rev-parse", "HEAD"], &[])? != expected_commit
+        || git_with_env(workspace, &["rev-parse", expected_ref], &[])? != expected_commit
     {
         return Err(
             "snapshot-git HEAD/ref does not match the recorded synthetic checkout commit"
                 .to_string(),
         );
     }
-    if !git(
+    if !git_with_env(
         workspace,
         &["status", "--porcelain", "--untracked-files=all", "--", "."],
+        &[],
     )?
     .is_empty()
     {
         return Err("snapshot-git workspace is not clean".to_string());
     }
-    if git(workspace, &["rev-parse", "HEAD^{tree}"])? != expected_tree
-        || git(workspace, &["write-tree"])? != expected_tree
+    if git_with_env(workspace, &["rev-parse", "HEAD^{tree}"], &[])? != expected_tree
+        || git_with_env(workspace, &["write-tree"], &[])? != expected_tree
     {
         return Err("snapshot-git checkout tree does not match recorded provenance".to_string());
     }
-    if git(workspace, &["rev-list", "--parents", "-n", "1", "HEAD"])?
-        .split_whitespace()
-        .count()
+    if git_with_env(
+        workspace,
+        &["rev-list", "--parents", "-n", "1", "HEAD"],
+        &[],
+    )?
+    .split_whitespace()
+    .count()
         != 1
     {
         return Err("snapshot-git synthetic checkout commit must not have parents".to_string());
     }
     let identity = provenance.workspace_identity.as_str();
-    if git(workspace, &["log", "-1", "--format=%B"])? != format!("Homeboy snapshot {identity}") {
+    if git_with_env(workspace, &["log", "-1", "--format=%B"], &[])?
+        != format!("Homeboy snapshot {identity}")
+    {
         return Err("snapshot-git commit message does not match its snapshot identity".to_string());
     }
-    if git(
-        workspace,
-        &["show", "-s", "--format=%an <%ae>|%cn <%ce>", "HEAD"],
-    )? != "Homeboy Snapshot <homeboy-snapshot@localhost>|Homeboy Snapshot <homeboy-snapshot@localhost>"
+    if git_with_env(workspace, &["show", "-s", "--format=%an <%ae>|%cn <%ce>", "HEAD"], &[])? != "Homeboy Snapshot <homeboy-snapshot@localhost>|Homeboy Snapshot <homeboy-snapshot@localhost>"
     {
         return Err("snapshot-git commit author/committer does not match Homeboy identity".to_string());
     }
@@ -229,9 +238,10 @@ fn verify_materialized_snapshot_git_checkout(
         "snapshot_identity={identity}\nsource_head={}\nsource_dirty={}",
         provenance.source_revision, provenance.source_dirty
     );
-    if git(
+    if git_with_env(
         workspace,
         &["notes", "--ref=homeboy-snapshot", "show", "HEAD"],
+        &[],
     )? != expected_note
     {
         return Err("snapshot-git note does not match the verified source snapshot".to_string());
@@ -246,7 +256,7 @@ fn verify_exact_snapshot_git_checkout(
     workspace: &Path,
     provenance: &VerifiedLabWorkspaceProvenance,
 ) -> std::result::Result<(), String> {
-    if git(workspace, &["rev-parse", "HEAD"])? != provenance.source_revision {
+    if git_with_env(workspace, &["rev-parse", "HEAD"], &[])? != provenance.source_revision {
         return Err("snapshot-git HEAD does not match the verified source revision".to_string());
     }
     // The staged checkout is also the runner's execution container. Its
@@ -275,7 +285,7 @@ fn git_status_ignoring_snapshot_excludes(
     ];
     args.extend(snapshot_git_exclude_pathspecs(&provenance.sync_excludes));
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
-    git(workspace, &args)
+    git_with_env(workspace, &args, &[])
 }
 
 fn verify_git_materialization_root(
@@ -285,18 +295,18 @@ fn verify_git_materialization_root(
     let root = workspace
         .canonicalize()
         .map_err(|error| format!("could not canonicalize workspace: {error}"))?;
-    let git_root = git(workspace, &["rev-parse", "--show-toplevel"])?;
+    let git_root = git_with_env(workspace, &["rev-parse", "--show-toplevel"], &[])?;
     let git_root = PathBuf::from(git_root)
         .canonicalize()
         .map_err(|error| format!("could not canonicalize Git root: {error}"))?;
     if root != git_root {
         return Err("Git top-level does not exactly match the managed workspace root".to_string());
     }
-    let head = git(workspace, &["rev-parse", "HEAD"])?;
+    let head = git_with_env(workspace, &["rev-parse", "HEAD"], &[])?;
     if head != provenance.source_revision {
         return Err("Git HEAD does not match the verified source revision".to_string());
     }
-    if !git(workspace, &["status", "--porcelain"])?.is_empty() {
+    if !git_with_env(workspace, &["status", "--porcelain"], &[])?.is_empty() {
         return Err("Git workspace is not clean".to_string());
     }
     Ok(())
@@ -310,9 +320,13 @@ fn verify_synthetic_snapshot_git_baseline(
     let root = workspace
         .canonicalize()
         .map_err(|error| format!("could not canonicalize workspace: {error}"))?;
-    let git_root = PathBuf::from(git(workspace, &["rev-parse", "--show-toplevel"])?)
-        .canonicalize()
-        .map_err(|error| format!("could not canonicalize Git root: {error}"))?;
+    let git_root = PathBuf::from(git_with_env(
+        workspace,
+        &["rev-parse", "--show-toplevel"],
+        &[],
+    )?)
+    .canonicalize()
+    .map_err(|error| format!("could not canonicalize Git root: {error}"))?;
     if root != git_root {
         return Err("Git top-level does not exactly match the managed workspace root".to_string());
     }
@@ -322,11 +336,18 @@ fn verify_synthetic_snapshot_git_baseline(
             path.display()
         ));
     }
-    if git(workspace, &["symbolic-ref", "--quiet", "HEAD"])? != SYNTHETIC_SNAPSHOT_BASELINE_REF {
+    if git_with_env(workspace, &["symbolic-ref", "--quiet", "HEAD"], &[])?
+        != SYNTHETIC_SNAPSHOT_BASELINE_REF
+    {
         return Err("synthetic snapshot baseline HEAD is not on its deterministic ref".to_string());
     }
-    let head = git(workspace, &["rev-parse", "HEAD"])?;
-    if git(workspace, &["rev-parse", SYNTHETIC_SNAPSHOT_BASELINE_REF])? != head {
+    let head = git_with_env(workspace, &["rev-parse", "HEAD"], &[])?;
+    if git_with_env(
+        workspace,
+        &["rev-parse", SYNTHETIC_SNAPSHOT_BASELINE_REF],
+        &[],
+    )? != head
+    {
         return Err("synthetic snapshot baseline ref does not match HEAD".to_string());
     }
     // The synthetic baseline commits only the source content: reserved runner
@@ -336,26 +357,31 @@ fn verify_synthetic_snapshot_git_baseline(
     // are not reclassified as untracked dirt. This mirrors the exclusions used
     // by `verify_materialized_snapshot_git_checkout` and
     // `verify_exact_snapshot_git_checkout`.
-    if !git(
+    if !git_with_env(
         workspace,
         &["status", "--porcelain", "--untracked-files=all", "--", "."],
+        &[],
     )?
     .is_empty()
     {
         return Err("synthetic snapshot Git workspace is not clean".to_string());
     }
-    let tree = git(workspace, &["rev-parse", "HEAD^{tree}"])?;
-    if git(workspace, &["write-tree"])? != tree {
+    let tree = git_with_env(workspace, &["rev-parse", "HEAD^{tree}"], &[])?;
+    if git_with_env(workspace, &["write-tree"], &[])? != tree {
         return Err(
             "synthetic snapshot baseline commit tree does not match the workspace".to_string(),
         );
     }
-    let parents = git(workspace, &["rev-list", "--parents", "-n", "1", "HEAD"])?;
+    let parents = git_with_env(
+        workspace,
+        &["rev-list", "--parents", "-n", "1", "HEAD"],
+        &[],
+    )?;
     if parents.split_whitespace().count() != 1 {
         return Err("synthetic snapshot baseline commit must not have parents".to_string());
     }
     let expected = synthetic_snapshot_baseline_commit(&tree, provenance);
-    if git(workspace, &["cat-file", "commit", "HEAD"])? != expected {
+    if git_with_env(workspace, &["cat-file", "commit", "HEAD"], &[])? != expected {
         return Err(
             "synthetic snapshot baseline commit does not match verified provenance".to_string(),
         );
@@ -626,13 +652,13 @@ fn runner_verification_excludes(workspace: &Path, sync_excludes: &[String]) -> V
     if !workspace.join(".git").exists() {
         return excludes;
     }
-    let toplevel = git(workspace, &["rev-parse", "--show-toplevel"])
+    let toplevel = git_with_env(workspace, &["rev-parse", "--show-toplevel"], &[])
         .ok()
         .and_then(|toplevel| Path::new(&toplevel).canonicalize().ok());
     if toplevel.is_none() || toplevel != workspace.canonicalize().ok() {
         return excludes;
     }
-    let Ok(ignored) = git_bytes(
+    let Ok(ignored) = homeboy_core::git::run_git_bytes_with_env(
         workspace,
         &[
             "ls-files",
@@ -642,6 +668,8 @@ fn runner_verification_excludes(workspace: &Path, sync_excludes: &[String]) -> V
             "--directory",
             "-z",
         ],
+        "inspect ignored workspace paths",
+        &[],
     ) else {
         return excludes;
     };
@@ -661,22 +689,6 @@ fn runner_verification_excludes(workspace: &Path, sync_excludes: &[String]) -> V
         }
     }
     excludes
-}
-
-fn git_bytes(cwd: &Path, args: &[&str]) -> std::result::Result<Vec<u8>, String> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .map_err(|error| format!("could not run git {}: {error}", args.join(" ")))?;
-    if !output.status.success() {
-        return Err(format!(
-            "git {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(output.stdout)
 }
 
 fn verify_snapshot_workspace_content(
@@ -837,12 +849,8 @@ fn validate_content_manifest(
 /// workspace tree, so the baseline is exactly the workspace content and a bare
 /// `git add --all` (which respects repository ignore rules) is sufficient.
 fn stage_synthetic_baseline(workspace: &Path) -> std::result::Result<(), String> {
-    git(workspace, &["add", "--all"])?;
+    git_with_env(workspace, &["add", "--all"], &[])?;
     Ok(())
-}
-
-fn git(cwd: &Path, args: &[&str]) -> std::result::Result<String, String> {
-    git_with_env(cwd, args, &[])
 }
 
 fn git_with_env(
@@ -850,12 +858,13 @@ fn git_with_env(
     args: &[&str],
     env: &[(&str, &str)],
 ) -> std::result::Result<String, String> {
-    let output = Command::new("git")
-        .args(args)
-        .envs(env.iter().copied())
-        .current_dir(cwd)
-        .output()
-        .map_err(|error| format!("could not run git {}: {error}", args.join(" ")))?;
+    let env = env
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect::<Vec<_>>();
+    let output =
+        homeboy_core::git::run_git_output_with_env(cwd, args, "read workspace provenance", &env)
+            .map_err(|error| error.to_string())?;
     if !output.status.success() {
         return Err(format!(
             "git {} failed: {}",
@@ -1000,7 +1009,7 @@ fn git_status_ignoring_snapshot_excludes_raw(
     ];
     args.extend(snapshot_git_exclude_pathspecs(excludes));
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
-    git(workspace, &args)
+    git_with_env(workspace, &args, &[])
 }
 
 fn paths_equal(left: &str, right: &str) -> bool {
@@ -1086,11 +1095,14 @@ mod tests {
     fn git_workspace() -> tempfile::TempDir {
         let workspace = tempfile::tempdir().expect("workspace");
         std::fs::write(workspace.path().join("file.txt"), "baseline\n").expect("source file");
-        git(workspace.path(), &["init", "--quiet"]).expect("initialize repository");
-        git(workspace.path(), &["add", "--all"]).expect("stage source");
-        git(
-            workspace.path(),
-            &[
+        homeboy_test_support::git::GitFixture::new(workspace.path())
+            .optional_output(&["init", "--quiet"])
+            .expect("initialize repository");
+        homeboy_test_support::git::GitFixture::new(workspace.path())
+            .optional_output(&["add", "--all"])
+            .expect("stage source");
+        homeboy_test_support::git::GitFixture::new(workspace.path())
+            .optional_output(&[
                 "-c",
                 "user.name=Homeboy Test",
                 "-c",
@@ -1099,15 +1111,18 @@ mod tests {
                 "--quiet",
                 "-m",
                 "baseline",
-            ],
-        )
-        .expect("commit source");
+            ])
+            .expect("commit source");
         workspace
     }
 
     fn git_snapshot(path: &Path) -> SourceSnapshot {
         let mut snapshot = snapshot(path);
-        snapshot.git_sha = Some(git(path, &["rev-parse", "HEAD"]).expect("source revision"));
+        snapshot.git_sha = Some(
+            homeboy_test_support::git::GitFixture::new(path)
+                .optional_output(&["rev-parse", "HEAD"])
+                .expect("source revision"),
+        );
         snapshot.sync_excludes = Vec::new();
         snapshot
     }
@@ -1261,10 +1276,11 @@ mod tests {
         assert!(verify_lab_workspace_git_root(workspace.path(), &provenance)
             .expect_err("dirty Git workspace must fail closed")
             .contains("not clean"));
-        git(workspace.path(), &["checkout", "--", "file.txt"]).expect("restore source");
-        git(
-            workspace.path(),
-            &[
+        homeboy_test_support::git::GitFixture::new(workspace.path())
+            .optional_output(&["checkout", "--", "file.txt"])
+            .expect("restore source");
+        homeboy_test_support::git::GitFixture::new(workspace.path())
+            .optional_output(&[
                 "-c",
                 "user.name=Homeboy Test",
                 "-c",
@@ -1274,9 +1290,8 @@ mod tests {
                 "--quiet",
                 "-m",
                 "wrong head",
-            ],
-        )
-        .expect("advance head");
+            ])
+            .expect("advance head");
         assert!(verify_lab_workspace_git_root(workspace.path(), &provenance)
             .expect_err("wrong Git HEAD must fail closed")
             .contains("HEAD does not match"));
@@ -1453,18 +1468,20 @@ mod tests {
         .expect("verified snapshot baseline");
 
         assert_eq!(
-            git(workspace.path(), &["rev-parse", "HEAD"]).unwrap(),
+            homeboy_test_support::git::output(workspace.path(), &["rev-parse", "HEAD"]),
             baseline
         );
-        let message = git(workspace.path(), &["log", "-1", "--format=%B"]).unwrap();
+        let message =
+            homeboy_test_support::git::output(workspace.path(), &["log", "-1", "--format=%B"]);
         assert!(message.contains("source-revision: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
         assert!(message.contains("workspace-identity: snapshot:verified-content"));
         assert!(message.contains("snapshot-hash: sha256:verified-source"));
         std::fs::write(workspace.path().join("file.txt"), "candidate\n").expect("candidate");
-        git(workspace.path(), &["add", "--all"]).expect("stage candidate");
-        git(
-            workspace.path(),
-            &[
+        homeboy_test_support::git::GitFixture::new(workspace.path())
+            .optional_output(&["add", "--all"])
+            .expect("stage candidate");
+        homeboy_test_support::git::GitFixture::new(workspace.path())
+            .optional_output(&[
                 "-c",
                 "user.name=Homeboy Test",
                 "-c",
@@ -1472,18 +1489,21 @@ mod tests {
                 "commit",
                 "-m",
                 "provider candidate",
-            ],
-        )
-        .expect("commit candidate");
-        let committed_patch = git(workspace.path(), &["diff", "--binary", &baseline, "HEAD"])
+            ])
+            .expect("commit candidate");
+        let committed_patch = homeboy_test_support::git::GitFixture::new(workspace.path())
+            .optional_output(&["diff", "--binary", &baseline, "HEAD"])
             .expect("committed candidate patch");
         assert!(committed_patch.contains("-baseline"));
         assert!(committed_patch.contains("+candidate"));
 
         std::fs::write(workspace.path().join("file.txt"), "uncommitted candidate\n")
             .expect("uncommitted candidate");
-        git(workspace.path(), &["add", "--all"]).expect("stage uncommitted candidate");
-        let uncommitted_patch = git(workspace.path(), &["diff", "--cached", "--binary", "HEAD"])
+        homeboy_test_support::git::GitFixture::new(workspace.path())
+            .optional_output(&["add", "--all"])
+            .expect("stage uncommitted candidate");
+        let uncommitted_patch = homeboy_test_support::git::GitFixture::new(workspace.path())
+            .optional_output(&["diff", "--cached", "--binary", "HEAD"])
             .expect("candidate patch");
         assert!(uncommitted_patch.contains("-candidate"));
         assert!(uncommitted_patch.contains("+uncommitted candidate"));
@@ -1516,7 +1536,8 @@ mod tests {
             .expect("synthetic baseline");
 
             assert!(
-                !git(workspace.path(), &["ls-tree", "-r", "--name-only", "HEAD"])
+                !homeboy_test_support::git::GitFixture::new(workspace.path())
+                    .optional_output(&["ls-tree", "-r", "--name-only", "HEAD"])
                     .expect("list baseline tree")
                     .contains(".homeboy"),
                 "runner metadata is never part of the synthetic baseline"
@@ -1526,10 +1547,11 @@ mod tests {
                 "provider edit\n",
             )
             .expect("provider edit");
-            git(workspace.path(), &["add", "--all", "--", "."]).expect("stage provider delta");
-            let patch = git(
-                workspace.path(),
-                &[
+            homeboy_test_support::git::GitFixture::new(workspace.path())
+                .optional_output(&["add", "--all", "--", "."])
+                .expect("stage provider delta");
+            let patch = homeboy_test_support::git::GitFixture::new(workspace.path())
+                .optional_output(&[
                     "diff",
                     "--cached",
                     "--binary",
@@ -1537,21 +1559,22 @@ mod tests {
                     &baseline,
                     "--",
                     ".",
-                ],
-            )
-            .expect("provider delta");
+                ])
+                .expect("provider delta");
             assert!(patch.contains("provider-edit.txt"));
             assert!(!patch.contains("runner-workspace.json"));
             assert!(!patch.contains("source dirty"));
 
             std::fs::write(authoritative.path().join("file.txt"), "baseline\n")
                 .expect("authoritative baseline");
-            git(authoritative.path(), &["init", "--quiet", "-b", "main"])
+            homeboy_test_support::git::GitFixture::new(authoritative.path())
+                .optional_output(&["init", "--quiet", "-b", "main"])
                 .expect("initialize authoritative source");
-            git(authoritative.path(), &["add", "file.txt"]).expect("stage authoritative baseline");
-            git(
-                authoritative.path(),
-                &[
+            homeboy_test_support::git::GitFixture::new(authoritative.path())
+                .optional_output(&["add", "file.txt"])
+                .expect("stage authoritative baseline");
+            homeboy_test_support::git::GitFixture::new(authoritative.path())
+                .optional_output(&[
                     "-c",
                     "user.name=Homeboy Test",
                     "-c",
@@ -1560,22 +1583,19 @@ mod tests {
                     "--quiet",
                     "-m",
                     "baseline",
-                ],
-            )
-            .expect("commit authoritative baseline");
+                ])
+                .expect("commit authoritative baseline");
             std::fs::write(authoritative.path().join("file.txt"), source_contents)
                 .expect("authoritative source state");
             let patch_path = authoritative.path().join("provider.patch");
             std::fs::write(&patch_path, format!("{patch}\n")).expect("candidate patch");
-            git(
-                authoritative.path(),
-                &[
+            homeboy_test_support::git::GitFixture::new(authoritative.path())
+                .optional_output(&[
                     "apply",
                     "--whitespace=nowarn",
                     patch_path.to_str().expect("patch path"),
-                ],
-            )
-            .expect("apply provider delta");
+                ])
+                .expect("apply provider delta");
             assert_eq!(
                 std::fs::read_to_string(authoritative.path().join("provider-edit.txt"))
                     .expect("applied provider edit"),
@@ -1659,12 +1679,15 @@ mod tests {
         let _home = homeboy_core::test_support::HomeGuard::new();
         crate::register_lab_workspace_provenance_provider();
         let workspace = git_workspace();
-        let base = git(workspace.path(), &["rev-parse", "HEAD"]).expect("base");
+        let base = homeboy_test_support::git::GitFixture::new(workspace.path())
+            .optional_output(&["rev-parse", "HEAD"])
+            .expect("base");
         std::fs::write(workspace.path().join("candidate.txt"), "candidate\n").expect("candidate");
-        git(workspace.path(), &["add", "--all"]).expect("stage baseline");
-        git(
-            workspace.path(),
-            &[
+        homeboy_test_support::git::GitFixture::new(workspace.path())
+            .optional_output(&["add", "--all"])
+            .expect("stage baseline");
+        homeboy_test_support::git::GitFixture::new(workspace.path())
+            .optional_output(&[
                 "-c",
                 "user.name=Homeboy",
                 "-c",
@@ -1673,11 +1696,14 @@ mod tests {
                 "--quiet",
                 "-m",
                 "homeboy: current Cook baseline",
-            ],
-        )
-        .expect("commit baseline");
-        let baseline = git(workspace.path(), &["rev-parse", "HEAD"]).expect("baseline");
-        let tree = git(workspace.path(), &["rev-parse", "HEAD^{tree}"]).expect("tree");
+            ])
+            .expect("commit baseline");
+        let baseline = homeboy_test_support::git::GitFixture::new(workspace.path())
+            .optional_output(&["rev-parse", "HEAD"])
+            .expect("baseline");
+        let tree = homeboy_test_support::git::GitFixture::new(workspace.path())
+            .optional_output(&["rev-parse", "HEAD^{tree}"])
+            .expect("tree");
         let snapshot = git_snapshot(workspace.path());
         let mut lab = git_lab(workspace.path(), &snapshot);
         let mut request = filesystem_snapshot_request(workspace.path());
@@ -1716,11 +1742,9 @@ mod tests {
         assert!(dispatched.load(Ordering::SeqCst), "{aggregate:#?}");
         let candidate = aggregate.outcomes[0].candidate.as_ref().expect("candidate");
         assert_eq!(
-            git(
-                workspace.path(),
-                &["diff", "--name-only", &base, &candidate.candidate_sha]
-            )
-            .expect("candidate diff"),
+            homeboy_test_support::git::GitFixture::new(workspace.path())
+                .optional_output(&["diff", "--name-only", &base, &candidate.candidate_sha])
+                .expect("candidate diff"),
             "candidate.txt\nprovider-change.txt"
         );
     }
@@ -1733,10 +1757,10 @@ mod tests {
         let _home = homeboy_core::test_support::HomeGuard::new();
         crate::register_lab_workspace_provenance_provider();
         let controller = git_workspace();
-        let base = git(controller.path(), &["rev-parse", "HEAD"]).unwrap();
+        let base = homeboy_test_support::git::output(controller.path(), &["rev-parse", "HEAD"]);
         std::fs::write(controller.path().join("candidate.txt"), "candidate\n").unwrap();
-        git(controller.path(), &["add", "."]).unwrap();
-        git(
+        homeboy_test_support::git::output(controller.path(), &["add", "."]);
+        homeboy_test_support::git::output(
             controller.path(),
             &[
                 "-c",
@@ -1747,19 +1771,18 @@ mod tests {
                 "-m",
                 "candidate",
             ],
-        )
-        .unwrap();
-        let sha = git(controller.path(), &["rev-parse", "HEAD"]).unwrap();
-        let tree = git(controller.path(), &["rev-parse", "HEAD^{tree}"]).unwrap();
-        git(
+        );
+        let sha = homeboy_test_support::git::output(controller.path(), &["rev-parse", "HEAD"]);
+        let tree =
+            homeboy_test_support::git::output(controller.path(), &["rev-parse", "HEAD^{tree}"]);
+        homeboy_test_support::git::output(
             controller.path(),
             &["update-ref", "refs/homeboy/candidates/retry", &sha],
-        )
-        .unwrap();
-        git(controller.path(), &["reset", "--hard", &base]).unwrap();
+        );
+        homeboy_test_support::git::output(controller.path(), &["reset", "--hard", &base]);
         let runner_root = tempfile::tempdir().unwrap();
         crate::create(&serde_json::json!({"id":"candidate-runner", "kind":"local", "workspace_root":runner_root.path()}).to_string(), false).unwrap();
-        git(
+        homeboy_test_support::git::output(
             controller.path(),
             &[
                 "remote",
@@ -1767,8 +1790,7 @@ mod tests {
                 "origin",
                 "https://invalid.example/controller-only.git",
             ],
-        )
-        .unwrap();
+        );
         let mut task = filesystem_snapshot_request(controller.path());
         task.metadata = serde_json::json!({"cook_loop":{"kind":"deterministic-gate-feedback"}});
         task.inputs = serde_json::json!({"cook_loop":{
@@ -1813,9 +1835,12 @@ mod tests {
         .unwrap();
         let runner = Path::new(&synced.0.remote_path);
         assert_ne!(runner, controller.path());
-        assert_eq!(git(runner, &["rev-parse", "HEAD"]).unwrap(), base);
         assert_eq!(
-            git(runner, &["rev-parse", &format!("{sha}^{{tree}}")]).unwrap(),
+            homeboy_test_support::git::output(runner, &["rev-parse", "HEAD"]),
+            base
+        );
+        assert_eq!(
+            homeboy_test_support::git::output(runner, &["rev-parse", &format!("{sha}^{{tree}}")]),
             tree
         );
         // Remove access to the controller object store before public dispatch.
@@ -1843,14 +1868,13 @@ mod tests {
             .as_ref()
             .expect("remediated candidate");
         assert_eq!(
-            git(
+            homeboy_test_support::git::output(
                 runner,
                 &[
                     "show",
                     &format!("{}:candidate.txt", candidate.candidate_sha)
                 ]
-            )
-            .unwrap(),
+            ),
             "candidate"
         );
     }
@@ -2077,17 +2101,24 @@ mod tests {
             std::fs::create_dir_all(source.path().join(".datamachine")).expect("datamachine dir");
             std::fs::write(source.path().join(".datamachine/context.json"), "{}\n")
                 .expect("datamachine context");
-            git(source.path(), &["init", "--quiet", "-b", "main"]).expect("init");
-            git(
-                source.path(),
-                &["config", "user.email", "test@homeboy.invalid"],
-            )
-            .expect("email");
-            git(source.path(), &["config", "user.name", "Homeboy Test"]).expect("name");
-            git(source.path(), &["add", "."]).expect("stage");
-            git(source.path(), &["commit", "--quiet", "-m", "baseline"]).expect("commit");
+            homeboy_test_support::git::GitFixture::new(source.path())
+                .optional_output(&["init", "--quiet", "-b", "main"])
+                .expect("init");
+            homeboy_test_support::git::GitFixture::new(source.path())
+                .optional_output(&["config", "user.email", "test@homeboy.invalid"])
+                .expect("email");
+            homeboy_test_support::git::GitFixture::new(source.path())
+                .optional_output(&["config", "user.name", "Homeboy Test"])
+                .expect("name");
+            homeboy_test_support::git::GitFixture::new(source.path())
+                .optional_output(&["add", "."])
+                .expect("stage");
+            homeboy_test_support::git::GitFixture::new(source.path())
+                .optional_output(&["commit", "--quiet", "-m", "baseline"])
+                .expect("commit");
             assert!(
-                git(source.path(), &["status", "--porcelain"])
+                homeboy_test_support::git::GitFixture::new(source.path())
+                    .optional_output(&["status", "--porcelain"])
                     .expect("source status")
                     .is_empty(),
                 "controller source must be clean"
@@ -2273,19 +2304,24 @@ mod tests {
             lab(workspace.path(), &snapshot),
         )
         .expect("verified snapshot provenance");
-        git(workspace.path(), &["init", "--quiet"]).expect("foreign Git root");
+        homeboy_test_support::git::GitFixture::new(workspace.path())
+            .optional_output(&["init", "--quiet"])
+            .expect("foreign Git root");
         assert!(verify_lab_workspace_git_root(workspace.path(), &provenance).is_err());
 
         let (workspace, provenance) = materialized_snapshot_workspace();
         verify_lab_workspace_git_root(workspace.path(), &provenance)
             .expect("deterministic synthetic baseline");
-        git(workspace.path(), &["checkout", "--quiet", "--detach"])
+        homeboy_test_support::git::GitFixture::new(workspace.path())
+            .optional_output(&["checkout", "--quiet", "--detach"])
             .expect("detach synthetic baseline");
         verify_lab_workspace_git_root(workspace.path(), &provenance)
             .expect_err("changed baseline HEAD must fail");
 
         let (workspace, provenance) = materialized_snapshot_workspace();
-        let tree = git(workspace.path(), &["rev-parse", "HEAD^{tree}"]).expect("baseline tree");
+        let tree = homeboy_test_support::git::GitFixture::new(workspace.path())
+            .optional_output(&["rev-parse", "HEAD^{tree}"])
+            .expect("baseline tree");
         let changed = git_with_env(
             workspace.path(),
             &["commit-tree", &tree, "-m", "changed baseline message"],
@@ -2299,12 +2335,11 @@ mod tests {
             ],
         )
         .expect("changed message commit");
-        git(
-            workspace.path(),
-            &["update-ref", SYNTHETIC_SNAPSHOT_BASELINE_REF, &changed],
-        )
-        .expect("move baseline ref");
-        git(workspace.path(), &["reset", "--hard", "--quiet"])
+        homeboy_test_support::git::GitFixture::new(workspace.path())
+            .optional_output(&["update-ref", SYNTHETIC_SNAPSHOT_BASELINE_REF, &changed])
+            .expect("move baseline ref");
+        homeboy_test_support::git::GitFixture::new(workspace.path())
+            .optional_output(&["reset", "--hard", "--quiet"])
             .expect("checkout changed baseline tree");
         assert!(verify_lab_workspace_git_root(workspace.path(), &provenance)
             .expect_err("changed baseline message must fail")
@@ -2313,8 +2348,12 @@ mod tests {
         let (workspace, provenance) = materialized_snapshot_workspace();
         std::fs::write(workspace.path().join("file.txt"), "other baseline\n")
             .expect("change source tree");
-        git(workspace.path(), &["add", "--all"]).expect("stage changed tree");
-        let tree = git(workspace.path(), &["write-tree"]).expect("changed tree");
+        homeboy_test_support::git::GitFixture::new(workspace.path())
+            .optional_output(&["add", "--all"])
+            .expect("stage changed tree");
+        let tree = homeboy_test_support::git::GitFixture::new(workspace.path())
+            .optional_output(&["write-tree"])
+            .expect("changed tree");
         let changed = git_with_env(
             workspace.path(),
             &[
@@ -2333,11 +2372,9 @@ mod tests {
             ],
         )
         .expect("changed tree commit");
-        git(
-            workspace.path(),
-            &["update-ref", SYNTHETIC_SNAPSHOT_BASELINE_REF, &changed],
-        )
-        .expect("move baseline ref");
+        homeboy_test_support::git::GitFixture::new(workspace.path())
+            .optional_output(&["update-ref", SYNTHETIC_SNAPSHOT_BASELINE_REF, &changed])
+            .expect("move baseline ref");
         assert!(verify_lab_workspace_git_root(workspace.path(), &provenance)
             .expect_err("changed baseline tree must fail")
             .contains("content hash"));
@@ -2372,11 +2409,14 @@ mod tests {
             "node_modules/\ncomposer.lock\n",
         )
         .expect("gitignore");
-        git(source.path(), &["init", "--quiet"]).expect("initialize repository");
-        git(source.path(), &["add", "--all"]).expect("stage source");
-        git(
-            source.path(),
-            &[
+        homeboy_test_support::git::GitFixture::new(source.path())
+            .optional_output(&["init", "--quiet"])
+            .expect("initialize repository");
+        homeboy_test_support::git::GitFixture::new(source.path())
+            .optional_output(&["add", "--all"])
+            .expect("stage source");
+        homeboy_test_support::git::GitFixture::new(source.path())
+            .optional_output(&[
                 "-c",
                 "user.name=Homeboy Test",
                 "-c",
@@ -2385,9 +2425,8 @@ mod tests {
                 "--quiet",
                 "-m",
                 "baseline",
-            ],
-        )
-        .expect("commit source");
+            ])
+            .expect("commit source");
 
         let (root, provenance) = materialized_production_snapshot_git_workspace_from(source);
         let workspace = root.path().join("workspace");
@@ -2415,37 +2454,46 @@ mod tests {
             .expect("production snapshot-git checkout");
 
         let workspace_path = workspace.path().join("workspace");
-        git(&workspace_path, &["checkout", "--quiet", "--detach"])
+        homeboy_test_support::git::GitFixture::new(&workspace_path)
+            .optional_output(&["checkout", "--quiet", "--detach"])
             .expect("detach snapshot-git checkout");
         verify_lab_workspace_git_root(&workspace_path, &provenance)
             .expect_err("snapshot-git ref/HEAD tampering must fail");
 
         let (workspace, provenance) = materialized_production_snapshot_git_workspace();
         let workspace_path = workspace.path().join("workspace");
-        let tree = git(&workspace_path, &["rev-parse", "HEAD^{tree}"]).expect("baseline tree");
-        let changed = git(
-            &workspace_path,
-            &["commit-tree", &tree, "-m", "changed message"],
-        )
-        .expect("changed message commit");
+        let tree = homeboy_test_support::git::GitFixture::new(&workspace_path)
+            .optional_output(&["rev-parse", "HEAD^{tree}"])
+            .expect("baseline tree");
+        let changed = homeboy_test_support::git::GitFixture::new(&workspace_path)
+            .optional_output(&["commit-tree", &tree, "-m", "changed message"])
+            .expect("changed message commit");
         let reference = provenance.synthetic_checkout_ref.as_deref().unwrap();
-        git(&workspace_path, &["update-ref", reference, &changed]).expect("move ref");
+        homeboy_test_support::git::GitFixture::new(&workspace_path)
+            .optional_output(&["update-ref", reference, &changed])
+            .expect("move ref");
         verify_lab_workspace_git_root(&workspace_path, &provenance)
             .expect_err("snapshot-git message/commit tampering must fail");
 
         let (workspace, provenance) = materialized_production_snapshot_git_workspace();
         let workspace_path = workspace.path().join("workspace");
         std::fs::write(workspace_path.join("file.txt"), "changed tree\n").expect("change tree");
-        git(&workspace_path, &["add", "--all"]).expect("stage changed tree");
-        let tree = git(&workspace_path, &["write-tree"]).expect("changed tree");
-        let changed = git(
-            &workspace_path,
-            &["commit-tree", &tree, "-m", "changed tree"],
-        )
-        .expect("changed tree commit");
+        homeboy_test_support::git::GitFixture::new(&workspace_path)
+            .optional_output(&["add", "--all"])
+            .expect("stage changed tree");
+        let tree = homeboy_test_support::git::GitFixture::new(&workspace_path)
+            .optional_output(&["write-tree"])
+            .expect("changed tree");
+        let changed = homeboy_test_support::git::GitFixture::new(&workspace_path)
+            .optional_output(&["commit-tree", &tree, "-m", "changed tree"])
+            .expect("changed tree commit");
         let reference = provenance.synthetic_checkout_ref.as_deref().unwrap();
-        git(&workspace_path, &["update-ref", reference, &changed]).expect("move ref");
-        git(&workspace_path, &["reset", "--hard", "--quiet"]).expect("checkout changed tree");
+        homeboy_test_support::git::GitFixture::new(&workspace_path)
+            .optional_output(&["update-ref", reference, &changed])
+            .expect("move ref");
+        homeboy_test_support::git::GitFixture::new(&workspace_path)
+            .optional_output(&["reset", "--hard", "--quiet"])
+            .expect("checkout changed tree");
         verify_lab_workspace_git_root(&workspace_path, &provenance)
             .expect_err("snapshot-git tree tampering must fail");
     }
@@ -2455,10 +2503,11 @@ mod tests {
         let workspace = git_workspace();
         std::fs::write(workspace.path().join("AGENTS.md"), "injected context\n")
             .expect("context file");
-        git(workspace.path(), &["add", "AGENTS.md"]).expect("stage context file");
-        git(
-            workspace.path(),
-            &[
+        homeboy_test_support::git::GitFixture::new(workspace.path())
+            .optional_output(&["add", "AGENTS.md"])
+            .expect("stage context file");
+        homeboy_test_support::git::GitFixture::new(workspace.path())
+            .optional_output(&[
                 "-c",
                 "user.name=Homeboy Test",
                 "-c",
@@ -2467,11 +2516,11 @@ mod tests {
                 "--quiet",
                 "-m",
                 "context baseline",
-            ],
-        )
-        .expect("commit context file");
+            ])
+            .expect("commit context file");
         let provenance = VerifiedLabWorkspaceProvenance {
-            source_revision: git(workspace.path(), &["rev-parse", "HEAD"])
+            source_revision: homeboy_test_support::git::GitFixture::new(workspace.path())
+                .optional_output(&["rev-parse", "HEAD"])
                 .expect("source revision"),
             source_dirty: false,
             materialization_mode: "snapshot-git".to_string(),
@@ -2503,7 +2552,9 @@ mod tests {
                 .expect_err("tracked source drift must fail closed")
                 .contains("cleanliness does not match")
         );
-        git(workspace.path(), &["checkout", "--", "file.txt"]).expect("restore tracked file");
+        homeboy_test_support::git::GitFixture::new(workspace.path())
+            .optional_output(&["checkout", "--", "file.txt"])
+            .expect("restore tracked file");
 
         std::fs::write(workspace.path().join("provider-output.txt"), "unexpected\n")
             .expect("untracked drift");
@@ -2751,7 +2802,9 @@ mod tests {
         ] {
             let dependency = workspace.path().join(dependency);
             std::fs::create_dir_all(&dependency).unwrap();
-            git(&dependency, &["init", "--quiet"]).expect("source-installed dependency");
+            homeboy_test_support::git::GitFixture::new(&dependency)
+                .optional_output(&["init", "--quiet"])
+                .expect("source-installed dependency");
         }
         assert!(
             nested_git_metadata(workspace.path(), &snapshot.sync_excludes)
@@ -2770,7 +2823,7 @@ mod tests {
         // even when the snapshot excludes metadata from its content hash.
         let source = workspace.path().join("packages/embedded");
         std::fs::create_dir_all(&source).unwrap();
-        git(&source, &["init", "--quiet"]).unwrap();
+        homeboy_test_support::git::output(&source, &["init", "--quiet"]);
         assert_eq!(
             nested_git_metadata(workspace.path(), &snapshot.sync_excludes)
                 .expect("inspect source checkout"),
@@ -2844,7 +2897,8 @@ mod tests {
         )
         .expect("synthetic baseline succeeds despite gitignored local state");
 
-        let tree = git(workspace.path(), &["ls-tree", "-r", "--name-only", "HEAD"])
+        let tree = homeboy_test_support::git::GitFixture::new(workspace.path())
+            .optional_output(&["ls-tree", "-r", "--name-only", "HEAD"])
             .expect("list baseline tree");
         // Real, non-ignored source is present; ignored local state is not, and
         // Homeboy wrote nothing into the workspace.
@@ -2866,11 +2920,9 @@ mod tests {
         )
         .expect("provider edit");
         stage_synthetic_baseline(workspace.path()).expect("stage provider delta");
-        let patch = git(
-            workspace.path(),
-            &["diff", "--cached", "--binary", "--full-index", &baseline],
-        )
-        .expect("provider delta");
+        let patch = homeboy_test_support::git::GitFixture::new(workspace.path())
+            .optional_output(&["diff", "--cached", "--binary", "--full-index", &baseline])
+            .expect("provider delta");
         assert!(patch.contains("provider-edit.txt"));
         assert!(!patch.contains("runner-workspace.json"));
         assert!(!patch.contains("handoff.json"));

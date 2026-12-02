@@ -1866,47 +1866,28 @@ pub(super) fn published_feedback_pr_url(pr: &str) -> Result<&str> {
 }
 
 fn check_published_pr_open(pr: &str) -> Result<()> {
-    use homeboy_core::engine::command::{
-        wait_with_bounded_output_supervised, SupervisedCommandTermination,
-    };
-    use std::process::{Command, Stdio};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     let pr = published_feedback_pr_url(pr)?;
     let refuse = |reason: String| {
         Error::validation_invalid_argument("cook_feedback", reason, Some(pr.to_string()), None)
     };
-    let mut command = Command::new("gh");
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    let mut child = command
-        .args(["pr", "view", pr, "--json", "state"])
-        .env("GH_PROMPT_DISABLED", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| refuse(format!("Could not inspect published PR: {error}")))?;
-    let timeout = Duration::from_secs(5);
-    let result = wait_with_bounded_output_supervised(
-        &mut child,
-        16 * 1024,
-        timeout,
-        timeout,
-        || false,
-        |_, _| Ok(()),
-    )
-    .map_err(|error| refuse(format!("Could not inspect published PR: {error}")))?;
-    if result.termination != SupervisedCommandTermination::Completed {
-        return Err(refuse(
-            "Timed out inspecting the published PR; check GitHub connectivity and retry"
-                .to_string(),
-        ));
-    }
-    let output = result.output;
+    let output = homeboy_core::git::GhClient::for_url(pr)?
+        .output_noninteractive_until(
+            &["pr", "view", pr, "--json", "state"],
+            Instant::now() + Duration::from_secs(5),
+            16 * 1024,
+        )
+        .map_err(|error| {
+            if error.message.contains("deadline") {
+                refuse(
+                    "Timed out inspecting the published PR; check GitHub connectivity and retry"
+                        .into(),
+                )
+            } else {
+                refuse(format!("Could not inspect published PR: {error}"))
+            }
+        })?;
     if !output.status.success() {
         return Err(refuse(format!(
             "Could not inspect published PR: {}",
@@ -3449,19 +3430,19 @@ mod tests {
     fn head_ahead_of_base_requires_a_strict_descendant() {
         let dir = tempfile::tempdir().expect("tempdir");
         let git = |args: &[&str]| {
-            let output = std::process::Command::new("git")
-                .args([
+            let output = homeboy_test_support::git::GitFixture::new(dir.path()).execute(
+                &[
                     "-c",
                     "user.name=t",
                     "-c",
                     "user.email=t@t",
                     "-c",
                     "commit.gpgsign=false",
-                ])
-                .args(args)
-                .current_dir(dir.path())
-                .output()
-                .expect("git");
+                ]
+                .into_iter()
+                .chain(args.iter().copied())
+                .collect::<Vec<_>>(),
+            );
             assert!(output.status.success(), "git {args:?}");
             String::from_utf8(output.stdout)
                 .expect("utf8")

@@ -10,7 +10,6 @@
 use regex::Regex;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use homeboy_core::error::{Error, Result};
 use homeboy_engine_primitives::test_path::is_test_path;
@@ -177,18 +176,11 @@ pub fn detect_drift_for_changed_files(
 /// Get diff for a specific file.
 fn get_file_diff(root: &Path, since: &str, file: &str) -> Result<String> {
     let merge_base = merge_base(root, since)?;
-    let output = Command::new("git")
-        .args(["diff", &merge_base, "--", file])
-        .current_dir(root)
-        .output()
-        .map_err(|e| {
-            Error::internal_io(
-                format!("Failed to run git diff for {}: {}", file, e),
-                Some("test_drift.git".to_string()),
-            )
-        })?;
-
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    crate::git::run_git(
+        root,
+        &["diff", &merge_base, "--", file],
+        "read file diff for test drift",
+    )
 }
 
 /// Resolve the comparison base used for drift diffs.
@@ -198,16 +190,13 @@ fn get_file_diff(root: &Path, since: &str, file: &str) -> Result<String> {
 /// it aligned with `git::get_files_changed_since`, which already includes
 /// dirty files in changed-since scopes.
 fn merge_base(root: &Path, since: &str) -> Result<String> {
-    let output = Command::new("git")
-        .args(["merge-base", since, "HEAD"])
-        .current_dir(root)
-        .output()
+    let output = crate::git::run_git_output(root.as_ref(), &["merge-base", since, "HEAD"], "git")
         .map_err(|e| {
-            Error::internal_io(
-                format!("Failed to resolve merge base for {}: {}", since, e),
-                Some("test_drift.git".to_string()),
-            )
-        })?;
+        Error::internal_io(
+            format!("Failed to resolve merge base for {}: {}", since, e),
+            Some("test_drift.git".to_string()),
+        )
+    })?;
 
     if !output.status.success() {
         return Err(Error::git_command_failed(format!(
@@ -222,18 +211,11 @@ fn merge_base(root: &Path, since: &str) -> Result<String> {
 
 /// Get renamed files from git diff.
 fn get_renamed_files(root: &Path, since: &str) -> Result<Vec<(String, String)>> {
-    let output = Command::new("git")
-        .args(["diff", "--diff-filter=R", "--name-status", since, "HEAD"])
-        .current_dir(root)
-        .output()
-        .map_err(|e| {
-            Error::internal_io(
-                format!("Failed to get renamed files: {}", e),
-                Some("test_drift.git".to_string()),
-            )
-        })?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = crate::git::run_git(
+        root,
+        &["diff", "--diff-filter=R", "--name-status", since, "HEAD"],
+        "read renamed files for test drift",
+    )?;
     let mut renames = Vec::new();
 
     for line in stdout.lines() {

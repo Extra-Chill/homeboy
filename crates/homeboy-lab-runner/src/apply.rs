@@ -1,7 +1,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use base64::Engine;
 use serde::Serialize;
@@ -171,14 +171,12 @@ fn git_apply_numstat(local_path: &Path, patch: &str) -> Result<Vec<String>> {
 }
 
 fn run_git_with_stdin(local_path: &Path, args: &[&str], stdin: &str) -> Result<String> {
-    let mut child = Command::new("git")
-        .args(args)
-        .current_dir(local_path)
+    let mut child = homeboy_core::git::git_command(local_path, args, &[])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|err| Error::internal_io(err.to_string(), Some("run git".to_string())))?;
+        .map_err(|err| Error::internal_io(err.to_string(), Some("run git".into())))?;
     child
         .stdin
         .take()

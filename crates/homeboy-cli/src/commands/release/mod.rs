@@ -2606,10 +2606,8 @@ jobs:
     fn portable_preflight_fixture() -> tempfile::TempDir {
         let temp = tempfile::tempdir().expect("tempdir");
         let run = |args: &[&str]| {
-            let output = Command::new("git")
-                .args(args)
-                .current_dir(temp.path())
-                .output()
+            let output = homeboy_test_support::git::GitFixture::new(temp.path())
+                .try_execute(args)
                 .expect("run git");
             assert!(output.status.success(), "git {:?} failed", args);
         };

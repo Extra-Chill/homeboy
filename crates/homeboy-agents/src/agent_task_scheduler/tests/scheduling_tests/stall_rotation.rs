@@ -135,17 +135,15 @@ mod stall_rotation_tests {
     /// real Cook target.
     fn git_workspace_plan_with_remote(workspace: &std::path::Path) -> AgentTaskPlan {
         let plan = git_workspace_plan(workspace);
-        assert!(Command::new("git")
-            .args([
+        homeboy_test_support::git::run(
+            workspace,
+            &[
                 "remote",
                 "add",
                 "origin",
                 "https://github.com/example/repo.git",
-            ])
-            .current_dir(workspace)
-            .status()
-            .expect("configure repository identity")
-            .success());
+            ],
+        );
         plan
     }
 
