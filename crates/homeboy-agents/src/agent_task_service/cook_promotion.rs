@@ -1120,22 +1120,6 @@ pub(crate) fn applied_candidate_needs_replacement_gates(
         && !promotion.finalization_eligible()
 }
 
-/// Read-only admission for `recover --preflight` with replacement-gate
-/// inputs: the attempt must hold an applied candidate whose gates failed.
-pub(crate) fn ensure_replacement_gate_candidate(run_id: &str) -> Result<()> {
-    let admitted = persisted_promotion_for_attempt(run_id)?
-        .is_some_and(|promotion| applied_candidate_needs_replacement_gates(&promotion));
-    if admitted {
-        return Ok(());
-    }
-    Err(Error::validation_invalid_argument(
-        "replace-gates",
-        "replacement gates require an already-applied candidate whose verification failed, deferred or did not complete",
-        Some(run_id.to_string()),
-        Some(vec![format!("homeboy agent-task status {run_id}")]),
-    ))
-}
-
 /// Records green verification produced after an infrastructure-invalid gate
 /// failure without rewriting the original promotion evidence. The replacement
 /// must describe the exact already-applied candidate, so recovery never
@@ -1610,66 +1594,24 @@ const REPLACEMENT_GATE_PROOF_CLAIM_LEASE: std::time::Duration =
     std::time::Duration::from_secs(30 * 60);
 const REPLACEMENT_GATE_EXECUTION_FENCES_KEY: &str = "replacement_gate_execution_fences";
 
-/// Why a replacement gate execution runs. The mode decides how a dead start
-/// fence is handled and whether a non-passing gate run is persisted.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ReplacementGateMode {
-    /// Operator replacement proof. A start fence whose owner died requires
-    /// explicit interrupted-rerun authorization before shell gates run again.
-    Replacement {
-        interrupted_rerun_authorization: Option<String>,
-    },
-    /// `recover --regate`: re-run deterministic gates on the candidate the
-    /// Cook already produced. It spends no provider budget and the operator
-    /// asked for exactly this rerun, so a dead start fence is superseded with
-    /// a recorded reason, and every gate run becomes the latest promotion so
-    /// status and diagnose never keep projecting a stale receipt (#18315).
-    Regate,
-}
-
-pub fn verify_replacement_gates(
-    cook_or_attempt_id: &str,
-    gates: crate::agent_task_gate::VerifyGateOptions,
-    external_authorization: String,
-    interrupted_rerun_authorization: Option<String>,
-) -> Result<AgentTaskPromotionReport> {
-    verify_replacement_gates_in_mode(
-        cook_or_attempt_id,
-        gates,
-        external_authorization,
-        ReplacementGateMode::Replacement {
-            interrupted_rerun_authorization,
-        },
-    )
-}
-
-/// Re-run deterministic gates on the candidate for `recover --regate`.
+/// Re-run deterministic gates on the candidate for `recover --regate`, with
+/// the recorded gates or the operator's replacement commands, whether the
+/// candidate's original gates failed, deferred or timed out.
 ///
-/// A passing run records replacement gate proof, exactly like
-/// [`verify_replacement_gates`]. A failing or unavailable run is returned
-/// (not raised) after it is persisted as the attempt's latest promotion, so
-/// status, diagnose and the Cook report show the new gate run while the
-/// promotion history keeps the earlier one. A start fence left by an
-/// interrupted earlier execution whose owner is gone is superseded instead of
-/// demanding interrupted-rerun authorization (#18042, #18075).
+/// A passing run records replacement gate proof carrying `authorization`. A
+/// failing or unavailable run is returned (not raised) after it is persisted
+/// as the attempt's latest promotion, so status, diagnose and the Cook report
+/// show the new gate run while the promotion history keeps the earlier one.
+/// The regate spends no provider budget and the operator asked for exactly
+/// this rerun, so a start fence left by an interrupted earlier execution whose
+/// owner is gone is superseded with a recorded reason (and the operator's
+/// `interrupted_rerun_authorization`, when given) instead of blocking it
+/// (#18042, #18075). A live owner still vetoes the rerun.
 pub(crate) fn regate_candidate_gates(
     cook_or_attempt_id: &str,
     gates: crate::agent_task_gate::VerifyGateOptions,
     authorization: String,
-) -> Result<AgentTaskPromotionReport> {
-    verify_replacement_gates_in_mode(
-        cook_or_attempt_id,
-        gates,
-        authorization,
-        ReplacementGateMode::Regate,
-    )
-}
-
-fn verify_replacement_gates_in_mode(
-    cook_or_attempt_id: &str,
-    gates: crate::agent_task_gate::VerifyGateOptions,
-    external_authorization: String,
-    mode: ReplacementGateMode,
+    interrupted_rerun_authorization: Option<String>,
 ) -> Result<AgentTaskPromotionReport> {
     let run_id = super::cook_recipe::resolve_cook_continuation_run_id(cook_or_attempt_id)?;
     let lifecycle_store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
@@ -1709,12 +1651,12 @@ fn verify_replacement_gates_in_mode(
             Err(error)
         }
         agent_task_lifecycle::ClaimOutcome::Acquired(_lease) => {
-            let result = verify_replacement_gates_owned(
+            let result = regate_candidate_gates_owned(
                 &lifecycle_store,
                 &run_id,
                 gates,
-                external_authorization,
-                mode,
+                authorization,
+                interrupted_rerun_authorization,
             );
             // Gates that returned, green or failing, are finished, not interrupted.
             lifecycle_store.mutate_record(&run_id, |record| {
@@ -1781,16 +1723,16 @@ fn foreground_gate_stop() -> Option<Error> {
     ))
 }
 
-fn verify_replacement_gates_owned(
+fn regate_candidate_gates_owned(
     lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
     run_id: &str,
     gates: crate::agent_task_gate::VerifyGateOptions,
-    external_authorization: String,
-    mode: ReplacementGateMode,
+    authorization: String,
+    interrupted_rerun_authorization: Option<String>,
 ) -> Result<AgentTaskPromotionReport> {
     let mut gates = gates;
-    // Recovery admits new commands, not a new execution placement. Reuse the
-    // same durable placement default as fresh and continued Cook promotion.
+    // Recovery admits new commands, not a new component environment. Reuse
+    // the recorded one as fresh and continued Cook promotion do.
     if let Some(recipe) = super::cook_recipe::load_recipe_for_attempt(run_id)? {
         let environment = &recipe.gate_policy["gate_environment"];
         if gates.gate_environment.component_cwd.is_none() {
@@ -1801,14 +1743,6 @@ fn verify_replacement_gates_owned(
             gates.gate_environment.admitted_component_id = environment["admitted_component_id"]
                 .as_str()
                 .map(str::to_owned);
-        }
-        // A regate's gates already carry their placement, including an
-        // operator's explicit local placement (#19701).
-        if mode != ReplacementGateMode::Regate {
-            super::cook_recipe::default_gate_lab_runner_from_attempt_dispatch(
-                &mut gates,
-                &recipe.promotion_transport["attempt_dispatch"],
-            );
         }
     }
     let gate_timeout = gates.gate_timeout();
@@ -1835,15 +1769,8 @@ fn verify_replacement_gates_owned(
             None,
         ));
     }
-    let regate = mode == ReplacementGateMode::Regate;
-    let interrupted_rerun_authorization = match mode {
-        ReplacementGateMode::Replacement {
-            interrupted_rerun_authorization,
-        } => {
-            interrupted_rerun_authorization.filter(|authorization| !authorization.trim().is_empty())
-        }
-        ReplacementGateMode::Regate => None,
-    };
+    let interrupted_rerun_authorization =
+        interrupted_rerun_authorization.filter(|authorization| !authorization.trim().is_empty());
     // A gate job the daemon admitted after its controller died is a started
     // gate even though no local fence was written (#18709).
     // A finished one is offered to the gates below: a gate whose request its
@@ -1859,7 +1786,7 @@ fn verify_replacement_gates_owned(
     // A regate re-runs the deterministic gates of a candidate that already
     // exists and spends no provider budget, so the dead fence protects
     // nothing the operator's `--regate` did not just ask for (#18042, #18075).
-    let superseded_fence = if recovering_interrupted_execution && regate {
+    let superseded_fence = if recovering_interrupted_execution {
         Some(supersede_interrupted_replacement_gate_fence(
             lifecycle_store,
             run_id,
@@ -1867,9 +1794,6 @@ fn verify_replacement_gates_owned(
     } else {
         None
     };
-    if recovering_interrupted_execution && !regate && interrupted_rerun_authorization.is_none() {
-        return Err(interrupted_replacement_gate_execution_error(run_id));
-    }
     if !original.status.applied_without_passing_verdict() {
         return Err(Error::validation_invalid_argument(
             "cook_delivery.artifacts.promotion.status",
@@ -2061,31 +1985,24 @@ fn verify_replacement_gates_owned(
             "automatic_rerun": false,
             "adopted_gate_jobs": adopted_gate_jobs,
         });
-    } else if recovering_interrupted_execution {
-        let authorization = interrupted_rerun_authorization
-            .expect("interrupted execution recovery requires explicit authorization");
-        replacement.provenance["replacement_gate_execution_recovery"] = serde_json::json!({
-            "schema": "homeboy/agent-task-replacement-gate-execution-recovery/v1",
-            "operator_authorization": authorization,
-            "automatic_rerun": false,
-        });
-    }
-    if regate {
-        replacement.repository_integrity_evidence = original.repository_integrity_evidence.clone();
-        replacement.normalize_gate_outcome();
-        if !replacement.finalization_eligible()
-            && replacement.status.applied_without_passing_verdict()
-        {
-            return record_regate_gate_run(
-                lifecycle_store,
-                run_id,
-                &original,
-                replacement,
-                &external_authorization,
-            );
+        if let Some(authorization) = interrupted_rerun_authorization {
+            replacement.provenance["replacement_gate_execution_recovery"]
+                ["operator_authorization"] = Value::String(authorization);
         }
     }
-    record_replacement_gate_proof(run_id, replacement, Some(external_authorization))
+    replacement.repository_integrity_evidence = original.repository_integrity_evidence.clone();
+    replacement.normalize_gate_outcome();
+    if !replacement.finalization_eligible() && replacement.status.applied_without_passing_verdict()
+    {
+        return record_regate_gate_run(
+            lifecycle_store,
+            run_id,
+            &original,
+            replacement,
+            &authorization,
+        );
+    }
+    record_replacement_gate_proof(run_id, replacement, Some(authorization))
 }
 
 const REGATE_SUPERSEDES_FENCE_REASON: &str = "recover --regate re-runs the deterministic gates of the already-produced candidate without provider work; the interrupted execution's owner is gone, so its start fence is superseded";
@@ -2556,34 +2473,6 @@ fn record_replacement_gate_job_adoptions(
         true
     })?;
     Ok(())
-}
-
-fn interrupted_replacement_gate_execution_error(run_id: &str) -> Error {
-    let mut error = Error::validation_invalid_argument(
-        "replacement_gate_proof",
-        "replacement gate execution was interrupted after its durable start fence; Homeboy will not rerun shell gates automatically",
-        Some(run_id.to_string()),
-        Some(vec![
-            format!(
-                "Re-run the candidate's deterministic gates: homeboy agent-task recover {run_id} --regate"
-            ),
-            format!(
-                "Run homeboy agent-task recover {run_id} --promotion @replacement.json --authorize-external-proof <authorization> with candidate-bound external proof."
-            ),
-        ]),
-    );
-    error.details["recovery"] = serde_json::json!({
-        "kind": "external_candidate_bound_proof_required",
-        "run_id": run_id,
-        "regate_command": format!("homeboy agent-task recover {run_id} --regate"),
-        "command": format!(
-            "homeboy agent-task recover {run_id} --authorize-external-proof <proof-authorization> --authorize-interrupted-rerun <rerun-authorization> --verify '<candidate-bound command>'"
-        ),
-        "external_proof_command": format!(
-            "homeboy agent-task recover {run_id} --promotion @replacement.json --authorize-external-proof <authorization>"
-        ),
-    });
-    error
 }
 
 fn live_replacement_gate_execution_error(run_id: &str) -> Error {

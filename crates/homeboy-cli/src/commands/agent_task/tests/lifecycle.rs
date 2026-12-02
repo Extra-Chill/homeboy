@@ -7083,37 +7083,25 @@ fn competing_retry_run_consumers_dispatch_a_queued_cook_replacement_exactly_once
     });
 }
 
-fn parse_recover(argv: &[&str]) -> super::super::RecoverArgs {
-    let mut full = vec!["homeboy", "agent-task", "recover"];
-    full.extend_from_slice(argv);
-    let cli = Cli::try_parse_from(&full).expect("recover parses");
-    let Commands::AgentTask(args) = cli.command else {
-        panic!("agent-task command");
-    };
-    let AgentTaskCommand::Recover(args) = args.command else {
-        panic!("recover command");
-    };
-    args
-}
-
 #[test]
-fn recover_refuses_replacement_inputs_without_authorization_or_proof() {
-    assert!(
-        Cli::try_parse_from([
-            "homeboy",
-            "agent-task",
-            "recover",
-            "cook-12788",
-            "--promotion",
-            "{}"
-        ])
-        .is_err(),
-        "--promotion requires --authorize-external-proof"
-    );
-    let mut args = parse_recover(&["cook-12788", "--authorize-external-proof", "x"]);
-    assert!(super::super::recover::replace_gates_request(&mut args)
-        .unwrap()
-        .is_none());
+fn recover_external_proof_requires_regate_and_authorization() {
+    let parse = |extra: &[&str]| {
+        let mut argv = vec!["homeboy", "agent-task", "recover", "cook-12788"];
+        argv.extend_from_slice(extra);
+        Cli::try_parse_from(argv)
+    };
+    assert!(parse(&["--regate", "--promotion", "{}"]).is_err());
+    assert!(parse(&["--promotion", "{}", "--authorize-external-proof", "x"]).is_err());
+    assert!(parse(&["--regate", "--authorize-external-proof", "x"]).is_err());
+    assert!(parse(&["--authorize-interrupted-rerun", "x", "--verify", "true"]).is_err());
+    assert!(parse(&[
+        "--regate",
+        "--promotion",
+        "{}",
+        "--authorize-external-proof",
+        "x"
+    ])
+    .is_ok());
 }
 
 /// Regression for #15672: Cook admission and preview apply the spine's
@@ -7184,8 +7172,7 @@ fn recover_replacement_file_gates_are_snapshotted_before_execution() {
         public.to_str().expect("public path"),
         "--private-verify-file",
         private.to_str().expect("private path"),
-        "--authorize-external-proof",
-        "Chris approved corrected gate evidence",
+        "--regate",
     ])
     .expect("replacement verification command parses");
     let Commands::AgentTask(args) = cli.command else {

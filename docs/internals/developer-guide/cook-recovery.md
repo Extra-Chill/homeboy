@@ -42,12 +42,11 @@ backfilled.
 | Step | When | What `recover` does |
 | --- | --- | --- |
 | `Continue` | A continuation is admitted (also a disconnected runner). | Re-enters the Cook spine from the durable recipe. |
-| `Regate` | The candidate is ready to re-verify. | Re-runs the recorded gates on the existing candidate, then publishes. |
+| `Regate` | The candidate is ready to re-verify. | Re-runs the recorded gates on the existing candidate, then publishes. With operator gates (`--regate --verify …`) it re-verifies an applied candidate whose gates failed, deferred or timed out, recording the commands as the proof's operator authorization; with `--promotion` and `--authorize-external-proof` it records external candidate-bound proof instead. |
 | `Rearm` | The terminal continuation failed. | Rearms that continuation. |
 | `Retry` | Retry admission accepts a fresh attempt. | Reserves and runs a successor attempt. |
 | `ForkReplacement` | The checkpoint no longer matches its destination. | Forks a replacement attempt that keeps the evidence. |
 | `Reconcile` | A promotion claim is still held. | Reconciles the claim first. |
-| `ReplaceGates` | The applied candidate failed its gates and nothing else is admitted. | Needs explicit operator authorization: corrected gates or external proof. |
 | `Publish` | A verified candidate is unpublished. | Publishes it from the durable record (as a draft without a usable review form). |
 | `Adopt` | `no_changes`, but the destination branch has commits ahead of base. | Adopts that revision as the candidate. |
 | `Blocked` | The previous `recover` performed this same step from this same state with no change. | Nothing; names the blocker so recovery cannot loop. |
