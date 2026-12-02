@@ -6,6 +6,14 @@ use std::path::Path;
 
 use serde_json::Value;
 
+/// Whether the provider may be waiting on a tool call. A Pi session answers
+/// exactly; a provider without a Pi session gives no evidence either way, so
+/// its descendant activity keeps counting as progress.
+pub(super) fn tool_call_may_be_in_flight(artifacts: &Path, task_id: &str) -> bool {
+    !super::pi::session_path(artifacts, task_id).exists()
+        || pending_tool(artifacts, task_id).is_some()
+}
+
 pub(super) fn pending_tool(
     artifacts: &Path,
     task_id: &str,
