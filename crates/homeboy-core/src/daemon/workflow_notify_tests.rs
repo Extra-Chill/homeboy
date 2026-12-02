@@ -23,7 +23,7 @@ fn approval_notification_survives_replay_and_approval() {
             }]
         })).unwrap();
         manifest.id = "approval-test".into();
-        crate::extension::catalog::save_manifest(&manifest).unwrap();
+        crate::config::save(&manifest).unwrap();
         let store = JobStore::open_without_reconciliation(
             home.path().join(crate::paths::OBSERVATION_DB_FILENAME),
         )
@@ -105,7 +105,7 @@ fn a_stopped_chain_notifies_once_and_a_successful_one_never() {
                 }]
             })).unwrap();
             manifest.id = "chain-test".into();
-            crate::extension::catalog::save_manifest(&manifest).unwrap();
+            crate::config::save(&manifest).unwrap();
             let store = JobStore::open_without_reconciliation(
                 home.path().join(crate::paths::OBSERVATION_DB_FILENAME),
             )
@@ -232,7 +232,7 @@ fn a_succeeding_steps_notify_output_is_delivered_exactly_once() {
             }]
         })).unwrap();
         manifest.id = "report-test".into();
-        crate::extension::catalog::save_manifest(&manifest).unwrap();
+        crate::config::save(&manifest).unwrap();
         let store = JobStore::open_without_reconciliation(
             home.path().join(crate::paths::OBSERVATION_DB_FILENAME),
         )

@@ -438,7 +438,7 @@ fn replacement_gates_recover_attaches_proof_to_candidate_sha_without_artifacts()
 /// The candidate's own continuation gates, green and bound to its
 /// fingerprint, with no operator replacement proof. The provider runtime
 /// failed but recorded its concrete model.
-fn with_own_green_gates(test: impl FnOnce(CookRequest, std::path::PathBuf)) {
+pub(super) fn with_own_green_gates(test: impl FnOnce(CookRequest, std::path::PathBuf)) {
     with_corrected_gate_candidate(|options, target, replacement| {
         let mut own = replacement;
         own.provenance
@@ -463,7 +463,7 @@ fn with_own_green_gates(test: impl FnOnce(CookRequest, std::path::PathBuf)) {
     });
 }
 
-fn continue_terminal(
+pub(super) fn continue_terminal(
     cook_id: &str,
     run_id: &str,
     backend: &mut CaptureBackend,
@@ -495,7 +495,7 @@ fn continue_terminal(
     )
 }
 
-fn accepted_detached_dispatcher(
+pub(super) fn accepted_detached_dispatcher(
     _: &Value,
 ) -> Result<Option<Arc<dyn AgentTaskCookAttemptDispatcher>>> {
     Ok(Some(Arc::new(AcceptedDetachedAttemptDispatcher)))
@@ -553,6 +553,11 @@ fn live_continuation_is_visible_and_recovery_leaves_its_claim_untouched() {
         let (cook, run) = (&options.identity.cook_id, &options.identity.initial_run_id);
         let recipes = CookRecipeStore::from_current_data_root().unwrap();
         recipes.enqueue_terminal_continuation(cook, run).unwrap();
+        let pending = crate::agent_task_service::plan_cook_recovery(cook).unwrap();
+        assert_eq!(
+            pending.step,
+            crate::agent_task_service::CookRecoveryStep::Publish
+        );
         let _claim = recipes.claim_continuation_for(cook, run).unwrap().unwrap();
         let store = test_lifecycle_store();
         let before = store.read_record(run).unwrap();
@@ -561,7 +566,7 @@ fn live_continuation_is_visible_and_recovery_leaves_its_claim_untouched() {
             status.state,
             homeboy_control_plane_contract::ControlPlaneState::Running
         );
-        assert_eq!(status.phase.as_deref(), Some("publishing"));
+        assert_eq!(status.phase.as_deref(), Some("continuing"));
         assert_eq!(status.owner.unwrap().id, std::process::id().to_string());
         let performer = PublishCandidate(std::sync::Mutex::new(CaptureBackend::default()));
         let (report, exit) =
@@ -1006,9 +1011,9 @@ fn every_wedged_cook_state_has_one_progressing_recovery_step() {
 }
 
 /// #17508: recovery step selection and the publication guard apply one
-/// passing verdict to an applied candidate's gates. A proven inherited
-/// failure passes, so the step recovery selects for it publishes instead of
-/// deadlocking between a refused publish and refused replacement gates.
+/// passing verdict to an applied candidate's gates. A gate the base also
+/// fails does not verify the candidate (#19943), so like a real failure it
+/// selects a regate, never publication; a green gate set publishes.
 #[test]
 fn applied_candidate_gate_verdicts_select_a_completing_recovery_step() {
     use crate::agent_task_gate::{
@@ -1061,8 +1066,8 @@ fn applied_candidate_gate_verdicts_select_a_completing_recovery_step() {
                 .record_promotion(run, serde_json::to_value(&promotion).unwrap())
                 .unwrap();
             let plan = crate::agent_task_service::plan_cook_recovery(cook).unwrap();
-            if second == AgentTaskGateStatus::Failed {
-                // A real failure never selects publication; a regate with
+            if second != AgentTaskGateStatus::Succeeded {
+                // A failed or baseline-red gate never selects publication; a regate with
                 // operator gates is admitted for it.
                 assert_ne!(plan.step, CookRecoveryStep::Publish, "{second:?}: {plan:?}");
                 let (report, exit) = crate::agent_task_service::recover_cook(
@@ -1367,6 +1372,7 @@ fn cook_recovery_classifies_stalled_gate_setup_as_gate_environment_unavailable()
             download_cache: Default::default(),
             download_auth: Default::default(),
             install_attempts: 1,
+            output_cache: None,
             termination: DependencyHydrationTermination::NoProgress,
             status: DependencyHydrationStatus::Failed,
             exit_code: None,

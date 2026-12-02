@@ -96,7 +96,7 @@ pub fn action_effect_id(
         return EffectId(legacy);
     }
 
-    let mut digest = homeboy_engine_primitives::content_hash::sha256_hasher();
+    let mut digest = homeboy_engine_primitives::content_hash::Sha256::default();
     for component in [provenance, target_id, action, idempotency_key] {
         digest.update((component.len() as u64).to_be_bytes());
         digest.update(component.as_bytes());
@@ -294,6 +294,10 @@ pub struct ControlPlanePreservedCandidate {
     pub run_id: String,
     pub state: String,
     pub recover_command: String,
+    /// The command that retires the candidate instead, when it can be
+    /// cancelled: cancelling the exact attempt marks it cancelled (#20209).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retire_command: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

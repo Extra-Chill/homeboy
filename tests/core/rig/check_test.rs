@@ -46,7 +46,6 @@ fn minimal_rig() -> RigSpec {
         bench_profiles: Default::default(),
         bench_setting_presets: Default::default(),
         fuzz_profiles: Default::default(),
-        app_launcher: None,
     }
 }
 

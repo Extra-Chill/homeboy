@@ -156,7 +156,7 @@ pub(crate) fn validate_destination(
     // A destination can already hold the complete immutable candidate. It
     // still needs gates, but is not a concurrent move to unrelated work.
     if head != candidate.base_sha && head != candidate.candidate_sha {
-        return Err(super::promote::CandidateDestinationMoved {
+        return Err(super::promote::CandidateDestinationBaseMismatch {
             expected: candidate.base_sha.clone(),
             actual: head,
         }

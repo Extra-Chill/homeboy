@@ -112,6 +112,25 @@ fn inherited_red_is_visible_in_completion_and_report_summary() {
 }
 
 #[test]
+fn task_resolved_outside_homeboy_completes_without_an_alert() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let mut report = report("superseded", None);
+        report.stop_reason = Some(
+            "task resolved outside Homeboy: https://github.com/o/r/issues/1 is closed as completed, merged, or closed without merging"
+                .to_string(),
+        );
+        let payload = terminal_payload(&report, Some("homeboy"), 0);
+        assert_eq!(payload.kind, NotifyEventKind::Completed);
+        assert!(payload.title.as_deref().unwrap().contains("superseded"));
+        assert!(payload
+            .facts
+            .iter()
+            .any(|fact| fact.label == "Resolved externally"
+                && fact.value.contains("issues/1 is closed")));
+    });
+}
+
+#[test]
 fn terminal_outcomes_lead_with_work_and_offer_only_useful_actions() {
     homeboy_core::test_support::with_isolated_home(|_| {
         for (status, code, title, facts, actions) in [
@@ -667,7 +686,10 @@ esac
         // Admission, then a continuation re-entering the same boundary.
         for _ in 0..2 {
             cook_started(&store, cook_id, run_id, "task", None, "main", 3, "claude");
-            assert_eq!(status().as_deref(), Some("rejected: invalid_route"));
+            assert_eq!(
+                status().as_deref(),
+                Some("rejected: invalid_route (input_error)")
+            );
             assert!(!marker("notification-started").exists());
         }
 
@@ -680,7 +702,10 @@ esac
         assert_eq!(outcome["route_classification"], "explicit");
         assert_eq!(outcome["status"], "rejected");
         assert_eq!(outcome["transport_result"]["status"], "rejected");
-        assert_eq!(status().as_deref(), Some("rejected: invalid_route"));
+        assert_eq!(
+            status().as_deref(),
+            Some("rejected: invalid_route (input_error)")
+        );
         assert!(!marker("notification").exists());
         assert!(!cook_terminal_announced(cook_id));
         let calls = std::fs::read_to_string(&calls).unwrap();
@@ -763,7 +788,7 @@ fn install_transport(id: &str, command: Vec<&str>) {
         }))
         .expect("manifest");
     manifest.id = "cook-notify-test".to_string();
-    homeboy_core::extension::catalog::save_manifest(&manifest).expect("install transport");
+    homeboy_core::config::save(&manifest).expect("install transport");
 }
 
 /// Update only the notification transport of the isolated config. Saving a
@@ -1011,6 +1036,62 @@ fn a_terminal_outcome_survives_a_transport_outage() {
             homeboy_core::notify_outbox::drain(chrono::Utc::now() + chrono::Duration::seconds(60));
         assert_eq!(drained.delivered, 1, "{drained:?}");
         assert!(homeboy_core::notify_outbox::pending_entries().is_empty());
+    });
+}
+
+/// #20076: a failing transport's HTTP status, failure kind and the retry
+/// attempts are on the Cook's status rather than a bare non-delivery, and the
+/// line follows the outbox through its retries to the dead letter.
+#[test]
+fn failed_terminal_delivery_reports_its_reason_and_retry_progress_on_cook_status() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        install_transport(
+            "test.http-503",
+            vec!["sh", "-c", "printf '%s\\n' '{\"status\":\"failed\",\"attempts\":1,\"error\":{\"kind\":\"delivery_error\",\"message\":\"Discord returned 503.\",\"http_status\":503}}'; exit 1"],
+        );
+        set_default_transport("test.http-503");
+        let plan = crate::agent_task_scheduler::AgentTaskPlan::new("notify-plan", Vec::new());
+        crate::agent_task_lifecycle::submit_plan(&plan, Some("run-1")).expect("durable run");
+        test_lifecycle_store()
+            .mutate_record("run-1", |record| {
+                record.metadata["cook_id"] = serde_json::json!("cook-abc");
+                true
+            })
+            .expect("index cook");
+        let line = || {
+            crate::agent_task_service::cook_summary_for_run("run-1")
+                .and_then(|summary| summary.notification)
+        };
+
+        cook_terminal(&report("durable_failure", None), None, 1);
+        let delivery = latest_delivery("cook-abc");
+        assert_eq!(delivery["transport_result"]["error"]["http_status"], 503);
+        assert_eq!(
+            delivery["transport_result"]["error"]["kind"],
+            "delivery_error"
+        );
+        assert!(delivery["transport_result"]["error"]["message"].is_null());
+        assert_eq!(
+            line().as_deref(),
+            Some("queued: transport_rejected (HTTP 503, delivery_error, 1/8 attempts)")
+        );
+
+        let mut now = chrono::Utc::now();
+        now += chrono::Duration::seconds(60);
+        assert_eq!(homeboy_core::notify_outbox::drain(now).retrying, 1);
+        assert_eq!(
+            line().as_deref(),
+            Some("queued: transport_rejected (HTTP 503, delivery_error, 2/8 attempts)")
+        );
+
+        for _ in 2..homeboy_core::notify_outbox::MAX_ATTEMPTS {
+            now += chrono::Duration::seconds(3_600);
+            homeboy_core::notify_outbox::drain(now);
+        }
+        assert_eq!(
+            line().as_deref(),
+            Some("dead_lettered: transport_rejected (HTTP 503, delivery_error, 8/8 attempts)")
+        );
     });
 }
 
@@ -1416,36 +1497,10 @@ fn cook_notification_payload_fixtures() {
     });
 }
 
-/// #17610: a publication on a base the remote has since moved past names the
-/// drift and both SHAs; an unchanged or unmeasured base adds nothing.
+/// A published Cook announces `Completed` with the PR link and the remote
+/// commit, even when the verified target is still current.
 #[test]
-fn base_drift_fact_names_how_far_the_gated_base_is_behind() {
-    let finalization = |behind_by: serde_json::Value| {
-        serde_json::json!({
-            "publication_intent": {"target": {
-                "base": "main",
-                "verified_base_sha": "c8517ce14aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "publication_base_sha": "1616ef534bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                "publication_base_behind_by": behind_by,
-            }}
-        })
-    };
-
-    assert_eq!(
-        base_drift_fact(&finalization(serde_json::json!(19))).as_deref(),
-        Some("base_behind_by: 19 (gated c8517ce14aaa, main tip 1616ef534bbb)")
-    );
-    assert_eq!(base_drift_fact(&finalization(serde_json::json!(0))), None);
-    assert_eq!(
-        base_drift_fact(&finalization(serde_json::Value::Null)),
-        None
-    );
-}
-
-/// #19370: a Cook that published its PR announces `Completed` with the PR
-/// link, and base drift stays a fact on the completed notification.
-#[test]
-fn published_cook_announces_completed_and_keeps_the_base_drift_fact() {
+fn published_cook_announces_completed_with_the_publication_revision() {
     homeboy_core::test_support::with_isolated_home(|_| {
         for behind_by in [0_u64, 5] {
             let finalization = json!({
@@ -1456,12 +1511,16 @@ fn published_cook_announces_completed_and_keeps_the_base_drift_fact() {
                     {"name": "lint", "status": "passed"},
                     {"name": "test", "status": "passed"}
                 ],
-                "publication_intent": {"target": {
-                    "base": "main",
-                    "verified_base_sha": "fef1e29be4c1aaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                    "publication_base_sha": "693009d07d01bbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                    "publication_base_behind_by": behind_by,
-                }},
+                "normalized_gate_results": [{"id": "test", "name": "test", "kind": "command", "status": "passed"}],
+                "publication_proof": {
+                    "publication_sha": "cccccccccccccccccccccccccccccccccccccccc",
+                    "target": {
+                        "base": "main",
+                        "verified_base_sha": "fef1e29be4c1aaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "publication_base_sha": "693009d07d01bbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        "publication_base_behind_by": behind_by,
+                    }
+                },
             });
             let run_id = format!("run-published-{behind_by}");
             let plan = crate::agent_task_scheduler::AgentTaskPlan::new("notify-plan", Vec::new());
@@ -1492,15 +1551,16 @@ fn published_cook_announces_completed_and_keeps_the_base_drift_fact() {
                 .links
                 .iter()
                 .any(|link| link.url.ends_with("/pull/1862")));
-            let base = payload.facts.iter().find(|fact| fact.label == "Base");
-            if behind_by > 0 {
-                assert_eq!(
-                    base.map(|fact| fact.value.as_str()),
-                    Some("base_behind_by: 5 (gated fef1e29be4c1, main tip 693009d07d01)")
-                );
+            let publication = payload
+                .facts
+                .iter()
+                .find(|fact| fact.label == "Publication");
+            let expected = if behind_by > 0 {
+                "published cccccccccccc · verified against main@fef1e29be4c1 · base_behind_by: 5 (main tip 693009d07d01)"
             } else {
-                assert!(base.is_none());
-            }
+                "published cccccccccccc · verified against main@fef1e29be4c1"
+            };
+            assert_eq!(publication.map(|fact| fact.value.as_str()), Some(expected));
         }
     });
 }
@@ -1545,12 +1605,12 @@ fn terminal_notification_carries_the_cook_summary_contract() {
 /// aggregate deltas, and artifact.
 #[test]
 fn bench_compare_fact_names_verdict_policy_and_artifact() {
-    let evidence = homeboy_core::bench_compare::BenchCompareGateEvidence {
-        schema: homeboy_core::bench_compare::GATE_EVIDENCE_SCHEMA.to_string(),
+    let evidence = homeboy_core::extension::workload::corpus::BenchCompareGateEvidence {
+        schema: homeboy_core::extension::workload::corpus::GATE_EVIDENCE_SCHEMA.to_string(),
         compare_id: "bench-compare-1".to_string(),
         passed: true,
-        fail_on: homeboy_core::bench_compare::BenchCompareFailOn::Regressions,
-        summary: homeboy_core::bench_compare::BenchCompareSummary {
+        fail_on: homeboy_core::extension::workload::corpus::BenchCompareFailOn::Regressions,
+        summary: homeboy_core::extension::workload::corpus::BenchCompareSummary {
             routes: 3,
             unchanged: 3,
             ..Default::default()

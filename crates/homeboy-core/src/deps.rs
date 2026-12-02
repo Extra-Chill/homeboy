@@ -16,7 +16,7 @@ mod stack_source;
 #[cfg(test)]
 mod stack_source_tests;
 mod submodules;
-mod tool_preflight;
+pub(crate) mod tool_preflight;
 pub use submodules::{
     hydrate_git_submodules, SUBMODULE_HYDRATION_PROVIDER_ID, SUBMODULE_HYDRATION_TIMEOUT,
 };
@@ -144,6 +144,8 @@ pub enum DependencyHydrationTermination {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DependencyHydrationOutcome {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_cache: Option<HydrationCacheStatus>,
     pub schema: String,
     pub workspace: String,
     pub package_root: String,
@@ -173,6 +175,25 @@ pub struct DependencyHydrationOutcome {
     pub missing_outputs: Vec<String>,
 }
 
+impl DependencyHydrationOutcome {
+    /// Whether Homeboy's supervision stopped the install, rather than the
+    /// install exiting on its own. Only watchdog stops are worth retrying.
+    pub fn stopped_by_watchdog(&self) -> bool {
+        matches!(
+            self.termination,
+            DependencyHydrationTermination::NoProgress | DependencyHydrationTermination::TimedOut
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HydrationCacheStatus {
+    Hit,
+    Miss,
+    Bypassed,
+}
+
 #[derive(Debug, Clone)]
 pub struct DependencyHydrationProgress {
     pub provider_id: String,
@@ -197,6 +218,8 @@ pub struct DependencyHydrationPolicy {
     pub is_cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
     pub on_progress: Arc<dyn Fn(&DependencyHydrationProgress) + Send + Sync>,
     pub environment: DependencyHydrationEnvironment,
+    /// Do not hydrate providers whose install directory is outside the target.
+    pub restrict_to_target: bool,
 }
 
 impl Default for DependencyHydrationPolicy {
@@ -208,6 +231,7 @@ impl Default for DependencyHydrationPolicy {
             is_cancelled: Arc::new(|| false),
             on_progress: Arc::new(|_| {}),
             environment: DependencyHydrationEnvironment::default(),
+            restrict_to_target: false,
         }
     }
 }
@@ -218,6 +242,12 @@ const DEPENDENCY_HYDRATION_OUTPUT_LIMIT_BYTES: usize = 64 * 1024;
 // Give a freshly spawned command a scheduler-safe startup window before the
 // structured-progress watchdog can classify it as stalled.
 const DEPENDENCY_HYDRATION_MIN_NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Time a hydration spent waiting on another workspace's install of the same
+/// lockfile outputs.
+pub const HYDRATION_CACHE_WAIT_PHASE: &str = "stage.dependency_hydration.cache_wait";
+/// Time a hydration spent running the provider's install command.
+pub const HYDRATION_INSTALL_PHASE: &str = "stage.dependency_hydration.install";
 
 /// Hydrate dependencies through provider-declared reusable-state, install, and
 /// output contracts. Package manifests, command argv, and freshness semantics
@@ -290,9 +320,7 @@ pub fn hydrate_declared_dependencies_for_component(
 /// `allow_default` only for the walk's own root: installed adapters selected
 /// solely by default do not declare descendant roots. Local provider
 /// declarations remain explicit roots regardless of this flag.
-pub fn dependency_selection_roots(path: &Path, allow_default: bool) -> Result<Vec<PathBuf>> {
-    provider::dependency_selection_roots(path, allow_default)
-}
+pub use provider::dependency_selection_roots;
 
 /// Component resolution preserves the hydration deadline and unavailable-component
 /// behavior without requiring callers to repeat resolution for each package root.
@@ -345,11 +373,19 @@ fn resolve_dependency_hydration_component_until(
     let component_id = component_id.map(str::to_string);
     Ok(
         match run_with_hydration_deadline(policy, deadline, move |_| {
+            // The checkout's own homeboy.json is what its gates run against.
+            // An admitted ID it does not declare (a registry name for a
+            // repository that later added a root component) must not leave
+            // the checkout without dependencies (#20167).
             Ok(component::resolve_effective(
                 component_id.as_deref(),
                 Some(&component_path_arg),
                 None,
             )
+            .or_else(|error| match component_id {
+                Some(_) => component::resolve_effective(None, Some(&component_path_arg), None),
+                None => Err(error),
+            })
             .ok())
         })? {
             Some(Some(component)) => DependencyHydrationComponent::Resolved(component),
@@ -472,6 +508,9 @@ fn hydrate_declared_dependencies_unlocked(
             outcomes.push(deadline_hydration_outcome(policy, workspace, package_root));
             break;
         }
+        if policy.restrict_to_target && !plan.install.cwd.starts_with(path) {
+            continue;
+        }
         if let Some(candidate) =
             reuse_from.filter(|candidate| !plan.cache_key_files.is_empty() && candidate.is_dir())
         {
@@ -578,9 +617,15 @@ fn hydrate_declared_dependencies_unlocked(
             .chain(environment.iter().cloned())
             .collect::<Vec<_>>();
         let output_cache = output_cache::OutputCache::for_plan(&plan, &probe_environment);
-        let cache_lease = output_cache
-            .as_ref()
-            .and_then(|cache| cache.lock(|| hydration_deadline_expired(policy, deadline)));
+        // Workspaces sharing a lockfile wait here while one installs, then
+        // restore its outputs; time spent waiting is attributed separately
+        // from installing (#20028).
+        let cache_lease = output_cache.as_ref().and_then(|cache| {
+            let _wait = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+                .into_guard(HYDRATION_CACHE_WAIT_PHASE)
+                .with_blocking_reason("dependency_output_cache");
+            cache.lock(|| hydration_deadline_expired(policy, deadline))
+        });
         if hydration_deadline_expired(policy, deadline) {
             outcomes.push(deadline_hydration_outcome(policy, workspace, package_root));
             break;
@@ -592,6 +637,43 @@ fn hydrate_declared_dependencies_unlocked(
             drop(cache_lease);
             if let Some(cache) = locked_cache {
                 cache.evict();
+            }
+            if let Some(replay) = &plan.after_restore {
+                let execution = run_hydration_command(
+                    replay,
+                    &provider_id,
+                    "after_restore",
+                    &environment,
+                    &secrets,
+                    policy,
+                    deadline,
+                );
+                if execution.termination != DependencyHydrationTermination::Completed
+                    || execution.exit_code != Some(0)
+                {
+                    let termination =
+                        if execution.termination == DependencyHydrationTermination::Completed {
+                            DependencyHydrationTermination::ExitFailure
+                        } else {
+                            execution.termination
+                        };
+                    let mut outcome = hydration_outcome(
+                        workspace,
+                        package_root,
+                        provider_id,
+                        replay.argv(),
+                        replay.cwd.display().to_string(),
+                        "dependency cache restore hook failed".to_owned(),
+                        termination,
+                        DependencyHydrationStatus::Failed,
+                        execution.exit_code,
+                        execution.stdout,
+                        execution.stderr,
+                    );
+                    outcome.output_cache = Some(HydrationCacheStatus::Hit);
+                    outcomes.push(outcome);
+                    break;
+                }
             }
             outcomes.push(hydration_outcome(
                 workspace,
@@ -606,6 +688,7 @@ fn hydrate_declared_dependencies_unlocked(
                 String::new(),
                 String::new(),
             ));
+            outcomes.last_mut().unwrap().output_cache = Some(HydrationCacheStatus::Hit);
             continue;
         }
 
@@ -616,6 +699,8 @@ fn hydrate_declared_dependencies_unlocked(
             last_progress_ms_ago: None,
         });
         let mut install_attempts = 0;
+        let mut install_phase = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+            .into_guard(HYDRATION_INSTALL_PHASE);
         let execution = loop {
             install_attempts += 1;
             let execution = run_hydration_command(
@@ -640,6 +725,7 @@ fn hydrate_declared_dependencies_unlocked(
                 break execution;
             }
         };
+        install_phase.complete(execution.exit_code != Some(0));
         if execution.termination != DependencyHydrationTermination::Completed {
             outcomes.push(hydration_outcome(
                 workspace,
@@ -722,10 +808,13 @@ fn hydrate_declared_dependencies_unlocked(
             String::new(),
             String::new(),
         ));
-        outcomes
-            .last_mut()
-            .expect("install outcome")
-            .install_attempts = install_attempts;
+        let outcome = outcomes.last_mut().expect("install outcome");
+        outcome.install_attempts = install_attempts;
+        outcome.output_cache = Some(if locked_cache.is_some() {
+            HydrationCacheStatus::Miss
+        } else {
+            HydrationCacheStatus::Bypassed
+        });
         if let Some(cache) = locked_cache {
             cache.publish(&plan.install.cwd);
             drop(cache_lease);
@@ -1246,6 +1335,9 @@ fn missing_declared_outputs(path: &Path, outputs: &[DependencyInstallOutput]) ->
             let ready = match output.kind {
                 DependencyInstallOutputKind::Path => output_path.exists(),
                 DependencyInstallOutputKind::File => output_path.is_file(),
+                DependencyInstallOutputKind::OptionalDirectory => {
+                    !output_path.is_symlink() && (!output_path.exists() || output_path.is_dir())
+                }
                 DependencyInstallOutputKind::Directory => std::fs::read_dir(&output_path)
                     .ok()
                     .and_then(|mut entries| entries.next())
@@ -1282,6 +1374,7 @@ fn hydration_outcome(
         download_auth: BTreeMap::new(),
         termination,
         install_attempts: 0,
+        output_cache: None,
         status,
         exit_code,
         stdout,
@@ -1393,7 +1486,7 @@ pub fn update_value(
 /// [`provider::resolve_dependency_providers`] based on the manifest and lock
 /// files present in the workspace and the component/extension manifest — not
 /// by shell literals in the calling environment. CI (or any caller) runs
-/// `homeboy component setup` or `homeboy deps install` and lets core own the
+/// `homeboy component setup` or `homeboy component deps install` and lets core own the
 /// policy.
 pub fn install(
     component_id: Option<&str>,
@@ -1509,6 +1602,8 @@ fn resolve_dependency_workspace(
 /// the existing machinery and run the same install command on a runner (#7366).
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct DependencyInstallPlanStep {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adapter_id: Option<String>,
     /// Dependency-provider id reporting the manifest that triggered detection.
     /// Matches the `package_manager` reported by `deps status` for the same
     /// provider.
@@ -1530,6 +1625,9 @@ pub struct DependencyInstallPlanStep {
     /// Package manager environment variable for shared downloads.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub download_cache_env: Option<String>,
+    /// Workspace-local setup to repeat after restoring dependency trees.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after_restore: Option<Vec<String>>,
 }
 
 /// A provider-declared output required before a prepared source can be reused.
@@ -1545,6 +1643,8 @@ pub enum DependencyInstallOutputKind {
     Path,
     File,
     Directory,
+    /// A tree the installer may omit (for example, a fully hoisted workspace member).
+    OptionalDirectory,
 }
 
 /// An install command suitable for crossing a controller/runner boundary.
@@ -1568,7 +1668,7 @@ pub enum DependencyInstallInvocation {
 /// each would run, without executing any of them.
 ///
 /// Reuses [`provider::resolve_dependency_providers_optional_with_control`] (the detection
-/// behind `homeboy deps install`) so a manifest detected by an existing provider
+/// behind `homeboy component deps install`) so a manifest detected by an existing provider
 /// surfaces its install command here. A linked extension set that does not
 /// provide dependency support is equivalent to no provider for this optional
 /// planning surface; invalid explicit capability ownership still fails.
@@ -1619,6 +1719,7 @@ pub fn dependency_install_plan_for_component(
         if let Some(plan) = provider.hydration_plan(&component, &resolved_path, &control)? {
             steps.push(DependencyInstallPlanStep {
                 provider_id: plan.provider_id,
+                adapter_id: plan.adapter_id,
                 invocation: dependency_install_invocation(plan.install.argv())?,
                 workspace_relative_root: dependency_workspace_relative_root(
                     &workspace,
@@ -1632,6 +1733,7 @@ pub fn dependency_install_plan_for_component(
                     .collect::<std::result::Result<_, _>>()
                     .unwrap_or_default(),
                 download_cache_env: plan.download_cache.map(|cache| cache.env),
+                after_restore: plan.after_restore.map(|command| command.argv()),
             });
         }
     }
@@ -1768,12 +1870,14 @@ fn dependency_workspace_relative_root(workspace: &Path, root: &Path) -> Result<S
         )
     })?;
     let step = DependencyInstallPlanStep {
+        adapter_id: None,
         provider_id: String::new(),
         invocation: DependencyInstallInvocation::Argv { argv: Vec::new() },
         workspace_relative_root: relative.display().to_string(),
         outputs: Vec::new(),
         cache_key_files: Vec::new(),
         download_cache_env: None,
+        after_restore: None,
     };
     dependency_install_step_workspace_root(&workspace, &step)?;
     Ok(step.workspace_relative_root)
@@ -2081,6 +2185,34 @@ mod tests {
             }"#,
         )
         .expect("composer adapter");
+    }
+
+    /// A checkout whose homeboy.json declares a different ID than the admitted
+    /// one still resolves its own component for hydration (#20167).
+    #[test]
+    fn hydration_resolves_the_path_owned_component_when_the_admitted_id_differs() {
+        crate::test_support::with_isolated_home(|_| {
+            let checkout = tempfile::tempdir().expect("checkout");
+            std::fs::write(
+                checkout.path().join("homeboy.json"),
+                r#"{"id":"repo-monorepo"}"#,
+            )
+            .expect("homeboy.json");
+            let resolved = resolve_dependency_hydration_component(
+                checkout.path(),
+                "fixture",
+                ".",
+                &DependencyHydrationPolicy::default(),
+                Some("repo"),
+            )
+            .expect("resolution");
+            match resolved {
+                DependencyHydrationComponent::Resolved(component) => {
+                    assert_eq!(component.id, "repo-monorepo")
+                }
+                _ => panic!("the checkout's own component must resolve"),
+            }
+        });
     }
 
     /// The extension provider receives its effective settings and the
@@ -2425,10 +2557,67 @@ esac
         });
     }
 
+    #[test]
+    fn pnpm_install_tolerates_package_manager_ranges_without_ignoring_exact_pins() {
+        crate::test_support::with_isolated_home(|home| {
+            write_builtin_dependency_adapters(home.path());
+            for (version, is_range) in [("^12.22.0", true), ("12.22.0+sha512.abc", false)] {
+                let package = tempfile::tempdir().unwrap();
+                let root = package.path();
+                std::fs::write(
+                    root.join("package.json"),
+                    format!(
+                        r#"{{"name":"fixture","packageManager":"pnpm@{version}","dependencies":{{"dep":"1.0.0"}}}}"#
+                    ),
+                )
+                .unwrap();
+                std::fs::write(root.join("pnpm-lock.yaml"), "").unwrap();
+                let plan = dependency_install_plan(root).unwrap();
+                let [step] = plan.as_slice() else {
+                    panic!("expected one pnpm step: {plan:?}");
+                };
+                let DependencyInstallInvocation::Argv { argv } = &step.invocation else {
+                    panic!("expected portable argv");
+                };
+                let (program, args) = argv.split_first().unwrap();
+                assert_eq!(
+                    tool_preflight::required_program(program, args).as_deref(),
+                    Some("pnpm")
+                );
+                let prefix = if is_range {
+                    tool_preflight::PNPM_RANGE_COREPACK_OVERRIDE
+                } else {
+                    ""
+                };
+                assert_eq!(argv[2], format!("{prefix}pnpm install --frozen-lockfile"));
+            }
+        });
+    }
+
     /// A fresh workspace with an already-installed lockfile restores the saved
     /// outputs instead of reinstalling; a different lockfile installs again.
     #[test]
     fn fresh_workspace_with_installed_lockfile_restores_outputs_without_reinstalling() {
+        let timing_dir = tempfile::tempdir().unwrap();
+        let timing_store = crate::observation::ObservationStore::open_initialized_at(
+            timing_dir.path().join("timing.db"),
+        )
+        .unwrap();
+        let timing_run = timing_store
+            .start_run(crate::observation::NewRunRecordBuilder::new("test").build())
+            .unwrap();
+        let _timing = crate::observation::phase_context::for_run(&timing_store, &timing_run.id);
+        // Waiting on the shared lockfile cache and installing are separate
+        // phases, so a slow hydration names which one it spent its time in.
+        let phase_count = |id: &str| {
+            timing_store
+                .phase_spans(&timing_run.id)
+                .unwrap()
+                .spans
+                .iter()
+                .filter(|span| span.id == id)
+                .count()
+        };
         crate::test_support::with_isolated_home(|home| {
             write_builtin_dependency_adapters(home.path());
             let bin = tempfile::tempdir().expect("bin dir");
@@ -2478,6 +2667,14 @@ esac
             let (status, reason, link, _workspace) = hydrate("lock-v1");
             assert_eq!(status, DependencyHydrationStatus::Reused);
             assert_eq!(reason, "lockfile_output_cache_hit");
+            assert_eq!(
+                (
+                    phase_count(HYDRATION_CACHE_WAIT_PHASE),
+                    phase_count(HYDRATION_INSTALL_PHASE)
+                ),
+                (2, 1),
+                "both hydrations waited on the cache; only the first installed"
+            );
             assert_eq!(
                 link,
                 Some(PathBuf::from("../dep")),
@@ -2841,12 +3038,14 @@ esac
     fn dependency_install_plan_rejects_traversal_roots_and_outputs() {
         let workspace = tempfile::tempdir().expect("workspace");
         let step = |root: &str| DependencyInstallPlanStep {
+            adapter_id: None,
             provider_id: "fixture".to_string(),
             invocation: DependencyInstallInvocation::Argv { argv: Vec::new() },
             workspace_relative_root: root.to_string(),
             outputs: Vec::new(),
             cache_key_files: Vec::new(),
             download_cache_env: None,
+            after_restore: None,
         };
         let output = DependencyInstallOutput {
             path: "../outside".to_string(),
@@ -2874,7 +3073,7 @@ esac
             on_progress: Arc::new(move |event| {
                 progress.lock().unwrap().push(event.phase.clone());
             }),
-            environment: DependencyHydrationEnvironment::default(),
+            ..Default::default()
         }
     }
 
@@ -2989,7 +3188,7 @@ esac
         )
         .unwrap();
         let timing_run = timing_store
-            .start_run(crate::observation::NewRunRecord::builder("test").build())
+            .start_run(crate::observation::NewRunRecordBuilder::new("test").build())
             .unwrap();
         let _timing = crate::observation::phase_context::for_run(&timing_store, &timing_run.id);
 
@@ -3464,7 +3663,7 @@ esac
                     heartbeat_interval: Duration::from_millis(10),
                     is_cancelled: Arc::new(|| false),
                     on_progress: Arc::new(|_| {}),
-                    environment: DependencyHydrationEnvironment::default(),
+                    ..Default::default()
                 },
             )
             .expect("bounded hydration outcome");

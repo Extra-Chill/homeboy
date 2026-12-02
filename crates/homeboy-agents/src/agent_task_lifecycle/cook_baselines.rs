@@ -70,7 +70,7 @@ pub fn live_cook_baseline_paths(store: &AgentTaskLifecycleStore) -> Result<HashS
                 run.kind != "agent-task"
                     && homeboy_core::observation::runs_service::stale_running_reason(
                         run,
-                        &homeboy_core::process::pid_is_running,
+                        &homeboy_engine_primitives::command::process_is_running,
                     )
                     .is_none()
             })

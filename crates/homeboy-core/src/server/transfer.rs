@@ -6,6 +6,7 @@ use crate::engine::command::{
 use crate::server::ssh_args::{
     client_option_args, client_ssh_args, shell_join_args, SshArgOptions, SshPortFlag,
 };
+use homeboy_engine_primitives::text::truncate_bytes;
 use serde::Serialize;
 use std::path::Path;
 use std::process::Command;
@@ -747,7 +748,7 @@ fn effective_destination(config: &TransferConfig) -> String {
 }
 
 fn bounded_identity(value: &str) -> String {
-    bounded_text(value, 160)
+    truncate_bytes(&value.replace(['\n', '\r'], " "), 160, "...")
 }
 
 fn transfer_stderr_detail(stderr: &str) -> String {
@@ -755,21 +756,8 @@ fn transfer_stderr_detail(stderr: &str) -> String {
     if stderr.is_empty() {
         "no stderr".to_string()
     } else {
-        bounded_text(stderr, 1024)
+        truncate_bytes(&stderr.replace(['\n', '\r'], " "), 1024, "...")
     }
-}
-
-fn bounded_text(value: &str, limit: usize) -> String {
-    let mut value = value.replace(['\n', '\r'], " ");
-    if value.len() > limit {
-        let mut end = limit - 3;
-        while !value.is_char_boundary(end) {
-            end -= 1;
-        }
-        value.truncate(end);
-        value.push_str("...");
-    }
-    value
 }
 
 type TransferCommandResult =

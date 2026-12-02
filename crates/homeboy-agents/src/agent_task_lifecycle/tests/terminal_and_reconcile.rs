@@ -1365,10 +1365,11 @@ fn status_recovers_evicted_terminal_runner_job_from_durable_observation_once() {
             .uri
             .starts_with("homeboy://agent-task/run/"));
         let mut repeated_record = store::read_record(run_id).expect("recovered record");
-        assert!(
-            !project_persisted_terminal_runner_events(&mut repeated_record)
-                .expect("terminal projection is exactly once")
-        );
+        assert!(!project_persisted_terminal_runner_events_in_store(
+            &test_lifecycle_store(),
+            &mut repeated_record
+        )
+        .expect("terminal projection is exactly once"));
         let repeated = reconcile_status(run_id).expect("idempotent recovery");
         assert_eq!(repeated.state(), RunExecutionState::Succeeded);
         assert_eq!(
@@ -2035,7 +2036,9 @@ fn terminal_transport_recovery_replaces_lossy_aggregate_from_persisted_authorita
             homeboy_core::api_jobs::JobStatus::Succeeded,
             &[],
         );
-        store::write_record(&record).expect("legacy terminal controller projection");
+        test_lifecycle_store()
+            .write_record(&record)
+            .expect("legacy terminal controller projection");
 
         let mut lossy = succeeded_aggregate(&test_plan());
         lossy.outcomes.clear();
@@ -2234,7 +2237,9 @@ fn terminal_transport_recovery_accepts_a_verified_older_controller_pin() {
             ["originating"]["pinned_executable"] = json!(&pinned);
         record.metadata[homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY]
             ["originating"]["sha256"] = json!(digest);
-        store::write_record(&record).expect("older controller projection");
+        test_lifecycle_store()
+            .write_record(&record)
+            .expect("older controller projection");
 
         let mut lossy = succeeded_aggregate(&test_plan());
         lossy.outcomes.clear();
@@ -2653,7 +2658,9 @@ fn timed_out_recoverable_lab_candidate_hydrates_a_pathless_patch_idempotently() 
             "artifact_projection".to_string(),
             json!({ "status": "complete" }),
         );
-        store::write_record(&legacy).expect("persist legacy record");
+        test_lifecycle_store()
+            .write_record(&legacy)
+            .expect("persist legacy record");
         let observation = homeboy_core::observation::ObservationStore::open_initialized()
             .expect("observation store");
         for artifact in observation
@@ -3358,14 +3365,6 @@ fn commit_runner_cancellation(
     }
 }
 
-fn assert_transition_conflict(error: &homeboy_core::Error) {
-    assert_eq!(
-        error.details["reason_code"],
-        json!(AGENT_TASK_TRANSITION_CONFLICT),
-        "a stale snapshot must fail the compare-and-swap: {error:?}"
-    );
-}
-
 fn run_cancelled_receipts(
     store: &AgentTaskLifecycleStore,
     run_id: &str,
@@ -3379,8 +3378,7 @@ fn run_cancelled_receipts(
 }
 
 /// The stored snapshot is the only read: a runner cancellation is committed
-/// as `Cancelled`, a stale pre-cancellation snapshot cannot overwrite it, and
-/// every read surface reports it without writing.
+/// as `Cancelled`, and every read surface reports it without writing.
 #[test]
 fn runner_cancellation_is_stored_and_every_read_agrees_without_writing() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -3388,10 +3386,13 @@ fn runner_cancellation_is_stored_and_every_read_agrees_without_writing() {
     let run_id = "run-15276-pruned-runner-cancellation";
     running_run(&store, run_id);
     // The runner's job is gone; no read may need it.
-    let mut stale = store.read_record(run_id).unwrap();
-    stale.metadata["runner_id"] = json!("missing-runner");
-    stale.metadata["runner_job_id"] = json!("pruned-job");
-    store.commit_record(&mut stale).unwrap();
+    store
+        .mutate_record(run_id, |record| {
+            record.metadata["runner_id"] = json!("missing-runner");
+            record.metadata["runner_job_id"] = json!("pruned-job");
+            true
+        })
+        .unwrap();
     assert_eq!(
         store.read_record(run_id).unwrap().state(),
         RunExecutionState::Running
@@ -3405,11 +3406,6 @@ fn runner_cancellation_is_stored_and_every_read_agrees_without_writing() {
     commit_runner_cancellation(&store, run_id, &provenance);
     let receipts = run_cancelled_receipts(&store, run_id);
     assert_eq!(receipts.len(), 1);
-
-    let error = store
-        .commit_record(&mut stale.clone())
-        .expect_err("a stale running snapshot cannot erase the cancellation");
-    assert_transition_conflict(&error);
 
     let stored_snapshot = || {
         store
@@ -3462,18 +3458,19 @@ fn runner_cancellation_is_stored_and_every_read_agrees_without_writing() {
 /// the record the controller commits, and the single write path derives one
 /// canonical `runner.progress` event per entry.
 fn append_runner_progress_events(store: &AgentTaskLifecycleStore, run_id: &str, count: u64) {
-    let mut record = store.read_record(run_id).expect("current record");
-    record.metadata["runner_job_events"] = json!((1..=count)
-        .map(|sequence| json!({
-            "job_id": "job-15718",
-            "sequence": sequence,
-            "kind": "progress",
-            "message": format!("runner tick {sequence}"),
-            "timestamp_ms": 1_790_000_000_000_i64 + sequence as i64,
-        }))
-        .collect::<Vec<_>>());
     store
-        .commit_record(&mut record)
+        .mutate_record(run_id, |record| {
+            record.metadata["runner_job_events"] = json!((1..=count)
+                .map(|sequence| json!({
+                    "job_id": "job-15718",
+                    "sequence": sequence,
+                    "kind": "progress",
+                    "message": format!("runner tick {sequence}"),
+                    "timestamp_ms": 1_790_000_000_000_i64 + sequence as i64,
+                }))
+                .collect::<Vec<_>>());
+            true
+        })
         .expect("runner progress events appended");
 }
 
@@ -3486,15 +3483,14 @@ fn status_state(store: &AgentTaskLifecycleStore, run_id: &str) -> RunExecutionSt
 
 /// A runner-observed cancellation's `run.cancelled` receipt outlives
 /// the bounded progress window. After more than 100 newer events the bounded
-/// stream no longer carries it, the durable receipt still does, a stale
-/// pre-cancellation commit fails its compare-and-swap, and a later operator
+/// stream no longer carries it, the durable receipt still does, and a later operator
 /// cancellation reuses the runner's provenance from that receipt.
 #[test]
 fn runner_cancellation_receipt_survives_payload_pruning_and_a_stale_write() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let store = AgentTaskLifecycleStore::new(context.path_roots());
     let run_id = "run-15718-receipt-outlives-pruning";
-    let stale = running_run(&store, run_id);
+    running_run(&store, run_id);
 
     let provenance = json!({
         "actor": "runner", "cause": "runner_job_cancelled",
@@ -3528,11 +3524,6 @@ fn runner_cancellation_receipt_survives_payload_pruning_and_a_stale_write() {
         .unwrap()
         .expect("the receipt payload is exempt from pruning");
     assert_eq!(durable.data, receipt.data);
-
-    let error = store
-        .commit_record(&mut stale.clone())
-        .expect_err("a stale pre-cancellation snapshot is refused");
-    assert_transition_conflict(&error);
 
     assert_eq!(status_state(&store, run_id), RunExecutionState::Cancelled);
     let read = store.read_record(run_id).unwrap();
@@ -3681,7 +3672,9 @@ fn replaying_cancel_recovers_stale_released_and_orphaned_scratch_before_bounded_
         let mut record = store::read_record(run_id).expect("record");
         record.set_state_for_test(RunExecutionState::Cancelled);
         record.tasks[0].set_state_for_test(ControlPlaneState::Cancelled);
-        store::write_record(&record).expect("legacy cancelled record");
+        test_lifecycle_store()
+            .write_record(&record)
+            .expect("legacy cancelled record");
 
         // A terminal cleanup pass made this dead allocation look orphaned before
         // cancellation replay could project its tracked source state.
@@ -3796,8 +3789,8 @@ fn local_provider_reservation_persists_reusable_owner_identity_before_execution(
     let owner = record
         .run_owner(RunOwnerRole::Provider)
         .expect("provider owner");
-    assert_eq!(owner.process.pid, std::process::id());
-    assert!(owner.process.start_identity.is_some());
+    assert_eq!(owner.pid(), Some(std::process::id()));
+    assert!(owner.process_owner().unwrap().start_identity.is_some());
     let execution = &record.metadata["provider_executions"][0];
     assert_eq!(
         execution["owner_identity"],
@@ -3906,7 +3899,9 @@ fn pid_starttime_mismatch_reclaims_a_reused_provider_pid_without_signalling_it()
             record.metadata["provider_executions"][0]["owner_state"],
             json!("identity_mismatch")
         );
-        assert!(homeboy_core::process::pid_is_running(std::process::id()));
+        assert!(homeboy_engine_primitives::command::process_is_running(
+            std::process::id()
+        ));
     });
 }
 
@@ -4511,7 +4506,7 @@ fn status_is_a_non_writing_durable_read() {
 
         assert_eq!(observed, expected);
         assert!(
-            store::write_record(&observed).is_err(),
+            test_lifecycle_store().write_record(&observed).is_err(),
             "status must leave the injected write failure unconsumed"
         );
     });

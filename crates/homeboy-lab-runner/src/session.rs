@@ -494,6 +494,9 @@ pub enum RunnerBinaryConvergenceStatus {
     SkippedUnverifiable,
     /// Installing the controller's release failed; the existing binary stays configured.
     Failed,
+    /// The runner daemon's active work deferred the restart; the existing
+    /// binary stays configured and the restart is pending (#20228).
+    Deferred,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -510,6 +513,8 @@ pub struct RunnerBinaryConvergence {
     /// The runner host's `PATH` binaries the install's refresh converged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub path_binaries: Vec<crate::HomeboyPathBinarySync>,
+    #[serde(default)]
+    pub readopted_jobs: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -712,6 +717,13 @@ pub struct RunnerAdmissionSummary {
     /// Jobs currently observed by the selected daemon.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live_daemon_job_count: Option<usize>,
+    /// Slots held toward the concurrency limit: live jobs minus queued ones.
+    /// `capacity_reached` compares this count to the limit (#19863).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_slot_count: Option<usize>,
+    /// Live jobs still queued for a slot; waiters, not holders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_job_count: Option<usize>,
     /// Count of runner jobs whose liveness can no longer be confirmed.
     pub stale_job_count: usize,
     /// The exact build identity of the selected daemon, when known.
@@ -732,6 +744,28 @@ pub struct RunnerAdmissionSummary {
 }
 
 impl RunnerStatusReport {
+    /// Jobs the selected daemon reports as queued: accepted, but waiting for a
+    /// slot (for example in the gate reserve) rather than running.
+    pub fn queued_job_count(&self) -> usize {
+        self.active_jobs
+            .iter()
+            .filter(|job| job.status == JobStatus::Queued)
+            .count()
+    }
+
+    /// Slots held toward the runner's concurrency limit (#19863).
+    ///
+    /// A queued daemon job has not started, so it is a waiter, not a holder.
+    /// This is the one definition of a held slot that capacity reporting and
+    /// dispatch admission (`capacity_reached`) share; the live count
+    /// (`active_job_count`) still includes queued jobs for idleness, rotation
+    /// and recovery decisions.
+    pub fn capacity_held_job_count(&self) -> usize {
+        self.active_job_count
+            .max(self.active_jobs.len())
+            .saturating_sub(self.queued_job_count())
+    }
+
     pub fn under_pressure(&self) -> bool {
         self.daemon_freshness
             .as_ref()
@@ -911,6 +945,8 @@ impl RunnerStatusReport {
             readiness_state: None,
             active_job_count: active_jobs_available.then_some(active_job_count),
             live_daemon_job_count: active_jobs_available.then_some(active_job_count),
+            held_slot_count: active_jobs_available.then(|| self.capacity_held_job_count()),
+            queued_job_count: active_jobs_available.then(|| self.queued_job_count()),
             stale_job_count: self.stale_runner_job_count,
             daemon_build_identity,
             safe_to_rotate,
@@ -1455,7 +1491,7 @@ mod status_serialization_tests {
             runtime_paths: None,
             active_jobs: 1,
             termination_evidence: None,
-            repair_plan: vec![crate::daemon_repair::action_step(
+            repair_plan: vec![homeboy_core::daemon::DaemonRepairStep::executable(
                 crate::daemon_repair::RUNNER_REFRESH_HOMEBOY,
                 crate::daemon_repair::refresh_homeboy_action_for_ref(
                     "homeboy-lab",
@@ -1511,7 +1547,7 @@ mod status_serialization_tests {
             runtime_paths: None,
             active_jobs: 0,
             termination_evidence: None,
-            repair_plan: vec![crate::daemon_repair::action_step(
+            repair_plan: vec![homeboy_core::daemon::DaemonRepairStep::executable(
                 crate::daemon_repair::RUNNER_REFRESH_HOMEBOY,
                 crate::daemon_repair::refresh_homeboy_action_for_ref(
                     "homeboy-lab",

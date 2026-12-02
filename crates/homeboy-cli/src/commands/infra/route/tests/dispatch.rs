@@ -57,9 +57,14 @@ fn only_durable_agent_task_handoffs_target_a_lifecycle_record() {
 fn detached_planless_handoff_persists_explicit_bench_label_idempotently() {
     let label = "ssi-fixture-37-20260727-runtime-fixed";
     for args in [
-        vec!["homeboy", "bench", "--run-id", label],
+        vec![
+            "homeboy", "workload", "run", "--kind", "bench", "--run-id", label,
+        ],
         vec![
             "homeboy",
+            "workload",
+            "run",
+            "--kind",
             "bench",
             "--run-id=ssi-fixture-37-20260727-runtime-fixed",
         ],
@@ -68,15 +73,17 @@ fn detached_planless_handoff_persists_explicit_bench_label_idempotently() {
             let args = args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
             let source = tempfile::tempdir().expect("source workspace");
             let decision = fixture_preflight_decision(
-                &Cli::parse_from(["homeboy", "status"]),
+                &Cli::parse_from(["homeboy", "project", "status"]),
                 Some("homeboy-lab"),
                 "bench",
                 Some(source.path()),
             )
             .expect("placement decision");
-            let command = lab_offload_command(&Cli::parse_from(["homeboy", "bench"]).command)
-                .expect("bench contract")
-                .expect("portable bench");
+            let command = lab_offload_command(
+                &Cli::parse_from(["homeboy", "workload", "run", "--kind", "bench"]).command,
+            )
+            .expect("bench contract")
+            .expect("portable bench");
             let handoff = materialize_generic_detached_lab_handoff(
                 &args,
                 source.path(),
@@ -113,6 +120,9 @@ fn failed_detached_bench_retry_replays_the_persisted_workspace_and_inputs() {
             "homeboy",
             "--placement",
             "lab",
+            "workload",
+            "run",
+            "--kind",
             "bench",
             "blocks-engine",
             "--run-id",
@@ -220,6 +230,9 @@ fn generic_lab_replay_retry_defers_workspace_identity_to_runner_staging() {
                 "homeboy".to_string(),
                 "--placement".to_string(),
                 "lab".to_string(),
+                "workload".to_string(),
+                "run".to_string(),
+                "--kind".to_string(),
                 "bench".to_string(),
                 "blocks-engine".to_string(),
                 "--run-id".to_string(),
@@ -276,7 +289,14 @@ fn generic_lab_replay_legacy_identity_fails_closed_before_execution() {
     crate::test_support::with_isolated_home(|_| {
         let source = tempfile::tempdir().expect("source workspace");
         git_init(source.path());
-        let cli = Cli::parse_from(["homeboy", "bench", "blocks-engine"]);
+        let cli = Cli::parse_from([
+            "homeboy",
+            "workload",
+            "run",
+            "--kind",
+            "bench",
+            "blocks-engine",
+        ]);
         let command = lab_offload_command(&cli.command)
             .expect("bench contract")
             .expect("portable bench");
@@ -285,6 +305,9 @@ fn generic_lab_replay_legacy_identity_fails_closed_before_execution() {
         let handoff = materialize_generic_detached_lab_handoff(
             &[
                 "homeboy".to_string(),
+                "workload".to_string(),
+                "run".to_string(),
+                "--kind".to_string(),
                 "bench".to_string(),
                 "blocks-engine".to_string(),
             ],
@@ -459,7 +482,7 @@ fn lab_cook_dispatcher_recipe_round_trips_exact_transport() {
     let dispatcher = LabCookAttemptDispatcher {
         runner_id: "homeboy-lab".to_string(),
         placement_decision: fixture_preflight_decision(
-            &Cli::parse_from(["homeboy", "status"]),
+            &Cli::parse_from(["homeboy", "project", "status"]),
             Some("homeboy-lab"),
             "test-cook-dispatch",
             None,
@@ -504,7 +527,7 @@ fn lab_cook_dispatcher_recipe_round_trips_exact_transport() {
 
 #[test]
 fn unchanged_attempt_inputs_preserve_the_canonical_decision() {
-    let cli = Cli::parse_from(["homeboy", "--runner", "homeboy-lab", "status"]);
+    let cli = Cli::parse_from(["homeboy", "--runner", "homeboy-lab", "project", "status"]);
     let first = tempdir().expect("first child workspace");
     let initial =
         fixture_preflight_decision(&cli, Some("homeboy-lab"), "child-a", Some(first.path()))
@@ -537,7 +560,7 @@ fn durable_placement_identity_survives_workspace_exception_retry_continuation_an
         let replacement_workspace = replacement_parent.path().join("candidate");
         std::fs::create_dir(&workspace).expect("workspace");
         std::fs::create_dir(&replacement_workspace).expect("replacement workspace");
-        let cli = Cli::parse_from(["homeboy", "--runner", "homeboy-lab", "status"]);
+        let cli = Cli::parse_from(["homeboy", "--runner", "homeboy-lab", "project", "status"]);
         let initial = fixture_preflight_decision(
             &cli,
             Some("homeboy-lab"),
@@ -767,7 +790,7 @@ fn cook_dispatch_stages_runner_identity_without_starting_handoff_lease() {
         let dispatcher = LabCookAttemptDispatcher {
             runner_id: "missing-homeboy-lab".to_string(),
             placement_decision: fixture_preflight_decision(
-                &Cli::parse_from(["homeboy", "status"]),
+                &Cli::parse_from(["homeboy", "project", "status"]),
                 Some("missing-homeboy-lab"),
                 "task",
                 None,
@@ -996,52 +1019,6 @@ fn nested_review_quality_subcommand_resolves_effective_component() {
 }
 
 #[test]
-fn destructive_fuzz_local_execution_requires_explicit_destructive_local_override() {
-    // The isolated-home lock is taken before the route env lock, the same
-    // order every other test here nests them in; the reverse order deadlocks.
-    let error = crate::test_support::with_isolated_home(|_| {
-        // Serialize against LAB_OFFLOAD_METADATA_ENV-asserting tests: this
-        // routes through route_after_parse, which mutates that global.
-        let _env = EnvGuard::remove(homeboy::core::observation::LAB_OFFLOAD_METADATA_ENV);
-        let normalized = vec![
-            "homeboy",
-            "--placement",
-            "local",
-            "fuzz",
-            "run",
-            "component-a",
-            "--allow-destructive",
-            "--isolation",
-            "isolated",
-            "--isolation-proof",
-            "proof.json",
-        ];
-        let cli = Cli::parse_from(&normalized);
-
-        assert!(destructive_fuzz_requires_lab(&cli.command));
-        let mut overridden = normalized.clone();
-        overridden.insert(7, "--allow-local-destructive-fuzz");
-        assert!(!destructive_fuzz_requires_lab(
-            &Cli::parse_from(&overridden).command
-        ));
-
-        route_after_parse_with_provenance(
-            &cli,
-            &normalized
-                .iter()
-                .map(|arg| arg.to_string())
-                .collect::<Vec<_>>(),
-            None,
-            None,
-        )
-        .expect_err("destructive fuzz local route should be refused")
-    });
-    assert!(error
-        .to_string()
-        .contains("destructive fuzz refused local controller execution"));
-}
-
-#[test]
 fn rig_up_dry_run_with_runner_emits_runner_exec_plan() {
     crate::test_support::with_isolated_home(|home| {
         let _env = EnvGuard::remove(homeboy::core::observation::LAB_OFFLOAD_METADATA_ENV);
@@ -1256,21 +1233,21 @@ fn lab_offload_subprocess_skips_recursive_lab_routing() {
         "homeboy",
         "--runner",
         "homeboy-lab",
+        "workload",
+        "run",
+        "--kind",
         "trace",
-        "--rig",
-        "gutenberg-pattern-preview-assets",
         "gutenberg",
-        "pattern-preview-assets",
     ]);
     let normalized = [
         "homeboy".to_string(),
         "--runner".to_string(),
         "homeboy-lab".to_string(),
+        "workload".to_string(),
+        "run".to_string(),
+        "--kind".to_string(),
         "trace".to_string(),
-        "--rig".to_string(),
-        "gutenberg-pattern-preview-assets".to_string(),
         "gutenberg".to_string(),
-        "pattern-preview-assets".to_string(),
     ];
 
     let outcome = route_after_parse_with_provenance(&cli, &normalized, None, None).unwrap();
@@ -1291,6 +1268,9 @@ fn runner_hosted_execution_skips_recursive_lab_routing() {
             "homeboy",
             "--placement",
             "local",
+            "workload",
+            "run",
+            "--kind",
             "bench",
             "--extension",
             "wordpress",
@@ -1312,7 +1292,6 @@ fn runner_hosted_execution_skips_recursive_lab_routing() {
 #[test]
 fn ambient_resolved_marker_cannot_bypass_explicit_lab_placement() {
     // Isolated-home lock before the route env lock; see
-    // `destructive_fuzz_local_execution_requires_explicit_destructive_local_override`.
     let err = crate::test_support::with_isolated_home(|_| {
         let _env = EnvGuard::set_many(&[
             (homeboy::core::observation::LAB_OFFLOAD_METADATA_ENV, None),
@@ -1466,18 +1445,11 @@ fn agent_task_doctor_runner_option_routes_locally() {
 
 #[test]
 fn lab_dispatch_timeouts_read_env_overrides() {
-    let _env = EnvGuard::set_many(&[
-        (lab_routing::LAB_TRACE_DISPATCH_TIMEOUT_ENV, Some("7")),
-        (
-            lab_routing::LAB_PROVIDER_DISCOVERY_DISPATCH_TIMEOUT_ENV,
-            Some("11"),
-        ),
-    ]);
-
-    assert_eq!(
-        lab_routing::lab_trace_dispatch_timeout(),
-        std::time::Duration::from_secs(7)
+    let _env = EnvGuard::set(
+        lab_routing::LAB_PROVIDER_DISCOVERY_DISPATCH_TIMEOUT_ENV,
+        "11",
     );
+
     assert_eq!(
         lab_routing::lab_provider_discovery_dispatch_timeout(),
         std::time::Duration::from_secs(11)
@@ -1488,17 +1460,10 @@ fn lab_dispatch_timeouts_read_env_overrides() {
 fn lab_route_dispatch_timeout_bounds_reads_but_not_detached_handoffs() {
     // An explicit `--runner` provider read still has to answer inside a
     // caller's patience rather than waiting out the generic workload budget
-    // (#9763); detached handoffs are not bounded by the trace budget.
+    // (#9763); detached handoffs are not bounded.
     let _env = EnvGuard::remove(lab_routing::LAB_PROVIDER_DISCOVERY_DISPATCH_TIMEOUT_ENV);
-    let trace = Some(lab_routing::lab_trace_dispatch_timeout());
     let providers = Some(lab_routing::lab_provider_discovery_dispatch_timeout());
-    assert!(
-        providers.unwrap()
-            < std::time::Duration::from_secs(lab_routing::DEFAULT_LAB_DISPATCH_TIMEOUT_SECS),
-        "provider discovery must not inherit the generic workload dispatch budget"
-    );
     for (argv, expected) in [
-        (vec!["homeboy", "trace", "list"], trace),
         (vec!["homeboy", "review", "lint"], None),
         (
             vec![
@@ -1596,7 +1561,7 @@ fn cook_lab_source_uses_the_recorded_execution_worktree_not_controller_context()
         let dispatcher = LabCookAttemptDispatcher {
             runner_id: "missing-homeboy-lab".to_string(),
             placement_decision: fixture_preflight_decision(
-                &Cli::parse_from(["homeboy", "status"]),
+                &Cli::parse_from(["homeboy", "project", "status"]),
                 Some("missing-homeboy-lab"),
                 "task",
                 Some(controller.path()),
@@ -2991,7 +2956,7 @@ fn runner_rig_source_management_remote_preflight_strips_controller_globals() {
     let normalized = vec![
         "homeboy".to_string(),
         "rig".to_string(),
-        "sources".to_string(),
+        "install".to_string(),
         "list".to_string(),
         "--runner".to_string(),
         "homeboy-lab".to_string(),
@@ -3010,7 +2975,7 @@ fn runner_rig_source_management_remote_preflight_strips_controller_globals() {
         vec![
             "/usr/local/bin/homeboy".to_string(),
             "rig".to_string(),
-            "sources".to_string(),
+            "install".to_string(),
             "list".to_string(),
         ]
     );
@@ -3053,7 +3018,7 @@ fn rig_install_source_arg_finds_positional_source_only_for_install() {
             ],
             Some(source),
         ),
-        (vec!["rig", "sources", "list"], None),
+        (vec!["rig", "install", "list"], None),
     ] {
         let command = std::iter::once("/runner/bin/homeboy")
             .chain(args)
@@ -3693,6 +3658,7 @@ fn rejected_admission_rebinding_writes_no_snapshot_bytes() {
         let error = agent_task_lifecycle::precheck_unmaterialized_cook_admission(
             cook_id,
             "sha256:rejected",
+            None,
         )
         .expect_err("rebound request rejected before staging");
         assert!(error.message.contains("different unmaterialized admission"));

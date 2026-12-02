@@ -256,14 +256,23 @@ where
                 Ok(outcome)
             },
         )?;
-        let value = cook_report_with_continuation(
-            serde_json::to_value(result.ok_or_else(|| {
-                homeboy::core::Error::internal_unexpected(
-                    "claimed Cook continuation returned no result",
-                )
-            })?)
-            .unwrap_or(Value::Null),
-        );
+        let Some(result) = result else {
+            return Ok((
+                cook_terminal_continuation_status(
+                    &recipe.cook_id,
+                    &run_id,
+                    &format!("{:?}", record.state()),
+                    agent_task_service::continuation_state_in_store(
+                        &recipe_store,
+                        &recipe.cook_id,
+                        &run_id,
+                    )?,
+                ),
+                exit_code,
+            ));
+        };
+        let value =
+            cook_report_with_continuation(serde_json::to_value(result).unwrap_or(Value::Null));
         return Ok((
             super::status::compact_cook_report(value, args.full),
             exit_code,

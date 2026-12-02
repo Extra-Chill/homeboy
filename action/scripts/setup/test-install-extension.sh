@@ -24,6 +24,15 @@ trap 'rm -rf "${TMP_DIR}"' EXIT
 mkdir -p "${TMP_DIR}/bin"
 cat > "${TMP_DIR}/bin/homeboy" <<'STUB'
 #!/usr/bin/env bash
+if [ "$*" = 'extension refresh --help' ]; then
+  [ "${LEGACY_CLI:-false}" = true ] || echo '  --skip-setup'
+  exit 0
+fi
+if [ "$1 $2" = 'extension refresh' ] && [ "${LEGACY_CLI:-false}" != true ]; then
+  # Fail if tree provisioning would run runtime setup on this CLI.
+  [ "${@: -1}" = '--skip-setup' ] || exit 9
+  set -- "${@:1:$#-1}"
+fi
 printf '%s\n' "$*" >> "${HOMEBOY_CALL_LOG}"
 # Simulate a source that cannot serve the install (e.g. a ref missing there).
 if [ -n "${HOMEBOY_FAIL_SOURCE:-}" ] && [[ " $* " == *" ${HOMEBOY_FAIL_SOURCE} "* ]]; then
@@ -141,10 +150,8 @@ assert_equals \
 
 # ── Cached install reuse (Extra-Chill/homeboy#18462) ──
 
-# Reinstall decisions are asserted on refresh calls only. Reuse also
-# runs `extension setup` (homeboy#18488), asserted separately below.
 install_calls() {
-  grep -v '^extension setup ' "${HOMEBOY_CALL_LOG}" || true
+  cat "${HOMEBOY_CALL_LOG}"
 }
 
 EXT_DIR="${HOMEBOY_CONFIG_ROOT}/extensions"
@@ -177,7 +184,8 @@ HOMEBOY_STUB_REVISION="${REV_A}" EXTENSION_REF="aaaaaaa" GITHUB_ENV="${TMP_DIR}/
 assert_equals "" "$(install_calls)" "matching immutable SHA ref skips the refresh"
 assert_equals "2" "$(grep -c "^Reusing cached extension '.*' from /extensions at aaaaaaa (commit ${REV_A}); skipping reinstall.$" "${TMP_DIR}/run.out")" "every reused extension logs the reuse"
 assert_equals "1" "$(grep -c '^HOMEBOY_EXTENSIONS_ROOT=' "${TMP_DIR}/github-env")" "toolchain location is still published after reuse"
-assert_equals $'extension setup nodejs\nextension setup wordpress' "$(grep '^extension setup ' "${HOMEBOY_CALL_LOG}")" "reuse still runs each extension's setup so runtime provisioning matches a fresh install (homeboy#18488)"
+EXTENSION_INPUT='' bash "${ROOT_DIR}/scripts/setup/setup-extension.sh"
+assert_equals $'extension setup nodejs\nextension setup wordpress' "$(install_calls)" "the dedicated setup step runs for every reused extension"
 
 # The full SHA and a trailing .git / slash on the source also match.
 : > "${HOMEBOY_CALL_LOG}"
@@ -205,7 +213,8 @@ HOMEBOY_STUB_REVISION="${REV_A}" EXTENSION_REF="aaaaaaa" run_install
 assert_equals \
   $'extension refresh /extensions --id wordpress --ref aaaaaaa' \
   "$(install_calls)" "a missing marker reinstalls that extension only"
-assert_equals "extension setup nodejs" "$(grep '^extension setup ' "${HOMEBOY_CALL_LOG}")" "only the reused extension runs a separate setup; the reinstalled one sets up via install"
+EXTENSION_INPUT='' bash "${ROOT_DIR}/scripts/setup/setup-extension.sh"
+assert_equals $'extension setup nodejs\nextension setup wordpress' "$(tail -n 2 "${HOMEBOY_CALL_LOG}")" "the dedicated setup step covers both refreshed and reused trees"
 
 # A missing manifest (partial tree) reinstalls.
 rm -f "${EXT_DIR}/nodejs/nodejs.json"
@@ -320,5 +329,10 @@ HOMEBOY_STUB_REVISION="${REV_A}" EXTENSION_SOURCE="${MONO}" EXTENSION_REF="aaaaa
 assert_equals \
   $'extension refresh '"${MONO}"$' --id wordpress --ref aaaaaaa\nextension refresh '"${LEGACY}"$' --id nodejs --ref aaaaaaa\nextension refresh '"${LEGACY}"$' --id wordpress --ref aaaaaaa' \
   "$(install_calls)" "the legacy-source fallback reinstalls every extension"
+
+reset_store
+LEGACY_CLI=true EXTENSION_INPUT=wordpress run_install
+assert_equals 'extension refresh /extensions --id wordpress' "$(install_calls)" "older CLIs still refresh without the new flag"
+grep -q 'cannot defer setup' "${TMP_DIR}/run.out"
 
 echo "All install-extension checks passed."

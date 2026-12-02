@@ -722,19 +722,41 @@ fn submission_identity(
         && existing.state().is_terminal()
         && metadata["queue_only"].as_bool() == Some(false)
         && !request.queue_only;
-    if metadata["schema"] != SUBMISSION_METADATA_SCHEMA
-        || metadata["idempotency_key"] != request.idempotency_key
-        || metadata["run_id"] != request.run.as_str()
-        || metadata["plan_id"] != plan.plan_id
-        || metadata["task_ids"] != json!(task_ids)
-        || (metadata["plan_sha256"] != plan_fingerprint
-            && !queue_to_run
-            && !claimed_queue_to_run
-            && !concurrent_queue_completion)
-    {
+    // A retry or recovery of an attempt whose owner died re-prepares its plan,
+    // so attempt-specific fields (workspace attestations, refreshed
+    // admission) legitimately differ from the dead submission. The run and
+    // plan identity above still bind it; the fresh plan rebinds the record.
+    let dead_owner_recovery = !request.queue_only && attempt_owner_died(existing);
+    let mut differing = Vec::new();
+    for (field, matches) in [
+        ("schema", metadata["schema"] == SUBMISSION_METADATA_SCHEMA),
+        (
+            "idempotency_key",
+            metadata["idempotency_key"] == request.idempotency_key,
+        ),
+        ("run_id", metadata["run_id"] == request.run.as_str()),
+        ("plan_id", metadata["plan_id"] == plan.plan_id),
+        ("task_ids", metadata["task_ids"] == json!(task_ids)),
+        (
+            "plan_sha256",
+            metadata["plan_sha256"] == plan_fingerprint
+                || queue_to_run
+                || claimed_queue_to_run
+                || concurrent_queue_completion
+                || dead_owner_recovery,
+        ),
+    ] {
+        if !matches {
+            differing.push(field);
+        }
+    }
+    if !differing.is_empty() {
         return Err(submission_conflict(
             request,
-            "idempotency identity is already bound to different submission input",
+            &format!(
+                "idempotency identity is already bound to different submission input (differing: {})",
+                differing.join(", ")
+            ),
         ));
     }
     Ok(SubmissionIdentity {
@@ -748,6 +770,14 @@ fn submission_identity(
             .unwrap_or(&existing.submitted_at)
             .to_string(),
     })
+}
+
+/// Whether the bound attempt can no longer progress on its own: it stopped in
+/// a retryable pre-execution failure, or it is `Running` with a dead owner
+/// (the same stale-running reclaim `mark_running` performs).
+fn attempt_owner_died(existing: &AgentTaskRunRecord) -> bool {
+    crate::agent_task_service::cook_pre_execution::retryable_pre_execution_failure(existing)
+        || (existing.state() == RunExecutionState::Running && !existing.owner_process_is_running())
 }
 
 fn submission_metadata(
@@ -1115,6 +1145,58 @@ mod tests {
             .expect_err("untrusted replacement must fail");
 
             assert!(error.message.contains("different submission input"));
+            assert!(error.message.contains("differing: plan_sha256"));
+        });
+    }
+
+    #[test]
+    fn recovery_of_dead_owner_attempt_rebinds_reprepared_plan() {
+        with_isolated_home(|_| {
+            let run_id = "submission-dead-owner-recovery";
+            let queued_request =
+                prepared_submission_request(Some(run_id), true, "queue-actor").expect("queue");
+            queue_prepared_plan(
+                &queued_request,
+                PreparedAgentTaskSubmission::new(test_plan("dead-owner-plan")),
+            )
+            .expect("queued submission");
+            let run_request =
+                prepared_submission_request(Some(run_id), false, "runner-actor").expect("run");
+            let mut killed = test_plan("dead-owner-plan");
+            killed.metadata["prepared_attempt"] = json!("killed");
+            stage_prepared_plan(
+                &run_request,
+                PreparedAgentTaskSubmission::new(killed).with_queued_plan_enrichment(),
+            )
+            .expect("bind killed attempt");
+            let store = AgentTaskLifecycleStore::from_environment().expect("store");
+            store
+                .mutate_record(run_id, |record| {
+                    record.set_state_for_test(RunExecutionState::Running);
+                    record.set_runner_pid_for_test(u32::MAX);
+                    true
+                })
+                .expect("owner died while running");
+
+            let mut reprepared = test_plan("dead-owner-plan");
+            reprepared.metadata["prepared_attempt"] = json!("recovered");
+            let calls = Arc::new(AtomicUsize::new(0));
+            let outcome = submit_prepared_plan(
+                &run_request,
+                PreparedAgentTaskSubmission::new(reprepared.clone()),
+                Arc::new(CountingExecutor {
+                    calls: Arc::clone(&calls),
+                }),
+            )
+            .expect("recovery of a dead-owner attempt is accepted");
+
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(outcome.record.state(), RunExecutionState::Succeeded);
+            assert_eq!(outcome.acknowledgement.actor, "queue-actor");
+            assert_eq!(
+                outcome.record.metadata[SUBMISSION_METADATA_KEY]["plan_sha256"],
+                plan_fingerprint(&reprepared).expect("fingerprint")
+            );
         });
     }
 

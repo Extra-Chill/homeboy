@@ -1,9 +1,6 @@
 # Homeboy Core Kernel Investigation
 
-Issue: [#13126](https://github.com/Extra-Chill/homeboy/issues/13126)
-
-Measured at `investigate/13126-homeboy-core-kernel` based on `c56e9f889` plus this
-report. The investigation treats `homeboy-core` as the kernel. It does not propose
+Measured at `c56e9f889`. The investigation treats `homeboy-core` as the kernel. It does not propose
 another kernel crate.
 
 ## Decision
@@ -38,7 +35,7 @@ capability crates (`homeboy-agents`, runner, audit, fuzz, release, ...)
         ^
 homeboy-cli command composition + installed extension commands
         ^
-homeboy binary
+Homeboy executable
 ```
 
 No arrow points from `homeboy-core` to a capability implementation. A capability
@@ -96,7 +93,7 @@ workflows succeeded, but do not report a capability-isolated build delta.
 | Static CLI links every capability | `homeboy-cli/Cargo.toml:28-42` | optional capability packages register typed command descriptors/handlers; selected packages alone link into a given product build |
 | CLI re-exports are mistaken for an architecture boundary | `homeboy-cli/src/lib.rs:10-31`; `homeboy-core/src/lib.rs:49-219` | delete aliases after callers migrate; retain only a documented compatibility window where external source consumers prove a need |
 | Runtime registration is a hand-maintained all-capability list | `cli_runtime.rs:159-228` registers Tunnel, Rig, Stack, and Runner adapters directly | registration follows installed/compiled capability descriptors and has a completeness test |
-| Generic core has ecosystem-specific code | [#6855](https://github.com/Extra-Chill/homeboy/issues/6855) documents 275 true-positive core-boundary findings; [#11350](https://github.com/Extra-Chill/homeboy/issues/11350) covers Playwright | extensions supply grammars, readiness probes, and remediation metadata |
+| Generic core has ecosystem-specific code | a core-boundary audit documented 275 true-positive findings; [#11350](https://github.com/Extra-Chill/homeboy/issues/11350) covers Playwright | extensions supply grammars, readiness probes, and remediation metadata |
 
 ## Capability Decisions
 
@@ -106,9 +103,9 @@ workflows succeeded, but do not report a capability-isolated build delta.
 | Lab Runner | Retain placement, job handoff, and evidence ports; runner implementation remains a capability | CLI route and runner commands use the Lab runner contracts in `homeboy-lab-contract` (`commands/infra/route.rs:653-3326`); runner adapters already register through seams at `cli_runtime.rs:210-227` |
 | Rig | Retain generic materialization contract; no package extraction now | Runner, Lab, and agent-task consume rig data. `cli_runtime.rs:197-200` shows a provider seam, but a separate package would not reduce the default graph until CLI composition changes |
 | Fuzz | Accepted first optional command package | extension manifests supply `homeboy/fuzz-campaign/v1` (`homeboy-extensions/nodejs/nodejs.json:91-98`); retain the generic artifact/evidence contract; reuse [#6766](https://github.com/Extra-Chill/homeboy/issues/6766) for schema cleanup |
-| Issues / Triage | Deleted in [#15774](https://github.com/Extra-Chill/homeboy/issues/15774) | deleted outright instead of being optionalized |
+| Issues / Triage | Deleted | deleted outright instead of being optionalized |
 | Release / Deploy | Retain typed contracts and first-class command packages; no optionalization now | Extensions explicitly rely on `homeboy release` and `homeboy deploy` (`homeboy-extensions/README.md:54-60`, Cloudflare Workers README); Homeboy release automation also invokes `homeboy release` in `.github/workflows/release.yml` |
-| Remote operations | No extraction decision | [#8015](https://github.com/Extra-Chill/homeboy/issues/8015) completed with a no-premature-consolidation direction. Keep target/auth/transport primitives in core; do not create an operations layer until it deletes duplicated behavior |
+| Remote operations | No extraction decision | No premature consolidation. Keep target/auth/transport primitives in core; do not create an operations layer until it deletes duplicated behavior |
 | Runs / evidence | Retain in core | Runs, artifacts, schema migrations, and recovery are kernel durability concerns. `observation/store/schema.rs:17-212` owns the shared SQLite records and indexes |
 | Extension dispatch | Retain in core | runtime extension discovery augments the command surface (`cli_runtime.rs:79-102`, `130-147`); extension manifests own ecosystem details (`homeboy-extensions/README.md:20-35`) |
 
@@ -145,9 +142,9 @@ to a package-location move without rollback-compatible readers.
 1. Add descriptor-driven capability registration and a test that fails when a
    compiled capability has no registration. This is the prerequisite for deletion.
 2. Establish optional command-package composition for Fuzz and Tunnel while
-   preserving their command/result schemas and generated help. (Triage was
-   deleted in #15774, together with the descriptor-capability seam that had
-   only ever registered Triage.)
+   preserving their command/result schemas and generated help. (Triage is
+   deleted, together with the descriptor-capability seam that only registered
+   Triage.)
 3. Measure the default graph, warm/clean build, focused tests, and binary size
    against the same shared target before claiming a reduction.
 4. Migrate proven external Rust callers off `homeboy-core`/`homeboy-cli`
@@ -159,16 +156,10 @@ to a package-location move without rollback-compatible readers.
    Release/Deploy and Runs/Evidence unchanged unless new consumer evidence shows a
    graph reduction without breaking operations.
 
-## Existing And New Trackers
+## Open Trackers
 
-- Reused: [#2240](https://github.com/Extra-Chill/homeboy/issues/2240),
-  [#6855](https://github.com/Extra-Chill/homeboy/issues/6855),
-  [#6766](https://github.com/Extra-Chill/homeboy/issues/6766),
-  [#8010](https://github.com/Extra-Chill/homeboy/issues/8010),
-  [#8015](https://github.com/Extra-Chill/homeboy/issues/8015), and
-  [#11143](https://github.com/Extra-Chill/homeboy/issues/11143).
-- New: [#13141: Optionalize Fuzz, Issues/Triage, and Tunnel through
-  descriptor-driven CLI composition](https://github.com/Extra-Chill/homeboy/issues/13141).
+[#2240](https://github.com/Extra-Chill/homeboy/issues/2240) (language-agnostic
+core) is the open design discussion for this boundary.
 
 ## Residual Risks
 

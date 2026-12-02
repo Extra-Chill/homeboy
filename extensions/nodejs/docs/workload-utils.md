@@ -26,7 +26,7 @@ concepts:
 - `runPackageScriptBench(options)` runs a `package.json` script with optional spec args and returns the standard bench workload shape: `{ metrics, artifacts, metadata }`.
 - `writeJson(file, data)` and `writeText(file, data)` create parent directories and redact common secrets.
 - `runId(name)` creates a sanitized run identifier.
-- `artifactDir(name)` returns a directory under `HOMEBOY_BENCH_SHARED_STATE` or the OS temp directory.
+- `artifactDir(name)` returns a directory under `HOMEBOY_BENCH_SHARED_STATE` (the `shared_state` workload setting) or the OS temp directory.
 - `createArtifactContext(options)` wraps the existing bench artifact context helper.
 - `percentile(values, pct)` uses R-7 linear interpolation.
 

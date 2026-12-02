@@ -69,7 +69,6 @@ pub enum CommandOutputFileMode {
     None,
     GenericEnvelope,
     ReviewStableArtifact,
-    TraceJsonSummaryArtifact,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use clap::Args;
+use homeboy::core::cleanup::path_usage::{measure_path, PathUsageOptions};
 use homeboy::core::observation::{ObservationStore, RunListFilter, RunStatus};
 use homeboy::core::resource_cleanup_intent::ResourceCleanupIntent;
 use homeboy::core::resource_lifecycle_index::{
@@ -63,6 +64,20 @@ pub struct RunsResourcesArgs {
     /// Cleanup operation used by apply. Delete removes files, symlinks, or directories.
     #[arg(long = "cleanup-operation", default_value_t = ResourceCleanupOperation::Delete)]
     pub cleanup_operation: ResourceCleanupOperation,
+
+    /// Release this rig's stuck active-run lease so a new run can proceed.
+    /// Only releases a lease whose holder is provably gone or past its TTL
+    /// unless --force is passed. Frees the guardrail; never stops the holder.
+    #[arg(
+        long = "release-lock",
+        value_name = "RIG_ID",
+        conflicts_with_all = ["file", "sample", "cleanup_plan", "apply"]
+    )]
+    pub release_lock: Option<String>,
+
+    /// With --release-lock, reclaim the lease even if its holder is still alive.
+    #[arg(long, requires = "release_lock")]
+    pub force: bool,
 }
 
 impl Default for RunsResourcesArgs {
@@ -79,6 +94,8 @@ impl Default for RunsResourcesArgs {
             cleanup_root: None,
             limit: 20,
             cleanup_operation: ResourceCleanupOperation::Delete,
+            release_lock: None,
+            force: false,
         }
     }
 }
@@ -120,6 +137,8 @@ pub struct RunsResourcesCleanupOutput {
     pub applied_count: usize,
     pub skipped_count: usize,
     pub deferred_count: usize,
+    /// Logical file bytes in successfully deleted local resources.
+    pub reclaimed_bytes: u64,
     pub planned: Vec<RunsResourcesCleanupPlanItem>,
     pub applied: Vec<RunsResourcesCleanupAppliedItem>,
     pub skipped: Vec<RunsResourcesCleanupSkippedItem>,
@@ -185,6 +204,21 @@ pub struct RunsResourcesDiagnosticOutput {
     pub safe_cleanup_command: Option<String>,
     pub reconcile_command: String,
     pub force_release_warning: String,
+}
+
+/// `runs resources --release-lock <rig>`: release one rig's active-run lease.
+pub(crate) fn release_rig_lock(
+    config_root: &Path,
+    rig_id: &str,
+    force: bool,
+) -> CmdResult<RunsOutput> {
+    Ok((
+        RunsOutput::ReleaseLock(crate::commands::CommandReport {
+            command: "runs.resources.release_lock",
+            report: homeboy::rig::release_active_run_lease(config_root, rig_id, force)?,
+        }),
+        0,
+    ))
 }
 
 pub(crate) fn runs_resources_in_store(
@@ -306,6 +340,7 @@ fn build_cleanup_output(
     let limit = args.limit;
     let mut candidate_count = 0;
     let mut deferred_count = 0;
+    let mut reclaimed_bytes = 0u64;
     let mut planned = Vec::new();
     let mut applied = Vec::new();
     let mut skipped = Vec::new();
@@ -339,8 +374,9 @@ fn build_cleanup_output(
             CleanupDispatch::Plan => {
                 planned.push(cleanup_plan_item(record, args.cleanup_operation))
             }
-            CleanupDispatch::Applied => {
-                applied.push(cleanup_applied_item(record, args.cleanup_operation))
+            CleanupDispatch::Applied { bytes } => {
+                reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
+                applied.push(cleanup_applied_item(record, args.cleanup_operation));
             }
             CleanupDispatch::Skipped(reason) => skipped.push(cleanup_skip(record, reason)),
         }
@@ -355,6 +391,7 @@ fn build_cleanup_output(
         applied_count: applied.len(),
         skipped_count: skipped.len(),
         deferred_count,
+        reclaimed_bytes,
         planned,
         applied,
         skipped,
@@ -363,7 +400,7 @@ fn build_cleanup_output(
 
 enum CleanupDispatch {
     Plan,
-    Applied,
+    Applied { bytes: u64 },
     Skipped(String),
 }
 
@@ -379,7 +416,8 @@ fn cleanup_dispatch(
         }
         let runner_id = record.runner_id.as_deref().expect("checked runner_id");
         homeboy::runner::reap_run_workspace(runner_id, &record.path, None)?;
-        return Ok(CleanupDispatch::Applied);
+        // Runner transport does not report reclaimed bytes.
+        return Ok(CleanupDispatch::Applied { bytes: 0 });
     }
 
     if record.runner_id.is_some() {
@@ -416,8 +454,17 @@ fn cleanup_dispatch(
                         ));
                     }
                 }
+                let bytes = measure_path(
+                    &path,
+                    PathUsageOptions {
+                        skip_symlinks: true,
+                        ..Default::default()
+                    },
+                )?
+                .usage
+                .logical_bytes;
                 ResourceLifecycle::delete_path(&path)?;
-                Ok(CleanupDispatch::Applied)
+                Ok(CleanupDispatch::Applied { bytes })
             } else {
                 Ok(CleanupDispatch::Plan)
             }
@@ -723,6 +770,7 @@ pub(crate) struct ExecutorEvidenceCleanup {
     pub cleanup_candidate_count: usize,
     pub applied_count: usize,
     pub skipped_count: usize,
+    pub reclaimed_bytes: u64,
     deferred_count: usize,
     detail_command: &'static str,
 }
@@ -745,6 +793,7 @@ pub(crate) fn cleanup_executor_evidence(
         cleanup_candidate_count: 0,
         applied_count: 0,
         skipped_count: 0,
+        reclaimed_bytes: 0,
         deferred_count: 0,
     };
     resources.retain(cleanup_eligible);
@@ -763,6 +812,7 @@ pub(crate) fn cleanup_executor_evidence(
         summary.cleanup_candidate_count = cleanup.candidate_count;
         summary.applied_count = cleanup.applied_count;
         summary.skipped_count = cleanup.skipped_count;
+        summary.reclaimed_bytes = cleanup.reclaimed_bytes;
         summary.deferred_count = cleanup.deferred_count;
     }
     Ok(summary)
@@ -967,7 +1017,7 @@ fn sample_resource_lifecycle_index() -> ResourceLifecycleIndex {
 
 #[cfg(test)]
 mod tests {
-    use homeboy::core::observation::{NewRunRecord, ObservationStore};
+    use homeboy::core::observation::ObservationStore;
     use homeboy::core::resource_cleanup_intent::ResourceCleanupIntent;
     use homeboy::rig::lease::RigRunLease;
     use homeboy::rig::spec::RigResourcesSpec;
@@ -1159,7 +1209,9 @@ mod tests {
             let tempdir = tempfile::tempdir().expect("tempdir");
             let store = temp_store(&tempdir);
             let run = store
-                .start_run(NewRunRecord::builder("runner-exec").build())
+                .start_run(
+                    homeboy::core::observation::NewRunRecordBuilder::new("runner-exec").build(),
+                )
                 .expect("run");
             let artifact_path = tempdir.path().join("artifact.json");
             std::fs::write(&artifact_path, "{}").expect("artifact file");
@@ -1185,7 +1237,9 @@ mod tests {
             let artifact_root = homeboy::core::artifacts::root().expect("artifact root");
             let store = temp_store(&tempdir);
             let run = store
-                .start_run(NewRunRecord::builder("agent-task").build())
+                .start_run(
+                    homeboy::core::observation::NewRunRecordBuilder::new("agent-task").build(),
+                )
                 .expect("run");
             let evidence_dir = artifact_root
                 .join("agent-task")
@@ -1234,7 +1288,7 @@ mod tests {
             let tempdir = tempfile::tempdir().expect("tempdir");
             let store = temp_store(&tempdir);
             let run = store
-                .start_run(NewRunRecord::builder("bench").build())
+                .start_run(homeboy::core::observation::NewRunRecordBuilder::new("bench").build())
                 .expect("run");
             write_rig_lease(rig_lease(
                 "studio",
@@ -1284,7 +1338,7 @@ mod tests {
             assert!(diagnostics[0].reclaimable_without_force);
             assert_eq!(
                 diagnostics[0].safe_cleanup_command.as_deref(),
-                Some("homeboy rig release-lock studio")
+                Some("homeboy runs resources --release-lock studio")
             );
 
             let resources =
@@ -1298,7 +1352,7 @@ mod tests {
             );
             assert_eq!(
                 resources[0].cleanup_command.as_deref(),
-                Some("homeboy rig release-lock studio")
+                Some("homeboy runs resources --release-lock studio")
             );
         });
     }
@@ -1333,7 +1387,9 @@ mod tests {
             let artifact_root = homeboy::core::artifacts::root().expect("artifact root");
             let store = temp_store(&tempdir);
             let run = store
-                .start_run(NewRunRecord::builder("agent-task").build())
+                .start_run(
+                    homeboy::core::observation::NewRunRecordBuilder::new("agent-task").build(),
+                )
                 .expect("run");
             store
                 .finish_run(&run.id, RunStatus::Pass, None)
@@ -1494,6 +1550,7 @@ mod tests {
         .expect("cleanup apply");
 
         assert_eq!(cleanup.applied_count, 1);
+        assert_eq!(cleanup.reclaimed_bytes, 6);
         assert!(!cache_root.exists());
     }
 
@@ -1568,7 +1625,7 @@ mod tests {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let store = temp_store(&tempdir);
         let run = store
-            .start_run(NewRunRecord::builder("agent-task").build())
+            .start_run(homeboy::core::observation::NewRunRecordBuilder::new("agent-task").build())
             .expect("run");
         store
             .finish_run(&run.id, RunStatus::Pass, None)

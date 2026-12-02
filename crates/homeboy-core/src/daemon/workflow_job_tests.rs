@@ -49,7 +49,7 @@ fn workflow_job_stall_watchdog_reports_and_only_settles_proven_runs() {
                 }]
             })).unwrap();
             manifest.id = "offline-test".into();
-            crate::extension::catalog::save_manifest(&manifest).unwrap();
+            crate::config::save(&manifest).unwrap();
             let store = JobStore::open_without_reconciliation(
                 &home.path().join(crate::paths::OBSERVATION_DB_FILENAME),
             )
@@ -101,6 +101,102 @@ fn workflow_job_stall_watchdog_reports_and_only_settles_proven_runs() {
                 let view = workflow_status(&store, &request.instance).unwrap();
                 assert_eq!(view["steps"]["cook"]["items"][0]["phase"], "running");
             }
+        });
+    }
+}
+
+#[test]
+fn workflow_job_stall_watchdog_names_the_recorded_wait() {
+    // (step-child progress, Cook run wait, expected kind/status, expected reason)
+    for (child_progress, run_wait, kind, reason) in [
+        (
+            Some(json!({"waiting_for": "lab_capacity", "queue_position": 17, "active_slots": 25})),
+            None,
+            "\"progress\"",
+            "Lab capacity (queue position 17, 25 live) for 31 min",
+        ),
+        (
+            None,
+            Some(json!({
+                "waiting_for": "gate_readiness_probe",
+                "detail": "gate readiness probe (gate toolchains)",
+            })),
+            "\"needs_attention\"",
+            "gate readiness probe (gate toolchains) for 31 min",
+        ),
+    ] {
+        with_isolated_home(|home| {
+            let mut manifest: homeboy_extension_contract::ExtensionManifest = serde_json::from_value(json!({
+                "name": "Offline transport", "version": "1.0.0",
+                "notification_transports": [{
+                    "schema": homeboy_extension_contract::notification_transport_config::NOTIFICATION_TRANSPORT_SCHEMA,
+                    "id": "offline.test", "command": ["false"]
+                }]
+            })).unwrap();
+            manifest.id = "offline-test".into();
+            crate::config::save(&manifest).unwrap();
+            let store = JobStore::open_without_reconciliation(
+                &home.path().join(crate::paths::OBSERVATION_DB_FILENAME),
+            )
+            .unwrap();
+            let mut request = request(
+                json!({
+                    "schema": "homeboy/workflow/v1", "id": "watchdog",
+                    "steps": [{"id": "cook", "foreach": [1], "cook": {"prompt": "fix {{item}}"}}]
+                }),
+                home.path(),
+            );
+            request.notification_route = Some(
+                crate::notification_route::NotificationRoute::new("offline.test", "thread")
+                    .unwrap(),
+            );
+            register_workflow_run_outcome_resolver(Arc::new(|_| WorkflowRunOutcome::Pending));
+            let started = now_ms();
+            let wait = run_wait.clone().map(|mut wait| {
+                wait["since"] = json!(chrono::DateTime::from_timestamp_millis(started as i64)
+                    .unwrap()
+                    .to_rfc3339());
+                wait
+            });
+            register_workflow_run_progress_resolver(Arc::new(move |_| {
+                wait.clone()
+                    .map(|wait| json!({"state": "running", "wait": wait}))
+            }));
+            let id = admit(&store, &request);
+            let (state, commands) = advance(
+                &request.definition,
+                &request.initial_state(),
+                &Event::Start,
+                started,
+            );
+            commit_without_start(&request, id, &state, &commands, &store);
+            let key = state.steps["cook"].items[0].key.as_ref().unwrap();
+            let child = store.controller_job_for_key(key).unwrap();
+            store.claim_controller_execution(child.id, false).unwrap();
+            if let Some(progress) = &child_progress {
+                store
+                    .append_event(
+                        child.id,
+                        JobEventKind::Progress,
+                        None,
+                        Some(progress.clone()),
+                    )
+                    .unwrap();
+            }
+            let now = now_ms() + 31 * 60_000;
+            stall_watchdog::observe_stalls(&store, now, Duration::from_secs(1800)).unwrap();
+            let pending = crate::notify_outbox::pending_entries();
+            assert_eq!(pending.len(), 1);
+            let entry = serde_json::to_string(&pending[0]).unwrap();
+            assert!(entry.contains(kind), "{entry}");
+            assert!(entry.contains(reason), "{entry}");
+            assert_eq!(
+                entry.contains("\"stalled\""),
+                kind.contains("needs_attention"),
+                "{entry}"
+            );
+            stall_watchdog::observe_stalls(&store, now, Duration::from_secs(1800)).unwrap();
+            assert_eq!(crate::notify_outbox::pending_entries().len(), 1);
         });
     }
 }
@@ -694,7 +790,9 @@ fn stale_daemon_hands_a_running_workflow_step_to_its_replacement() {
         };
         let store = JobStore::open_without_reconciliation(paths::observation_db().unwrap())
             .unwrap()
-            .with_daemon_scope(daemon_scope_for_state_path(&state_path().unwrap()));
+            .with_daemon_scope(daemon_scope_for_state_path(
+                &crate::paths::daemon_state_file().unwrap(),
+            ));
         let started = home.path().join("started");
         let release = home.path().join("release");
         let next = home.path().join("next");
@@ -726,12 +824,16 @@ fn stale_daemon_hands_a_running_workflow_step_to_its_replacement() {
             )
         });
         wait(&|| started.exists());
-        let lease: DaemonState =
-            serde_json::from_slice(&std::fs::read(state_path().unwrap()).unwrap()).unwrap();
+        let lease: DaemonState = serde_json::from_slice(
+            &std::fs::read(crate::paths::daemon_state_file().unwrap()).unwrap(),
+        )
+        .unwrap();
         let snapshot = || {
             JobStore::open_without_reconciliation(paths::observation_db().unwrap())
                 .unwrap()
-                .with_daemon_scope(daemon_scope_for_state_path(&state_path().unwrap()))
+                .with_daemon_scope(daemon_scope_for_state_path(
+                    &crate::paths::daemon_state_file().unwrap(),
+                ))
                 .with_daemon_lease(lease.lease_id.clone())
         };
         let store = snapshot();
@@ -741,7 +843,11 @@ fn stale_daemon_hands_a_running_workflow_step_to_its_replacement() {
         // (#17870), and nothing waits for it before new work is admitted.
         let mut stale = lease.clone();
         stale.build_identity.version = "0.0.0".to_string();
-        std::fs::write(state_path().unwrap(), serde_json::to_vec(&stale).unwrap()).unwrap();
+        std::fs::write(
+            crate::paths::daemon_state_file().unwrap(),
+            serde_json::to_vec(&stale).unwrap(),
+        )
+        .unwrap();
         let child = store
             .controller_job_for_key(&format!("{}/a/1/1", request.instance))
             .unwrap();
@@ -889,7 +995,7 @@ fn a_workflow_row_outlives_its_creating_daemon_while_its_job_is_active() {
         let observations = crate::observation::ObservationStore::open_initialized().unwrap();
         observations
             .start_run_with_id(
-                crate::observation::NewRunRecord::builder("workflow").build(),
+                crate::observation::NewRunRecordBuilder::new("workflow").build(),
                 request.instance.clone(),
             )
             .unwrap();
@@ -1019,6 +1125,48 @@ fn a_dead_daemons_workflow_is_adopted_once_and_resumes_in_place() {
             Some(winner),
             "the instance is attributed to the lease executing it"
         );
+    });
+}
+
+/// A runner binary convergence restarts a busy daemon only when every active
+/// job is re-adopted (#20244). A running workflow instance and its exec step
+/// both resume from checkpoints on a daemon restarted in place, so neither
+/// may defer the restart.
+#[test]
+fn a_running_workflow_and_its_exec_step_are_re_adoptable_across_a_daemon_restart() {
+    with_isolated_home(|home| {
+        let definition = json!({
+            "schema": "homeboy/workflow/v1",
+            "id": "replay",
+            "steps": [{"id": "import", "exec": sh("sleep 60")}]
+        });
+        let request = request(definition, home.path());
+        let store = JobStore::open_without_reconciliation(
+            home.path().join(crate::paths::OBSERVATION_DB_FILENAME),
+        )
+        .unwrap()
+        .with_daemon_lease("LAB".to_string());
+        let job_id = admit(&store, &request);
+        store.claim_controller_execution(job_id, false).unwrap();
+        let (state, commands) = advance(
+            &request.definition,
+            &request.initial_state(),
+            &Event::Start,
+            now_ms(),
+        );
+        commit_without_start(&request, job_id, &state, &commands, &store);
+        let step = store
+            .controller_job_for_key(&format!("{}/import/1/1", request.instance))
+            .expect("exec step submitted");
+
+        let active = store.active_runner_jobs();
+        for id in [job_id, step.id] {
+            let job = active
+                .iter()
+                .find(|job| job.job_id == id.to_string())
+                .unwrap_or_else(|| panic!("{id} is active: {active:?}"));
+            assert!(job.re_adoptable, "{job:?}");
+        }
     });
 }
 

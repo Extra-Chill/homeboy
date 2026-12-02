@@ -199,7 +199,7 @@ mod tests {
             // Homeboy's own and which was staging.
             let cook = store
                 .start_run_with_id(
-                    homeboy::core::observation::NewRunRecord::builder("agent-task").build(),
+                    homeboy::core::observation::NewRunRecordBuilder::new("agent-task").build(),
                     format!("{instance}-heavy-i1-a1-attempt-1-0123abcd"),
                 )
                 .unwrap();

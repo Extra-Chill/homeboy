@@ -126,7 +126,19 @@ $read = function ($stream, $length) {
 };
 $failed = 0;
 foreach ($sockets as $socket) {
-    $stream = @stream_socket_client('unix://' . $socket, $errno, $error, 5);
+    // A full listen backlog (EAGAIN) or an FPM reload (ECONNREFUSED) is
+    // transient: retry with a short backoff before counting the socket as
+    // failed (homeboy#20288).
+    for ($attempt = 1; ; $attempt++) {
+        $stream = @stream_socket_client('unix://' . $socket, $errno, $error, 5);
+        $transient = false === $stream
+            && (in_array($errno, array(11, 35, 61, 111), true) || false !== stripos((string) $error, 'temporarily unavailable') || false !== stripos((string) $error, 'connection refused'));
+        if (!$transient || $attempt >= 5) {
+            break;
+        }
+        echo "{$label}: {$socket}: connect failed ({$error}); retrying ({$attempt} of 4)\n";
+        usleep(250000 * $attempt);
+    }
     if (false === $stream) {
         echo "{$label}: {$socket}: connect failed ({$error})" . ($precondition ? '' : '; skipped') . "\n";
         $failed++;

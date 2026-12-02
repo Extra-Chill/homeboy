@@ -115,10 +115,15 @@ pub fn record_interrupted_local_owner_in_store(
         // merely unverifiable is still interrupted: nothing else would ever
         // terminalize it once its observer is gone.
         if matches!(decision, LocalProviderOwnerDecision::StayRunning)
-            && record.local_owner_liveness() == LocalOwnerLiveness::Live
+            && record.owner_process_is_running()
         {
-            lifecycle_store.commit_record(&mut record)?;
-            return Ok((record, None));
+            let committed = lifecycle_store
+                .mutate_record(&record.run_id, |stored| {
+                    annotate_local_provider_ownership(stored);
+                    RecordMutation::RenewWorkspace
+                })?
+                .expect("live owner annotation");
+            return Ok((committed, None));
         }
         record_interrupted_local_owner_locked(lifecycle_store, record, decision)
     })?;
@@ -141,7 +146,7 @@ pub fn record_interrupted_local_owner_in_store(
 /// promotion releases, so losing the launcher is not an owner death.
 fn is_queued_behind_runtime_admission(record: &AgentTaskRunRecord) -> bool {
     record.state() == RunExecutionState::Queued
-        && record.metadata["cook_runtime_admission"]["state"] == "queued"
+        && record.metadata["execution_scheduling"]["runtime_deferred"] == true
         && record.metadata["execution_scheduling"]["current_intent_id"].is_string()
 }
 
@@ -329,8 +334,14 @@ fn record_interrupted_local_owner_locked(
     // Decided under the lifecycle lock from the record read at `record.revision`;
     // the compare-and-swap refuses it if a writer outside the lock moved the
     // run since (#15718).
-    let record = lifecycle_store
-        .commit_terminal_aggregate_locked_without_terminal_projection(&record, &aggregate)?;
+    let record = lifecycle_store.transition(
+        &record.run_id,
+        record.revision,
+        AgentTaskTransition::ProjectAggregate {
+            prepared: Box::new(record.clone()),
+            aggregate: Box::new(aggregate.clone()),
+        },
+    )?;
     Ok((record, Some(aggregate)))
 }
 
@@ -673,8 +684,14 @@ fn record_pre_execution_failure_locked(
         );
     }
     // Compare-and-swap at the revision this locked decision was read at (#15718).
-    let failed_record = lifecycle_store
-        .commit_terminal_aggregate_locked_without_terminal_projection(&failed_record, &aggregate)?;
+    let failed_record = lifecycle_store.transition(
+        &failed_record.run_id,
+        failed_record.revision,
+        AgentTaskTransition::ProjectAggregate {
+            prepared: Box::new(failed_record.clone()),
+            aggregate: Box::new(aggregate.clone()),
+        },
+    )?;
     Ok((failed_record, Some(aggregate)))
 }
 
@@ -825,41 +842,47 @@ fn record_transport_follow_up_failure_in_store(
     phase: &str,
     error: &Error,
 ) -> Result<AgentTaskRunRecord> {
-    let metadata = record.ensure_metadata_object();
-    metadata.insert(
-        "transport_follow_up_failure".to_string(),
-        json!({
-            "schema": super::CANDIDATE_ADOPTION_RECOVERY_SCHEMA,
-            "phase": phase,
-            "reason": "post_provider_transport_failure",
-            "failure_classification": pre_execution_failure_classification(error),
-            "error_code": error.code.as_str(),
-            "message": error.message,
-            "details": error.details.clone(),
-            "hints": error.hints.iter().map(|hint| hint.message.as_str()).collect::<Vec<_>>(),
-            "retryable": true,
-            "candidate_preserved": true,
-            "recorded_at": now_timestamp(),
-        }),
-    );
-    // Preserve the candidate/workspace: a run with recorded provider progress
-    // must not be reaped as a clean success when its follow-up failed.
-    metadata.insert("candidate_preserved".to_string(), json!(true));
-    metadata.insert(METADATA_KEY_RETRYABLE.to_string(), json!(true));
+    let annotate = |record: &mut AgentTaskRunRecord| {
+        let metadata = record.ensure_metadata_object();
+        metadata.insert(
+            "transport_follow_up_failure".to_string(),
+            json!({
+                "schema": super::CANDIDATE_ADOPTION_RECOVERY_SCHEMA,
+                "phase": phase,
+                "reason": "post_provider_transport_failure",
+                "failure_classification": pre_execution_failure_classification(error),
+                "error_code": error.code.as_str(),
+                "message": error.message,
+                "details": error.details.clone(),
+                "hints": error.hints.iter().map(|hint| hint.message.as_str()).collect::<Vec<_>>(),
+                "retryable": true,
+                "candidate_preserved": true,
+                "recorded_at": now_timestamp(),
+            }),
+        );
+        // Preserve the candidate/workspace: a run with recorded provider progress
+        // must not be reaped as a clean success when its follow-up failed.
+        metadata.insert("candidate_preserved".to_string(), json!(true));
+        metadata.insert(METADATA_KEY_RETRYABLE.to_string(), json!(true));
+        true
+    };
     if record.state() == RunExecutionState::Failed && record.has_harvested_candidate() {
+        annotate(&mut record);
         set_run_state(&mut record, RunExecutionState::CandidateRecoverable);
         record.updated_at = Some(now_timestamp());
         lifecycle_store
-            .transition_locked_without_terminal_projection(
+            .transition(
                 &record.run_id.clone(),
                 record.revision,
                 AgentTaskTransition::CommitRecord {
                     prepared: Box::new(record),
                 },
-            )?
-            .map_err(|conflict| AgentTaskTransitionError::Conflict(conflict).into())
+            )
+            .map_err(Into::into)
     } else {
-        lifecycle_store.commit_record_locked_without_terminal_projection(&record)
+        Ok(lifecycle_store
+            .mutate_record(&record.run_id, annotate)?
+            .expect("transport failure annotation"))
     }
 }
 
@@ -980,7 +1003,9 @@ pub(super) fn pre_execution_failure_classification(
     if is_controller_infrastructure_failure(error) {
         return AgentTaskFailureClassification::ExecutionFailed;
     }
-    if error.retryable == Some(true) {
+    if error.retryable == Some(true)
+        || homeboy_core::substrate_wait::capacity_refusal(&error.details)
+    {
         AgentTaskFailureClassification::Transient
     } else {
         AgentTaskFailureClassification::InvalidInput
@@ -993,6 +1018,7 @@ pub(super) fn pre_execution_failure_classification(
 /// prevents duplicate active attempts.
 pub(super) fn pre_execution_failure_is_retryable(error: &Error) -> bool {
     error.retryable == Some(true)
+        || homeboy_core::substrate_wait::capacity_refusal(&error.details)
         || is_controller_infrastructure_failure(error)
         || crate::agent_task_service::is_store_contention(error)
         || is_control_plane_event_collision(error)
@@ -1264,29 +1290,33 @@ pub fn record_remote_dispatch_failure(
             (record, remote_run_id, remote_plan_path, false)
         };
 
-    let provider_run_ids: Vec<String> = record
-        .provider_handles
-        .iter()
-        .map(|handle| handle.provider_run_id.clone())
-        .collect();
-    let metadata = record.ensure_metadata_object();
-    metadata.insert(
-        "kind".to_string(),
-        json!("lab_offload_remote_dispatch_failure"),
-    );
-    metadata.insert("runner_id".to_string(), json!(failure.identity.runner_id));
-    metadata.insert(
-        "remote_workspace".to_string(),
-        json!(failure.remote_workspace),
-    );
-    metadata.insert("local_command".to_string(), json!(failure.local_command));
-    metadata.insert("remote_command".to_string(), json!(failure.remote_command));
-    metadata.insert("exit_code".to_string(), json!(failure.exit_code));
-    metadata.insert("stdout".to_string(), json!(failure.stdout));
-    metadata.insert("stderr".to_string(), json!(failure.stderr));
-    metadata.insert("remote_run_id".to_string(), json!(remote_run_id));
-    metadata.insert("remote_plan_path".to_string(), json!(remote_plan_path));
-    metadata.insert("provider_run_ids".to_string(), json!(provider_run_ids));
+    let annotate = |record: &mut AgentTaskRunRecord| {
+        let provider_run_ids: Vec<String> = record
+            .provider_handles
+            .iter()
+            .map(|handle| handle.provider_run_id.clone())
+            .collect();
+        let metadata = record.ensure_metadata_object();
+        metadata.insert(
+            "kind".to_string(),
+            json!("lab_offload_remote_dispatch_failure"),
+        );
+        metadata.insert("runner_id".to_string(), json!(failure.identity.runner_id));
+        metadata.insert(
+            "remote_workspace".to_string(),
+            json!(failure.remote_workspace),
+        );
+        metadata.insert("local_command".to_string(), json!(failure.local_command));
+        metadata.insert("remote_command".to_string(), json!(failure.remote_command));
+        metadata.insert("exit_code".to_string(), json!(failure.exit_code));
+        metadata.insert("stdout".to_string(), json!(failure.stdout));
+        metadata.insert("stderr".to_string(), json!(failure.stderr));
+        metadata.insert("remote_run_id".to_string(), json!(remote_run_id));
+        metadata.insert("remote_plan_path".to_string(), json!(remote_plan_path));
+        metadata.insert("provider_run_ids".to_string(), json!(provider_run_ids));
+        true
+    };
+    annotate(&mut record);
 
     if aggregate
         .outcomes
@@ -1304,7 +1334,12 @@ pub fn record_remote_dispatch_failure(
     if needs_atomic_terminal_commit {
         lifecycle_store.import_record_with_aggregate(&mut record, &aggregate)?;
     } else {
-        lifecycle_store.commit_record(&mut record)?;
+        record = lifecycle_store
+            .mutate_record(&record.run_id, |stored| {
+                annotate(stored);
+                RecordMutation::RenewWorkspace
+            })?
+            .expect("remote dispatch annotation");
     }
     Ok(Some(record))
 }
@@ -1481,63 +1516,44 @@ pub(crate) fn record_terminal_artifact_projection_in_store(
     record: &mut AgentTaskRunRecord,
     aggregate: &AgentTaskAggregate,
 ) -> Result<()> {
-    let recovery_command = format!("homeboy agent-task status {}", record.run_id);
-    if record.runner_id().is_none() && aggregate_has_runner_backed_artifacts(aggregate) {
-        match runner_id_from_artifact_provenance(aggregate) {
-            Ok(runner_id) => {
+    let runner = (record.runner_id().is_none() && aggregate_has_runner_backed_artifacts(aggregate))
+        .then(|| runner_id_from_artifact_provenance(aggregate))
+        .transpose();
+    let projection = match &runner {
+        Ok(runner) => {
+            if let Some(runner) = runner {
                 record
                     .ensure_metadata_object()
-                    .insert("runner_id".to_string(), json!(runner_id));
+                    .insert("runner_id".into(), json!(runner));
             }
-            Err(error) => {
-                let status = if error.retryable == Some(true) {
-                    "pending"
-                } else {
-                    "failed"
-                };
-                record.ensure_metadata_object().insert(
-                    "artifact_projection".to_string(),
-                    json!({
-                        "status": status,
-                        "error": error.message,
-                        "recovery_action": {
-                            "kind": "fetch_and_reconcile",
-                            "command": recovery_command,
-                        },
-                    }),
-                );
-                return lifecycle_store.commit_record(record);
+            let observation_store = lifecycle_store.open_observation_initialized()?;
+            project_terminal_artifacts_in_store(&observation_store, record, aggregate)
+        }
+        Err(error) => Err(error.clone()),
+    };
+    let status = match projection {
+        Ok(()) => json!({"status": "complete"}),
+        Err(error) => json!({
+            "status": if error.retryable == Some(true) { "pending" } else { "failed" },
+            "error": error.message,
+            "recovery_action": {
+                "kind": "fetch_and_reconcile",
+                "command": format!("homeboy agent-task status {}", record.run_id),
+            },
+        }),
+    };
+    *record = lifecycle_store
+        .mutate_record(&record.run_id, |stored| {
+            let missing_runner = stored.runner_id().is_none();
+            let metadata = stored.ensure_metadata_object();
+            if let (true, Ok(Some(runner))) = (missing_runner, runner) {
+                metadata.insert("runner_id".into(), json!(runner));
             }
-        }
-    }
-    let observation_store = lifecycle_store.open_observation_initialized()?;
-    match project_terminal_artifacts_in_store(&observation_store, record, aggregate) {
-        Ok(()) => {
-            record.ensure_metadata_object().insert(
-                "artifact_projection".to_string(),
-                json!({ "status": "complete" }),
-            );
-        }
-        Err(error) => {
-            let status = if error.retryable == Some(true) {
-                "pending"
-            } else {
-                "failed"
-            };
-            record.ensure_metadata_object().insert(
-                "artifact_projection".to_string(),
-                json!({
-                    "status": status,
-                    "error": error.message,
-                    "recovery_action": {
-                        "kind": "fetch_and_reconcile",
-                        "command": recovery_command,
-                    },
-                }),
-            );
-        }
-    }
-    lifecycle_store.commit_record(record)
+            metadata.insert("artifact_projection".into(), status);
+            RecordMutation::RenewWorkspace
+        })?
+        .expect("artifact projection annotation");
+    Ok(())
 }
 
 /// Replace runner-local file references with controller-resolvable aggregate
@@ -1893,8 +1909,14 @@ fn project_terminal_artifacts_in_store(
                 // Unreadable/remote declarations remain visible to review only.
                 continue;
             }
-            validate_projection_token("artifact.id", &artifact.id)?;
-            validate_projection_token("artifact.kind", &artifact.kind)?;
+            crate::agent_task_provider::artifact_finalization::validate_token(
+                "artifact.id",
+                &artifact.id,
+            )?;
+            crate::agent_task_provider::artifact_finalization::validate_token(
+                "artifact.kind",
+                &artifact.kind,
+            )?;
             let logical_id = artifact.id.trim();
             let artifact_id =
                 persisted_observation_artifact_id(&record.run_id, &outcome.task_id, logical_id);
@@ -1952,7 +1974,7 @@ fn project_terminal_artifacts_in_store(
                 validate_artifact_runner_binding(artifact, runner_id)?;
                 if let Some(path) = finalized_path {
                     let mut controller_hash =
-                        homeboy_engine_primitives::content_hash::sha256_hasher();
+                        homeboy_engine_primitives::content_hash::Sha256::default();
                     sha2::Digest::update(&mut controller_hash, b"controller");
                     sha2::Digest::update(&mut controller_hash, [0]);
                     sha2::Digest::update(&mut controller_hash, artifact_id.as_bytes());
@@ -2022,7 +2044,7 @@ fn project_terminal_artifacts_in_store(
                                 ));
                             }
                             let mut controller_hash =
-                                homeboy_engine_primitives::content_hash::sha256_hasher();
+                                homeboy_engine_primitives::content_hash::Sha256::default();
                             sha2::Digest::update(&mut controller_hash, b"controller");
                             sha2::Digest::update(&mut controller_hash, [0]);
                             sha2::Digest::update(&mut controller_hash, artifact_id.as_bytes());
@@ -2312,7 +2334,7 @@ pub(crate) fn persisted_observation_artifact_id(
     task_id: &str,
     logical_artifact_id: &str,
 ) -> String {
-    let mut id_hash = homeboy_engine_primitives::content_hash::sha256_hasher();
+    let mut id_hash = homeboy_engine_primitives::content_hash::Sha256::default();
     sha2::Digest::update(&mut id_hash, run_id.as_bytes());
     sha2::Digest::update(&mut id_hash, [0]);
     sha2::Digest::update(&mut id_hash, task_id.as_bytes());
@@ -2337,7 +2359,7 @@ pub fn canonical_runner_artifact_ref(
 }
 
 fn controller_projection_artifact_id(artifact_id: &str) -> String {
-    let mut controller_hash = homeboy_engine_primitives::content_hash::sha256_hasher();
+    let mut controller_hash = homeboy_engine_primitives::content_hash::Sha256::default();
     sha2::Digest::update(&mut controller_hash, b"controller");
     sha2::Digest::update(&mut controller_hash, [0]);
     sha2::Digest::update(&mut controller_hash, artifact_id.as_bytes());
@@ -2635,7 +2657,10 @@ fn validate_unique_terminal_artifact_ids(aggregate: &AgentTaskAggregate) -> Resu
     let mut identities = std::collections::BTreeMap::new();
     for outcome in &aggregate.outcomes {
         for artifact in &outcome.artifacts {
-            validate_projection_token("artifact.id", &artifact.id)?;
+            crate::agent_task_provider::artifact_finalization::validate_token(
+                "artifact.id",
+                &artifact.id,
+            )?;
             let Some(previous_task_id) = identities.insert(&artifact.id, &outcome.task_id) else {
                 continue;
             };
@@ -2651,10 +2676,6 @@ fn validate_unique_terminal_artifact_ids(aggregate: &AgentTaskAggregate) -> Resu
         }
     }
     Ok(())
-}
-
-fn validate_projection_token(field: &str, value: &str) -> Result<()> {
-    crate::agent_task_provider::artifact_finalization::validate_token(field, value)
 }
 
 pub(crate) fn apply_aggregate_to_record(
@@ -2953,7 +2974,7 @@ mod tests {
                 .expect("observation store");
             let run = store
                 .start_run(
-                    homeboy_core::observation::NewRunRecord::builder("agent-task")
+                    homeboy_core::observation::NewRunRecordBuilder::new("agent-task")
                         .cwd_path(home.path())
                         .build(),
                 )
@@ -3090,7 +3111,7 @@ mod tests {
                     .expect("observation store");
                 let run = store
                     .start_run(
-                        homeboy_core::observation::NewRunRecord::builder("agent-task")
+                        homeboy_core::observation::NewRunRecordBuilder::new("agent-task")
                             .cwd_path(home.path())
                             .build(),
                     )

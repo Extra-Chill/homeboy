@@ -6,10 +6,7 @@ use homeboy_core::observation::{ArtifactRecord, RunRecord};
 
 use super::super::Runner;
 use super::tokens::{runner_artifact_token, RemoteArtifactToken};
-use super::util::{
-    push_unique_string, requested_fuzz_run_id, required_str, runner_metadata,
-    source_snapshot_from_result,
-};
+use super::util::{push_unique_string, required_str, runner_metadata, source_snapshot_from_result};
 
 pub(super) fn remote_detail_to_run_record(
     detail: &Value,
@@ -18,10 +15,9 @@ pub(super) fn remote_detail_to_run_record(
 ) -> Result<RunRecord> {
     let remote_run_id = required_str(detail, "id")?;
     let kind = required_str(detail, "kind")?;
-    let local_run_id = requested_fuzz_run_id(detail).unwrap_or(remote_run_id);
     let metadata = detail.get("metadata").cloned().unwrap_or_else(|| json!({}));
     Ok(RunRecord {
-        id: local_run_id.to_string(),
+        id: remote_run_id.to_string(),
         kind: kind.to_string(),
         component_id: detail
             .get("component_id")
@@ -59,8 +55,6 @@ pub(super) fn remote_detail_to_run_record(
             job,
             detail.get("artifacts").cloned(),
             remote_run_id,
-            local_run_id,
-            kind,
             detail.get("cwd").cloned(),
         ),
     })
@@ -152,8 +146,6 @@ fn merge_lab_metadata(
     job: Option<&Job>,
     artifact_manifest: Option<Value>,
     remote_run_id: &str,
-    local_run_id: &str,
-    kind: &str,
     remote_workspace: Option<Value>,
 ) -> Value {
     let mut object = metadata.as_object().cloned().unwrap_or_default();
@@ -162,7 +154,7 @@ fn merge_lab_metadata(
         "source_snapshot": source_snapshot_from_result(&metadata),
         "remote_artifact_manifest": artifact_manifest,
         "remote_run_id": remote_run_id,
-        "local_run_id": local_run_id,
+        "local_run_id": remote_run_id,
         "remote_workspace": remote_workspace,
     });
     if let Some(job) = job {
@@ -173,13 +165,6 @@ fn merge_lab_metadata(
             .iter()
             .map(crate::session::runner_artifact_ref_from_metadata)
             .collect::<Vec<_>>());
-    }
-    if kind == "fuzz" {
-        lab["fuzz"] = json!({
-            "local_run_id": local_run_id,
-            "remote_run_id": remote_run_id,
-            "campaign_id": metadata.get("campaign_id").cloned().unwrap_or(Value::Null),
-        });
     }
     object.insert("lab".to_string(), lab);
     Value::Object(object)

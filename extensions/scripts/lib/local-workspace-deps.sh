@@ -531,7 +531,16 @@ _homeboy_local_workspace_dep_install() {
             fi
             ;;
         yarn)
-            ( cd "$dir" && yarn install --frozen-lockfile )
+            (
+                # shellcheck source=yarn-install.sh
+                source "$(dirname "${BASH_SOURCE[0]}")/yarn-install.sh" || exit
+                cd "$dir" || exit
+                if homeboy_yarn_is_berry .; then
+                    yarn install --immutable
+                else
+                    yarn install --frozen-lockfile
+                fi
+            )
             ;;
         npm|*)
             if [ -f "$dir/package-lock.json" ]; then

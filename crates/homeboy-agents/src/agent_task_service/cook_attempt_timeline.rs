@@ -47,6 +47,10 @@ pub struct CookAttemptTiming {
     pub finalize_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<String>,
+    /// The first failed gate's failure summary, so a `gate_failed` attempt
+    /// says why without opening its gate reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome_reason: Option<String>,
 }
 
 impl CookAttemptTiming {
@@ -91,15 +95,20 @@ impl CookAttemptTiming {
         if let Some(outcome) = &self.outcome {
             line.push_str(&format!(" → {outcome}"));
         }
+        if let Some(reason) = &self.outcome_reason {
+            line.push_str(&format!(" ({reason})"));
+        }
         line
     }
 }
 
 /// Every recorded attempt of `cook_id`, in attempt order. Empty when the id
-/// names no Cook. Opens the stores read-only and writes nothing.
+/// names no Cook. Opens the stores read-only and writes nothing. Provider
+/// executions still running are billed up to `now`.
 pub fn cook_attempt_timeline_in_store(
     store: &AgentTaskLifecycleStore,
     cook_id: &str,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Vec<CookAttemptTiming>> {
     let Ok(index) = store.read_cook_index(cook_id) else {
         return Ok(Vec::new());
@@ -131,7 +140,9 @@ pub fn cook_attempt_timeline_in_store(
                 &spans,
                 promotion.as_ref(),
                 record.as_ref().map(record_state),
-                record.as_ref().map_or(0, running_provider_ms),
+                record
+                    .as_ref()
+                    .map_or(0, |record| running_provider_ms(record, now)),
             ))
         })
         .collect()
@@ -139,7 +150,11 @@ pub fn cook_attempt_timeline_in_store(
 
 /// [`cook_attempt_timeline_in_store`] against the environment's stores.
 pub fn cook_attempt_timeline(cook_id: &str) -> Result<Vec<CookAttemptTiming>> {
-    cook_attempt_timeline_in_store(&AgentTaskLifecycleStore::from_environment()?, cook_id)
+    cook_attempt_timeline_in_store(
+        &AgentTaskLifecycleStore::from_environment()?,
+        cook_id,
+        chrono::Utc::now(),
+    )
 }
 
 fn record_state(record: &crate::agent_task_lifecycle::AgentTaskRunRecord) -> String {
@@ -161,11 +176,13 @@ fn record_state(record: &crate::agent_task_lifecycle::AgentTaskRunRecord) -> Str
 /// A finished attempt runs no provider: an execution it still lists as
 /// `running` was interrupted, and counting it up to now would bill the wait
 /// between recoveries (or in a queue) as agent time (#19788).
-fn running_provider_ms(record: &crate::agent_task_lifecycle::AgentTaskRunRecord) -> u64 {
+fn running_provider_ms(
+    record: &crate::agent_task_lifecycle::AgentTaskRunRecord,
+    now: chrono::DateTime<chrono::Utc>,
+) -> u64 {
     if record.state().is_terminal() {
         return 0;
     }
-    let now = chrono::Utc::now();
     record.metadata["provider_executions"]
         .as_array()
         .into_iter()
@@ -247,6 +264,11 @@ fn attempt_timing(
         slowest_gate_phase: slowest_gate_phase(&phases).cloned(),
         finalize_ms: bucket_ms("finalize"),
         outcome: gate_outcome(&gates).or(state),
+        outcome_reason: gates
+            .iter()
+            .filter(|gate| gate["status"] == "failed")
+            .find_map(|gate| gate.pointer("/failure_evidence/summary")?.as_str())
+            .map(|summary| summary.chars().take(240).collect()),
     }
 }
 
@@ -403,10 +425,12 @@ mod tests {
                     ("provider.command", 0, 120_000),
                     ("gate.test", 120_000, 60_000),
                 ],
-                json!([{"id": "gate-1", "status": "failed"}]),
+                json!([{"id": "gate-1", "status": "failed",
+                    "failure_evidence": {"summary": "the gate modified tracked files: dist/a.mjs"}}]),
             );
 
-            let timeline = cook_attempt_timeline_in_store(&store, cook).expect("timeline");
+            let timeline =
+                cook_attempt_timeline_in_store(&store, cook, chrono::Utc::now()).expect("timeline");
 
             assert_eq!(
                 timeline,
@@ -425,6 +449,7 @@ mod tests {
                         }),
                         finalize_ms: Some(66_000),
                         outcome: Some("passed".to_string()),
+                        outcome_reason: None,
                     },
                     CookAttemptTiming {
                         attempt: 2,
@@ -437,8 +462,15 @@ mod tests {
                         slowest_gate_phase: None,
                         finalize_ms: None,
                         outcome: Some("gate_failed".to_string()),
+                        outcome_reason: Some(
+                            "the gate modified tracked files: dist/a.mjs".to_string()
+                        ),
                     },
                 ]
+            );
+            assert_eq!(
+                timeline[1].summary_line(),
+                "attempt 2: agent 2.0m · gate 1.0m → gate_failed (the gate modified tracked files: dist/a.mjs)"
             );
             assert_eq!(
                 timeline[0].summary_line(),
@@ -448,9 +480,11 @@ mod tests {
             assert!(absent.get("setup_ms").is_none());
             assert!(absent.get("admission_ms").is_none());
             assert!(absent.get("finalize_ms").is_none());
-            assert!(cook_attempt_timeline_in_store(&store, "no-such-cook")
-                .unwrap()
-                .is_empty());
+            assert!(
+                cook_attempt_timeline_in_store(&store, "no-such-cook", chrono::Utc::now())
+                    .unwrap()
+                    .is_empty()
+            );
         });
     }
 
@@ -466,7 +500,8 @@ mod tests {
                 store.controller_plan_path(&run_id).display().to_string(),
                 "2026-11-21T00:00:00Z".to_string(),
             );
-            let started = chrono::Utc::now() - chrono::Duration::minutes(25);
+            let now = chrono::Utc::now();
+            let started = now - chrono::Duration::minutes(25);
             record.metadata = json!({
                 "cook_id": cook,
                 "provider_executions": [
@@ -479,10 +514,9 @@ mod tests {
                 .record_cook_attempt(cook, 1, &run_id)
                 .expect("index attempt");
 
-            let timeline = cook_attempt_timeline_in_store(&store, cook).expect("timeline");
+            let timeline = cook_attempt_timeline_in_store(&store, cook, now).expect("timeline");
 
-            let agent_ms = timeline[0].agent_ms.expect("running provider time");
-            assert!((25 * 60_000..26 * 60_000).contains(&agent_ms), "{agent_ms}");
+            assert_eq!(timeline[0].agent_ms, Some(25 * 60_000));
             assert!(timeline[0].summary_line().contains("agent 25.0m"));
         });
     }
@@ -514,7 +548,8 @@ mod tests {
                 })
                 .expect("stop attempt");
 
-            let timeline = cook_attempt_timeline_in_store(&store, cook).expect("timeline");
+            let timeline =
+                cook_attempt_timeline_in_store(&store, cook, chrono::Utc::now()).expect("timeline");
 
             assert_eq!(timeline[0].agent_ms, Some(180_000));
         });
@@ -544,7 +579,8 @@ mod tests {
                 json!([]),
             );
 
-            let timeline = cook_attempt_timeline_in_store(&store, cook).expect("timeline");
+            let timeline =
+                cook_attempt_timeline_in_store(&store, cook, chrono::Utc::now()).expect("timeline");
 
             assert_eq!(timeline.len(), 1);
             let timing = &timeline[0];
@@ -589,7 +625,8 @@ mod tests {
                 json!([]),
             );
 
-            let timeline = cook_attempt_timeline_in_store(&store, cook).expect("timeline");
+            let timeline =
+                cook_attempt_timeline_in_store(&store, cook, chrono::Utc::now()).expect("timeline");
 
             let timing = &timeline[0];
             assert_eq!(timing.admission_ms, Some(MIN));

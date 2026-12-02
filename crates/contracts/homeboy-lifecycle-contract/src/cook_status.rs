@@ -64,6 +64,9 @@ pub enum CookStatus {
     Validated,
     IntentionalNoChange,
     SupersededByActiveCook,
+    /// The task was resolved outside this Cook (its tracker closed or merged,
+    /// or its candidate already landed on base), so no further attempt runs.
+    Superseded,
     NoCandidate,
     /// Gates failed on the verified base as well as the candidate.
     BaselineRed,
@@ -83,6 +86,7 @@ pub enum CookStatus {
     ProviderFailure,
     DurableFailure,
     PreExecutionFailure,
+    DependencyHydrationFailed,
     PreArtifactInterruption,
     Failed,
     /// A gate verdict, serialized as the verdict's own label.
@@ -110,6 +114,7 @@ impl CookStatus {
             Self::Validated => "validated",
             Self::IntentionalNoChange => "intentional_no_change",
             Self::SupersededByActiveCook => "superseded_by_active_cook",
+            Self::Superseded => "superseded",
             Self::NoCandidate => "no_candidate",
             Self::BaselineRed => "baseline_red",
             Self::FinalizationFailed => "finalization_failed",
@@ -128,6 +133,7 @@ impl CookStatus {
             Self::ProviderFailure => "provider_failure",
             Self::DurableFailure => "durable_failure",
             Self::PreExecutionFailure => "pre_execution_failure",
+            Self::DependencyHydrationFailed => "dependency_hydration_failed",
             Self::PreArtifactInterruption => "pre_artifact_interruption",
             Self::Failed => "failed",
             Self::Gate(verdict) => verdict.as_str(),
@@ -165,6 +171,7 @@ impl CookStatus {
                 | Self::GreenNoFinalize
                 | Self::IntentionalNoChange
                 | Self::SupersededByActiveCook
+                | Self::Superseded
         )
     }
 }

@@ -539,6 +539,9 @@ pub(super) const REDACTED_ENV_VALUE: &str = "[redacted]";
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum RunnerCommandOutput {
+    SourcePackage {
+        source_package: Box<homeboy::runner::runner_staging_operation::SourcePackageCheckVerdict>,
+    },
     List(Box<RunnerListOutput>),
     Registry(Box<RunnerOutput>),
     Show(Box<RunnerShowOutput>),

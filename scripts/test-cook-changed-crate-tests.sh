@@ -11,6 +11,10 @@ trap 'rm -rf "$scratch"' EXIT HUP INT TERM
 mkdir -p "$scratch/bin"
 cat > "$scratch/bin/cargo" <<'EOF'
 #!/bin/sh
+if [ "$*" = "nextest --version" ]; then
+    [ -z "${NO_NEXTEST:-}" ] || exit 101
+    exit 0
+fi
 echo "cargo $*" >> "$CARGO_LOG"
 EOF
 chmod +x "$scratch/bin/cargo"
@@ -56,8 +60,15 @@ echo "// edit" >> "$repo/crates/contracts/homeboy-lab-contract/src/lib.rs"
 mkdir -p "$repo/tests"
 echo "// new" > "$repo/tests/new_test.rs"
 run_gate "$base" 2>/dev/null || fail "crate change failed"
-[ "$(cat "$CARGO_LOG")" = "cargo test --locked -p homeboy-lab-contract -p homeboy-core -p homeboy --tests" ] ||
+[ "$(cat "$CARGO_LOG")" = "cargo nextest run --locked --no-fail-fast -p homeboy-lab-contract -p homeboy-core -p homeboy" ] ||
     fail "unexpected crate selection"
+
+# Without cargo-nextest the gate fails as infrastructure rather than falling
+# back to one shared `cargo test` process.
+if (NO_NEXTEST=1 && export NO_NEXTEST && run_gate "$base") 2>/dev/null; then
+    fail "missing cargo-nextest passed"
+fi
+[ ! -f "$CARGO_LOG" ] || fail "missing cargo-nextest ran tests"
 
 # A workspace manifest change compiles every test target before crate tests.
 echo "# edit" >> "$repo/Cargo.toml"

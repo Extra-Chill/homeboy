@@ -33,9 +33,9 @@ pub use crate::{
     BROKER_TOKEN_ENV, BROKER_TOKEN_HEADER,
 };
 pub use crate::{
-    diagnostic_status, disconnect, disconnect_local_recovery, download_remote_artifact,
-    evaluate_lab_runner_capabilities_for_runner, exec, exec_request, execute_lab_offload,
-    hydrate_prepared_workspace_source_snapshot, is_host_daemon_runner,
+    cancel_attached_execs_on_interrupt, diagnostic_status, disconnect, disconnect_local_recovery,
+    download_remote_artifact, evaluate_lab_runner_capabilities_for_runner, exec, exec_request,
+    execute_lab_offload, hydrate_prepared_workspace_source_snapshot, is_host_daemon_runner,
     is_remote_runner_artifact_path, is_reportable_artifact_evidence_path,
     is_retrievable_runner_artifact, lab_offload_changed_since_ref, lab_offload_metadata,
     lab_offload_metadata_with_workspace_mapping, lab_runner_readiness, list_workspaces,
@@ -183,10 +183,4 @@ pub use crate::daemon_api_get;
 
 /// Collect the same command and daemon contract evidence used by Lab admission.
 /// This is read-only and does not reconnect or rotate the runner.
-pub fn runner_capability_handshake(
-    runner: &Runner,
-    status: &RunnerStatusReport,
-    homeboy: &str,
-) -> homeboy_core::error::Result<homeboy_lab_contract::LabCapabilityHandshake> {
-    crate::lab::offload::metadata::direct_runner_capability_handshake(runner, status, homeboy)
-}
+pub use crate::lab::offload::metadata::direct_runner_capability_handshake as runner_capability_handshake;

@@ -67,10 +67,10 @@ install_wp_codebox() {
             return 1
         fi
         result="$(node - "${selection_module}" "${bin_path}" <<'NODE'
-const { preflightWpCodeboxCommand } = require(process.argv[2]);
+const { formatWpCodeboxPreflightFailure, preflightWpCodeboxCommand } = require(process.argv[2]);
 const result = preflightWpCodeboxCommand([process.argv[3]]);
 if (!result.ready) {
-  process.stdout.write(`WP Codebox ${result.reason}: required >=${result.required_version}, observed ${result.selected.version || 'unavailable'} at ${result.selected.path || 'no executable'}. Run ${result.remediation}.\n`);
+  process.stdout.write(`${formatWpCodeboxPreflightFailure(result)}\n`);
   process.exit(1);
 }
 NODE
@@ -118,6 +118,32 @@ NODE
 
     wp_codebox_authority_digest() {
         node -e 'const { createHash } = require("node:crypto"); process.stdout.write(createHash("sha256").update(process.argv[1]).digest("hex"));' "$1"
+    }
+
+    # The release artifact is hundreds of megabytes and GitHub's CDN can serve
+    # it slower than the setup timeout allows. Download into a partial file
+    # keyed by its authority so an interrupted transfer resumes rather than
+    # restarting, both within this setup and in the next one when the setup
+    # timeout ends this run first. A stall fails within a minute and resumes.
+    download_wp_codebox_release_artifact() {
+        local url="$1"
+        local destination="$2"
+        local partial
+        partial="${destination}.$(wp_codebox_authority_digest "${url}" | cut -c1-16).part"
+        find "$(dirname -- "${destination}")" -maxdepth 1 -name "$(basename -- "${destination}").*.part" ! -path "${partial}" -delete 2>/dev/null || true
+        local attempt=1
+        local status
+        while :; do
+            curl -fsSL --connect-timeout 20 --speed-limit 1024 --speed-time 60 -C - "${url}" -o "${partial}" && { mv -f "${partial}" "${destination}"; return 0; }
+            status=$?
+            if [ "${attempt}" -ge 5 ]; then
+                echo "WP Codebox artifact download failed after ${attempt} attempts (curl exit ${status}); the next setup resumes from ${partial}" >&2
+                return "${status}"
+            fi
+            echo "WP Codebox artifact download attempt ${attempt} failed (curl exit ${status}); resuming" >&2
+            attempt=$((attempt + 1))
+            sleep 2
+        done
     }
 
     # Whether WP Codebox publishes a prebuilt CLI tarball for this platform is a
@@ -518,7 +544,7 @@ NODE
         echo "Installing WP Codebox CLI from ${source_authority_label}..."
         mkdir -p "${install_root}" "${bin_dir}"
 
-        if command -v curl >/dev/null 2>&1 && curl -fsIL "${download_url}" >/dev/null 2>&1 && curl -fsSL "${download_url}" -o "${artifact_path}"; then
+        if command -v curl >/dev/null 2>&1 && curl -fsIL "${download_url}" >/dev/null 2>&1 && download_wp_codebox_release_artifact "${download_url}" "${artifact_path}"; then
             release_artifact_downloaded=1
             rm -rf "${extract_dir}"
             mkdir -p "${extract_dir}"
@@ -639,38 +665,55 @@ if [ -f "composer.json" ]; then
     fi
 fi
 
-# Install npm dependencies (Blueprint validation helpers, ESLint). npm ci is
-# lockfile-preserving by contract, but a version-skewed lockfile can still be
-# normalised in place. Snapshot the tracked lockfile before the install and
-# restore it if the install rewrote it, so setup never dirties a linked
-# extension source checkout. Only a modification this script itself just caused
-# is reverted — a deliberate pre-existing user edit is captured by the snapshot
-# and restored verbatim.
-if [ -f "package.json" ]; then
-    lockfile_snapshot=""
-    if [ -f "package-lock.json" ]; then
-        lockfile_snapshot="$(mktemp)"
-        cp "${EXTENSION_PATH}/package-lock.json" "${lockfile_snapshot}"
+# Install npm dependencies (Blueprint validation helpers, ESLint).
+install_npm_dependencies() {
+    local stamp="node_modules/.homeboy-npm-ci"
+    local fingerprint="" lockfile_snapshot installed=0
+
+    if [[ -f package-lock.json ]]; then
+        fingerprint="$(node -e '
+const hash = require("node:crypto").createHash("sha256").update(require("node:fs").readFileSync("package-lock.json")).digest("hex");
+process.stdout.write(hash + " " + process.versions.node.split(".")[0]);
+')" || fingerprint=""
+        if [[ -n "${fingerprint}" && -d node_modules && -f "${stamp}" && "$(<"${stamp}")" == "${fingerprint}" ]]; then
+            echo "npm dependencies already current (lock ${fingerprint:0:8})"
+            return 0
+        fi
     fi
 
+    # Invalidate any previous stamp before touching the tree, even when npm
+    # fails early or falls back to install without a lockfile.
+    rm -f "${stamp}"
     echo "Installing npm dependencies..."
-    if [ -f "package-lock.json" ]; then
-        npm ci --quiet --no-fund --no-audit 2>&1 || {
-            echo "Warning: npm ci failed — extension Node tooling may not be available"
-        }
-    else
+    if [[ ! -f package-lock.json ]]; then
         npm install --quiet --no-fund --no-audit 2>&1 || {
             echo "Warning: npm install failed — extension Node tooling may not be available"
         }
+        return 0
     fi
 
-    if [ -n "${lockfile_snapshot}" ]; then
-        if ! cmp -s "${lockfile_snapshot}" "${EXTENSION_PATH}/package-lock.json"; then
-            echo "Restoring package-lock.json rewritten by npm; setup must not dirty the extension source checkout" >&2
-            cp "${lockfile_snapshot}" "${EXTENSION_PATH}/package-lock.json"
-        fi
-        rm -f "${lockfile_snapshot}"
+    # Keep a linked checkout clean if npm rewrites the lockfile, preserving
+    # any user edits that were already present when setup started.
+    lockfile_snapshot="$(mktemp)"
+    cp package-lock.json "${lockfile_snapshot}"
+    if npm ci --quiet --no-fund --no-audit 2>&1; then
+        installed=1
+    else
+        echo "Warning: npm ci failed — extension Node tooling may not be available"
     fi
+    if ! cmp -s "${lockfile_snapshot}" package-lock.json; then
+        echo "Restoring package-lock.json rewritten by npm; setup must not dirty the extension source checkout" >&2
+        cp "${lockfile_snapshot}" package-lock.json
+    fi
+    rm -f "${lockfile_snapshot}"
+
+    if [[ "${installed}" == 1 && -n "${fingerprint}" && -d node_modules ]]; then
+        printf '%s\n' "${fingerprint}" > "${stamp}"
+    fi
+}
+
+if [[ -f package.json ]]; then
+    install_npm_dependencies
 fi
 
 # Verify the in-extension helpers before any test shard is planned.

@@ -77,58 +77,90 @@ pub fn recover_transport_proxy_in_store(
         return Ok(None);
     };
     let runner_job_id = transport_proxy_runner_job_id(&record);
-    let metadata = record.ensure_metadata_object();
-    metadata.insert(METADATA_KEY_RETRYABLE.to_string(), json!(true));
-    metadata.insert("transport_recovery".to_string(), json!("required"));
-    metadata.insert("runner_id".to_string(), json!(&runner_id));
-
     let Some(runner_job_id) = runner_job_id else {
         return resume_transport_proxy_on_runner_in_store(lifecycle_store, record, runner_id);
     };
 
-    metadata.insert("runner_job_id".to_string(), json!(&runner_job_id));
-
-    match super::runner_continuation::with_runner_continuation(|p| {
+    let snapshot = super::runner_continuation::with_runner_continuation(|p| {
         p.runner_job_log_snapshot(&runner_id, &runner_job_id)
-    }) {
-        Ok(snapshot) => {
-            reconcile_transport_proxy_snapshot_in_store(lifecycle_store, &mut record, &snapshot)?;
-            lifecycle_store.commit_record(&mut record)?;
-            Ok(Some(TransportProxyRecovery::Reconciled {
-                record,
-                next_action: format!(
-                    "homeboy runner job logs {runner_id} {runner_job_id} --follow"
-                ),
-            }))
-        }
-        Err(_) => {
-            record.annotate_runner_disconnected();
-            lifecycle_store.commit_record(&mut record)?;
-            Ok(Some(TransportProxyRecovery::ReconnectRequired {
-                record,
-                next_action: format!("homeboy runner connect {runner_id}"),
-            }))
-        }
+    });
+    if let Ok(snapshot) = &snapshot {
+        let metadata = record.ensure_metadata_object();
+        metadata.insert(METADATA_KEY_RETRYABLE.into(), json!(true));
+        metadata.insert("transport_recovery".into(), json!("required"));
+        metadata.insert("runner_id".into(), json!(runner_id));
+        metadata.insert("runner_job_id".into(), json!(runner_job_id));
+        reconcile_runner_job_snapshot_in_store(lifecycle_store, &mut record, snapshot)?;
     }
+    record = annotate_transport_recovery(
+        lifecycle_store,
+        &record,
+        &runner_id,
+        Some(&runner_job_id),
+        snapshot.is_err(),
+    )?;
+    Ok(Some(if snapshot.is_ok() {
+        TransportProxyRecovery::Reconciled {
+            record,
+            next_action: format!("homeboy runner job logs {runner_id} {runner_job_id} --follow"),
+        }
+    } else {
+        TransportProxyRecovery::ReconnectRequired {
+            record,
+            next_action: format!("homeboy runner connect {runner_id}"),
+        }
+    }))
+}
+
+fn annotate_transport_recovery(
+    store: &AgentTaskLifecycleStore,
+    observed: &AgentTaskRunRecord,
+    runner_id: &str,
+    job_id: Option<&str>,
+    disconnected: bool,
+) -> Result<AgentTaskRunRecord> {
+    let mut conflict = None;
+    let committed = store.mutate_record(&observed.run_id, |stored| {
+        if stored.lab_handoff() != observed.lab_handoff()
+            || (stored.state().is_terminal() && !observed.state().is_terminal())
+        {
+            conflict = Some(AgentTaskTransitionConflict {
+                run_id: stored.run_id.clone(),
+                expected_revision: observed.revision,
+                actual_revision: stored.revision,
+                actual_state: Some(stored.state()),
+                transition: "annotate",
+            });
+            return RecordMutation::Skip;
+        }
+        let metadata = stored.ensure_metadata_object();
+        if disconnected
+            || job_id.is_none()
+            || observed.metadata.get(METADATA_KEY_RETRYABLE) == Some(&json!(true))
+        {
+            metadata.insert(METADATA_KEY_RETRYABLE.into(), json!(true));
+        }
+        metadata.insert("transport_recovery".into(), json!("required"));
+        metadata.insert("runner_id".into(), json!(runner_id));
+        if let Some(job_id) = job_id {
+            metadata.insert("runner_job_id".into(), json!(job_id));
+        }
+        if disconnected {
+            stored.annotate_runner_disconnected();
+        }
+        RecordMutation::RenewWorkspace
+    })?;
+    committed.ok_or_else(|| {
+        AgentTaskTransitionError::Conflict(conflict.expect("refused recovery")).into()
+    })
 }
 
 /// Replays already-persisted terminal runner evidence into an incomplete
 /// controller projection. It is intentionally limited to an existing terminal
 /// job snapshot and cannot dispatch or resume provider work.
-///
-/// This is deliberately still ambient (#7505). Rooting it is a one-hop edit —
-/// every sibling it needs (`project_persisted_terminal_runner_events_in_store`,
-/// `reconcile_runner_job_snapshot_in_store`, and the store's own record and
-/// aggregate accessors) already exists — but it is *not* a self-contained one.
-/// These two calls are the last non-test callers of the ambient
-/// `project_persisted_terminal_runner_events` and `reconcile_runner_job_snapshot`
-/// wrappers in `lifecycle_runner_projection`. Both are `pub(crate)`, so
-/// rerouting them here leaves those wrappers reachable only from `#[cfg(test)]`
-/// code, which is a `dead_code` error under `-D warnings`. Closing this slice
-/// therefore has to gate or delete those two wrappers in the same commit, in
-/// the file that owns them.
 pub fn recover_terminal_transport_proxy_evidence(run_id: &str) -> Result<bool> {
-    let mut record = store::read_record(&sanitize_run_id(run_id))?;
+    let lifecycle_store = AgentTaskLifecycleStore::from_environment()?;
+    let mut record = lifecycle_store.read_record(&sanitize_run_id(run_id))?;
     if !record.state().is_terminal() || !CookRunState::accepted_lab_handoff(&record) {
         return Ok(false);
     }
@@ -138,7 +170,7 @@ pub fn recover_terminal_transport_proxy_evidence(run_id: &str) -> Result<bool> {
     ) else {
         return Ok(false);
     };
-    if super::lifecycle_runner_projection::project_persisted_terminal_runner_events(&mut record)? {
+    if project_persisted_terminal_runner_events_in_store(&lifecycle_store, &mut record)? {
         return Ok(true);
     }
     let snapshot = super::runner_continuation::with_runner_continuation(|p| {
@@ -152,9 +184,8 @@ pub fn recover_terminal_transport_proxy_evidence(run_id: &str) -> Result<bool> {
     ) {
         return Ok(false);
     }
-    reconcile_runner_job_snapshot(&mut record, &snapshot)?;
-    AgentTaskLifecycleStore::from_environment()?.commit_record(&mut record)?;
-    Ok(store::read_aggregate(&record.run_id).is_ok())
+    reconcile_runner_job_snapshot_in_store(&lifecycle_store, &mut record, &snapshot)?;
+    Ok(lifecycle_store.read_aggregate(&record.run_id).is_ok())
 }
 
 /// A failed controller observation is not a failed runner execution. Only an
@@ -213,7 +244,6 @@ pub fn recover_disconnected_runner_in_store(
                     "runner job `{job_id}` is terminal but has no authenticated agent-task result; retain the workspace and inspect runner job logs"
                 )));
             }
-            lifecycle_store.commit_record(&mut record)?;
             return Ok(true);
         }
         // Do not resurrect the controller failure while the daemon still owns
@@ -233,29 +263,17 @@ pub fn recover_disconnected_runner_in_store(
 /// identity. The persisted command and workspace belong to the runner, so this
 /// must execute through the runner rather than through the local scheduler.
 ///
-/// There is deliberately no ambient wrapper: the only caller,
-/// [`recover_transport_proxy_in_store`], is rooted and already holds the store
-/// whose record it is resuming. Every early-return branch below commits the
-/// annotated record, and the post-continuation re-read reloads whatever the
-/// runner persisted — all of which must be the caller's own home (#7505).
 fn resume_transport_proxy_on_runner_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     mut record: AgentTaskRunRecord,
     runner_id: String,
 ) -> Result<Option<TransportProxyRecovery>> {
-    let Some(remote_workspace) = record
+    let remote_workspace = record
         .metadata
         .get("remote_workspace")
         .and_then(Value::as_str)
-        .filter(|path| !path.trim().is_empty())
-    else {
-        lifecycle_store.commit_record(&mut record)?;
-        return Ok(Some(TransportProxyRecovery::ReconnectRequired {
-            record,
-            next_action: format!("homeboy runner connect {runner_id}"),
-        }));
-    };
-    let Some(remote_command) = record
+        .filter(|path| !path.trim().is_empty());
+    let remote_command = record
         .metadata
         .get("remote_command")
         .and_then(Value::as_array)
@@ -266,24 +284,20 @@ fn resume_transport_proxy_on_runner_in_store(
                 .map(str::to_string)
                 .collect::<Vec<_>>()
         })
-        .filter(|command| !command.is_empty())
-    else {
-        lifecycle_store.commit_record(&mut record)?;
+        .filter(|command| !command.is_empty());
+
+    let resume = remote_workspace.zip(remote_command).filter(|_| {
+        super::runner_continuation::with_runner_continuation(|p| {
+            p.runner_authority(&runner_id).is_configured()
+        })
+    });
+    let Some((remote_workspace, remote_command)) = resume else {
+        record = annotate_transport_recovery(lifecycle_store, &record, &runner_id, None, false)?;
         return Ok(Some(TransportProxyRecovery::ReconnectRequired {
             record,
             next_action: format!("homeboy runner connect {runner_id}"),
         }));
     };
-
-    if !super::runner_continuation::with_runner_continuation(|p| {
-        p.runner_authority(&runner_id).is_configured()
-    }) {
-        lifecycle_store.commit_record(&mut record)?;
-        return Ok(Some(TransportProxyRecovery::ReconnectRequired {
-            record,
-            next_action: format!("homeboy runner connect {runner_id}"),
-        }));
-    }
 
     let remote_workspace = remote_workspace.to_string();
     let run_id = record.run_id.clone();
@@ -302,23 +316,6 @@ fn resume_transport_proxy_on_runner_in_store(
         next_action: format!("homeboy agent-task status {}", record.run_id),
         record,
     }))
-}
-
-/// Reconcile a transport-proxy snapshot against an explicitly injected root.
-///
-/// This is a pure alias for the transport-proxy entry into the one reconcile
-/// owner, so the store is passed straight through: the binding write, the
-/// aggregate idempotence read, and the terminal commit all belong to
-/// `reconcile_runner_job_snapshot_in_store` and are already rooted there.
-pub(crate) fn reconcile_transport_proxy_snapshot_in_store(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    record: &mut AgentTaskRunRecord,
-    snapshot: &homeboy_core::api_jobs::RunnerJobLogSnapshot,
-) -> Result<()> {
-    // Binding and the queued -> running transition now live at the top of
-    // `reconcile_runner_job_snapshot_in_store` so every reconcile path shares
-    // one owner.
-    reconcile_runner_job_snapshot_in_store(lifecycle_store, record, snapshot)
 }
 
 /// A runner snapshot from the expected Lab is durable acceptance evidence when

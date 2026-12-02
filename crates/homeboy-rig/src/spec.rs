@@ -106,8 +106,7 @@ pub struct RigSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bench: Option<BenchSpec>,
 
-    /// Fuzz composition settings (`homeboy fuzz --rig <id>`). Optional — only
-    /// populated when the rig is meant to drive fuzz workloads.
+    /// Fuzz composition metadata for rig packages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fuzz: Option<FuzzSpec>,
 
@@ -119,7 +118,7 @@ pub struct RigSpec {
     /// Out-of-tree bench workloads keyed by extension id.
     ///
     /// These are private, rig-owned workloads that should run alongside the
-    /// component's in-tree bench discovery when `homeboy bench --rig <id>` is
+    /// component's in-tree bench discovery when `homeboy workload run --kind bench --rig <id>` is
     /// invoked. Values support the same `~`, `${env.NAME}`, and
     /// `${components.<id>.path}` expansion as other rig path fields, plus
     /// `${package.root}` for rigs installed from a package source.
@@ -129,8 +128,8 @@ pub struct RigSpec {
     /// Out-of-tree trace workloads keyed by extension id.
     ///
     /// These are private, rig-owned workloads that should run alongside the
-    /// component's in-tree trace discovery when `homeboy trace --rig <id>` is
-    /// invoked. Values support the same `~`, `${env.NAME}`, and
+    /// component's in-tree trace discovery when
+    /// `homeboy workload run --kind trace --rig <id>` is invoked. Values support the same `~`, `${env.NAME}`, and
     /// `${components.<id>.path}` expansion as other rig path fields, plus
     /// `${package.root}` for rigs installed from a package source.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -139,7 +138,7 @@ pub struct RigSpec {
     /// Out-of-tree fuzz workloads keyed by extension id.
     ///
     /// These are private, rig-owned workloads that should run alongside the
-    /// component's in-tree fuzz discovery when `homeboy fuzz --rig <id>` is
+    /// component's in-tree fuzz discovery when `homeboy workload run --kind fuzz --rig <id>` is
     /// invoked. Values support the same expansion rules as bench/trace
     /// workloads, including `${package.root}` for package-installed rigs.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -183,28 +182,18 @@ pub struct RigSpec {
 
     /// Named bench scenario suites keyed by profile name.
     ///
-    /// `homeboy bench --rig <id> --profile <name>` resolves the profile to
+    /// `homeboy workload run --kind bench --rig <id> --profile <name>` resolves the profile to
     /// these scenario ids, then uses the normal scenario filtering path.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub bench_profiles: HashMap<String, Vec<String>>,
 
-    /// Named bundles of string settings selected by `homeboy bench --preset`.
+    /// Named bundles of string settings selected by `homeboy workload run --kind bench --preset`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bench_setting_presets: BTreeMap<String, BTreeMap<String, String>>,
 
-    /// Named fuzz workload suites keyed by profile name.
-    ///
-    /// `homeboy fuzz --rig <id> --profile <name>` resolves the profile to
-    /// workload ids, then uses the normal fuzz workload selection path.
+    /// Named fuzz workload suites keyed by profile name for rig validation.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub fuzz_profiles: HashMap<String, Vec<String>>,
-
-    /// Optional desktop launcher wrapper for this rig.
-    ///
-    /// Generates a desktop launcher that runs `homeboy rig check` and
-    /// `homeboy rig up` before opening the target app.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub app_launcher: Option<AppLauncherSpec>,
 }
 
 /// Rig-level resource lifecycle defaults.
@@ -540,63 +529,7 @@ impl FilesystemAssertionKind {
     }
 }
 
-/// Desktop launcher settings for a rig.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AppLauncherSpec {
-    /// Launcher platform. Supports `macos` and `linux`.
-    pub platform: AppLauncherPlatform,
-
-    /// Display name for the generated launcher.
-    pub wrapper_display_name: String,
-
-    /// Bundle identifier written to Info.plist on macOS.
-    pub wrapper_bundle_id: String,
-
-    /// Target app or executable to launch after rig prep succeeds.
-    /// Supports `~`, `${env.NAME}`, and `${components.<id>.path}` expansion.
-    pub target_app: String,
-
-    /// Directory that receives the generated wrapper. Defaults to
-    /// `/Applications` on macOS and `$HOME/.local/share/applications` on Linux;
-    /// tests and non-global installs can point this at a writable directory.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub install_dir: Option<String>,
-
-    /// Preflight commands to run before `rig up`. Defaults to `rig:check`.
-    #[serde(
-        default = "default_app_preflight",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub preflight: Vec<AppLauncherPreflight>,
-
-    /// Failure behaviour for preflight. macOS implements the dialog + terminal
-    /// script path; Linux exits the generated `.desktop` command with the
-    /// failing preflight status.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub on_preflight_fail: Option<String>,
-}
-
-/// Platform strategy for a generated desktop launcher.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum AppLauncherPlatform {
-    Macos,
-    Linux,
-}
-
-/// Preflight command run by a generated launcher before `rig up`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum AppLauncherPreflight {
-    #[serde(rename = "rig:check")]
-    RigCheck,
-}
-
-fn default_app_preflight() -> Vec<AppLauncherPreflight> {
-    vec![AppLauncherPreflight::RigCheck]
-}
-
-/// Bench composition for a rig. Pins which component(s) `homeboy bench
+/// Bench composition for a rig. Pins which component(s) `homeboy workload run --kind bench
 /// --rig <id>` benchmarks when no explicit component is passed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BenchSpec {
@@ -607,13 +540,13 @@ pub struct BenchSpec {
     pub default_component: Option<String>,
 
     /// Component IDs to benchmark as one rig-pinned matrix when
-    /// `homeboy bench --rig <id>` is invoked without a positional
+    /// `homeboy workload run --kind bench --rig <id>` is invoked without a positional
     /// component. Each component runs independently; the command-level
     /// output merges scenarios with a `:c<component>` suffix.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub components: Vec<String>,
 
-    /// When set, `homeboy bench --rig <this-rig>` is automatically
+    /// When set, `homeboy workload run --kind bench --rig <this-rig>` is automatically
     /// upgraded into a two-rig comparison `--rig <baseline>,<this-rig>`,
     /// with `<baseline>` resolved from this field. Closes the most
     /// common bench shape — main vs branch — into a single-flag
@@ -630,12 +563,6 @@ pub struct BenchSpec {
     /// pass `--ignore-default-baseline`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_baseline_rig: Option<String>,
-
-    /// Warmup iterations to forward to bench runners for this rig. CLI
-    /// `homeboy bench --warmup <N>` overrides this value; omitted keeps
-    /// the runner's own default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub warmup_iterations: Option<u64>,
 
     /// Setting keys accepted by rig-owned bench orchestration, such as
     /// `bench_prepare` pipelines or out-of-tree workloads. These keys are
@@ -662,7 +589,7 @@ pub struct BenchSpec {
     /// Optional matrix axes for cross-rig bench comparison reporting.
     ///
     /// Example: `{ "runtime": "sdk", "substrate": "bfb" }`. When
-    /// multiple rigs declare compatible axes, `homeboy bench --rig a,b,c,d`
+    /// multiple rigs declare compatible axes, `homeboy workload run --kind bench --rig a,b,c,d`
     /// can emit supplemental pairwise diffs grouped by the non-varying axes.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub axes: BTreeMap<String, String>,
@@ -679,12 +606,10 @@ pub struct BenchSpec {
     pub result_gates: BTreeMap<String, BenchMetricGateCondition>,
 }
 
-/// Fuzz composition for a rig. Pins which component `homeboy fuzz --rig <id>`
-/// targets when no explicit component is passed.
+/// Fuzz composition metadata for a rig.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FuzzSpec {
-    /// Component ID to fuzz when `homeboy fuzz --rig <id>` is invoked without a
-    /// positional component.
+    /// Default fuzz component ID declared by the rig.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_component: Option<String>,
 
@@ -1127,7 +1052,7 @@ pub struct ComponentSpec {
     /// Optional extension config for rig-owned bench dispatch.
     ///
     /// This is intentionally narrower than the global component registry: rigs
-    /// may provide the extension settings needed by `homeboy bench --rig`, but
+    /// may provide the extension settings needed by `homeboy workload run --kind bench --rig`, but
     /// release/deploy/component-management semantics still belong to registered
     /// components or repo-owned `homeboy.json` files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1375,7 +1300,3 @@ mod spec_test;
 #[cfg(test)]
 #[path = "../../../tests/core/rig/public_preview_spec_test.rs"]
 mod public_preview_spec_test;
-
-#[cfg(test)]
-#[path = "../../../tests/core/rig/bench_default_baseline_spec_test.rs"]
-mod bench_default_baseline_spec_test;

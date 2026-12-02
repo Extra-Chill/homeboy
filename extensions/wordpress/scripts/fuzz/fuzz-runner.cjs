@@ -148,25 +148,22 @@ function discoverWpCodeboxCoreModule(env) {
 
 function wpCodeboxRuntimeCommand(env) {
 	const {
+		formatWpCodeboxPreflightFailure,
 		preflightWpCodeboxCommand,
 		preflightWpCodeboxRuntime,
 		wpCodeboxCommand,
 	} = require('../../lib/wp-codebox-runtime-selection.js');
 	const runtimePreflight = preflightWpCodeboxRuntime({ env });
 	if (!runtimePreflight.ready) {
-		throw wpCodeboxPreflightError(runtimePreflight);
+		throw new Error(formatWpCodeboxPreflightFailure(runtimePreflight));
 	}
 	const invocation = wpCodeboxCommand(runtimePreflight.selected.path);
 	const command = [invocation.command, ...invocation.args];
 	const preflight = preflightWpCodeboxCommand(command, { env });
 	if (!preflight.ready) {
-		throw wpCodeboxPreflightError(preflight);
+		throw new Error(formatWpCodeboxPreflightFailure(preflight));
 	}
 	return command;
-}
-
-function wpCodeboxPreflightError(preflight) {
-	return new Error(`WP Codebox ${preflight.reason}: required >=${preflight.required_version}, observed ${preflight.selected.version || 'unavailable'} at ${preflight.selected.path || 'no executable'}. Run ${preflight.remediation}.`);
 }
 
 function installedExtensionSettingDefaults(env) {

@@ -513,7 +513,7 @@ mod tests {
         let ps = concat!(
             "100 1 S unknown 0 20:16 1000 Wed Nov 5 12:00:00 2026 tool /usr/local/bin/homeboy agent-task cook --placement local --wait\n",
             "200 100 S unknown 0 20:14 1000 Wed Nov 5 12:00:00 2026 tool /usr/local/bin/homeboy agent-task cook --placement local --wait\n",
-            "300 200 S unknown 0 00:13 1000 Wed Nov 5 12:00:00 2026 tool homeboy contract constants all\n",
+            "300 200 S unknown 0 00:13 1000 Wed Nov 5 12:00:00 2026 tool homeboy extension contract constants all\n",
         );
         let rows = parse_snapshot(ps);
 
@@ -550,7 +550,9 @@ mod tests {
         // provider itself as Homeboy and report nothing at all.
         assert!(is_homeboy_process("homeboy agent-task cook --wait"));
         assert!(is_homeboy_process("/usr/local/bin/homeboy review lint"));
-        assert!(is_homeboy_process("sh -c homeboy contract constants all"));
+        assert!(is_homeboy_process(
+            "sh -c homeboy extension contract constants all"
+        ));
         assert!(is_homeboy_process("timeout 600 homeboy agent-task status"));
         assert!(is_homeboy_process("homeboy-lab-runner exec"));
         assert!(!is_homeboy_process(

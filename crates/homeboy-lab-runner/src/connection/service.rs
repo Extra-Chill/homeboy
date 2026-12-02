@@ -463,6 +463,20 @@ pub fn install(runner_id: &str) -> Result<RunnerServiceReport> {
     Ok(report_for(runner_id, homeboy, Some(&daemon)))
 }
 
+/// Active jobs held by the runner host's service daemon, read from that
+/// daemon's own status over SSH. A unit with no running daemon holds none.
+pub(crate) fn service_daemon_active_jobs(runner_id: &str) -> std::result::Result<usize, String> {
+    let target = service_target(runner_id).map_err(|error| error.message)?;
+    let homeboy = remote_runner_homeboy_path(&target.runner, "runner service status")
+        .map_err(|error| error.message)?;
+    let status = remote_daemon_status(&target.client, homeboy, runner_id)?;
+    Ok(if status.daemon.is_some() {
+        status.active_jobs
+    } else {
+        0
+    })
+}
+
 /// Report the runner service and the daemon lease it currently holds.
 pub fn service_status(runner_id: &str) -> Result<RunnerServiceReport> {
     let target = service_target(runner_id)?;
@@ -486,12 +500,17 @@ pub fn service_status(runner_id: &str) -> Result<RunnerServiceReport> {
 pub(crate) fn repoint_and_restart(runner_id: &str, binary: &str) -> Result<()> {
     let target = service_target(runner_id)?;
     let startup_token = uuid::Uuid::new_v4().to_string();
+    let initiator = ReplacementInitiator::current(binary);
     run_remote(
         &target.client,
-        &delegated_repoint_script(
-            binary,
-            &startup_token,
-            &daemon_policy_env(&target.runner.env),
+        &format!(
+            "{}\n{}",
+            replacement_initiator_script(&initiator),
+            delegated_repoint_script(
+                binary,
+                &startup_token,
+                &daemon_policy_env(&target.runner.env),
+            )
         ),
         "restarting the runner service",
     )
@@ -500,6 +519,51 @@ pub(crate) fn repoint_and_restart(runner_id: &str, binary: &str) -> Result<()> {
         error
     })?;
     Ok(())
+}
+
+/// File in the service daemon's state directory naming who last replaced it.
+pub(crate) const REPLACEMENT_INITIATOR_FILE: &str = "replacement-initiator.json";
+
+/// Who asked to replace the runner service daemon, recorded on the runner
+/// before the restart so "who upgraded" is answerable from runner evidence
+/// alone, beside the stopped daemon's termination evidence (#20228).
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq, Eq)]
+pub(crate) struct ReplacementInitiator {
+    pub schema: String,
+    /// Identifies this one replacement across controller and runner records.
+    pub operation_id: String,
+    pub controller_host: String,
+    pub controller_id: String,
+    pub controller_version: String,
+    pub binary: String,
+    pub requested_at: String,
+}
+
+impl ReplacementInitiator {
+    fn current(binary: &str) -> Self {
+        Self {
+            schema: "homeboy/runner-replacement-initiator/v1".to_string(),
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            controller_host: super::session_store::hostname_fallback(),
+            controller_id: controller_id(),
+            controller_version: homeboy_product_identity::build_identity().display,
+            binary: binary.to_string(),
+            requested_at: chrono::Utc::now().to_rfc3339(),
+        }
+    }
+}
+
+/// Write `initiator` into the service daemon's state directory. Best effort:
+/// a record that cannot be written never blocks the replacement.
+fn replacement_initiator_script(initiator: &ReplacementInitiator) -> String {
+    let record = serde_json::to_string(initiator).unwrap_or_default();
+    format!(
+        r#"state_dir="$HOME/{state_dir}"
+mkdir -p "$state_dir" 2>/dev/null && printf '%s\n' {record} > "$state_dir/{file}.tmp" 2>/dev/null && mv -f "$state_dir/{file}.tmp" "$state_dir/{file}" 2>/dev/null || true"#,
+        state_dir = super::daemon_state_dir(),
+        record = posix_quote_arg(&record),
+        file = REPLACEMENT_INITIATOR_FILE,
+    )
 }
 
 /// Append the runner unit's own account of why it is not running: its systemd
@@ -1158,6 +1222,30 @@ mod tests {
                 assert!(read("systemctl.log").contains("start homeboy-runner.service"));
             }
         }
+    }
+
+    /// #20228: a replacement records its initiator on the runner first.
+    #[test]
+    fn replacement_records_its_initiator_in_the_daemon_state_dir() {
+        let home = tempfile::tempdir().unwrap();
+        let initiator = ReplacementInitiator::current("/opt/homeboy's slot/homeboy");
+        let output = std::process::Command::new("sh")
+            .args(["-c", &replacement_initiator_script(&initiator)])
+            .env("HOME", home.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let recorded: ReplacementInitiator = serde_json::from_str(
+            &std::fs::read_to_string(
+                home.path()
+                    .join(super::super::daemon_state_dir())
+                    .join(REPLACEMENT_INITIATOR_FILE),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(recorded, initiator);
+        assert!(!recorded.controller_host.is_empty() && !recorded.controller_version.is_empty());
     }
 
     /// A connect follows another controller's in-place restart of the host

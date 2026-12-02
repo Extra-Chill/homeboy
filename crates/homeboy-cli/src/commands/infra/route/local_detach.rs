@@ -130,6 +130,50 @@ fn mark_step_child_bound(job_id: &str) {
     std::env::set_var(LOCAL_COOK_SUPERVISOR_JOB_ID_ENV, job_id);
 }
 
+pub(super) fn is_cook_step_child(cli: &Cli) -> bool {
+    matches!(&cli.command, Commands::AgentTask(crate::commands::agent_task::AgentTaskArgs {
+        command: crate::commands::agent_task::AgentTaskCommand::Cook(cook),
+    }) if cook.cook_id.is_some())
+        && unbound_step_job_id().is_some()
+}
+
+pub(super) fn bound_supervisor_job_id() -> Option<String> {
+    STEP_CHILD_BOUND
+        .load(Ordering::SeqCst)
+        .then(|| std::env::var(LOCAL_COOK_SUPERVISOR_JOB_ID_ENV).ok())
+        .flatten()
+}
+
+pub(crate) fn emit_cook_receipt(
+    cook_id: &str,
+    output_file: Option<&str>,
+) -> homeboy::core::Result<()> {
+    let receipt = format!("{}\n", json!({"task_id": cook_id}));
+    if let Some(path) = output_file {
+        write_output_file(path, &receipt)?;
+    }
+    let mut stdout = std::io::stdout().lock();
+    stdout
+        .write_all(receipt.as_bytes())
+        .and_then(|()| stdout.flush())
+        .map_err(|error| {
+            Error::internal_io(error.to_string(), Some("write Cook receipt".to_string()))
+        })
+}
+
+pub(crate) fn detach_cook_before_admission(
+    cli: &Cli,
+    argv: &[String],
+    output_file: Option<&str>,
+) -> homeboy::core::Result<()> {
+    match intercept_local_detached_cook(cli, argv, output_file, false, None, None)? {
+        Some(0) => Ok(()),
+        _ => Err(Error::internal_unexpected(
+            "Cook did not transfer to its controller step",
+        )),
+    }
+}
+
 fn own_process_identity(
 ) -> homeboy::core::Result<(u32, homeboy::core::process::ProcessStartIdentity)> {
     let pid = std::process::id();
@@ -336,10 +380,11 @@ fn intercept_local_detached_cook_once(
         };
     }
 
-    let requested_cook_id = cook.dispatch.run_id.clone();
-    let cook_id = requested_cook_id
+    let cook_id = cook
+        .dispatch
+        .run_id
         .clone()
-        .unwrap_or_else(|| format!("cook-detached-{}", uuid::Uuid::new_v4()));
+        .unwrap_or_else(super::new_cook_id);
     // Establish the user-requested handle before any filesystem setup, prompt
     // read, daemon connection, or output path can delay this launcher.
     let mut admission = DetachedCookAdmission::establish(&cook_id)?;
@@ -405,7 +450,7 @@ fn intercept_local_detached_cook_once(
     let job_id = submission.job.id.to_string();
     // Transfer custody before start: a slow step must not lose its admission
     // when the launcher exits before the child can project its own identity.
-    agent_task_lifecycle::record_claimed_detached_cook_step_admission_in_store(
+    let admitted = agent_task_lifecycle::record_claimed_detached_cook_step_admission_in_store(
         &admission.store,
         &cook_id,
         &admission.launcher_id,
@@ -413,6 +458,14 @@ fn intercept_local_detached_cook_once(
     )?;
     // A draining daemon persists the step in `pending_resource_admission`; the
     // replacement daemon starts it, and its child binds this handoff (#17707).
+    if cook.detach {
+        if submission.pending_admission.is_none() {
+            admission.record(controller_client.start(&job_id))?;
+        }
+        admission.release();
+        emit_cook_receipt(&admitted.run_id, output_file)?;
+        return Ok(Some(0));
+    }
     if let Some(reason) = submission.pending_admission {
         admission.release();
         let envelope = json!({
@@ -700,7 +753,7 @@ fn detached_cook_child_args(
     let owned_args = crate::command_capability::homeboy_owned_args(normalized_args);
     let mut values = owned_args.iter().skip(1);
     while let Some(arg) = values.next() {
-        if arg == "--wait" {
+        if matches!(arg.as_str(), "--wait" | "--detach") {
             continue;
         }
         if arg == "--run-id" {
@@ -1267,7 +1320,7 @@ mod tests {
             assert!(is_unsupervised_local_cook(&cli), "{placement}");
         }
 
-        let status = Cli::try_parse_from(["homeboy", "--placement", "local", "status"])
+        let status = Cli::try_parse_from(["homeboy", "--placement", "local", "project", "status"])
             .expect("parse status invocation");
         assert!(!is_unsupervised_local_cook(&status));
     }

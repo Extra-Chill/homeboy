@@ -44,11 +44,12 @@ pub use types::{
     WorktreeInventoryCrossTab, WorktreeInventoryLocalEvidence, WorktreeInventoryOptions,
     WorktreeInventoryOutput, WorktreeInventoryRecord, WorktreeLeaseActivity,
     WorktreeListDiagnostic, WorktreeListOptions, WorktreeListOutput, WorktreeLivenessAuthority,
-    WorktreeOwnershipProbe, WorktreeQueueCreateFailure, WorktreeQueueCreateOptions,
-    WorktreeQueueCreateOutput, WorktreeQueueCreateRequest, WorktreeQueueCreateRow,
-    WorktreeQueueCreateStatus, WorktreeQueueLockHolder, WorktreeReclaimCandidate,
-    WorktreeReclaimCounts, WorktreeReclaimOptions, WorktreeReclaimOutput, WorktreeReclaimRemoved,
-    WorktreeReclaimSkipped, WorktreeReconciliationAction, WorktreeReconciliationAuthority,
+    WorktreeOrphanAction, WorktreeOrphanDisposition, WorktreeOwnershipProbe,
+    WorktreeQueueCreateFailure, WorktreeQueueCreateOptions, WorktreeQueueCreateOutput,
+    WorktreeQueueCreateRequest, WorktreeQueueCreateRow, WorktreeQueueCreateStatus,
+    WorktreeQueueLockHolder, WorktreeReclaimCandidate, WorktreeReclaimCounts,
+    WorktreeReclaimOptions, WorktreeReclaimOutput, WorktreeReclaimRemoved, WorktreeReclaimSkipped,
+    WorktreeReclaimedClaimant, WorktreeReconciliationAction, WorktreeReconciliationAuthority,
     WorktreeReconciliationResult, WorktreeRemoveOptions, WorktreeRemoveOutput,
     WorktreeSafetyReport, WorktreeStaleLeaseRelease, WorktreeStatusOutput,
     TERMINAL_WORKSPACE_AUTHORITY_CAPABILITY, TERMINAL_WORKSPACE_AUTHORITY_SCHEMA,
@@ -60,9 +61,7 @@ pub use unrecorded::{remove_linked_checkout, UNRECORDED_WORKTREE_LIVENESS};
 /// pass is not the branch it typed. Callers that report a missing destination use
 /// this to name the handle they actually looked for instead of leaving the reader
 /// to guess the slug rule.
-pub fn handle_for_branch(repo: &str, branch: &str) -> String {
-    queue_ops::worktree_handle(repo, branch)
-}
+pub use queue_ops::worktree_handle as handle_for_branch;
 
 pub fn create(options: WorktreeCreateOptions) -> Result<WorktreeCreateOutput> {
     create_with_store(options, &metadata_dir()?)
@@ -109,9 +108,7 @@ pub fn run_ids_owning_active_worktrees_in_root(
 
 /// Verify that a path is Git's registered linked-worktree root, rather than a
 /// primary checkout or a directory containing an untrusted `.git` file.
-pub fn verify_linked_worktree_root(path: &Path) -> Result<PathBuf> {
-    store_ops::verify_linked_worktree_root(path)
-}
+pub use store_ops::verify_linked_worktree_root;
 
 /// Whether `root` is an active native task worktree recorded for this source.
 /// Read the atomically published records without taking the registry lock:
@@ -933,6 +930,12 @@ pub fn remove(options: WorktreeRemoveOptions) -> Result<WorktreeRemoveOutput> {
     remove_with_store(options, &metadata_dir()?)
 }
 
+/// Release a successfully finalized checkout without deleting its branch.
+/// The exact finalized record must still be current when removal takes the lock.
+pub fn remove_finalized(finalized: &TaskWorktreeRecord, reason: &str, reaper: &str) -> Result<()> {
+    store_ops::remove_finalized(finalized, reason, reaper, &metadata_dir()?)
+}
+
 pub fn cleanup(options: WorktreeCleanupOptions) -> Result<WorktreeCleanupOutput> {
     cleanup_page(WorktreeCleanupPageOptions {
         cleanup: options,
@@ -967,26 +970,7 @@ pub fn reclaim(options: WorktreeReclaimOptions) -> Result<WorktreeReclaimOutput>
 pub fn read_task_worktree_reaping_audit() -> Result<Vec<TaskWorktreeReapingAudit>> {
     read_task_worktree_reaping_audit_in_root(&paths::homeboy_data()?)
 }
-
-pub fn publish_task_worktree_reaping_audit_in_root(
-    data_root: &Path,
-    record: &TaskWorktreeRecord,
-    at_ms: u64,
-    reason: Option<&str>,
-    reaper: Option<&str>,
-    force: bool,
-    branch_deleted: bool,
-) -> Result<TaskWorktreeReapingAudit> {
-    reaping::append_reaping_audit_in_root(
-        data_root,
-        record,
-        at_ms,
-        reason,
-        reaper,
-        force,
-        branch_deleted,
-    )
-}
+pub use reaping::append_reaping_audit_in_root as publish_task_worktree_reaping_audit_in_root;
 
 /// Register an active task-worktree record against the current test home.
 ///
@@ -1065,8 +1049,10 @@ pub(crate) fn read_record_for_test(id: &str) -> TaskWorktreeRecord {
     read_record(&metadata_dir().expect("task worktree store"), id).expect("read record")
 }
 
-#[cfg(test)]
-pub(crate) fn record_removed_for_test(id: &str, worktree_path: &Path) {
+/// Register a retired (removed) task-worktree record against the current test home.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn record_removed_for_test(id: &str, worktree_path: &Path) {
     record_for_test(id, worktree_path, TaskWorktreeState::Removed, None);
 }
 

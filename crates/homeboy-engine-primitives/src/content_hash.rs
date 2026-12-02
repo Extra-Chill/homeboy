@@ -13,26 +13,19 @@
 //!   release artifact does not read it into memory.
 //!
 //! Structured and truncated identity schemes retain their framing at the call
-//! site and use [`sha256_hasher`] for incremental hashing. Collapsing those
+//! site and use [`Sha256`] for incremental hashing. Collapsing those
 //! schemes into the raw-byte helpers would silently change what they identify.
 
 use std::io::Read;
 use std::path::Path;
 
-use sha2::{Digest, Sha256};
+use sha2::Digest;
+pub use sha2::Sha256;
 
 use homeboy_error::{Error, Result};
 
 /// Chunk size used when streaming a file into the hasher.
 const FILE_CHUNK_BYTES: usize = 64 * 1024;
-
-/// Start an incremental SHA-256 digest for structured or streamed input.
-///
-/// Callers retain their existing framing and streaming budgets; construction
-/// lives here alongside the canonical blob and file helpers.
-pub fn sha256_hasher() -> Sha256 {
-    Sha256::new()
-}
 
 /// SHA-256 of `bytes`, rendered as lowercase hex.
 pub fn sha256_hex(bytes: &[u8]) -> String {

@@ -25,6 +25,8 @@ pub enum ClaimState {
 pub struct OperationClaim {
     pub operation_key: String,
     pub state: ClaimState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lease_owner: Option<String>,
     pub lease_deadline: Option<String>,
     pub result: Option<Value>,
 }
@@ -342,6 +344,7 @@ pub fn operation_claim_in_store(
             OperationClaim {
                 operation_key: operation.into(),
                 state,
+                lease_owner: status.lease_owner,
                 lease_deadline: status.lease_expires_at,
                 result: status.terminal.map(|t| t.acknowledgement.result.data),
             }

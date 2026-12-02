@@ -186,6 +186,15 @@ pub fn fence_cook_mission_in_store(
     cook_id: &str,
     reason: Option<&str>,
 ) -> Result<bool> {
+    fence_cook_mission_as_in_store(lifecycle_store, cook_id, "controller", reason)
+}
+
+pub(crate) fn fence_cook_mission_as_in_store(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    cook_id: &str,
+    actor: &str,
+    reason: Option<&str>,
+) -> Result<bool> {
     let cook_id = sanitize_run_id(cook_id);
     let fenced = lifecycle_store.with_store_lock(|| {
         let mut fenced = false;
@@ -195,6 +204,7 @@ pub fn fence_cook_mission_in_store(
             }
             index.cancellation_fence = Some(json!({
                 "state": "cancelled",
+                "actor": actor,
                 "cancelled_at": now_timestamp(),
                 "reason": reason.unwrap_or("cancel requested"),
             }));
@@ -203,15 +213,13 @@ pub fn fence_cook_mission_in_store(
         })?;
         Ok(fenced)
     })?;
-    retire_cook_continuation_claims_in_store(lifecycle_store, &cook_id)?;
+    cancel_cook_continuations_in_store(lifecycle_store, &cook_id)?;
     Ok(fenced)
 }
 
-/// Retire the continuation claims on a fenced Cook's attempts. A claimed
-/// continuation keeps the Cook in flight while its owner lives; retiring the
-/// claim releases the Cook, and the owner's next settlement finds the claim
-/// gone and exits instead of delivering a cancelled Cook (#19738).
-fn retire_cook_continuation_claims_in_store(
+/// Request cancellation without releasing a live owner's claim. It still
+/// owns cleanup of its gate and must settle before recovery can replace it.
+fn cancel_cook_continuations_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     cook_id: &str,
 ) -> Result<()> {
@@ -222,20 +230,40 @@ fn retire_cook_continuation_claims_in_store(
         if lifecycle_store.read_record(&attempt.run_id).is_err() {
             continue;
         }
-        lifecycle_store.advance_cook_continuation(&attempt.run_id, |_, continuation| {
-            let Some(work) = continuation.work.as_mut() else {
-                return false;
-            };
-            if !matches!(work.stage, CookContinuationStage::Claimed { .. }) {
-                return false;
-            }
-            work.stage = CookContinuationStage::Failed {
-                diagnostic: "Cook mission cancelled".to_string(),
-            };
-            true
-        })?;
+        request_cook_continuation_cancel(lifecycle_store, &attempt.run_id)?;
     }
     Ok(())
+}
+
+/// Cancel the continuation, not the attempt's retained candidate.
+pub(crate) fn request_cook_continuation_cancel(
+    store: &AgentTaskLifecycleStore,
+    run_id: &str,
+) -> Result<bool> {
+    let mut accepted = false;
+    store.advance_cook_continuation(run_id, |_, continuation, _| {
+        let Some(work) = continuation.work.as_mut() else {
+            return false;
+        };
+        let live = work.live_claim();
+        match &mut work.stage {
+            CookContinuationStage::Claimed {
+                cancel_requested, ..
+            } if live => {
+                accepted = true;
+                !std::mem::replace(cancel_requested, true)
+            }
+            CookContinuationStage::Claimed { .. } | CookContinuationStage::Pending { .. } => {
+                accepted = true;
+                work.stage = CookContinuationStage::Failed {
+                    diagnostic: "Cook continuation cancelled by operator".into(),
+                };
+                true
+            }
+            _ => false,
+        }
+    })?;
+    Ok(accepted)
 }
 
 /// The candidates a fenced Cook mission keeps reachable, each with the command
@@ -260,6 +288,8 @@ pub fn preserved_cook_candidates_in_store(
         .map(
             |record| homeboy_control_plane_contract::ControlPlanePreservedCandidate {
                 recover_command: format!("homeboy agent-task recover {} --regate", record.run_id),
+                retire_command: (record.state() == RunExecutionState::CandidateRecoverable)
+                    .then(|| format!("homeboy agent-task cancel {}", record.run_id)),
                 state: serde_json::to_value(record.state())
                     .ok()
                     .and_then(|value| value.as_str().map(str::to_owned))
@@ -290,7 +320,7 @@ pub fn cook_cancellation_fence(
 /// the candidate's own attempt retires it; a mission cancel never does.
 fn retire_candidate_in_store(store: &AgentTaskLifecycleStore, run_id: &str) -> Result<bool> {
     Ok(store
-        .mutate_record_locked_without_terminal_projection(run_id, |record| {
+        .mutate_record(run_id, |record| {
             if record.state() != RunExecutionState::CandidateRecoverable {
                 return false;
             }
@@ -318,6 +348,12 @@ pub fn cancel_run_in_store(
     // Fence it before resolving the current alias so a retry cannot become the
     // new mission outcome between cancellation passes.
     fence_cook_mission_in_store(lifecycle_store, &requested_run_id, reason)?;
+    let current = resolve_run_id_in_store(lifecycle_store, &requested_run_id)?;
+    if lifecycle_store.read_record(&current).is_ok()
+        && request_cook_continuation_cancel(lifecycle_store, &current)?
+    {
+        return lifecycle_store.read_record(&current);
+    }
     // A Cook alias need not have a literal run record.
     let retired = if lifecycle_store.read_cook_index(&requested_run_id).is_ok() {
         false
@@ -440,7 +476,7 @@ pub(crate) fn cancel_exact_run_in_store(
 pub(super) fn ensure_rooted_exact_cancellation_supported(
     record: &AgentTaskRunRecord,
 ) -> Result<()> {
-    if record.state().is_terminal() && !record.owner_process_is_running() {
+    if record.state().is_terminal() && !CookRunState::of(record).live_owner {
         return Err(Error::validation_invalid_argument(
             "run_id",
             format!(
@@ -596,7 +632,7 @@ fn cancel_resolved_run_in_store(
                 None,
             ));
         }
-        match super::run_owner::process_observation(&child.observed_owner()) {
+        match child.observation() {
             homeboy_core::process::ProcessIdentityState::Live => {
                 let termination = homeboy_core::process::terminate_process_tree(
                     pid,
@@ -975,7 +1011,7 @@ fn cancel_resolved_run_in_store(
                     metadata.insert(
                         "live_cancellation".to_string(),
                         json!({
-                            "owner_pid": termination.owner_pid,
+                            (crate::agent_task_lifecycle::run_owner::OWNER_PID_DETAIL): termination.owner_pid,
                             "descendant_pids": termination.descendant_pids,
                             "signalled_pids": termination.signalled_pids,
                             "signal": termination.signal,
@@ -1002,7 +1038,7 @@ fn cancel_resolved_run_in_store(
                         "live_cancellation_unsupported".to_string(),
                         json!({
                             "reason": unsupported.reason,
-                            "owner_pid": unsupported.owner_pid,
+                            (crate::agent_task_lifecycle::run_owner::OWNER_PID_DETAIL): unsupported.owner_pid,
                             "runner_id": unsupported.runner_id,
                             "runner_job_id": unsupported.runner_job_id,
                             "recovery_commands": unsupported.recovery_commands,
@@ -1710,6 +1746,9 @@ mod tests {
                         recover_command:
                             "homeboy agent-task recover preserve-candidate-attempt-1 --regate"
                                 .into(),
+                        retire_command: Some(
+                            "homeboy agent-task cancel preserve-candidate-attempt-1".into()
+                        ),
                     }
                 ]
             );
@@ -1718,7 +1757,28 @@ mod tests {
             assert!(!CookRunState::of(&failed)
                 .with_cook_index_fence(true)
                 .allows(homeboy_control_plane_contract::ControlPlaneAction::Recover));
+            // The fence read answers while a lifecycle writer holds the
+            // store lock: read-only callers such as `status` never queue
+            // behind writers for it.
+            let (held, release) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+            let writer = {
+                let store = store.clone();
+                std::thread::spawn(move || {
+                    store
+                        .with_store_lock(|| {
+                            held.0.send(()).unwrap();
+                            let _ = release.1.recv_timeout(std::time::Duration::from_secs(5));
+                            Ok(())
+                        })
+                        .unwrap();
+                })
+            };
+            held.1.recv().unwrap();
+            let started = std::time::Instant::now();
             assert!(crate::agent_task_service::ensure_cook_attempt_admitted(&store, cook).is_err());
+            assert!(started.elapsed() < std::time::Duration::from_secs(2));
+            release.0.send(()).unwrap();
+            writer.join().unwrap();
             assert!(!claim_cook_terminal_notification_in_store(&store, cook, "test").unwrap());
         });
     }
@@ -1859,11 +1919,12 @@ mod tests {
                 Some(attempt_id),
             )
             .expect("persist attempt");
-            store::mutate_record(attempt_id, |record| {
-                set_run_state(record, RunExecutionState::Succeeded);
-                true
-            })
-            .expect("terminalize attempt before index publication");
+            test_lifecycle_store()
+                .mutate_record(attempt_id, |record| {
+                    set_run_state(record, RunExecutionState::Succeeded);
+                    true
+                })
+                .expect("terminalize attempt before index publication");
 
             install_after_initial_cancellation_for_test(move || {
                 record_cook_attempt_in_store(&test_lifecycle_store(), cook_id, 1, attempt_id)
@@ -1895,11 +1956,12 @@ mod tests {
                     .expect("index attempt");
                 let attempt_id_for_hook = attempt_id.clone();
                 install_before_resolved_cancellation_for_test(move || {
-                    store::mutate_record(&attempt_id_for_hook, |record| {
-                        set_run_state(record, RunExecutionState::Succeeded);
-                        true
-                    })
-                    .expect("attempt finishes after alias resolve");
+                    test_lifecycle_store()
+                        .mutate_record(&attempt_id_for_hook, |record| {
+                            set_run_state(record, RunExecutionState::Succeeded);
+                            true
+                        })
+                        .expect("attempt finishes after alias resolve");
                 });
                 if persistence_error {
                     install_resolved_cancel_error_for_test(Error::internal_unexpected(
@@ -1944,11 +2006,12 @@ mod tests {
                     Some(&attempt_id),
                 )
                 .expect("persist attempt");
-                store::mutate_record(&attempt_id, |record| {
-                    set_run_state(record, terminal_state.clone());
-                    true
-                })
-                .expect("terminalize reserved child");
+                test_lifecycle_store()
+                    .mutate_record(&attempt_id, |record| {
+                        set_run_state(record, terminal_state.clone());
+                        true
+                    })
+                    .expect("terminalize reserved child");
                 record_cook_attempt_in_store(&test_lifecycle_store(), &cook_id, 1, &attempt_id)
                     .expect("publish terminal child as the Cook alias");
 
@@ -1997,17 +2060,20 @@ mod tests {
                 identity,
             )
             .expect("persist child identity");
-            store::mutate_record(cook_id, |record| {
-                record
-                    .detached_handoff_for_test()
-                    .child
-                    .as_mut()
-                    .unwrap()
-                    .start_identity =
-                    Some(homeboy_core::process::ProcessStartIdentity::Linux { starttime_ticks: 0 });
-                true
-            })
-            .expect("replace identity with a mismatched fixture");
+            test_lifecycle_store()
+                .mutate_record(cook_id, |record| {
+                    record
+                        .detached_handoff_for_test()
+                        .child
+                        .as_mut()
+                        .unwrap()
+                        .start_identity =
+                        Some(homeboy_core::process::ProcessStartIdentity::Linux {
+                            starttime_ticks: 0,
+                        });
+                    true
+                })
+                .expect("replace identity with a mismatched fixture");
 
             assert!(cancel_run(cook_id, None).is_err());
             assert_eq!(

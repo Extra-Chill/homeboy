@@ -1,4 +1,5 @@
 use homeboy_core::error::posix_quote_arg;
+use homeboy_lab_contract::lab::handoff::runner_workspace_metadata_path;
 use std::fs;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -83,17 +84,10 @@ pub(crate) use snapshots::workspace_snapshot_scan_command;
 pub use snapshots::{list_workspaces, workspace_snapshots};
 use snapshots::{workspace_metadata_for_lease, workspace_snapshot_entry};
 
-/// Runner workspace metadata lives in the Homeboy-owned state sibling
-/// (`<checkout>-homeboy-state/runner-workspace.json`), outside the workspace
-/// tree, so the checkout only ever holds the agent's own changes.
-pub(crate) fn workspace_metadata_path(remote_path: &str) -> String {
-    homeboy_lab_contract::lab::handoff::runner_workspace_metadata_path(remote_path)
-}
-
 /// Test helper: the metadata file for a checkout path.
 #[cfg(test)]
 pub(crate) fn workspace_metadata_file(remote_path: impl AsRef<Path>) -> PathBuf {
-    PathBuf::from(workspace_metadata_path(
+    PathBuf::from(runner_workspace_metadata_path(
         &remote_path.as_ref().display().to_string(),
     ))
 }
@@ -104,10 +98,6 @@ fn workspace_metadata_relative_to_checkout() -> String {
     format!("{RUNNER_WORKSPACE_STATE_DIR_SUFFIX}/{RUNNER_WORKSPACE_METADATA_FILE_NAME}")
 }
 
-/// The Homeboy-owned state sibling for a runner workspace checkout.
-pub(crate) fn workspace_state_dir(remote_path: &str) -> String {
-    homeboy_lab_contract::lab::handoff::runner_workspace_state_dir(remote_path)
-}
 use crate::staging_temp::{
     MIN_STAGING_FREE_BYTES as MIN_RUNNER_WORKSPACE_FREE_BYTES,
     MIN_STAGING_FREE_RATIO as MIN_RUNNER_WORKSPACE_FREE_RATIO,
@@ -149,28 +139,15 @@ pub fn sync_workspace(
         )
     })?;
     validate_absolute_path("workspace_root", workspace_root)?;
+    if options.exact_snapshot && options.mode != RunnerWorkspaceSyncMode::Snapshot {
+        return Err(Error::invalid_argument(
+            "exact_snapshot",
+            "requires snapshot mode",
+        ));
+    }
     if options.mode == RunnerWorkspaceSyncMode::Git {
         require_runner_workspace_disk_headroom(&runner, workspace_root)?;
     }
-
-    let mut excludes = super::types::default_excludes_for(&local_path);
-    for pattern in &runner.policy.snapshot_excludes {
-        if !excludes.contains(pattern) {
-            excludes.push(pattern.clone());
-        }
-    }
-    for pattern in homeboy_core::source_snapshot::policy_for_path(&local_path).sync_excludes {
-        if !excludes.contains(&pattern) {
-            excludes.push(pattern);
-        }
-    }
-    let mut includes = runner.policy.snapshot_includes.clone();
-    for pattern in &options.snapshot_includes {
-        if !includes.contains(pattern) {
-            includes.push(pattern.clone());
-        }
-    }
-    let excludes = effective_snapshot_excludes(excludes, &includes);
 
     match options.mode {
         RunnerWorkspaceSyncMode::Snapshot | RunnerWorkspaceSyncMode::SnapshotGit => {
@@ -184,6 +161,23 @@ pub fn sync_workspace(
             Ok((output, 0))
         }
         RunnerWorkspaceSyncMode::Git => {
+            let mut excludes = super::types::default_excludes_for(&local_path);
+            for pattern in
+                runner.policy.snapshot_excludes.iter().cloned().chain(
+                    homeboy_core::source_snapshot::policy_for_path(&local_path).sync_excludes,
+                )
+            {
+                if !excludes.contains(&pattern) {
+                    excludes.push(pattern);
+                }
+            }
+            let mut includes = runner.policy.snapshot_includes.clone();
+            for pattern in &options.snapshot_includes {
+                if !includes.contains(pattern) {
+                    includes.push(pattern.clone());
+                }
+            }
+            let excludes = effective_snapshot_excludes(excludes, &includes);
             let git = match git_snapshot_controlled(
                 &local_path,
                 options.changed_since_base.as_deref(),
@@ -593,7 +587,7 @@ fn prepared_source_marker_shell(variable: &str) -> String {
 /// commit resolve to the same cache entry instead of each hydrating
 /// independently (#14684).
 fn prepared_source_cache_path(workspace_root: &str, remote_url: &str, commit: &str) -> String {
-    let mut hasher = homeboy_engine_primitives::content_hash::sha256_hasher();
+    let mut hasher = homeboy_engine_primitives::content_hash::Sha256::default();
     hasher.update(remote_url.as_bytes());
     hasher.update(commit.as_bytes());
     let digest = hex_prefix(&hasher.finalize(), 12);
@@ -2113,7 +2107,7 @@ fn workspace_metadata_run_id(
     runner: &super::super::Runner,
     remote_path: &str,
 ) -> Result<Option<String>> {
-    let metadata_path = workspace_metadata_path(remote_path);
+    let metadata_path = runner_workspace_metadata_path(remote_path);
     let content = match runner.kind {
         RunnerKind::Local => fs::read_to_string(&metadata_path)
             .map_err(|error| Error::internal_io(error.to_string(), Some(metadata_path.clone())))?,
@@ -2269,7 +2263,7 @@ pub(crate) fn update_workspace_resource_lifecycle(
 ) -> Result<()> {
     resource_lifecycle.validate(0)?;
     let runner = load(runner_id)?;
-    let metadata_path = workspace_metadata_path(remote_path);
+    let metadata_path = runner_workspace_metadata_path(remote_path);
     let content = match runner.kind {
         RunnerKind::Local => fs::read_to_string(&metadata_path).map_err(|error| {
             Error::internal_io(error.to_string(), Some(format!("read {metadata_path}")))
@@ -2307,7 +2301,7 @@ pub(crate) fn record_workspace_terminal_evidence(
     relinquished: bool,
 ) -> Result<()> {
     let runner = load(runner_id)?;
-    let metadata_path = workspace_metadata_path(remote_path);
+    let metadata_path = runner_workspace_metadata_path(remote_path);
     let content = match runner.kind {
         RunnerKind::Local => fs::read_to_string(&metadata_path).map_err(|error| {
             Error::internal_io(error.to_string(), Some(format!("read {metadata_path}")))
@@ -2466,7 +2460,7 @@ fn write_workspace_metadata(
 ) -> Result<()> {
     let json = serde_json::to_string_pretty(&metadata)
         .map_err(|err| Error::internal_json(err.to_string(), None))?;
-    let metadata_path = workspace_metadata_path(&metadata.remote_path);
+    let metadata_path = runner_workspace_metadata_path(&metadata.remote_path);
     write_runner_state_file(runner, &metadata_path, &json)
 }
 
@@ -2818,7 +2812,9 @@ impl SnapshotFilesystemAdmission {
             unique.entry(probe.identity.clone()).or_insert(probe);
         }
         let db_path = homeboy_core::paths::observation_db_in_root(data_root);
-        let store = snapshot_reservation_store(&db_path)?;
+        let store = homeboy_core::observation::ObservationStore::open_initialized_for_lifecycle_at(
+            &db_path,
+        )?;
         store.reap_coordination_leases(SNAPSHOT_RESERVATION_NAMESPACE)?;
         let lease_id = uuid::Uuid::new_v4().to_string();
         let weight = serde_json::json!({
@@ -2872,7 +2868,11 @@ impl Drop for SnapshotFilesystemAdmission {
         if self.leases.is_empty() {
             return;
         }
-        let Ok(store) = snapshot_reservation_store(&self.db_path) else {
+        let Ok(store) =
+            homeboy_core::observation::ObservationStore::open_initialized_for_lifecycle_at(
+                &self.db_path,
+            )
+        else {
             return;
         };
         for (identity, holder_token) in &self.leases {
@@ -2883,12 +2883,6 @@ impl Drop for SnapshotFilesystemAdmission {
             );
         }
     }
-}
-
-fn snapshot_reservation_store(
-    db_path: &Path,
-) -> Result<homeboy_core::observation::ObservationStore> {
-    homeboy_core::observation::ObservationStore::open_initialized_for_lifecycle_at(db_path)
 }
 
 fn snapshot_holder_weight(
@@ -3354,7 +3348,7 @@ fn revalidate_candidate_liveness(
     if candidate.reason == UNOWNED_ENTRY_EXPIRED_REASON {
         return Ok(match runner.kind {
             RunnerKind::Local
-                if Path::new(&workspace_metadata_path(&candidate.remote_path)).exists() =>
+                if Path::new(&runner_workspace_metadata_path(&candidate.remote_path)).exists() =>
             {
                 liveness("unknown", vec!["workspace_metadata_present".to_string()])
             }
@@ -3365,7 +3359,7 @@ fn revalidate_candidate_liveness(
     }
     let metadata = match runner.kind {
         RunnerKind::Local => {
-            let path = PathBuf::from(workspace_metadata_path(&candidate.remote_path));
+            let path = PathBuf::from(runner_workspace_metadata_path(&candidate.remote_path));
             let contents = fs::read(&path).map_err(|err| {
                 Error::internal_io(err.to_string(), Some("read workspace metadata".to_string()))
             })?;
@@ -4124,7 +4118,7 @@ fn remove_prune_candidate(
             }
             if candidate.reason == STALE_MATERIALIZED_WORKSPACE_REASON {
                 let path = Path::new(&candidate.remote_path);
-                let metadata = fs::read(workspace_metadata_path(&candidate.remote_path))
+                let metadata = fs::read(runner_workspace_metadata_path(&candidate.remote_path))
                     .ok()
                     .and_then(|contents| serde_json::from_slice(&contents).ok());
                 if !metadata.is_some_and(|metadata| {
@@ -4155,7 +4149,7 @@ fn remove_ssh_prune_candidate(
     } else if candidate.reason == UNOWNED_ENTRY_EXPIRED_REASON {
         ssh_prune_delete_unowned_entry_command(root, &candidate.remote_path)
     } else if candidate.reason == STALE_MATERIALIZED_WORKSPACE_REASON {
-        let metadata_path = PathBuf::from(workspace_metadata_path(&candidate.remote_path));
+        let metadata_path = PathBuf::from(runner_workspace_metadata_path(&candidate.remote_path));
         let metadata_command = format!(
             "meta={}; [ -f \"$meta\" ] && base64 < \"$meta\" | tr -d '\\n'",
             posix_quote_arg(&metadata_path.display().to_string())
@@ -4381,7 +4375,9 @@ fn remove_local_workspace_with_lifecycle(root: &Path, path: &Path) -> Result<()>
     ResourceLifecycle::delete_path(&cleanup_path)?;
     // The Homeboy-owned state sibling (runner metadata, Lab `@file` scratch)
     // belongs to the checkout and goes with it.
-    let state_dir = PathBuf::from(workspace_state_dir(&path.display().to_string()));
+    let state_dir = PathBuf::from(
+        homeboy_lab_contract::lab::handoff::runner_workspace_state_dir(&path.display().to_string()),
+    );
     if state_dir.exists() && !state_dir.is_symlink() {
         fs::remove_dir_all(&state_dir).map_err(|err| {
             Error::internal_io(
@@ -4545,7 +4541,7 @@ mod tests {
         use crate::workspace::{RunnerWorkspaceSyncMode, RunnerWorkspaceSyncOptions};
         use homeboy_core::{
             config::ConfigEntity,
-            observation::{phase_context, NewRunRecord, ObservationStore},
+            observation::{phase_context, ObservationStore},
         };
         crate::test_support::with_isolated_home(|_| {
             let roots = homeboy_core::paths::PathRoots::from_environment().expect("roots");
@@ -4569,7 +4565,7 @@ mod tests {
             let store = ObservationStore::open_initialized_at(timing_root.path().join("timing.db"))
                 .unwrap();
             let run = store
-                .start_run(NewRunRecord::builder("test").build())
+                .start_run(homeboy_core::observation::NewRunRecordBuilder::new("test").build())
                 .unwrap();
             let _scope = phase_context::for_run(&store, &run.id);
             for _ in 0..2 {
@@ -4582,6 +4578,7 @@ mod tests {
                         changed_since_base: None,
                         git_fetch_refs: Vec::new(),
                         snapshot_includes: Vec::new(),
+                        exact_snapshot: false,
                         allow_dirty_lab_workspace: false,
                         validation_dependency_ids: None,
                         run_isolation_token: None,
@@ -4626,9 +4623,9 @@ mod tests {
 
     use super::{
         is_runner_git_auth_or_network_failure, retry_idempotent_ssh_operation,
-        runner_workspace_disk_is_critical, snapshot_capacity_error, snapshot_reservation_store,
-        RunnerWorkspaceDiskProbe, SnapshotFilesystemAdmission, SnapshotFilesystemProbe,
-        SnapshotFilesystemRequirement, SNAPSHOT_RESERVATION_NAMESPACE, SNAPSHOT_RESERVATION_TTL,
+        runner_workspace_disk_is_critical, snapshot_capacity_error, RunnerWorkspaceDiskProbe,
+        SnapshotFilesystemAdmission, SnapshotFilesystemProbe, SnapshotFilesystemRequirement,
+        SNAPSHOT_RESERVATION_NAMESPACE, SNAPSHOT_RESERVATION_TTL,
     };
     use homeboy_core::error::{Error, ErrorCode};
     use homeboy_core::server::CommandOutput;
@@ -4858,10 +4855,12 @@ mod tests {
         data_root: &std::path::Path,
         identity: &str,
     ) -> Vec<homeboy_core::observation::coordination::LeaseHolder> {
-        snapshot_reservation_store(&homeboy_core::paths::observation_db_in_root(data_root))
-            .expect("store")
-            .coordination_lease_holders(SNAPSHOT_RESERVATION_NAMESPACE, identity)
-            .expect("holders")
+        homeboy_core::observation::ObservationStore::open_initialized_for_lifecycle_at(
+            &homeboy_core::paths::observation_db_in_root(data_root),
+        )
+        .expect("store")
+        .coordination_lease_holders(SNAPSHOT_RESERVATION_NAMESPACE, identity)
+        .expect("holders")
     }
 
     /// A holder recorded with this process's PID but a different start
@@ -4898,9 +4897,9 @@ mod tests {
             }),
             ..live
         };
-        let store = snapshot_reservation_store(&homeboy_core::paths::observation_db_in_root(
-            data_root.path(),
-        ))
+        let store = homeboy_core::observation::ObservationStore::open_initialized_for_lifecycle_at(
+            &homeboy_core::paths::observation_db_in_root(data_root.path()),
+        )
         .expect("store");
         let weight = serde_json::json!({ "bytes": 100, "inodes": 100 });
         let payload = serde_json::json!({ "lease_id": "dead" });

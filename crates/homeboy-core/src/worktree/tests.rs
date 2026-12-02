@@ -460,11 +460,6 @@ impl WorktreeReconciliationAuthority for RestoreAuthority {
     }
 }
 
-struct SlowAuthority {
-    started: std::sync::mpsc::Sender<()>,
-    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
-}
-
 struct CountingAuthority(std::sync::atomic::AtomicUsize);
 
 impl WorktreeReconciliationAuthority for CountingAuthority {
@@ -512,30 +507,6 @@ impl WorktreeReconciliationAuthority for DeadlineAuthority {
             std::sync::atomic::Ordering::SeqCst,
         );
         Ok(())
-    }
-}
-
-impl WorktreeReconciliationAuthority for SlowAuthority {
-    fn acquire(
-        &self,
-        _: &TaskWorktreeRecord,
-        _: std::time::Instant,
-    ) -> Result<WorktreeLivenessAuthority> {
-        self.started.send(()).unwrap();
-        self.release.lock().unwrap().recv().unwrap();
-        Ok(WorktreeLivenessAuthority::Terminal {
-            claim: terminal_claim(),
-            provenance: "slow local authority".to_string(),
-        })
-    }
-
-    fn validate(
-        &self,
-        _: &TaskWorktreeRecord,
-        _: &crate::workspace_claim::WorkspaceClaim,
-        _: std::time::Instant,
-    ) -> Result<bool> {
-        Ok(true)
     }
 }
 
@@ -2139,6 +2110,74 @@ fn create_prunes_only_a_proven_prunable_registration_before_restoring() {
     });
 }
 
+/// A component rename leaves the rework branch checked out at the old-id path
+/// (#20224). The next create reclaims a finished claimant (terminal
+/// disposition, no live owner): a clean pushed one is removed outright, one
+/// holding attempt residue is first snapshotted to a preserved ref. A claimant
+/// whose owner never recorded a terminal disposition keeps refusing.
+#[test]
+fn create_reclaims_only_a_finished_branch_claimant_at_another_path() {
+    // (disposition, leave staged residue, reclaimed)
+    for (disposition, residue, reclaimed) in [
+        (Some("succeeded"), false, true),
+        (Some("failed"), true, true),
+        (None, false, false),
+    ] {
+        crate::test_support::with_isolated_home(|home| {
+            let (source, options) = registered_create_fixture(home.path(), "claimant-fixture");
+            let remote = home.path().join("claimant-remote.git");
+            run_git(
+                home.path(),
+                &["init", "-q", "--bare", &remote.to_string_lossy()],
+            );
+            run_git(
+                &source,
+                &["remote", "add", "origin", &remote.to_string_lossy()],
+            );
+            let old = create(options.clone()).expect("create old-id task worktree");
+            let old_path = PathBuf::from(&old.record.worktree_path);
+            run_git(
+                &old_path,
+                &["push", "-q", "origin", "HEAD:refs/heads/fix/restore"],
+            );
+            run_git(&source, &["fetch", "-q", "origin"]);
+            if residue {
+                fs::write(old_path.join("README.md"), "gate residue\n").unwrap();
+                run_git(&old_path, &["add", "README.md"]);
+            }
+            let mut record = old.record.clone();
+            record.terminal_disposition = disposition.map(str::to_string);
+            write_record(&metadata_dir().unwrap(), &record).unwrap();
+            // The component is re-registered under a new id for the same checkout.
+            write_component_registration(home.path(), "claimant-renamed", &source);
+            let renamed = source.with_file_name("claimant-renamed@fix-restore");
+
+            let result = create(WorktreeCreateOptions {
+                component_id: "claimant-renamed".to_string(),
+                ..options
+            });
+
+            assert_eq!(result.is_ok(), reclaimed, "{result:?}");
+            assert_eq!(old_path.exists(), !reclaimed);
+            if let Ok(output) = result {
+                let claimant = &output.reclaimed_claimants[0];
+                assert_eq!(claimant.claimant.task_worktree_id, old.record.id);
+                assert!(renamed.exists());
+                assert_eq!(claimant.preserved_ref.is_some(), residue);
+                if let Some(preserved) = &claimant.preserved_ref {
+                    let readme = git::run_git(
+                        &source,
+                        &["show", &format!("{preserved}:README.md")],
+                        "read preserved residue",
+                    )
+                    .unwrap();
+                    assert_eq!(readme.trim(), "gate residue");
+                }
+            }
+        });
+    }
+}
+
 #[test]
 fn create_exact_stale_relative_cleanup_preserves_foreign_registration() {
     crate::test_support::with_isolated_home(|home| {
@@ -3102,49 +3141,69 @@ fn inventory_reports_a_path_restored_during_authority_snapshot() {
 
 #[test]
 fn inventory_does_not_hold_the_registry_lease_while_authority_is_slow() {
+    use crate::test_support::{bounded_output, HermeticTestContext, TestBinary};
+
+    const CHILD: &str = "HOMEBOY_TEST_INVENTORY_REGISTRY_LEASE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        // Separate the process-wide registry gate from unrelated test writers.
+        // The subprocess budget catches a deadlock if inventory holds the lease.
+        let context = HermeticTestContext::new();
+        let mut command = context.command(TestBinary::CurrentTest);
+        command.env(CHILD, "1").args([
+            "--exact",
+            "worktree::tests::inventory_does_not_hold_the_registry_lease_while_authority_is_slow",
+        ]);
+        let output = bounded_output(command);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed;"),
+            "registry lease probe failed: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+
+    struct RegistryReadProbe;
+    impl WorktreeReconciliationAuthority for RegistryReadProbe {
+        fn acquire(
+            &self,
+            record: &TaskWorktreeRecord,
+            _: std::time::Instant,
+        ) -> Result<WorktreeLivenessAuthority> {
+            // The reader must finish before authority acquisition can return.
+            with_task_worktree_registry_read_lock(|| {
+                assert_eq!(
+                    read_record(&metadata_dir()?, &record.id)?.state,
+                    TaskWorktreeState::Active
+                );
+                Ok(WorktreeLivenessAuthority::Live {
+                    provenance: "registry readable during authority acquisition".to_string(),
+                })
+            })
+        }
+    }
+
     let dir = tempfile::tempdir().unwrap();
     let source = git_repo();
-    let store = dir.path().join("store");
+    let store = metadata_dir().unwrap();
     run_git(source.path(), &["branch", "task"]);
     let record = fixture_record(source.path(), &sibling_worktree_path(source.path(), "slow"));
     write_record(&store, &record).unwrap();
-    let (started_tx, started_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
-    let authority = std::sync::Arc::new(SlowAuthority {
-        started: started_tx,
-        release: std::sync::Mutex::new(release_rx),
-    });
-    let store_for_thread = store.clone();
-    let adopted = dir.path().join("adopted");
-    let authority_for_thread = authority.clone();
-    let worker = std::thread::spawn(move || {
-        inventory_with_store_and_authority(
-            WorktreeInventoryOptions {
-                limit: 10,
-                apply: true,
-                ..Default::default()
-            },
-            &store_for_thread,
-            &adopted,
-            authority_for_thread.as_ref(),
-        )
-    });
-    started_rx
-        .recv_timeout(std::time::Duration::from_secs(5))
-        .unwrap();
-    let (lock_tx, lock_rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        with_task_worktree_registry_read_lock(|| {
-            lock_tx.send(()).unwrap();
-            Ok(())
-        })
-        .unwrap();
-    });
-    lock_rx
-        .recv_timeout(std::time::Duration::from_secs(2))
-        .expect("slow authority must run before the write lease");
-    release_tx.send(()).unwrap();
-    worker.join().unwrap().unwrap();
+    let output = inventory_with_store_and_authority(
+        WorktreeInventoryOptions {
+            limit: 10,
+            apply: true,
+            ..Default::default()
+        },
+        &store,
+        &dir.path().join("adopted"),
+        &RegistryReadProbe,
+    )
+    .unwrap();
+    assert_eq!(
+        output.records[0].reconciliation.as_ref().unwrap().action,
+        WorktreeReconciliationAction::Preserved
+    );
 }
 
 #[test]
@@ -4955,6 +5014,77 @@ fn orphan_worktree_record_missing_worktree_with_existing_source_keeps_current_be
 
 /// A primary checkout with an `origin` remote and an unrecorded linked
 /// worktree on `task` holding one local commit (#16310).
+#[test]
+fn create_clears_an_unrecorded_checkout_at_its_path_and_preserves_its_work() {
+    for dirty in [false, true] {
+        crate::test_support::with_isolated_home(|home| {
+            let (source, options) = registered_create_fixture(home.path(), "orphan-admit");
+            let bare = home.path().join("origin.git");
+            run_git(
+                &source,
+                &["clone", "--bare", "-q", ".", &bare.to_string_lossy()],
+            );
+            run_git(
+                &source,
+                &["remote", "add", "origin", &bare.to_string_lossy()],
+            );
+            run_git(&source, &["fetch", "-q", "origin"]);
+            // A checkout left at the task path with no Homeboy record.
+            let path = source
+                .parent()
+                .unwrap()
+                .join(format!("orphan-admit@{}", branch_slug(&options.branch)));
+            run_git(
+                &source,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    &options.branch,
+                    &path.to_string_lossy(),
+                ],
+            );
+            if dirty {
+                fs::write(path.join("README.md"), "edited\n").unwrap();
+                fs::write(path.join("wip.txt"), "unsaved\n").unwrap();
+            }
+
+            let created = create(options).expect("admission proceeds over an orphan");
+
+            let orphan = created.orphan.expect("orphan disposition is reported");
+            assert_eq!(
+                PathBuf::from(&orphan.path),
+                path.canonicalize().unwrap(),
+                "{orphan:?}"
+            );
+            assert_eq!(PathBuf::from(&created.record.worktree_path), path);
+            assert!(!path.join("wip.txt").exists(), "fresh checkout");
+            if dirty {
+                assert_eq!(orphan.action, WorktreeOrphanAction::Preserved);
+                assert!(orphan
+                    .reasons
+                    .iter()
+                    .any(|reason| reason == "dirty worktree"));
+                let preserved = orphan.preserved_ref.expect("preserved ref");
+                let show = |file: &str| {
+                    crate::test_support::git_command_output(
+                        &source,
+                        &["show", &format!("{preserved}:{file}")],
+                    )
+                    .trim()
+                    .to_string()
+                };
+                assert_eq!(show("wip.txt"), "unsaved");
+                assert_eq!(show("README.md"), "edited");
+            } else {
+                assert_eq!(orphan.action, WorktreeOrphanAction::Reclaimed);
+                assert!(orphan.preserved_ref.is_none() && orphan.reasons.is_empty());
+            }
+        });
+    }
+}
+
 fn unrecorded_worktree_fixture() -> (tempfile::TempDir, tempfile::TempDir, PathBuf) {
     let source = git_repo();
     let remote = tempfile::tempdir().unwrap();

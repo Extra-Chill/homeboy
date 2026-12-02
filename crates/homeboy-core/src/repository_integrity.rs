@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
@@ -237,8 +237,10 @@ pub fn collect_operator_policy_evidence(
     if !path.exists() {
         return Ok(None);
     }
-    let Some(common_dir) = git_common_dir(path)? else {
-        return Ok(None);
+    let common_dir = match crate::git::git_common_dir(path, None) {
+        Ok(dir) => dir,
+        Err(error) if error.details["exit_code"].as_i64().is_some() => return Ok(None),
+        Err(error) => return Err(error),
     };
     let policy_path = common_dir.join(OPERATOR_POLICY_FILE);
     if !policy_path.exists() {
@@ -390,18 +392,6 @@ fn canonical_evidence_sha256(
         )
     })?;
     Ok(format!("sha256:{:x}", Sha256::digest(bytes)))
-}
-
-fn git_common_dir(path: &Path) -> Result<Option<PathBuf>> {
-    let Some(common_dir) = git_optional(path, &["rev-parse", "--git-common-dir"])? else {
-        return Ok(None);
-    };
-    let common_dir = PathBuf::from(common_dir.trim());
-    Ok(Some(if common_dir.is_absolute() {
-        common_dir
-    } else {
-        path.join(common_dir)
-    }))
 }
 
 fn is_absolute(target: &[u8]) -> bool {

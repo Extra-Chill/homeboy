@@ -323,6 +323,8 @@ pub(super) fn compact_control_plane_status(value: Value) -> Value {
         },
         "presentation": "compact",
         "terminal_outcome": bounded_control_plane_value(value.get("terminal_outcome").unwrap_or(&Value::Null)),
+        "provisional": value.get("provisional"),
+        "live_phase": bounded_control_plane_value(&value["live_phase"]),
         "recoverable": value.get("recoverable"),
     });
     let telemetry_key = homeboy_lab_contract::LAB_HOST_TELEMETRY_KEY;
@@ -380,9 +382,8 @@ pub(super) fn compact_control_plane_status(value: Value) -> Value {
         "candidate_ref",
         "candidate_sha",
         "gated_sha",
-        "publication_sha",
+        "published_revision",
         "tree",
-        "identity_note",
         "candidate_repo_path",
         "candidate_repo_source",
         "candidate_repo_note",
@@ -963,7 +964,7 @@ pub(super) fn compact_section_count(value: &Value) -> usize {
 pub(crate) fn compact_cook_report(value: Value, full: bool) -> Value {
     let summary = cook_report_run_id(&value)
         .as_deref()
-        .and_then(crate::commands::agent_task::cook_summary::of_run);
+        .and_then(homeboy::agents::agent_task_service::cook_summary_for_run);
     compact_cook_report_with_summary(value, full, summary)
 }
 
@@ -1023,12 +1024,8 @@ pub(crate) fn compact_cook_report_with_summary(
     if let Some(candidate) = candidate_projection {
         summary["durable_candidate"] = candidate.clone();
     }
-    // #17610: a candidate published on a base the remote has since moved past
-    // carries the drift in the summary instead of leaving it for review to find.
-    if let Some(drift) = value.get("finalization").and_then(base_drift_projection) {
-        if summary["finalization"].is_object() {
-            summary["finalization"]["base_drift"] = drift;
-        }
+    if let Some(completion) = value.get("completion") {
+        summary["completion"] = bounded_control_plane_value(completion);
     }
     // The run ids this invocation actually dispatched, so a caller can tell them
     // apart from the cross-invocation history `latest_run_id` may be drawn from.
@@ -1137,21 +1134,6 @@ pub(super) fn compact_identity(item: &Value) -> Option<String> {
                 .and_then(Value::as_str)
                 .map(|uri| format!("uri:{uri}"))
         })
-}
-
-/// Base drift recorded at publication: how many commits the live base held
-/// beyond the gated base, with both SHAs. `None` when unmeasured or zero.
-pub(super) fn base_drift_projection(finalization: &Value) -> Option<Value> {
-    let target = finalization.pointer("/publication_intent/target")?;
-    let behind_by = target["publication_base_behind_by"]
-        .as_u64()
-        .filter(|count| *count > 0)?;
-    Some(json!({
-        "base_behind_by": behind_by,
-        "base": target.get("base"),
-        "verified_base_sha": target.get("verified_base_sha"),
-        "base_tip_sha": target.get("publication_base_sha"),
-    }))
 }
 
 pub(super) fn compact_fields(value: &Value, fields: &[&str]) -> Value {

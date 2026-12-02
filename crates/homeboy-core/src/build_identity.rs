@@ -1,10 +1,7 @@
 pub use homeboy_product_identity::BuildIdentity;
 
 use crate::error::{Error, ErrorCode, Hint};
-
-pub fn current() -> BuildIdentity {
-    homeboy_product_identity::build_identity()
-}
+pub use homeboy_product_identity::build_identity as current;
 
 /// Field name the runner reports for a provenance reference refusal.
 pub const PROVENANCE_TRANSPORT_FIELD: &str = "provenance_transport";

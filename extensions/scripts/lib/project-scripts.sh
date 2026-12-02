@@ -324,6 +324,15 @@ homeboy_project_ensure_dependencies() {
     local _fallback_command
     _intent="$(homeboy_project_package_manager_value "$HOMEBOY_PROJECT_ADAPTER_MANIFEST" "$HOMEBOY_PROJECT_PACKAGE_MANAGER" "install.intent")"
     _command="$(homeboy_project_package_manager_value "$HOMEBOY_PROJECT_ADAPTER_MANIFEST" "$HOMEBOY_PROJECT_PACKAGE_MANAGER" "install.command" 2>/dev/null || true)"
+    if [ "$HOMEBOY_PROJECT_PACKAGE_MANAGER" = yarn ]; then
+        # shellcheck source=yarn-install.sh
+        source "$(dirname "${BASH_SOURCE[0]}")/yarn-install.sh" || return
+        if homeboy_yarn_is_berry "$_dir"; then
+            local _berry_command
+            _berry_command="$(homeboy_project_package_manager_value "$HOMEBOY_PROJECT_ADAPTER_MANIFEST" yarn "install.berry_command" 2>/dev/null || true)"
+            _command="${_berry_command:-$_command}"
+        fi
+    fi
     _fallback_command="$(homeboy_project_package_manager_value "$HOMEBOY_PROJECT_ADAPTER_MANIFEST" "$HOMEBOY_PROJECT_PACKAGE_MANAGER" "install.fallback_command" 2>/dev/null || true)"
 
     echo "Installing ${HOMEBOY_PROJECT_ECOSYSTEM} dependencies with ${HOMEBOY_PROJECT_PACKAGE_MANAGER}..."

@@ -40,14 +40,17 @@ fn unreachable_runner_falls_back_for_default_and_errors_for_explicit_selection()
 const PREFLIGHT_HEALTH: &str = r#"{"freshness":{"fresh":true,"restartable":false,"lease_id":"lease-fresh","pid":1467759,"active_jobs":0,"repair_plan":[]},"pid":1467759,"build_identity":{"display":"homeboy 0.0.0+test"}}"#;
 
 fn preflight_describe_body(count: usize, queued: bool) -> String {
-    let jobs = if queued {
-        serde_json::json!([{
-            "runner_id": "lab", "job_id": "queued-job", "operation": "runner.exec",
-            "source": "daemon", "kind": "runner", "status": "queued", "command": "fixture",
+    preflight_describe_body_with_job(count, queued.then_some("queued"))
+}
+
+fn preflight_describe_body_with_job(count: usize, job_status: Option<&str>) -> String {
+    let jobs = match job_status {
+        Some(status) => serde_json::json!([{
+            "runner_id": "lab", "job_id": format!("{status}-job"), "operation": "runner.exec",
+            "source": "daemon", "kind": "runner", "status": status, "command": "fixture",
             "started_at_ms": 0, "elapsed_ms": 0
-        }])
-    } else {
-        serde_json::json!([])
+        }]),
+        None => serde_json::json!([]),
     };
     serde_json::json!({"success": true, "data": {"body": {
         "schema": homeboy_runner_contract::RUNNER_SERVICE_OBSERVATION_SCHEMA,
@@ -217,12 +220,13 @@ fn in_process_connect_authority_keeps_its_owned_tunnel_alive_through_admission_a
     let address = listener.local_addr().expect("daemon address");
     let daemon = std::thread::spawn(move || {
         // Health counts no restart blockers; the describe snapshot still
-        // shows restart-safe work occupying capacity.
+        // shows restart-safe work occupying capacity. Only a running job
+        // holds a slot; a queued one is a waiter (#19863).
         serve_preflight_probe(&listener, "/health", PREFLIGHT_HEALTH);
         serve_preflight_probe(
             &listener,
             "/runner/describe",
-            &preflight_describe_body(1, true),
+            &preflight_describe_body_with_job(1, Some("running")),
         );
     });
     let tunnel = Arc::new(Mutex::new(None));
@@ -354,7 +358,9 @@ fn in_process_connect_authority_keeps_its_owned_tunnel_alive_through_admission_a
         !availability.accepts_jobs,
         "the restart-safe job still occupies the slot"
     );
-    assert!(homeboy_core::process::pid_is_running(tunnel_pid));
+    assert!(homeboy_engine_primitives::command::process_is_running(
+        tunnel_pid
+    ));
     assert_eq!(
         admitted.session.expect("session").tunnel_pid,
         Some(tunnel_pid)
@@ -368,7 +374,9 @@ fn in_process_connect_authority_keeps_its_owned_tunnel_alive_through_admission_a
         .expect("owned tunnel")
         .wait()
         .expect("reap tunnel");
-    assert!(!homeboy_core::process::pid_is_running(tunnel_pid));
+    assert!(!homeboy_engine_primitives::command::process_is_running(
+        tunnel_pid
+    ));
     daemon.join().expect("daemon");
 }
 

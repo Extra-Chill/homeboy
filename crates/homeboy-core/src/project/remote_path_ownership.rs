@@ -1,5 +1,6 @@
 //! One owner per effective server installation path within a project.
 
+use crate::paths::{normalize_repo_path, RepoPathPolicy};
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -56,9 +57,12 @@ pub fn remote_path_conflicts<'a>(
         {
             continue;
         }
-        if let Ok(path) = resolve_effective_remote_path(project, component, base_path) {
+        if let Some(path) = resolve_effective_remote_path(project, component, base_path)
+            .ok()
+            .and_then(|path| normalize_repo_path(&path, RepoPathPolicy::RemoteUnix))
+        {
             owners
-                .entry(normalize_path(&path))
+                .entry(path)
                 .or_default()
                 .insert(&component.id, &component.local_path);
         }
@@ -78,20 +82,6 @@ pub fn remote_path_conflicts<'a>(
                 .collect(),
         })
         .collect()
-}
-
-// Normalize Unix path spelling, not the remote filesystem. In particular,
-// collapsing `..` would be incorrect when the previous segment is a symlink.
-fn normalize_path(path: &str) -> String {
-    let segments = path
-        .split('/')
-        .filter(|part| !part.is_empty() && *part != ".")
-        .collect::<Vec<_>>();
-    if path.starts_with('/') {
-        format!("/{}", segments.join("/"))
-    } else {
-        segments.join("/")
-    }
 }
 
 impl Project {

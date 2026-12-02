@@ -344,16 +344,12 @@ fn bench_helper_writes_scenario_inventory_from_runner_variables() {
 }
 
 #[test]
-fn bench_helper_checks_selected_scenarios_artifact_refs_and_pings() {
+fn bench_helper_checks_selected_scenarios_and_artifact_refs() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let pings = dir.path().join("pings").join("responsiveness.jsonl");
     let output = run_helper(
         dir.path(),
         "bench-helper.sh",
-        &format!(
-            "HOMEBOY_BENCH_SCENARIOS=cold,warm; HOMEBOY_BENCH_RESPONSIVENESS_FILE={pings}; if homeboy_bench_scenario_selected cold && ! homeboy_bench_scenario_selected hot; then homeboy_bench_artifact_ref_json bench.log text 'Bench log'; fi; homeboy_bench_responsiveness_ping setup; homeboy_bench_responsiveness_ping",
-            pings = pings.display(),
-        ),
+        "HOMEBOY_BENCH_SCENARIOS=cold,warm; if homeboy_bench_scenario_selected cold && ! homeboy_bench_scenario_selected hot; then homeboy_bench_artifact_ref_json bench.log text 'Bench log'; fi",
     );
 
     assert_success(&output);
@@ -361,13 +357,4 @@ fn bench_helper_checks_selected_scenarios_artifact_refs_and_pings() {
         String::from_utf8_lossy(&output.stdout),
         "{\"path\":\"bench.log\",\"kind\":\"text\",\"label\":\"Bench log\"}\n"
     );
-    let lines = std::fs::read_to_string(&pings).expect("pings");
-    let lines = lines
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("ping json"))
-        .collect::<Vec<_>>();
-    assert_eq!(lines.len(), 2);
-    assert_eq!(lines[0]["label"], "setup");
-    assert!(lines[0]["t_ms"].is_u64());
-    assert!(lines[1].get("label").is_none());
 }

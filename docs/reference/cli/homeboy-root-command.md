@@ -61,7 +61,7 @@ Automation that needs command safety, docs, output, and Lab metadata should use
 the first-class recursive manifest surface:
 
 ```sh
-homeboy contract manifest
+homeboy extension contract manifest
 ```
 
 ## Removed commands

@@ -145,6 +145,8 @@ pub struct WorktreeProvision {
     pub destination: WorktreeProvisionDestination,
     pub action: WorktreeProvisionAction,
     pub idempotency_key: String,
+    /// An unrecorded checkout that occupied the destination path (#20023).
+    pub orphan: Option<worktree::WorktreeOrphanDisposition>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,6 +164,25 @@ fn missing_active_task(record: &worktree::WorkspaceRefRecord) -> bool {
     matches!(record, worktree::WorkspaceRefRecord::Task(record)
         if record.state.holds_checkout()
             && !Path::new(&record.worktree_path).exists())
+}
+
+fn retired_task(record: &worktree::WorkspaceRefRecord) -> bool {
+    matches!(record, worktree::WorkspaceRefRecord::Task(record)
+        if record.state == worktree::TaskWorktreeState::Removed)
+}
+
+/// The branch of a retired (removed) task worktree record at `handle`. A
+/// mutation of that handle re-materializes a fresh checkout of this branch
+/// instead of reusing one (#20271).
+pub fn retired_native_worktree_branch(handle: &str) -> Result<Option<String>> {
+    Ok(match worktree::resolve_workspace_ref_if_present(handle)? {
+        Some(worktree::WorkspaceRefRecord::Task(record))
+            if record.id == handle && record.state == worktree::TaskWorktreeState::Removed =>
+        {
+            Some(record.branch)
+        }
+        _ => None,
+    })
 }
 
 impl NativeWorktreeProvider {
@@ -308,6 +329,12 @@ impl NativeWorktreeProvider {
         if record.handle() != reference {
             return Err(handle_mismatch_error(record.handle(), reference));
         }
+        // A retired task record is history, not a claim on the handle: like
+        // `resolve` and `worktree::create` (#15838), report no checkout so the
+        // caller provisions a fresh one on the same handle (#20271).
+        if retired_task(&record) {
+            return Ok(None);
+        }
         if !record.state().holds_checkout() {
             return Err(Error::validation_invalid_argument(
                 "to_worktree",
@@ -383,6 +410,7 @@ impl NativeWorktreeProvider {
                 destination: WorktreeProvisionDestination { ownership },
                 action: WorktreeProvisionAction::Admitted,
                 idempotency_key: worktree_provision_idempotency_key(&intent),
+                orphan: None,
             });
         }
         let created = worktree::create(worktree::WorktreeCreateOptions {
@@ -413,6 +441,7 @@ impl NativeWorktreeProvider {
             },
             action: WorktreeProvisionAction::Ensured,
             idempotency_key: worktree_provision_idempotency_key(&intent),
+            orphan: created.orphan,
         })
     }
 
@@ -910,6 +939,82 @@ mod tests {
                 .resolve("fixture@removed")
                 .expect("removed lookup")
                 .is_none());
+        });
+    }
+
+    /// A PR rework whose task worktree was retired (#20271) re-materializes a
+    /// fresh checkout of the PR head from origin on the same handle instead of
+    /// refusing the retired record.
+    #[test]
+    fn retired_task_worktree_rematerializes_from_the_origin_head() {
+        crate::test_support::with_isolated_home(|home| {
+            let (_root, source) = crate::test_support::shared_committed_git_repo_fixture("fixture");
+            crate::test_support::write_component_registration(home.path(), "fixture", &source);
+            let remote = home.path().join("origin.git");
+            crate::test_support::run_git_fixture_command(
+                home.path(),
+                &["init", "-q", "--bare", &remote.to_string_lossy()],
+            );
+            crate::test_support::run_git_fixture_command(
+                &source,
+                &["remote", "add", "origin", &remote.to_string_lossy()],
+            );
+            let intent = WorktreeProvisionIntent {
+                handle: "fixture@fix-rework".to_string(),
+                repo: "fixture".to_string(),
+                base: "main".to_string(),
+                head: "fix/rework".to_string(),
+                task_url: Some("https://example.test/pull/20271".to_string()),
+            };
+            let lifecycle = WorktreeProvisionLifecycle {
+                purpose: "agent_task_cook".to_string(),
+                owner_run_ref: "rework-test".to_string(),
+                cleanup_policy: WorktreeCleanupPolicy::RemoveOnSuccess,
+            };
+            let first = ensure_worktree_provision(&intent, &lifecycle).expect("initial provision");
+            let path = PathBuf::from(&first.destination.ownership.path);
+            std::fs::write(path.join("pr.txt"), "published\n").expect("PR content");
+            crate::test_support::run_git_fixture_command(&path, &["add", "pr.txt"]);
+            crate::test_support::run_git_fixture_command(&path, &["commit", "-q", "-m", "PR"]);
+            crate::test_support::run_git_fixture_command(
+                &path,
+                &["push", "-q", "origin", "HEAD:refs/heads/fix/rework"],
+            );
+            crate::test_support::run_git_fixture_command(&source, &["fetch", "-q", "origin"]);
+            let pr_head = crate::test_support::git_fixture_output(&path, &["rev-parse", "HEAD"]);
+            worktree::remove(worktree::WorktreeRemoveOptions {
+                id: intent.handle.clone(),
+                force: true,
+                cleanup_branch: true,
+                allow_unmerged_branch: true,
+                reason: None,
+                reaper: None,
+            })
+            .expect("retire the Cook workspace");
+            assert!(!path.exists());
+
+            assert_eq!(
+                retired_native_worktree_branch(&intent.handle).expect("retired lookup"),
+                Some("fix/rework".to_string())
+            );
+            assert!(resolve_native_worktree_mutation_target(&intent.handle)
+                .expect("a retired record is not an error")
+                .is_none());
+            let fresh = ensure_worktree_provision(&intent, &lifecycle).expect("rematerialize");
+            assert_eq!(fresh.action, WorktreeProvisionAction::Ensured);
+            assert_eq!(fresh.destination.ownership.handle, intent.handle);
+            assert_eq!(
+                fresh.destination.ownership.branch.as_deref(),
+                Some("fix/rework")
+            );
+            assert_eq!(
+                crate::test_support::git_fixture_output(&path, &["rev-parse", "HEAD"]),
+                pr_head
+            );
+            assert_eq!(
+                retired_native_worktree_branch(&intent.handle).expect("active lookup"),
+                None
+            );
         });
     }
 

@@ -18,8 +18,8 @@ Homeboy exposes one operational surface for local developers, CI, scheduled jobs
 homeboy review lint
 homeboy review test
 homeboy review
-homeboy bench
-homeboy trace
+homeboy workload run --kind bench
+homeboy workload run --kind trace
 homeboy release
 ```
 

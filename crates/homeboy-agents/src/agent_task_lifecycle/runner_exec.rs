@@ -33,12 +33,14 @@ pub fn record_runner_job_identity_in_store(
     runner_id: &str,
     runner_job_id: &str,
 ) -> Result<AgentTaskRunRecord> {
-    let mut record = lifecycle_store.read_record(&sanitize_run_id(run_id))?;
-    let metadata = record.ensure_metadata_object();
-    metadata.insert("runner_id".to_string(), json!(runner_id));
-    metadata.insert("runner_job_id".to_string(), json!(runner_job_id));
-    lifecycle_store.commit_record(&mut record)?;
-    Ok(record)
+    Ok(lifecycle_store
+        .mutate_record(&sanitize_run_id(run_id), |record| {
+            let metadata = record.ensure_metadata_object();
+            metadata.insert("runner_id".to_string(), json!(runner_id));
+            metadata.insert("runner_job_id".to_string(), json!(runner_job_id));
+            RecordMutation::RenewWorkspace
+        })?
+        .expect("runner identity annotation"))
 }
 
 /// Read the accepted runner binding without triggering status reconciliation.
@@ -1270,29 +1272,38 @@ pub fn record_lab_offload_submission_intent_in_store(
         handoff.payload_fingerprint = None;
         handoff
     });
-    let metadata = record.ensure_metadata_object();
-    metadata.insert(
-        "runner_submission_intent".to_string(),
-        json!({
-            "state": "preparing",
-            "submission_key": submission_key,
-            "runner_id": runner_id,
-            "canonical_workload": {
-                "run_id": run_id,
-                "remote_workspace": remote_workspace,
-                "remote_command": remote_command,
-            },
-            "secret_env_names": secret_env_names,
-        }),
-    );
-    metadata.insert("phase".to_string(), json!("waiting_for_runner_capacity"));
-    metadata.insert(
-        "phase_activity".to_string(),
-        json!("durable runner submission intent recorded; waiting for runner capacity"),
-    );
+    let annotate = |record: &mut AgentTaskRunRecord| {
+        let metadata = record.ensure_metadata_object();
+        metadata.insert(
+            "runner_submission_intent".to_string(),
+            json!({
+                "state": "preparing",
+                "submission_key": submission_key,
+                "runner_id": runner_id,
+                "canonical_workload": {
+                    "run_id": run_id,
+                    "remote_workspace": remote_workspace,
+                    "remote_command": remote_command,
+                },
+                "secret_env_names": secret_env_names,
+            }),
+        );
+        metadata.insert("phase".to_string(), json!("waiting_for_runner_capacity"));
+        metadata.insert(
+            "phase_activity".to_string(),
+            json!("durable runner submission intent recorded; waiting for runner capacity"),
+        );
+        true
+    };
     if record.lab_handoff() == keyed_handoff.as_ref() {
-        lifecycle_store.commit_record(&mut record)?;
+        record = lifecycle_store
+            .mutate_record(&run_id, |record| {
+                annotate(record);
+                RecordMutation::RenewWorkspace
+            })?
+            .expect("submission intent annotation");
     } else {
+        annotate(&mut record);
         lifecycle_store.advance_record(
             &mut record,
             AgentTaskAdvance::PendLabHandoff,

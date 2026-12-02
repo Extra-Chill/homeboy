@@ -49,7 +49,7 @@ impl Reservation {
 /// (`runner-daemons/<runner>/host/`), so a quiet window holds the one daemon
 /// every controller shares (#18017, #18063).
 fn path() -> Result<PathBuf> {
-    let state = state_path()?;
+    let state = crate::paths::daemon_state_file()?;
     let scope = state.parent().and_then(Path::parent).ok_or_else(|| {
         Error::internal_unexpected(format!(
             "daemon state path {} has no runner scope",

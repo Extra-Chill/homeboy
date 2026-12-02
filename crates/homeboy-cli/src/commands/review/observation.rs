@@ -130,7 +130,7 @@ pub(super) fn start(start: ReviewObservationStart<'_>) -> homeboy::core::Result<
         start.scope,
         start.changed_file_count,
     );
-    let record = NewRunRecord::builder("review")
+    let record = homeboy::core::observation::NewRunRecordBuilder::new("review")
         .optional_cwd_path(start.source_path)
         .command(review_observation_command(
             start.component_id.unwrap_or("pending-discovery"),

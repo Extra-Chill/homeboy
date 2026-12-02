@@ -1,3 +1,7 @@
+mod dashboard;
+
+pub use dashboard::run_status_probe_child;
+
 use clap::{Args, Subcommand, ValueEnum};
 use std::path::Path;
 
@@ -90,15 +94,8 @@ enum ProjectCommand {
         /// Project ID
         project_id: String,
     },
-    /// Show live server health and component versions for a project
-    Status {
-        /// Project ID
-        project_id: String,
-
-        /// Show only server health metrics, skip component versions
-        #[arg(long)]
-        health_only: bool,
-    },
+    /// Inspect project versions, workspace context, or local control-plane health
+    Status(dashboard::StatusArgs),
 }
 
 #[derive(Subcommand)]
@@ -215,8 +212,25 @@ enum BatchWorktreePolicyArg {
 
 pub type ProjectOutput = homeboy::core::project::ProjectReportOutput;
 
-pub fn run(args: ProjectArgs) -> CmdResult<ProjectOutput> {
+pub fn run(args: ProjectArgs) -> CmdResult<impl serde::Serialize> {
+    #[derive(serde::Serialize)]
+    #[serde(untagged)]
+    enum Output {
+        Project(Box<ProjectOutput>),
+        Status(Box<dashboard::StatusResult>),
+    }
     match args.command {
+        ProjectCommand::Status(args) => {
+            dashboard::run(args).map(|(output, code)| (Output::Status(Box::new(output)), code))
+        }
+        command => {
+            run_project(command).map(|(output, code)| (Output::Project(Box::new(output)), code))
+        }
+    }
+}
+
+fn run_project(command: ProjectCommand) -> CmdResult<ProjectOutput> {
+    match command {
         ProjectCommand::List => list(),
         ProjectCommand::Show { project_id } => show(&project_id),
         ProjectCommand::ResolvePath { path } => resolve_path(&path),
@@ -279,10 +293,7 @@ pub fn run(args: ProjectArgs) -> CmdResult<ProjectOutput> {
         ProjectCommand::Pin { command } => pin(command),
         ProjectCommand::Delete { project_id } => delete(&project_id),
         ProjectCommand::Init { project_id } => init(&project_id),
-        ProjectCommand::Status {
-            project_id,
-            health_only,
-        } => status(&project_id, health_only),
+        ProjectCommand::Status(_) => unreachable!("handled by run"),
     }
 }
 
@@ -522,54 +533,4 @@ fn pin(command: ProjectPinCommand) -> CmdResult<ProjectOutput> {
     };
 
     Ok((project::build_pin_output(action, &project_id, pin), 0))
-}
-
-fn status(project_id: &str, health_only: bool) -> CmdResult<ProjectOutput> {
-    homeboy::log_status!("project", "Checking '{}'...", project_id);
-
-    let report = project::status_report(project_id, health_only)?;
-    let exit_code = report
-        .health
-        .as_ref()
-        .is_some_and(|health| !health.state.is_healthy()) as i32;
-    Ok((project::build_status_output(project_id, report), exit_code))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::status;
-    use crate::test_support::with_isolated_home;
-
-    #[test]
-    fn status_returns_nonzero_when_a_configured_server_could_not_be_checked() {
-        with_isolated_home(|_| {
-            homeboy::core::server::save(&homeboy::core::server::Server {
-                id: "sandbox".to_string(),
-                host: "sandbox.example.test".to_string(),
-                user: "tester".to_string(),
-                port: 22,
-                identity_file: Some("/missing/homeboy-test-key".to_string()),
-                aliases: Vec::new(),
-                kind: None,
-                auth: None,
-                env: Default::default(),
-                runner: None,
-            })
-            .expect("save server");
-            homeboy::core::project::save(&homeboy::core::project::Project {
-                id: "sandbox-project".to_string(),
-                server_id: Some("sandbox".to_string()),
-                ..Default::default()
-            })
-            .expect("save project");
-
-            let (output, exit_code) = status("sandbox-project", true).expect("status");
-
-            assert_eq!(exit_code, 1);
-            assert_eq!(
-                output.extra.health.expect("health").next_action.as_deref(),
-                Some("homeboy server status sandbox")
-            );
-        });
-    }
 }

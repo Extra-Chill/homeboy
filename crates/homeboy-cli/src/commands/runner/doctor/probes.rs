@@ -7,10 +7,6 @@ use homeboy_extension_contract::api::v1::{
 };
 use types::{DiskProbe, HomeboyProbe, MemoryProbe, RunnerCapabilities, RunnerCheck, ToolProbe};
 
-pub(crate) fn tool_specs(runner: &Runner) -> Vec<RunnerToolSpec> {
-    RunnerToolRegistry::doctor_tools(runner)
-}
-
 pub(crate) fn capabilities_from(
     local_execution: bool,
     ssh_execution: bool,

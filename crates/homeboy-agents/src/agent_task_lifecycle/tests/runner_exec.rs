@@ -56,7 +56,7 @@ fn generic_runner_exec_adopts_and_reuses_a_direct_runner_exec_run() {
         let store = homeboy_core::observation::ObservationStore::open_initialized().expect("store");
         let direct = store
             .start_run(
-                homeboy_core::observation::NewRunRecord::builder("runner-exec")
+                homeboy_core::observation::NewRunRecordBuilder::new("runner-exec")
                     .command("homeboy runner exec lab".to_string())
                     .build(),
             )
@@ -471,7 +471,7 @@ fn terminal_runner_exec_projects_only_complete_valid_nested_run_references() {
     with_isolated_home(|_| {
         let store = homeboy_core::observation::ObservationStore::open_initialized().expect("store");
         let child = store
-            .start_run(homeboy_core::observation::NewRunRecord::builder("bench").build())
+            .start_run(homeboy_core::observation::NewRunRecordBuilder::new("bench").build())
             .expect("child run");
         let diagnostic = tempfile::NamedTempFile::new().expect("diagnostic");
         std::fs::write(diagnostic.path(), "child failure").expect("write diagnostic");
@@ -594,7 +594,7 @@ fn terminal_runner_exec_rejects_indirect_descendant_cycles() {
         .expect("parent run");
         let store = homeboy_core::observation::ObservationStore::open_initialized().expect("store");
         let child = store
-            .start_run(homeboy_core::observation::NewRunRecord::builder("bench").build())
+            .start_run(homeboy_core::observation::NewRunRecordBuilder::new("bench").build())
             .expect("child run");
         store
             .update_run_metadata(

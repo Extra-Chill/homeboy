@@ -128,11 +128,11 @@ pub struct AgentTaskPublicationTarget {
     /// Live base SHA observed immediately before publication, if available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publication_base_sha: Option<String>,
-    /// Commits the live base is ahead of the verified base at publication,
-    /// when both are observable (#17610). Non-zero means the candidate was
-    /// gated and published on a stale base.
+    /// Commits the live base holds beyond the original gated base, when observable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publication_base_behind_by: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication_base_reverified: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -377,6 +377,13 @@ impl AgentTaskPrDurableRun {
     }
 }
 
+pub struct AgentTaskReverifiedPublication {
+    pub commit_sha: String,
+    pub changed_files: Vec<String>,
+    pub gate_results: Vec<HomeboyGateResult>,
+    pub verified_commands: Vec<crate::agent_task_review_dossier::AgentTaskReviewVerifiedCommand>,
+}
+
 pub trait AgentTaskPrFinalizationBackend {
     fn publication_route(&mut self, _path: &str) -> Result<Option<AgentTaskPublicationRoute>> {
         Ok(None)
@@ -461,6 +468,20 @@ pub trait AgentTaskPrFinalizationBackend {
         _live_base_sha: &str,
     ) -> Option<u64> {
         None
+    }
+    /// Prepare and verify the exact commit to push when the Cook target has moved.
+    fn reverify_on_publication_base(
+        &mut self,
+        _options: &AgentTaskPrFinalizationOptions,
+        _promotion: &AgentTaskPromotionReport,
+        _live_base: &str,
+        _original_commit: &str,
+        _lifecycle_store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
+    ) -> Result<AgentTaskReverifiedPublication> {
+        Err(homeboy_core::Error::invalid_argument(
+            "publication_base",
+            "publication backend cannot re-verify on the current target tip",
+        ))
     }
     /// Validates the effective prospective identity before commit mutation.
     fn validate_publication_identity(&mut self, path: &str) -> Result<GitIdentityProof>;

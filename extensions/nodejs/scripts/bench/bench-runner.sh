@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Node.js bench runner for `homeboy bench`.
+# Node.js bench runner for `homeboy workload run --kind bench`.
 #
 # Discovers `bench/**/*.bench.{ts,mjs,js}` workloads under the component
 # root, runs each via the bench-runner.mjs harness, and writes the
@@ -11,7 +11,7 @@ set -euo pipefail
 #   HOMEBOY_EXTENSION_PATH       — path to this extension
 #   HOMEBOY_COMPONENT_PATH       — path to the Node.js project
 #   HOMEBOY_COMPONENT_ID         — component identifier
-#   HOMEBOY_BENCH_ITERATIONS     — iterations per workload (default 10)
+#   HOMEBOY_BENCH_ITERATIONS     — iterations per workload (`iterations` setting, default 10)
 #   HOMEBOY_BENCH_RESULTS_FILE   — where core wants the envelope written
 #   HOMEBOY_BENCH_LIST_ONLY      — when 1, emit scenario inventory only
 #   HOMEBOY_DEBUG                — verbose output

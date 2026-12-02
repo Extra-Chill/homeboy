@@ -180,15 +180,17 @@ fn cook_repo_selector_error(
 pub(crate) fn resolve_cook_repository(
     args: &mut AgentTaskCookArgs,
 ) -> homeboy::core::Result<Option<ResolvedCookRepository>> {
-    if let Some(repo) = args.dispatch.repo.as_deref() {
-        args.dispatch.repo = Some(resolve_cook_repo_selector(repo)?);
+    if let Some(repo) = args.dispatch.repo.primary() {
+        args.dispatch
+            .repo
+            .set_primary(resolve_cook_repo_selector(repo)?);
     }
     let selected = 'selection: {
-        let configured = match args.component.as_deref().or(args.dispatch.repo.as_deref()) {
+        let configured = match args.component.as_deref().or(args.dispatch.repo.primary()) {
             Some(name) => cook_components_for_repository_name(name)?,
             None => Vec::new(),
         };
-        if let (Some(repo), Some(id)) = (args.dispatch.repo.as_deref(), args.component.as_deref()) {
+        if let (Some(repo), Some(id)) = (args.dispatch.repo.primary(), args.component.as_deref()) {
             if let Some(component) = homeboy::core::component::inventory::registered_base()?
                 .iter()
                 .find(|c| c.id == id)
@@ -231,7 +233,7 @@ pub(crate) fn resolve_cook_repository(
             let resolved = cook_repository_identities_for_workspace(
                 flag,
                 value,
-                args.component.as_deref().or(args.dispatch.repo.as_deref()),
+                args.component.as_deref().or(args.dispatch.repo.primary()),
                 &configured,
             )?;
             source_identities.push((flag, resolved.clone()));
@@ -257,7 +259,7 @@ pub(crate) fn resolve_cook_repository(
                     .into_iter()
                     .flatten()
                     .any(|path| homeboy::core::git::repo_root(&path).is_some());
-                if args.dispatch.repo.is_some() {
+                if args.dispatch.repo.primary().is_some() {
                     break 'selection bind_cook_repository_identity_from_config(args, configured)?;
                 }
                 let reason = if supplied_git_checkout {
@@ -290,7 +292,7 @@ pub(crate) fn resolve_cook_repository(
             return Err(repository_identity_conflict_error(&source_identities));
         }
 
-        let selected = match args.component.as_deref().or(args.dispatch.repo.as_deref()) {
+        let selected = match args.component.as_deref().or(args.dispatch.repo.primary()) {
             Some(repo) => select_cook_repository_identity(repo, &candidates)?.ok_or_else(|| {
                 repository_identity_error(
                     format!("--repo `{repo}` does not match the supplied workspace repository"),
@@ -307,7 +309,9 @@ pub(crate) fn resolve_cook_repository(
                 ));
             }
         };
-        args.dispatch.repo = Some(selected.repository_name.clone());
+        args.dispatch
+            .repo
+            .set_primary(selected.repository_name.clone());
         let component = selected.component;
         let component_id = component.as_ref().map(|component| component.id.clone());
         args.component = component_id.clone();
@@ -380,7 +384,7 @@ pub(super) fn bind_cook_repository_identity_from_config(
     args: &mut AgentTaskCookArgs,
     configured: Vec<homeboy::core::component::Component>,
 ) -> homeboy::core::Result<Option<(homeboy::core::component::Component, Option<PathBuf>)>> {
-    let Some(repo) = args.dispatch.repo.clone() else {
+    let Some(repo) = args.dispatch.repo.primary().map(str::to_string) else {
         return Ok(None);
     };
     let requested = args.component.as_deref().unwrap_or(&repo);
@@ -436,7 +440,7 @@ pub(super) fn bind_cook_repository_identity_from_config(
     if component.is_none() && Path::new(&repo).is_dir() {
         identity["repository_path"] = Value::String(repo);
     }
-    args.dispatch.repo = Some(repository_name);
+    args.dispatch.repo.set_primary(repository_name);
     args.component = component_id;
     args.repository_identity = Some(identity);
     Ok(component.map(|component| (component, root)))
@@ -585,7 +589,7 @@ pub(super) fn cook_component_id(args: &AgentTaskCookArgs) -> Option<&str> {
                 .and_then(|identity| identity.get("component_id"))
                 .and_then(Value::as_str)
         })
-        .or(args.dispatch.repo.as_deref())
+        .or(args.dispatch.repo.primary())
 }
 
 pub(super) fn cook_components_for_repository_name(
@@ -898,7 +902,7 @@ pub(crate) fn existing_cook_caller_workspace(
         validate_cook_cwd_destination_identity(&path, handle)?;
     }
     Ok(Some(serde_json::json!({
-        "repository": resolved.dispatch.repo,
+        "repository": resolved.dispatch.repo.primary(),
         "working_directory": path,
     })))
 }

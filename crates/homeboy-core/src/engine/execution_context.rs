@@ -194,6 +194,23 @@ fn add_extension_override_hints(
             .and_then(serde_json::Value::as_str)
             .is_some_and(|problem| problem.contains("has no linked extensions that provide"))
     {
+        let config_root = match crate::paths::homeboy() {
+            Ok(root) => root,
+            Err(error) => return error,
+        };
+        for id in extension_overrides {
+            if !crate::paths::extension_in_root(&config_root, id).is_dir() {
+                return Error::invalid_argument(
+                    "extension",
+                    format!("extension '{id}' is not installed under {}", config_root.display()),
+                )
+                .with_hint("If this is an isolated Cook gate, pass --gate-extension-input to Cook to supply the extension.".to_string());
+            }
+            if let Err(error) = crate::extension::catalog::load_extension_in_root(&config_root, id)
+            {
+                return error;
+            }
+        }
         let override_list = extension_overrides.join(", ");
         let mut explicit_err = Error::validation_invalid_argument(
             "extension",
@@ -776,40 +793,6 @@ mod tests {
     }
 
     #[test]
-    fn resolve_with_component_accepts_component_scripts_for_capability() {
-        with_isolated_home(|_| {
-            let dir = TempDir::new().expect("temp dir");
-            let component = Component {
-                id: "script-owned".to_string(),
-                local_path: dir.path().to_string_lossy().to_string(),
-                scripts: Some(crate::component::ComponentScriptsConfig {
-                    fuzz: vec!["node fuzz-runner.mjs".to_string()],
-                    ..Default::default()
-                }),
-                ..Component::default()
-            };
-            let options = ResolveOptions::with_capability(
-                "script-owned",
-                None,
-                ExtensionCapability::Fuzz,
-                Vec::new(),
-            );
-
-            let ctx = resolve_with_component(&options, Some(component))
-                .expect("component scripts should satisfy fuzz context");
-
-            assert_eq!(ctx.extension_id, None);
-            assert_eq!(ctx.extension_path, None);
-            assert_eq!(
-                ctx.component
-                    .script_commands(ExtensionCapability::Fuzz)
-                    .len(),
-                1
-            );
-        });
-    }
-
-    #[test]
     fn resolve_capability_raw_path_reports_unsupported_shape() {
         let dir = TempDir::new().expect("temp dir");
         let root = dir.path();
@@ -950,7 +933,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_extension_override_suggests_single_declared_extension() {
+    fn gate_extension_override_distinguishes_missing_from_unsupported() {
         with_isolated_home(|home| {
             write_extension(
                 home,
@@ -975,11 +958,30 @@ mod tests {
             );
             options.extension_overrides = vec!["php".to_string()];
 
-            let err = resolve_with_component(&options, Some(component))
+            let err = resolve_with_component(&options, Some(component.clone()))
                 .expect_err("unknown override should fail");
+            let config_root = crate::paths::homeboy().unwrap();
+            assert!(
+                err.message.contains(&format!(
+                    "extension 'php' is not installed under {}",
+                    config_root.display()
+                )),
+                "{err}"
+            );
+            assert!(err
+                .hints
+                .iter()
+                .any(|hint| hint.message.contains("--gate-extension-input")));
 
+            write_extension(home, "php", r#""test": { "extension_script": "test.sh" }"#);
+            let err = resolve_with_component(&options, Some(component))
+                .expect_err("installed override without lint should fail");
             assert_eq!(err.code, ErrorCode::ValidationInvalidArgument);
-            assert!(err.message.contains("does not declare lint support"));
+            assert!(
+                err.message
+                    .contains("is installed but does not declare lint support"),
+                "{err}"
+            );
             assert!(err.hints.iter().any(|hint| {
                 hint.message
                     .contains("Upgrade or refresh the runner extension")

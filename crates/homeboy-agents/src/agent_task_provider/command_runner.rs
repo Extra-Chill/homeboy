@@ -13,6 +13,7 @@ use crate::agent_task_executor_evidence::{
 use crate::agent_task_process_containment::{
     contained_group_recovery_commands, AgentTaskProcessContainment, AgentTaskProcessSupervisor,
 };
+use crate::agent_task_process_sweep::SweptProcess;
 use homeboy_core::error::posix_quote_arg;
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -778,11 +779,13 @@ fn annotate_transient_retry(outcome: &mut AgentTaskOutcome, attempts: u32, exhau
 pub(super) struct ProviderContainmentReport {
     leader_pid: Option<u32>,
     cleanup_errors: Vec<String>,
+    swept: Vec<SweptProcess>,
 }
 
 impl ProviderContainmentReport {
     fn record(&mut self, supervisor: &AgentTaskProcessSupervisor, result: Result<(), String>) {
         self.leader_pid = supervisor.leader_pid();
+        self.swept = supervisor.swept_processes().to_vec();
         if let Err(error) = result {
             self.cleanup_errors.push(error);
         }
@@ -792,6 +795,28 @@ impl ProviderContainmentReport {
     /// in the run record distinguishes "the provider tree is gone" from "three
     /// compiler processes are still burning the host".
     fn annotate(&self, outcome: &mut AgentTaskOutcome) {
+        if !self.swept.is_empty() {
+            // Processes that outlived the provider's process group are leaks
+            // even when Homeboy killed them; name each one in the evidence.
+            push_unique_diagnostic(
+                &mut outcome.diagnostics,
+                "agent_task.provider_descendants_swept".to_string(),
+                format!(
+                    "{} provider descendant process(es){} outlived the provider process group and had to be swept",
+                    self.swept.len(),
+                    self.leader_pid
+                        .map(|pid| format!(" (leader pid {pid})"))
+                        .unwrap_or_default()
+                ),
+                json!({
+                    "leader_pid": self.leader_pid,
+                    "processes": self.swept,
+                    "remediation_hints": [
+                        "Run long jobs in the foreground of the provider's tool call; Homeboy terminates anything the attempt leaves running before it removes the attempt workspace."
+                    ],
+                }),
+            );
+        }
         if self.cleanup_errors.is_empty() {
             return;
         }
@@ -1167,7 +1192,7 @@ pub(super) fn run_materialized_provider_command_once(
     // process itself — reaps the descendants instead of only the direct child
     // (#11477). Fail closed: an uncontainable provider is one whose orphans
     // nothing can reap.
-    let containment = match AgentTaskProcessContainment::prepare(&mut command_builder) {
+    let mut containment = match AgentTaskProcessContainment::prepare(&mut command_builder) {
         Ok(containment) => containment,
         Err(error) => {
             return failure_outcome(
@@ -1183,6 +1208,15 @@ pub(super) fn run_materialized_provider_command_once(
             )
         }
     };
+
+    // A Cook attempt owns its workspace and Homeboy deletes it once the
+    // attempt is terminal, so anything still running there is a leaked
+    // provider descendant (#20215). A caller's own checkout is never swept.
+    if request.request.workspace.attempt.is_some() {
+        if let Some(root) = attestation_root.as_deref() {
+            containment.sweep_workspace(root);
+        }
+    }
 
     let child = match command_builder.spawn() {
         Ok(child) => child,
@@ -1398,6 +1432,7 @@ pub(super) fn run_materialized_provider_command_once(
                         descendant_activity_events = descendant_activity_events.saturating_add(1);
                     }
                     descendant_activity = current_activity;
+                    child.observe_descendants();
                     if let Some(root) = attestation_root.as_deref() {
                         let current_workspace_progress = workspace_progress_snapshot(root);
                         if workspace_progress_advanced(

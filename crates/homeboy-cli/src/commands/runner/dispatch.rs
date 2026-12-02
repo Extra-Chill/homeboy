@@ -1,4 +1,4 @@
-use homeboy::core::observation::{NewRunRecord, ObservationStore, RunStatus};
+use homeboy::core::observation::{ObservationStore, RunStatus};
 use homeboy::core::server::RunnerSettings;
 use homeboy::runner::runners::{self as runner, RunnerExecOutput};
 use serde_json::Value;
@@ -34,6 +34,17 @@ fn record_runner_intervention(
 
 pub fn run(args: RunnerArgs) -> CmdResult<RunnerCommandOutput> {
     match args.command {
+        RunnerCommand::SourcePackage { path } => {
+            let verdict =
+                homeboy::runner::runner_staging_operation::scan_source_package(&path).verdict;
+            let exit_code = i32::from(!verdict.valid);
+            Ok((
+                RunnerCommandOutput::SourcePackage {
+                    source_package: Box::new(verdict),
+                },
+                exit_code,
+            ))
+        }
         RunnerCommand::Add {
             json,
             skip_existing,
@@ -818,7 +829,7 @@ impl RefreshProgress {
         let started = Instant::now();
         let admission_progress = refresh_progress_payload(requested_mode, false, started);
         let run = store.start_run(
-            NewRunRecord::builder("runner_refresh_homeboy")
+            homeboy::core::observation::NewRunRecordBuilder::new("runner_refresh_homeboy")
                 .component_id(runner_id)
                 .command("homeboy runner refresh-homeboy")
                 .current_homeboy_version()
@@ -1104,7 +1115,7 @@ mod tests {
         let store = ObservationStore::open_initialized().expect("observation store");
         let run = store
             .start_run(
-                NewRunRecord::builder("runner_refresh_homeboy")
+                homeboy::core::observation::NewRunRecordBuilder::new("runner_refresh_homeboy")
                     .component_id(runner_id)
                     .command("homeboy runner refresh-homeboy")
                     .current_homeboy_version()
@@ -1242,6 +1253,7 @@ mod tests {
                 updated_fields: Vec::new(),
                 phase_summary: Vec::new(),
                 daemon_refreshed: false,
+                readopted_jobs: 0,
                 selected_binary_path: "/runner/homeboy".to_string(),
                 reconnect_required: false,
                 followup_commands: Vec::new(),
@@ -1277,6 +1289,7 @@ mod tests {
                 bootstrap_provenance: None,
                 rollback: None,
                 path_binaries: Vec::new(),
+                restart_deferred: None,
                 build_transcript: None,
                 artifacts: None,
             };
@@ -1339,6 +1352,7 @@ mod tests {
                 updated_fields: Vec::new(),
                 phase_summary: Vec::new(),
                 daemon_refreshed: false,
+                readopted_jobs: 0,
                 selected_binary_path: "/runner/homeboy".to_string(),
                 reconnect_required: false,
                 followup_commands: Vec::new(),
@@ -1347,6 +1361,7 @@ mod tests {
                 bootstrap_provenance: None,
                 rollback: None,
                 path_binaries: Vec::new(),
+                restart_deferred: None,
                 build_transcript: Some("stdout:\nbuild complete\n\nstderr:\n".to_string()),
                 artifacts: None,
             };

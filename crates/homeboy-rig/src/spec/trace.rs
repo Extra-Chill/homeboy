@@ -1,5 +1,5 @@
 //! Trace-workload schema for rig specs — variant/profile/guardrail/experiment
-//! and public-preview tunnel declarations consumed by `homeboy trace`.
+//! and public-preview tunnel declarations for the `trace` workload kind.
 
 pub use homeboy_extension_contract::{
     TraceDependencySpec, TraceNativePublicPreviewSpec, TracePreviewAssetFanoutSpec,

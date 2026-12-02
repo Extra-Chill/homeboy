@@ -191,7 +191,7 @@ pub(super) fn run_setup_with_retry(
     // Persist the runtime env the extension's provider discovers now that setup
     // has run. On a Lab runner, setup configures runner-local state (e.g. a
     // freshly built Managed Sandbox core module path); persisting the resolved env
-    // lets a later capability execution (`homeboy fuzz run`) replay the same
+    // lets a later capability execution (`homeboy workload run --kind fuzz`) replay the same
     // effective runtime env without manual operator injection. Persistence is
     // best-effort: a discovery failure must not fail an otherwise-successful
     // setup.
@@ -1196,7 +1196,7 @@ mod tests {
             .parse::<u32>()
             .expect("numeric descendant pid");
         assert!(
-            !homeboy_core::process::pid_is_running(pid),
+            !homeboy_engine_primitives::command::process_is_running(pid),
             "session-escaping descendant {pid} outlived its capability owner"
         );
     }
@@ -1246,7 +1246,7 @@ mod tests {
         // message (#13128).
         assert!(output.stderr.contains("output pipes remained open"));
         assert!(
-            homeboy_core::process::pid_is_running(pid as u32),
+            homeboy_engine_primitives::command::process_is_running(pid as u32),
             "fixture escapee must outlive marker cleanup to prove incomplete discovery"
         );
 
@@ -1273,7 +1273,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(25));
         }
         assert!(
-            !homeboy_core::process::pid_is_running(pid as u32),
+            !homeboy_engine_primitives::command::process_is_running(pid as u32),
             "fixture escapee process group must be gone after cleanup"
         );
         assert!(

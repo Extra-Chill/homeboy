@@ -240,11 +240,15 @@ fn release_installer_writes_only_the_stage_and_never_the_live_binary() {
         .expect("create release archive")
         .success());
 
+    // The first archive transfer stalls (curl exit 28) after a partial
+    // write; the installer must retry it as a resumed (`-C -`) transfer.
+    let stalled_once = temp.path().join("stalled-once");
     write_executable_fixture(
         &tools.join("curl"),
         &format!(
-            "#!/bin/sh\nout=\nfor arg in \"$@\"; do [ \"$previous\" = -o ] && out=\"$arg\"; previous=\"$arg\"; done\ncase \"$out\" in *.sha256) printf 'unused  {TARGET}.tar.xz\\n' > \"$out\" ;; *) cp '{}' \"$out\" ;; esac\n",
-            archive.display()
+            "#!/bin/sh\nout=\nresume=\nfor arg in \"$@\"; do [ \"$previous\" = -o ] && out=\"$arg\"; [ \"$previous\" = -C ] && [ \"$arg\" = - ] && resume=1; previous=\"$arg\"; done\ncase \"$out\" in *.sha256) printf 'unused  {TARGET}.tar.xz\\n' > \"$out\" ;; *) if [ ! -e '{stalled}' ]; then : > '{stalled}'; head -c 16 '{archive}' > \"$out\"; exit 28; fi; [ -n \"$resume\" ] || exit 2; cp '{archive}' \"$out\" ;; esac\n",
+            stalled = stalled_once.display(),
+            archive = archive.display()
         ),
     );
     write_executable_fixture(&tools.join("sha256sum"), "#!/bin/sh\necho 'OK'\n");
@@ -277,6 +281,11 @@ fn release_installer_writes_only_the_stage_and_never_the_live_binary() {
         "the release installer replaced the live binary before Rust verified the candidate: {output:?}"
     );
     assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("Download attempt 1 failed (curl exit 28); resuming"),
+        "{output:?}"
+    );
     assert_eq!(
         std::fs::read_to_string(&staged).expect("staged candidate"),
         candidate_bytes

@@ -14,6 +14,8 @@ const { minimum_version: REQUIRED_WP_CODEBOX_VERSION } = require('../wordpress.j
 const BROWSER_PREVIEW_SCHEMA = 'wp-codebox/browser-contained-site-open/v1';
 const MANAGED_IDENTITY_SCHEMA = 'homeboy/wp-codebox-managed-runtime-identity/v1';
 const DEFAULT_DESCRIPTOR_PROBE_TIMEOUT_MS = 30_000;
+const DEFAULT_VERSION_PROBE_TIMEOUT_MS = 30_000;
+const VERSION_PROBE_OUTPUT_LIMIT = 512;
 
 function selectWpCodeboxRuntime(options = {}) {
   const env = options.env || process.env;
@@ -76,16 +78,9 @@ function preflightWpCodeboxRuntime(options = {}) {
     return failure(selection, requiredVersion, '', `wp_codebox_${selection.selected.source}_binary_missing`, 'homeboy extension setup wordpress');
   }
   const invocation = wpCodeboxCommand(selection.selected.path);
-  const result = (options.spawnSync || spawnSync)(invocation.command, [...invocation.args, '--version'], {
-    encoding: 'utf8', env: options.env || process.env, timeout: options.timeoutMs || 5_000,
-  });
-  const version = parseVersion(`${result.stdout || ''}\n${result.stderr || ''}`);
-  if (result.error || result.status !== 0 || !version) {
-    return failure(selection, requiredVersion, version, 'wp_codebox_version_probe_failed', 'homeboy extension setup wordpress');
-  }
-  if (compareVersions(version, requiredVersion) < 0) {
-    return failure(selection, requiredVersion, version, 'wp_codebox_version_too_old', 'homeboy extension setup wordpress');
-  }
+  const probe = preflightWpCodeboxVersion(invocation.command, invocation.args, selection, requiredVersion, options);
+  if (probe.failure) { return probe.failure; }
+  const { version } = probe;
 	const descriptorProbe = probeWpCodeboxRuntimeDescriptorResult(selection.selected.path, options);
 	if (descriptorProbe.reason) {
 		return failure(selection, requiredVersion, version, descriptorProbe.reason, 'homeboy extension setup wordpress');
@@ -112,16 +107,9 @@ function preflightWpCodeboxCommand(command, options = {}) {
   if (managed && managedCacheUpdateInProgress(managedInstallDir(options), options)) {
     return failure({ selected, candidates: {} }, requiredVersion, '', 'wp_codebox_managed_updating', 'retry after the managed WP Codebox cache update completes');
   }
-  const result = (options.spawnSync || spawnSync)(binary, [...args, '--version'], {
-    encoding: 'utf8', env: options.env || process.env, timeout: options.timeoutMs || 5_000,
-  });
-  const version = parseVersion(`${result.stdout || ''}\n${result.stderr || ''}`);
-  if (result.error || result.status !== 0 || !version) {
-    return failure({ selected, candidates: {} }, requiredVersion, version, 'wp_codebox_version_probe_failed', 'homeboy extension setup wordpress');
-  }
-  if (compareVersions(version, requiredVersion) < 0) {
-    return failure({ selected, candidates: {} }, requiredVersion, version, 'wp_codebox_version_too_old', 'homeboy extension setup wordpress');
-  }
+  const probe = preflightWpCodeboxVersion(binary, args, { selected, candidates: {} }, requiredVersion, options);
+  if (probe.failure) { return probe.failure; }
+  const { version } = probe;
 	const descriptorProbe = probeWpCodeboxRuntimeDescriptorResult(binary, options, args);
 	if (descriptorProbe.reason) {
 		return failure({ selected, candidates: {} }, requiredVersion, version, descriptorProbe.reason, 'homeboy extension setup wordpress');
@@ -133,6 +121,47 @@ function preflightWpCodeboxCommand(command, options = {}) {
     return failure({ selected, candidates: {} }, requiredVersion, version, 'wp_codebox_managed_source_identity_invalid', 'homeboy extension setup wordpress');
   }
   return { ready: true, required_version: requiredVersion, selected: { ...selected, version }, candidates: {}, remediation: '' };
+}
+
+function preflightWpCodeboxVersion(binary, args, selection, requiredVersion, options) {
+  const timeoutMs = options.timeoutMs || DEFAULT_VERSION_PROBE_TIMEOUT_MS;
+  const result = (options.spawnSync || spawnSync)(binary, [...args, '--version'], {
+    encoding: 'utf8', env: options.env || process.env, timeout: timeoutMs,
+  });
+  const failProbe = (probeCause, diagnostic, remediation = '') => ({
+    failure: {
+      ...failure(selection, requiredVersion, '', 'wp_codebox_version_probe_failed', remediation),
+      probe_cause: probeCause,
+      diagnostic,
+    },
+  });
+  const setup = 'homeboy extension setup wordpress';
+  if (result.error?.code === 'ETIMEDOUT' || result.signal) {
+    const diagnostic = result.error?.code === 'ETIMEDOUT'
+      ? `Version probe timed out after ${timeoutMs} ms`
+      : `Version probe terminated by ${result.signal} (within a ${timeoutMs} ms budget)`;
+    return failProbe('timeout', diagnostic, 'The runner may be overloaded. Retry when the load subsides');
+  }
+  if (result.error) {
+    return failProbe('spawn_error', `Version probe could not start or complete (${result.error.code || result.error.name})`, setup);
+  }
+  if (result.status !== 0) {
+    return failProbe('nonzero_exit', `Version probe exited with status ${result.status}; stderr: ${versionProbeOutput(result.stderr)}`, setup);
+  }
+  const version = parseVersion(`${result.stdout || ''}\n${result.stderr || ''}`);
+  if (!version) {
+    return failProbe('unparsable_version', `Version probe returned no parseable version; stdout: ${versionProbeOutput(result.stdout)}`);
+  }
+  if (compareVersions(version, requiredVersion) < 0) {
+    return { failure: failure(selection, requiredVersion, version, 'wp_codebox_version_too_old', setup) };
+  }
+  return { version };
+}
+
+function versionProbeOutput(output) {
+  const text = (output || '').trim();
+  const excerpt = JSON.stringify(text.slice(0, VERSION_PROBE_OUTPUT_LIMIT));
+  return text.length > VERSION_PROBE_OUTPUT_LIMIT ? `${excerpt} (truncated)` : excerpt;
 }
 
 function managedCommandBinary(binary, args, options = {}) {
@@ -242,6 +271,16 @@ function managedIdentityMatches(bin, options = {}) {
 
 function failure(selection, requiredVersion, version, reason, remediation) {
   return { ready: false, required_version: requiredVersion, selected: { ...selection.selected, version }, candidates: selection.candidates, reason, remediation };
+}
+
+function formatWpCodeboxPreflightFailure(result, context) {
+  const heading = context ? `WP Codebox ${context} preflight failed: ${result.reason};` : `WP Codebox ${result.reason}:`;
+  const executable = result.selected.path || 'no executable';
+  if (result.probe_cause) {
+    const advice = result.probe_cause === 'timeout' ? result.remediation : result.remediation && `Run ${result.remediation}`;
+    return `${heading} ${result.diagnostic} at ${executable}.${advice ? ` ${advice}.` : ''}`;
+  }
+  return `${heading} required >=${result.required_version}, observed ${result.selected.version || 'unavailable'} at ${executable}. Run ${result.remediation}.`;
 }
 
 function candidate(value, source, options) {
@@ -393,12 +432,12 @@ function resolveReadyWpCodeboxRuntime(options = {}) {
   const settings = { ...settingsFromEnv(env), ...(options.settings || {}) };
   const runtime = preflightWpCodeboxRuntime({ ...options, env, settings });
   if (!runtime.ready) {
-    throw new Error(`WP Codebox runtime preflight failed: ${runtime.reason}; required >=${runtime.required_version}, observed ${runtime.selected.version || 'unavailable'} at ${runtime.selected.path || 'no executable'}. Run ${runtime.remediation}.`);
+    throw new Error(formatWpCodeboxPreflightFailure(runtime, 'runtime'));
   }
   const invocation = wpCodeboxCommand(runtime.selected.path);
   const command = preflightWpCodeboxCommand([invocation.command, ...invocation.args], { ...options, env, settings });
   if (!command.ready) {
-    throw new Error(`WP Codebox command preflight failed: ${command.reason}; required >=${command.required_version}, observed ${command.selected.version || 'unavailable'} at ${command.selected.path || 'no executable'}. Run ${command.remediation}.`);
+    throw new Error(formatWpCodeboxPreflightFailure(command, 'command'));
   }
   return { ...runtime, invocation };
 }
@@ -410,6 +449,7 @@ module.exports = {
   MANAGED_IDENTITY_SCHEMA,
   compareVersions,
   parseVersion,
+  formatWpCodeboxPreflightFailure,
 	installedExtensionSettingDefaults,
 	homeboySettings,
 	preflightWpCodeboxCommand,

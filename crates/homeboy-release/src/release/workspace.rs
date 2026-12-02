@@ -1,3 +1,4 @@
+use homeboy_engine_primitives::text::short_sha;
 use std::path::Path;
 
 use crate::release::operation_record::{FinalizationClaim, OperationRecord, OperationRecordStore};
@@ -56,7 +57,7 @@ impl ReleaseWorkspace {
         let branch = format!(
             "release-{}-{}-{}",
             component.id,
-            &source_sha[..12],
+            short_sha(&source_sha),
             &owner_id.simple().to_string()[..12]
         );
         let handle = worktree::handle_for_branch(&component.id, &branch);

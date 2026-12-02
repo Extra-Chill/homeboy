@@ -1,4 +1,4 @@
-use homeboy::core::observation::{NewRunRecord, ObservationStore};
+use homeboy::core::observation::ObservationStore;
 use homeboy::core::test_support::{HermeticTestContext, TestBinary};
 use homeboy_engine_primitives::content_hash::sha256_hex;
 use serde_json::Value;
@@ -10,7 +10,7 @@ fn adapter_backed_contract_preserves_stdout_and_output_file_envelopes() {
     let dir = tempfile::tempdir().expect("tempdir");
     let output_path = dir.path().join("manifest.json");
     let output = Command::new(homeboy_bin())
-        .args(["contract", "manifest", "--output"])
+        .args(["extension", "contract", "manifest", "--output"])
         .arg(&output_path)
         .env("HOMEBOY_NO_UPDATE_CHECK", "1")
         .output()
@@ -63,7 +63,7 @@ fn artifact_get_handle_keeps_artifact_bytes_separate_from_json_output() {
     std::fs::write(&source, bytes).expect("write source");
     let store = ObservationStore::open_initialized_in_roots(&context.path_roots()).expect("store");
     let run = store
-        .start_run(NewRunRecord::builder("bench").build())
+        .start_run(homeboy::core::observation::NewRunRecordBuilder::new("bench").build())
         .expect("run");
     store
         .record_artifact_with_metadata(
@@ -73,8 +73,9 @@ fn artifact_get_handle_keeps_artifact_bytes_separate_from_json_output() {
             serde_json::json!({"failure_diagnostic": true, "name": "recorded.bin"}),
         )
         .expect("record artifact");
+    let run_id = run.id;
     let handle = store
-        .bounded_artifact_projection_for_runs(&[run.id], 1)
+        .bounded_artifact_projection_for_runs(std::slice::from_ref(&run_id), 1)
         .expect("projection")
         .diagnostic_handle
         .expect("handle");
@@ -97,7 +98,17 @@ fn artifact_get_handle_keeps_artifact_bytes_separate_from_json_output() {
         let envelope: Value = serde_json::from_slice(&output.stdout).expect("JSON result");
         assert_eq!(envelope["schema"], "homeboy/command-result/v3");
         assert_eq!(envelope["success"], true);
-        let destination = context.root().join(destination);
+        let destination = if flags.is_empty() {
+            assert!(!context.root().join(destination).exists());
+            context
+                .path_roots()
+                .artifacts()
+                .join("runner/controller")
+                .join(&run_id)
+                .join(destination)
+        } else {
+            context.root().join(destination)
+        };
         let fetched = std::fs::read(&destination).expect("read fetched artifact");
         assert_eq!(fetched, bytes);
         let result = &envelope["data"]["payload"];
@@ -136,6 +147,64 @@ fn artifact_get_handle_keeps_artifact_bytes_separate_from_json_output() {
         std::fs::read(destination).expect("unchanged destination"),
         b"keep this file"
     );
+}
+
+#[test]
+fn artifact_get_and_show_leave_the_working_directory_untouched() {
+    let context = HermeticTestContext::new();
+    let cwd = tempfile::tempdir().unwrap();
+    let roots = context.path_roots();
+    let store = ObservationStore::open_initialized_in_roots(&roots).unwrap();
+    let run = store
+        .start_run(homeboy::core::observation::NewRunRecordBuilder::new("bench").build())
+        .unwrap();
+    let source = context.root().join("fixture.log");
+    let contents = format!("{}marker\nerror: missing browser\nend\n", "x".repeat(1000));
+    let bytes = contents.as_bytes();
+    std::fs::write(&source, bytes).unwrap();
+    let artifact = store
+        .record_artifact_with_metadata(
+            &run.id,
+            "log",
+            &source,
+            serde_json::json!({"name":"download.log"}),
+        )
+        .unwrap();
+    let invoke = |verb| {
+        let mut command = context.command(TestBinary::HomeboyFixture);
+        command
+            .current_dir(cwd.path())
+            .args(["runs", "artifact", verb, &run.id, &artifact.id]);
+        command
+    };
+    let output = invoke("show").args(["--tail", "2"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"error: missing browser\nend\n");
+    let output = invoke("show")
+        .args(["--grep", "missing browser"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"error: missing browser\n");
+    let output = invoke("show").args(["--grep", "marker"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let excerpt = String::from_utf8(output.stdout).unwrap();
+    assert!(excerpt.ends_with("marker\n") && excerpt.len() < 100);
+    assert!(!roots.artifacts().join("runner").exists());
+    let output = invoke("get").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let path = roots
+        .artifacts()
+        .join("runner/controller")
+        .join(&run.id)
+        .join("download.log");
+    assert_eq!(
+        envelope["data"]["payload"]["output_path"],
+        path.to_str().unwrap()
+    );
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+    assert_eq!(cwd.path().read_dir().unwrap().count(), 0);
 }
 
 fn assert_canonical_self_identity_envelope(bytes: &[u8]) {

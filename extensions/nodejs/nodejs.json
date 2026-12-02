@@ -31,8 +31,6 @@
     "trace.results": true,
     "trace.artifacts": true,
     "fix.results": true,
-    "fuzz.results": true,
-    "fuzz.artifacts": true,
     "annotations": false
   },
   "diagnostics": {
@@ -94,18 +92,6 @@
       "produces": [
         { "kind": "artifact", "name": "trace.results" },
         { "kind": "artifact", "name": "trace.artifacts" }
-      ]
-    },
-    {
-      "id": "nodejs.fuzz-results",
-      "phase": "result",
-      "invocation": { "script": "scripts/fuzz/fuzz-runner.sh" },
-      "produces": [
-        {
-          "kind": "artifact",
-          "name": "fuzz.results",
-          "schema": "homeboy/fuzz-campaign/v1"
-        }
       ]
     }
   ],
@@ -263,46 +249,19 @@
       "strategy": "file_args"
     }
   },
-  "bench": {
-    "extension_script": "scripts/bench/bench-runner.sh"
-  },
-  "trace": {
-    "extension_script": "scripts/trace/trace-runner.sh"
-  },
-  "fuzz": {
-    "extension_script": "scripts/fuzz/fuzz-runner.sh",
-    "capabilities": ["nodejs-fuzz-workload"],
-    "workload_json_probes": [
-      {
-        "path": "package.json",
-        "pointer": "/scripts/fuzz",
-        "id": "package-script-fuzz",
-        "label": "package.json scripts.fuzz",
-        "description": "The package.json fuzz script executed by the Node.js fuzz runner."
-      }
-    ],
-    "runtime_helpers": [
-      { "id": "runtime-settings" }
-    ],
-    "env": [
-      "HOMEBOY_FUZZ_RESULTS_FILE",
-      "HOMEBOY_FUZZ_EXECUTION_REQUEST_FILE",
-      "HOMEBOY_FUZZ_SEQUENCE_PLAN_FILE",
-      "HOMEBOY_FUZZ_ARTIFACTS_DIR",
-      "HOMEBOY_FUZZ_WORKLOAD_ID",
-      "HOMEBOY_FUZZ_WORKLOAD_PATH",
-      "HOMEBOY_FUZZ_WORKLOAD_ROOT",
-      "HOMEBOY_FUZZ_RUN_ID",
-      "HOMEBOY_FUZZ_SEED",
-      "HOMEBOY_FUZZ_INVENTORY_FILE",
-      "HOMEBOY_FUZZ_SHARED_STATE",
-      "HOMEBOY_FUZZ_MAX_DURATION",
-      "HOMEBOY_FUZZ_GATE_PROFILE",
-      "HOMEBOY_FUZZ_ALLOW_DESTRUCTIVE",
-      "HOMEBOY_FUZZ_ISOLATION"
-    ]
-  },
   "workloads": {
+    "bench": {
+      "script": "scripts/workload/bench-workload.sh",
+      "runtime_helpers": [
+        { "id": "runtime-settings" }
+      ],
+      "list_probes": [{ "type": "script" }],
+      "compare": {
+        "metrics": [
+          { "name": "p95_ms", "per_case": true, "direction": "lower_is_better", "regression_threshold": 5.0 }
+        ]
+      }
+    },
     "fuzz": {
       "script": "scripts/workload/fuzz-workload.sh",
       "env": ["HOMEBOY_NODE_FUZZ_COMMAND", "HOMEBOY_NODE_FUZZ_SCRIPT"],
@@ -330,6 +289,12 @@
         "findings_key": "fingerprint"
       },
       "safety_class": "read_only"
+    },
+    "trace": {
+      "script": "scripts/workload/trace-workload.sh",
+      "list_probes": [
+        { "type": "script" }
+      ]
     }
   },
   "actions": [
