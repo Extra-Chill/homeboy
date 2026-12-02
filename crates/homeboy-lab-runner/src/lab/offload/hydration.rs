@@ -1732,7 +1732,7 @@ mod tests {
 
             let cli = FakeBinGuard::install(
                 "homeboy",
-                "#!/bin/sh\nset -eu\ntest \"$1 $2 $3\" = 'review test --path'\ntest \"$4\" = \"$(pwd -P)\"\ntest -f ../../packages/autoloader/composer.json\ntest -f vendor/autoload.php\n",
+                "#!/bin/sh\nset -eu\ntest \"$1 $2 $3\" = 'review test --path'\ntest \"$4\" = \"$(pwd -P)\"\ntest -f ../../packages/autoloader/composer.json\ntest -f vendor/autoload.php\nprintf 'OK (1 test, 1 assertion)\\n'\n",
             );
             let args = ["homeboy", "review", "test", "--path", scope].map(str::to_string);
             let request = LabOffloadRequest {
@@ -1750,7 +1750,7 @@ mod tests {
             );
             let stage = prepare_lab_offload_workspace_stage(
                 &request,
-                contract,
+                contract.clone(),
                 base_lab_plan(None),
                 runner_id,
                 &component,
@@ -1768,7 +1768,7 @@ mod tests {
                 runner_id,
                 &stage.synced.local_path,
                 &stage.remote_cwd,
-                stage.plan,
+                stage.plan.clone(),
                 None,
                 None,
                 scoped_path,
@@ -1780,14 +1780,38 @@ mod tests {
             assert_eq!(output.steps.len(), 1);
             let cwd = workspace_command_cwd(&stage.remote_cwd, scoped_path);
             assert_eq!(output.steps[0].package_root.as_deref(), Some(cwd.as_str()));
+            let workload = build_lab_runner_workload_for_dispatched_command(
+                LabRunnerWorkloadBuildInput {
+                    plan: &stage.plan,
+                    command: &contract,
+                    capture_patch: false,
+                    mutation_flag: None,
+                    allow_dirty_lab_workspace: false,
+                    runner_id,
+                    runner_mode: "local",
+                    assignment_source: "test",
+                    status: "offloaded",
+                    remote_workspace: Some(&stage.remote_cwd),
+                    execution_cwd: Some(&cwd),
+                    fallback_reason: None,
+                    workspace_mapping_ref: None,
+                    proof_id: None,
+                },
+                &stage.command,
+            );
             let (output, code) = crate::exec(
                 runner_id,
-                RunnerExecOptions::raw_command(stage.command)
-                    .with_cwd(&cwd)
-                    .without_evidence_mirror(),
+                RunnerExecOptions {
+                    lab_runner_workload: Some(workload),
+                    source_snapshot: Some(stage.source_snapshot),
+                    ..RunnerExecOptions::raw_command(stage.command)
+                        .with_cwd(&cwd)
+                        .without_evidence_mirror()
+                },
             )
-            .expect("run staged review command");
+            .expect("run staged review command with its workload");
             assert_eq!(code, 0, "{}", output.stderr);
+            assert_eq!(output.stdout.trim(), "OK (1 test, 1 assertion)");
         });
     }
 

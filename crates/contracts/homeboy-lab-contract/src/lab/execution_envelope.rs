@@ -103,6 +103,7 @@ mod tests {
             state: LabRunnerWorkloadState {
                 status: "assigned".to_string(),
                 remote_workspace: Some("/workspace/project".to_string()),
+                execution_cwd: None,
                 fallback_reason: None,
             },
             result_refs: LabRunnerWorkloadResultRefs {
@@ -114,15 +115,25 @@ mod tests {
                 artifacts: Vec::new(),
             },
         };
-        let envelope = runner_execution_envelope_from_workload(workload.clone());
-        let value = serde_json::to_value(&envelope).expect("envelope serializes");
-        assert_eq!(
-            value["runner_workload"],
-            serde_json::to_value(&workload).unwrap()
-        );
-        assert_eq!(
-            lab_runner_workload_from_execution_envelope(&envelope).unwrap(),
-            Some(workload)
-        );
+        for execution_cwd in [None, Some("/workspace/project/plugins/example".to_string())] {
+            let mut workload = workload.clone();
+            workload.state.execution_cwd = execution_cwd.clone();
+            let envelope = runner_execution_envelope_from_workload(workload.clone());
+            let value = serde_json::to_value(&envelope).expect("envelope serializes");
+            assert_eq!(
+                value["runner_workload"]["state"]
+                    .get("execution_cwd")
+                    .and_then(serde_json::Value::as_str),
+                execution_cwd.as_deref()
+            );
+            assert_eq!(
+                value["runner_workload"],
+                serde_json::to_value(&workload).unwrap()
+            );
+            assert_eq!(
+                lab_runner_workload_from_execution_envelope(&envelope).unwrap(),
+                Some(workload)
+            );
+        }
     }
 }

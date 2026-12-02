@@ -136,7 +136,12 @@ pub struct LabRunnerWorkloadAssignment {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LabRunnerWorkloadState {
     pub status: String,
+    /// Root of the runner workspace, even when execution is scoped below it.
     pub remote_workspace: Option<String>,
+    /// Explicit dispatch cwd for scoped workloads. When omitted, the workspace
+    /// root remains the expected cwd.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_cwd: Option<String>,
     pub fallback_reason: Option<String>,
 }
 

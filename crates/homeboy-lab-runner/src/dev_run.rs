@@ -495,6 +495,7 @@ fn extension_dev_run_workload(
         state: LabRunnerWorkloadState {
             status: "dispatched".to_string(),
             remote_workspace: Some(remote_workspace.to_string()),
+            execution_cwd: None,
             fallback_reason: None,
         },
         result_refs: LabRunnerWorkloadResultRefs {
