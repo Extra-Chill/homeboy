@@ -187,17 +187,7 @@ impl GitHubRepo {
     }
 
     fn release_by_tag_api_url(&self, tag: &str) -> String {
-        if self.host == "github.com" {
-            format!(
-                "https://api.github.com/repos/{}/{}/releases/tags/{}",
-                self.owner, self.repo, tag
-            )
-        } else {
-            format!(
-                "https://{}/api/v3/repos/{}/{}/releases/tags/{}",
-                self.host, self.owner, self.repo, tag
-            )
-        }
+        self.repo_api_url(&format!("releases/tags/{}", encode_ref_path_segment(tag)))
     }
 
     /// GitHub REST API URL for a repository-relative path (e.g. `git/ref/tags/v1`).
@@ -265,6 +255,20 @@ impl GitHubRepo {
             )
         }
     }
+}
+
+fn encode_ref_path_segment(value: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'+') {
+            encoded.push(char::from(byte));
+        } else {
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    encoded
 }
 
 /// Parse owner/repo from a GitHub URL.
@@ -936,42 +940,53 @@ pub fn latest_release_tag_for_repo(
     Ok(tag)
 }
 
-/// Prefer this component's release namespace in a shared repository. GitHub's
-/// releases list is newest-first; paginate so busy siblings cannot hide it.
-/// When the list is readable but has no matching scoped tag, root-repository
-/// components retain the legacy latest-release fallback. Unlike `/latest`,
-/// the list can return an empty array, so a list 404 is an access failure,
-/// not evidence that the repository has no releases.
+/// Find the highest stable SemVer release in the component's tag namespace.
+/// List matching refs rather than scanning the repository's releases, then
+/// check publication in descending version order. If none are published,
+/// retain the legacy bare-tag fallback to GitHub's repository-level latest release.
 pub fn latest_release_tag_for_component(
     github: &GitHubRepo,
     github_config: &GithubConfig,
     component_id: &str,
 ) -> Result<Option<String>> {
     let token = github_auth_token(github, github_config);
-    let base = github.latest_release_api_url();
-    let base = base.trim_end_matches("/latest");
-    for page in 1.. {
-        let url = format!("{base}?per_page=100&page={page}");
-        let bytes = match fetch_raw_content(
-            &url,
-            token.as_deref(),
-            github_command_env(github, github_config),
-        )? {
+    let prefix = format!("{component_id}-v");
+    let url = github.repo_api_url(&format!(
+        "git/matching-refs/tags/{}",
+        encode_ref_path_segment(&prefix)
+    ));
+    let env = github_command_env(github, github_config);
+    let command = curl_body_with_status_command(&url, token.as_deref(), env.clone());
+    let (body, status) = run_curl_body_with_status(command)?;
+    // The matching-refs endpoint returns 409 for an empty Git repository.
+    let candidates = if status == Some(409)
+        && serde_json::from_slice::<Value>(&body)
+            .is_ok_and(|error| error["message"] == "Git Repository is empty.")
+    {
+        Vec::new()
+    } else {
+        match content_from_http_response(&url, body, status)? {
+            FetchOutcome::Found(bytes) => stable_component_tags(&bytes, &prefix, &url)?,
             FetchOutcome::NotFound => {
                 return Err(Error::internal_io("HTTP 404", Some(url)).with_hint(
                     "Check that the repository still exists at this URL. For a private repository, use a GitHub token with Contents: read access to that repository.",
                 ));
             }
-            FetchOutcome::Found(bytes) => bytes,
-        };
-        let releases: Vec<Value> = serde_json::from_slice(&bytes).map_err(|error| {
-            Error::internal_json(format!("Failed to parse releases: {error}"), None)
-        })?;
-        if let Some(tag) = component_release_tag(&releases, component_id) {
-            return Ok(Some(tag));
         }
-        if releases.len() < 100 {
-            break;
+    };
+    for (_, tag) in candidates {
+        let url = github.release_by_tag_api_url(&tag);
+        if let FetchOutcome::Found(bytes) = fetch_raw_content(&url, token.as_deref(), env.clone())?
+        {
+            let release: ReleasePublication = serde_json::from_slice(&bytes).map_err(|error| {
+                Error::internal_json(
+                    format!("Failed to parse release metadata: {error}"),
+                    Some(url),
+                )
+            })?;
+            if !release.draft && !release.prerelease {
+                return Ok(Some(tag));
+            }
         }
     }
     // Never substitute a sibling's release when this component has none.
@@ -1006,19 +1021,43 @@ pub fn release_tag_for_component_version(
     }
 }
 
-fn component_release_tag(releases: &[Value], component_id: &str) -> Option<String> {
-    let prefix = format!("{component_id}-v");
-    releases
-        .iter()
-        .filter(|release| {
-            release.get("draft").and_then(Value::as_bool) != Some(true)
-                && release.get("prerelease").and_then(Value::as_bool) != Some(true)
+#[derive(serde::Deserialize)]
+struct ReleasePublication {
+    draft: bool,
+    prerelease: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct MatchingRef {
+    #[serde(rename = "ref")]
+    name: String,
+}
+
+fn stable_component_tags(
+    bytes: &[u8],
+    prefix: &str,
+    url: &str,
+) -> Result<Vec<(semver::Version, String)>> {
+    let refs: Vec<MatchingRef> = serde_json::from_slice(bytes).map_err(|error| {
+        Error::internal_json(
+            format!("Failed to parse matching refs: {error}"),
+            Some(url.to_string()),
+        )
+    })?;
+    let mut tags: Vec<_> = refs
+        .into_iter()
+        .filter_map(|reference| {
+            let tag = reference.name.strip_prefix("refs/tags/")?;
+            let version = semver::Version::parse(tag.strip_prefix(prefix)?).ok()?;
+            version.pre.is_empty().then(|| (version, tag.to_string()))
         })
-        .find_map(|release| {
-            let tag = release.get("tag_name")?.as_str()?;
-            let version = semver::Version::parse(tag.strip_prefix(&prefix)?).ok()?;
-            (version.pre.is_empty()).then(|| tag.to_string())
-        })
+        .collect();
+    // Build metadata doesn't affect SemVer precedence; break ties by tag
+    // name so the selection is still independent of API order.
+    tags.sort_unstable_by(|(a, tag_a), (b, tag_b)| {
+        b.cmp_precedence(a).then_with(|| tag_a.cmp(tag_b))
+    });
+    Ok(tags)
 }
 
 /// Read a component's config at its release tag. Prefixed monorepo releases
@@ -1246,6 +1285,14 @@ fn fetch_raw_content(
 ) -> Result<FetchOutcome> {
     let command = curl_body_with_status_command(url, auth_token, env);
     let (body, status) = run_curl_body_with_status(command)?;
+    content_from_http_response(url, body, status)
+}
+
+fn content_from_http_response(
+    url: &str,
+    body: Vec<u8>,
+    status: Option<u16>,
+) -> Result<FetchOutcome> {
     match status {
         Some(404) => Ok(FetchOutcome::NotFound),
         Some(code) if (200..300).contains(&code) => Ok(FetchOutcome::Found(body)),
@@ -2491,24 +2538,116 @@ mod tests {
         .is_err());
     }
 
+    #[cfg(unix)]
     #[test]
-    fn component_release_namespace_ignores_siblings_and_unstable_releases() {
-        let releases = serde_json::json!([
-            {"tag_name":"wp-native-v9.0.0"},
-            {"tag_name":"wp-native-auth-v0.5.0", "draft":true},
-            {"tag_name":"wp-native-auth-v0.5.0-rc.1", "prerelease":true},
-            {"tag_name":"wp-native-auth-vinvalid"},
-            {"tag_name":"wp-native-auth-v0.4.3"},
-            {"tag_name":"wp-native-auth-v0.4.2"}
-        ]);
-        assert_eq!(
-            component_release_tag(releases.as_array().unwrap(), "wp-native-auth"),
-            Some("wp-native-auth-v0.4.3".into())
-        );
-        assert_eq!(
-            component_release_tag(releases.as_array().unwrap(), "missing"),
-            None
-        );
+    fn latest_component_release_uses_semver_and_checks_publication() {
+        let _lock = crate::test_support::env_lock();
+        let bin = tempfile::tempdir().unwrap();
+        write_fake_gh_with_token(bin.path());
+        let _path = crate::test_support::EnvVarGuard::set("PATH", prefixed_path(bin.path()));
+        let github = parse_github_url("https://github.example.com/example/events").unwrap();
+        let stable = r#"{"draft":false,"prerelease":false}"#;
+        let refs = [
+            "refs/tags/events-v0.99.3",
+            "refs/tags/sibling-v9.0.0",
+            "refs/heads/events-v9.0.0",
+            "refs/tags/events-v0.106.0-rc.1",
+            "refs/tags/events-v0.105.0",
+            "refs/tags/events-v0.108.0",
+            "refs/tags/events-v0.103.1",
+            "refs/tags/events-v0.104.0",
+            "refs/tags/events-vinvalid",
+        ];
+        let releases = [
+            ("releases/tags/events-v0.99.3", stable, 200),
+            ("releases/tags/events-v0.103.1", stable, 200),
+            ("releases/tags/events-v0.104.0", "", 404),
+            (
+                "releases/tags/events-v0.105.0",
+                r#"{"draft":false,"prerelease":true}"#,
+                200,
+            ),
+            (
+                "releases/tags/events-v0.108.0",
+                r#"{"draft":true,"prerelease":false}"#,
+                200,
+            ),
+            ("releases/", "unexpected release lookup", 500),
+        ];
+        for order in [refs.to_vec(), refs.into_iter().rev().collect()] {
+            let listing = serde_json::to_string(
+                &order
+                    .iter()
+                    .map(|name| serde_json::json!({"ref": name}))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let mut matchers = vec![(
+                "github.example.com/api/v3/repos/example/events/git/matching-refs/tags/events-v",
+                listing.as_str(),
+                200,
+            )];
+            matchers.extend(releases);
+            write_fake_curl_body_status(bin.path(), &matchers);
+            assert_eq!(
+                latest_release_tag_for_component(&github, &GithubConfig::default(), "events")
+                    .unwrap()
+                    .as_deref(),
+                Some("events-v0.103.1")
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn latest_component_release_bare_fallback_does_not_select_a_sibling() {
+        let _lock = crate::test_support::env_lock();
+        let bin = tempfile::tempdir().unwrap();
+        write_fake_gh_with_token(bin.path());
+        let _path = crate::test_support::EnvVarGuard::set("PATH", prefixed_path(bin.path()));
+        for (repo, refs, refs_status, latest, latest_status, expected) in [
+            (
+                "root",
+                r#"[{"ref":"refs/tags/events-v2.0.0"}]"#,
+                200,
+                r#"{"tag_name":"v1.0.0"}"#,
+                200,
+                Some("v1.0.0"),
+            ),
+            (
+                "sibling",
+                "[]",
+                200,
+                r#"{"tag_name":"sibling-v1.0.0"}"#,
+                200,
+                None,
+            ),
+            (
+                "empty",
+                r#"{"message":"Git Repository is empty."}"#,
+                409,
+                "",
+                404,
+                None,
+            ),
+        ] {
+            let github = parse_github_url(&format!("https://github.com/example/{repo}")).unwrap();
+            write_fake_curl_body_status(
+                bin.path(),
+                &[
+                    ("git/matching-refs/tags/events-v", refs, refs_status),
+                    ("releases/tags/events-v2.0.0", "", 404),
+                    ("releases/latest", latest, latest_status),
+                ],
+            );
+            assert_eq!(
+                latest_release_tag_for_component(&github, &GithubConfig::default(), "events")
+                    .unwrap()
+                    .as_deref(),
+                expected,
+                "{repo}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -2519,11 +2658,18 @@ mod tests {
         write_fake_gh_with_token(bin.path());
         write_fake_curl_body_status(
             bin.path(),
-            &[(
-                "releases?",
-                r#"[{"tag_name":"sibling-v9.0.0"},{"tag_name":"wp-native-auth-v0.4.3"}]"#,
-                200,
-            )],
+            &[
+                (
+                    "git/matching-refs/tags/wp-native-auth-v",
+                    r#"[{"ref":"refs/tags/wp-native-auth-v0.4.3"}]"#,
+                    200,
+                ),
+                (
+                    "releases/tags/wp-native-auth-v0.4.3",
+                    r#"{"draft":false,"prerelease":false}"#,
+                    200,
+                ),
+            ],
         );
         let _path = crate::test_support::EnvVarGuard::set("PATH", prefixed_path(bin.path()));
         let github = GitHubRepo {
