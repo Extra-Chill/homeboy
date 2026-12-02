@@ -83,12 +83,11 @@ use super::super::cook_baseline::git_output;
 use super::super::cook_pre_execution::recover_recipe_attempt_with_stores;
 use super::super::cook_promotion::{
     canonical_cook_recovery_run_id, cook_finalization_options,
-    cook_finalization_options_with_stores, cook_report, finalize_or_load_cook_pr_with_backend,
-    finalize_or_load_cook_pr_with_backend_with_stores, mark_replacement_gate_execution_started,
+    cook_finalization_options_with_stores, cook_report, mark_replacement_gate_execution_started,
     mark_replacement_gate_job_submitted, persisted_promotion_for_attempt,
     persisted_promotion_for_attempt_in_store, promote_attempt_in_store,
-    promote_or_load_attempt_in_store, recover_cook_pr_with_backend,
-    recover_cook_pr_with_backend_and_review_form, AgentTaskSuppliedReviewForm, CookReportInput,
+    promote_or_load_attempt_in_store, publish_cook_candidate, AgentTaskSuppliedReviewForm,
+    CookPublication, CookReportInput, CookStores,
 };
 use super::super::execution_step::execution_step_fixtures::{
     current_intent, kill_test_child_at_marker, step_harness, terminal_delivery, QueuedRunTransport,
@@ -127,6 +126,46 @@ use std::sync::{mpsc, Arc, Barrier, Mutex};
 /// The tests below drive the store-rooted entry points. Resolving the store
 /// once here keeps the ambient lookup in one place and lets the ambient
 /// wrappers be deleted (#7505).
+fn test_publication_stores<'a>(
+    recipe: &'a CookRecipeStore,
+    lifecycle: &'a AgentTaskLifecycleStore,
+) -> CookStores<'a> {
+    CookStores { recipe, lifecycle }
+}
+
+fn test_publish_with_review_inputs(
+    run_id: &str,
+    request: &crate::agent_task_service::CookPublishRequest,
+    preflight: bool,
+    backend: &mut impl AgentTaskPrFinalizationBackend,
+) -> Result<Value> {
+    test_publish_recovery(run_id, request, preflight, backend, &mut |args| {
+        panic!("unexpected tracker call {args:?}")
+    })
+}
+
+fn test_publish_recovery(
+    run_id: &str,
+    request: &crate::agent_task_service::CookPublishRequest,
+    preflight: bool,
+    backend: &mut impl AgentTaskPrFinalizationBackend,
+    tracker: &mut dyn FnMut(&[&str]) -> Result<String>,
+) -> Result<Value> {
+    publish_cook_candidate(
+        run_id,
+        CookPublication::Recovery {
+            request,
+            preflight,
+            tracker,
+        },
+        backend,
+        test_publication_stores(
+            &CookRecipeStore::from_current_data_root()?,
+            &test_lifecycle_store(),
+        ),
+    )
+}
+
 fn test_lifecycle_store() -> AgentTaskLifecycleStore {
     AgentTaskLifecycleStore::from_environment().expect("lifecycle store")
 }
@@ -2093,22 +2132,28 @@ fn cook_invalid_review_form_draft_carries_the_agent_form_not_placeholders() {
             "\u{1b}[32m✓\u{1b}[39m 412 tests passed https://linear.app/private".to_string();
         // The form's prose title is not conventional, and no release type is
         // synthesized for it (#19674): publication asks for `--title`.
-        let refused = finalize_or_load_cook_pr_with_backend(
-            &options,
+        let refused = publish_cook_candidate(
             &run_id,
-            &promotion,
+            CookPublication::Automatic(&options, &promotion),
             &mut fixture.backend,
+            test_publication_stores(
+                &CookRecipeStore::from_current_data_root().unwrap(),
+                &test_lifecycle_store(),
+            ),
         )
         .expect_err("a non-conventional title must not be prefixed with `fix:`")
         .to_string();
         assert!(refused.contains("--title"), "{refused}");
         options.finalization.title =
             "fix(preview): keep categories when pulling without backup".to_string();
-        let receipt = finalize_or_load_cook_pr_with_backend(
-            &options,
+        let receipt = publish_cook_candidate(
             &run_id,
-            &promotion,
+            CookPublication::Automatic(&options, &promotion),
             &mut fixture.backend,
+            test_publication_stores(
+                &CookRecipeStore::from_current_data_root().unwrap(),
+                &test_lifecycle_store(),
+            ),
         )
         .expect("an invalid form still publishes the green candidate as a draft");
         assert_eq!(receipt["status"], "draft_published");
@@ -11026,7 +11071,10 @@ fn regate_with_gates(
     super::super::cook_promotion::regate_candidate_gates(
         &run_id,
         gates,
-        authorization.to_string(),
+        (
+            crate::agent_task_service::ReplacementGateProofKind::Replaced,
+            authorization.to_string(),
+        ),
         None,
     )
 }
@@ -11782,6 +11830,10 @@ fn failed_or_deferred_candidate_regates_with_operator_gates_and_publishes() {
             );
             let stored = persisted_promotion_for_attempt(run_id).unwrap().unwrap();
             assert!(stored.finalization_eligible(), "deferred={deferred}");
+            assert_eq!(
+                stored.provenance["replacement_gate_proof"]["kind"],
+                "replaced"
+            );
             let authorization = stored.provenance["replacement_gate_proof"]
                 ["operator_authorization"]
                 .as_str()
@@ -11801,13 +11853,14 @@ fn failed_or_deferred_candidate_regates_with_operator_gates_and_publishes() {
                 &recipe_store,
                 &store,
                 |store, options, run_id, promotion| {
-                    finalize_or_load_cook_pr_with_backend_with_stores(
-                        &recipe_store,
-                        store,
-                        options,
+                    publish_cook_candidate(
                         run_id,
-                        promotion,
+                        CookPublication::Automatic(options, promotion),
                         &mut backend,
+                        CookStores {
+                            recipe: &recipe_store,
+                            lifecycle: store,
+                        },
                     )
                 },
                 &noop_cook_progress_observer,
@@ -12705,8 +12758,7 @@ impl crate::agent_task_service::CookRecoveryPerformer for RegatePublishRecoveryP
             hydrate_gate_proof_run_id: Some(run_id.to_string()),
             ..Default::default()
         };
-        let value =
-            recover_cook_pr_with_backend_and_review_form(run_id, request, preflight, &mut backend)?;
+        let value = test_publish_with_review_inputs(run_id, request, preflight, &mut backend)?;
         self.created.set(self.created.get() + backend.create_count);
         self.updated
             .set(self.updated.get() + usize::from(backend.updated));
@@ -13113,6 +13165,10 @@ fn no_progress_killed_candidate_regates_under_operator_budget_and_publishes() {
         assert!(gate_runs() > killed_runs, "the regate ran the gate again");
         let promotion = persisted_promotion_for_attempt(&run_id).unwrap().unwrap();
         assert!(promotion.finalization_eligible(), "{promotion:#?}");
+        assert_eq!(
+            promotion.provenance["replacement_gate_proof"]["kind"],
+            "declared"
+        );
         let authorization = promotion.provenance["replacement_gate_proof"]
             ["operator_authorization"]
             .as_str()
@@ -13321,13 +13377,14 @@ fn corrected_gate_guided_continuation_publishes_without_provider_redispatch_and_
                 &recipe_store,
                 &lifecycle_store,
                 |store, options, run_id, promotion| {
-                    finalize_or_load_cook_pr_with_backend_with_stores(
-                        &recipe_store,
-                        store,
-                        options,
+                    publish_cook_candidate(
                         run_id,
-                        promotion,
+                        CookPublication::Automatic(options, promotion),
                         &mut backend,
+                        CookStores {
+                            recipe: &recipe_store,
+                            lifecycle: store,
+                        },
                     )
                 },
                 &noop_cook_progress_observer,
@@ -13431,7 +13488,10 @@ fn live_replacement_gate_fence_owner_vetoes_regate_without_rerunning() {
                 verify: vec![format!("printf ran > {}", gate_log.display())],
                 ..Default::default()
             },
-            "Chris approved corrected gate evidence".to_string(),
+            (
+                crate::agent_task_service::ReplacementGateProofKind::Replaced,
+                "Chris approved corrected gate evidence".to_string(),
+            ),
             Some("Chris approved rerunning after the interrupted executor".to_string()),
         )
         .expect_err("a live interrupted owner must veto an authorized rerun");
@@ -13619,13 +13679,14 @@ fn finalization_dossier_and_backend_hydration_use_explicit_lifecycle_store() {
             synthetic_gate_proof: Some(promotion.clone()),
             ..Default::default()
         };
-        let finalization = finalize_or_load_cook_pr_with_backend_with_stores(
-            recipe_store,
-            lifecycle_store,
-            options,
+        let finalization = publish_cook_candidate(
             run_id,
-            &promotion,
+            CookPublication::Automatic(options, &promotion),
             &mut backend,
+            CookStores {
+                recipe: recipe_store,
+                lifecycle: lifecycle_store,
+            },
         )
         .unwrap();
 
@@ -13817,8 +13878,16 @@ fn cook_publishes_task_worktree_that_predates_controller_manifest() {
             commit_real: true,
             ..Default::default()
         };
-        finalize_or_load_cook_pr_with_backend(&options, run_id, &promotion, &mut backend)
-            .expect("publish the verified candidate from its manifest-less base");
+        publish_cook_candidate(
+            run_id,
+            CookPublication::Automatic(&options, &promotion),
+            &mut backend,
+            test_publication_stores(
+                &CookRecipeStore::from_current_data_root().unwrap(),
+                &test_lifecycle_store(),
+            ),
+        )
+        .expect("publish the verified candidate from its manifest-less base");
         assert!(backend.created);
         let published = backend.pushed_sha.as_deref().expect("published commit");
         assert_eq!(
@@ -13880,11 +13949,14 @@ fn interrupted_attempt_does_not_change_the_only_substantive_disclosure() {
         seed_review_form_aggregate(second_run_id, &second_plan);
 
         let mut backend = CaptureBackend::default();
-        finalize_or_load_cook_pr_with_backend(
-            &options,
+        publish_cook_candidate(
             second_run_id,
-            &promotion(second_run_id),
+            CookPublication::Automatic(&options, &promotion(second_run_id)),
             &mut backend,
+            test_publication_stores(
+                &CookRecipeStore::from_current_data_root().unwrap(),
+                &test_lifecycle_store(),
+            ),
         )
         .expect("finalize the only authenticated implementation");
 
@@ -13981,11 +14053,14 @@ fn green_retry_after_verified_no_change_attempt_finalizes_its_contribution_chain
             .expect("persist no-change promotion");
         };
         let assert_binding_fails_closed = |reason: &str| {
-            let error = finalize_or_load_cook_pr_with_backend(
-                &options,
+            let error = publish_cook_candidate(
                 green_run_id,
-                &promotion(green_run_id),
+                CookPublication::Automatic(&options, &promotion(green_run_id)),
                 &mut CaptureBackend::default(),
+                test_publication_stores(
+                    &CookRecipeStore::from_current_data_root().unwrap(),
+                    &test_lifecycle_store(),
+                ),
             )
             .expect_err(reason);
             assert!(
@@ -14017,11 +14092,14 @@ fn green_retry_after_verified_no_change_attempt_finalizes_its_contribution_chain
         record_unchanged_promotion(&unchanged_promotion);
 
         let mut backend = CaptureBackend::default();
-        finalize_or_load_cook_pr_with_backend(
-            &options,
+        publish_cook_candidate(
             green_run_id,
-            &promotion(green_run_id),
+            CookPublication::Automatic(&options, &promotion(green_run_id)),
             &mut backend,
+            test_publication_stores(
+                &CookRecipeStore::from_current_data_root().unwrap(),
+                &test_lifecycle_store(),
+            ),
         )
         .expect("a green candidate after a verified no-change attempt finalizes");
         for expected in [
@@ -14096,8 +14174,7 @@ impl crate::agent_task_service::CookRecoveryPerformer for CapturePublishRecovery
             synthetic_gate_proof: Some(self.gate_proof.clone()),
             ..Default::default()
         };
-        let value =
-            recover_cook_pr_with_backend_and_review_form(run_id, request, preflight, &mut backend)?;
+        let value = test_publish_with_review_inputs(run_id, request, preflight, &mut backend)?;
         self.created.set(self.created.get() || backend.created);
         self.pushed.set(self.pushed.get() || backend.pushed);
         self.draft.set(self.draft.get() || backend.draft);
@@ -14149,29 +14226,13 @@ fn operator_verified_incomplete_cook_publishes_complete() {
             ..Default::default()
         };
         // No persisted green proof means no attestation and no publication.
-        assert!(
-            super::super::cook_promotion::publish_operator_verified_cook_with(
-                run_id,
-                &request,
-                false,
-                &mut backend
-            )
-            .is_err()
-        );
+        assert!(test_publish_with_review_inputs(run_id, &request, false, &mut backend).is_err());
         assert!(!backend.created);
         let mut failed = promotion.clone();
         failed.deterministic_gates[0].status = crate::agent_task_gate::AgentTaskGateStatus::Failed;
         agent_task_lifecycle::record_promotion(run_id, serde_json::to_value(&failed).unwrap())
             .unwrap();
-        assert!(
-            super::super::cook_promotion::publish_operator_verified_cook_with(
-                run_id,
-                &request,
-                false,
-                &mut backend
-            )
-            .is_err()
-        );
+        assert!(test_publish_with_review_inputs(run_id, &request, false, &mut backend).is_err());
         assert!(test_lifecycle_store()
             .read_record(run_id)
             .unwrap()
@@ -14188,18 +14249,13 @@ fn operator_verified_incomplete_cook_publishes_complete() {
         assert!(timed_out.status.gate_deferred());
         agent_task_lifecycle::record_promotion(run_id, serde_json::to_value(&timed_out).unwrap())
             .unwrap();
-        let error = super::super::cook_promotion::publish_operator_verified_cook_with(
-            run_id,
-            &request,
-            false,
-            &mut backend,
-        )
-        .unwrap_err();
+        let error =
+            test_publish_with_review_inputs(run_id, &request, false, &mut backend).unwrap_err();
         assert!(
             error.message.contains("--regate [--verify '<COMMAND>']"),
             "{error:?}"
         );
-        let partial = super::super::cook_promotion::publish_partial_cook_with(
+        let partial = test_publish_recovery(
             run_id,
             &crate::agent_task_service::CookPublishRequest {
                 partial: true,
@@ -14218,9 +14274,7 @@ fn operator_verified_incomplete_cook_publishes_complete() {
         agent_task_lifecycle::record_promotion(run_id, serde_json::to_value(&promotion).unwrap())
             .unwrap();
         let publish = |preflight, backend: &mut CaptureBackend| {
-            super::super::cook_promotion::publish_operator_verified_cook_with(
-                run_id, &request, preflight, backend,
-            )
+            test_publish_with_review_inputs(run_id, &request, preflight, backend)
         };
         // Unrenderable evidence is refused before the immutable receipt is written.
         // Even valid operator evidence must not reserve the route if the
@@ -14241,33 +14295,22 @@ fn operator_verified_incomplete_cook_publishes_complete() {
             evidence: Some("passed </details>".into()),
             ..Default::default()
         };
-        assert!(
-            super::super::cook_promotion::publish_operator_verified_cook_with(
-                run_id,
-                &markup,
-                false,
-                &mut backend
-            )
-            .is_err()
-        );
+        assert!(test_publish_with_review_inputs(run_id, &markup, false, &mut backend).is_err());
         assert!(test_lifecycle_store()
             .read_record(run_id)
             .unwrap()
             .metadata
             .get("operator_acceptance")
             .is_none());
-        assert_eq!(
-            publish(true, &mut backend).unwrap().0["status"],
-            "validated"
-        );
+        assert_eq!(publish(true, &mut backend).unwrap()["status"], "validated");
         assert!(test_lifecycle_store()
             .read_record(run_id)
             .unwrap()
             .metadata
             .get("operator_acceptance")
             .is_none());
-        let (result, code) = publish(false, &mut backend).unwrap();
-        assert_eq!(code, 0, "{result}");
+        let result = publish(false, &mut backend).unwrap();
+        assert_eq!(result["status"], "review_ready");
         assert_eq!(backend.create_count, 1);
         assert!(backend.body.contains("## Evidence"), "{}", backend.body);
         assert!(
@@ -14351,14 +14394,9 @@ fn green_incomplete_cook_publishes_partial_and_tracks_remaining_scope() {
             partial: true,
             ..Default::default()
         };
-        let error = super::super::cook_promotion::publish_partial_cook_with(
-            run_id,
-            &partial,
-            false,
-            &mut backend,
-            &mut invalid_tracker,
-        )
-        .unwrap_err();
+        let error =
+            test_publish_recovery(run_id, &partial, false, &mut backend, &mut invalid_tracker)
+                .unwrap_err();
         assert!(error.attributed_message().contains("evidence"), "{error:?}");
         assert!(!backend.pushed);
         assert!(test_lifecycle_store()
@@ -14378,7 +14416,7 @@ fn green_incomplete_cook_publishes_partial_and_tracks_remaining_scope() {
                 other => panic!("unexpected tracker operation {other}"),
             }
         };
-        let (result, code) = super::super::cook_promotion::publish_partial_cook_with(
+        let result = test_publish_recovery(
             run_id,
             &crate::agent_task_service::CookPublishRequest {
                 partial: true,
@@ -14389,7 +14427,6 @@ fn green_incomplete_cook_publishes_partial_and_tracks_remaining_scope() {
             &mut tracker,
         )
         .unwrap();
-        assert_eq!(code, 0, "{result}");
         assert_eq!(result["status"], "succeeded_partial");
         let record = agent_task_lifecycle::reconcile_status(run_id).unwrap();
         assert_eq!(
@@ -14432,7 +14469,7 @@ fn green_incomplete_cook_publishes_partial_and_tracks_remaining_scope() {
                 .map(|body| serde_json::json!({"body": body})).collect::<Vec<_>>()})
             .to_string())
         };
-        super::super::cook_promotion::publish_partial_cook_with(
+        test_publish_recovery(
             run_id,
             &crate::agent_task_service::CookPublishRequest {
                 partial: true,
@@ -14547,11 +14584,14 @@ fn every_publish_entry_makes_the_same_candidate_proof_decision() {
                 (
                     "cook finalize",
                     refusal(
-                        finalize_or_load_cook_pr_with_backend(
-                            &options,
+                        publish_cook_candidate(
                             run_id,
-                            candidate,
+                            CookPublication::Automatic(&options, candidate),
                             &mut backend(),
+                            test_publication_stores(
+                                &CookRecipeStore::from_current_data_root().unwrap(),
+                                &test_lifecycle_store(),
+                            ),
                         )
                         .map(drop),
                     ),
@@ -14559,7 +14599,7 @@ fn every_publish_entry_makes_the_same_candidate_proof_decision() {
                 (
                     "recover publish",
                     refusal(
-                        recover_cook_pr_with_backend_and_review_form(
+                        test_publish_with_review_inputs(
                             run_id,
                             &Default::default(),
                             true,
@@ -14571,7 +14611,7 @@ fn every_publish_entry_makes_the_same_candidate_proof_decision() {
                 (
                     "publish evidence",
                     refusal(
-                        super::super::cook_promotion::publish_operator_verified_cook_with(
+                        test_publish_with_review_inputs(
                             run_id,
                             &crate::agent_task_service::CookPublishRequest {
                                 evidence: Some("Live acceptance passed.".into()),
@@ -14586,7 +14626,7 @@ fn every_publish_entry_makes_the_same_candidate_proof_decision() {
                 (
                     "publish partial",
                     refusal(
-                        super::super::cook_promotion::publish_partial_cook_with(
+                        test_publish_recovery(
                             run_id,
                             &crate::agent_task_service::CookPublishRequest {
                                 partial: true,
@@ -16479,13 +16519,14 @@ echo https://github.com/example/fixture/pull/1
             let mut ready_options = options.clone();
             ready_options.finalization.publish_incomplete_draft = false;
             assert!(
-                super::super::cook_promotion::finalize_or_load_cook_pr_with_backend_with_stores(
-                    &recipes,
-                    &lifecycle,
-                    &ready_options,
+                publish_cook_candidate(
                     run_id,
-                    &failed,
+                    CookPublication::Automatic(&ready_options, &failed),
                     &mut crate::agent_task_finalization::RealAgentTaskPrFinalizationBackend,
+                    CookStores {
+                        recipe: &recipes,
+                        lifecycle: &lifecycle
+                    }
                 )
                 .is_err(),
                 "gate-failed candidates must not publish without explicit opt-in"

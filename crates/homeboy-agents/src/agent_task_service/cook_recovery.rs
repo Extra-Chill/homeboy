@@ -715,11 +715,10 @@ impl CookRegateInputs {
     /// The authorization recorded with the replacement gate proof. It names
     /// any replacement so reviewers can see which gates the candidate passed.
     pub fn authorization(&self) -> String {
-        let mut authorization = super::candidate_proof::REGATE_DECLARED_AUTHORIZATION.to_string();
+        let mut authorization = "recover regate recorded deterministic gates".to_string();
         if let Some(gates) = &self.gates {
             authorization = format!(
-                "{}: {}",
-                super::candidate_proof::REGATE_REPLACED_AUTHORIZATION,
+                "recover --regate replaced the declared verify commands with: {}",
                 gates
                     .verify
                     .iter()
@@ -899,7 +898,8 @@ pub trait CookRecoveryPerformer {
             (_, Some(proof)) => super::record_replacement_gate_proof(
                 run_id,
                 (*proof.promotion).clone(),
-                Some(proof.authorization.clone()),
+                super::ReplacementGateProofKind::External,
+                proof.authorization.clone(),
             )?,
             (Some(promoted), None)
                 if inputs.gates.is_none() || promoted.applied_with_passing_verdict() =>
@@ -913,7 +913,14 @@ pub trait CookRecoveryPerformer {
                 super::cook_promotion::regate_candidate_gates(
                     run_id,
                     gates,
-                    inputs.authorization(),
+                    (
+                        if inputs.gates.is_some() {
+                            super::ReplacementGateProofKind::Replaced
+                        } else {
+                            super::ReplacementGateProofKind::Declared
+                        },
+                        inputs.authorization(),
+                    ),
                     inputs.interrupted_rerun_authorization.clone(),
                 )?
             }
@@ -974,15 +981,22 @@ pub trait CookRecoveryPerformer {
         request: &CookPublishRequest,
         preflight: bool,
     ) -> Result<(Value, i32)> {
-        if request.partial {
-            return super::cook_promotion::publish_partial_cook(run_id, request, preflight);
-        }
-        if request.evidence.is_some() {
-            return super::cook_promotion::publish_operator_verified_cook(
-                run_id, request, preflight,
-            );
-        }
-        let value = super::recover_cook_pr_with_review_form(run_id, request, preflight)?;
+        use super::cook_promotion::{
+            partial_tracker_command, publish_cook_candidate, CookPublication, CookStores,
+        };
+        let value = publish_cook_candidate(
+            run_id,
+            CookPublication::Recovery {
+                request,
+                preflight,
+                tracker: &mut partial_tracker_command,
+            },
+            &mut crate::agent_task_finalization::RealAgentTaskPrFinalizationBackend,
+            CookStores {
+                recipe: &super::CookRecipeStore::from_current_data_root()?,
+                lifecycle: &agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?,
+            },
+        )?;
         let success = value
             .get("status")
             .and_then(Value::as_str)

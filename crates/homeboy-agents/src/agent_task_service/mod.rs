@@ -10,6 +10,7 @@ pub use crate::agent_task_gate::failure_excerpt::gate_failure_excerpt_from_value
 mod candidate_proof;
 pub use candidate_proof::{
     candidate_proof, CandidateGateProof, CandidateProof, CandidateProofRefusal, CandidateScope,
+    ReplacementGateProofKind,
 };
 mod cook;
 mod cook_admission;
@@ -238,8 +239,6 @@ pub fn with_scheduling_daemon_start<R>(
     SCHEDULING_DAEMON_START.with(|slot| slot.set(previous));
     result
 }
-#[cfg(test)]
-pub(crate) use cook_step::finalize_detached_cook_attempt;
 pub use cook_step::*;
 pub use cook_supervision::{resolve_supervision_policy, CookSupervisionTick, CookSupervisor};
 pub use discovery::*;

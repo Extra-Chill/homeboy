@@ -103,8 +103,12 @@ impl crate::agent_task_service::CookRecoveryPerformer for PublishCandidate {
         preflight: bool,
     ) -> Result<(Value, i32)> {
         assert!(!preflight);
-        let value =
-            recover_cook_pr_with_backend(run, Vec::new(), false, &mut *self.0.lock().unwrap())?;
+        let value = test_publish_with_review_inputs(
+            run,
+            &Default::default(),
+            false,
+            &mut *self.0.lock().unwrap(),
+        )?;
         Ok((value, 0))
     }
 }
@@ -200,7 +204,7 @@ fn publication_failure_recover_publishes_same_candidate_without_provider_executi
             commit_error: true,
             ..Default::default()
         };
-        recover_cook_pr_with_backend(run, Vec::new(), false, &mut failed)
+        test_publish_with_review_inputs(run, &Default::default(), false, &mut failed)
             .expect_err("injected publication failure");
         assert!(!failed.created);
         let performer = PublishCandidate(std::sync::Mutex::new(CaptureBackend {
@@ -426,13 +430,14 @@ fn continue_terminal(
         &recipe_store,
         &lifecycle_store,
         |store, options, run_id, promotion| {
-            finalize_or_load_cook_pr_with_backend_with_stores(
-                &recipe_store,
-                store,
-                options,
+            publish_cook_candidate(
                 run_id,
-                promotion,
+                CookPublication::Automatic(options, promotion),
                 backend,
+                CookStores {
+                    recipe: &recipe_store,
+                    lifecycle: store,
+                },
             )
         },
         &noop_cook_progress_observer,
