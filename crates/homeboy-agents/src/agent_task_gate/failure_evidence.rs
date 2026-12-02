@@ -88,6 +88,7 @@ pub(crate) fn gate_failure_evidence(
         None
     } else {
         homeboy_gate_setup_failure(exit_code, stdout, stderr)
+            .or_else(|| homeboy_gate_comparison_ref_unresolved(stdout, stderr))
     };
     // Concrete failures outrank bare signature mentions, but not diagnostics.
     let environment_error = environment_error_line(stdout, stderr, !failed_tests.is_empty());
@@ -539,6 +540,31 @@ pub(crate) fn homeboy_gate_setup_failure(
                 .or_else(|| text(result.get("summary")))
                 .or_else(|| text(error.pointer("/failure_digest/summary")))
                 .unwrap_or_else(|| code.to_string()),
+        )
+    })
+}
+
+/// A nested Homeboy gate whose comparison ref (`--changed-since origin/main`)
+/// does not resolve in the gate checkout failed on the checkout's refs and
+/// remote, before it judged any changed file. The same candidate passes where
+/// the ref exists, so this is the gate environment, never candidate feedback
+/// (#19797). Returns the Homeboy error message.
+fn homeboy_gate_comparison_ref_unresolved(stdout: &str, stderr: &str) -> Option<String> {
+    [stdout, stderr].into_iter().find_map(|stream| {
+        let result = serde_json::from_str::<serde_json::Value>(stream.trim()).ok()?;
+        if result.get("success") != Some(&serde_json::Value::Bool(false)) {
+            return None;
+        }
+        let error = result.get("diagnostics").or_else(|| result.get("error"))?;
+        error
+            .get("details")?
+            .get(homeboy_core::git::CHANGED_SINCE_REF_UNRESOLVED)?;
+        Some(
+            error
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("Homeboy could not resolve the gate's comparison ref")
+                .to_string(),
         )
     })
 }
