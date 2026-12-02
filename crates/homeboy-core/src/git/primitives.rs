@@ -343,7 +343,8 @@ fn run_git_bounded_output(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     super::transport::apply_configured_transport(&mut command, git_root, args, env);
-    let mut owner = command::ExecutionOwner::spawn(&mut command).map_err(|error| {
+    command::isolate_process_tree(&mut command);
+    let mut child = command.spawn().map_err(|error| {
         Error::git_command_failed_with_details(
             git_failure_message(context, &error.to_string()),
             GitCommandFailedDetails {
@@ -359,7 +360,7 @@ fn run_git_bounded_output(
     let started = Instant::now();
     let mut timed_out = false;
     let capture =
-        command::wait_with_bounded_output_until_cancelled_owned(&mut owner, capture_limit, || {
+        command::wait_with_bounded_output_until_cancelled(&mut child, capture_limit, || {
             timed_out = started.elapsed() >= timeout;
             timed_out
         })
