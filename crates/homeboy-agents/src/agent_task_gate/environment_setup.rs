@@ -254,12 +254,16 @@ pub(super) fn selected_gate_environment(
     if policy.isolate_home || policy.isolate_xdg {
         // Nested dependency hydration (such as a lint baseline) runs after
         // HOMEBOY_DATA_DIR has been redirected into the gate's scratch space.
-        values.insert(
-            homeboy_core::deps::DEPENDENCY_DOWNLOAD_CACHE_ROOT_ENV.to_string(),
-            homeboy_core::deps::dependency_download_cache_root()?
-                .display()
-                .to_string(),
-        );
+        let cache_root = match verdict::injected_data_root() {
+            Some(root) => root.map(|root| root.join("controller-state/dependency-download-cache")),
+            None => Some(homeboy_core::deps::dependency_download_cache_root()?),
+        };
+        if let Some(cache_root) = cache_root {
+            values.insert(
+                homeboy_core::deps::DEPENDENCY_DOWNLOAD_CACHE_ROOT_ENV.to_string(),
+                cache_root.display().to_string(),
+            );
+        }
     }
     let input_store = if policy.data_inputs.is_empty() {
         None
