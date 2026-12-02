@@ -30,6 +30,28 @@ pub const LOCAL_GATE_SLOTS_ENV: &str = "HOMEBOY_LOCAL_GATE_SLOTS";
 /// another local gate already holds a slot.
 pub const LOCAL_GATE_MAX_LOAD_ENV: &str = "HOMEBOY_LOCAL_GATE_MAX_LOAD";
 const REGISTRY_DIR: &str = "local-gate-admission";
+/// How often a queued local gate re-checks admission.
+const ADMISSION_POLL: Duration = Duration::from_millis(250);
+
+/// The one local admission predicate: the constraint that holds the next
+/// gate, or `None` when a free slot would be admitted. Load at or above the
+/// threshold holds the queue only while another local gate runs, so one gate
+/// always makes forward progress. Pressure wins over slots because it keeps
+/// holding after a slot frees.
+fn admission_hold(
+    load: Option<f64>,
+    max_load: f64,
+    active: usize,
+    limit: usize,
+) -> Option<&'static str> {
+    if active > 0 && load.is_some_and(|load| load >= max_load) {
+        Some("pressure")
+    } else if active >= limit {
+        Some("slots")
+    } else {
+        None
+    }
+}
 
 /// Who is asking for a local gate slot.
 #[derive(Debug, Clone)]
@@ -218,6 +240,48 @@ impl Registry {
         })
     }
 
+    /// Why the next gate would wait: the winning constraint, its measured
+    /// value against the threshold, what clears it, and when it is re-checked.
+    fn hold(&self, load: Option<f64>, remaining: &[Option<Duration>]) -> serde_json::Value {
+        let active = remaining.len();
+        let Some(constraint) = admission_hold(load, self.max_load, active, self.limit) else {
+            return serde_json::Value::Null;
+        };
+        let (measured, threshold, detail, clear_condition, eta) = match constraint {
+            "pressure" => {
+                let load = load.unwrap_or_default();
+                (
+                        serde_json::json!(load),
+                        serde_json::json!(self.max_load),
+                        format!("load {load:.2} >= {:.2}", self.max_load),
+                        format!(
+                            "1-minute load average drops below {:.2}, or all {active} running local gates finish",
+                            self.max_load
+                        ),
+                        // Every holder released admits the next gate under any load.
+                        eta_upper_bound_seconds(remaining, 1, 1),
+                    )
+            }
+            _ => (
+                serde_json::json!(active),
+                serde_json::json!(self.limit),
+                format!("{active} of {} slots held", self.limit),
+                "a running local gate finishes".to_string(),
+                eta_upper_bound_seconds(remaining, 1, self.limit),
+            ),
+        };
+        serde_json::json!({
+            "constraint": constraint,
+            "measured": measured,
+            "threshold": threshold,
+            "detail": detail,
+            "clear_condition": clear_condition,
+            "eta_seconds": eta,
+            "eta_kind": "upper_bound_from_declared_budgets",
+            "recheck_seconds": ADMISSION_POLL.as_secs_f64(),
+        })
+    }
+
     /// Join the queue. The returned permit holds its place until admitted or
     /// dropped.
     pub fn enqueue(self, claim: LocalGateClaim) -> Result<LocalGatePermit> {
@@ -284,11 +348,10 @@ pub struct LocalGatePermit {
 }
 
 impl LocalGatePermit {
-    /// Admit when this waiter heads the ranked queue and a slot is free. Load
-    /// at or above the threshold holds the queue only while another local gate
-    /// runs, so one gate always makes forward progress.
+    /// Admit when this waiter heads the ranked queue and
+    /// [`admission_hold`] names no constraint.
     pub fn try_admit(&self, load: Option<f64>) -> Result<bool> {
-        let blocked = load.is_some_and(|load| load >= self.registry.max_load);
+        let max_load = self.registry.max_load;
         let limit = self.registry.limit;
         self.registry
             .transaction(Some(&self.ticket), |entries| {
@@ -298,11 +361,9 @@ impl LocalGatePermit {
                     .count();
                 let own = entries.iter().position(|entry| entry.ticket == self.ticket);
                 let (order, _) = ranked_waiters(entries, limit);
-                let held_back = blocked && active > 0;
+                let held = admission_hold(load, max_load, active, limit);
                 match own {
-                    Some(index)
-                        if !held_back && active < limit && order.first() == Some(&index) =>
-                    {
+                    Some(index) if held.is_none() && order.first() == Some(&index) => {
                         let slot = (0..limit)
                             .find(|slot| {
                                 !entries.iter().any(|entry| {
@@ -355,7 +416,7 @@ impl LocalGatePermit {
             )? {
                 return Ok(Some(started.elapsed()));
             }
-            std::thread::sleep(Duration::from_millis(250));
+            std::thread::sleep(ADMISSION_POLL);
         }
     }
 }
@@ -420,10 +481,14 @@ fn snapshot_for(registry: &Registry, load: Option<f64>) -> Result<serde_json::Va
             })
         })
         .collect::<Vec<_>>();
+    let hold = registry.hold(load, &remaining);
     Ok(serde_json::json!({
         "available": true,
         "active_slots": holders.len(),
-        "free_slots": limit.saturating_sub(holders.len()),
+        // Effective: a slot that admission would hold is not free.
+        "free_slots": if hold.is_null() { limit.saturating_sub(holders.len()) } else { 0 },
+        "admissible": hold.is_null(),
+        "hold": hold,
         "slot_limit": limit,
         "owner_max_share_percent": owner_max_share_percent(),
         "owner_slot_cap": cap,
@@ -546,6 +611,43 @@ mod tests {
             "pressure holds a free slot"
         );
         assert!(second.try_admit(Some(1.0)).unwrap());
+    }
+
+    /// #19790: a pressure hold publishes zero effective free slots and names
+    /// the winning constraint, its value against the threshold, and what
+    /// clears it, instead of advertising free slots it will not admit.
+    #[test]
+    fn local_capacity_pressure_hold_publishes_no_free_slots_and_its_reason() {
+        let root = tempfile::tempdir().unwrap();
+        let mut busy = claim("a", "a", "gate-1");
+        busy.budget = Some(Duration::from_secs(120));
+        let first = registry(root.path(), 4).enqueue(busy).unwrap();
+        assert!(first.try_admit(None).unwrap());
+
+        let snapshot = snapshot_for(&registry(root.path(), 4), Some(26.77)).unwrap();
+        assert_eq!(snapshot["active_slots"], 1);
+        assert_eq!(snapshot["admissible"], false);
+        assert_eq!(snapshot["free_slots"], 0, "{snapshot}");
+        let hold = &snapshot["hold"];
+        assert_eq!(hold["constraint"], "pressure");
+        assert_eq!(hold["measured"], 26.77);
+        assert_eq!(hold["threshold"], 4.0);
+        assert_eq!(hold["detail"], "load 26.77 >= 4.00");
+        assert!(hold["clear_condition"]
+            .as_str()
+            .unwrap()
+            .contains("drops below 4.00"));
+        assert_eq!(hold["eta_seconds"], 120);
+        assert_eq!(hold["recheck_seconds"], 0.25);
+
+        let calm = snapshot_for(&registry(root.path(), 4), Some(1.0)).unwrap();
+        assert_eq!(calm["admissible"], true);
+        assert_eq!(calm["free_slots"], 3);
+        assert!(calm["hold"].is_null());
+
+        let full = snapshot_for(&registry(root.path(), 1), None).unwrap();
+        assert_eq!(full["hold"]["constraint"], "slots");
+        assert_eq!(full["hold"]["detail"], "1 of 1 slots held");
     }
 
     #[test]

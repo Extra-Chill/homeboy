@@ -61,14 +61,13 @@ fn make_multi_attempt(
         .record_promotion(run, serde_json::to_value(&promotion).unwrap())
         .unwrap();
     let promotion = if green {
-        verify_replacement_gates(
+        regate_with_gates(
             run,
             VerifyGateOptions {
                 verify: vec!["test \"$(cat tracked.txt)\" = promoted".into()],
                 ..Default::default()
             },
-            "operator authorizes candidate-only replacement".into(),
-            None,
+            "operator authorizes candidate-only replacement",
         )
         .unwrap()
     } else {
@@ -360,16 +359,14 @@ fn replacement_gates_recover_attaches_proof_to_candidate_sha_without_artifacts()
         let (report, exit) = crate::agent_task_service::recover_cook(
             &options.identity.cook_id,
             crate::agent_task_service::CookRecoveryRequest {
-                replace_gates: Some(crate::agent_task_service::CookReplaceGatesRequest {
-                    proof: crate::agent_task_service::CookReplacementProof::Gates(
-                        VerifyGateOptions {
-                            verify: vec!["test \"$(cat tracked.txt)\" = promoted".into()],
-                            ..Default::default()
-                        },
-                    ),
-                    authorize_external_proof: "operator authorizes candidate-bound gates".into(),
-                    authorize_interrupted_rerun: None,
-                }),
+                regate: true,
+                regate_inputs: crate::agent_task_service::CookRegateInputs {
+                    gates: Some(VerifyGateOptions {
+                        verify: vec!["test \"$(cat tracked.txt)\" = promoted".into()],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             &ReplacementOnlyRecoveryPerformer,
@@ -378,7 +375,7 @@ fn replacement_gates_recover_attaches_proof_to_candidate_sha_without_artifacts()
         assert_eq!(exit, 0, "{report:#?}");
         assert_eq!(
             report.step,
-            crate::agent_task_service::CookRecoveryStep::ReplaceGates
+            crate::agent_task_service::CookRecoveryStep::Regate
         );
         let stored = persisted_promotion_for_attempt(&options.identity.initial_run_id)
             .unwrap()
@@ -574,7 +571,11 @@ fn stalled_continuation_owner_is_fenced_so_recovery_takes_it_over() {
             let progress = &mut record.metadata["promotion_progress"];
             progress["updated_at"] = serde_json::json!(silent_since);
             progress["phase_started_at"] = serde_json::json!(silent_since);
-            progress["owner_pid"] = serde_json::json!(stale_owner.id());
+            record.set_run_owner_for_test(agent_task_lifecycle::StoredRunOwner::for_test(
+                agent_task_lifecycle::RunOwnerRole::Promotion,
+                stale_owner.id(),
+                None,
+            ));
         })
         .unwrap();
 
@@ -882,21 +883,14 @@ fn every_wedged_cook_state_has_one_progressing_recovery_step() {
                     let (report, exit) = crate::agent_task_service::recover_cook(
                         cook,
                         crate::agent_task_service::CookRecoveryRequest {
-                            replace_gates: Some(
-                                crate::agent_task_service::CookReplaceGatesRequest {
-                                    proof: crate::agent_task_service::CookReplacementProof::Gates(
-                                        VerifyGateOptions {
-                                            verify: vec![
-                                                "test \"$(cat tracked.txt)\" = promoted".into()
-                                            ],
-                                            ..Default::default()
-                                        },
-                                    ),
-                                    authorize_external_proof: "operator re-runs deferred gates"
-                                        .into(),
-                                    authorize_interrupted_rerun: None,
-                                },
-                            ),
+                            regate: true,
+                            regate_inputs: crate::agent_task_service::CookRegateInputs {
+                                gates: Some(VerifyGateOptions {
+                                    verify: vec!["test \"$(cat tracked.txt)\" = promoted".into()],
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            },
                             ..Default::default()
                         },
                         &ReplacementOnlyRecoveryPerformer,
@@ -905,10 +899,9 @@ fn every_wedged_cook_state_has_one_progressing_recovery_step() {
                     assert_eq!(exit, 0, "{case:?}: {report:#?}");
                     let stored = persisted_promotion_for_attempt(run).unwrap().unwrap();
                     assert!(stored.finalization_eligible(), "{case:?}");
-                    // The authorized proof publishes in the same recovery (#17691).
+                    // The verified candidate publishes in the same recovery (#17691).
                     let result = report.result.unwrap();
                     assert_eq!(result["status"], "review_ready", "{case:?}: {result:#}");
-                    assert_eq!(result["replacement_gates"]["status"], "applied", "{case:?}");
                 }
                 WedgedCook::ContinuationNotScheduled => {
                     assert_eq!(plan.step, CookRecoveryStep::Continue, "{case:?}: {plan:?}");
@@ -1015,30 +1008,32 @@ fn applied_candidate_gate_verdicts_select_a_completing_recovery_step() {
                 .unwrap();
             let plan = crate::agent_task_service::plan_cook_recovery(cook).unwrap();
             if second == AgentTaskGateStatus::Failed {
-                // A real failure never selects publication; replacement gates
-                // are admitted for it.
+                // A real failure never selects publication; a regate with
+                // operator gates is admitted for it.
                 assert_ne!(plan.step, CookRecoveryStep::Publish, "{second:?}: {plan:?}");
                 let (report, exit) = crate::agent_task_service::recover_cook(
                     cook,
                     crate::agent_task_service::CookRecoveryRequest {
-                        replace_gates: Some(crate::agent_task_service::CookReplaceGatesRequest {
-                            proof: crate::agent_task_service::CookReplacementProof::Gates(
-                                VerifyGateOptions {
-                                    verify: vec!["test \"$(cat tracked.txt)\" = promoted".into()],
-                                    ..Default::default()
-                                },
-                            ),
-                            authorize_external_proof: "operator re-runs the failed gate".into(),
-                            authorize_interrupted_rerun: None,
-                        }),
+                        regate: true,
+                        regate_inputs: crate::agent_task_service::CookRegateInputs {
+                            gates: Some(VerifyGateOptions {
+                                verify: vec!["test \"$(cat tracked.txt)\" = promoted".into()],
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
                         ..Default::default()
                     },
                     &ReplacementOnlyRecoveryPerformer,
                 )
                 .unwrap();
                 assert_eq!(exit, 0, "{second:?}: {report:#?}");
-                assert_eq!(report.step, CookRecoveryStep::ReplaceGates, "{second:?}");
-                assert_eq!(report.result.unwrap()["status"], "applied", "{second:?}");
+                assert_eq!(report.step, CookRecoveryStep::Regate, "{second:?}");
+                assert_eq!(
+                    report.result.unwrap()["status"],
+                    "review_ready",
+                    "{second:?}"
+                );
                 return;
             }
             assert_eq!(plan.step, CookRecoveryStep::Publish, "{second:?}: {plan:?}");

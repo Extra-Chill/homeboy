@@ -878,8 +878,11 @@ fn orphan_claimed_admission(store: &agent_task_lifecycle::AgentTaskLifecycleStor
     let step = record.execution_custody_mut().step.as_mut().unwrap();
     step.pid = dead_pid;
     step.process_start_identity = identity.clone();
-    record.metadata["runner_pid"] = serde_json::json!(dead_pid);
-    record.metadata["runner_process_start_identity"] = serde_json::json!(identity);
+    record.set_run_owner_for_test(agent_task_lifecycle::StoredRunOwner::for_test(
+        agent_task_lifecycle::RunOwnerRole::Runner,
+        dead_pid,
+        identity,
+    ));
     store.write_record(&record).unwrap();
 }
 
@@ -917,7 +920,9 @@ fn queued_cook_admission_survives_its_owner_exiting_and_dispatches_when_unblocke
             "{:#}",
             requeued.metadata
         );
-        assert!(requeued.metadata.get("runner_pid").is_none());
+        assert!(requeued
+            .run_owner(agent_task_lifecycle::RunOwnerRole::Runner)
+            .is_none());
         assert!(requeued.execution_step_process().is_none());
         assert_eq!(
             serde_json::to_value(requeued.unmaterialized_admission()).unwrap()["state"],
@@ -2961,7 +2966,8 @@ fn reconcile_previews_then_cancels_a_running_record_whose_owner_is_dead() {
         agent_task_lifecycle::rewrite_record_for_test("run-dead-owner", |record| {
             agent_task_lifecycle::set_run_state(record, RunExecutionState::Running);
             record.tasks[0].set_state_for_test(ControlPlaneState::Running);
-            record.metadata = serde_json::json!({ "runner_pid": i32::MAX as u32 });
+            record.metadata = serde_json::json!({});
+            record.set_runner_pid_for_test(i32::MAX as u32);
         })
         .expect("dead-owner record stored");
 
@@ -3015,7 +3021,8 @@ fn scoped_reconcile_applies_only_the_inspected_run_and_preserves_other_stale_rec
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
                 agent_task_lifecycle::set_run_state(record, RunExecutionState::Running);
                 record.tasks[0].set_state_for_test(ControlPlaneState::Running);
-                record.metadata = serde_json::json!({ "runner_pid": u32::MAX });
+                record.metadata = serde_json::json!({});
+                record.set_runner_pid_for_test(u32::MAX);
             })
             .expect("stale record stored");
         }
@@ -3382,7 +3389,7 @@ fn scoped_reconcile_keeps_exact_attempts_separate_and_expands_cook_aliases_to_th
         for run_id in [cook_id, attempt_id.as_str()] {
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
                 agent_task_lifecycle::set_run_state(record, RunExecutionState::Running);
-                record.metadata["runner_pid"] = serde_json::json!(u32::MAX);
+                record.set_runner_pid_for_test(u32::MAX);
                 if record.run_id == attempt_id {
                     record.metadata["cook_id"] = serde_json::json!(cook_id);
                 }
@@ -3444,7 +3451,7 @@ fn upgrade_admission_dedupes_linked_parent_and_attempt_recovery_commands() {
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
                 agent_task_lifecycle::set_run_state(record, RunExecutionState::Running);
                 if record.run_id == cook_id {
-                    record.metadata["runner_pid"] = serde_json::json!(std::process::id());
+                    record.set_runner_pid_for_test(std::process::id());
                 } else {
                     record.submitted_at = "2000-01-01T00:00:00+00:00".to_string();
                     record.updated_at = None;
@@ -3629,11 +3636,7 @@ fn upgrade_admission_repairs_ownerless_queued_runner_record_after_zero_live_reco
             record.metadata["cook_id"] = serde_json::json!(cook_id);
             record.metadata["runner_id"] = serde_json::json!("homeboy-lab");
             record.metadata["runner_job_id"] = serde_json::json!("stale-zero-live-job");
-            record
-                .metadata
-                .as_object_mut()
-                .expect("metadata")
-                .remove("runner_pid");
+            record.release_run_owner(crate::agent_task_lifecycle::RunOwnerRole::Runner);
         })
         .expect("record ownerless queued runner child");
 
@@ -3709,11 +3712,7 @@ fn control_plane_reconciliation_completes_its_effect_across_runner_terminal_proj
             record.metadata["runner_execution_context"] = execution_context
                 .evidence_record()
                 .expect("execution context evidence");
-            record
-                .metadata
-                .as_object_mut()
-                .expect("metadata")
-                .remove("runner_pid");
+            record.release_run_owner(crate::agent_task_lifecycle::RunOwnerRole::Runner);
         })
         .expect("ownerless runner record");
         let request = homeboy_control_plane_contract::ControlPlaneActionRequest {
@@ -3960,7 +3959,7 @@ fn active_reconcile_preview_writes_nothing() {
             .expect("accepted Lab run");
         lifecycle_store
             .mutate_record(run_id, |record| {
-                record.metadata["runner_pid"] = serde_json::json!(u32::MAX);
+                record.set_runner_pid_for_test(u32::MAX);
                 record.candidate_adoption =
                     Some(serde_json::from_value(orphaned_candidate_adoption()).expect("adoption"));
                 true
@@ -4013,11 +4012,7 @@ fn upgrade_admission_keeps_ownerless_queued_runner_record_on_runner_plane_withou
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
             record.metadata["runner_id"] = serde_json::json!("homeboy-lab");
             record.metadata["runner_job_id"] = serde_json::json!("unverified-job");
-            record
-                .metadata
-                .as_object_mut()
-                .expect("metadata")
-                .remove("runner_pid");
+            record.release_run_owner(crate::agent_task_lifecycle::RunOwnerRole::Runner);
         })
         .expect("record ownerless queued runner child");
 
@@ -4144,7 +4139,7 @@ fn upgrade_admission_keeps_an_unindexed_handoff_child_independent_with_executabl
         agent_task_lifecycle::submit_plan(&discovery_plan(), Some(&attempt_id)).expect("attempt");
         agent_task_lifecycle::rewrite_record_for_test(cook_id, |record| {
             agent_task_lifecycle::set_run_state(record, RunExecutionState::Running);
-            record.metadata["runner_pid"] = serde_json::json!(std::process::id());
+            record.set_runner_pid_for_test(std::process::id());
             record.detached_handoff_for_test().admission =
                 agent_task_lifecycle::DetachedAdmission::Materialized;
             record.detached_handoff_for_test().attempt_run_id = Some((&attempt_id).to_string());
@@ -4152,7 +4147,7 @@ fn upgrade_admission_keeps_an_unindexed_handoff_child_independent_with_executabl
         .expect("unindexed parent link");
         agent_task_lifecycle::rewrite_record_for_test(&attempt_id, |record| {
             agent_task_lifecycle::set_run_state(record, RunExecutionState::Running);
-            record.metadata["runner_pid"] = serde_json::json!(std::process::id());
+            record.set_runner_pid_for_test(std::process::id());
             record.metadata["cook_id"] = serde_json::json!(cook_id);
         })
         .expect("unindexed child");
@@ -4221,7 +4216,8 @@ fn scoped_reconcile_is_a_no_op_when_the_owner_becomes_live_after_preview() {
         agent_task_lifecycle::rewrite_record_for_test("run-owner-changed", |record| {
             agent_task_lifecycle::set_run_state(record, RunExecutionState::Running);
             record.tasks[0].set_state_for_test(ControlPlaneState::Running);
-            record.metadata = serde_json::json!({ "runner_pid": u32::MAX });
+            record.metadata = serde_json::json!({});
+            record.set_runner_pid_for_test(u32::MAX);
         })
         .expect("stale record stored");
 
@@ -4233,7 +4229,8 @@ fn scoped_reconcile_is_a_no_op_when_the_owner_becomes_live_after_preview() {
             "would-reconcile"
         );
         agent_task_lifecycle::rewrite_record_for_test("run-owner-changed", |record| {
-            record.metadata = serde_json::json!({ "runner_pid": std::process::id() });
+            record.metadata = serde_json::json!({});
+            record.set_runner_pid_for_test(std::process::id());
         })
         .expect("live owner stored");
 
@@ -4761,7 +4758,8 @@ fn upgrade_admission_ignores_terminal_records_with_stale_owner_metadata() {
             agent_task_lifecycle::submit_plan(&discovery_plan(), Some(run_id)).expect("submitted");
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
                 agent_task_lifecycle::set_run_state(record, state);
-                record.metadata = serde_json::json!({ "runner_pid": u32::MAX });
+                record.metadata = serde_json::json!({});
+                record.set_runner_pid_for_test(u32::MAX);
             })
             .expect("terminal record stored");
         }
@@ -4836,7 +4834,7 @@ fn controller_upgrade_admission_uses_liveness_and_active_record_health() {
         .expect("age local record");
         agent_task_lifecycle::mark_running("live-owner").expect("running");
         agent_task_lifecycle::rewrite_record_for_test("live-owner", |record| {
-            record.metadata["runner_pid"] = serde_json::json!(std::process::id());
+            record.set_runner_pid_for_test(std::process::id());
         })
         .expect("record live owner");
         agent_task_lifecycle::rewrite_record_for_test("unverified-runner", |record| {
@@ -4984,7 +4982,7 @@ fn upgrade_admission_keeps_ambiguous_controller_evidence_fail_closed_and_read_on
             record.updated_at = Some("2000-01-01T00:00:00+00:00".to_string());
             // Zero is not a process identity and must not be treated as a dead
             // owner merely because the heartbeat is old.
-            record.metadata["runner_pid"] = serde_json::json!(0);
+            record.set_runner_pid_for_test(0);
             // A legacy persisted latch is ignored; liveness is derived.
             record.metadata["stale_running"] = serde_json::json!(true);
         })
@@ -5027,7 +5025,7 @@ fn upgrade_admission_classifies_a_proven_dead_controller_owner_as_stale() {
             .expect("owner process");
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
             record.updated_at = Some("2000-01-01T00:00:00+00:00".to_string());
-            record.metadata["runner_pid"] = serde_json::json!(owner.id());
+            record.set_runner_pid_for_test(owner.id());
             // The process is reaped below, so no start-time guess is needed to
             // prove it dead. Live identities remain checked by the lifecycle.
             record.metadata["provider_executions"][0]["owner_linux_starttime_ticks"] =

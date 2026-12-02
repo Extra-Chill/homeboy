@@ -34,7 +34,9 @@ mod tests;
 
 // Public API surface.
 pub use execute::execute_lab_offload;
-pub use hydration::hydrate_runner_workspace_dependencies;
+pub use hydration::{
+    hydrate_runner_workspace_dependencies, hydration_failure_error, LabWorkspaceHydrationStep,
+};
 pub(crate) use inner::accepted_runner_job_id;
 pub use inner::preaccept_cook_runner;
 pub use types::{

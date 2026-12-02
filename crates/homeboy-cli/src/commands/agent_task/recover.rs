@@ -10,8 +10,8 @@ use homeboy_control_plane_contract::ControlPlaneGatePlacement;
 use serde_json::Value;
 
 use homeboy::agents::agent_task_service::{
-    self, CookPublishRequest, CookRecoveryOverrides, CookRecoveryPerformer, CookRecoveryRequest,
-    CookRegateInputs, CookReplaceGatesRequest, CookReplacementProof,
+    self, CookExternalProof, CookPublishRequest, CookRecoveryOverrides, CookRecoveryPerformer,
+    CookRecoveryRequest, CookRegateInputs,
 };
 
 use super::super::CmdResult;
@@ -152,7 +152,8 @@ fn recover_action(args: RecoverArgs) -> CmdResult<Value> {
         // The contract carries regate replacement commands in
         // `corrected_gates`; `regate` disambiguates the two uses.
         corrected_gates: recovery.regate_inputs.gates.or(recovery.corrected_gates),
-        replace_gates: recovery.replace_gates,
+        external_proof: recovery.regate_inputs.external_proof,
+        interrupted_rerun_authorization: recovery.regate_inputs.interrupted_rerun_authorization,
         publish: Some(recovery.publish),
         gate_timeout_seconds: recovery.regate_inputs.gate_timeout_seconds,
         gate_no_progress_timeout_seconds: recovery.regate_inputs.gate_no_progress_timeout_seconds,
@@ -278,18 +279,14 @@ fn recovery_request(mut args: RecoverArgs) -> homeboy::core::Result<CookRecovery
     } else {
         CookRegateInputs::default()
     };
-    // Without external-proof authorization, verification corrects the recipe
-    // before provider execution; authorized candidate replacement is unchanged.
-    let corrected_gates = if args.authorize_external_proof.is_none()
-        && args.promotion.is_none()
-        && args.gates.has_deterministic_gate()
-    {
+    // Without `--regate`, verification corrects the recipe of a pre-provider
+    // failure; an applied candidate is re-verified through `--regate`.
+    let corrected_gates = if args.gates.has_deterministic_gate() {
         args.gates.snapshot_file_inputs()?;
         Some(std::mem::take(&mut args.gates).into())
     } else {
         None
     };
-    let replace_gates = replace_gates_request(&mut args)?;
     let publish = CookPublishRequest {
         partial: args.publish_partial,
         evidence: args
@@ -315,7 +312,6 @@ fn recovery_request(mut args: RecoverArgs) -> homeboy::core::Result<CookRecovery
         regate_inputs,
         unblock: args.unblock,
         overrides,
-        replace_gates,
         corrected_gates,
         publish,
     })
@@ -345,13 +341,33 @@ fn operator_evidence(spec: &str) -> homeboy::core::Result<String> {
 }
 
 /// `--regate` replacements. Explicit verify commands replace the declared
-/// commands; an explicitly passed `--gate-timeout-seconds` or
+/// commands whether the candidate's original gates failed, deferred or timed
+/// out; an explicitly passed `--gate-timeout-seconds` or
 /// `--gate-no-progress-timeout-seconds` (`0` disables it) replaces the
-/// recorded per-gate budget, even when it equals the CLI default. Everything
-/// else keeps the recorded gate policy.
+/// recorded per-gate budget, even when it equals the CLI default; `--promotion`
+/// with `--authorize-external-proof` records external candidate-bound proof
+/// instead of executing gates. Everything else keeps the recorded gate policy.
 fn regate_inputs(args: &mut RecoverArgs) -> homeboy::core::Result<CookRegateInputs> {
     let gate_timeout_seconds = args.gates.gate_timeout_seconds;
     let gate_no_progress_timeout_seconds = args.gates.gate_no_progress_timeout_seconds;
+    let external_proof = match (args.promotion.as_deref(), &args.authorize_external_proof) {
+        (Some(_), _) if args.gates.has_deterministic_gate() => {
+            return Err(homeboy::core::Error::validation_invalid_argument(
+                "promotion",
+                "--promotion records external proof; it cannot be combined with replacement gates",
+                Some(args.id.clone()),
+                Some(vec![format!(
+                    "homeboy agent-task recover {} --regate --verify '<COMMAND>'",
+                    args.id
+                )]),
+            ))
+        }
+        (Some(spec), Some(authorization)) => Some(CookExternalProof {
+            promotion: Box::new(super::review::replacement_gate_proof(spec)?),
+            authorization: authorization.clone(),
+        }),
+        _ => None,
+    };
     let gates = if args.gates.has_deterministic_gate() {
         args.gates.snapshot_file_inputs()?;
         Some(std::mem::take(&mut args.gates).into())
@@ -365,6 +381,8 @@ fn regate_inputs(args: &mut RecoverArgs) -> homeboy::core::Result<CookRegateInpu
         placement: regate_placement(args.placement, &args.id, || {
             homeboy::runner::lab_runner_readiness()
         })?,
+        external_proof,
+        interrupted_rerun_authorization: args.authorize_interrupted_rerun.clone(),
     })
 }
 
@@ -407,61 +425,6 @@ fn regate_placement(
             )]),
         )),
     }
-}
-
-/// The replace-gates inputs: an explicit authorization plus either corrected
-/// gates executed against the applied candidate or external candidate-bound
-/// proof. Any one of them without the others is refused, never ignored.
-pub(super) fn replace_gates_request(
-    args: &mut RecoverArgs,
-) -> homeboy::core::Result<Option<CookReplaceGatesRequest>> {
-    let has_gates = args.gates.has_deterministic_gate();
-    // Authorization does not replace already durable, eligible gate evidence.
-    if args.promotion.is_none() && !has_gates {
-        return Ok(None);
-    }
-    let id = args.id.clone();
-    let invalid = |message: &str| {
-        homeboy::core::Error::validation_invalid_argument(
-            "replace-gates",
-            message.to_string(),
-            Some(id.clone()),
-            Some(vec![
-                format!("homeboy agent-task recover {id} --authorize-external-proof <AUTHORIZATION> --verify '<CANDIDATE-BOUND COMMAND>'"),
-                format!("homeboy agent-task recover {id} --authorize-external-proof <AUTHORIZATION> --promotion @replacement.json"),
-            ]),
-        )
-    };
-    let Some(authorization) = args.authorize_external_proof.clone() else {
-        return Err(invalid(&format!(
-            "replacement gates and replacement proof require --authorize-external-proof <AUTHORIZATION>; a candidate whose declared gates passed and whose other failures are proven inherited baseline failures needs no replacement and publishes with `homeboy agent-task recover {id}`"
-        )));
-    };
-    let proof = match (args.promotion.as_deref(), has_gates) {
-        (Some(_), true) => {
-            return Err(invalid(
-                "--promotion records external proof; it cannot be combined with corrected gates",
-            ))
-        }
-        (Some(spec), false) => CookReplacementProof::External {
-            promotion: Box::new(super::review::replacement_gate_proof(spec)?),
-
-        },
-        (None, true) => {
-            args.gates.snapshot_file_inputs()?;
-            CookReplacementProof::Gates(std::mem::take(&mut args.gates).into())
-        }
-        (None, false) => {
-            return Err(invalid(
-                "--authorize-external-proof needs corrected gates (--verify/--verify-file) or candidate-bound proof (--promotion)",
-            ))
-        }
-    };
-    Ok(Some(CookReplaceGatesRequest {
-        proof,
-        authorize_external_proof: authorization,
-        authorize_interrupted_rerun: args.authorize_interrupted_rerun.clone(),
-    }))
 }
 
 /// Cook continuation arguments for the continuation a step names. Recovery

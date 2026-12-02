@@ -746,6 +746,59 @@ exit 2
 }
 
 #[test]
+fn changed_since_baseline_skips_files_added_by_candidate() {
+    homeboy_core::test_support::with_isolated_home(|home| {
+        let source = tempfile::tempdir().expect("source dir");
+        let run_git = |args: &[&str]| git(source.path(), args);
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "homeboy@example.com"]);
+        run_git(&["config", "user.name", "Homeboy Test"]);
+        std::fs::write(source.path().join("legacy.php"), "<?php // base\n").expect("base");
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "base"]);
+        run_git(&["branch", "baseline"]);
+        std::fs::write(source.path().join("legacy.php"), "<?php // candidate\n").expect("modified");
+        std::fs::write(source.path().join("added.php"), "<?php // added\n").expect("added");
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "candidate"]);
+
+        // Like a real linter, fail the measurement when asked to lint a path
+        // that does not exist in the checkout.
+        let component = routed_lint_component(
+            home.path(),
+            source.path(),
+            r#"#!/bin/sh
+printf '[]' > "$HOMEBOY_LINT_FINDINGS_FILE"
+while IFS= read -r file; do
+  test -f "$HOMEBOY_COMPONENT_PATH/$file" || { echo "No such file: $file" >&2; exit 2; }
+done < "$HOMEBOY_LINT_CHANGED_FILES_FILE"
+"#,
+        );
+        let mut args = lint_args();
+        args.changed_since = Some("baseline".to_string());
+        args.precomputed_changed_files =
+            Some(vec!["legacy.php".to_string(), "added.php".to_string()]);
+        let result = run_main_lint_workflow(
+            &component,
+            source.path(),
+            args,
+            &RunDir::create().expect("run dir"),
+        )
+        .expect("workflow result");
+
+        assert_eq!((result.status.as_str(), result.exit_code), ("passed", 0));
+        assert!(!result.infrastructure_failure);
+        assert!(!result.baseline_comparison.unwrap().drift_increased);
+        let provenance = result.baseline_provenance.expect("baseline provenance");
+        assert!(provenance.compared);
+        assert_eq!(
+            provenance.resolution,
+            crate::extension::lint::baseline::LintBaselineResolution::GitBase
+        );
+    });
+}
+
+#[test]
 fn changed_since_ratchet_reports_improvement_without_rewriting_full_baseline() {
     homeboy_core::test_support::with_isolated_home(|home| {
         let source = tempfile::tempdir().expect("source dir");

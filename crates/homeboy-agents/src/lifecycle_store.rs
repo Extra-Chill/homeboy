@@ -831,12 +831,14 @@ impl AgentTaskLifecycleStore {
         )
     }
 
-    pub fn confirm_cook_started_notification(&self, cook_id: &str) -> Result<()> {
+    /// Consume the started claim, recording what the dispatch achieved
+    /// (`delivered` or `queued`) rather than assuming delivery.
+    pub fn confirm_cook_started_notification(&self, cook_id: &str, state: &str) -> Result<()> {
         confirm_cook_notification_event_in_store(
             self,
             cook_id,
             "notification-started",
-            &serde_json::json!({"at": chrono::Utc::now().to_rfc3339(), "by": "cook-controller", "state": "delivered"}),
+            &serde_json::json!({"at": chrono::Utc::now().to_rfc3339(), "by": "cook-controller", "state": state}),
         )
     }
 
@@ -867,12 +869,13 @@ impl AgentTaskLifecycleStore {
         &self,
         cook_id: &str,
         run_id: &str,
+        state: &str,
     ) -> Result<()> {
         confirm_cook_notification_event_in_store(
             self,
             cook_id,
             &continuation_failed_notification_event(run_id),
-            &serde_json::json!({"at": chrono::Utc::now().to_rfc3339(), "by": "terminal-continuation", "state": "delivered"}),
+            &serde_json::json!({"at": chrono::Utc::now().to_rfc3339(), "by": "terminal-continuation", "state": state}),
         )
     }
 

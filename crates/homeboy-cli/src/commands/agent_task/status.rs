@@ -191,6 +191,7 @@ fn status_once(args: StatusArgs) -> CmdResult<Value> {
             "eta_kind": local["eta_kind"],
             "holders": local["holders"],
             "pressure": local["pressure"],
+            "hold": local["hold"],
         });
     }
     Ok((value, code))

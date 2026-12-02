@@ -495,7 +495,9 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
     )?;
     let commit_sha = published_sha.as_str();
     git_identity.commit_sha = Some(published_sha.clone());
-    let git_tracking = Some(backend.push_branch(&options.path, commit_sha, &head)?);
+    let tracking = backend.push_branch(&options.path, commit_sha, &head)?;
+    ensure_published_on_remote(&head, commit_sha, Some(&tracking.verified_remote_sha))?;
+    let git_tracking = Some(tracking);
     let mut newly_created = existing.is_none();
     let mut draft = existing.as_ref().map_or(options.draft_pr, |pr| pr.is_draft);
     let (action, pr) = match existing {
@@ -556,6 +558,9 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
             &pr,
         )
     })?;
+    // The PR head can lag or be served from a cache; the remote branch is
+    // the published work, so it is read back again once the PR exists.
+    ensure_published_on_remote(&head, commit_sha, Some(&binding.remote_sha))?;
 
     let mut report = report(
         &options,
@@ -1188,6 +1193,37 @@ pub fn validate_publication_intent(intent: &AgentTaskPublicationIntent) -> Resul
         ));
     }
     Ok(())
+}
+
+/// The one owner of "did the publication commit reach the remote branch".
+/// A push that reports success while the remote branch is absent or holds a
+/// different commit is lost work, so publication stops with the typed
+/// `publication_not_on_remote` blocker naming both SHAs (#19786).
+pub(crate) fn ensure_published_on_remote(
+    head: &str,
+    expected_sha: &str,
+    observed_sha: Option<&str>,
+) -> Result<()> {
+    let observed = observed_sha.map(str::trim).filter(|sha| !sha.is_empty());
+    if observed == Some(expected_sha) {
+        return Ok(());
+    }
+    let observed_label = observed.unwrap_or("<absent>");
+    let mut error = Error::validation_invalid_argument(
+        "publication_not_on_remote",
+        format!(
+            "remote branch `{head}` is at `{observed_label}`, not the publication commit `{expected_sha}`; nothing was published"
+        ),
+        Some(head.to_string()),
+        None,
+    );
+    error.details["blocker"] = json!({
+        "kind": "publication_not_on_remote",
+        "branch": head,
+        "expected_sha": expected_sha,
+        "observed_sha": observed,
+    });
+    Err(error)
 }
 
 fn read_publication_head(

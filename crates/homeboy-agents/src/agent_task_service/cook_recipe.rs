@@ -1831,6 +1831,24 @@ pub fn load_recipe_for_attempt(run_id: &str) -> Result<Option<AgentTaskCookRecip
     default_store()?.load_recipe_for_attempt(run_id)
 }
 
+/// The dependency scopes the admitted verify gates of the Cook that owns
+/// attempt `run_id` operate in, inside `repository_root`. `None` when the run
+/// belongs to no readable Cook recipe or its gates give no path signal, so
+/// dependency hydration stays unscoped (#19774).
+pub fn cook_attempt_gate_dependency_scopes(
+    run_id: &str,
+    repository_root: &Path,
+) -> Option<Vec<homeboy_core::deps::DependencyScope>> {
+    let recipe = agent_task_lifecycle::status(run_id)
+        .ok()
+        .and_then(|record| record.metadata["cook_id"].as_str().map(str::to_string))
+        .and_then(|cook_id| load_recipe(&cook_id).ok())
+        .or_else(|| load_recipe_for_attempt(run_id).ok().flatten())?;
+    serde_json::from_value::<crate::agent_task_gate::VerifyGateOptions>(recipe.gate_policy)
+        .ok()?
+        .dependency_scopes(repository_root)
+}
+
 fn load_recipe_for_attempt_from(
     root: &std::path::Path,
     run_id: &str,

@@ -44,8 +44,9 @@ pub(super) const PREVIEW_PROGRESS_HEARTBEAT: Duration = Duration::from_secs(5);
 
 /// Add a registered component's `default_verify_gates` when the caller
 /// supplied none. Defaults belong to the component, so they run in its
-/// repository-relative directory. Runs before request validation, which
-/// requires a gate.
+/// repository-relative directory. Runs after request admission, so defaults
+/// never satisfy the deterministic-gate requirement of a finalizing Cook
+/// (#19773); they fill repro-declared and `--no-finalize` Cooks.
 pub(super) fn apply_component_default_verify_gates(
     args: &mut AgentTaskCookArgs,
     component: Option<&homeboy::core::component::Component>,
@@ -60,7 +61,7 @@ pub(super) fn apply_component_default_verify_gates(
     for gate in component_default_gates(&component.default_verify_gates, &component_cwd) {
         args.gates.push_controller_verify(gate);
     }
-    Ok(())
+    homeboy::agents::agent_task_service::validate_reviewer_visible_gates(&args.gates.verify, None)
 }
 
 /// Add the component's lint gate when it declares lint support (#15888).

@@ -58,8 +58,12 @@ pub(crate) fn prepare_cook_request(
         .ok()
         .and_then(|repo| repo.as_ref())
         .map(|repo| &repo.component);
-    apply_component_default_verify_gates(args, component)?;
+    // Admission judges the operator's request, exactly as the CLI entry check
+    // does, so preview and the real run share one verdict (#19773). Component
+    // default gates are added afterwards and never satisfy the publication
+    // gate requirement.
     validate_cook_request(args, provenance, PrTitlePolicy::for_component(component))?;
+    apply_component_default_verify_gates(args, component)?;
     repository
 }
 

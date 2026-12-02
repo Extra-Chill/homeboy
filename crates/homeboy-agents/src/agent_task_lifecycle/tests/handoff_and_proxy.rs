@@ -264,7 +264,7 @@ fn agent_task_service_harvests_candidate_after_observation_write_loss() {
         with_isolated_home(|_| {
             let record = accepted_detached_handoff("lost-write-candidate");
             rewrite_record_for_test(&record.run_id, |record| {
-                record.metadata["runner_pid"] = json!(999_999u32);
+                record.set_runner_pid_for_test(999_999u32);
             })
             .unwrap();
             let store = test_lifecycle_store();
@@ -1402,7 +1402,7 @@ fn reconcile_accepted_handoff_fails_after_typed_ledger_absence() {
         let run_id = "generation-confirmed-absence";
         accepted_detached_handoff(run_id);
         rewrite_record_for_test(run_id, |record| {
-            record.metadata["runner_pid"] = json!(999_999u32);
+            record.set_runner_pid_for_test(999_999u32);
         })
         .unwrap();
         let _provider = RunnerContinuationTestGuard::install(Box::new(ReconciliationProvider {
@@ -1442,7 +1442,7 @@ fn reconcile_typed_absence_settles_fenced_handoff_as_cancelled() {
     with_isolated_home(|_| {
         let record = accepted_detached_handoff("ledger-absent-fenced");
         rewrite_record_for_test(&record.run_id, |record| {
-            record.metadata["runner_pid"] = json!(999_999u32);
+            record.set_runner_pid_for_test(999_999u32);
         })
         .unwrap();
         // The mission fence lives only on the Cook index (#18827).
@@ -1482,7 +1482,7 @@ fn reconcile_preserves_handoff_without_typed_ledger_absence() {
         with_isolated_home(|_| {
             let record = accepted_detached_handoff("ledger-unconfirmed");
             rewrite_record_for_test(&record.run_id, |record| {
-                record.metadata["runner_pid"] = json!(999_999u32);
+                record.set_runner_pid_for_test(999_999u32);
             })
             .unwrap();
             let record = test_lifecycle_store().read_record(&record.run_id).unwrap();
@@ -2655,11 +2655,7 @@ fn status_keeps_fresh_planned_runner_submission_live() {
         submit_plan(&plan, Some(run_id)).expect("submitted");
         mark_running(run_id).expect("running");
         rewrite_record_for_test(run_id, |record| {
-            record
-                .metadata
-                .as_object_mut()
-                .expect("metadata object")
-                .remove("runner_pid");
+            record.release_run_owner(crate::agent_task_lifecycle::RunOwnerRole::Runner);
         })
         .expect("controller owner removed");
         let before_planning = test_lifecycle_store().read_record(run_id).unwrap();
@@ -2726,11 +2722,7 @@ fn planned_lab_retry_uses_only_fresh_pre_provider_heartbeats() {
         })
         .expect("planned Lab proxy");
         rewrite_record_for_test(run_id, |record| {
-            record
-                .metadata
-                .as_object_mut()
-                .unwrap()
-                .remove("runner_pid");
+            record.release_run_owner(crate::agent_task_lifecycle::RunOwnerRole::Runner);
         })
         .unwrap();
         let fresh = reconcile_status(run_id).unwrap();
@@ -2773,11 +2765,7 @@ fn planned_lab_proxy_stamps_heartbeat_without_a_runner_pid() {
         })
         .expect("planned Lab proxy");
         rewrite_record_for_test(run_id, |record| {
-            record
-                .metadata
-                .as_object_mut()
-                .expect("metadata object")
-                .remove("runner_pid");
+            record.release_run_owner(crate::agent_task_lifecycle::RunOwnerRole::Runner);
         })
         .expect("initiating client ended");
 

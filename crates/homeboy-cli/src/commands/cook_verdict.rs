@@ -336,7 +336,7 @@ mod tests {
         run.recovery = Some(homeboy_control_plane_contract::ControlPlaneRecovery {
             run: RunId::new("agent-task-verdict").expect("run id"),
             cook_id: "cook-incomplete".into(),
-            step: "replace_gates".into(),
+            step: "regate".into(),
             candidate_ref: None,
             command: "homeboy agent-task recover cook-incomplete".into(),
         });

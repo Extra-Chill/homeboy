@@ -70,6 +70,8 @@ pub(super) struct MockBackend {
     /// `create_pr` reports GitHub's conflict and the PR becomes findable.
     concurrent_pr: Option<AgentTaskPrRef>,
     push_error: bool,
+    /// A remote whose push reports success but whose branch keeps this SHA.
+    remote_ref_unchanged: Option<String>,
     identity_error: bool,
     hydrate_error: bool,
     hydrate_run_id: Option<String>,
@@ -274,7 +276,10 @@ impl AgentTaskPrFinalizationBackend for MockBackend {
             local_branch: head.to_string(),
             remote: "origin".to_string(),
             upstream_ref: format!("refs/remotes/origin/{head}"),
-            verified_remote_sha: "candidate-sha".to_string(),
+            verified_remote_sha: self
+                .remote_ref_unchanged
+                .clone()
+                .unwrap_or_else(|| "candidate-sha".to_string()),
         })
     }
 
@@ -584,6 +589,33 @@ fn creates_new_pr_after_green_gates() {
             .map(|binding| binding.pr_head_sha.as_str()),
         Some("candidate-sha")
     );
+}
+
+/// #19786: a push that "succeeds" while the remote branch keeps its old
+/// commit is lost work. Finalization fails with a typed blocker naming both
+/// SHAs and never opens or reports a PR.
+#[test]
+fn push_that_leaves_remote_branch_unchanged_fails_publication() {
+    let mut backend = MockBackend {
+        changed_files: vec!["src/lib.rs".to_string()],
+        remote_ref_unchanged: Some("d8db5a67f9".to_string()),
+        ..Default::default()
+    };
+
+    let error = finalize_pr_with_backend(options(), &mut backend)
+        .expect_err("publication not on the remote must fail");
+
+    assert_eq!(error.details["field"], "publication_not_on_remote");
+    assert_eq!(
+        error.details["blocker"]["kind"],
+        "publication_not_on_remote"
+    );
+    assert_eq!(error.details["blocker"]["expected_sha"], "candidate-sha");
+    assert_eq!(error.details["blocker"]["observed_sha"], "d8db5a67f9");
+    assert_eq!(backend.push_calls, 1);
+    assert!(!backend.created);
+    assert!(!backend.updated);
+    assert_eq!(backend.publication_binding_calls, 0);
 }
 
 #[test]

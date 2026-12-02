@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [3.58.7] - 2026-12-02
+
+### Fixed
+- only treat test-*.php as PHPUnit when a PHPUnit config declares it
+
 ## [3.58.6] - 2026-12-01
 
 ### Fixed

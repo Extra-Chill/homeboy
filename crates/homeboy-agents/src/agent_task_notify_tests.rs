@@ -549,7 +549,6 @@ fn started_announcement_is_durable_once_per_cook_across_recipe_reentry() {
                 "main",
                 3,
                 "claude",
-                false,
             );
         };
         start("cook-once-attempt-1-aaaa");
@@ -599,7 +598,6 @@ fn unrouted_admission_does_not_consume_the_started_announcement() {
             "main",
             3,
             "claude",
-            false,
         );
         assert!(homeboy_core::notify_outbox::pending_entries().is_empty());
 
@@ -613,50 +611,90 @@ fn unrouted_admission_does_not_consume_the_started_announcement() {
             "main",
             3,
             "claude",
-            false,
         );
         assert_eq!(homeboy_core::notify_outbox::pending_entries().len(), 1);
     });
 }
 
+/// #19751: a Cook whose explicit route the transport rejects never records a
+/// start or an outcome as `delivered`, and `agent-task status` names the
+/// transport's rejection while the Cook runs and after it ends.
+#[cfg(unix)]
 #[test]
-fn historical_cook_progress_seeds_start_marker_without_reannouncing() {
-    homeboy_core::test_support::with_isolated_home(|_| {
-        install_transport("extension", vec!["false"]);
-        seed_run_with_route("historical-attempt", "old-thread");
-        cook_started(
-            &crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment().unwrap(),
-            "historical-cook",
-            "historical-attempt",
-            "old task",
-            None,
-            "main",
-            3,
-            "claude",
-            true,
-        );
-        assert!(homeboy_core::notify_outbox::pending_entries().is_empty());
-        // A second process sees the confirmed marker even if progress was
-        // rewritten to durable_identity by the first continuation.
-        cook_started(
-            &crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment().unwrap(),
-            "historical-cook",
-            "historical-attempt",
-            "old task",
-            None,
-            "main",
-            3,
-            "claude",
-            false,
-        );
-        assert!(homeboy_core::notify_outbox::pending_entries().is_empty());
+fn explicit_route_the_transport_rejects_is_never_recorded_as_delivered() {
+    homeboy_core::test_support::with_isolated_home(|home| {
+        // Rejects any route but `sample:v1:thread:<id>` before attempting
+        // delivery, with the envelope and exit code the Discord transport uses.
+        let calls = home.path().join("transport-calls");
+        let script = home.path().join("route-checking-transport.sh");
+        homeboy_test_support::write_executable(
+            &script,
+            format!(
+                r#"#!/bin/sh
+echo "$*" >> '{calls}'
+route=""
+while [ $# -gt 0 ]; do [ "$1" = --route ] && route="$2"; shift; done
+case "$route" in
+  sample:v1:thread:*) printf '%s\n' '{{"schema":"homeboy/notification-transport-result/v1","status":"delivered","attempts":1}}' ;;
+  *) printf '%s\n' '{{"schema":"homeboy/notification-transport-result/v1","status":"rejected","attempts":0,"terminal_rejection":{{"schema":"homeboy/notification-transport-rejection/v1","reason_code":"invalid_route","validation_field":"route"}},"error":{{"kind":"input_error","message":"route must be sample:v1:thread:<destination-id>"}}}}'; exit 1 ;;
+esac
+"#,
+                calls = calls.display()
+            ),
+            0o755,
+        )
+        .unwrap();
+        install_transport("extension", vec![script.to_str().unwrap()]);
+        let store = test_lifecycle_store();
+        let cook_id = "cook-bare-route";
+        let run_id = "cook-bare-route-attempt-1-aaaa";
+        seed_run_with_route(run_id, "1577038563906818199");
+        store
+            .mutate_record(run_id, |record| {
+                record.metadata["cook_id"] = serde_json::json!(cook_id);
+                true
+            })
+            .unwrap();
+        let status = || {
+            crate::agent_task_service::cook_summary_in_store(
+                &store,
+                &store.read_record(run_id).unwrap(),
+            )
+            .notification
+        };
+        let marker = |name: &str| store.cook_dir(cook_id).join(format!("{name}.json"));
+
+        // Admission, then a continuation re-entering the same boundary.
+        for _ in 0..2 {
+            cook_started(&store, cook_id, run_id, "task", None, "main", 3, "claude");
+            assert_eq!(status().as_deref(), Some("rejected: invalid_route"));
+            assert!(!marker("notification-started").exists());
+        }
+
+        let mut terminal = report("durable_failure", None);
+        terminal.cook_id = cook_id.to_string();
+        terminal.latest_run_id = Some(run_id.to_string());
+        cook_terminal_in_store(&store, &terminal, None, 1);
+        let outcome = latest_delivery(cook_id);
+        assert_eq!(outcome["event_id"], "terminal");
+        assert_eq!(outcome["route_classification"], "explicit");
+        assert_eq!(outcome["status"], "rejected");
+        assert_eq!(outcome["transport_result"]["status"], "rejected");
+        assert_eq!(status().as_deref(), Some("rejected: invalid_route"));
+        assert!(!marker("notification").exists());
+        assert!(!cook_terminal_announced(cook_id));
+        let calls = std::fs::read_to_string(&calls).unwrap();
+        assert_eq!(calls.matches("--route 1577038563906818199").count(), 3);
     });
 }
 
 #[test]
 fn terminal_detached_handoff_failure_announces_without_polling() {
     homeboy_core::test_support::with_isolated_home(|_| {
-        install_transport("test.handoff", vec!["true"]);
+        install_transport(
+            "test.handoff",
+            homeboy_core::test_support::confirming_transport_command(),
+        );
         set_default_transport("test.handoff");
         let store = test_lifecycle_store();
         let cook_id = "failed-starting-daemon-handoff";
@@ -680,7 +718,10 @@ fn terminal_detached_handoff_failure_announces_without_polling() {
 #[test]
 fn expired_detached_parent_does_not_announce_a_handoff_failure() {
     homeboy_core::test_support::with_isolated_home(|_| {
-        install_transport("test.expiry", vec!["true"]);
+        install_transport(
+            "test.expiry",
+            homeboy_core::test_support::confirming_transport_command(),
+        );
         set_default_transport("test.expiry");
         let store = test_lifecycle_store();
         let cook_id = "expired-parent-anchor";
@@ -743,7 +784,10 @@ fn latest_delivery(cook_id: &str) -> Value {
 #[test]
 fn detached_attempt_terminal_preserves_cook_notification_for_final_report() {
     homeboy_core::test_support::with_isolated_home(|_| {
-        install_transport("test.cook", vec!["true"]);
+        install_transport(
+            "test.cook",
+            homeboy_core::test_support::confirming_transport_command(),
+        );
         set_default_transport("test.cook");
         let store = test_lifecycle_store();
         let cook_id = "cook-detached-notify";
@@ -812,7 +856,10 @@ fn pending_gate_fix_and_finalization_rejection_do_not_announce_success() {
 #[test]
 fn terminal_delivery_records_success_and_confirms_the_once_marker() {
     homeboy_core::test_support::with_isolated_home(|_| {
-        install_transport("test.cook", vec!["true"]);
+        install_transport(
+            "test.cook",
+            homeboy_core::test_support::confirming_transport_command(),
+        );
         set_default_transport("test.cook");
 
         cook_terminal(&report("review_ready", None), None, 0);
@@ -873,6 +920,22 @@ fn transport_spawn_failure_is_queued_with_typed_diagnostic() {
         let spawned = latest_delivery("cook-spawn");
         assert_eq!(spawned["error_class"], "transport_spawn_failed");
         assert_eq!(spawned["status"], "queued");
+    });
+}
+
+/// #19751: a transport that exits 0 without a result envelope confirmed
+/// nothing, so the outcome is queued as unconfirmed rather than `delivered`.
+#[test]
+fn silent_exit_zero_transport_is_recorded_as_unconfirmed_not_delivered() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        install_transport("test.silent", vec!["sh", "-c", "exit 0"]);
+        set_default_transport("test.silent");
+        cook_terminal(&report("durable_failure", None), None, 1);
+        let outcome = latest_delivery("cook-abc");
+        assert_eq!(outcome["status"], "queued");
+        assert_eq!(outcome["error_class"], "transport_unconfirmed");
+        assert!(outcome["transport_result"].is_null());
+        assert_eq!(homeboy_core::notify_outbox::pending_entries().len(), 1);
     });
 }
 
@@ -940,7 +1003,10 @@ fn a_terminal_outcome_survives_a_transport_outage() {
 
         // The transport comes back. The daemon tick's drain delivers it,
         // and no producer had to be alive for that to happen.
-        install_transport("test.outage", vec!["true"]);
+        install_transport(
+            "test.outage",
+            homeboy_core::test_support::confirming_transport_command(),
+        );
         let drained =
             homeboy_core::notify_outbox::drain(chrono::Utc::now() + chrono::Duration::seconds(60));
         assert_eq!(drained.delivered, 1, "{drained:?}");
@@ -951,7 +1017,10 @@ fn a_terminal_outcome_survives_a_transport_outage() {
 #[test]
 fn resumed_terminal_delivery_uses_the_durable_route_and_stays_deduplicated() {
     homeboy_core::test_support::with_isolated_home(|_| {
-        install_transport("extension", vec!["true"]);
+        install_transport(
+            "extension",
+            homeboy_core::test_support::confirming_transport_command(),
+        );
         seed_run_with_route("cook-resumed-attempt-1-aaaa", "secret-destination");
         let mut resumed = report("review_ready", None);
         resumed.cook_id = "cook-resumed".to_string();
@@ -1037,7 +1106,10 @@ fn continuation_failed_payload_names_the_stop_and_the_rearm_command() {
 #[test]
 fn failed_terminal_continuation_is_announced_once_without_consuming_cook_terminal() {
     homeboy_core::test_support::with_isolated_home(|_| {
-        install_transport("test.cook", vec!["true"]);
+        install_transport(
+            "test.cook",
+            homeboy_core::test_support::confirming_transport_command(),
+        );
         set_default_transport("test.cook");
         let store = test_lifecycle_store();
         let cook_id = "cook-continuation-failed";
@@ -1175,7 +1247,10 @@ fn undelivered_continuation_failure_stays_eligible() {
 /// that was withheld from one that reached the operator.
 fn install_counting_transport(home: &std::path::Path) -> std::path::PathBuf {
     let marker = home.join("deliveries");
-    let script = format!("echo delivered >> '{}'", marker.display());
+    let script = format!(
+        "echo delivered >> '{}'; printf '{{\"status\":\"delivered\"}}'",
+        marker.display()
+    );
     install_transport("test.cook", vec!["sh", "-c", &script]);
     set_default_transport("test.cook");
     marker

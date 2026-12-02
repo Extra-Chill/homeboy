@@ -1660,8 +1660,13 @@ fn claim_family_siblings_skip_expire_and_notify() {
         .expect("a held claim is answered, not errored"),
         "the injected store's claim is exactly-once within that store"
     );
-    confirm_cook_terminal_notification_in_store(&seeded, notification_cook_id, "fixture-notifier")
-        .expect("confirm the delivery in the injected store");
+    confirm_cook_terminal_notification_in_store(
+        &seeded,
+        notification_cook_id,
+        "fixture-notifier",
+        "delivered",
+    )
+    .expect("confirm the delivery in the injected store");
     assert!(!claim_cook_terminal_notification_in_store(
         &seeded,
         notification_cook_id,
@@ -3979,8 +3984,8 @@ fn cancel_run_emits_recovery_commands_for_runner_backed_run() {
     record.tasks[0].set_state_for_test(ControlPlaneState::Running);
     // Runner-backed: owner pid lives on the runner host (not running
     // here), so live cancellation must hand back recovery commands.
+    record.set_runner_pid_for_test(u32::MAX);
     record.metadata = json!({
-        "runner_pid": u32::MAX,
         "runner_id": "lab-a",
         "runner_job_id": "job-123",
     });

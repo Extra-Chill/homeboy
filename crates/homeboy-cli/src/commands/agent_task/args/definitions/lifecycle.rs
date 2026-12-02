@@ -220,18 +220,18 @@ pub struct RecoverArgs {
     /// Re-run deterministic gates on the newest candidate's existing SHA,
     /// without a provider attempt. Each regate executes fresh gate jobs. With
     /// `--verify`/`--verify-file`/`--private-verify`, those commands replace
-    /// the declared verify commands for this regate, and the replacement is
-    /// recorded in the candidate's gate evidence. `--gate-timeout-seconds` and
+    /// the declared verify commands for this regate whether the candidate's
+    /// original gates failed, deferred or timed out; supplying them is the
+    /// operator authorization recorded in the candidate's gate evidence.
+    /// `--promotion` with `--authorize-external-proof` records external
+    /// candidate-bound proof instead. `--gate-timeout-seconds` and
     /// `--gate-no-progress-timeout-seconds` (`0` disables it) replace the
     /// recorded per-gate budgets whenever passed; the override is recorded as
     /// operator authority in the gate evidence. `--placement local` runs the
     /// gates on this controller and `--placement lab` on a ready Lab runner,
     /// replacing the recorded placement; without it the regate keeps the
     /// Cook's recorded gate placement.
-    #[arg(
-        long,
-        conflicts_with_all = ["authorize_external_proof", "authorize_interrupted_rerun", "promotion"]
-    )]
+    #[arg(long)]
     pub regate: bool,
     /// Durable run ID, Cook ID, Cook attempt ID or batch-child run ID.
     pub id: String,
@@ -271,30 +271,28 @@ pub struct RecoverArgs {
     /// With `--wait`, report the complete lifecycle status rather than the bounded summary.
     #[arg(long)]
     pub full: bool,
-    /// Replace-gates step: explicit operator authorization for the replacement
-    /// proof recorded for an applied candidate whose gates failed. Required
-    /// with corrected gates for an applied candidate or with `--promotion`.
-    /// Pre-provider recipe correction needs no external-proof authorization.
-    #[arg(long, value_name = "TEXT")]
+    /// Regate step: explicit operator authorization for the external
+    /// candidate-bound proof supplied with `--promotion`.
+    #[arg(long, value_name = "TEXT", requires = "promotion")]
     pub authorize_external_proof: Option<String>,
-    /// Replace-gates step: explicit authorization to rerun corrected gates
-    /// after an interrupted replacement execution. Homeboy still refuses while
+    /// Regate step: operator authorization recorded when the regate reruns
+    /// gates after an interrupted gate execution. Homeboy still refuses while
     /// the original operation lease is live.
-    #[arg(long, value_name = "TEXT", requires = "authorize_external_proof")]
+    #[arg(long, value_name = "TEXT", requires = "regate")]
     pub authorize_interrupted_rerun: Option<String>,
-    /// Replace-gates step: complete typed promotion report produced by an
-    /// external, candidate-bound gate executor: inline JSON, `@FILE`, or `-`.
+    /// Regate step: complete typed promotion report produced by an external,
+    /// candidate-bound gate executor: inline JSON, `@FILE`, or `-`. Recorded
+    /// as the candidate's replacement proof instead of executing gates.
     #[arg(
         long,
         value_name = "JSON|@FILE|-",
-        requires = "authorize_external_proof",
+        requires_all = ["authorize_external_proof", "regate"],
         conflicts_with = "authorize_interrupted_rerun"
     )]
     pub promotion: Option<String>,
     /// Corrected verification gates: with --regate, replace the declared
-    /// verify commands for that regate; otherwise update a pre-provider
-    /// failure's recipe, or, with --authorize-external-proof, verify the
-    /// already-applied candidate.
+    /// verify commands for that regate on the already-applied candidate;
+    /// otherwise update a pre-provider failure's recipe.
     #[command(flatten)]
     pub gates: VerifyGateArgs,
     /// Publish step: complete typed AI review form for a candidate whose

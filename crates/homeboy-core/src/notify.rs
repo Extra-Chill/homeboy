@@ -394,6 +394,8 @@ pub enum NotifyDelivery {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct NotifyOutcome {
+    /// The transport confirmed the event: it exited 0 and printed a result
+    /// envelope whose `status` is `delivered` (`dry_run` for a dry run).
     pub delivered: bool,
     /// The lifecycle position of the event this outcome describes.
     pub event_kind: NotifyEventKind,
@@ -408,6 +410,27 @@ pub struct NotifyOutcome {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<serde_json::Value>,
 }
+
+impl NotifyOutcome {
+    /// The transport exited 0 without confirming the event: no result
+    /// envelope, prose only, or an envelope whose status is not the expected
+    /// confirmation. A silent success is not a delivery.
+    pub fn unconfirmed(&self) -> bool {
+        !self.delivered
+            && matches!(
+                self.delivery,
+                NotifyDelivery::Transport {
+                    exit_code: Some(0),
+                    ..
+                }
+            )
+    }
+}
+
+/// The result `status` a transport prints to confirm a real delivery.
+const DELIVERED_STATUS: &str = "delivered";
+/// The result `status` a transport prints to confirm a dry run would deliver.
+const DRY_RUN_STATUS: &str = "dry_run";
 
 /// Find the unique installed declaration, shared by admission and delivery.
 pub(crate) fn declared_transport<'a>(
@@ -457,7 +480,7 @@ pub(crate) fn declared_transport<'a>(
 /// Deliver an event through the route's installed extension transport. Route-less
 /// events use only the configured operations default and otherwise do nothing.
 pub fn dispatch(event: &NotifyEvent) -> NotifyOutcome {
-    let outcome = run_transport(event, &[]);
+    let outcome = run_transport(event, &[], DELIVERED_STATUS);
     warn_not_configured(event, &outcome);
     outcome
 }
@@ -496,12 +519,14 @@ fn warn_not_configured(event: &NotifyEvent, outcome: &NotifyOutcome) {
 
 /// Ask `event`'s transport to validate it without sending, through the
 /// transport's `--dry-run` flag. A transport that does not know the flag
-/// rejects it as an unknown argument, so this never delivers.
+/// rejects it as an unknown argument, so this never delivers. The outcome is
+/// `delivered` only when the transport confirms with `status: dry_run`;
+/// nothing is sent either way.
 pub fn dry_run(event: &NotifyEvent) -> NotifyOutcome {
-    run_transport(event, &["--dry-run"])
+    run_transport(event, &["--dry-run"], DRY_RUN_STATUS)
 }
 
-fn run_transport(event: &NotifyEvent, extra_args: &[&str]) -> NotifyOutcome {
+fn run_transport(event: &NotifyEvent, extra_args: &[&str], confirmation: &str) -> NotifyOutcome {
     let config = crate::defaults::load_config().notifications;
     let transport_id = event
         .transport
@@ -556,10 +581,12 @@ fn run_transport(event: &NotifyEvent, extra_args: &[&str]) -> NotifyOutcome {
     match command.output() {
         Ok(output) => {
             let result = parse_transport_result(&output.stdout);
+            // Only the transport's own envelope confirms the event; an exit 0
+            // with no envelope or prose only is unconfirmed, not delivered.
             let delivered = output.status.success()
                 && result
                     .as_ref()
-                    .is_none_or(|result| result["status"] == "delivered");
+                    .is_some_and(|result| result["status"] == confirmation);
             // Missing transport configuration is not an undeliverable event.
             // Keep the result/error for configuration diagnostics, but give all
             // producers the same disposition as an undeclared transport.
@@ -580,7 +607,13 @@ fn run_transport(event: &NotifyEvent, extra_args: &[&str]) -> NotifyOutcome {
                         payload_env: payload_env_names,
                     }
                 },
-                error: (!delivered).then(|| transport_failure_message(&output)),
+                error: (!delivered).then(|| {
+                    if output.status.success() {
+                        unconfirmed_message(confirmation, result.as_ref(), &output)
+                    } else {
+                        transport_failure_message(&output)
+                    }
+                }),
                 result,
             }
         }
@@ -618,9 +651,33 @@ fn parse_transport_result(stdout: &[u8]) -> Option<serde_json::Value> {
         .filter(serde_json::Value::is_object)
 }
 
+fn unconfirmed_message(
+    confirmation: &str,
+    result: Option<&serde_json::Value>,
+    output: &std::process::Output,
+) -> String {
+    let got = match result.map(|result| result.get("status").and_then(|s| s.as_str())) {
+        None => "no result envelope".to_string(),
+        Some(None) => "a result envelope without a status".to_string(),
+        Some(Some(status)) => format!("result status `{status}`"),
+    };
+    format!(
+        "notification transport returned no delivery confirmation: it exited 0 with {got}, expected a result envelope with status `{confirmation}`{}",
+        transport_diagnostic(output)
+    )
+}
+
 fn transport_failure_message(output: &std::process::Output) -> String {
-    let status = output.status;
-    let diagnostic = [&output.stderr, &output.stdout]
+    format!(
+        "notification transport exited with {}{}",
+        output.status,
+        transport_diagnostic(output)
+    )
+}
+
+/// The tail of the transport's own stderr (else stdout), as `: <text>`.
+fn transport_diagnostic(output: &std::process::Output) -> String {
+    [&output.stderr, &output.stdout]
         .into_iter()
         .filter(|stream| stream.len() <= TRANSPORT_OUTPUT_INSPECTION_LIMIT)
         .filter_map(|stream| std::str::from_utf8(stream).ok())
@@ -637,8 +694,7 @@ fn transport_failure_message(output: &std::process::Output) -> String {
                 .collect();
             format!(": {tail}")
         })
-        .unwrap_or_default();
-    format!("notification transport exited with {status}{diagnostic}")
+        .unwrap_or_default()
 }
 
 fn missing_transport(
@@ -756,7 +812,12 @@ mod tests {
         crate::test_support::with_isolated_home(|_| {
             install_transport(
                 "test.run-completion",
-                vec!["true", "{extension_path}/scripts/notify.mjs"],
+                vec![
+                    "sh",
+                    "-c",
+                    "printf '{\"status\":\"delivered\"}'",
+                    "{extension_path}/scripts/notify.mjs",
+                ],
             );
             let route = NotificationRoute::new("test.run-completion", "route-42").unwrap();
             let outcome = dispatch(&NotifyEvent::run_completed_with_route(
@@ -768,7 +829,7 @@ mod tests {
             let NotifyDelivery::Transport { command, .. } = outcome.delivery else {
                 panic!("expected transport delivery");
             };
-            assert_eq!(command[0], "true");
+            assert_eq!(command[0], "sh");
             assert!(command
                 .windows(2)
                 .any(|pair| pair == ["--route", "route-42"]));
@@ -810,7 +871,10 @@ mod tests {
         use crate::notification_route::{with_current_resolution, NotificationRouteResolution};
 
         crate::test_support::with_isolated_home(|_| {
-            install_transport("chosen.transport", vec!["true"]);
+            install_transport(
+                "chosen.transport",
+                crate::test_support::confirming_transport_command(),
+            );
             crate::defaults::save_config(&crate::defaults::HomeboyConfig {
                 notifications: crate::defaults::NotificationConfig {
                     default_transport: Some("other.default".to_string()),
@@ -837,7 +901,10 @@ mod tests {
     #[test]
     fn route_less_event_uses_explicit_operations_default_transport() {
         crate::test_support::with_isolated_home(|_| {
-            install_transport("test.run-completion", vec!["true"]);
+            install_transport(
+                "test.run-completion",
+                crate::test_support::confirming_transport_command(),
+            );
             crate::defaults::save_config(&crate::defaults::HomeboyConfig {
                 notifications: crate::defaults::NotificationConfig {
                     default_transport: Some("test.run-completion".to_string()),
@@ -865,7 +932,7 @@ mod tests {
                     "sh",
                     "-c",
                     &format!(
-                        "printf '%s|%s' \"$HOMEBOY_TRANSPORT_ENV_TEST_URL\" \"$HOME\" > '{}'",
+                        "printf '%s|%s' \"$HOMEBOY_TRANSPORT_ENV_TEST_URL\" \"$HOME\" > '{}'; printf '{{\"status\":\"delivered\"}}'",
                         seen.display()
                     ),
                 ],
@@ -1067,6 +1134,51 @@ mod tests {
             let error = outcome.error.expect("failure diagnostic");
             assert!(error.contains("auth_error"), "{error}");
             assert_eq!(outcome.result.expect("result")["status"], "failed");
+        });
+    }
+
+    /// #19751: a transport whose entry point never ran exited 0 with empty
+    /// stdout and was recorded as delivered, and admission accepted its route.
+    /// A silent exit 0 confirms nothing: it is not a delivery, it is queued
+    /// for retry like any other unconfirmed transport outcome, and an
+    /// explicit route on it is refused at admission and in `--preview`.
+    #[cfg(unix)]
+    #[test]
+    fn silent_exit_zero_transport_is_not_delivered_and_its_route_is_refused() {
+        crate::test_support::with_isolated_home(|_| {
+            install_transport("silent.transport", vec!["sh", "-c", "exit 0"]);
+            let route = NotificationRoute::new("silent.transport", "thread:42").unwrap();
+            let event = NotifyEvent::run_completed_with_route("run-123", "pass", Some(&route));
+
+            let dispatched = crate::notify_outbox::dispatch_with_outbox(&event, None);
+            let outcome = dispatched.outcome;
+            assert!(!outcome.delivered);
+            assert!(outcome.unconfirmed());
+            assert!(outcome.result.is_none());
+            let error = outcome.error.expect("unconfirmed diagnostic");
+            assert!(
+                error.contains("returned no delivery confirmation"),
+                "{error}"
+            );
+            assert!(matches!(
+                dispatched.disposition,
+                crate::notify_outbox::NotifyOutboxDisposition::Queued { .. }
+            ));
+
+            let refused =
+                crate::notification_route_resolver::resolve_from_cli_or_env_with_evidence(
+                    Some("silent.transport"),
+                    Some("thread:42"),
+                )
+                .unwrap_err();
+            assert!(
+                refused.message.contains("did not validate this route")
+                    && refused
+                        .message
+                        .contains("returned no delivery confirmation"),
+                "{}",
+                refused.message
+            );
         });
     }
 

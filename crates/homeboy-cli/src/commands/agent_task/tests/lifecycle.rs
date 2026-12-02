@@ -820,6 +820,79 @@ fn status_projects_detached_staging_phase_and_failure_cause() {
     });
 }
 
+/// #19774: a failed Lab dependency install is a runner environment fault, and
+/// status and diagnose show the provider's output tail, not only its exit.
+#[test]
+fn status_and_diagnose_project_lab_dependency_hydration_failure_output() {
+    with_temp_home(|| {
+        let run_id = "run-cli-lab-dependency-hydration-failure";
+        let plan = test_plan();
+        agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("submit plan");
+        let workspace = format!(
+            "/runner/_lab_workspaces/jetpack-repo-fix-issue-{}",
+            "x".repeat(60)
+        );
+        let error = homeboy::runner::hydration_failure_error(
+            &workspace,
+            &homeboy::runner::LabWorkspaceHydrationStep {
+                provider_id: "pnpm".to_string(),
+                command: vec![
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    "pnpm install --frozen-lockfile".to_string(),
+                ],
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: format!(
+                    "{}ERR_PNPM_OUTDATED_LOCKFILE Cannot install with frozen-lockfile\n",
+                    "Progress: resolved 4200, reused 4100\n".repeat(80)
+                ),
+                job_id: None,
+                event_count: 0,
+            },
+        );
+        agent_task_lifecycle::record_pre_execution_failure(
+            run_id,
+            &plan,
+            "lab_workspace_dependency_hydration",
+            &error,
+        )
+        .expect("record hydration failure");
+
+        let (status_value, _) = status(StatusArgs {
+            run_id: run_id.to_string(),
+            interval: "5s".to_string(),
+            timeout: "30m".to_string(),
+            ..Default::default()
+        })
+        .expect("status projects hydration failure");
+        let (diagnosis, _) = diagnose(DiagnoseArgs {
+            run_id: run_id.to_string(),
+            full: false,
+        })
+        .expect("diagnose hydration failure");
+
+        let cause = "ERR_PNPM_OUTDATED_LOCKFILE Cannot install with frozen-lockfile";
+        assert_eq!(status_value["blocker"]["code"], "dependency_step_failed");
+        assert!(
+            status_value["blocker"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(cause)),
+            "{status_value}"
+        );
+        assert_eq!(
+            diagnosis["root_cause"]["details"]["error_code"],
+            "dependency_step_failed"
+        );
+        assert!(
+            diagnosis["root_cause"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(cause)),
+            "{diagnosis}"
+        );
+    });
+}
+
 #[test]
 fn diagnose_preserves_controller_admission_hash_io_without_provider_replay() {
     with_temp_home(|| {
@@ -3620,7 +3693,7 @@ fn continuation_preflight_rejects_legacy_patch_only_terminal_candidate() {
                     "state": "succeeded",
                     "task_id": "provider"
                 }]);
-                record.metadata["runner_pid"] = json!(std::process::id());
+                record.set_runner_pid_for_test(std::process::id());
                 true
             })
             .expect("persist live Cook owner");
@@ -5934,12 +6007,7 @@ fn diagnose_interrupted_local_owner_names_budget_and_duplication_instead_of_gene
                 "owner_identity": format!("{run_id}:task-a:1"),
             }]);
             // The interrupted observer is the run's local owner, as in a real Cook.
-            record.metadata["runner_pid"] = json!(owner.id());
-            record
-                .metadata
-                .as_object_mut()
-                .unwrap()
-                .remove("runner_process_start_identity");
+            record.set_runner_pid_for_test(owner.id());
         })
         .expect("observer fixture");
         owner.kill().expect("kill cook observer");
@@ -6436,7 +6504,12 @@ fn run_plan_record_run_id_persists_running_status_before_executor_runs() {
         assert!(value.get("outcomes").is_none());
         assert_eq!(observed.state(), RunExecutionState::Running);
         assert_eq!(observed.tasks[0].state(), ControlPlaneState::Running);
-        assert_eq!(observed.metadata["runner_pid"], std::process::id());
+        assert_eq!(
+            observed
+                .run_owner(homeboy::agents::agent_task_lifecycle::RunOwnerRole::Runner)
+                .map(|owner| owner.process.pid),
+            Some(std::process::id())
+        );
         assert!(observed.totals.is_none());
 
         let completed = lifecycle_status(run_id).expect("completed status loaded");
@@ -7010,37 +7083,25 @@ fn competing_retry_run_consumers_dispatch_a_queued_cook_replacement_exactly_once
     });
 }
 
-fn parse_recover(argv: &[&str]) -> super::super::RecoverArgs {
-    let mut full = vec!["homeboy", "agent-task", "recover"];
-    full.extend_from_slice(argv);
-    let cli = Cli::try_parse_from(&full).expect("recover parses");
-    let Commands::AgentTask(args) = cli.command else {
-        panic!("agent-task command");
-    };
-    let AgentTaskCommand::Recover(args) = args.command else {
-        panic!("recover command");
-    };
-    args
-}
-
 #[test]
-fn recover_refuses_replacement_inputs_without_authorization_or_proof() {
-    assert!(
-        Cli::try_parse_from([
-            "homeboy",
-            "agent-task",
-            "recover",
-            "cook-12788",
-            "--promotion",
-            "{}"
-        ])
-        .is_err(),
-        "--promotion requires --authorize-external-proof"
-    );
-    let mut args = parse_recover(&["cook-12788", "--authorize-external-proof", "x"]);
-    assert!(super::super::recover::replace_gates_request(&mut args)
-        .unwrap()
-        .is_none());
+fn recover_external_proof_requires_regate_and_authorization() {
+    let parse = |extra: &[&str]| {
+        let mut argv = vec!["homeboy", "agent-task", "recover", "cook-12788"];
+        argv.extend_from_slice(extra);
+        Cli::try_parse_from(argv)
+    };
+    assert!(parse(&["--regate", "--promotion", "{}"]).is_err());
+    assert!(parse(&["--promotion", "{}", "--authorize-external-proof", "x"]).is_err());
+    assert!(parse(&["--regate", "--authorize-external-proof", "x"]).is_err());
+    assert!(parse(&["--authorize-interrupted-rerun", "x", "--verify", "true"]).is_err());
+    assert!(parse(&[
+        "--regate",
+        "--promotion",
+        "{}",
+        "--authorize-external-proof",
+        "x"
+    ])
+    .is_ok());
 }
 
 /// Regression for #15672: Cook admission and preview apply the spine's
@@ -7111,8 +7172,7 @@ fn recover_replacement_file_gates_are_snapshotted_before_execution() {
         public.to_str().expect("public path"),
         "--private-verify-file",
         private.to_str().expect("private path"),
-        "--authorize-external-proof",
-        "Chris approved corrected gate evidence",
+        "--regate",
     ])
     .expect("replacement verification command parses");
     let Commands::AgentTask(args) = cli.command else {

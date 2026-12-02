@@ -22,7 +22,6 @@ struct ResolvedCookAdmission {
     recipe: super::cook_recipe::AgentTaskCookRecipe,
     existing_recipe: bool,
     materialized_by_invocation: bool,
-    materialized_run: crate::agent_task_lifecycle::AgentTaskRunRecord,
     persisted_finalization: bool,
     verification_pending_continuation: bool,
 }
@@ -224,7 +223,6 @@ fn resolve_cook_admission(
         recipe,
         existing_recipe,
         materialized_by_invocation,
-        materialized_run,
         persisted_finalization,
         verification_pending_continuation,
     }))
@@ -248,19 +246,9 @@ fn admit_cook_spine(
         mut recipe,
         existing_recipe,
         materialized_by_invocation,
-        materialized_run,
         persisted_finalization,
         verification_pending_continuation,
     } = *resolved;
-    // Snapshot before report_cook_progress overwrites the phase. Older Cooks
-    // have no started notification marker, so a continuation must not label a
-    // previously running or completed attempt as newly started.
-    let previously_started = materialized_run
-        .metadata
-        .get("cook_progress")
-        .and_then(|progress| progress.get("phase"))
-        .and_then(Value::as_str)
-        .is_some_and(|phase| phase != "durable_identity");
     report_cook_progress(
         lifecycle_store,
         durable_observer,
@@ -286,7 +274,6 @@ fn admit_cook_spine(
             .first()
             .map(|task| task.executor.backend.clone())
             .unwrap_or_default(),
-        previously_started,
     );
     if !verification_pending_continuation
         && !persisted_finalization
@@ -2613,10 +2600,11 @@ fn decide_cook_attempt(
         .pointer("/cook_delivery/artifacts/promotion/status")
         .and_then(Value::as_str)
         == Some("verification_pending");
+    let valid_review_form = matches!(review_form_from_aggregate(&aggregate), Ok(Some(form)) if form.validate(crate::agent_task_review_dossier::PrTitlePolicy::from_plan(&options.identity.initial_plan)).is_ok());
     let review_form_unavailable = !verification_pending
         && persisted_promotion_for_attempt_in_store(lifecycle_store, &run_id)?
             .is_some_and(|promotion| promotion.applied_with_passing_verdict())
-        && !matches!(review_form_from_aggregate(&aggregate), Ok(Some(form)) if form.validate(crate::agent_task_review_dossier::PrTitlePolicy::from_plan(&options.identity.initial_plan)).is_ok());
+        && !valid_review_form;
     let recorded_status =
         super::CookOutcome::from_run_metadata(&record.metadata).and_then(|outcome| outcome.status);
     if let Some(status @ (CookStatus::IntentionalNoChange | CookStatus::NoCandidate)) =
@@ -2863,6 +2851,45 @@ fn decide_cook_attempt(
             report.value.terminal_failure_classification = Some("no_candidate".to_string());
         }
         return Ok(ControlFlow::Break(report));
+    }
+
+    // A candidate recovered without its review form (a provider timeout) has
+    // no agent title. Decide before the gates whether publication can still
+    // resolve a conventional title, so an unpublishable candidate does not
+    // spend the gate cycle first (#19771).
+    if !options.finalization.no_finalize
+        && !verification_pending
+        && aggregate.outcomes.iter().any(|outcome| {
+            outcome.status == crate::agent_task::AgentTaskOutcomeStatus::CandidateRecoverable
+        })
+        && !valid_review_form
+        && persisted_promotion_for_attempt_in_store(lifecycle_store, &run_id)?.is_none()
+    {
+        if let Err(error) = super::cook_promotion::formless_publication_title(&options) {
+            attempts.push(AgentTaskCookAttemptReport {
+                attempt,
+                run_id: run_id.clone(),
+                run_state: format!("{:?}", record.state()),
+                promotion: None,
+                feedback: None,
+            });
+            let stop_reason = format!(
+                "the candidate was recovered without a review form and kept before its gates ran: {}",
+                error.message.replace("<ID>", &cook_id)
+            );
+            let mut report = stores.report(CookReportInput {
+                cook_id,
+                status: CookStatus::CandidateRecoverable,
+                disposition: CookDisposition::Terminal,
+                attempts,
+                finalization: None,
+                stop_reason: Some(stop_reason),
+                exit_code: 1,
+                invocation_latest_run_id: Some(&run_id),
+            });
+            report.value.terminal_phase = Some("publication_title".to_string());
+            return Ok(ControlFlow::Break(report));
+        }
     }
 
     // Arms that end the Cook without delivery use the spine's state directly.

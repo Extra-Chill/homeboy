@@ -126,7 +126,7 @@ fn write_notification_resolver(home: &Path, sentinel: &Path) {
             "version": "0.0.0",
             "notification_transports": [{
                 "id": "test.completed",
-                "command": ["true"],
+                "command": homeboy_core::test_support::confirming_transport_command(),
                 "route_resolver": { "command": ["sh", "-c", resolver] }
             }]
         })

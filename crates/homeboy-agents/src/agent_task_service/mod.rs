@@ -130,10 +130,10 @@ pub use cook_recovery::{
     is_store_contention_message, owned_pr_rework_admission, plan_cook_recovery,
     plan_cook_recovery_recorded, prepare_admitted_recovery_continuation,
     published_feedback_admission, published_feedback_candidate, recover_cook, recovers_as_run,
-    with_store_contention_backoff, CookPublishRequest, CookRecoveryOverrides,
+    with_store_contention_backoff, CookExternalProof, CookPublishRequest, CookRecoveryOverrides,
     CookRecoveryPerformer, CookRecoveryPlan, CookRecoveryReport, CookRecoveryRequest,
-    CookRecoveryStep, CookRegateInputs, CookReplaceGatesRequest, CookReplacementProof,
-    COOK_RECOVERY_SCHEMA, RECOVER_UNDECLARED_FAILURE_CODE, STORE_BUSY_CODE,
+    CookRecoveryStep, CookRegateInputs, COOK_RECOVERY_SCHEMA, RECOVER_UNDECLARED_FAILURE_CODE,
+    STORE_BUSY_CODE,
 };
 pub(crate) use cook_recovery::{incomplete_review_recovery_command, regate_recovery_command};
 

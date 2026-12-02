@@ -45,13 +45,6 @@ pub enum CookRecoveryStep {
     /// A promotion claim is still held; reconcile it before anything else
     /// (`reconcile --apply`).
     Reconcile,
-    /// The already-applied candidate failed, deferred or never completed its
-    /// gates. Re-verify that exact candidate with corrected gates, or record
-    /// candidate-bound external proof, without re-applying the patch or
-    /// replaying provider work. Both need explicit operator authorization
-    /// (`recover --authorize-external-proof ...`), so only those inputs select
-    /// this step; without them the planner re-gates the candidate.
-    ReplaceGates,
     /// The verified candidate is unpublished; publish it from the durable Cook
     /// record.
     Publish,
@@ -128,7 +121,6 @@ impl CookRecoveryStep {
             Self::Retry => "retry",
             Self::ForkReplacement => "fork_replacement",
             Self::Reconcile => "reconcile",
-            Self::ReplaceGates => "replace_gates",
             Self::Publish => "publish",
             Self::Adopt { .. } => "adopt",
             Self::Relaunch => "relaunch",
@@ -537,7 +529,7 @@ fn continuation_step(inputs: &CookRecoveryInputs<'_>) -> CookRecoveryStep {
 /// is repaired, or re-verify the candidate with corrected gates.
 pub(crate) fn baseline_red_refusal(cook_id: &str) -> String {
     format!(
-        "candidate and immutable baseline failed the same required gate; repair the inherited infrastructure or gate environment, then run `homeboy agent-task recover {cook_id} --regate`, or re-verify the candidate with corrected gates via `homeboy agent-task recover {cook_id} --authorize-external-proof <AUTHORIZATION> --verify '<CANDIDATE-BOUND COMMAND>'`"
+        "candidate and immutable baseline failed the same required gate; repair the inherited infrastructure or gate environment, then run `homeboy agent-task recover {cook_id} --regate`, or re-verify the candidate with corrected gates via `homeboy agent-task recover {cook_id} --regate --verify '<COMMAND>'`"
     )
 }
 
@@ -596,40 +588,24 @@ impl CookRecoveryOverrides {
     }
 }
 
-/// Corrected replacement verification for the already-applied candidate of a
-/// [`CookRecoveryStep::ReplaceGates`] step.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// An externally produced, candidate-bound promotion report a regate records
+/// instead of executing gates (`recover --regate --promotion`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub enum CookReplacementProof {
-    /// Execute these corrected gates against the applied candidate.
-    Gates(crate::agent_task_gate::VerifyGateOptions),
-    /// Record this externally produced, candidate-bound promotion report.
-    External {
-        promotion: Box<crate::agent_task_promotion::AgentTaskPromotionReport>,
-    },
-}
-
-/// Operator inputs that feed [`CookRecoveryStep::ReplaceGates`]. Replacement
-/// proof always requires an explicit authorization; `recover` never supplies
-/// one on its own.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CookReplaceGatesRequest {
-    pub proof: CookReplacementProof,
-    /// Explicit operator authorization for the recorded replacement proof.
-    pub authorize_external_proof: String,
-    /// Explicit authorization to rerun gates after an interrupted replacement
-    /// execution. Only meaningful with [`CookReplacementProof::Gates`].
-    pub authorize_interrupted_rerun: Option<String>,
+pub struct CookExternalProof {
+    pub promotion: Box<crate::agent_task_promotion::AgentTaskPromotionReport>,
+    /// Explicit operator authorization (`--authorize-external-proof`).
+    pub authorization: String,
 }
 
 /// Operator inputs for `recover --regate` (#17802). Empty inputs re-run the
 /// recorded gates unchanged. Replacement commands replace only the recorded
 /// deterministic commands; the recorded gate environment, runner placement
-/// and supervision are kept. The replacement is recorded as the authorization
-/// of the candidate's replacement gate proof, so the published evidence names
-/// the commands that passed.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// and supervision are kept. They apply whether the candidate's original
+/// gates failed, deferred or timed out: supplying them is the operator
+/// authorization, recorded with the candidate's replacement gate proof so the
+/// published evidence names the commands that passed.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CookRegateInputs {
     /// Replacement verification commands (`--verify`, `--verify-file`,
@@ -648,6 +624,14 @@ pub struct CookRegateInputs {
     /// follow (#19701).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub placement: Option<homeboy_control_plane_contract::ControlPlaneGatePlacement>,
+    /// Record this external candidate-bound proof instead of executing gates.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_proof: Option<CookExternalProof>,
+    /// Operator authorization recorded when the regate reruns gates after an
+    /// interrupted execution (`--authorize-interrupted-rerun`). A live owner
+    /// still vetoes the rerun.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interrupted_rerun_authorization: Option<String>,
 }
 
 impl CookRegateInputs {
@@ -656,6 +640,8 @@ impl CookRegateInputs {
             && self.gate_timeout_seconds.is_none()
             && self.gate_no_progress_timeout_seconds.is_none()
             && self.placement.is_none()
+            && self.external_proof.is_none()
+            && self.interrupted_rerun_authorization.is_none()
     }
 
     /// The gates a regate of `recipe` executes: the recorded gate policy with
@@ -809,9 +795,6 @@ pub struct CookRecoveryRequest {
     pub unblock: bool,
     /// Explicit successor-attempt overrides.
     pub overrides: CookRecoveryOverrides,
-    /// Inputs for [`CookRecoveryStep::ReplaceGates`]. Supplying them selects
-    /// that step for an applied candidate whose gates failed.
-    pub replace_gates: Option<CookReplaceGatesRequest>,
     /// Correct the recipe gates before retrying a pre-provider failure.
     pub corrected_gates: Option<crate::agent_task_gate::VerifyGateOptions>,
     /// Inputs for [`CookRecoveryStep::Publish`]. Supplying them selects
@@ -821,9 +804,8 @@ pub struct CookRecoveryRequest {
 
 /// The handlers a recovery step performs. Implemented by the control plane
 /// with the exact retry and reconcile handlers, so recovery has no
-/// orchestration of its own. Replacement gates and publication default to the
-/// service handlers the retired `verify-replacement`,
-/// `record-replacement-gate-proof` and `finalize-pr --recover` verbs called.
+/// orchestration of its own. Regate and publication default to the service
+/// handlers.
 pub trait CookRecoveryPerformer {
     /// Admit slow step work (continuation, rearm, regate and explicit operator
     /// overrides) as a frozen daemon execution step through the durable
@@ -847,35 +829,11 @@ pub trait CookRecoveryPerformer {
     /// Adopt the operator's committed candidate revision into the Cook for a
     /// [`CookRecoveryStep::Adopt`] step (#16181).
     fn adopt(&self, run_id: &str, candidate_ref: &str) -> Result<(Value, i32)>;
-    /// Record replacement proof for the exact applied candidate of `run_id`.
-    fn replace_gates(
-        &self,
-        run_id: &str,
-        request: CookReplaceGatesRequest,
-    ) -> Result<(Value, i32)> {
-        let report = match request.proof {
-            CookReplacementProof::Gates(gates) => super::verify_replacement_gates(
-                run_id,
-                gates,
-                request.authorize_external_proof,
-                request.authorize_interrupted_rerun,
-            )?,
-            CookReplacementProof::External { promotion } => super::record_replacement_gate_proof(
-                run_id,
-                *promotion,
-                Some(request.authorize_external_proof),
-            )?,
-        };
-        Ok((
-            serde_json::to_value(report)
-                .map_err(|error| Error::internal_json(error.to_string(), None))?,
-            0,
-        ))
-    }
     /// Re-run the durable deterministic gates without a provider attempt,
-    /// with the operator's replacement commands when `inputs` carries them.
-    /// Every regate executes fresh gate jobs; it never replays a recorded gate
-    /// receipt (#18315).
+    /// with the operator's replacement commands when `inputs` carries them,
+    /// or record the operator's external candidate-bound proof. Every regate
+    /// executes fresh gate jobs; it never replays a recorded gate receipt
+    /// (#18315).
     fn regate(&self, run_id: &str, inputs: &CookRegateInputs) -> Result<(Value, i32)> {
         let persisted = super::cook_promotion::persisted_promotion_for_attempt(run_id)?;
         if persisted
@@ -908,7 +866,7 @@ pub trait CookRecoveryPerformer {
         // replacement commands then run through the normal regate below, so
         // their proof records the operator authorization and the candidate is
         // never presented as having passed its declared gates.
-        let stranded = if persisted.is_none() {
+        let stranded = if persisted.is_none() && inputs.external_proof.is_none() {
             let recorded_gates = CookRegateInputs {
                 gates: None,
                 ..inputs.clone()
@@ -920,8 +878,15 @@ pub trait CookRecoveryPerformer {
         } else {
             None
         };
-        let report = match stranded {
-            Some(promoted) if inputs.gates.is_none() || promoted.applied_with_passing_verdict() => {
+        let report = match (stranded, &inputs.external_proof) {
+            (_, Some(proof)) => super::record_replacement_gate_proof(
+                run_id,
+                (*proof.promotion).clone(),
+                Some(proof.authorization.clone()),
+            )?,
+            (Some(promoted), None)
+                if inputs.gates.is_none() || promoted.applied_with_passing_verdict() =>
+            {
                 promoted
             }
             _ => {
@@ -932,6 +897,7 @@ pub trait CookRecoveryPerformer {
                     run_id,
                     gates,
                     inputs.authorization(),
+                    inputs.interrupted_rerun_authorization.clone(),
                 )?
             }
         };
@@ -1797,24 +1763,22 @@ pub fn cook_recovery_delegation(id: &str) -> Option<CookRecoveryPlan> {
     if super::load_recipe(id).is_err() {
         return None;
     }
-    // Replacement gates need explicit operator authorization that the
-    // delegating verb never carries, so only `recover` performs them.
     plan_cook_recovery(id)
         .ok()
-        .filter(|plan| !plan.step.is_none() && plan.step != CookRecoveryStep::ReplaceGates)
+        .filter(|plan| !plan.step.is_none())
 }
 
 /// Perform (or, with `preflight`, only report) the one next recovery step.
 ///
-/// Operator inputs select a replacement gate or publication
-/// decision; it is refused for every other step so it can never redirect
-/// recovery. `request.overrides` are explicit operator inputs that reserve a
-/// successor attempt with a changed parameter; they are refused where the
-/// step forbids a fresh provider attempt (a held claim, an artifact choice, a
-/// replacement fork). `request.replace_gates` and `request.publish` feed the
-/// replacement-gate and publication steps; supplying them selects that step
-/// when the Cook's state admits it, and they never combine with each other or
-/// with the continuation inputs.
+/// Operator inputs select a publication decision; it is refused for every
+/// other step so it can never redirect recovery. `request.overrides` are
+/// explicit operator inputs that reserve a successor attempt with a changed
+/// parameter; they are refused where the step forbids a fresh provider attempt
+/// (a held claim, an artifact choice, a replacement fork). `request.publish`
+/// feeds the publication step; supplying it selects that step when the Cook's
+/// state admits it, and it never combines with the continuation inputs.
+/// Operator gates and external proof for an applied candidate are regate
+/// inputs (`request.regate_inputs`).
 ///
 /// With `preflight`, a continuation step also runs the continuation admission
 /// checks and a publication step validates the hydrated publication, both
@@ -1871,7 +1835,6 @@ fn recover_cook_once(
     let PlannedRecoveryStep {
         report,
         regate_inputs,
-        replace_gates,
         publish,
         explicit_inputs,
     } = match plan_recovery_step(id, request, performer)? {
@@ -1907,34 +1870,6 @@ fn recover_cook_once(
             CookRecoveryStep::Reconcile => performer.reconcile(run_id)?,
             CookRecoveryStep::Adopt { candidate_ref } => performer.adopt(run_id, candidate_ref)?,
             CookRecoveryStep::Relaunch => relaunch_unmaterialized_cook(&report.cook_id)?,
-            CookRecoveryStep::ReplaceGates => {
-                let Some(replace_gates) = replace_gates else {
-                    return Err(replace_gates_inputs_required(run_id));
-                };
-                let (mut result, exit_code) = performer.replace_gates(run_id, replace_gates)?;
-                // Authorized proof that makes the candidate publishable completes
-                // the Cook here, as `regate` does, instead of handing the operator
-                // a second `recover` for the publish it already authorized (#17691).
-                // The planner's own verdict decides, so this never publishes
-                // what a fresh `recover` would not.
-                if exit_code == 0 && plan_cook_recovery(id)?.step == CookRecoveryStep::Publish {
-                    let (mut published, exit_code) = performer.publish(run_id, &publish, false)?;
-                    if let Some(object) = published.as_object_mut() {
-                        object.insert("replacement_gates".to_string(), result);
-                    }
-                    return Ok((published, exit_code));
-                }
-                if let Some(object) = result.as_object_mut() {
-                    object.insert(
-                    "handoff".to_string(),
-                    serde_json::json!({
-                        "next_command": super::cook_recover_command(None, run_id),
-                        "status_command": super::cook_recovery_command(run_id, &["status", run_id]),
-                    }),
-                );
-                }
-                (result, exit_code)
-            }
             CookRecoveryStep::Publish => performer.publish(run_id, &publish, false)?,
             CookRecoveryStep::Blocked { .. } | CookRecoveryStep::None { .. } => {
                 unreachable!("no-step handled before performing")
@@ -1956,7 +1891,6 @@ fn recover_cook_once(
 struct PlannedRecoveryStep {
     report: CookRecoveryReport,
     regate_inputs: CookRegateInputs,
-    replace_gates: Option<CookReplaceGatesRequest>,
     publish: CookPublishRequest,
     explicit_inputs: bool,
 }
@@ -1974,17 +1908,13 @@ fn plan_recovery_step(
         regate_inputs,
         unblock,
         overrides,
-        mut replace_gates,
-        mut corrected_gates,
+        corrected_gates,
         publish,
     } = request;
     // Explicit operator inputs change what the step does, so they are never
     // a repeat of the previous recovery's step.
-    let explicit_inputs = regate
-        || !overrides.is_empty()
-        || replace_gates.is_some()
-        || corrected_gates.is_some()
-        || !publish.is_empty();
+    let explicit_inputs =
+        regate || !overrides.is_empty() || corrected_gates.is_some() || !publish.is_empty();
     if !regate && !regate_inputs.is_empty() {
         return Err(Error::validation_invalid_argument(
             "regate",
@@ -2113,11 +2043,7 @@ fn plan_recovery_step(
                 None,
             ));
         }
-        if !overrides.is_empty()
-            || replace_gates.is_some()
-            || corrected_gates.is_some()
-            || !publish.is_empty()
-        {
+        if !overrides.is_empty() || corrected_gates.is_some() || !publish.is_empty() {
             return Err(Error::validation_invalid_argument(
                 "regate",
                 "regate cannot be combined with other recovery inputs",
@@ -2246,17 +2172,7 @@ fn plan_recovery_step(
             0,
         )));
     }
-    // Executing corrected commands on the authenticated candidate is not an
-    // import of external proof. Keep recipe corrections for pre-provider runs,
-    // but route applied candidates through the single replacement predicate.
-    if corrected_gates.is_some() && super::applied_candidate_awaits_verification(&plan.run_id) {
-        replace_gates = Some(CookReplaceGatesRequest {
-            proof: CookReplacementProof::Gates(corrected_gates.take().unwrap()),
-            authorize_external_proof: "operator supplied replacement gates via recover".into(),
-            authorize_interrupted_rerun: None,
-        });
-    }
-    validate_step_inputs(&mut plan, &overrides, replace_gates.is_some(), &publish)?;
+    validate_step_inputs(&mut plan, &overrides, &publish)?;
     if !overrides.is_empty() {
         validate_overrides(&plan, preflight)?;
     }
@@ -2265,7 +2181,6 @@ fn plan_recovery_step(
     if let Some(gates) = corrected_gates {
         let record = agent_task_lifecycle::exact_record(&plan.run_id)?;
         if !overrides.is_empty()
-            || replace_gates.is_some()
             || !publish.is_empty()
             || !record.state().is_terminal()
             || agent_task_lifecycle::CookRunState::of(&record)
@@ -2276,9 +2191,12 @@ fn plan_recovery_step(
         {
             return Err(Error::validation_invalid_argument(
                 "verify",
-                "recipe gate correction requires a pre-provider failure and cannot be combined with other recovery inputs",
+                "recipe gate correction requires a pre-provider failure and cannot be combined with other recovery inputs; an applied candidate is re-verified with --regate",
                 Some(plan.run_id.clone()),
-                Some(vec![format!("homeboy agent-task status {}", plan.run_id)]),
+                Some(vec![
+                    format!("homeboy agent-task recover {} --regate --verify '<COMMAND>'", plan.run_id),
+                    format!("homeboy agent-task status {}", plan.run_id),
+                ]),
             ));
         }
         let store = super::CookRecipeStore::from_current_data_root()?;
@@ -2373,14 +2291,6 @@ fn plan_recovery_step(
             let result = performer.publish(run_id, &publish, true);
             return Ok(ControlFlow::Break(finish_performed_step(report, result)));
         }
-        if report.step == CookRecoveryStep::ReplaceGates {
-            // Replacement gates execute operator shell programs; preflight
-            // only proves the applied candidate admits replacement proof.
-            if replace_gates.is_some() {
-                super::ensure_replacement_gate_candidate(run_id)?;
-            }
-            return Ok(ControlFlow::Break((report, 0)));
-        }
         let continuation = match &report.step {
             CookRecoveryStep::Continue => Some(false),
             CookRecoveryStep::Rearm => Some(true),
@@ -2401,7 +2311,6 @@ fn plan_recovery_step(
     Ok(ControlFlow::Continue(Box::new(PlannedRecoveryStep {
         report,
         regate_inputs,
-        replace_gates,
         publish,
         explicit_inputs,
     })))
@@ -2517,35 +2426,16 @@ fn blocked_phase_failure(value: &Value) -> Option<Value> {
     }))
 }
 
-fn replace_gates_inputs_required(run_id: &str) -> Error {
-    Error::validation_invalid_argument(
-        "replace-gates",
-        "the candidate failed its recorded gates: re-run the same gates with --regate (for example after a flaky test), or replace them with explicit operator inputs: --authorize-external-proof <TEXT> with corrected gates (--verify/--verify-file) or candidate-bound proof (--promotion @FILE)",
-        Some(run_id.to_string()),
-        Some(vec![
-            format!("homeboy agent-task recover {run_id} --regate"),
-            format!(
-                "homeboy agent-task recover {run_id} --authorize-external-proof <AUTHORIZATION> --verify '<CANDIDATE-BOUND COMMAND>'"
-            ),
-            format!(
-                "homeboy agent-task recover {run_id} --authorize-external-proof <AUTHORIZATION> --promotion @replacement.json"
-            ),
-        ]),
-    )
-}
-
-/// Replacement-gate and publication inputs select the step they feed when the
-/// decided step is a plain continuation or no step at all. Any step that must
-/// come first (a held claim, a fork, an artifact choice, a retry) refuses them,
-/// and they never combine with each other or with continuation inputs.
+/// Publication inputs select the publish step when the decided step is a
+/// plain continuation, a regate or no step at all. Any step that must come
+/// first (a held claim, a fork, an artifact choice, a retry) refuses them, and
+/// they never combine with continuation inputs.
 fn validate_step_inputs(
     plan: &mut CookRecoveryPlan,
     overrides: &CookRecoveryOverrides,
-    replace_gates: bool,
     publish: &CookPublishRequest,
 ) -> Result<()> {
-    let publish = !publish.is_empty();
-    if !replace_gates && !publish {
+    if publish.is_empty() {
         return Ok(());
     }
     let refuse = |field: &str, message: String| {
@@ -2556,24 +2446,13 @@ fn validate_step_inputs(
             Some(vec![format!("homeboy agent-task recover {}", plan.run_id)]),
         ))
     };
-    if replace_gates && publish {
-        return refuse(
-            "recovery-step",
-            "replacement-gate inputs and publication inputs select different steps; supply one set"
-                .to_string(),
-        );
-    }
     if !overrides.is_empty() {
         return refuse(
             "recovery-step",
-            "replacement-gate and publication inputs cannot be combined with continuation overrides".to_string(),
+            "publication inputs cannot be combined with continuation overrides".to_string(),
         );
     }
-    let (field, selected) = if replace_gates {
-        ("replace-gates", CookRecoveryStep::ReplaceGates)
-    } else {
-        ("publish", CookRecoveryStep::Publish)
-    };
+    let (field, selected) = ("publish", CookRecoveryStep::Publish);
     if agent_task_lifecycle::exact_record(&plan.run_id).is_ok_and(|record| {
         !agent_task_lifecycle::CookRunState::of(&record)
             .allows(homeboy_control_plane_contract::ControlPlaneAction::Recover)

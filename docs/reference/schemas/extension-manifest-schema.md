@@ -320,6 +320,15 @@ Transports that print a JSON object on stdout have it retained verbatim in
 homeboy's `NotifyOutcome.result`, so delivery mode, attempt counts, truncation,
 and classified error kinds survive instead of collapsing to an exit code.
 
+A transport confirms an event only through that object. Homeboy records an
+event as delivered when the transport exits `0` and its last stdout line is a
+JSON object whose `status` is `delivered`; under `--dry-run` it must print
+`status: dry_run` instead. An exit `0` with no envelope, prose only, or any
+other status returned no delivery confirmation: the event is queued for retry
+through the notification outbox like any other failed attempt, and an explicit
+`--notification-route` on that transport is refused at admission and in
+`--preview`.
+
 #### Route resolver (optional)
 
 `notification_transports[].route_resolver` lets a transport derive its own

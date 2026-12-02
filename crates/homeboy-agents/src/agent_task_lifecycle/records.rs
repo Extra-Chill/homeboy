@@ -296,6 +296,11 @@ pub struct AgentTaskRunRecord {
     /// one place holding the [`SealedWrite`] its setters require.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     detached_handoff: Option<DetachedHandoff>,
+    /// The processes holding this run, at most one per role (#19767). Handing
+    /// a role on replaces its owner; liveness is read only through
+    /// `run_owner_liveness`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    run_owners: Vec<super::StoredRunOwner>,
     /// Continuation a terminal Cook attempt owes; changes only through
     /// [`super::AgentTaskLifecycleStore::advance_cook_continuation`]. Boxed so
     /// records copied through deep Cook call stacks stay small.
@@ -763,6 +768,7 @@ impl AgentTaskRunRecord {
             lab_handoff: None,
             execution_custody: None,
             detached_handoff: None,
+            run_owners: Vec::new(),
             cook_continuation: None,
             execution_placement_decision: None,
             lab_preacceptance: None,
@@ -991,15 +997,8 @@ impl AgentTaskRunRecord {
     }
 
     pub(crate) fn record_runner_metadata(&mut self, reclaimed_stale: bool) {
+        self.hand_run_owner_to_current_process(super::RunOwnerRole::Runner);
         let metadata = self.ensure_metadata_object();
-        let runner_pid = std::process::id();
-        metadata.insert("runner_pid".to_string(), json!(runner_pid));
-        metadata.insert(
-            "runner_process_start_identity".to_string(),
-            json!(homeboy_core::process::process_start_identity(runner_pid)
-                .ok()
-                .flatten()),
-        );
         metadata.insert("runner_started_at".to_string(), json!(now_timestamp()));
         if reclaimed_stale {
             metadata.insert(
@@ -1247,10 +1246,41 @@ impl AgentTaskRunRecord {
     }
 
     pub(crate) fn owner_pid(&self) -> Option<u32> {
-        self.metadata
-            .get("runner_pid")
-            .and_then(Value::as_u64)
-            .and_then(|pid| u32::try_from(pid).ok())
+        self.run_owner(super::RunOwnerRole::Runner)
+            .map(|owner| owner.process.pid)
+    }
+
+    pub fn run_owner(&self, role: super::RunOwnerRole) -> Option<&super::StoredRunOwner> {
+        self.run_owners.iter().find(|owner| owner.role == role)
+    }
+
+    /// Hand `role` to this process, replacing that role's previous owner.
+    pub(crate) fn hand_run_owner_to_current_process(&mut self, role: super::RunOwnerRole) {
+        self.release_run_owner(role);
+        self.run_owners
+            .push(super::StoredRunOwner::current_process(role));
+    }
+
+    /// Release `role`: its previous owner is no longer evidence about the run.
+    pub(crate) fn release_run_owner(&mut self, role: super::RunOwnerRole) {
+        self.run_owners.retain(|owner| owner.role != role);
+    }
+
+    /// Replace the owner of `owner.role`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_run_owner_for_test(&mut self, owner: super::StoredRunOwner) {
+        self.release_run_owner(owner.role);
+        self.run_owners.push(owner);
+    }
+
+    /// A runner owner recorded without start evidence.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_runner_pid_for_test(&mut self, pid: u32) {
+        self.set_run_owner_for_test(super::StoredRunOwner::for_test(
+            super::RunOwnerRole::Runner,
+            pid,
+            None,
+        ));
     }
 
     /// The runner job that owns this run. An accepted Lab handoff is the one

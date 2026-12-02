@@ -176,7 +176,9 @@ pub fn resolve_from_cli_or_env_with_evidence(
 /// on every delivery for the life of the run. Ask the transport once, at
 /// launch, through its dry run. Only a route rejection fails the launch: the
 /// route's form does not depend on which host later delivers, whereas
-/// credentials and senders do.
+/// credentials and senders do. A transport that exits 0 without confirming the
+/// dry run (`status: dry_run`) has not validated the route and is refused too,
+/// because it would equally exit 0 silently on every delivery.
 fn reject_route_the_transport_rejects(route: &NotificationRoute) -> Result<()> {
     let event = crate::notify::NotifyEvent::run_completed_with_route(
         "notification-route-check",
@@ -184,22 +186,27 @@ fn reject_route_the_transport_rejects(route: &NotificationRoute) -> Result<()> {
         Some(route),
     );
     let outcome = crate::notify::dry_run(&event);
-    let Some(rejection) =
+    let detail = outcome.error.as_deref().unwrap_or("no detail");
+    let message = if let Some(rejection) =
         crate::notify::terminal_rejection_result(outcome.result.as_ref()).filter(|rejection| {
             rejection.reason_code == "invalid_route"
                 || rejection.validation_field.as_deref() == Some("route")
-        })
-    else {
+        }) {
+        format!(
+            "notification transport `{}` rejects this route ({}): {detail}",
+            route.transport, rejection.reason_code
+        )
+    } else if outcome.unconfirmed() {
+        format!(
+            "notification transport `{}` did not validate this route: {detail}",
+            route.transport
+        )
+    } else {
         return Ok(());
     };
     Err(Error::validation_invalid_argument(
         "notification_route",
-        format!(
-            "notification transport `{}` rejects this route ({}): {}",
-            route.transport,
-            rejection.reason_code,
-            outcome.error.as_deref().unwrap_or("no detail")
-        ),
+        message,
         None,
         None,
     ))
@@ -481,7 +488,7 @@ mod tests {
                 "version": "1.0.0",
                 "notification_transports": [{
                     "id": "synthetic.completed",
-                    "command": ["true"],
+                    "command": crate::test_support::confirming_transport_command(),
                     "route_resolver": { "command": command }
                 }]
             }))
@@ -734,7 +741,19 @@ case " $* " in *" --route thread:"*) printf '%s' '{"schema":"homeboy/notificatio
                     "invalid"
                 );
             }
-            std::fs::write(&manifest, r#"{"name":"Sample","version":"1.0.0","notification_transports":[{"id":"sample.run-completion","command":["true"]}]}"#).unwrap();
+            std::fs::write(
+                &manifest,
+                serde_json::json!({
+                    "name": "Sample",
+                    "version": "1.0.0",
+                    "notification_transports": [{
+                        "id": "sample.run-completion",
+                        "command": crate::test_support::confirming_transport_command(),
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap();
             let resolved = resolve_from_cli_or_env_with_evidence(Some("sample"), Some("opaque"))
                 .expect("repairing the same catalog restores admission");
             assert_eq!(resolved.route.unwrap().transport, "sample.run-completion");

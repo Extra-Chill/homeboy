@@ -2086,6 +2086,38 @@ fn create_refuses_branch_claimed_by_another_worktree_path() {
 }
 
 #[test]
+fn create_prunes_a_stale_claimant_whose_path_is_missing() {
+    crate::test_support::with_isolated_home(|home| {
+        let (source, options) = registered_create_fixture(home.path(), "stale-claimant-fixture");
+        let stale = source.with_file_name("deleted-owner");
+        run_git(
+            &source,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "fix/restore",
+                &stale.to_string_lossy(),
+            ],
+        );
+        fs::remove_dir_all(&stale).expect("delete claimant path, keep registration");
+
+        let created = create(options).expect("stale claimant must not block admission");
+
+        let path = PathBuf::from(&created.record.worktree_path);
+        assert!(path.exists());
+        assert_eq!(created.record.branch, "fix/restore");
+        let porcelain = git::run_git(
+            &source,
+            &["worktree", "list", "--porcelain"],
+            "git worktree list",
+        )
+        .expect("worktree registrations");
+        assert!(!porcelain.contains(&format!("worktree {}", stale.display())));
+    });
+}
+
+#[test]
 fn create_prunes_only_a_proven_prunable_registration_before_restoring() {
     crate::test_support::with_isolated_home(|home| {
         let (_, options) = registered_create_fixture(home.path(), "prunable-fixture");

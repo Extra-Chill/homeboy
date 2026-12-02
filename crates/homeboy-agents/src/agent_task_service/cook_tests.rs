@@ -11,7 +11,8 @@ fn detached_cook_lab_staging_failure_finishes_after_driver_exit() {
                 "name": "Test transport", "version": "1.0.0",
                 "notification_transports": [{
                     "schema": homeboy_extension_contract::notification_transport_config::NOTIFICATION_TRANSPORT_SCHEMA,
-                    "id": "test.cook", "command": ["true"]
+                    "id": "test.cook",
+                    "command": homeboy_core::test_support::confirming_transport_command()
                 }]
             }),
         ).unwrap();
@@ -87,8 +88,7 @@ use super::super::cook_promotion::{
     mark_replacement_gate_job_submitted, persisted_promotion_for_attempt,
     persisted_promotion_for_attempt_in_store, promote_attempt_in_store,
     promote_or_load_attempt_in_store, recover_cook_pr_with_backend,
-    recover_cook_pr_with_backend_and_review_form, verify_replacement_gates,
-    AgentTaskSuppliedReviewForm, CookReportInput,
+    recover_cook_pr_with_backend_and_review_form, AgentTaskSuppliedReviewForm, CookReportInput,
 };
 use super::super::execution_step::execution_step_fixtures::{
     current_intent, kill_test_child_at_marker, step_harness, terminal_delivery, QueuedRunTransport,
@@ -1043,6 +1043,68 @@ fn verified_unchanged_attempt_ends_as_no_changes_with_the_provider_message() {
             homeboy_lifecycle_contract::RunExecutionState::PartialFailure
         );
     });
+}
+
+/// #19771: a timeout-recovered candidate has no review form, so its title
+/// must come from `--title`, the tracker, or the goal. With none conventional
+/// the Cook settles before the gates with the `--title` guidance; a
+/// conventional `--title` lets it reach the gates.
+#[test]
+fn formless_recovered_candidate_needs_a_publication_title_before_gates() {
+    for (title, gated) in [("", false), ("fix(cook): recovered candidate", true)] {
+        homeboy_core::test_support::with_isolated_home(|home| {
+            let cook_id = "cook-19771-formless";
+            let mut options =
+                batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
+            options.finalization.no_finalize = false;
+            options.finalization.title = title.to_string();
+            options.identity.initial_plan.metadata["cook_goal"] =
+                Value::String("Slice of https://example.test/plan".to_string());
+            let run_id = options.identity.initial_run_id.clone();
+            persist_initial_recipe(&options).unwrap();
+            super::super::materialize_initial_cook_attempt(&options).unwrap();
+            seed_candidate_commit_aggregate(
+                &run_id,
+                &options.identity.initial_plan,
+                &home.path().join("candidate-repo"),
+            );
+            let store = test_lifecycle_store();
+            let mut aggregate = store.read_aggregate(&run_id).unwrap();
+            aggregate.outcomes[0].status =
+                crate::agent_task::AgentTaskOutcomeStatus::CandidateRecoverable;
+            aggregate.outcomes[0].outputs = Value::Null;
+            store
+                .record_run_aggregate(&run_id, &options.identity.initial_plan, &aggregate)
+                .unwrap();
+            let promotions = Arc::new(AtomicUsize::new(0));
+            let promoted = Arc::clone(&promotions);
+            let result = run_cook(CookContext {
+                side_effects: Some(CookSideEffects::for_test(
+                    move |_, _, _| {
+                        promoted.fetch_add(1, Ordering::SeqCst);
+                        Err(Error::invalid_argument(
+                            "promotion",
+                            "stop after gate entry",
+                        ))
+                    },
+                    |_, _, _, _| panic!("must not finalize"),
+                )),
+                ..CookContext::new(options, Arc::new(UnusedExecutor))
+            })
+            .unwrap();
+
+            assert_eq!(promotions.load(Ordering::SeqCst), usize::from(gated));
+            assert_eq!(result.exit_code, 1);
+            if !gated {
+                assert_eq!(result.value.status, CookStatus::CandidateRecoverable);
+                let reason = result.value.stop_reason.as_deref().unwrap();
+                assert!(
+                    reason.contains(&format!("homeboy agent-task recover {cook_id} --title")),
+                    "{reason}"
+                );
+            }
+        });
+    }
 }
 
 #[test]
@@ -10443,9 +10505,12 @@ fn cook_observation_agrees_across_real_stores_without_mutation() {
                     }
                     if live_owner {
                         let pid = std::process::id();
-                        record.metadata["runner_pid"] = serde_json::json!(pid);
-                        record.metadata["runner_process_start_identity"] = serde_json::json!(
-                            homeboy_core::process::process_start_identity(pid).unwrap()
+                        record.set_run_owner_for_test(
+                            agent_task_lifecycle::StoredRunOwner::for_test(
+                                agent_task_lifecycle::RunOwnerRole::Runner,
+                                pid,
+                                homeboy_core::process::process_start_identity(pid).unwrap(),
+                            ),
                         );
                     }
                     if receipt {
@@ -10794,6 +10859,28 @@ mod self_review;
 #[path = "cook_tests/verify_ci.rs"]
 mod verify_ci;
 
+/// Run operator gates on the applied candidate through the regate gate path,
+/// placed where a regate of the recorded Cook places them.
+fn regate_with_gates(
+    cook_or_attempt_id: &str,
+    mut gates: VerifyGateOptions,
+    authorization: &str,
+) -> Result<AgentTaskPromotionReport> {
+    let run_id = super::super::cook_recipe::resolve_cook_continuation_run_id(cook_or_attempt_id)?;
+    if let Some(recipe) = super::super::cook_recipe::load_recipe_for_attempt(&run_id)? {
+        super::super::cook_recipe::default_gate_lab_runner_from_attempt_dispatch(
+            &mut gates,
+            &recipe.promotion_transport["attempt_dispatch"],
+        );
+    }
+    super::super::cook_promotion::regate_candidate_gates(
+        &run_id,
+        gates,
+        authorization.to_string(),
+        None,
+    )
+}
+
 fn with_corrected_gate_candidate(
     test: impl FnOnce(CookRequest, PathBuf, AgentTaskPromotionReport),
 ) {
@@ -10805,7 +10892,7 @@ fn with_corrected_gate_candidate_placement(
     test: impl FnOnce(CookRequest, PathBuf, AgentTaskPromotionReport),
 ) {
     with_corrected_gate_failure(lab, |options, target| {
-        let replacement = verify_replacement_gates(
+        let replacement = regate_with_gates(
             &options.identity.initial_run_id,
             VerifyGateOptions {
                 verify: vec!["test \"$(cat tracked.txt)\" = promoted".to_string()],
@@ -10815,8 +10902,7 @@ fn with_corrected_gate_candidate_placement(
                 },
                 ..Default::default()
             },
-            "operator authorized corrected candidate-bound gates".to_string(),
-            None,
+            "operator authorized corrected candidate-bound gates",
         )
         .unwrap();
         assert_eq!(replacement.status, AgentTaskPromotionStatus::Applied);
@@ -10951,14 +11037,13 @@ fn with_corrected_gate_failure(lab: bool, test: impl FnOnce(CookRequest, PathBuf
 }
 
 fn corrected_replacement_gates(run_id: &str, verify: &str) -> Result<AgentTaskPromotionReport> {
-    verify_replacement_gates(
+    regate_with_gates(
         run_id,
         VerifyGateOptions {
             verify: vec![verify.to_string()],
             ..Default::default()
         },
-        "operator authorized corrected candidate-bound gates".to_string(),
-        None,
+        "operator authorized corrected candidate-bound gates",
     )
 }
 
@@ -11404,60 +11489,93 @@ fn mission_cancel_keeps_candidate_regate_admissible() {
     });
 }
 
+/// #19776: one verify step. `recover --regate --verify` re-verifies an
+/// applied candidate whether its original gates failed or deferred, with no
+/// external-proof authorization: the supplied commands are the operator
+/// authorization the replacement proof records, and the candidate publishes.
 #[test]
-fn deferred_candidate_recovers_with_verify_file_and_publishes() {
-    with_corrected_gate_failure(false, |options, target| {
-        let run_id = &options.identity.initial_run_id;
-        persist_deferred_fixture(run_id);
-        let gate_file = target.parent().unwrap().join("replacement.sh");
-        std::fs::write(&gate_file, "test \"$(cat tracked.txt)\" = promoted").unwrap();
-        // The CLI snapshots --verify-file before handing this exact request to
-        // the service; no external-proof authorization is needed to execute it.
-        let (report, exit) = crate::agent_task_service::recover_cook(
-            run_id,
-            crate::agent_task_service::CookRecoveryRequest {
-                corrected_gates: Some(VerifyGateOptions {
-                    verify: vec![std::fs::read_to_string(gate_file).unwrap()],
+fn failed_or_deferred_candidate_regates_with_operator_gates_and_publishes() {
+    for deferred in [false, true] {
+        with_corrected_gate_failure(false, |options, target| {
+            let run_id = &options.identity.initial_run_id;
+            if deferred {
+                persist_deferred_fixture(run_id);
+            }
+            let gate_file = target.parent().unwrap().join("replacement.sh");
+            std::fs::write(&gate_file, "test \"$(cat tracked.txt)\" = promoted").unwrap();
+            // The CLI snapshots --verify-file before handing this exact request
+            // to the service.
+            let command = std::fs::read_to_string(gate_file).unwrap();
+            let (report, exit) = crate::agent_task_service::recover_cook(
+                run_id,
+                crate::agent_task_service::CookRecoveryRequest {
+                    regate: true,
+                    regate_inputs: crate::agent_task_service::CookRegateInputs {
+                        gates: Some(VerifyGateOptions {
+                            verify: vec![command.clone()],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
                     ..Default::default()
-                }),
+                },
+                &ReplacementOnlyRecoveryPerformer,
+            )
+            .unwrap();
+            assert_eq!(exit, 0, "deferred={deferred}: {report:?}");
+            assert_eq!(
+                report.step,
+                crate::agent_task_service::CookRecoveryStep::Regate,
+                "deferred={deferred}"
+            );
+            assert_eq!(
+                report.result.as_ref().unwrap()["status"],
+                "review_ready",
+                "deferred={deferred}"
+            );
+            let stored = persisted_promotion_for_attempt(run_id).unwrap().unwrap();
+            assert!(stored.finalization_eligible(), "deferred={deferred}");
+            let authorization = stored.provenance["replacement_gate_proof"]
+                ["operator_authorization"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(
+                authorization.contains(&format!("`{command}`")),
+                "deferred={deferred}: {authorization}"
+            );
+            let recipe_store = CookRecipeStore::from_current_data_root().unwrap();
+            let store = test_lifecycle_store();
+            let mut backend = CaptureBackend {
+                hydrate_run_id: Some(run_id.clone()),
                 ..Default::default()
-            },
-            &ReplacementOnlyRecoveryPerformer,
-        )
-        .unwrap();
-        assert_eq!(exit, 0, "{report:?}");
-        let recipe_store = CookRecipeStore::from_current_data_root().unwrap();
-        let store = test_lifecycle_store();
-        let mut backend = CaptureBackend {
-            hydrate_run_id: Some(run_id.clone()),
-            ..Default::default()
-        };
-        let runtime = CookRuntime::with_finalizer(
-            Arc::new(UnusedExecutor),
-            &recipe_store,
-            &store,
-            |store, options, run_id, promotion| {
-                finalize_or_load_cook_pr_with_backend_with_stores(
-                    &recipe_store,
-                    store,
-                    options,
-                    run_id,
-                    promotion,
-                    &mut backend,
-                )
-            },
-            &noop_cook_progress_observer,
-        );
-        let result =
-            CookService::run(options, runtime.replay_keeping_recorded_transport()).unwrap();
-        assert_eq!(
-            result.value.status.as_str(),
-            "draft_published",
-            "{:#?}",
-            result.value
-        );
-        assert_eq!(backend.create_count, 1);
-    });
+            };
+            let runtime = CookRuntime::with_finalizer(
+                Arc::new(UnusedExecutor),
+                &recipe_store,
+                &store,
+                |store, options, run_id, promotion| {
+                    finalize_or_load_cook_pr_with_backend_with_stores(
+                        &recipe_store,
+                        store,
+                        options,
+                        run_id,
+                        promotion,
+                        &mut backend,
+                    )
+                },
+                &noop_cook_progress_observer,
+            );
+            let result =
+                CookService::run(options, runtime.replay_keeping_recorded_transport()).unwrap();
+            assert_eq!(
+                result.value.status.as_str(),
+                "draft_published",
+                "deferred={deferred}: {:#?}",
+                result.value
+            );
+            assert_eq!(backend.create_count, 1, "deferred={deferred}");
+        });
+    }
 }
 
 /// #18315: a regate whose fresh gates fail is the latest gate run in the
@@ -12763,8 +12881,9 @@ fn no_progress_killed_candidate_regates_under_operator_budget_and_publishes() {
 fn a_finished_failing_replacement_run_is_replaced_without_interrupted_rerun_authority() {
     with_corrected_gate_failure(false, |options, _target| {
         let run_id = &options.identity.initial_run_id;
-        corrected_replacement_gates(run_id, "test \"$(cat tracked.txt)\" != promoted")
-            .expect_err("the replacement gate ran and failed");
+        let failed = corrected_replacement_gates(run_id, "test \"$(cat tracked.txt)\" != promoted")
+            .expect("the failing replacement gate run is recorded");
+        assert!(!failed.finalization_eligible(), "{failed:#?}");
         assert!(replacement_gate_fence(run_id).is_null());
 
         let replacement =
@@ -12808,7 +12927,7 @@ fn replacement_disk_preflight_refusal_is_unfenced_and_retryable() {
         config.retention.shared_store_reserve_bytes = u64::MAX;
         homeboy_core::defaults::save_config(&config).unwrap();
         let run_id = &options.identity.initial_run_id;
-        let refused = verify_replacement_gates(
+        let refused = regate_with_gates(
             run_id,
             VerifyGateOptions {
                 verify: vec!["test \"$(cat tracked.txt)\" = promoted".to_string()],
@@ -12818,8 +12937,7 @@ fn replacement_disk_preflight_refusal_is_unfenced_and_retryable() {
                 },
                 ..Default::default()
             },
-            "operator authorized corrected candidate-bound gates".to_string(),
-            None,
+            "operator authorized corrected candidate-bound gates",
         )
         .expect_err("impossible reserve refuses before command start");
         assert!(format!("{refused:?}").contains("--gate-runner reserve-recovery-lab"));
@@ -13023,7 +13141,7 @@ fn corrected_gate_recovery_rejects_missing_authority_history_and_candidate_drift
 }
 
 #[test]
-fn interrupted_replacement_gate_fence_requires_external_proof_without_rerunning() {
+fn live_replacement_gate_fence_owner_vetoes_regate_without_rerunning() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let cook_id = "cook-replacement-fence";
         let run_id = "run-replacement-fence";
@@ -13057,27 +13175,10 @@ fn interrupted_replacement_gate_fence_requires_external_proof_without_rerunning(
             })
             .expect("set fence owner");
         };
-        set_owner(u32::MAX);
+        set_owner(std::process::id());
 
         let gate_log = target.path().join("must-not-run");
-        let error = verify_replacement_gates(
-            cook_id,
-            VerifyGateOptions {
-                verify: vec![format!("printf ran > {}", gate_log.display())],
-                ..Default::default()
-            },
-            "Chris approved corrected gate evidence".to_string(),
-            None,
-        )
-        .expect_err("interrupted execution must fail closed");
-
-        assert!(error.message.contains("will not rerun shell gates"));
-        assert_eq!(
-            error.details["recovery"]["kind"],
-            "external_candidate_bound_proof_required"
-        );
-        set_owner(std::process::id());
-        let live_error = verify_replacement_gates(
+        let live_error = super::super::cook_promotion::regate_candidate_gates(
             cook_id,
             VerifyGateOptions {
                 verify: vec![format!("printf ran > {}", gate_log.display())],

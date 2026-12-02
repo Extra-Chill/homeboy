@@ -72,7 +72,7 @@ fn reconcile_apply_owns_the_transitions_status_does_not_perform() {
             RunExecutionState::Running
         );
         rewrite_record_for_test(runner, |record| {
-            record.metadata["runner_pid"] = json!(999_999u32);
+            record.set_runner_pid_for_test(999_999u32);
         })
         .expect("controller exited");
         crate::agent_task_service::reconcile_run(runner, false).expect("reconcile runner run");

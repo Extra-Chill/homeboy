@@ -521,6 +521,32 @@ impl VerifyGateOptions {
         }
     }
 
+    /// The repository directories these gates operate in, for scoping a
+    /// materialized workspace's dependency installs to what the gates need.
+    /// `None` (keep every install) without declared command gates, with a
+    /// typed test plan, or when no gate command leaves the gate directory.
+    pub fn dependency_scopes(
+        &self,
+        repository_root: &Path,
+    ) -> Option<Vec<homeboy_core::deps::DependencyScope>> {
+        if self.test_execution_plan.is_some() {
+            return None;
+        }
+        let argvs = self
+            .verify
+            .iter()
+            .chain(&self.private_verify)
+            .chain(&self.repro)
+            .map(|command| legacy_gate_argv(command))
+            .collect::<Vec<_>>();
+        if argvs.is_empty() {
+            return None;
+        }
+        // Gates run from the repository root; `component_cwd` only locates
+        // the admitted package.
+        gate_dependency_scopes(repository_root, argvs.iter().map(Vec::as_slice))
+    }
+
     /// Check declared gate toolchains and targets in their execution placement
     /// before admitting a run. Runner-backed environments use the runner probe.
     pub fn preflight(&self, workspace: &Path) -> Result<()> {
@@ -1913,7 +1939,7 @@ mod environment;
 use environment::*;
 
 mod gate_secret_env;
-pub use gate_secret_env::gate_test_secret_env_names;
+pub use gate_secret_env::{gate_dependency_scopes, gate_test_secret_env_names};
 
 mod rust_cache;
 use rust_cache::*;

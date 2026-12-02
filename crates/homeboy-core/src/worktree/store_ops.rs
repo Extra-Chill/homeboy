@@ -774,12 +774,30 @@ fn create_with_store_unlocked(
         )?;
     }
     let desired_path = normalize_missing_path(&worktree_path);
-    let registrations = branch_worktree_registrations(&source_checkout, &options.branch)?;
-    if let Some(registration) = registrations
+    let mut registrations = branch_worktree_registrations(&source_checkout, &options.branch)?;
+    // A claimant whose path is gone (Git reports it prunable) is stale
+    // residue, not an owner: drop exactly that registration and continue
+    // (#19787). Live claimants keep refusing.
+    let mut pruned_stale_claimant = false;
+    for registration in registrations
         .iter()
-        .find(|registration| registration.path != desired_path)
+        .filter(|registration| registration.path != desired_path)
     {
-        return Err(branch_ownership_error(&options.branch, registration));
+        if !(registration.prunable && !registration.path.exists())
+            || !remove_exact_stale_worktree_registration(&source_checkout, &registration.path)?
+        {
+            return Err(branch_ownership_error(&options.branch, registration));
+        }
+        pruned_stale_claimant = true;
+    }
+    if pruned_stale_claimant {
+        registrations = branch_worktree_registrations(&source_checkout, &options.branch)?;
+        if let Some(registration) = registrations
+            .iter()
+            .find(|registration| registration.path != desired_path)
+        {
+            return Err(branch_ownership_error(&options.branch, registration));
+        }
     }
     let handoff_base_ref = existing
         .as_ref()
