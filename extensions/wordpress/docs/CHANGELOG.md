@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [3.58.13] - 2026-12-02
+
+### Fixed
+- use the component's own PHPUnit and versioned config in project bootstrap mode
+
 ## [3.58.12] - 2026-12-02
 
 ### Changed
