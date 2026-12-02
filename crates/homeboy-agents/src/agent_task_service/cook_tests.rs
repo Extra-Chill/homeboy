@@ -4778,6 +4778,130 @@ fn candidate_failure_resolves_from_the_admission_baseline_without_retry_or_repla
     });
 }
 
+/// The base gate observation runs beside the provider attempt, not before it
+/// (#19801): starting it returns while the base gate is still running, and a
+/// failed candidate gate waits for that observation and is attributed to the
+/// red base it recorded, with no second base replay.
+#[test]
+fn concurrent_base_observation_does_not_block_dispatch_and_attributes_red_base() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let mut fixture = CandidateAdoptionFixture::new("baseline-concurrent", 1, 0, true, None);
+        let scratch = fixture.source.parent().unwrap().to_path_buf();
+        let counter = scratch.join("baseline-counter");
+        let release = scratch.join("baseline-release");
+        fixture.options.workspace.source_worktree_path = Some(fixture.source.clone());
+        fixture.options.gates.hydrate_dependencies = false;
+        fixture.options.gates.gate_environment.hydrate_dependencies = false;
+        let command = format!(
+            "echo run >> '{}'; while [ ! -f '{}' ]; do sleep 0.05; done; printf 'test A ... FAILED\\n'; exit 1",
+            counter.display(),
+            release.display()
+        );
+        fixture.options.gates.verify = vec![command.clone()];
+        let base = git_output(&fixture.source, &["rev-parse", "HEAD"]).unwrap();
+        let database = scratch.join("baseline.sqlite");
+        let store =
+            homeboy_core::observation::store::ObservationStore::open_initialized_at(&database)
+                .unwrap();
+        let runs = || {
+            std::fs::read_to_string(&counter)
+                .map(|runs| runs.lines().count())
+                .unwrap_or(0)
+        };
+
+        // The candidate's own gate run fails.
+        std::fs::write(&release, "").unwrap();
+        let gate = crate::agent_task_gate::run_gate_command_with_supervision(
+            &fixture.source,
+            1,
+            &command,
+            crate::agent_task_gate::AgentTaskGateVisibility::Visible,
+            crate::agent_task_gate::AgentTaskGateRevealPolicy::FullEvidence,
+            None,
+            None,
+            &fixture.options.gates.gate_environment,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            gate.status,
+            crate::agent_task_gate::AgentTaskGateStatus::Failed
+        );
+        std::fs::remove_file(&release).unwrap();
+        let candidate_runs = runs();
+
+        let (sender, admitted) = std::sync::mpsc::channel();
+        let observation = {
+            let (options, base, database) =
+                (fixture.options.clone(), base.clone(), database.clone());
+            super::super::cook_baseline::observe_base_gates_concurrently(&base.clone(), move || {
+                let store =
+                    homeboy_core::observation::store::ObservationStore::open_initialized_at(
+                        &database,
+                    )
+                    .unwrap();
+                let _ = sender.send(super::super::cook_baseline::admit_base_gates(
+                    &options, &store, &base,
+                ));
+            })
+            .unwrap()
+        };
+        // Starting the observation returned while its base gate is running,
+        // so provider dispatch is not waiting on it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while runs() == candidate_runs && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(runs(), candidate_runs + 1, "the base gate started");
+        assert!(!observation.is_finished(), "the base gate is still running");
+
+        let releaser = {
+            let release = release.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                std::fs::write(release, "").unwrap();
+            })
+        };
+        let mut gates = vec![gate];
+        super::super::compare_gate_failures(
+            &store,
+            &mut gates,
+            1,
+            &fixture.options.gates.repro,
+            &fixture.source,
+            &base,
+            std::time::Duration::from_secs(30),
+            None,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        releaser.join().unwrap();
+        assert!(observation.is_finished());
+        assert_eq!(
+            runs(),
+            candidate_runs + 1,
+            "the comparison waited for the concurrent base run instead of replaying it"
+        );
+        assert_eq!(
+            gates[0].status,
+            crate::agent_task_gate::AgentTaskGateStatus::AcceptedInheritedFailure,
+            "{:#?}",
+            gates[0]
+        );
+        assert!(gates[0]
+            .baseline_comparison
+            .as_ref()
+            .unwrap()
+            .diagnostic
+            .as_deref()
+            .unwrap()
+            .contains("reused recorded baseline"));
+        drop(observation);
+        let admission = admitted.recv().unwrap().unwrap();
+        assert_eq!(admission[0]["status"], "baseline_red");
+    });
+}
+
 #[test]
 fn adoption_compares_immutable_baseline_failures() {
     use crate::agent_task_gate::AgentTaskGateDifferentialResult::BaselineRed;
