@@ -8,11 +8,12 @@ use homeboy_core::component::GithubConfig;
 use homeboy_core::error::{Error, Result};
 use homeboy_core::git;
 use homeboy_core::git::release_download::GitHubRepo;
+use homeboy_core::git::GhClient;
 use serde::Deserialize;
 use std::collections::HashSet;
 
 use super::gh_cli::{
-    gh_command, gh_failure_diagnostic, github_release_upload_timeout, run_gh_command, safe_filename,
+    gh_failure_diagnostic, github_release_upload_timeout, run_gh_command, safe_filename,
 };
 
 /// The exact GitHub Release body Homeboy posts, with provenance.
@@ -211,7 +212,7 @@ fn associated_merged_pull_requests(
         github.owner, github.repo
     );
     let output = run_gh_command(
-        gh_command(github, config, &["api", &endpoint]),
+        GhClient::for_repo_with_config(github, config).command(&["api", &endpoint]),
         github_release_upload_timeout(),
     );
     if output.timed_out || output.exit_code != Some(0) {
@@ -274,7 +275,7 @@ fn github_generated_notes(
     }
 
     let output = run_gh_command(
-        gh_command(github, config, &args),
+        GhClient::for_repo_with_config(github, config).command(&args),
         github_release_upload_timeout(),
     );
 

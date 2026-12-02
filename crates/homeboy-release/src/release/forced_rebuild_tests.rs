@@ -6,20 +6,6 @@ use super::types::ReleaseCommandInput;
 use super::workflow::run_command;
 use std::path::Path;
 
-fn git(path: &Path, args: &[&str]) -> String {
-    let output = std::process::Command::new("git")
-        .args(args)
-        .current_dir(path)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout).into_owned()
-}
-
 /// A repository whose `component_dir` holds a component released at 1.2.3
 /// with no commits touching it since. With `sibling_release_at_head`, HEAD is
 /// another component's release commit (the monorepo case); otherwise HEAD is
@@ -28,7 +14,7 @@ fn fixture(root: &Path, component_dir: &str, sibling_release_at_head: bool) -> S
     let remote = root.join("remote.git");
     let repo = root.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
-    git(
+    homeboy_test_support::git::output(
         root,
         &[
             "init",
@@ -39,11 +25,11 @@ fn fixture(root: &Path, component_dir: &str, sibling_release_at_head: bool) -> S
             remote.to_str().unwrap(),
         ],
     );
-    git(&repo, &["init", "-q", "-b", "main"]);
+    homeboy_test_support::git::output(&repo, &["init", "-q", "-b", "main"]);
     // Release steps run their own `git commit`; CI runners have no global identity.
-    git(&repo, &["config", "user.name", "Fixture"]);
-    git(&repo, &["config", "user.email", "fixture@example.test"]);
-    git(&repo, &["config", "commit.gpgsign", "false"]);
+    homeboy_test_support::git::output(&repo, &["config", "user.name", "Fixture"]);
+    homeboy_test_support::git::output(&repo, &["config", "user.email", "fixture@example.test"]);
+    homeboy_test_support::git::output(&repo, &["config", "commit.gpgsign", "false"]);
     let component = repo.join(component_dir);
     std::fs::create_dir_all(&component).unwrap();
     std::fs::write(
@@ -63,23 +49,23 @@ fn fixture(root: &Path, component_dir: &str, sibling_release_at_head: bool) -> S
         "# Changelog\n\n## [1.2.3] - 2026-01-01\n\n### Fixed\n- Initial release\n",
     )
     .unwrap();
-    git(&repo, &["add", "."]);
+    homeboy_test_support::git::output(&repo, &["add", "."]);
     let nested = component_dir != ".";
     let tag = if nested { "fixture-v1.2.3" } else { "v1.2.3" };
-    git(&repo, &["commit", "-qm", &format!("release: {tag}")]);
-    git(&repo, &["tag", tag]);
+    homeboy_test_support::git::output(&repo, &["commit", "-qm", &format!("release: {tag}")]);
+    homeboy_test_support::git::output(&repo, &["tag", tag]);
     if sibling_release_at_head {
         std::fs::create_dir_all(repo.join("plugins/sibling")).unwrap();
         std::fs::write(repo.join("plugins/sibling/VERSION"), "0.9.0\n").unwrap();
-        git(&repo, &["add", "."]);
-        git(&repo, &["commit", "-qm", "release: sibling v0.9.0"]);
-        git(&repo, &["tag", "sibling-v0.9.0"]);
+        homeboy_test_support::git::output(&repo, &["add", "."]);
+        homeboy_test_support::git::output(&repo, &["commit", "-qm", "release: sibling v0.9.0"]);
+        homeboy_test_support::git::output(&repo, &["tag", "sibling-v0.9.0"]);
     }
-    git(
+    homeboy_test_support::git::output(
         &repo,
         &["remote", "add", "origin", remote.to_str().unwrap()],
     );
-    git(&repo, &["push", "-q", "-u", "--tags", "origin", "main"]);
+    homeboy_test_support::git::output(&repo, &["push", "-q", "-u", "--tags", "origin", "main"]);
     component.display().to_string()
 }
 
@@ -128,7 +114,10 @@ fn explicit_bump_without_new_commits_releases_with_rebuild_changelog_entry() {
         } else {
             format!("{component_dir}/CHANGELOG.md")
         };
-        let changelog = git(&remote, &["show", &format!("{tag}:{changelog_path}")]);
+        let changelog = homeboy_test_support::git::output(
+            &remote,
+            &["show", &format!("{tag}:{changelog_path}")],
+        );
         assert!(changelog.contains("## [1.2.4]"), "{changelog}");
         assert!(
             changelog.contains("; no source changes")

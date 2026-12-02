@@ -205,11 +205,7 @@ impl GhClient {
     }
 
     pub fn output(&self, args: &[&str]) -> Result<Output> {
-        retry_transient_github_failures(|| {
-            self.command(args).output().map_err(|e| {
-                Error::internal_io(format!("Failed to invoke gh: {e}"), Some("gh".into()))
-            })
-        })
+        retry_transient_github_failures(|| gh_output(self.command(args)))
     }
 
     /// Run from a checkout and pin its repository rather than inferring a fork parent.
@@ -219,11 +215,7 @@ impl GhClient {
         if let Some(repo) = &self.repo {
             command.env("GH_REPO", format!("{}/{repo}", self.host));
         }
-        retry_transient_github_failures(|| {
-            command.output().map_err(|e| {
-                Error::internal_io(format!("Failed to invoke gh: {e}"), Some("gh".into()))
-            })
-        })
+        retry_transient_github_failures(|| gh_output_ref(&mut command))
     }
 
     pub fn api_json<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
@@ -258,7 +250,7 @@ impl GhClient {
         Ok(output.stdout)
     }
 
-    pub(crate) fn output_until(&self, args: &[&str], deadline: Instant) -> Result<Output> {
+    pub fn output_until(&self, args: &[&str], deadline: Instant) -> Result<Output> {
         self.output_noninteractive_until(args, deadline, API_CAPTURE_LIMIT_BYTES)
     }
 
@@ -378,7 +370,8 @@ impl GhClient {
         })
     }
 
-    fn command(&self, args: &[&str]) -> Command {
+    /// Prepare a host-configured invocation for callers with custom process capture or stdio.
+    pub fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new("gh");
         command.args(args);
         for (key, value) in &self.env {
@@ -398,6 +391,16 @@ impl GhClient {
         }
         Error::git_command_failed(format!("{action} failed: {combined}"))
     }
+}
+
+fn gh_output(mut command: Command) -> Result<Output> {
+    gh_output_ref(&mut command)
+}
+
+fn gh_output_ref(command: &mut Command) -> Result<Output> {
+    command
+        .output()
+        .map_err(|e| Error::internal_io(format!("Failed to invoke gh: {e}"), Some("gh".into())))
 }
 
 /// Runs a gh invocation, retrying GitHub server faults with backoff. A retried

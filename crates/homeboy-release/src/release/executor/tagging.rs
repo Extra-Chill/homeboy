@@ -223,7 +223,7 @@ fn inspect_release_tag_state(component: &Component, tag_name: &str) -> Result<Re
         })
         .and_then(|remote_url| homeboy_core::git::release_download::parse_github_url(&remote_url))
         .and_then(|github| {
-            if !github_release::gh_is_available()
+            if !github_release::gh_is_available(&github, &component.github)
                 || !github_release::gh_is_authenticated(&github, &component.github)
             {
                 return None;

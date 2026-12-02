@@ -705,7 +705,6 @@ mod tests {
     use homeboy_core::git;
     use homeboy_core::worktree;
     use std::path::Path;
-    use std::process::Command;
 
     fn test_roots() -> homeboy_core::paths::PathRoots {
         homeboy_core::paths::PathRoots::from_environment().expect("path roots")
@@ -715,17 +714,16 @@ mod tests {
         OperationRecordStore::in_roots(&test_roots())
     }
 
-    use homeboy_core::test_support::run_git_command as git;
+    use homeboy_test_support::git::run as git;
 
     fn fixture_component(home: &tempfile::TempDir) -> Component {
         let remote = home.path().join("origin.git");
         let source = home.path().join("source");
         std::fs::create_dir(&source).expect("source checkout");
-        assert!(Command::new("git")
-            .args(["init", "--bare", remote.to_str().expect("remote path")])
-            .status()
-            .expect("bare remote")
-            .success());
+        git(
+            home.path(),
+            &["init", "--bare", remote.to_str().expect("remote path")],
+        );
         git(&source, &["init", "--quiet", "--initial-branch", "main"]);
         git(&source, &["config", "user.email", "test@example.invalid"]);
         git(&source, &["config", "user.name", "Homeboy Test"]);

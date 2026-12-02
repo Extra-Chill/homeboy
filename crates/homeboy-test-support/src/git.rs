@@ -35,7 +35,6 @@ impl<'a> GitFixture<'a> {
     ) -> Output {
         let mut command = Command::new("git");
         command.args(args).current_dir(self.repo);
-        command.envs(env.iter().map(|(key, value)| (key, value.as_ref())));
         if let Some((name, email)) = self.identity {
             command
                 .env("GIT_AUTHOR_NAME", name)
@@ -43,7 +42,10 @@ impl<'a> GitFixture<'a> {
                 .env("GIT_COMMITTER_NAME", name)
                 .env("GIT_COMMITTER_EMAIL", email);
         }
-        command.output().expect("git fixture command")
+        command
+            .envs(env.iter().map(|(key, value)| (key, value.as_ref())))
+            .output()
+            .expect("git fixture command")
     }
 }
 

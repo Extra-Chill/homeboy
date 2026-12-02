@@ -3,12 +3,12 @@
 use crate::release::types::{ReleaseState, ReleaseStepResult};
 use homeboy_core::component::Component;
 use homeboy_core::error::{Error, Result};
+use homeboy_core::git::GhClient;
 
 use super::super::step_success;
 use super::delivery::{existing_release_action, ExistingReleaseAction};
 use super::gh_cli::{
-    gh_command, gh_is_authenticated, gh_is_available, gh_release_exists,
-    github_release_publications,
+    gh_is_authenticated, gh_is_available, gh_release_exists, github_release_publications,
 };
 use super::gh_cli::{
     manifest_declared_asset_names, GhCommandOutput, GitHubReleaseMetadata,
@@ -98,11 +98,14 @@ fn upload_release_publications(
         |publication| {
             let upload_spec = publication.upload_spec();
             run_gh_command(
-                gh_command(
-                    github,
-                    config,
-                    &["release", "upload", tag, &upload_spec, "-R", repo_flag],
-                ),
+                GhClient::for_repo_with_config(github, config).command(&[
+                    "release",
+                    "upload",
+                    tag,
+                    &upload_spec,
+                    "-R",
+                    repo_flag,
+                ]),
                 github_release_upload_timeout(),
             )
         },
@@ -206,7 +209,7 @@ pub(crate) fn run_github_release(
         )
     };
 
-    if !gh_is_available() {
+    if !gh_is_available(&github, &component.github) {
         let repair = repair_commands(None, None);
         homeboy_core::log_status!(
             "release",
@@ -346,11 +349,8 @@ pub(crate) fn run_github_release(
                 Error::validation_invalid_argument("release assets", error, None, None)
             })?;
             let output = run_gh_command(
-                gh_command(
-                    &github,
-                    &component.github,
-                    &publish_release_args(&tag, &repo_flag, &component.github),
-                ),
+                GhClient::for_repo_with_config(&github, &component.github)
+                    .command(&publish_release_args(&tag, &repo_flag, &component.github)),
                 github_release_upload_timeout(),
             );
             if output.timed_out || output.exit_code != Some(0) {
@@ -472,7 +472,8 @@ pub(crate) fn run_github_release(
                 );
                 let publish_args = publish_release_args(&tag, &repo_flag, &component.github);
                 let publish_output = run_gh_command(
-                    gh_command(&github, &component.github, &publish_args),
+                    GhClient::for_repo_with_config(&github, &component.github)
+                        .command(&publish_args),
                     github_release_upload_timeout(),
                 );
                 if publish_output.timed_out || publish_output.exit_code != Some(0) {
@@ -614,7 +615,7 @@ pub(crate) fn run_github_release(
         if metadata.is_draft {
             let publish_args = publish_release_args(&tag, &repo_flag, &component.github);
             let publish_output = run_gh_command(
-                gh_command(&github, &component.github, &publish_args),
+                GhClient::for_repo_with_config(&github, &component.github).command(&publish_args),
                 github_release_upload_timeout(),
             );
             if publish_output.timed_out || publish_output.exit_code != Some(0) {
@@ -710,7 +711,7 @@ pub(crate) fn run_github_release(
     }
 
     let output = run_gh_command(
-        gh_command(&github, &component.github, &create_args),
+        GhClient::for_repo_with_config(&github, &component.github).command(&create_args),
         github_release_upload_timeout(),
     );
 
@@ -796,7 +797,7 @@ pub(crate) fn run_github_release(
     }
     let publish_args = publish_release_args(&tag, &repo_flag, &component.github);
     let publish_output = run_gh_command(
-        gh_command(&github, &component.github, &publish_args),
+        GhClient::for_repo_with_config(&github, &component.github).command(&publish_args),
         github_release_upload_timeout(),
     );
     if publish_output.timed_out || publish_output.exit_code != Some(0) {

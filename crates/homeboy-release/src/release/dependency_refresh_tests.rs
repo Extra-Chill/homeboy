@@ -3,46 +3,24 @@ use super::execution_dispatch::{execute_release_plan_step, ReleaseExecutionConte
 use super::types::{ReleaseOptions, ReleaseState, ReleaseStepStatus};
 use std::path::Path;
 
-fn git(path: &Path, args: &[&str]) -> String {
-    let output = std::process::Command::new("git")
-        .args([
-            "-c",
-            "user.name=Fixture",
-            "-c",
-            "user.email=fixture@example.test",
-            "-c",
-            "commit.gpgsign=false",
-        ])
-        .args(args)
-        .current_dir(path)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout).into_owned()
-}
-
 fn fixture(locked: &str, newest: &str) -> (tempfile::TempDir, ReleaseOptions) {
     let temp = tempfile::tempdir().unwrap();
     let upstream = temp.path().join("upstream");
     let downstream = temp.path().join("downstream");
     std::fs::create_dir_all(&upstream).unwrap();
     std::fs::create_dir_all(&downstream).unwrap();
-    git(&upstream, &["init", "-q", "-b", "main"]);
+    homeboy_test_support::git::output(&upstream, &["init", "-q", "-b", "main"]);
     // Release steps run their own `git commit` without the fixture's `-c`
     // identity; CI runners have no global identity.
-    git(&upstream, &["config", "user.name", "Fixture"]);
-    git(&upstream, &["config", "user.email", "fixture@example.test"]);
-    git(&upstream, &["config", "commit.gpgsign", "false"]);
+    homeboy_test_support::git::output(&upstream, &["config", "user.name", "Fixture"]);
+    homeboy_test_support::git::output(&upstream, &["config", "user.email", "fixture@example.test"]);
+    homeboy_test_support::git::output(&upstream, &["config", "commit.gpgsign", "false"]);
     std::fs::write(upstream.join("README"), "upstream").unwrap();
-    git(&upstream, &["add", "."]);
-    git(&upstream, &["commit", "-qm", "fix: upstream"]);
-    git(&upstream, &["tag", &format!("engine-v{locked}")]);
+    homeboy_test_support::git::output(&upstream, &["add", "."]);
+    homeboy_test_support::git::output(&upstream, &["commit", "-qm", "fix: upstream"]);
+    homeboy_test_support::git::output(&upstream, &["tag", &format!("engine-v{locked}")]);
     if newest != locked {
-        git(&upstream, &["tag", &format!("engine-v{newest}")]);
+        homeboy_test_support::git::output(&upstream, &["tag", &format!("engine-v{newest}")]);
     }
     let config = serde_json::json!({
         "id": "downstream", "type": "fixture", "release": {"refresh_dependencies": true},
@@ -65,18 +43,18 @@ fn fixture(locked: &str, newest: &str) -> (tempfile::TempDir, ReleaseOptions) {
         "# Changelog\n\n## [0.1.0] - 2026-01-01\n\n### Changed\n- Initial release\n",
     )
     .unwrap();
-    git(&downstream, &["init", "-q", "-b", "main"]);
+    homeboy_test_support::git::output(&downstream, &["init", "-q", "-b", "main"]);
     // Release steps run their own `git commit` without the fixture's `-c`
     // identity; CI runners have no global identity.
-    git(&downstream, &["config", "user.name", "Fixture"]);
-    git(
+    homeboy_test_support::git::output(&downstream, &["config", "user.name", "Fixture"]);
+    homeboy_test_support::git::output(
         &downstream,
         &["config", "user.email", "fixture@example.test"],
     );
-    git(&downstream, &["config", "commit.gpgsign", "false"]);
-    git(&downstream, &["add", "."]);
-    git(&downstream, &["commit", "-qm", "release: v0.1.0"]);
-    git(&downstream, &["tag", "v0.1.0"]);
+    homeboy_test_support::git::output(&downstream, &["config", "commit.gpgsign", "false"]);
+    homeboy_test_support::git::output(&downstream, &["add", "."]);
+    homeboy_test_support::git::output(&downstream, &["commit", "-qm", "release: v0.1.0"]);
+    homeboy_test_support::git::output(&downstream, &["tag", "v0.1.0"]);
     let options = ReleaseOptions {
         path_override: Some(downstream.display().to_string()),
         bump_type: "none".to_string(),
@@ -142,12 +120,12 @@ fn subdirectory_release_commits_workspace_lockfile_without_staging_siblings() {
         );
     };
     npm(root);
-    git(root, &["init", "-q", "-b", "main"]);
-    git(root, &["config", "user.name", "Fixture"]);
-    git(root, &["config", "user.email", "fixture@example.test"]);
-    git(root, &["config", "commit.gpgsign", "false"]);
-    git(root, &["add", "."]);
-    git(root, &["commit", "-qm", "fix: workspace fixture"]);
+    homeboy_test_support::git::output(root, &["init", "-q", "-b", "main"]);
+    homeboy_test_support::git::output(root, &["config", "user.name", "Fixture"]);
+    homeboy_test_support::git::output(root, &["config", "user.email", "fixture@example.test"]);
+    homeboy_test_support::git::output(root, &["config", "commit.gpgsign", "false"]);
+    homeboy_test_support::git::output(root, &["add", "."]);
+    homeboy_test_support::git::output(root, &["commit", "-qm", "fix: workspace fixture"]);
 
     // Model the provider-owned post-version-bump hook: update the manifest,
     // then let npm refresh the authoritative root lockfile from component A.
@@ -163,7 +141,8 @@ fn subdirectory_release_commits_workspace_lockfile_without_staging_siblings() {
     };
     let result = super::executor::run_git_commit(&components[0], "a", &state).unwrap();
     assert_eq!(result.status, ReleaseStepStatus::Success, "{result:?}");
-    let committed = git(root, &["show", "--format=", "--name-only", "HEAD"]);
+    let committed =
+        homeboy_test_support::git::output(root, &["show", "--format=", "--name-only", "HEAD"]);
     assert!(
         committed.lines().any(|line| line == "package-lock.json"),
         "{committed}"
@@ -174,10 +153,10 @@ fn subdirectory_release_commits_workspace_lockfile_without_staging_siblings() {
             .any(|line| line == "packages/a/package.json"),
         "{committed}"
     );
-    assert!(git(root, &["status", "--porcelain"]).is_empty());
+    assert!(homeboy_test_support::git::output(root, &["status", "--porcelain"]).is_empty());
     npm(Path::new(&components[1].local_path));
     assert!(
-        git(root, &["status", "--porcelain"]).is_empty(),
+        homeboy_test_support::git::output(root, &["status", "--porcelain"]).is_empty(),
         "B hydration must not repair A's lockfile"
     );
 
@@ -185,9 +164,13 @@ fn subdirectory_release_commits_workspace_lockfile_without_staging_siblings() {
     std::fs::write(root.join("packages/a/release.txt"), "release output").unwrap();
     let result = super::executor::run_git_commit(&components[0], "a", &state).unwrap();
     assert_eq!(result.status, ReleaseStepStatus::Success);
-    let committed = git(root, &["show", "--format=", "--name-only", "HEAD"]);
+    let committed =
+        homeboy_test_support::git::output(root, &["show", "--format=", "--name-only", "HEAD"]);
     assert!(!committed.contains("packages/b/"), "{committed}");
-    assert!(git(root, &["status", "--porcelain"]).contains("packages/b/unrelated.txt"));
+    assert!(
+        homeboy_test_support::git::output(root, &["status", "--porcelain"])
+            .contains("packages/b/unrelated.txt")
+    );
 }
 
 #[test]
@@ -202,7 +185,7 @@ fn dependency_refresh_only_release_commits_manifest_lockfile_and_changelog() {
         .iter()
         .any(|s| s.kind == "deps.stack.refresh"));
     // Planning is a preview even for a real release.
-    assert!(git(&path, &["status", "--porcelain"]).is_empty());
+    assert!(homeboy_test_support::git::output(&path, &["status", "--porcelain"]).is_empty());
     assert_eq!(
         std::fs::read_to_string(path.join("deps.lock")).unwrap(),
         "1.0.0"
@@ -212,7 +195,7 @@ fn dependency_refresh_only_release_commits_manifest_lockfile_and_changelog() {
         ..options
     };
     let real_plan = super::planner::plan("downstream", &real_options).unwrap();
-    assert!(git(&path, &["status", "--porcelain"]).is_empty());
+    assert!(homeboy_test_support::git::output(&path, &["status", "--porcelain"]).is_empty());
     assert_eq!(
         plan.plan
             .steps
@@ -253,12 +236,16 @@ fn dependency_refresh_only_release_commits_manifest_lockfile_and_changelog() {
             assert_eq!(result.status, ReleaseStepStatus::Success, "{result:?}");
         }
     }
-    let committed = git(&path, &["show", "--format=", "--name-only", "HEAD"]);
+    let committed =
+        homeboy_test_support::git::output(&path, &["show", "--format=", "--name-only", "HEAD"]);
     for file in ["deps.lock", "deps.manifest", "CHANGELOG.md", "VERSION"] {
         assert!(committed.lines().any(|line| line == file), "{committed}");
     }
-    assert!(git(&path, &["show", "HEAD:CHANGELOG.md"]).contains("Update fixture/engine to 1.0.1"));
-    assert!(git(&path, &["status", "--porcelain"]).is_empty());
+    assert!(
+        homeboy_test_support::git::output(&path, &["show", "HEAD:CHANGELOG.md"])
+            .contains("Update fixture/engine to 1.0.1")
+    );
+    assert!(homeboy_test_support::git::output(&path, &["status", "--porcelain"]).is_empty());
 }
 
 #[test]
@@ -280,8 +267,8 @@ fn dependency_refresh_tests_refreshed_version_file_before_tag_only_release() {
             "test \"$(cat deps.lock)\" = 1.0.0 || test \"$(cat deps.lock)\" = 1.0.1"
         }]});
         std::fs::write(&config_path, serde_json::to_string_pretty(&config).unwrap()).unwrap();
-        git(&path, &["add", "."]);
-        git(&path, &["commit", "-qm", "fix: declare pin tests"]);
+        homeboy_test_support::git::output(&path, &["add", "."]);
+        homeboy_test_support::git::output(&path, &["commit", "-qm", "fix: declare pin tests"]);
         let options = ReleaseOptions {
             dry_run: false,
             ..options
@@ -349,7 +336,7 @@ fn dependency_refresh_tests_refreshed_version_file_before_tag_only_release() {
             }
         );
         assert_eq!(
-            git(&path, &["tag", "--list", "v0.1.1"]).is_empty(),
+            homeboy_test_support::git::output(&path, &["tag", "--list", "v0.1.1"]).is_empty(),
             fail_on_refresh
         );
         if fail_on_refresh {
@@ -370,12 +357,16 @@ fn dependency_refresh_rejects_upstream_drift_before_mutating() {
     let (temp, options) = fixture("1.0.0", "1.0.1");
     let component = load_component("downstream", &options).unwrap();
     let preview = super::dependency_refresh::preview(&component).unwrap();
-    git(&temp.path().join("upstream"), &["tag", "engine-v1.0.2"]);
+    homeboy_test_support::git::output(&temp.path().join("upstream"), &["tag", "engine-v1.0.2"]);
     let error =
         super::dependency_refresh::apply(&component, &serde_json::to_value(preview).unwrap())
             .unwrap_err();
     assert!(error.message.contains("changed since planning"));
-    assert!(git(&temp.path().join("downstream"), &["status", "--porcelain"]).is_empty());
+    assert!(homeboy_test_support::git::output(
+        &temp.path().join("downstream"),
+        &["status", "--porcelain"]
+    )
+    .is_empty());
 }
 
 #[test]
@@ -404,7 +395,7 @@ fn dependency_refresh_breaking_and_unknown_release_pinned_versions() {
         let (temp, options) = fixture("1.0.0", newest);
         let path = temp.path().join("downstream");
         if newest == "1.0.1" {
-            git(
+            homeboy_test_support::git::output(
                 &temp.path().join("upstream"),
                 &["tag", "-d", "engine-v1.0.0"],
             );
@@ -427,18 +418,18 @@ fn dependency_refresh_breaking_and_unknown_release_pinned_versions() {
         assert_reports_skip(&plan.plan.warnings);
 
         let remote = temp.path().join("remote.git");
-        git(
+        homeboy_test_support::git::output(
             temp.path(),
             &["init", "--bare", "-b", "main", remote.to_str().unwrap()],
         );
-        git(
+        homeboy_test_support::git::output(
             &path,
             &["remote", "add", "origin", remote.to_str().unwrap()],
         );
         std::fs::write(path.join("fix.txt"), "unrelated fix\n").unwrap();
-        git(&path, &["add", "fix.txt"]);
-        git(&path, &["commit", "-qm", "fix: unrelated fix"]);
-        git(&path, &["push", "-u", "--tags", "origin", "main"]);
+        homeboy_test_support::git::output(&path, &["add", "fix.txt"]);
+        homeboy_test_support::git::output(&path, &["commit", "-qm", "fix: unrelated fix"]);
+        homeboy_test_support::git::output(&path, &["push", "-u", "--tags", "origin", "main"]);
         let mut options = ReleaseOptions {
             bump_type: "patch".into(),
             dry_run: false,
@@ -464,9 +455,13 @@ fn dependency_refresh_breaking_and_unknown_release_pinned_versions() {
             .iter()
             .any(|step| matches!(step.id.as_str(), "deps.stack.refresh" | "post_refresh.test")));
         for file in ["deps.lock", "deps.manifest"] {
-            assert_eq!(git(&remote, &["show", &format!("v0.1.1:{file}")]), "1.0.0");
+            assert_eq!(
+                homeboy_test_support::git::output(&remote, &["show", &format!("v0.1.1:{file}")]),
+                "1.0.0"
+            );
         }
-        let changelog = git(&remote, &["show", "v0.1.1:CHANGELOG.md"]);
+        let changelog =
+            homeboy_test_support::git::output(&remote, &["show", "v0.1.1:CHANGELOG.md"]);
         assert!(changelog.contains("unrelated fix"), "{changelog}");
         assert!(!changelog.contains("Update fixture/engine"), "{changelog}");
     }
@@ -475,7 +470,7 @@ fn dependency_refresh_breaking_and_unknown_release_pinned_versions() {
 #[test]
 fn dependency_refresh_unresolvable_source_still_blocks_release() {
     let (temp, options) = fixture("1.0.0", "1.0.1");
-    git(
+    homeboy_test_support::git::output(
         &temp.path().join("upstream"),
         &["tag", "-d", "engine-v1.0.0", "engine-v1.0.1"],
     );

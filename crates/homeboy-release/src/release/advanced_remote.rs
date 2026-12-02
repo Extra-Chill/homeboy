@@ -286,26 +286,17 @@ fn amend_changelog_with_advanced_commits(
     homeboy_core::engine::local_files::local().write(&changelog_path, &updated)?;
     let path = &component.local_path;
     let changelog_arg = changelog_path.to_string_lossy().to_string();
-    run_git(path, &["add", "--", &changelog_arg])?;
-    run_git(path, &["commit", "--amend", "--no-edit", "--no-verify"])?;
+    git::run_git(
+        std::path::Path::new(path),
+        &["add", "--", &changelog_arg],
+        "stage recovered changelog",
+    )?;
+    git::run_git(
+        std::path::Path::new(path),
+        &["commit", "--amend", "--no-edit", "--no-verify"],
+        "amend recovered release commit",
+    )?;
     Ok(releasable.len())
-}
-
-fn run_git(path: &str, args: &[&str]) -> Result<()> {
-    let output = std::process::Command::new("git")
-        .args(args)
-        .current_dir(path)
-        .output()
-        .map_err(|err| {
-            Error::internal_io(err.to_string(), Some(format!("git {}", args.join(" "))))
-        })?;
-    if output.status.success() {
-        return Ok(());
-    }
-    Err(Error::internal_io(
-        String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        Some(format!("git {}", args.join(" "))),
-    ))
 }
 
 /// Resolve the commits that landed on the remote between the pre-rebase release

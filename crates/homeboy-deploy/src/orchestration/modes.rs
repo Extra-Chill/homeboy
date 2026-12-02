@@ -546,8 +546,6 @@ mod tests {
     use super::*;
     use crate::PreparedDeployArtifact;
     use std::collections::BTreeMap;
-    use std::path::Path;
-    use std::process::Command;
 
     #[test]
     fn exact_ref_dry_run_reports_identity_plan_and_destination_without_mutation() {
@@ -562,8 +560,9 @@ mod tests {
         git(repo.path(), &["add", "payload.txt"]);
         git(repo.path(), &["commit", "-q", "-m", "reviewed"]);
         git(repo.path(), &["branch", "reviewed"]);
-        let sha = git_output(repo.path(), &["rev-parse", "reviewed"]);
-        let before_status = git_output(repo.path(), &["status", "--porcelain=v1"]);
+        let sha = homeboy_test_support::git::output(repo.path(), &["rev-parse", "reviewed"]);
+        let before_status =
+            homeboy_test_support::git::output(repo.path(), &["status", "--porcelain=v1"]);
         let component = Component {
             id: "fixture".to_string(),
             local_path: repo.path().to_string_lossy().to_string(),
@@ -601,11 +600,11 @@ mod tests {
                 && warning.contains("destination: /srv/site/components/fixture")
         }));
         assert_eq!(
-            git_output(repo.path(), &["status", "--porcelain=v1"]),
+            homeboy_test_support::git::output(repo.path(), &["status", "--porcelain=v1"]),
             before_status
         );
         assert_eq!(
-            git_output(repo.path(), &["worktree", "list", "--porcelain"])
+            homeboy_test_support::git::output(repo.path(), &["worktree", "list", "--porcelain"])
                 .matches("worktree ")
                 .count(),
             1
@@ -752,11 +751,17 @@ mod tests {
         assert!(error.message.contains("missing-ref"));
 
         for repo in [&first_repo, &second_repo] {
-            assert_eq!(git_output(repo.path(), &["status", "--porcelain=v1"]), "");
             assert_eq!(
-                git_output(repo.path(), &["worktree", "list", "--porcelain"])
-                    .matches("worktree ")
-                    .count(),
+                homeboy_test_support::git::output(repo.path(), &["status", "--porcelain=v1"]),
+                ""
+            );
+            assert_eq!(
+                homeboy_test_support::git::output(
+                    repo.path(),
+                    &["worktree", "list", "--porcelain"]
+                )
+                .matches("worktree ")
+                .count(),
                 1
             );
         }
@@ -774,7 +779,7 @@ mod tests {
         std::fs::write(repo.path().join("payload.txt"), "reviewed\n").expect("payload");
         git(repo.path(), &["add", "payload.txt"]);
         git(repo.path(), &["commit", "-q", "-m", "reviewed"]);
-        let sha = git_output(repo.path(), &["rev-parse", "HEAD"]);
+        let sha = homeboy_test_support::git::output(repo.path(), &["rev-parse", "HEAD"]);
         let artifact_path = repo.path().join("fixture.zip");
         std::fs::write(&artifact_path, "prepared bytes").expect("artifact");
         let component = Component {
@@ -1359,7 +1364,7 @@ mod tests {
         );
     }
 
-    use homeboy_core::test_support::run_git_command as git;
+    use homeboy_test_support::git::run as git;
 
     fn local_client() -> SshClient {
         SshClient {
@@ -1371,22 +1376,5 @@ mod tests {
             is_local: true,
             env: Default::default(),
         }
-    }
-
-    fn git_output(path: &Path, args: &[&str]) -> String {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(path)
-            .output()
-            .expect("git command");
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8(output.stdout)
-            .expect("utf8")
-            .trim()
-            .to_string()
     }
 }

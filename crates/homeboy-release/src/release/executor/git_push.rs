@@ -182,11 +182,11 @@ pub(crate) fn run_git_branch_push(
     component_id: &str,
     branch: &str,
 ) -> Result<ReleaseStepResult> {
-    let current_branch = std::process::Command::new("git")
-        .args(["branch", "--show-current"])
-        .current_dir(&component.local_path)
-        .output()
-        .map_err(|error| Error::git_command_failed(format!("read current branch: {error}")))?;
+    let current_branch = homeboy_core::git::run_git_output(
+        std::path::Path::new(&component.local_path),
+        &["branch", "--show-current"],
+        "read current branch",
+    )?;
     if !current_branch.status.success() {
         return Ok(step_failed(
             "git.push",
@@ -201,13 +201,11 @@ pub(crate) fn run_git_branch_push(
         ));
     }
     if String::from_utf8_lossy(&current_branch.stdout).trim() != branch {
-        let switch = std::process::Command::new("git")
-            .args(["switch", "-c", branch])
-            .current_dir(&component.local_path)
-            .output()
-            .map_err(|error| {
-                Error::git_command_failed(format!("create release branch {branch}: {error}"))
-            })?;
+        let switch = homeboy_core::git::run_git_output(
+            std::path::Path::new(&component.local_path),
+            &["switch", "-c", branch],
+            "create release branch",
+        )?;
         if !switch.status.success() {
             return Ok(step_failed(
                 "git.push",
@@ -361,9 +359,8 @@ mod tests {
     };
     use crate::release::types::ReleaseStepStatus;
     use homeboy_core::component::Component;
-    use std::process::Command;
 
-    use homeboy_core::test_support::run_git_command as git;
+    use homeboy_test_support::git::run as git;
 
     #[test]
     fn test_run_git_push_without_upstream() {
@@ -394,11 +391,11 @@ mod tests {
             &["tag", "-a", "v1.0.0", "-m", "Release v1.0.0"],
         );
 
-        let upstream = Command::new("git")
-            .args(["rev-parse", "--abbrev-ref", "@{upstream}"])
-            .current_dir(local.path())
-            .output()
-            .expect("check upstream");
+        let upstream = homeboy_test_support::git::GitFixture::new(local.path()).execute(&[
+            "rev-parse",
+            "--abbrev-ref",
+            "@{upstream}",
+        ]);
         assert!(
             !upstream.status.success(),
             "fixture should not have upstream"
@@ -459,18 +456,12 @@ mod tests {
         git(remote.path(), &["show-ref", "--verify", "refs/heads/main"]);
         git(remote.path(), &["show-ref", "--verify", "refs/tags/v1.0.0"]);
         git(local.path(), &["fetch", "origin"]);
-        let remote_main_subjects = Command::new("git")
-            .args(["log", "--format=%s", "origin/main"])
-            .current_dir(local.path())
-            .output()
-            .expect("git log");
+        let remote_main_subjects = homeboy_test_support::git::GitFixture::new(local.path())
+            .execute(&["log", "--format=%s", "origin/main"]);
         assert!(String::from_utf8_lossy(&remote_main_subjects.stdout).contains("release: v1.0.0"));
         assert_eq!(
-            Command::new("git")
-                .args(["branch", "--show-current"])
-                .current_dir(local.path())
-                .output()
-                .expect("git branch")
+            homeboy_test_support::git::GitFixture::new(local.path())
+                .execute(&["branch", "--show-current"])
                 .stdout,
             b"release/v1.0.0\n".to_vec()
         );
@@ -494,11 +485,8 @@ mod tests {
         git(local.path(), &["add", "README.md"]);
         git(local.path(), &["commit", "-m", "base"]);
         git(local.path(), &["push", "origin", "main"]);
-        let remote_main = Command::new("git")
-            .args(["rev-parse", "HEAD"])
-            .current_dir(remote.path())
-            .output()
-            .expect("remote main")
+        let remote_main = homeboy_test_support::git::GitFixture::new(remote.path())
+            .execute(&["rev-parse", "HEAD"])
             .stdout;
         std::fs::write(local.path().join("release.txt"), "release").expect("write release");
         git(local.path(), &["add", "release.txt"]);
@@ -518,11 +506,8 @@ mod tests {
         assert_eq!(result.status, ReleaseStepStatus::Success);
         git(remote.path(), &["show-ref", "--verify", "refs/tags/v1.0.0"]);
         assert_eq!(
-            Command::new("git")
-                .args(["rev-parse", "HEAD"])
-                .current_dir(remote.path())
-                .output()
-                .expect("remote main after tag push")
+            homeboy_test_support::git::GitFixture::new(remote.path())
+                .execute(&["rev-parse", "HEAD"])
                 .stdout,
             remote_main,
             "tag publication must not update the protected default branch"
@@ -547,11 +532,8 @@ mod tests {
         git(local.path(), &["add", "README.md"]);
         git(local.path(), &["commit", "-m", "base"]);
         git(local.path(), &["push", "origin", "main"]);
-        let remote_main = Command::new("git")
-            .args(["rev-parse", "HEAD"])
-            .current_dir(remote.path())
-            .output()
-            .expect("remote main")
+        let remote_main = homeboy_test_support::git::GitFixture::new(remote.path())
+            .execute(&["rev-parse", "HEAD"])
             .stdout;
         std::fs::write(local.path().join("release.txt"), "release").expect("write release");
         git(local.path(), &["add", "release.txt"]);
@@ -576,31 +558,22 @@ mod tests {
             &["show-ref", "--verify", "refs/heads/release/v1.0.0"],
         );
         assert!(
-            !Command::new("git")
-                .args(["show-ref", "--verify", "refs/tags/v1.0.0"])
-                .current_dir(remote.path())
-                .output()
-                .expect("check remote tag")
+            !homeboy_test_support::git::GitFixture::new(remote.path())
+                .execute(&["show-ref", "--verify", "refs/tags/v1.0.0"])
                 .status
                 .success(),
             "PR preparation and its retry must not create the release tag"
         );
         assert_eq!(
-            Command::new("git")
-                .args(["rev-parse", "HEAD"])
-                .current_dir(remote.path())
-                .output()
-                .expect("remote main after release branch push")
+            homeboy_test_support::git::GitFixture::new(remote.path())
+                .execute(&["rev-parse", "HEAD"])
                 .stdout,
             remote_main,
             "release preparation must not update the protected default branch"
         );
         assert_eq!(
-            Command::new("git")
-                .args(["branch", "--show-current"])
-                .current_dir(local.path())
-                .output()
-                .expect("current branch")
+            homeboy_test_support::git::GitFixture::new(local.path())
+                .execute(&["branch", "--show-current"])
                 .stdout,
             b"release/v1.0.0\n"
         );
@@ -660,11 +633,11 @@ mod tests {
             ReleaseStepStatus::Failed,
             "a rejected branch ref must fail the push step"
         );
-        let tag_on_remote = Command::new("git")
-            .args(["show-ref", "--verify", "refs/tags/v1.0.0"])
-            .current_dir(remote.path())
-            .output()
-            .expect("git show-ref");
+        let tag_on_remote = homeboy_test_support::git::GitFixture::new(remote.path()).execute(&[
+            "show-ref",
+            "--verify",
+            "refs/tags/v1.0.0",
+        ]);
         assert!(
             !tag_on_remote.status.success(),
             "the release tag must not reach the remote when the branch ref is rejected"
@@ -800,11 +773,11 @@ mod tests {
 
         // The remote main contains BOTH the remote advance and exactly one
         // rebased release commit (no force-push, no duplicate).
-        let log = Command::new("git")
-            .args(["log", "--format=%s", "main"])
-            .current_dir(remote.path())
-            .output()
-            .expect("git log");
+        let log = homeboy_test_support::git::GitFixture::new(remote.path()).execute(&[
+            "log",
+            "--format=%s",
+            "main",
+        ]);
         let subjects = String::from_utf8_lossy(&log.stdout);
         assert!(
             subjects.contains("remote advance"),
@@ -908,11 +881,8 @@ mod tests {
             result.error
         );
 
-        let tagged = Command::new("git")
-            .args(["show", "v1.0.0:CHANGELOG.md"])
-            .current_dir(remote.path())
-            .output()
-            .expect("git show");
+        let tagged = homeboy_test_support::git::GitFixture::new(remote.path())
+            .execute(&["show", "v1.0.0:CHANGELOG.md"]);
         let tagged = String::from_utf8_lossy(&tagged.stdout);
         let section = &tagged[..tagged.find("## [0.9.0]").expect("older section kept")];
         assert!(section.contains("## [1.0.0] - 2026-10-02"), "{tagged}");
@@ -925,11 +895,11 @@ mod tests {
         );
 
         // Still exactly one release commit, and the tag is on the branch head.
-        let log = Command::new("git")
-            .args(["log", "--format=%s", "main"])
-            .current_dir(remote.path())
-            .output()
-            .expect("git log");
+        let log = homeboy_test_support::git::GitFixture::new(remote.path()).execute(&[
+            "log",
+            "--format=%s",
+            "main",
+        ]);
         let subjects = String::from_utf8_lossy(&log.stdout);
         assert_eq!(
             subjects.lines().filter(|s| *s == "release: v1.0.0").count(),
@@ -1022,11 +992,8 @@ mod tests {
     }
 
     fn rev(dir: &std::path::Path, refname: &str) -> String {
-        let output = Command::new("git")
-            .args(["rev-parse", refname])
-            .current_dir(dir)
-            .output()
-            .expect("git rev-parse");
+        let output =
+            homeboy_test_support::git::GitFixture::new(dir).execute(&["rev-parse", refname]);
         assert!(
             output.status.success(),
             "git rev-parse {} failed: {}",
