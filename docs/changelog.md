@@ -4,6 +4,13 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.519.1] - 2026-12-02
+
+### Fixed
+- reclaim orphaned Cook baseline worktrees
+- preserve candidates across gate-feedback retry failures
+- reclaim abandoned materialization stages
+
 ## [0.519.0] - 2026-12-02
 
 ### Changed
