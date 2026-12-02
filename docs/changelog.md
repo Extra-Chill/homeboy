@@ -4,6 +4,26 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.517.6] - 2026-12-02
+
+### Fixed
+- keep upstream commits out of harvested and gate-guided candidates
+- local dispatch queues on hot pressure only behind a running local dispatch
+- reclaim idle caller Cargo targets under XDG cache and $HOME
+- skip entries that vanish mid-walk in path usage measurement
+- report skipped no-PHPUnit runs to core and keep undeclared test-*.php out of the inventory
+- restore homeboy-agents test build on main (CookOutcome.exit_code is Option)
+- use the PR head when a PR-URL Cook's --to-worktree doesn't match
+- give a gate-green candidate_recoverable Cook a legal forward action
+- show gate failure summaries and report gates stopped by a Cook cancel as cancelled
+- count descendant activity as provider progress only while a tool call is in flight
+- wait through transient Lab capacity at Cook preacceptance
+- keep merge shape for PR-rework base merges and gate against the merged target
+- rebase stale annotations over concurrent state advances instead of failing the run
+- classify an unresolvable --changed-since base ref as a gate-environment failure
+- stop recover on a repeated deterministic blocker and stop billing recovery waits as agent time
+- start gate wall-clock budget at spawn and stop re-gating timeouts under identical conditions
+
 ## [0.517.5] - 2026-12-02
 
 ### Fixed
