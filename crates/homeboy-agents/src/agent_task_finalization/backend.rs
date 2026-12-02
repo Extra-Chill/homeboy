@@ -588,14 +588,9 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
                 output.stderr
             )));
         }
-        let verified_remote_sha = remote_branch_head(path, head)?.ok_or_else(|| {
-            Error::git_command_failed(format!("pushed origin head `{head}` could not be verified"))
-        })?;
-        if verified_remote_sha != commit_sha {
-            return Err(Error::git_command_failed(format!(
-                "pushed origin head `{head}` resolved to `{verified_remote_sha}` instead of `{commit_sha}`"
-            )));
-        }
+        let observed = remote_branch_head(path, head)?;
+        super::ensure_published_on_remote(head, commit_sha, observed.as_deref())?;
+        let verified_remote_sha = commit_sha.to_string();
 
         git_output(
             path,
@@ -809,11 +804,13 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
         &mut self,
         path: &str,
         _base: &str,
-        _head: &str,
+        head: &str,
         candidate_sha: &str,
         changed_files: &[String],
         pr: &AgentTaskPrRef,
     ) -> Result<AgentTaskPublicationBinding> {
+        // Observed, not assumed: finalization compares it to the published commit.
+        let remote_sha = remote_branch_head(path, head)?.unwrap_or_default();
         let candidate_tree =
             git_output(path, &["rev-parse", &format!("{candidate_sha}^{{tree}}")])?;
         let repository = gh_json(path, &["repo", "view", "--json", "nameWithOwner"])?
@@ -854,7 +851,7 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
         Ok(AgentTaskPublicationBinding {
             candidate_sha: candidate_sha.to_string(),
             candidate_tree,
-            remote_sha: candidate_sha.to_string(),
+            remote_sha,
             pr_head_sha,
             repository,
             head_repository,
@@ -1757,6 +1754,30 @@ mod remote_base_tests {
             .expect_err("push fails");
 
         assert!(error.message.contains("git push failed"));
+        assert!(upstream(repo.path()).is_err());
+    }
+
+    /// #19786: a remote that accepts the push but leaves the branch unchanged
+    /// fails with the typed blocker and leaves local tracking untouched.
+    #[test]
+    fn push_accepted_but_remote_branch_unchanged_is_a_typed_blocker() {
+        let (repo, origin) = publication_repo();
+        let path = repo.path().to_str().unwrap();
+        let commit_sha = git_output(path, &["rev-parse", "HEAD"]).unwrap();
+        homeboy_test_support::write_executable(
+            origin.path().join("hooks/post-receive"),
+            "#!/bin/sh\ngit update-ref -d refs/heads/feature\n",
+            0o755,
+        )
+        .unwrap();
+
+        let error = RealAgentTaskPrFinalizationBackend
+            .push_branch(path, &commit_sha, "feature")
+            .expect_err("unpublished commit must fail");
+
+        assert_eq!(error.details["field"], "publication_not_on_remote");
+        assert_eq!(error.details["blocker"]["expected_sha"], commit_sha);
+        assert!(error.details["blocker"]["observed_sha"].is_null());
         assert!(upstream(repo.path()).is_err());
     }
 
