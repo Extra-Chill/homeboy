@@ -1118,7 +1118,10 @@ fn cook_recovery_blocks_a_repeated_non_progressing_step_on_every_surface() {
         let (second, exit) =
             crate::agent_task_service::recover_cook(cook, Default::default(), &performer).unwrap();
         assert_eq!(exit, 1, "{second:#?}");
-        let CookRecoveryStep::Blocked { repeated, blocker } = &second.step else {
+        let CookRecoveryStep::Blocked {
+            repeated, blocker, ..
+        } = &second.step
+        else {
             panic!("a repeated non-progressing step must be blocked: {second:#?}");
         };
         assert_eq!(repeated, "retry");

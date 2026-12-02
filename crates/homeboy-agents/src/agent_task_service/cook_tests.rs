@@ -11215,6 +11215,103 @@ fn recover_selects_regate_only_for_unjudged_complete_candidates() {
     }
 }
 
+/// #19788: a recovery step that reproduces the identical deterministic gate
+/// blocker on the identical candidate is not offered or admitted again.
+/// `recover` names the blocker, the attempts that repeated it and the operator
+/// action; status stops advertising `recover`; `--unblock` admits it once more.
+#[test]
+fn recover_stops_when_recovery_reproduces_the_same_deterministic_blocker() {
+    use crate::agent_task_service::{CookRecoveryRequest, CookRecoveryStep};
+    struct AdmittingPerformer(std::sync::atomic::AtomicUsize);
+    impl crate::agent_task_service::CookRecoveryPerformer for AdmittingPerformer {
+        fn admit_step(
+            &self,
+            _: &crate::agent_task_service::CookRecoveryReport,
+            _: &crate::agent_task_service::CookRecoveryOverrides,
+        ) -> Result<Option<Value>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Some(serde_json::json!({"status": "admitted"})))
+        }
+        fn preflight_continue_cook(&self, _: &str, _: bool) -> Result<(Value, i32)> {
+            unreachable!()
+        }
+        fn retry(&self, _: &str) -> Result<(Value, i32)> {
+            unreachable!()
+        }
+        fn reconcile(&self, _: &str) -> Result<(Value, i32)> {
+            unreachable!()
+        }
+        fn adopt(&self, _: &str, _: &str) -> Result<(Value, i32)> {
+            unreachable!()
+        }
+    }
+    with_corrected_gate_failure(false, |options, _| {
+        let cook = &options.identity.cook_id;
+        let run = &options.identity.initial_run_id;
+        let store = test_lifecycle_store();
+        let performer = AdmittingPerformer(Default::default());
+        let admitted = || performer.0.load(std::sync::atomic::Ordering::SeqCst);
+        let recover = |request| crate::agent_task_service::recover_cook(cook, request, &performer);
+
+        let (first, exit) = recover(CookRecoveryRequest::default()).unwrap();
+        assert_eq!(exit, 0, "{first:#?}");
+        assert_eq!(first.step, CookRecoveryStep::Continue);
+        assert_eq!(admitted(), 1);
+        // Until the admitted step re-runs the gates, nothing was reproduced.
+        let plan = crate::agent_task_service::plan_cook_recovery(cook).unwrap();
+        assert_eq!(plan.step, CookRecoveryStep::Continue, "{plan:?}");
+
+        // The continuation gates the same candidate and fails the same gate.
+        let mut promotion =
+            serde_json::to_value(persisted_promotion_for_attempt(run).unwrap().unwrap()).unwrap();
+        promotion["deterministic_gates"][0]["elapsed_ms"] = serde_json::json!(4321);
+        store.record_promotion(run, promotion).unwrap();
+
+        let (second, exit) = recover(CookRecoveryRequest::default()).unwrap();
+        assert_eq!(exit, 1, "{second:#?}");
+        assert_eq!(
+            admitted(),
+            1,
+            "the reproduced blocker is not recovered again"
+        );
+        let CookRecoveryStep::Blocked { attempts, .. } = &second.step else {
+            panic!("a reproduced deterministic blocker must stop recovery: {second:#?}");
+        };
+        assert_eq!(attempts, &vec![run.clone()]);
+        let failure = second.failure.as_ref().unwrap();
+        assert_eq!(failure["code"], "agent_task.recovery_no_progress");
+        assert_eq!(failure["details"]["attempts"], serde_json::json!([run]));
+        assert!(failure["details"]["blocker"]
+            .as_str()
+            .is_some_and(|blocker| !blocker.is_empty()));
+        assert!(failure["details"]["operator_action"]
+            .as_str()
+            .unwrap()
+            .contains("--unblock"));
+
+        let context =
+            crate::agent_task_service::cook_failure_context(cook, Some(run), &second.status)
+                .unwrap();
+        assert_eq!(context.recovery_step, Some(second.step.clone()));
+        for actions in [&context.legal_actions, &context.next_actions] {
+            assert!(
+                !actions
+                    .iter()
+                    .any(|action| action.command.contains(" recover ")),
+                "{actions:?}"
+            );
+        }
+
+        let (unblocked, exit) = recover(CookRecoveryRequest {
+            unblock: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(exit, 0, "{unblocked:#?}");
+        assert_eq!(admitted(), 2);
+    });
+}
+
 #[test]
 fn post_agent_failure_recovers_existing_candidate_through_gates_and_publication() {
     use crate::agent_task_service::{CookRecoveryRequest, CookRecoveryStep};
