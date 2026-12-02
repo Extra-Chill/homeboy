@@ -706,6 +706,16 @@ homeboy agent-task finalize-pr ... \
   --external-usage-url 'https://github.com/Extra-Chill/homeboy/issues/9750'
 ```
 
+#### Generated paths
+
+Declare release-owned output in `.gitattributes`, for example
+`dist/*.bundle.mjs linguist-generated`. Cook keeps those paths at the base
+version in its candidate. If a Lab gate rewrites a tracked path marked generated
+in the admitted candidate, Homeboy restores it and lists it in
+`workspace_mutation.generated_paths_restored`. Other changes to the candidate
+still fail the gate, and restoring generated files does not turn a nonzero
+command exit into a pass.
+
 #### Gate runtime admission
 
 Cook checks literal bare executable names in declared gate commands before

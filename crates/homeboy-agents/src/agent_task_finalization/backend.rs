@@ -5,11 +5,11 @@ use super::{
 };
 use homeboy_core::error::{Error, Result};
 use homeboy_core::git::{
-    classify_git_push_failure, get_uncommitted_changes, pr_create_with_token, pr_edit_with_token,
-    pr_find_with_token, pr_view_with_token, push_in_checkout,
-    remote_branch_head_over_push_transport, resolve_effective_push_url, run_git, GitPushRemote,
-    GitPushTransportClass, GitPushTransportKind, PrCreateOptions, PrEditOptions, PrFindOptions,
-    PrState, PushOptions, DEFAULT_NON_INTERACTIVE_PUSH_TIMEOUT,
+    classify_git_push_failure, pr_create_with_token, pr_edit_with_token, pr_find_with_token,
+    pr_view_with_token, push_in_checkout, remote_branch_head_over_push_transport,
+    resolve_effective_push_url, run_git, GitPushRemote, GitPushTransportClass,
+    GitPushTransportKind, PrCreateOptions, PrEditOptions, PrFindOptions, PrState, PushOptions,
+    DEFAULT_NON_INTERACTIVE_PUSH_TIMEOUT,
 };
 use std::path::Path;
 
@@ -436,16 +436,11 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
         base: &str,
     ) -> Result<(crate::agent_task::AgentTaskCandidate, Vec<String>)> {
         let head = git_output(path, &["rev-parse", "HEAD"])?;
-        let changes = get_uncommitted_changes(path)?;
-        let tree_sha = if changes.staged.is_empty()
-            && changes.unstaged.is_empty()
-            && changes.untracked.is_empty()
-        {
-            git_output(path, &["rev-parse", "HEAD^{tree}"])?
-        } else {
-            git_output(path, &["add", "-A"])?;
-            git_output(path, &["write-tree"])?
-        };
+        let root = Path::new(path);
+        let tree = crate::agent_task_candidate_tree::workspace_tree(root)?;
+        let tree_sha = crate::agent_task_generated_paths::candidate_without_generated_changes(
+            root, base, &tree,
+        )?;
         // A staged merge is a merge commit, not a flat tree on HEAD: its
         // parents are what keep the published branch from re-carrying what
         // it merged (#17346).
@@ -509,8 +504,19 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
         message: &str,
         dates: &(String, String),
     ) -> Result<String> {
-        let merged =
-            homeboy_core::git::merged_parents(Path::new(path), parent, &candidate.candidate_sha)?;
+        let root = Path::new(path);
+        if crate::agent_task_generated_paths::candidate_without_generated_changes(
+            root,
+            parent,
+            &candidate.tree_sha,
+        )? != candidate.tree_sha
+        {
+            return Err(Error::invalid_argument(
+                "candidate",
+                "Cook cannot publish changes to generated paths; rebuild the candidate without them and rerun its gates",
+            ));
+        }
+        let merged = homeboy_core::git::merged_parents(root, parent, &candidate.candidate_sha)?;
         let mut args = vec!["commit-tree", candidate.tree_sha.as_str(), "-p", parent];
         for merged in &merged {
             args.extend(["-p", merged.as_str()]);
