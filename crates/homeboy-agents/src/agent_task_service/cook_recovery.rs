@@ -36,6 +36,8 @@ pub enum CookRecoveryStep {
     Continue { rearm: bool },
     /// Re-run the recorded gates on the existing candidate, then publish.
     Regate,
+    /// Submit retained candidate-code gate evidence through Cook feedback.
+    Repair,
     /// Reserve and run a fresh successor attempt (`retry --run`).
     /// `replaces_checkpoint`: the exact checkpoint no longer matches its
     /// destination, so the successor replaces it while preserving the
@@ -107,6 +109,10 @@ impl CookRecoveryStep {
                 "requeue the Cook from its recorded admission inputs (same task and notification route, fresh run id)".to_string(),
                 command(&["recover", run_id]),
             ),
+            Self::Repair => (
+                "start a new provider attempt with the retained gate feedback".to_string(),
+                command(&["recover", run_id]),
+            ),
             Self::Retry {
                 replaces_checkpoint: true,
             } => (
@@ -135,6 +141,7 @@ impl CookRecoveryStep {
         Some(match self {
             Self::Continue { .. } => "resume",
             Self::Regate => "regate",
+            Self::Repair => "repair",
             Self::Retry { .. } => "retry",
             Self::Reconcile => "reconcile",
             Self::Publish => "publish",
@@ -223,6 +230,7 @@ pub(crate) struct CookRecoveryInputs<'a> {
     /// deterministic gates and holds no replacement proof yet.
     pub applied_gate_failure: bool,
     pub regate_ready: bool,
+    pub candidate_code_gate_failure: bool,
     /// Applied, verified candidate with no publication receipt. Gates are
     /// never replayed for it (#16441).
     pub verified_unpublished: bool,
@@ -355,6 +363,9 @@ format!(
                 inputs.retry_refusal.unwrap_or("retry is not admitted")
             ))
         };
+    }
+    if inputs.candidate_code_gate_failure && !status.as_ref().is_some_and(status_is_settled) {
+        return CookRecoveryStep::Repair;
     }
     // A publishable candidate whose agent declared the task incomplete stops
     // here whatever the gate status: rearming would replay provider work only
@@ -2073,6 +2084,10 @@ fn recover_cook_once(
     let result = (|| {
         Ok(match &report.step {
             CookRecoveryStep::Regate => performer.regate(run_id, &regate_inputs)?,
+            CookRecoveryStep::Repair => (
+                super::cook_feedback::submit_gate_feedback(&report.cook_id, run_id)?,
+                0,
+            ),
             CookRecoveryStep::Retry { .. } => {
                 // A fresh provider attempt never starts from a pre-patched
                 // destination (#16292).
@@ -2735,6 +2750,7 @@ fn validate_overrides(plan: &CookRecoveryPlan, preflight: bool) -> Result<()> {
     }
     match &plan.step {
         CookRecoveryStep::Regate => refuse("regate reserves no provider attempt to override"),
+        CookRecoveryStep::Repair => refuse("gate repair uses the recorded provider route"),
         CookRecoveryStep::Reconcile => refuse(
             "a promotion claim is still held; run `agent-task recover` without overrides to reconcile it first",
         ),

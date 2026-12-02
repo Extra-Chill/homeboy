@@ -5477,6 +5477,14 @@ pub(crate) fn cook_failure_context_with_probe_policy(
             let retry_refusal = retry_refusal.flatten();
             let mut delivered_candidate =
                 delivered_candidate_facts(record.as_ref(), delivery.as_ref());
+            // Feedback admission cannot revise an older attempt or a fenced Cook.
+            delivered_candidate.candidate_code_gate_failure &= recipe
+                .attempts
+                .last()
+                .is_some_and(|attempt| attempt.run_id == record_run_id)
+                && record.as_ref().is_some_and(|record| {
+                    agent_task_lifecycle::cook_cancellation_fence(lifecycle_store, record).is_none()
+                });
             // Recovery has fallen back to the previous candidate. Replaying
             // its continuation would revisit the refused successor, not run
             // fresh gates on the retained candidate.
@@ -6108,6 +6116,7 @@ struct DeliveredCandidateFacts {
     /// replacement proof.
     applied_gate_failure: bool,
     regate_ready: bool,
+    candidate_code_gate_failure: bool,
     /// An applied immutable candidate can be checked out even when regate
     /// refuses because the destination no longer matches the checkpoint.
     failed_candidate_checkout: bool,
@@ -6208,19 +6217,28 @@ fn delivered_candidate_facts(
         && !delivery.is_some_and(super::CookDelivery::published);
     // An agent-declared incomplete form does not hide regate: an unjudged
     // candidate is re-gated first, and the review-form path stays open (#17802).
+    use crate::agent_task_gate::{AgentTaskGateFailureClassification, AgentTaskGateStatus};
     let regate_ready = applied_gate_failure
         && (super::promotion_blocked_only_by_known_flakes(&promotion)
             || promotion.finalization_blocking_gates().all(|gate| {
                 matches!(
                     gate.status,
-                    crate::agent_task_gate::AgentTaskGateStatus::Deferred
-                        | crate::agent_task_gate::AgentTaskGateStatus::Unavailable
-                        | crate::agent_task_gate::AgentTaskGateStatus::Skipped
-                )
+                    AgentTaskGateStatus::Deferred
+                        | AgentTaskGateStatus::Unavailable
+                        | AgentTaskGateStatus::Skipped
+                ) || gate.failure_evidence.as_ref().is_some_and(|evidence| {
+                    evidence.classification == AgentTaskGateFailureClassification::Environment
+                })
             }));
     DeliveredCandidateFacts {
         applied_gate_failure,
         regate_ready,
+        candidate_code_gate_failure: applied_gate_failure
+            && record.state().is_terminal()
+            && crate::agent_task_feedback::candidate_sha(record).is_some()
+            && super::cook_feedback::repairable_gates(&promotion)
+                .next()
+                .is_some(),
         failed_candidate_checkout: applied_gate_failure && promotion.candidate.is_some(),
         verified_unpublished,
     }
@@ -6416,6 +6434,7 @@ fn cook_recovery_actions_with_prefix(
             adoptable_candidate_ref,
             applied_gate_failure: delivered_candidate.applied_gate_failure,
             regate_ready: delivered_candidate.regate_ready,
+            candidate_code_gate_failure: delivered_candidate.candidate_code_gate_failure,
             verified_unpublished: delivered_candidate.verified_unpublished,
             post_agent_failure,
             no_progress,

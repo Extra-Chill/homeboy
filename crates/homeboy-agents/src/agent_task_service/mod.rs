@@ -111,7 +111,7 @@ pub mod process_activity;
 mod promotion_service;
 mod reconcile;
 mod status_support;
-pub use gate_failure::{gate_failure_next_action, gate_failure_projection, gate_failure_summaries};
+pub use gate_failure::{gate_failure_projection, gate_failure_summaries};
 /// Shared daemon lifecycle for newly submitted orchestration work.
 mod work_job;
 

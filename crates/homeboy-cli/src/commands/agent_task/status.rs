@@ -1390,8 +1390,8 @@ mod gate_failure_projection_tests {
         let failure = agent_task_service::gate_failure_projection(&report, None);
         let mut status_value = json!({"run": "run"});
         let mut diagnose_value = json!({"summary": "deterministic gates rejected the candidate"});
-        project_gate_failure(&mut status_value, failure.clone(), "run");
-        project_gate_failure(&mut diagnose_value, failure, "run");
+        project_gate_failure(&mut status_value, failure.clone());
+        project_gate_failure(&mut diagnose_value, failure);
         let status_value = compact_control_plane_status(status_value);
         assert_eq!(status_value["failure"], diagnose_value["failure"]);
         let failure = &status_value["failure"];
@@ -1452,7 +1452,7 @@ mod gate_failure_projection_tests {
             let report = json!({"deterministic_gates": [gate]});
             let failure = agent_task_service::gate_failure_projection(&report, fence);
             let mut value = json!({"summary": "deterministic gates rejected the candidate"});
-            project_gate_failure(&mut value, failure, "run");
+            project_gate_failure(&mut value, failure);
             let failure = &value["failure"];
             assert_eq!(failure["reason"], reason);
             assert_eq!(failure["termination"], termination);
@@ -1468,26 +1468,11 @@ mod gate_failure_projection_tests {
 
     #[test]
     fn status_and_diagnose_failure_table() {
-        for (status, private, termination, expected_action) in [
-            (
-                "failed",
-                false,
-                "completed",
-                "homeboy agent-task recover run",
-            ),
-            (
-                "failed",
-                true,
-                "completed",
-                "homeboy agent-task recover run",
-            ),
-            (
-                "failed",
-                false,
-                "no_progress",
-                "homeboy agent-task recover run --regate",
-            ),
-            ("succeeded", false, "completed", ""),
+        for (status, private, termination) in [
+            ("failed", false, "completed"),
+            ("failed", true, "completed"),
+            ("failed", false, "no_progress"),
+            ("succeeded", false, "completed"),
         ] {
             let stdout = (1..=50)
                 .map(|n| format!("line {n}"))
@@ -1504,8 +1489,8 @@ mod gate_failure_projection_tests {
             let mut status_value = json!({"run": "run"});
             let mut diagnose_value =
                 json!({"summary": "deterministic gates rejected the candidate"});
-            project_gate_failure(&mut status_value, failure.clone(), "run");
-            project_gate_failure(&mut diagnose_value, failure, "run");
+            project_gate_failure(&mut status_value, failure.clone());
+            project_gate_failure(&mut diagnose_value, failure);
             let status_value = compact_control_plane_status(status_value);
             assert_eq!(status_value["failure"], diagnose_value["failure"]);
             if status == "succeeded" {
@@ -1525,14 +1510,6 @@ mod gate_failure_projection_tests {
                 let tail = failure["output_tail"].as_str().unwrap();
                 assert_eq!(tail.lines().count(), 40);
                 assert!(tail.starts_with("line 11\n"));
-            }
-            for value in [&status_value, &diagnose_value] {
-                assert_eq!(value["next_action"]["command"], expected_action);
-                if termination == "no_progress" {
-                    let suggestion = value["next_action"]["description"].as_str().unwrap();
-                    assert!(suggestion.contains("--gate-timeout-seconds"));
-                    assert!(suggestion.contains("--gate-no-progress-timeout-seconds"));
-                }
             }
             let summary = diagnose_value["summary"].as_str().unwrap();
             assert!(summary.contains("verify#1"));

@@ -1031,6 +1031,13 @@ fn gate_failure(
     }
 }
 
+pub(crate) fn visible_gate_failure(
+    gate: &AgentTaskGateReport,
+    run_id: &str,
+) -> AgentTaskCookLoopGateFailure {
+    agent_visible_gate_failure(&gate_failure(gate, Some(run_id)))
+}
+
 fn agent_visible_gate_failures(
     failed_gates: &[AgentTaskCookLoopGateFailure],
 ) -> Vec<AgentTaskCookLoopGateFailure> {

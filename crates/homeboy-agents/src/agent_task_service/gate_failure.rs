@@ -408,24 +408,6 @@ fn transport_next_action(value: &Value) -> Option<&str> {
         })
 }
 
-/// A classification alone determines the next gate recovery action. The run
-/// identity only supplies the command's target, never the choice of action.
-pub fn gate_failure_next_action(reason: &str, run: &str) -> (String, String) {
-    let regate = matches!(
-        reason,
-        "timed_out" | "no_progress" | "gate_environment_unavailable" | "baseline_red"
-    );
-    if regate {
-        (format!("homeboy agent-task recover {run} --regate"),
-         "Re-run retained gates; add --gate-timeout-seconds / --gate-no-progress-timeout-seconds (0 disables it) to this regate to change the supervision budget.".into())
-    } else {
-        (
-            format!("homeboy agent-task recover {run}"),
-            "Start a new provider attempt with the retained gate feedback.".into(),
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -474,7 +456,7 @@ mod tests {
     }
 
     /// A gate whose setup failed before a verdict projects as infrastructure
-    /// with a re-gate next step and keeps the setup error in its output.
+    /// and keeps the setup error in its output.
     #[test]
     fn environment_gate_failure_projects_as_unavailable_infrastructure() {
         let setup_error = "review test cannot wait for a Lab runner";
@@ -492,9 +474,6 @@ mod tests {
             .as_str()
             .unwrap()
             .contains(setup_error));
-        let (command, _) = gate_failure_next_action("gate_environment_unavailable", "run");
-        assert_eq!(command, "homeboy agent-task recover run --regate");
-
         let mut candidate = report.clone();
         candidate["deterministic_gates"][0]["failure_evidence"]["classification"] =
             json!("candidate_code");
