@@ -486,22 +486,27 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
     );
     let dates = backend.candidate_dates(&options.path, &candidate.candidate_sha)?;
     checkpoint()?;
-    let published_sha = backend.publish_tree(
-        &options.path,
-        &candidate,
-        &base.sha,
-        &options.commit_message,
-        &dates,
-    )?;
+    let mut timing = homeboy_engine_primitives::phase_timing::PhaseTimer::current();
+    let published_sha = timing.time("publish.finalization.commit", || {
+        backend.publish_tree(
+            &options.path,
+            &candidate,
+            &base.sha,
+            &options.commit_message,
+            &dates,
+        )
+    })?;
     let commit_sha = published_sha.as_str();
     git_identity.commit_sha = Some(published_sha.clone());
-    let tracking = backend.push_branch(&options.path, commit_sha, &head)?;
+    let tracking = timing.time("publish.finalization.push", || {
+        backend.push_branch(&options.path, commit_sha, &head)
+    })?;
     ensure_published_on_remote(&head, commit_sha, Some(&tracking.verified_remote_sha))?;
     let git_tracking = Some(tracking);
     let mut newly_created = existing.is_none();
     let mut draft = existing.as_ref().map_or(options.draft_pr, |pr| pr.is_draft);
-    let (action, pr) = match existing {
-        Some(existing) => update_existing_pr(backend, &options, &existing, &body)?,
+    let (action, pr) = timing.time("publish.finalization.pr", || match existing {
+        Some(existing) => update_existing_pr(backend, &options, &existing, &body),
         None => match backend.create_pr(
             options.component_id.as_deref(),
             &options.path,
@@ -511,7 +516,7 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
             &body,
             options.draft_pr,
         ) {
-            Ok(created) => ("created", created),
+            Ok(created) => Ok(("created", created)),
             // A concurrent publication of this same Cook can open the PR
             // between our lookup and our create: GitHub's PR list is briefly
             // eventually consistent, so the lookup misses a seconds-old PR
@@ -537,26 +542,28 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
                     &options.review_profile,
                     std::path::Path::new(&options.path),
                 );
-                update_existing_pr(backend, &options, &adopted, &body)?
+                update_existing_pr(backend, &options, &adopted, &body)
             }
-            Err(error) => return Err(error),
+            Err(error) => Err(error),
         },
-    };
+    })?;
     let published_draft = if newly_created {
         options.draft_pr
     } else {
         draft
     };
 
-    let binding = read_publication_head(&options.run_id, &head, commit_sha, || {
-        backend.verify_publication_binding(
-            &options.path,
-            &options.base,
-            &head,
-            commit_sha,
-            &changed_files,
-            &pr,
-        )
+    let binding = timing.time("publish.finalization.verify_pr", || {
+        read_publication_head(&options.run_id, &head, commit_sha, || {
+            backend.verify_publication_binding(
+                &options.path,
+                &options.base,
+                &head,
+                commit_sha,
+                &changed_files,
+                &pr,
+            )
+        })
     })?;
     let mut report = report(
         &options,

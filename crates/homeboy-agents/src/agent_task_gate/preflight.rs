@@ -58,13 +58,16 @@ pub(crate) fn preflight_verify_gate_options(cwd: &Path, gates: &VerifyGateOption
             })
         })
         .collect();
+    let required = gates.required_toolchains();
+    let targets = gates.gate_target_probes();
+    let has_environment_inputs = !gates.gate_package_artifacts.is_empty()
+        || !gates.gate_environment.extension_inputs.is_empty()
+        || !gates.gate_environment.data_inputs.is_empty()
+        || gates.gate_environment.requirements != AgentTaskGateRequirements::default();
     if inferred.is_empty()
-        && gates.required_toolchains().is_empty()
-        && gates.gate_target_probes().is_empty()
-        && gates.gate_package_artifacts.is_empty()
-        && gates.gate_environment.extension_inputs.is_empty()
-        && gates.gate_environment.data_inputs.is_empty()
-        && gates.gate_environment.requirements == AgentTaskGateRequirements::default()
+        && required.is_empty()
+        && targets.is_empty()
+        && !has_environment_inputs
         && gates.self_review.is_none()
     {
         return Ok(());
@@ -85,6 +88,28 @@ pub(crate) fn preflight_verify_gate_options(cwd: &Path, gates: &VerifyGateOption
         environment.lab_runner = runner;
         environment.hydrate_rust_cache &= gates.hydrate_dependencies;
         environment.hydrate_dependencies &= gates.hydrate_dependencies;
+        if environment.lab_runner.is_some() {
+            // All probes use the same runner and candidate. Stage them once,
+            // preserving the probe order and the typed target refusal.
+            let tools: Vec<_> = inferred
+                .iter()
+                .chain(&required)
+                .chain(targets.iter().map(|(_, probe)| probe))
+                .cloned()
+                .collect();
+            if !tools.is_empty() || has_environment_inputs {
+                preflight_gate_toolchains(
+                    cwd,
+                    &environment,
+                    &tools,
+                    &gates.gate_package_artifacts,
+                    None,
+                    gates.gate_timeout(),
+                )
+                .map_err(|error| lab_preflight_error(cwd, &required, &targets, error))?;
+            }
+            continue;
+        }
         if !inferred.is_empty() {
             preflight_gate_toolchains(
                 cwd,
@@ -98,21 +123,21 @@ pub(crate) fn preflight_verify_gate_options(cwd: &Path, gates: &VerifyGateOption
         preflight_gate_toolchains(
             cwd,
             &environment,
-            &gates.required_toolchains(),
+            &required,
             &gates.gate_package_artifacts,
             None,
             gates.gate_timeout(),
         )?;
-        for (gate, probe) in gates.gate_target_probes() {
+        for (gate, probe) in &targets {
             preflight_gate_toolchains(
                 cwd,
                 &environment,
-                std::slice::from_ref(&probe),
+                std::slice::from_ref(probe),
                 &[],
                 None,
                 gates.gate_timeout(),
             )
-            .map_err(|error| gate_target_preflight_error(cwd, &gate, &probe, error))?;
+            .map_err(|error| gate_target_preflight_error(cwd, gate, probe, error))?;
         }
     }
     // The reviewer runs at the gates' own placement, not per declared runner.
@@ -120,6 +145,27 @@ pub(crate) fn preflight_verify_gate_options(cwd: &Path, gates: &VerifyGateOption
         policy.preflight(cwd, gates)?;
     }
     Ok(())
+}
+
+fn lab_preflight_error(
+    cwd: &Path,
+    required: &[AgentTaskGateToolchainRequirement],
+    targets: &[(String, AgentTaskGateToolchainRequirement)],
+    error: Error,
+) -> Error {
+    let failure = &error.details["diagnostic"]["details"]["toolchain_preflight"];
+    let matches = |probe: &AgentTaskGateToolchainRequirement| {
+        failure["command"] == probe.command && failure["arguments"] == json!(probe.probe_arguments)
+    };
+    if !required
+        .iter()
+        .any(|probe| !probe.resolve_only && matches(probe))
+    {
+        if let Some((gate, probe)) = targets.iter().find(|(_, probe)| matches(probe)) {
+            return gate_target_preflight_error(cwd, gate, probe, error);
+        }
+    }
+    error
 }
 
 /// A declared gate whose target does not resolve in the gate environment is a
