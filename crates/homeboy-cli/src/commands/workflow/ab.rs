@@ -305,7 +305,7 @@ fn resolve_repo(target: &str) -> Result<PathBuf> {
 }
 
 fn rev_parse(repo: &Path, reference: &str) -> Result<String> {
-    git(
+    homeboy_core::git::run_git_trimmed(
         repo,
         &["rev-parse", "--verify", &format!("{reference}^{{commit}}")],
     )
@@ -339,7 +339,7 @@ fn runner_from_readiness(
 /// Fetch origin-reachable commits on the runner; upload a Git snapshot for
 /// unpublished commits. Return the workspace path and materialization route.
 fn sync_commit(runner: &str, repo: &Path, sha: &str) -> Result<(String, &'static str)> {
-    let on_origin = !git(
+    let on_origin = !homeboy_core::git::run_git_trimmed(
         repo,
         &[
             "for-each-ref",
@@ -355,7 +355,7 @@ fn sync_commit(runner: &str, repo: &Path, sha: &str) -> Result<(String, &'static
         .map_err(|error| Error::internal_io(error.to_string(), None))?;
     let checkout = staging.path().join(&sha[..12.min(sha.len())]);
     let checkout_arg = checkout.display().to_string();
-    git(
+    homeboy_core::git::run_git_trimmed(
         repo,
         &["worktree", "add", "--detach", "--quiet", &checkout_arg, sha],
     )?;
@@ -382,7 +382,8 @@ fn sync_commit(runner: &str, repo: &Path, sha: &str) -> Result<(String, &'static
         },
         &homeboy::runner::runners::WorkspaceControl::default(),
     );
-    let _ = git(repo, &["worktree", "remove", "--force", &checkout_arg]);
+    let _ =
+        homeboy_core::git::run_git_trimmed(repo, &["worktree", "remove", "--force", &checkout_arg]);
     Ok((
         synced?.0.remote_path,
         if on_origin {
@@ -391,28 +392,6 @@ fn sync_commit(runner: &str, repo: &Path, sha: &str) -> Result<(String, &'static
             "snapshot"
         },
     ))
-}
-
-fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .map_err(|error| Error::internal_io(error.to_string(), Some("run git".into())))?;
-    if !output.status.success() {
-        return Err(Error::validation_invalid_argument(
-            "ref",
-            format!(
-                "git {} failed: {}",
-                args.join(" "),
-                String::from_utf8_lossy(&output.stderr).trim()
-            ),
-            None,
-            None,
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 #[cfg(test)]
@@ -425,8 +404,8 @@ mod tests {
     fn workflow_ab_auto_refuses_unready_lab_before_admission() {
         homeboy::core::test_support::with_isolated_home(|_| {
             let dir = tempfile::tempdir().unwrap();
-            git(dir.path(), &["init", "-q"]).unwrap();
-            git(
+            homeboy_test_support::git::output(dir.path(), &["init", "-q"]);
+            homeboy_test_support::git::output(
                 dir.path(),
                 &[
                     "-c",
@@ -438,8 +417,7 @@ mod tests {
                     "-qm",
                     "base",
                 ],
-            )
-            .unwrap();
+            );
             for placement in [Placement::Auto, Placement::Lab] {
                 let error = run(AbArgs {
                     target: dir.path().display().to_string(),
@@ -478,8 +456,8 @@ mod tests {
             let origin = dir.path().join("origin");
             let repo = dir.path().join("repo");
             std::fs::create_dir(&origin).unwrap();
-            git(&origin, &["init", "-q"]).unwrap();
-            git(
+            homeboy_test_support::git::output(&origin, &["init", "-q"]);
+            homeboy_test_support::git::output(
                 &origin,
                 &[
                     "-c",
@@ -491,11 +469,10 @@ mod tests {
                     "-qm",
                     "base",
                 ],
-            )
-            .unwrap();
-            git(dir.path(), &["clone", "origin", "repo"]).unwrap();
+            );
+            homeboy_test_support::git::output(dir.path(), &["clone", "origin", "repo"]);
             let base = rev_parse(&repo, "HEAD").unwrap();
-            git(
+            homeboy_test_support::git::output(
                 &repo,
                 &[
                     "-c",
@@ -507,8 +484,7 @@ mod tests {
                     "-qm",
                     "unpushed",
                 ],
-            )
-            .unwrap();
+            );
             let candidate = rev_parse(&repo, "HEAD").unwrap();
             homeboy::runner::create(&json!({"id":"ab-fetch", "kind":"local", "workspace_root":dir.path().join("runner")}).to_string(), false).unwrap();
             for (sha, expected) in [(&base, "origin_fetch"), (&candidate, "snapshot")] {
@@ -535,11 +511,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path();
         let git_in = |args: &[&str]| {
-            let output = std::process::Command::new("git")
-                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
-                .args(args)
-                .current_dir(repo)
-                .output()
+            let output = homeboy_test_support::git::GitFixture::new(repo.as_ref())
+                .try_execute(&[&["-c", "user.name=t", "-c", "user.email=t@t"][..], args].concat())
                 .unwrap();
             assert!(output.status.success(), "git {args:?}");
             String::from_utf8_lossy(&output.stdout).trim().to_string()

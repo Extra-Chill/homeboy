@@ -2144,43 +2144,18 @@ mod path_settings_tests {
 
 mod lab_args_rewrite_tests {
     use super::*;
-    use std::process::Command;
-
-    fn git(dir: &std::path::Path, args: &[&str]) -> bool {
-        Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false)
-    }
 
     fn commit_all(dir: &std::path::Path, message: &str) -> bool {
-        git(dir, &["add", "."])
-            && git(
-                dir,
-                &[
-                    "-c",
-                    "user.name=Test",
-                    "-c",
-                    "user.email=test@example.com",
-                    "commit",
-                    "-m",
-                    message,
-                ],
-            )
-    }
-
-    fn git_output(dir: &std::path::Path, args: &[&str]) -> Option<String> {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .output()
-            .ok()?;
-        output
-            .status
-            .success()
-            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        homeboy_test_support::git::GitFixture::new(dir).succeeds(&["add", "."])
+            && homeboy_test_support::git::GitFixture::new(dir).succeeds(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                message,
+            ])
     }
 
     #[test]
@@ -2266,10 +2241,14 @@ mod lab_args_rewrite_tests {
         let source = tempfile::tempdir().expect("source dir");
         std::fs::write(source.path().join("nodejs.json"), r#"{"name":"Node.js"}"#)
             .expect("manifest");
-        if !git(source.path(), &["init", "--quiet"]) || !commit_all(source.path(), "init") {
+        if !homeboy_test_support::git::GitFixture::new(source.path()).succeeds(&["init", "--quiet"])
+            || !commit_all(source.path(), "init")
+        {
             return;
         }
-        let revision = git_output(source.path(), &["rev-parse", "HEAD"]).expect("source revision");
+        let revision = homeboy_test_support::git::GitFixture::new(source.path())
+            .optional_output(&["rev-parse", "HEAD"])
+            .expect("source revision");
         let local_source = source.path().display().to_string();
         let remote_source = "/runner/workspaces/nodejs";
         let mappings = vec![LabPathRemap {

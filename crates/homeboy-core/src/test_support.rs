@@ -1736,15 +1736,24 @@ pub fn run_git_fixture_command(repo: &Path, args: &[&str]) {
 }
 
 fn run_git_template_command(repo: &Path, args: &[&str]) {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(repo)
-        .env("GIT_AUTHOR_NAME", "homeboy-test")
-        .env("GIT_AUTHOR_EMAIL", "homeboy-test@example.invalid")
-        .env("GIT_COMMITTER_NAME", "homeboy-test")
-        .env("GIT_COMMITTER_EMAIL", "homeboy-test@example.invalid")
-        .output()
-        .expect("git template command");
+    let output = crate::git::run_git_output_with_env(
+        repo.as_ref(),
+        args,
+        "git",
+        &[
+            ("GIT_AUTHOR_NAME".to_string(), "homeboy-test".to_string()),
+            (
+                "GIT_AUTHOR_EMAIL".to_string(),
+                "homeboy-test@example.invalid".to_string(),
+            ),
+            ("GIT_COMMITTER_NAME".to_string(), "homeboy-test".to_string()),
+            (
+                "GIT_COMMITTER_EMAIL".to_string(),
+                "homeboy-test@example.invalid".to_string(),
+            ),
+        ],
+    )
+    .expect("git template command");
     assert!(
         output.status.success(),
         "git template command {:?} failed: stdout={} stderr={}",

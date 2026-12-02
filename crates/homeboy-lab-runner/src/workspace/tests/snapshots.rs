@@ -247,8 +247,7 @@ fn workspace_snapshots_filter_by_repo_ref_commit_and_run_and_render_metadata() {
             "one\n",
         );
         let second = git_source("homeboy@two", "feature/two", "two\n");
-        let first_commit = crate::workspace::util::git_output(first.path(), &["rev-parse", "HEAD"])
-            .expect("first commit");
+        let first_commit = homeboy_test_support::git::output(first.path(), &["rev-parse", "HEAD"]);
 
         let (synced, _) = sync_workspace(
             "lab-local-filter",

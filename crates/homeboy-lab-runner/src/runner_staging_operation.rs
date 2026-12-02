@@ -6,6 +6,10 @@
 //! staging artifacts, and the replayable receipt.
 
 use base64::Engine;
+#[cfg(unix)]
+use homeboy_core::engine::canonical_json::canonical_json_bytes;
+use homeboy_core::{Error, Result};
+use homeboy_engine_primitives::content_hash;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -13,12 +17,6 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(unix)]
 use std::fs;
 use std::path::{Component, Path};
-#[cfg(unix)]
-use std::process::Command;
-
-use homeboy_core::engine::canonical_json::canonical_json_bytes;
-use homeboy_core::{Error, Result};
-use homeboy_engine_primitives::content_hash;
 
 use crate::direct_lab_handoff::{DirectLabHandoffEnvelope, DirectLabHandoffReceipt};
 
@@ -716,8 +714,11 @@ impl SourceArtifactTransfer {
                 use std::os::unix::process::CommandExt;
 
                 let root_fd = root.as_raw_fd();
-                let mut command = Command::new("git");
-                command.args(["ls-files", "--stage", "-z", "--", "."]);
+                let mut command = homeboy_core::git::git_command(
+                    Path::new("."),
+                    &["ls-files", "--stage", "-z", "--", "."],
+                    &[],
+                );
                 // `fchdir` binds Git's index inspection to the retained root
                 // descriptor, avoiding a second lookup of the mutable root path.
                 unsafe {
@@ -785,17 +786,20 @@ impl SourceArtifactTransfer {
                 use std::os::unix::process::CommandExt;
 
                 let root_fd = root.as_raw_fd();
-                let mut command = Command::new("git");
-                command.args([
-                    "ls-files",
-                    "--others",
-                    "--ignored",
-                    "--exclude-standard",
-                    "--directory",
-                    "-z",
-                    "--",
-                    ".",
-                ]);
+                let mut command = homeboy_core::git::git_command(
+                    Path::new("."),
+                    &[
+                        "ls-files",
+                        "--others",
+                        "--ignored",
+                        "--exclude-standard",
+                        "--directory",
+                        "-z",
+                        "--",
+                        ".",
+                    ],
+                    &[],
+                );
                 unsafe {
                     command.pre_exec(move || {
                         if libc::fchdir(root_fd) == 0 {
@@ -1987,12 +1991,12 @@ pub(crate) mod tests_support {
             ["init"].as_slice(),
             ["add", "nested", "file-link", "missing-link"].as_slice(),
         ] {
-            assert!(Command::new("git")
-                .args(args)
-                .current_dir(source.path())
-                .status()
-                .expect("git")
-                .success());
+            assert!(
+                homeboy_core::git::run_git_output(source.path(), args, "git")
+                    .map(|output| output.status)
+                    .expect("git")
+                    .success()
+            );
         }
 
         let check = scan_source_package(source.path()).verdict;
@@ -2042,12 +2046,12 @@ pub(crate) mod tests_support {
             std::fs::write(source.path().join("file"), b"safe").expect("file");
             symlink(target, source.path().join("unsafe")).expect("link");
             for args in [["init"].as_slice(), ["add", "."].as_slice()] {
-                assert!(Command::new("git")
-                    .args(args)
-                    .current_dir(source.path())
-                    .status()
-                    .expect("git")
-                    .success());
+                assert!(
+                    homeboy_core::git::run_git_output(source.path(), args, "git")
+                        .map(|output| output.status)
+                        .expect("git")
+                        .success()
+                );
             }
             let error = SourceArtifactTransfer::from_directory("source-1", source.path())
                 .expect_err("unsafe link");
@@ -2161,12 +2165,12 @@ pub(crate) mod tests_support {
             ["init"].as_slice(),
             ["add", "file", "link\\literal"].as_slice(),
         ] {
-            assert!(Command::new("git")
-                .args(args)
-                .current_dir(source.path())
-                .status()
-                .expect("git")
-                .success());
+            assert!(
+                homeboy_core::git::run_git_output(source.path(), args, "git")
+                    .map(|output| output.status)
+                    .expect("git")
+                    .success()
+            );
         }
 
         let error = SourceArtifactTransfer::from_directory("source-1", source.path())
@@ -2267,12 +2271,12 @@ pub(crate) mod tests_support {
     fn gitignored_paths_are_not_packaged() {
         let source = tempfile::tempdir().expect("source");
         let git = |args: &[&str]| {
-            assert!(Command::new("git")
-                .args(args)
-                .current_dir(source.path())
-                .status()
-                .expect("git")
-                .success())
+            assert!(
+                homeboy_core::git::run_git_output(source.path(), args, "git")
+                    .map(|output| output.status)
+                    .expect("git")
+                    .success()
+            )
         };
         git(&["init", "-q"]);
         std::fs::write(

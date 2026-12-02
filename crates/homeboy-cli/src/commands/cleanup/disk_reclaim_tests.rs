@@ -2,7 +2,7 @@
 //! scratch discovered from disk, not only what the registry recorded (#19627).
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+
 use std::time::{Duration, SystemTime};
 
 use homeboy::core::test_support::{with_isolated_home, write_component_registration};
@@ -11,26 +11,12 @@ use serde_json::Value;
 use super::*;
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let output = Command::new("git")
-        .args([
-            "-c",
-            "user.name=Homeboy Test",
-            "-c",
-            "user.email=homeboy@example.test",
-            "-c",
-            "commit.gpgsign=false",
-        ])
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .expect("run git");
-    assert!(
-        output.status.success(),
-        "git {args:?} in {}: {}",
-        dir.display(),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout).to_string()
+    homeboy_test_support::git::GitFixture::with_identity(
+        dir,
+        "Homeboy Test",
+        "homeboy@example.test",
+    )
+    .output(args)
 }
 
 /// Age the files that record a worktree's `HEAD` movement, so the idle floor
@@ -38,7 +24,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 fn backdate_worktree_activity(worktree: &Path) {
     let old = SystemTime::now() - Duration::from_secs(30 * 86_400);
     let git_dir = PathBuf::from(
-        git(
+        homeboy_test_support::git::output(
             worktree,
             &["rev-parse", "--path-format=absolute", "--git-dir"],
         )
@@ -232,24 +218,24 @@ fn bare_cleanup_apply_reclaims_clean_pushed_unrecorded_worktrees_and_their_targe
         let repo = base.join("repo");
         std::fs::create_dir_all(&remote).unwrap();
         std::fs::create_dir_all(&repo).unwrap();
-        git(&remote, &["init", "--bare", "-b", "main"]);
-        git(&repo, &["init", "-b", "main"]);
+        homeboy_test_support::git::output(&remote, &["init", "--bare", "-b", "main"]);
+        homeboy_test_support::git::output(&repo, &["init", "-b", "main"]);
         std::fs::write(repo.join(".gitignore"), "target/\n").unwrap();
-        git(&repo, &["add", ".gitignore"]);
-        git(&repo, &["commit", "-m", "initial"]);
-        git(
+        homeboy_test_support::git::output(&repo, &["add", ".gitignore"]);
+        homeboy_test_support::git::output(&repo, &["commit", "-m", "initial"]);
+        homeboy_test_support::git::output(
             &repo,
             &["remote", "add", "origin", remote.to_str().unwrap()],
         );
-        git(&repo, &["push", "-u", "origin", "main"]);
+        homeboy_test_support::git::output(&repo, &["push", "-u", "origin", "main"]);
 
         // Clean, pushed, and unknown to the task-worktree registry.
         let clean = base.join("wt-clean");
-        git(
+        homeboy_test_support::git::output(
             &repo,
             &["worktree", "add", "-b", "clean", clean.to_str().unwrap()],
         );
-        git(&clean, &["push", "-u", "origin", "clean"]);
+        homeboy_test_support::git::output(&clean, &["push", "-u", "origin", "clean"]);
         let target = clean.join("target");
         std::fs::create_dir_all(target.join("debug")).unwrap();
         std::fs::write(
@@ -261,7 +247,7 @@ fn bare_cleanup_apply_reclaims_clean_pushed_unrecorded_worktrees_and_their_targe
 
         // A commit no remote ref reaches.
         let unpushed = base.join("wt-unpushed");
-        git(
+        homeboy_test_support::git::output(
             &repo,
             &[
                 "worktree",
@@ -272,12 +258,12 @@ fn bare_cleanup_apply_reclaims_clean_pushed_unrecorded_worktrees_and_their_targe
             ],
         );
         std::fs::write(unpushed.join("work.txt"), "local only\n").unwrap();
-        git(&unpushed, &["add", "work.txt"]);
-        git(&unpushed, &["commit", "-m", "local work"]);
+        homeboy_test_support::git::output(&unpushed, &["add", "work.txt"]);
+        homeboy_test_support::git::output(&unpushed, &["commit", "-m", "local work"]);
 
         // Untracked, non-ignored work.
         let dirty = base.join("wt-dirty");
-        git(
+        homeboy_test_support::git::output(
             &repo,
             &["worktree", "add", "-b", "dirty", dirty.to_str().unwrap()],
         );
@@ -285,15 +271,15 @@ fn bare_cleanup_apply_reclaims_clean_pushed_unrecorded_worktrees_and_their_targe
 
         // Clean and pushed, but touched inside the idle floor.
         let fresh = base.join("wt-fresh");
-        git(
+        homeboy_test_support::git::output(
             &repo,
             &["worktree", "add", "-b", "fresh", fresh.to_str().unwrap()],
         );
-        git(&fresh, &["push", "-u", "origin", "fresh"]);
+        homeboy_test_support::git::output(&fresh, &["push", "-u", "origin", "fresh"]);
 
         // A worktree directory deleted outside Git leaves a stale entry.
         let vanished = base.join("wt-vanished");
-        git(
+        homeboy_test_support::git::output(
             &repo,
             &[
                 "worktree",
@@ -312,7 +298,7 @@ fn bare_cleanup_apply_reclaims_clean_pushed_unrecorded_worktrees_and_their_targe
 
         // Clean, pushed, and recorded in the task-worktree registry.
         let recorded = base.join("repo@recorded");
-        git(
+        homeboy_test_support::git::output(
             &repo,
             &[
                 "worktree",
@@ -322,11 +308,11 @@ fn bare_cleanup_apply_reclaims_clean_pushed_unrecorded_worktrees_and_their_targe
                 recorded.to_str().unwrap(),
             ],
         );
-        git(&recorded, &["push", "-u", "origin", "recorded"]);
+        homeboy_test_support::git::output(&recorded, &["push", "-u", "origin", "recorded"]);
         std::fs::write(recorded.join("payload.bin"), vec![3u8; 16 * 1024]).unwrap();
-        git(&recorded, &["add", "payload.bin"]);
-        git(&recorded, &["commit", "-m", "payload"]);
-        git(&recorded, &["push"]);
+        homeboy_test_support::git::output(&recorded, &["add", "payload.bin"]);
+        homeboy_test_support::git::output(&recorded, &["commit", "-m", "payload"]);
+        homeboy_test_support::git::output(&recorded, &["push"]);
         homeboy::core::worktree::import(homeboy::core::worktree::WorktreeImportOptions {
             component_id: "repo".to_string(),
             handle: "repo@recorded".to_string(),
@@ -402,7 +388,8 @@ fn bare_cleanup_apply_reclaims_clean_pushed_unrecorded_worktrees_and_their_targe
             fresh.exists(),
             "the idle floor keeps recently used worktrees"
         );
-        let listing = git(&repo, &["worktree", "list", "--porcelain"]);
+        let listing =
+            homeboy_test_support::git::output(&repo, &["worktree", "list", "--porcelain"]);
         assert!(!listing.contains("wt-clean"), "{listing}");
         assert!(!listing.contains("wt-vanished"), "apply prunes: {listing}");
         assert!(listing.contains("wt-unpushed") && listing.contains("wt-dirty"));
@@ -480,7 +467,7 @@ fn bare_cleanup_reclaims_idle_caller_created_cargo_targets_under_temp_roots() {
         // Old, but inside a Git worktree: `repo-artifacts` owns it.
         let repo = tmp.join("checkout");
         std::fs::create_dir_all(&repo).unwrap();
-        git(&repo, &["init", "-b", "main"]);
+        homeboy_test_support::git::output(&repo, &["init", "-b", "main"]);
         let in_worktree = repo.join("target");
         caller_cargo_target(&in_worktree);
         backdate_cargo_target(&in_worktree);

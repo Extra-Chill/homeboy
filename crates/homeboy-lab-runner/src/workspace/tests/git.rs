@@ -10,7 +10,6 @@ use crate::workspace::git::{
 };
 use crate::workspace::sync::{sync_workspace, workspace_metadata_file};
 use crate::workspace::types::{RunnerWorkspaceSyncMode, RunnerWorkspaceSyncOptions};
-use crate::workspace::util::git_output;
 
 #[test]
 fn changed_since_private_origin_without_controller_closure_falls_back_to_snapshot() {
@@ -30,21 +29,20 @@ fn changed_since_private_origin_without_controller_closure_falls_back_to_snapsho
         fs::write(author.path().join("base-only.txt"), "base\n").expect("write base file");
         git(author.path(), &["add", "."]);
         git(author.path(), &["commit", "-m", "base"]);
-        let base = git_output(author.path(), &["rev-parse", "HEAD"]).expect("base revision");
-        let base_blob = git_output(author.path(), &["rev-parse", "HEAD:base-only.txt"])
-            .expect("base blob revision");
+        let base = homeboy_test_support::git::output(author.path(), &["rev-parse", "HEAD"]);
+        let base_blob =
+            homeboy_test_support::git::output(author.path(), &["rev-parse", "HEAD:base-only.txt"]);
         fs::remove_file(author.path().join("base-only.txt")).expect("remove base file");
         fs::write(author.path().join("file.txt"), "head\n").expect("write head file");
         git(author.path(), &["add", "."]);
         git(author.path(), &["commit", "-m", "head"]);
-        let head = git_output(author.path(), &["rev-parse", "HEAD"]).expect("head revision");
+        let head = homeboy_test_support::git::output(author.path(), &["rev-parse", "HEAD"]);
         git(author.path(), &["checkout", "-b", "unrelated", &base]);
         fs::write(author.path().join("unrelated.txt"), "unrelated\n")
             .expect("write unrelated file");
         git(author.path(), &["add", "."]);
         git(author.path(), &["commit", "-m", "unrelated"]);
-        let unrelated =
-            git_output(author.path(), &["rev-parse", "HEAD"]).expect("unrelated revision");
+        let unrelated = homeboy_test_support::git::output(author.path(), &["rev-parse", "HEAD"]);
         git(author.path(), &["checkout", &head]);
         git(
             author.path(),
@@ -66,11 +64,10 @@ fn changed_since_private_origin_without_controller_closure_falls_back_to_snapsho
             ],
         );
         assert!(
-            git_output(
+            homeboy_test_support::git::output(
                 source.path(),
                 &["rev-list", "--objects", "--missing=print", &base]
             )
-            .expect("list promised objects")
             .contains(&format!("?{base_blob}")),
             "the partial source fixture must omit the base-only blob"
         );
@@ -225,9 +222,9 @@ fn changed_since_promisor_base_without_controller_closure_falls_back_to_snapshot
         fs::write(author.path().join("base-only.txt"), "base\n").expect("write base file");
         git(author.path(), &["add", "."]);
         git(author.path(), &["commit", "-m", "base"]);
-        let base = git_output(author.path(), &["rev-parse", "HEAD"]).expect("base revision");
-        let base_blob = git_output(author.path(), &["rev-parse", "HEAD:base-only.txt"])
-            .expect("base blob revision");
+        let base = homeboy_test_support::git::output(author.path(), &["rev-parse", "HEAD"]);
+        let base_blob =
+            homeboy_test_support::git::output(author.path(), &["rev-parse", "HEAD:base-only.txt"]);
         git(
             author.path(),
             &[
@@ -261,7 +258,7 @@ fn changed_since_promisor_base_without_controller_closure_falls_back_to_snapshot
         fs::write(source.path().join("file.txt"), "head\n").expect("write head file");
         git(source.path(), &["add", "-A"]);
         git(source.path(), &["commit", "-m", "local-only head"]);
-        let head = git_output(source.path(), &["rev-parse", "HEAD"]).expect("head revision");
+        let head = homeboy_test_support::git::output(source.path(), &["rev-parse", "HEAD"]);
         assert_ne!(head, base, "the head must be a distinct local-only commit");
 
         // Point origin at an unreachable URL so materialization must use the
@@ -374,12 +371,12 @@ fn ref_missing_object_probe_skips_a_fully_local_commit_but_flags_an_evicted_base
     );
     git(source.path(), &["config", "user.email", "test@example.com"]);
     git(source.path(), &["config", "user.name", "Test User"]);
-    let base = git_output(source.path(), &["rev-parse", "HEAD"]).expect("base revision");
+    let base = homeboy_test_support::git::output(source.path(), &["rev-parse", "HEAD"]);
     fs::remove_file(source.path().join("base-only.txt")).expect("remove base file");
     fs::write(source.path().join("file.txt"), "head\n").expect("write head file");
     git(source.path(), &["add", "-A"]);
     git(source.path(), &["commit", "-m", "local-only head"]);
-    let head = git_output(source.path(), &["rev-parse", "HEAD"]).expect("head revision");
+    let head = homeboy_test_support::git::output(source.path(), &["rev-parse", "HEAD"]);
 
     // A fully-local commit has a complete object closure: it must be skipped so
     // the promisor remote is never asked for an unpushed commit. (#8309)
@@ -585,15 +582,15 @@ fn controller_routed_git_sync_materializes_bundle_for_public_remote() {
         assert_eq!(output.current_workspace.source_dirty, Some(false));
         let remote = Path::new(&output.remote_path);
         assert_eq!(
-            git_output(remote, &["rev-parse", "--is-inside-work-tree"]).unwrap(),
+            homeboy_test_support::git::output(remote, &["rev-parse", "--is-inside-work-tree"]),
             "true"
         );
         assert_eq!(
-            git_output(remote, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap(),
+            homeboy_test_support::git::output(remote, &["rev-parse", "--abbrev-ref", "HEAD"]),
             "fix/source-upgrade"
         );
         assert_eq!(
-            git_output(remote, &["config", "--get", "remote.origin.url"]).unwrap(),
+            homeboy_test_support::git::output(remote, &["config", "--get", "remote.origin.url"]),
             "https://github.com/Extra-Chill/homeboy.git"
         );
         assert_eq!(
@@ -624,7 +621,7 @@ fn controller_git_bundle_transfers_only_commits_missing_from_runner_cache() {
             fs::write(source.path().join(name), format!("{name}\n")).expect("write file");
             git(source.path(), &["add", "."]);
             git(source.path(), &["commit", "-m", name]);
-            git_output(source.path(), &["rev-parse", "HEAD"]).unwrap()
+            homeboy_test_support::git::output(source.path(), &["rev-parse", "HEAD"])
         };
         let first = commit("first.txt");
 
@@ -670,7 +667,7 @@ fn controller_git_bundle_transfers_only_commits_missing_from_runner_cache() {
         let warm_workspace = workspace("warm");
         let warm_path = Path::new(&warm_workspace);
         assert_eq!(
-            git_output(warm_path, &["rev-parse", "HEAD"]).unwrap(),
+            homeboy_test_support::git::output(warm_path, &["rev-parse", "HEAD"]),
             second
         );
         assert_eq!(
@@ -690,15 +687,18 @@ fn controller_git_bundle_transfers_only_commits_missing_from_runner_cache() {
         let again_workspace = workspace("again");
         let again_path = Path::new(&again_workspace);
         assert_eq!(
-            git_output(again_path, &["rev-parse", "HEAD"]).unwrap(),
+            homeboy_test_support::git::output(again_path, &["rev-parse", "HEAD"]),
             second
         );
         assert_eq!(
-            git_output(again_path, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap(),
+            homeboy_test_support::git::output(again_path, &["rev-parse", "--abbrev-ref", "HEAD"]),
             "main"
         );
         assert_eq!(
-            git_output(again_path, &["config", "--get", "remote.origin.url"]).unwrap(),
+            homeboy_test_support::git::output(
+                again_path,
+                &["config", "--get", "remote.origin.url"]
+            ),
             "https://github.com/Extra-Chill/homeboy.git"
         );
         assert!(!again_path.join(".git/objects/info/alternates").exists());
@@ -715,20 +715,22 @@ fn controller_git_bundle_transfers_only_commits_missing_from_runner_cache() {
         let pinned_workspace = workspace("pinned");
         let pinned_path = Path::new(&pinned_workspace);
         assert_eq!(
-            git_output(pinned_path, &["rev-parse", "HEAD"]).unwrap(),
+            homeboy_test_support::git::output(pinned_path, &["rev-parse", "HEAD"]),
             second
         );
         assert_eq!(
-            git_output(
+            homeboy_test_support::git::output(
                 pinned_path,
                 &["rev-parse", "--verify", &format!("{side}^{{commit}}")]
-            )
-            .unwrap(),
+            ),
             side
         );
         assert!(!pinned_path.join(".git/objects/info/alternates").exists());
         assert_eq!(
-            git_output(pinned_path, &["for-each-ref", "refs/homeboy-retain/"]).unwrap(),
+            homeboy_test_support::git::output(
+                pinned_path,
+                &["for-each-ref", "refs/homeboy-retain/"]
+            ),
             ""
         );
 
@@ -760,13 +762,19 @@ fn controller_git_bundle_transfers_only_commits_missing_from_runner_cache() {
         let unserved = materialize(&workspace("unserved"), &second);
         assert_eq!(unserved.provenance, "controller_git_bundle");
         assert_eq!(
-            git_output(Path::new(&workspace("unserved")), &["rev-parse", "HEAD"]).unwrap(),
+            homeboy_test_support::git::output(
+                Path::new(&workspace("unserved")),
+                &["rev-parse", "HEAD"]
+            ),
             second
         );
         let fallback = materialize(&workspace("lost"), &third);
         assert!(fallback.prerequisites.is_empty());
         assert_eq!(
-            git_output(Path::new(&workspace("lost")), &["rev-parse", "HEAD"]).unwrap(),
+            homeboy_test_support::git::output(
+                Path::new(&workspace("lost")),
+                &["rev-parse", "HEAD"]
+            ),
             third
         );
     });
@@ -785,7 +793,7 @@ fn bundle_prerequisites_classify_every_cached_commit_at_once() {
         fs::write(source.path().join(name), name).unwrap();
         git(source.path(), &["add", name]);
         git(source.path(), &["commit", "-q", "-m", name]);
-        git_output(source.path(), &["rev-parse", "HEAD"]).unwrap()
+        homeboy_test_support::git::output(source.path(), &["rev-parse", "HEAD"])
     };
     let base = commit("base");
     let head = commit("head");
@@ -846,7 +854,7 @@ fn controller_routed_git_sync_rejects_shallow_source_checkout() {
             String::from_utf8_lossy(&clone_output.stderr)
         );
         assert_eq!(
-            git_output(&source, &["rev-parse", "--is-shallow-repository"]).unwrap(),
+            homeboy_test_support::git::output(&source, &["rev-parse", "--is-shallow-repository"]),
             "true"
         );
 
@@ -889,10 +897,13 @@ fn controller_routed_git_sync_rejects_shallow_source_checkout() {
         assert!(hint_text.contains("fetch --unshallow"));
         assert!(hint_text.contains("--method source"));
 
-        let refs = git_output(&source, &["show-ref"]).unwrap();
+        let refs = homeboy_test_support::git::output(&source, &["show-ref"]);
         fs::write(source.join("untracked.txt"), "preserve me\n").unwrap();
         homeboy_core::git::deepen_shallow_source(&source).expect("deepen source at admission");
-        assert_eq!(git_output(&source, &["show-ref"]).unwrap(), refs);
+        assert_eq!(
+            homeboy_test_support::git::output(&source, &["show-ref"]),
+            refs
+        );
         assert_eq!(
             fs::read_to_string(source.join("untracked.txt")).unwrap(),
             "preserve me\n"
@@ -916,11 +927,10 @@ fn controller_routed_git_sync_rejects_shallow_source_checkout() {
         .expect("deepened source bundles through runner sync");
         assert_eq!(status, 0);
         assert_eq!(
-            git_output(
+            homeboy_test_support::git::output(
                 Path::new(&output.remote_path),
                 &["rev-list", "--count", "HEAD"]
-            )
-            .unwrap(),
+            ),
             "2"
         );
         let bundle = clone_parent.path().join("deepened.bundle");
@@ -943,11 +953,11 @@ fn controller_routed_git_sync_rejects_shallow_source_checkout() {
             ],
         );
         assert_eq!(
-            git_output(&restored, &["rev-list", "--count", "HEAD"]).unwrap(),
+            homeboy_test_support::git::output(&restored, &["rev-list", "--count", "HEAD"]),
             "2"
         );
         assert_eq!(
-            git_output(&restored, &["rev-parse", "--is-shallow-repository"]).unwrap(),
+            homeboy_test_support::git::output(&restored, &["rev-parse", "--is-shallow-repository"]),
             "false"
         );
     });
@@ -989,7 +999,8 @@ fn git_sync_of_detached_extension_source_preserves_source_revision() {
                 "https://github.com/Extra-Chill/homeboy-extensions.git",
             ],
         );
-        let detached_head = git_output(source.path(), &["rev-parse", "HEAD"]).unwrap();
+        let detached_head =
+            homeboy_test_support::git::output(source.path(), &["rev-parse", "HEAD"]);
 
         crate::create(
             &format!(
@@ -1022,11 +1033,11 @@ fn git_sync_of_detached_extension_source_preserves_source_revision() {
         assert_eq!(output.snapshot_identity, detached_head);
         let remote = Path::new(&output.remote_path);
         assert_eq!(
-            git_output(remote, &["rev-parse", "HEAD"]).unwrap(),
+            homeboy_test_support::git::output(remote, &["rev-parse", "HEAD"]),
             detached_head
         );
         assert_eq!(
-            git_output(remote, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap(),
+            homeboy_test_support::git::output(remote, &["rev-parse", "--abbrev-ref", "HEAD"]),
             "HEAD"
         );
 
@@ -1581,8 +1592,9 @@ impl PromisorTransportFixture {
         fs::write(author.path().join("removed.txt"), "historical base\n").unwrap();
         git(author.path(), &["add", "."]);
         git(author.path(), &["commit", "-m", "base"]);
-        let base = git_output(author.path(), &["rev-parse", "HEAD"]).unwrap();
-        let base_blob = git_output(author.path(), &["rev-parse", "HEAD:removed.txt"]).unwrap();
+        let base = homeboy_test_support::git::output(author.path(), &["rev-parse", "HEAD"]);
+        let base_blob =
+            homeboy_test_support::git::output(author.path(), &["rev-parse", "HEAD:removed.txt"]);
         fs::remove_file(author.path().join("removed.txt")).unwrap();
         fs::write(author.path().join("file.txt"), "published head\n").unwrap();
         git(author.path(), &["add", "-A"]);
@@ -1602,7 +1614,7 @@ impl PromisorTransportFixture {
         git(author.path(), &["add", "."]);
         git(author.path(), &["commit", "-m", "unrelated"]);
         let unrelated_blob =
-            git_output(author.path(), &["rev-parse", "HEAD:unrelated.txt"]).unwrap();
+            homeboy_test_support::git::output(author.path(), &["rev-parse", "HEAD:unrelated.txt"]);
         git(author.path(), &["push", "origin", "unrelated"]);
         git(
             source.path(),
@@ -1617,7 +1629,7 @@ impl PromisorTransportFixture {
         git(source.path(), &["config", "user.name", "Test User"]);
         fs::write(source.path().join("file.txt"), "local unpushed head\n").unwrap();
         git(source.path(), &["commit", "-am", "local unpushed head"]);
-        let head = git_output(source.path(), &["rev-parse", "HEAD"]).unwrap();
+        let head = homeboy_test_support::git::output(source.path(), &["rev-parse", "HEAD"]);
         assert!(git_without_lazy_fetch(origin.path(), &["cat-file", "-e", &head]).is_err());
         git(source.path(), &["remote", "rename", "origin", "controller"]);
         git(
@@ -1801,15 +1813,18 @@ fn promisor_configured_transport_seals_local_lab_bundle_without_runner_transport
         assert_eq!(output.snapshot_identity, fixture.head);
         let remote = Path::new(&output.remote_path);
         assert_eq!(
-            git_output(remote, &["rev-parse", "HEAD"]).unwrap(),
+            homeboy_test_support::git::output(remote, &["rev-parse", "HEAD"]),
             fixture.head
         );
         assert_eq!(
-            git_output(remote, &["merge-base", &fixture.base, "HEAD"]).unwrap(),
+            homeboy_test_support::git::output(remote, &["merge-base", &fixture.base, "HEAD"]),
             fixture.base
         );
         assert_eq!(
-            git_output(remote, &["show", &format!("{}:removed.txt", fixture.base)]).unwrap(),
+            homeboy_test_support::git::output(
+                remote,
+                &["show", &format!("{}:removed.txt", fixture.base)]
+            ),
             "historical base"
         );
         assert_eq!(

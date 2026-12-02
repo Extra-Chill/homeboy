@@ -7605,10 +7605,8 @@ mod tests {
     #[test]
     fn aggregate_repo_artifact_roots_deduplicate_paths_with_one_git_root() {
         let repository = TempDir::new().expect("repository");
-        Command::new("git")
-            .args(["init", "-b", "main"])
-            .current_dir(repository.path())
-            .output()
+        homeboy_test_support::git::GitFixture::new(repository.path())
+            .try_execute(&["init", "-b", "main"])
             .expect("initialize repository");
         let subdirectory = repository.path().join("packages/component");
         std::fs::create_dir_all(&subdirectory).expect("component directory");
@@ -7636,20 +7634,16 @@ mod tests {
     /// A git repository with one ignored `target/` artifact.
     fn artifact_repository() -> TempDir {
         let repository = TempDir::new().expect("repository");
-        Command::new("git")
-            .args(["init", "-b", "main"])
-            .current_dir(repository.path())
-            .output()
+        homeboy_test_support::git::GitFixture::new(repository.path())
+            .try_execute(&["init", "-b", "main"])
             .expect("initialize repository");
         std::fs::write(repository.path().join(".gitignore"), "target/\n")
             .expect("target ignore rule");
-        Command::new("git")
-            .args(["add", ".gitignore"])
-            .current_dir(repository.path())
-            .output()
+        homeboy_test_support::git::GitFixture::new(repository.path())
+            .try_execute(&["add", ".gitignore"])
             .expect("stage ignore rule");
-        Command::new("git")
-            .args([
+        homeboy_test_support::git::GitFixture::new(repository.path())
+            .try_execute(&[
                 "-c",
                 "user.name=Homeboy Test",
                 "-c",
@@ -7658,8 +7652,6 @@ mod tests {
                 "-m",
                 "initial",
             ])
-            .current_dir(repository.path())
-            .output()
             .expect("commit ignore rule");
         std::fs::create_dir_all(repository.path().join("target/debug")).expect("target directory");
         std::fs::write(repository.path().join("target/debug/app"), "artifact")

@@ -204,6 +204,24 @@ impl GhClient {
         Ok(stdout)
     }
 
+    /// Select the configured host for a checkout-relative GitHub invocation.
+    pub fn for_checkout(path: &std::path::Path) -> Self {
+        super::remote_origin_url(path)
+            .as_deref()
+            .and_then(super::remote_host)
+            .map(Self::for_host)
+            .unwrap_or_else(Self::for_default_host)
+    }
+
+    pub fn for_default_host() -> Self {
+        Self::for_host(
+            std::env::var("GH_HOST")
+                .ok()
+                .filter(|host| !host.trim().is_empty())
+                .unwrap_or_else(|| "github.com".into()),
+        )
+    }
+
     pub fn output(&self, args: &[&str]) -> Result<Output> {
         retry_transient_github_failures(|| gh_output(self.command(args)))
     }
@@ -612,6 +630,31 @@ mod tests {
 
         assert_eq!(client.host(), "github.example.com");
         assert_eq!(client.repo(), Some("acme/widgets"));
+    }
+
+    #[test]
+    fn for_checkout_targets_origin_host() {
+        let checkout = tempfile::tempdir().unwrap();
+        homeboy_test_support::git::init(checkout.path());
+        homeboy_test_support::git::run(
+            checkout.path(),
+            &[
+                "remote",
+                "add",
+                "origin",
+                "git@github.example.test:acme/widgets.git",
+            ],
+        );
+
+        let client = GhClient::for_checkout(checkout.path());
+        assert_eq!(client.host(), "github.example.test");
+        assert_eq!(
+            client
+                .command(&["pr", "view"])
+                .get_envs()
+                .find(|(key, _)| *key == "GH_HOST"),
+            Some(("GH_HOST".as_ref(), Some("github.example.test".as_ref())))
+        );
     }
 
     #[test]

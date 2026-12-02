@@ -11,7 +11,7 @@
 //! [`GitPushTransportClass::Other`].
 
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 use crate::error::{Error, Result};
@@ -196,13 +196,8 @@ pub(crate) fn resolve_effective_push_url_with_target(
     git_root: &Path,
     remote: &str,
 ) -> Result<(GitPushRemote, String)> {
-    let mut command = Command::new("git");
-    command
-        .args(["remote", "get-url", "--push", remote])
-        .current_dir(git_root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let mut command = super::git_command(git_root, &["remote", "get-url", "--push", remote], &[]);
+    command.stdin(Stdio::null());
     // `remote get-url` is not itself a remote-contacting command, so mirror
     // the push's argument vector to select the same host transport env the
     // real push would apply (including env-configured pushInsteadOf rewrites).

@@ -35,12 +35,13 @@ pub(super) fn git_snapshot_controlled(
     control: &WorkspaceControl,
 ) -> Result<GitSnapshot> {
     control.checkpoint()?;
-    let head = control.git(local_path, &["rev-parse", "HEAD"])?;
+    let head = control.read_git_evidence(local_path, &["rev-parse", "HEAD"])?;
     let branch = control
-        .git(local_path, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .read_git_evidence(local_path, &["rev-parse", "--abbrev-ref", "HEAD"])
         .ok()
         .filter(|branch| branch != "HEAD");
-    let remote_url = control.git(local_path, &["config", "--get", "remote.origin.url"])?;
+    let remote_url =
+        control.read_git_evidence(local_path, &["config", "--get", "remote.origin.url"])?;
     if remote_url.trim().is_empty() {
         return Err(Error::validation_invalid_argument(
             "remote.origin.url",
@@ -78,7 +79,7 @@ fn ensure_clean_git_working_tree(
     changed_since_base: Option<&str>,
     control: &WorkspaceControl,
 ) -> Result<()> {
-    let status = control.git(local_path, &["status", "--porcelain=v1"])?;
+    let status = control.read_git_evidence(local_path, &["status", "--porcelain=v1"])?;
     if !status.trim().is_empty() {
         if changed_since_base.is_some() {
             return Err(Error::validation_invalid_argument(
@@ -346,13 +347,18 @@ pub(crate) fn bundle_prerequisites(
     }
     let commits = |leading: &[&str], action: &str| -> Result<Option<Vec<String>>> {
         let output = control.output_exact(
-            Command::new("git")
-                .arg("rev-list")
-                .args(leading)
-                .arg("--ignore-missing")
-                .args(cached)
-                .env("GIT_NO_LAZY_FETCH", "1")
-                .current_dir(local_path),
+            &mut homeboy_core::git::git_command(
+                local_path.as_ref(),
+                &[
+                    &["rev-list"][..],
+                    leading,
+                    &["--ignore-missing"][..],
+                    &cached.iter().map(String::as_str).collect::<Vec<_>>(),
+                ]
+                .concat(),
+                &[],
+            )
+            .env("GIT_NO_LAZY_FETCH", "1"),
             action,
         )?;
         Ok(output.status.success().then(|| {
@@ -421,7 +427,7 @@ pub(super) fn bundled_ref_commits(
 ) -> Result<Vec<String>> {
     let mut commits = Vec::new();
     for git_ref in refs.iter().filter(|git_ref| git_ref.as_str() != "HEAD") {
-        let commit = control.git(
+        let commit = control.read_git_evidence(
             local_path,
             &[
                 "rev-parse",
@@ -439,6 +445,27 @@ pub(super) fn bundled_ref_commits(
 
 /// Create one bundle, excluding `prerequisites`, and install it on the runner.
 /// Returns the transferred bundle digest.
+pub(super) fn bundle_create_command(
+    cwd: &Path,
+    bundle: &Path,
+    refs: &[String],
+    prerequisites: &[String],
+) -> Command {
+    use std::ffi::OsString;
+    let mut args = vec![
+        OsString::from("bundle"),
+        OsString::from("create"),
+        bundle.into(),
+    ];
+    args.extend(refs.iter().map(OsString::from));
+    args.extend(
+        prerequisites
+            .iter()
+            .map(|commit| OsString::from(format!("^{commit}"))),
+    );
+    homeboy_core::git::git_command(cwd, &args, &[("GIT_NO_LAZY_FETCH".into(), "1".into())])
+}
+
 fn transfer_git_bundle(
     runner: &Runner,
     request: &ControllerGitBundleMaterializationRequest<'_>,
@@ -453,14 +480,7 @@ fn transfer_git_bundle(
         "stage.lab.source_materialization.bundle_build",
         || {
             control.output(
-                Command::new("git")
-                    .arg("bundle")
-                    .arg("create")
-                    .arg(bundle_path)
-                    .args(refs)
-                    .args(prerequisites.iter().map(|commit| format!("^{commit}")))
-                    .env("GIT_NO_LAZY_FETCH", "1")
-                    .current_dir(request.local_path),
+                &mut bundle_create_command(request.local_path, bundle_path, refs, prerequisites),
                 "create git bundle",
             )
         },
@@ -562,16 +582,21 @@ pub(super) fn hydrate_controller_bundle_objects_controlled(
         )
     })?;
     let output = control.output_to_file(
-        Command::new("git")
-            .args([
-                "-c",
-                "core.commitGraph=false",
-                "rev-list",
-                "--objects",
-                "--no-object-names",
-            ])
-            .args(refs)
-            .current_dir(local_path),
+        &mut homeboy_core::git::git_command(
+            local_path.as_ref(),
+            &[
+                &[
+                    "-c",
+                    "core.commitGraph=false",
+                    "rev-list",
+                    "--objects",
+                    "--no-object-names",
+                ][..],
+                &refs.iter().map(String::as_str).collect::<Vec<_>>(),
+            ]
+            .concat(),
+            &[],
+        ),
         objects
             .reopen()
             .map_err(|error| Error::internal_io(error.to_string(), None))?,
@@ -730,9 +755,7 @@ fn repair_promisor_closure_unfiltered(
             remote,
             git_ref.as_str(),
         ];
-        let mut process = Command::new("git");
-        process.args(args).current_dir(local_path);
-        homeboy_core::git::apply_configured_transport(&mut process, local_path, &args, &[]);
+        let mut process = homeboy_core::git::git_command(local_path, &args, &[]);
         let output = control.output(
             &mut process,
             "repair promisor objects with unfiltered fetch",
@@ -757,18 +780,23 @@ fn all_missing_promisor_objects(
     control: &WorkspaceControl,
 ) -> Result<Vec<String>> {
     let output = control.output_exact(
-        Command::new("git")
-            .args([
-                "-c",
-                "core.commitGraph=false",
-                "rev-list",
-                "--objects",
-                "--no-object-names",
-                "--missing=print",
-            ])
-            .args(refs)
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .current_dir(local_path),
+        &mut homeboy_core::git::git_command(
+            local_path.as_ref(),
+            &[
+                &[
+                    "-c",
+                    "core.commitGraph=false",
+                    "rev-list",
+                    "--objects",
+                    "--no-object-names",
+                    "--missing=print",
+                ][..],
+                &refs.iter().map(String::as_str).collect::<Vec<_>>(),
+            ]
+            .concat(),
+            &[],
+        )
+        .env("GIT_NO_LAZY_FETCH", "1"),
         "list missing git bundle objects",
     )?;
     if !output.status.success() {
@@ -817,9 +845,7 @@ fn fetch_promisor_objects(
         "--stdin",
         remote,
     ];
-    let mut process = Command::new("git");
-    process.args(args).current_dir(local_path);
-    homeboy_core::git::apply_configured_transport(&mut process, local_path, &args, &[]);
+    let mut process = homeboy_core::git::git_command(local_path, &args, &[]);
     let output = control.output_with_stdin(
         &mut process,
         input
@@ -888,9 +914,7 @@ fn refetch_controller_bundle_commits(
     // transport without re-fetching unrelated history.
     let mut args = vec!["fetch", "--no-tags", "--filter=blob:none", remote];
     args.extend(incomplete_refs.iter().map(String::as_str));
-    let mut process = Command::new("git");
-    process.args(&args).current_dir(local_path);
-    homeboy_core::git::apply_configured_transport(&mut process, local_path, &args, &[]);
+    let mut process = homeboy_core::git::git_command(local_path, &args, &[]);
     let output = control.output(&mut process, "refetch controller git bundle commits")?;
     if output.status.success() {
         return Ok(());
@@ -1014,18 +1038,23 @@ fn missing_promisor_objects(
     let mut missing = Vec::new();
     for git_ref in refs {
         let output = control.output_exact(
-            Command::new("git")
-                .args([
-                    "-c",
-                    "core.commitGraph=false",
-                    "rev-list",
-                    "--objects",
-                    "--no-object-names",
-                    "--missing=print",
-                ])
-                .arg(git_ref)
-                .env("GIT_NO_LAZY_FETCH", "1")
-                .current_dir(local_path),
+            &mut homeboy_core::git::git_command(
+                local_path.as_ref(),
+                &[
+                    &[
+                        "-c",
+                        "core.commitGraph=false",
+                        "rev-list",
+                        "--objects",
+                        "--no-object-names",
+                        "--missing=print",
+                    ][..],
+                    &[git_ref.as_str()][..],
+                ]
+                .concat(),
+                &[],
+            )
+            .env("GIT_NO_LAZY_FETCH", "1"),
             "probe controller bundle ref objects",
         )?;
 
@@ -1052,9 +1081,11 @@ fn missing_promisor_objects(
 
 fn promisor_remote(local_path: &Path, control: &WorkspaceControl) -> Result<Option<String>> {
     let output = control.output_exact(
-        Command::new("git")
-            .args(["config", "--get-regexp", r"^remote\..*\.promisor$"])
-            .current_dir(local_path),
+        &mut homeboy_core::git::git_command(
+            local_path.as_ref(),
+            &["config", "--get-regexp", r"^remote\..*\.promisor$"],
+            &[],
+        ),
         "read git promisor remote",
     )?;
     if !output.status.success() {

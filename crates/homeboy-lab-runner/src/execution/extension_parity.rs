@@ -2144,10 +2144,8 @@ mod tests {
         git(dir, &["config", "user.name", "Homeboy Test"]);
         git(dir, &["add", "."]);
         git(dir, &["commit", "-m", "initial"]);
-        let output = std::process::Command::new("git")
-            .args(["rev-parse", "HEAD"])
-            .current_dir(dir)
-            .output()
+        let output = homeboy_test_support::git::GitFixture::new(dir.as_ref())
+            .try_execute(&["rev-parse", "HEAD"])
             .expect("run git rev-parse");
         String::from_utf8_lossy(&output.stdout).trim().to_string()
     }

@@ -405,60 +405,32 @@ mod tests {
         .expect("dependency adapter manifest");
     }
 
-    fn run_git(dir: &Path, args: &[&str]) -> bool {
-        Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false)
-    }
-
     fn commit_all(dir: &Path, message: &str) -> bool {
-        run_git(dir, &["add", "."])
-            && run_git(
-                dir,
-                &[
-                    "-c",
-                    "user.name=Test",
-                    "-c",
-                    "user.email=test@example.com",
-                    "commit",
-                    "-m",
-                    message,
-                ],
-            )
-    }
-
-    fn git_output(dir: &Path, args: &[&str]) -> Option<String> {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .output()
-            .ok()?;
-
-        if !output.status.success() {
-            return None;
-        }
-
-        Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        homeboy_test_support::git::GitFixture::new(dir).succeeds(&["add", "."])
+            && homeboy_test_support::git::GitFixture::new(dir).succeeds(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                message,
+            ])
     }
 
     /// Push one new commit to `remote` from a scratch clone.
     fn advance_remote(home: &Path, remote: &Path) {
         let clone = home.join("advance-clone");
-        assert!(run_git(
-            home,
-            &[
-                "clone",
-                "--quiet",
-                remote.to_str().unwrap(),
-                clone.to_str().unwrap()
-            ]
-        ));
+        assert!(homeboy_test_support::git::GitFixture::new(home).succeeds(&[
+            "clone",
+            "--quiet",
+            remote.to_str().unwrap(),
+            clone.to_str().unwrap()
+        ]));
         fs::write(clone.join("CHANGELOG"), "next").unwrap();
         assert!(commit_all(&clone, "advance"));
-        assert!(run_git(&clone, &["push", "--quiet", "origin", "HEAD"]));
+        assert!(homeboy_test_support::git::GitFixture::new(&clone)
+            .succeeds(&["push", "--quiet", "origin", "HEAD"]));
     }
 
     fn prepare_git_extension_repo(repo: &Path, extension_id: &str) -> Option<TempDir> {
@@ -474,39 +446,51 @@ mod tests {
     }
 
     fn prepare_git_repo(repo: &Path) -> Option<TempDir> {
-        if !run_git(repo, &["init", "--quiet"]) || !commit_all(repo, "init") {
+        if !homeboy_test_support::git::GitFixture::new(repo).succeeds(&["init", "--quiet"])
+            || !commit_all(repo, "init")
+        {
             return None;
         }
 
         let remote_parent = TempDir::new().expect("remote parent");
         let remote_path = remote_parent.path().join("extension.git");
         let remote_path_str = remote_path.to_string_lossy().to_string();
-        if !run_git(
-            repo,
-            &["clone", "--bare", repo.to_str().unwrap(), &remote_path_str],
-        ) {
+        if !homeboy_test_support::git::GitFixture::new(repo).succeeds(&[
+            "clone",
+            "--bare",
+            repo.to_str().unwrap(),
+            &remote_path_str,
+        ]) {
             return None;
         }
-        if !run_git(repo, &["remote", "add", "origin", &remote_path_str]) {
+        if !homeboy_test_support::git::GitFixture::new(repo).succeeds(&[
+            "remote",
+            "add",
+            "origin",
+            &remote_path_str,
+        ]) {
             return None;
         }
-        if !run_git(repo, &["fetch", "origin", "--quiet"]) {
+        if !homeboy_test_support::git::GitFixture::new(repo)
+            .succeeds(&["fetch", "origin", "--quiet"])
+        {
             return None;
         }
-        let branch = if run_git(repo, &["rev-parse", "--verify", "main"]) {
+        let branch = if homeboy_test_support::git::GitFixture::new(repo).succeeds(&[
+            "rev-parse",
+            "--verify",
+            "main",
+        ]) {
             "main"
         } else {
             "master"
         };
-        if !run_git(
-            repo,
-            &[
-                "branch",
-                "--set-upstream-to",
-                &format!("origin/{branch}"),
-                branch,
-            ],
-        ) {
+        if !homeboy_test_support::git::GitFixture::new(repo).succeeds(&[
+            "branch",
+            "--set-upstream-to",
+            &format!("origin/{branch}"),
+            branch,
+        ]) {
             return None;
         }
 
@@ -782,8 +766,9 @@ exec '{}' "$@"
                 Some(remote) => remote,
                 None => return,
             };
-            let source_revision =
-                git_output(&source, &["rev-parse", "HEAD"]).expect("source revision");
+            let source_revision = homeboy_test_support::git::GitFixture::new(&source)
+                .optional_output(&["rev-parse", "HEAD"])
+                .expect("source revision");
             fs::write(source.join("nodejs/.source-revision"), "stale-marker\n")
                 .expect("stale copied marker");
 
@@ -869,8 +854,9 @@ exec '{}' "$@"
             fs::create_dir_all(&source).expect("source repo");
             let _remote =
                 prepare_git_extension_repo(&source, "wordpress").expect("prepare local git source");
-            let revision =
-                git_output(&source, &["rev-parse", "HEAD"]).expect("full source revision");
+            let revision = homeboy_test_support::git::GitFixture::new(&source)
+                .optional_output(&["rev-parse", "HEAD"])
+                .expect("full source revision");
 
             let result = install_with_revision(
                 &source.join("wordpress").to_string_lossy(),
@@ -919,7 +905,9 @@ exec '{}' "$@"
         let repo = temp.path();
         let extension_dir = repo.join("wordpress");
         write_extension_fixture(repo, "wordpress");
-        if !run_git(repo, &["init", "--quiet"]) || !commit_all(repo, "init") {
+        if !homeboy_test_support::git::GitFixture::new(repo).succeeds(&["init", "--quiet"])
+            || !commit_all(repo, "init")
+        {
             return;
         }
 
@@ -1160,7 +1148,8 @@ exec '{}' "$@"
 
             write_declared_runtime_shared_assets(&source);
             assert!(commit_all(&source, "add runtime package"));
-            assert!(run_git(&source, &["push", "origin", "HEAD"]));
+            assert!(homeboy_test_support::git::GitFixture::new(&source)
+                .succeeds(&["push", "origin", "HEAD"]));
 
             update("wordpress", false, None).expect("update cloned extension");
 
@@ -1345,11 +1334,25 @@ exec '{}' "$@"
                 Some(remote) => remote,
                 None => return,
             };
-            assert!(run_git(&source, &["checkout", "-b", "next-extension"]));
+            assert!(
+                homeboy_test_support::git::GitFixture::new(&source).succeeds(&[
+                    "checkout",
+                    "-b",
+                    "next-extension"
+                ])
+            );
             write_extension_fixture_with_version(&source, "wordpress", "2.0.0");
             assert!(commit_all(&source, "branch extension update"));
-            assert!(run_git(&source, &["push", "origin", "next-extension"]));
-            let branch_revision = match git_output(&source, &["rev-parse", "HEAD"]) {
+            assert!(
+                homeboy_test_support::git::GitFixture::new(&source).succeeds(&[
+                    "push",
+                    "origin",
+                    "next-extension"
+                ])
+            );
+            let branch_revision = match homeboy_test_support::git::GitFixture::new(&source)
+                .optional_output(&["rev-parse", "HEAD"])
+            {
                 Some(revision) => revision,
                 None => return,
             };
@@ -1385,13 +1388,16 @@ exec '{}' "$@"
                 Some(remote) => remote,
                 None => return,
             };
-            let pinned_revision = match git_output(&source, &["rev-parse", "HEAD"]) {
+            let pinned_revision = match homeboy_test_support::git::GitFixture::new(&source)
+                .optional_output(&["rev-parse", "HEAD"])
+            {
                 Some(revision) => revision,
                 None => return,
             };
             write_extension_fixture_with_version(&source, "wordpress", "2.0.0");
             assert!(commit_all(&source, "default branch update"));
-            assert!(run_git(&source, &["push", "origin", "HEAD"]));
+            assert!(homeboy_test_support::git::GitFixture::new(&source)
+                .succeeds(&["push", "origin", "HEAD"]));
             let remote_url = remote.path().join("extension.git");
 
             let result = install_with_revision(
@@ -1436,7 +1442,9 @@ exec '{}' "$@"
                 fs::create_dir_all(&source).unwrap();
                 let remote = prepare_git_extension_repo(&source, id).expect("git fixture");
                 install(&source.join(id).to_string_lossy(), Some(id)).unwrap();
-                let old = git_output(&source, &["rev-parse", "HEAD"]).unwrap();
+                let old = homeboy_test_support::git::GitFixture::new(&source)
+                    .optional_output(&["rev-parse", "HEAD"])
+                    .unwrap();
                 advance_remote(&source, &remote.path().join("extension.git"));
                 // The scratch clone is not part of the source worktree.
                 fs::remove_dir_all(source.join("advance-clone")).unwrap();
@@ -1453,14 +1461,13 @@ exec '{}' "$@"
                     0o755,
                 )
                 .unwrap();
-                assert!(run_git(
-                    &source,
-                    &[
+                assert!(
+                    homeboy_test_support::git::GitFixture::new(&source).succeeds(&[
                         "config",
                         "remote.origin.uploadpack",
                         probe.to_str().unwrap()
-                    ]
-                ));
+                    ])
+                );
                 revisions.push((source, old));
                 remotes.push(remote);
             }
@@ -1486,7 +1493,9 @@ exec '{}' "$@"
             for (index, (entry, (source, old))) in result.updated.iter().zip(revisions).enumerate()
             {
                 assert_eq!(entry.extension_id, progress_ids[index]);
-                let new = git_output(&source, &["rev-parse", "HEAD"]).unwrap();
+                let new = homeboy_test_support::git::GitFixture::new(&source)
+                    .optional_output(&["rev-parse", "HEAD"])
+                    .unwrap();
                 assert_ne!(old, new);
                 assert!(
                     old.starts_with(entry.source_update.old_source_revision.as_deref().unwrap())
@@ -1650,7 +1659,8 @@ exec '{}' "$@"
             manifest["source_url"] = serde_json::json!("https://example.com/current");
             fs::write(&manifest_path, manifest.to_string()).unwrap();
             assert!(commit_all(&source, "declare source"));
-            assert!(run_git(&source, &["push", "origin", "HEAD"]));
+            assert!(homeboy_test_support::git::GitFixture::new(&source)
+                .succeeds(&["push", "origin", "HEAD"]));
             install(&source.join("fixture").to_string_lossy(), Some("fixture")).unwrap();
             let before = homeboy_core::git::head_sha(&source);
             let error = update("fixture", false, None).unwrap_err();
@@ -1674,17 +1684,17 @@ exec '{}' "$@"
             // Advance the remote without advancing the linked checkout.
             let remote_path = remote.path().join("extension.git");
             let writer = home.path().join("writer");
-            assert!(run_git(
-                home.path(),
-                &[
+            assert!(
+                homeboy_test_support::git::GitFixture::new(home.path()).succeeds(&[
                     "clone",
                     remote_path.to_str().unwrap(),
                     writer.to_str().unwrap()
-                ]
-            ));
+                ])
+            );
             fs::write(writer.join("new-file"), "new revision").unwrap();
             assert!(commit_all(&writer, "advance"));
-            assert!(run_git(&writer, &["push", "origin", "HEAD"]));
+            assert!(homeboy_test_support::git::GitFixture::new(&writer)
+                .succeeds(&["push", "origin", "HEAD"]));
             update("fixture", true, None).expect("force pulls divergent origin");
             assert_ne!(homeboy_core::git::head_sha(&source), before);
             assert!(source.join("new-file").exists());
@@ -1694,7 +1704,8 @@ exec '{}' "$@"
                 serde_json::json!(format!("{}/", remote.path().join("extension").display()));
             fs::write(&manifest_path, manifest.to_string()).unwrap();
             assert!(commit_all(&source, "matching source spelling"));
-            assert!(run_git(&source, &["push", "origin", "HEAD"]));
+            assert!(homeboy_test_support::git::GitFixture::new(&source)
+                .succeeds(&["push", "origin", "HEAD"]));
             assert!(super::linked_extension_source_divergence("fixture").is_none());
             update("fixture", false, None).expect("matching spelling updates");
             assert_eq!(
@@ -1714,36 +1725,41 @@ exec '{}' "$@"
                 Some(remote) => remote,
                 None => return,
             };
-            let default_branch = if run_git(&source, &["rev-parse", "--verify", "main"]) {
+            let default_branch = if homeboy_test_support::git::GitFixture::new(&source).succeeds(&[
+                "rev-parse",
+                "--verify",
+                "main",
+            ]) {
                 "main"
             } else {
                 "master"
             };
 
-            assert!(run_git(
-                &source,
-                &["checkout", "-b", "feature-linked-extension"]
-            ));
-            assert!(run_git(
-                &source,
-                &[
+            assert!(
+                homeboy_test_support::git::GitFixture::new(&source).succeeds(&[
+                    "checkout",
+                    "-b",
+                    "feature-linked-extension"
+                ])
+            );
+            assert!(
+                homeboy_test_support::git::GitFixture::new(&source).succeeds(&[
                     "push",
                     "--set-upstream",
                     "origin",
                     "feature-linked-extension"
-                ]
-            ));
+                ])
+            );
             let stable_checkout = home.join("stable-checkout");
-            assert!(run_git(
-                &source,
-                &[
+            assert!(
+                homeboy_test_support::git::GitFixture::new(&source).succeeds(&[
                     "worktree",
                     "add",
                     "--quiet",
                     stable_checkout.to_str().expect("stable checkout path"),
                     default_branch,
-                ]
-            ));
+                ])
+            );
 
             install(
                 &source.join("wordpress").to_string_lossy(),
@@ -1759,10 +1775,8 @@ exec '{}' "$@"
                 Some("feature-linked-extension")
             );
 
-            let branch_output = Command::new("git")
-                .args(["branch", "--show-current"])
-                .current_dir(&source)
-                .output()
+            let branch_output = homeboy_test_support::git::GitFixture::new(&source)
+                .try_execute(&["branch", "--show-current"])
                 .expect("current branch");
             let current_branch = String::from_utf8_lossy(&branch_output.stdout)
                 .trim()
@@ -1787,7 +1801,8 @@ exec '{}' "$@"
             let remote = prepare_git_extension_repo(&source, "wordpress").expect("git fixture");
             write_extension_fixture_with_setup(&source, "wordpress");
             assert!(commit_all(&source, "configure setup"));
-            assert!(run_git(&source, &["push", "origin", "HEAD"]));
+            assert!(homeboy_test_support::git::GitFixture::new(&source)
+                .succeeds(&["push", "origin", "HEAD"]));
             let remote_url = remote.path().join("extension.git");
             let installed = install(&remote_url.to_string_lossy(), Some("wordpress")).unwrap();
             fs::write(installed.path.join("setup-count.txt"), "unchanged").unwrap();
@@ -1826,7 +1841,8 @@ exec '{}' "$@"
             );
             fs::write(source.join("wordpress/changed"), "new revision").unwrap();
             assert!(commit_all(&source, "changed source"));
-            assert!(run_git(&source, &["push", "origin", "HEAD"]));
+            assert!(homeboy_test_support::git::GitFixture::new(&source)
+                .succeeds(&["push", "origin", "HEAD"]));
             update("wordpress", false, None).expect("changed source refreshes");
             assert!(installed.path.join("changed").exists());
             assert_eq!(
@@ -1925,14 +1941,20 @@ exec '{}' "$@"
             .unwrap();
             let nested_remote = prepare_git_repo(&nested_repo).expect("nested git fixture");
             let nested_bare = nested_remote.path().join("extension.git");
-            assert!(run_git(
-                &nested_bare,
-                &["config", "uploadpack.allowFilter", "true"]
-            ));
-            assert!(run_git(
-                &nested_bare,
-                &["config", "uploadpack.allowAnyFilter", "true"]
-            ));
+            assert!(
+                homeboy_test_support::git::GitFixture::new(&nested_bare).succeeds(&[
+                    "config",
+                    "uploadpack.allowFilter",
+                    "true"
+                ])
+            );
+            assert!(
+                homeboy_test_support::git::GitFixture::new(&nested_bare).succeeds(&[
+                    "config",
+                    "uploadpack.allowAnyFilter",
+                    "true"
+                ])
+            );
             let nested_url = format!("file://{}", nested_bare.display());
 
             let flat = home.join("flat-repo");
@@ -2000,7 +2022,8 @@ exec '{}' "$@"
 
             write_extension_fixture_with_version(&source, "wordpress", "2.0.0");
             assert!(commit_all(&source, "update extension"));
-            assert!(run_git(&source, &["push", "origin", "HEAD"]));
+            assert!(homeboy_test_support::git::GitFixture::new(&source)
+                .succeeds(&["push", "origin", "HEAD"]));
 
             update("wordpress", false, None).expect("update extracted extension");
 
@@ -2023,8 +2046,9 @@ exec '{}' "$@"
             let remote = prepare_git_extension_repo(&source, "wordpress").expect("git fixture");
             let url = format!("file://{}", remote.path().join("extension.git").display());
             let tag_a = "wordpress-v1.0.0";
-            assert!(run_git(&source, &["tag", tag_a]));
-            assert!(run_git(&source, &["push", "origin", tag_a]));
+            assert!(homeboy_test_support::git::GitFixture::new(&source).succeeds(&["tag", tag_a]));
+            assert!(homeboy_test_support::git::GitFixture::new(&source)
+                .succeeds(&["push", "origin", tag_a]));
             refresh(
                 &source.join("wordpress").to_string_lossy(),
                 Some("wordpress"),
@@ -2047,9 +2071,8 @@ exec '{}' "$@"
             write_extension_fixture_with_version(&source, "wordpress", "1.0.10");
             assert!(commit_all(&source, "release B"));
             let tag_b = "wordpress-v1.0.10";
-            assert!(run_git(
-                &source,
-                &[
+            assert!(
+                homeboy_test_support::git::GitFixture::new(&source).succeeds(&[
                     "-c",
                     "user.name=Fixture",
                     "-c",
@@ -2059,10 +2082,13 @@ exec '{}' "$@"
                     tag_b,
                     "-m",
                     "release B"
-                ]
-            ));
-            assert!(run_git(&source, &["push", "origin", tag_b]));
-            let revision_b = git_output(&source, &["rev-parse", "HEAD"]).unwrap();
+                ])
+            );
+            assert!(homeboy_test_support::git::GitFixture::new(&source)
+                .succeeds(&["push", "origin", tag_b]));
+            let revision_b = homeboy_test_support::git::GitFixture::new(&source)
+                .optional_output(&["rev-parse", "HEAD"])
+                .unwrap();
 
             write_extension_fixture_with_version(&source, "wordpress", "99.0.0");
             assert!(commit_all(&source, "unrelated release"));
@@ -2071,10 +2097,12 @@ exec '{}' "$@"
                 "wordpress-99.0.0",
                 "wordpress-v99.0.0-rc.1",
             ] {
-                assert!(run_git(&source, &["tag", tag]));
-                assert!(run_git(&source, &["push", "origin", tag]));
+                assert!(homeboy_test_support::git::GitFixture::new(&source).succeeds(&["tag", tag]));
+                assert!(homeboy_test_support::git::GitFixture::new(&source)
+                    .succeeds(&["push", "origin", tag]));
             }
-            assert!(run_git(&source, &["push", "origin", "HEAD"]));
+            assert!(homeboy_test_support::git::GitFixture::new(&source)
+                .succeeds(&["push", "origin", "HEAD"]));
 
             let updated = update("wordpress", false, None).expect("update to release B");
             assert_eq!(load_extension("wordpress").unwrap().version, "1.0.10");
@@ -2101,7 +2129,8 @@ exec '{}' "$@"
             fs::create_dir_all(&source).unwrap();
             let remote = prepare_git_extension_repo(&source, "wordpress").expect("git fixture");
             let url = format!("file://{}", remote.path().join("extension.git").display());
-            assert!(run_git(&source, &["tag", "wordpress-v1.0.0"]));
+            assert!(homeboy_test_support::git::GitFixture::new(&source)
+                .succeeds(&["tag", "wordpress-v1.0.0"]));
             let legacy = refresh(
                 &source.join("wordpress").to_string_lossy(),
                 Some("wordpress"),
@@ -2135,8 +2164,10 @@ exec '{}' "$@"
                 .exists());
             write_extension_fixture_with_version(&source, "wordpress", "1.1.0");
             assert!(commit_all(&source, "next release"));
-            assert!(run_git(&source, &["tag", "wordpress-v1.1.0"]));
-            assert!(run_git(&source, &["push", "origin", "--tags"]));
+            assert!(homeboy_test_support::git::GitFixture::new(&source)
+                .succeeds(&["tag", "wordpress-v1.1.0"]));
+            assert!(homeboy_test_support::git::GitFixture::new(&source)
+                .succeeds(&["push", "origin", "--tags"]));
 
             let sweep = update_all(false, |_, _, _| Ok(())).unwrap();
             assert!(
@@ -2173,7 +2204,8 @@ exec '{}' "$@"
             fs::write(source.join("wordpress/wordpress.json"), "not json")
                 .expect("write invalid manifest");
             assert!(commit_all(&source, "break extension manifest"));
-            assert!(run_git(&source, &["push", "origin", "HEAD"]));
+            assert!(homeboy_test_support::git::GitFixture::new(&source)
+                .succeeds(&["push", "origin", "HEAD"]));
 
             assert!(update("wordpress", false, None).is_err());
 
@@ -2255,16 +2287,13 @@ exec '{}' "$@"
         with_isolated_home(|home| {
             let monorepo = home.path().join("checkouts/extensions-monorepo");
             write_extension_fixture(&monorepo, "custom");
-            if !run_git(&monorepo, &["init", "--quiet"])
-                || !run_git(
-                    &monorepo,
-                    &[
-                        "remote",
-                        "add",
-                        "origin",
-                        "https://example.com/extensions.git",
-                    ],
-                )
+            if !homeboy_test_support::git::GitFixture::new(&monorepo).succeeds(&["init", "--quiet"])
+                || !homeboy_test_support::git::GitFixture::new(&monorepo).succeeds(&[
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://example.com/extensions.git",
+                ])
             {
                 return;
             }
@@ -2336,7 +2365,7 @@ exec '{}' "$@"
         assert!(homeboy_core::git::is_workdir_clean_or_not_git(plain.path()));
 
         let repo = TempDir::new().expect("create tempdir");
-        if !run_git(repo.path(), &["init", "--quiet"]) {
+        if !homeboy_test_support::git::GitFixture::new(repo.path()).succeeds(&["init", "--quiet"]) {
             return;
         }
         assert!(homeboy_core::git::is_workdir_clean_or_not_git(repo.path()));

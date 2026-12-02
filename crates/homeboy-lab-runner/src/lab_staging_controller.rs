@@ -1207,9 +1207,11 @@ fn submit_deferred_runner_staging(
                         // bounded sealed-artifact contract and surface their original
                         // containment/filtering failure.
                         let git_status = control.output_exact(
-                            std::process::Command::new("git")
-                                .args(["status", "--porcelain=v1"])
-                                .current_dir(&source_path),
+                            &mut homeboy_core::git::git_command(
+                                &source_path,
+                                &["status", "--porcelain=v1"],
+                                &[],
+                            ),
                             "inspect deferred source worktree",
                         )?;
                         if !git_status.status.success() {
@@ -5365,18 +5367,16 @@ mod tests {
     #[test]
     fn unsafe_tracked_symlink_is_not_eligible_for_scalable_source_fallback() {
         let source = tempfile::tempdir().expect("source");
-        assert!(std::process::Command::new("git")
-            .arg("init")
-            .current_dir(source.path())
-            .status()
+        assert!(homeboy_test_support::git::GitFixture::new(source.path())
+            .try_execute(&["init"])
+            .map(|output| output.status)
             .expect("init")
             .success());
         std::os::unix::fs::symlink("/etc/passwd", source.path().join("escape"))
             .expect("create escape link");
-        assert!(std::process::Command::new("git")
-            .args(["add", "escape"])
-            .current_dir(source.path())
-            .status()
+        assert!(homeboy_test_support::git::GitFixture::new(source.path())
+            .try_execute(&["add", "escape"])
+            .map(|output| output.status)
             .expect("track link")
             .success());
         let error = SourceArtifactTransfer::from_directory("unsafe-link", source.path())

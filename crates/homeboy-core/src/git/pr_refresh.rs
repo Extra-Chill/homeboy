@@ -101,7 +101,7 @@ pub fn pr_refresh(
     }
 
     checkout_pr_branch(root, pr.number)?;
-    let branch = git_stdout(root, &["rev-parse", "--abbrev-ref", "HEAD"], "git branch")?;
+    let branch = crate::git::run_git_trimmed(root, &["rev-parse", "--abbrev-ref", "HEAD"])?;
     if branch == pr.base_ref_name {
         return Err(Error::validation_invalid_argument(
             "branch",
@@ -187,7 +187,7 @@ pub fn pr_refresh(
     if options.push {
         if blockers.is_empty() && clean {
             let refspec = format!("HEAD:{}", pr.head_ref_name);
-            git_checked(
+            super::run_git(
                 root,
                 &["push", "--force-with-lease", "origin", &refspec],
                 "git push --force-with-lease",
@@ -236,10 +236,14 @@ fn effective_checks(checks: &[String]) -> Vec<String> {
 /// `gh` must resolve the repository itself rather than being pinned with `-R`.
 fn view_pr(root: &Path, pr: &str) -> Result<PrViewRecord> {
     let pr_ref = normalize_pr_ref(pr)?;
-    let output = Command::new("gh")
-        .args(pr_view_args(&pr_ref, None))
-        .current_dir(root)
-        .output()
+    let output = super::GhClient::for_checkout(root)
+        .output_in_checkout(
+            &pr_view_args(&pr_ref, None)
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            root,
+        )
         .map_err(|e| Error::git_command_failed(format!("gh pr view failed: {e}")))?;
     if !output.status.success() {
         return Err(Error::git_command_failed(format!(
@@ -251,11 +255,9 @@ fn view_pr(root: &Path, pr: &str) -> Result<PrViewRecord> {
 }
 
 fn checkout_pr_branch(root: &Path, number: u64) -> Result<()> {
-    git_checked(root, &["status", "--porcelain=v1"], "git status")?;
-    let output = Command::new("gh")
-        .args(["pr", "checkout", &number.to_string()])
-        .current_dir(root)
-        .output()
+    super::run_git(root, &["status", "--porcelain=v1"], "git status")?;
+    let output = super::GhClient::for_checkout(root)
+        .output_in_checkout(&["pr", "checkout", &number.to_string()], root)
         .map_err(|e| Error::git_command_failed(format!("gh pr checkout failed: {e}")))?;
     if output.status.success() {
         Ok(())
@@ -351,11 +353,7 @@ pub fn normalize_pr_ref(pr: &str) -> Result<String> {
 }
 
 fn status_porcelain(root: &Path) -> Result<String> {
-    git_stdout(
-        root,
-        &["status", "--porcelain=v1"],
-        "git status --porcelain",
-    )
+    crate::git::run_git_trimmed(root, &["status", "--porcelain=v1"])
 }
 
 fn git_stdout_optional(root: &Path, args: &[&str]) -> Result<Option<String>> {
@@ -366,23 +364,6 @@ fn git_stdout_optional(root: &Path, args: &[&str]) -> Result<Option<String>> {
         ))
     } else {
         Ok(None)
-    }
-}
-
-fn git_stdout(root: &Path, args: &[&str], label: &str) -> Result<String> {
-    let output = git_checked(root, args, label)?;
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
-fn git_checked(root: &Path, args: &[&str], label: &str) -> Result<std::process::Output> {
-    let output = super::run_git_output(root, args, "pr refresh")?;
-    if output.status.success() {
-        Ok(output)
-    } else {
-        Err(Error::git_command_failed(format!(
-            "{label} failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )))
     }
 }
 

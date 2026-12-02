@@ -5,10 +5,10 @@
 //! commit, branch updates) separate from pure reads.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::{Duration, Instant};
 
-use crate::engine::command as engine_command;
+use std::time::Duration;
+#[cfg(test)]
+use std::time::Instant;
 
 /// Default deadline for read-only git probes issued by catalog/discovery code
 /// paths.
@@ -55,37 +55,19 @@ impl BoundedGitRead {
 ///
 /// Mirrors [`output_optional`] but never blocks past `timeout`.
 pub fn output_optional_within(git_root: &Path, args: &[&str], timeout: Duration) -> BoundedGitRead {
-    let mut command = Command::new("git");
-    command
-        .args(args)
-        .current_dir(git_root)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    engine_command::isolate_process_tree(&mut command);
-    let Ok(mut child) = command.spawn() else {
-        return BoundedGitRead::Unresolved;
+    let output = match super::run_git_output_with_env_timeout(
+        git_root,
+        args,
+        "Git read probe",
+        &[],
+        timeout,
+    ) {
+        Ok(output) if output.status.success() => output,
+        Err(error) if error.message.starts_with("Git read probe timed out") => {
+            return BoundedGitRead::TimedOut
+        }
+        _ => return BoundedGitRead::Unresolved,
     };
-    let started = Instant::now();
-    let mut timed_out = false;
-    let waited = engine_command::wait_with_bounded_output_until_cancelled(
-        &mut child,
-        engine_command::DEFAULT_CAPTURE_LIMIT_BYTES,
-        || {
-            timed_out = started.elapsed() >= timeout;
-            timed_out
-        },
-    );
-    if timed_out {
-        return BoundedGitRead::TimedOut;
-    }
-    let Ok(output) = waited else {
-        return BoundedGitRead::Unresolved;
-    };
-    let output = output.into_output();
-    if !output.status.success() {
-        return BoundedGitRead::Unresolved;
-    }
     let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if value.is_empty() {
         BoundedGitRead::Unresolved
@@ -107,13 +89,7 @@ pub fn rev_parse(git_root: &Path, git_ref: &str) -> Option<String> {
 
 /// Run a git command and return stdout bytes when the command succeeds.
 pub fn output_optional_bytes(git_root: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(git_root)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
+    let output = super::run_git_output(git_root, args, "Git query").ok()?;
 
     output.status.success().then_some(output.stdout)
 }
@@ -134,18 +110,8 @@ pub fn output_optional(git_root: &Path, args: &[&str]) -> Option<String> {
 /// need to distinguish "ran clean" (`Some("")`) from "failed" (`None`). Callers
 /// that require non-empty output validate it themselves.
 pub fn output_allow_empty(path: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(path)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+    output_optional_bytes(path, args)
+        .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
 }
 
 /// Get the full HEAD commit SHA from a git directory.

@@ -8,21 +8,6 @@ use std::collections::HashMap;
 use std::path::Path;
 
 /// Run `git` in `dir`, asserting success and returning trimmed stdout.
-fn git(dir: &Path, args: &[&str]) -> String {
-    let output = std::process::Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .expect("git command");
-    assert!(
-        output.status.success(),
-        "git {:?} failed: {}",
-        args,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap().trim().to_string()
-}
-
 #[test]
 fn test_run_self_check_lint_workflow() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -506,7 +491,7 @@ exit 1
 fn changed_since_missing_component_path_uses_empty_baseline() {
     homeboy_core::test_support::with_isolated_home(|home| {
         let source = tempfile::tempdir().expect("source dir");
-        let git = |args: &[&str]| git(source.path(), args);
+        let git = |args: &[&str]| homeboy_test_support::git::output(source.path(), args);
         git(&["init", "-q"]);
         git(&["config", "user.email", "homeboy@example.com"]);
         git(&["config", "user.name", "Homeboy Test"]);
@@ -569,7 +554,7 @@ fn accepted_pr_finding_stays_accepted_on_full_default_branch_run() {
     homeboy_core::test_support::with_isolated_home(|home| {
         let source = tempfile::tempdir().expect("source dir");
         let run_git = |args: &[&str]| {
-            git(source.path(), args);
+            homeboy_test_support::git::output(source.path(), args);
         };
         run_git(&["init", "-q"]);
         run_git(&["config", "user.email", "homeboy@example.com"]);
@@ -639,9 +624,9 @@ fn changed_since_baseline_reuses_installed_dependencies() {
     homeboy_core::test_support::with_isolated_home(|home| {
         let source = tempfile::tempdir().unwrap();
         let root = source.path();
-        git(root, &["init", "-q"]);
-        git(root, &["config", "user.email", "homeboy@example.com"]);
-        git(root, &["config", "user.name", "Homeboy Test"]);
+        homeboy_test_support::git::output(root, &["init", "-q"]);
+        homeboy_test_support::git::output(root, &["config", "user.email", "homeboy@example.com"]);
+        homeboy_test_support::git::output(root, &["config", "user.name", "Homeboy Test"]);
         std::fs::write(root.join(".gitignore"), "/installed/\n").unwrap();
         std::fs::write(root.join("fixture.lock"), "locked\n").unwrap();
         std::fs::write(root.join("legacy.php"), "<?php // base\n").unwrap();
@@ -660,11 +645,11 @@ fn changed_since_baseline_reuses_installed_dependencies() {
             }}"#,
         )
         .unwrap();
-        git(root, &["add", "."]);
-        git(root, &["commit", "-qm", "base"]);
-        git(root, &["branch", "baseline"]);
+        homeboy_test_support::git::output(root, &["add", "."]);
+        homeboy_test_support::git::output(root, &["commit", "-qm", "base"]);
+        homeboy_test_support::git::output(root, &["branch", "baseline"]);
         std::fs::write(root.join("legacy.php"), "<?php // candidate\n").unwrap();
-        git(root, &["commit", "-qam", "candidate"]);
+        homeboy_test_support::git::output(root, &["commit", "-qam", "candidate"]);
         std::fs::create_dir(root.join("installed")).unwrap();
         std::fs::write(root.join("installed/dependency"), "installed\n").unwrap();
 
@@ -707,9 +692,9 @@ fn changed_since_comparison_hydrates_extension_dependencies_in_isolated_home() {
         let _tmp = EnvVarGuard::set("TMPDIR", home.path());
         let root = runner.path().join("candidate");
         std::fs::create_dir(&root).unwrap();
-        git(&root, &["init", "-q"]);
-        git(&root, &["config", "user.email", "homeboy@example.com"]);
-        git(&root, &["config", "user.name", "Homeboy Test"]);
+        homeboy_test_support::git::output(&root, &["init", "-q"]);
+        homeboy_test_support::git::output(&root, &["config", "user.email", "homeboy@example.com"]);
+        homeboy_test_support::git::output(&root, &["config", "user.name", "Homeboy Test"]);
         for (file, contents) in [
             (".gitignore", "/vendor/\n"),
             ("composer.json", "{}\n"),
@@ -718,11 +703,11 @@ fn changed_since_comparison_hydrates_extension_dependencies_in_isolated_home() {
         ] {
             std::fs::write(root.join(file), contents).unwrap();
         }
-        git(&root, &["add", "."]);
-        git(&root, &["commit", "-qm", "base"]);
-        git(&root, &["branch", "baseline"]);
+        homeboy_test_support::git::output(&root, &["add", "."]);
+        homeboy_test_support::git::output(&root, &["commit", "-qm", "base"]);
+        homeboy_test_support::git::output(&root, &["branch", "baseline"]);
         std::fs::write(root.join("legacy.php"), "<?php // candidate\n").unwrap();
-        git(&root, &["commit", "-qam", "candidate"]);
+        homeboy_test_support::git::output(&root, &["commit", "-qam", "candidate"]);
         std::fs::create_dir(root.join("vendor")).unwrap();
         std::fs::write(root.join("vendor/autoload.php"), "candidate\n").unwrap();
 
@@ -796,7 +781,7 @@ esac
 fn invalid_git_base_measurement_fails_even_with_clean_candidate() {
     homeboy_core::test_support::with_isolated_home(|home| {
         let source = tempfile::tempdir().expect("source dir");
-        let run_git = |args: &[&str]| git(source.path(), args);
+        let run_git = |args: &[&str]| homeboy_test_support::git::output(source.path(), args);
         run_git(&["init", "-q"]);
         run_git(&["config", "user.email", "homeboy@example.com"]);
         run_git(&["config", "user.name", "Homeboy Test"]);
@@ -847,7 +832,7 @@ exit 2
 fn changed_since_baseline_skips_files_added_by_candidate() {
     homeboy_core::test_support::with_isolated_home(|home| {
         let source = tempfile::tempdir().expect("source dir");
-        let run_git = |args: &[&str]| git(source.path(), args);
+        let run_git = |args: &[&str]| homeboy_test_support::git::output(source.path(), args);
         run_git(&["init", "-q"]);
         run_git(&["config", "user.email", "homeboy@example.com"]);
         run_git(&["config", "user.name", "Homeboy Test"]);
@@ -901,7 +886,7 @@ fn changed_since_ratchet_reports_improvement_without_rewriting_full_baseline() {
     homeboy_core::test_support::with_isolated_home(|home| {
         let source = tempfile::tempdir().expect("source dir");
         let run_git = |args: &[&str]| {
-            git(source.path(), args);
+            homeboy_test_support::git::output(source.path(), args);
         };
         run_git(&["init", "-q"]);
         run_git(&["config", "user.email", "homeboy@example.com"]);
@@ -1014,7 +999,7 @@ fn changed_since_gate_treats_full_scope_stored_baseline_findings_as_known() {
     homeboy_core::test_support::with_isolated_home(|home| {
         let source = tempfile::tempdir().expect("source dir");
         let run_git = |args: &[&str]| {
-            git(source.path(), args);
+            homeboy_test_support::git::output(source.path(), args);
         };
         run_git(&["init", "-q"]);
         run_git(&["config", "user.email", "homeboy@example.com"]);
@@ -1242,7 +1227,7 @@ fn nested_component_scope_uses_existing_component_relative_file_paths() {
     homeboy_core::test_support::with_isolated_home(|home| {
         let repo = tempfile::tempdir().expect("repo dir");
         let run_git = |args: &[&str]| {
-            git(repo.path(), args);
+            homeboy_test_support::git::output(repo.path(), args);
         };
         run_git(&["init", "-q"]);
         run_git(&["config", "user.email", "homeboy@example.com"]);
@@ -1393,7 +1378,7 @@ exit 1
         std::fs::write(source.join("homeboy.json"), portable.to_string()).unwrap();
         std::fs::write(source.join("old.php"), "<?php // standing warning\n").unwrap();
         let git = |args: &[&str]| {
-            git(repo.path(), args);
+            homeboy_test_support::git::output(repo.path(), args);
         };
         git(&["init", "-q"]);
         git(&["config", "user.email", "test@example.com"]);

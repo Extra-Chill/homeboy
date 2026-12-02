@@ -16,8 +16,8 @@ use super::control::WorkspaceControl;
 use super::materializer::{WorkspaceMaterializationOperation, WorkspaceMaterializer};
 use super::types::{ByteFileCounts, SnapshotStats, SnapshotTransferStats};
 use super::util::{
-    git_output, run_shell_capture, run_shell_command, run_shell_command_before,
-    shell_command_for_runner, ssh_args, ssh_client_for_runner,
+    run_shell_capture, run_shell_command, run_shell_command_before, shell_command_for_runner,
+    ssh_args, ssh_client_for_runner,
 };
 use homeboy_lab_contract::lab::handoff::{
     runner_workspace_metadata_path, runner_workspace_state_dir,
@@ -686,12 +686,12 @@ struct SnapshotMembership<'a> {
 
 impl<'a> SnapshotMembership<'a> {
     fn new(root: &Path, excludes: &'a [String], includes: &'a [String]) -> Result<Self> {
-        let output = std::process::Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(["ls-files", "-z", "--cached"])
-            .output()
-            .map_err(|error| Error::internal_io(error.to_string(), None))?;
+        let output = homeboy_core::git::run_git_output(
+            root,
+            &["ls-files", "-z", "--cached"],
+            "enumerate workspace paths",
+        )
+        .map_err(|error| Error::internal_io(error.to_string(), None))?;
         let tracked = output.status.success().then(|| {
             let mut paths = BTreeSet::new();
             for bytes in output
@@ -714,19 +714,19 @@ impl<'a> SnapshotMembership<'a> {
         });
         // The manifest drives transport too: ignored dependency content is
         // neither shipped nor hashed. Tracked paths still override ignores.
-        let output = std::process::Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args([
+        let output = homeboy_core::git::run_git_output(
+            root,
+            &[
                 "ls-files",
                 "-z",
                 "--others",
                 "--ignored",
                 "--exclude-standard",
                 "--directory",
-            ])
-            .output()
-            .map_err(|error| Error::internal_io(error.to_string(), None))?;
+            ],
+            "enumerate workspace paths",
+        )
+        .map_err(|error| Error::internal_io(error.to_string(), None))?;
         let mut ignored = BTreeSet::new();
         if output.status.success() {
             for bytes in output
@@ -1555,9 +1555,10 @@ pub(super) fn materialize_snapshot_git_controlled(
         None,
         control,
     )?;
-    let source_dirty = git_output(local_path, &["status", "--porcelain=v1"])
-        .map(|status| !status.trim().is_empty())
-        .unwrap_or(false);
+    let source_dirty =
+        homeboy_core::git::run_git_trimmed(local_path, &["status", "--porcelain=v1"])
+            .map(|status| !status.trim().is_empty())
+            .unwrap_or(false);
     initialize_synthetic_git_checkout(
         runner,
         local_path,
@@ -1588,8 +1589,11 @@ fn initialize_synthetic_git_checkout(
     source_dirty: bool,
     control: &WorkspaceControl,
 ) -> Result<SyntheticCheckoutIdentity> {
-    let remote_url = git_output(local_path, &["config", "--get", "remote.origin.url"]).ok();
-    let source_head = git_output(local_path, &["rev-parse", "HEAD"]).ok();
+    let remote_url = homeboy_core::git::output_allow_empty(
+        local_path,
+        &["config", "--get", "remote.origin.url"],
+    );
+    let source_head = homeboy_core::git::head_sha(local_path);
     let command = synthetic_git_checkout_command(
         remote_path,
         snapshot,

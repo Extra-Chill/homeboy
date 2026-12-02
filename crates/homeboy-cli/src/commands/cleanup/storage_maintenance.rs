@@ -215,28 +215,10 @@ fn reclaim_per_attempt_storage(deadline: Instant) -> homeboy::core::Result<Vec<S
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-    use std::process::Command;
+
     use std::time::{Duration, Instant, SystemTime};
 
     use super::*;
-
-    fn git(cwd: &Path, args: &[&str]) {
-        let status = Command::new("git")
-            .current_dir(cwd)
-            .args([
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.com",
-                "-c",
-                "commit.gpgsign=false",
-            ])
-            .args(args)
-            .status()
-            .expect("run git");
-        assert!(status.success(), "git {args:?} failed");
-    }
 
     #[test]
     fn the_plan_covers_every_per_attempt_path() {
@@ -297,32 +279,75 @@ mod tests {
             // operator just created survives the pass, as does an owned one.
             let source = root.path().join("repo");
             std::fs::create_dir_all(&source).unwrap();
-            git(&source, &["init", "-q", "-b", "main"]);
+            homeboy_test_support::git::GitFixture::with_identity(
+                &source,
+                "Test",
+                "test@example.com",
+            )
+            .run(&["-c", "commit.gpgsign=false", "init", "-q", "-b", "main"]);
             std::fs::write(source.join("README"), "fixture\n").unwrap();
-            git(&source, &["add", "."]);
-            git(&source, &["commit", "-q", "-m", "initial"]);
+            homeboy_test_support::git::GitFixture::with_identity(
+                &source,
+                "Test",
+                "test@example.com",
+            )
+            .run(&["-c", "commit.gpgsign=false", "add", "."]);
+            homeboy_test_support::git::GitFixture::with_identity(
+                &source,
+                "Test",
+                "test@example.com",
+            )
+            .run(&[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "initial",
+            ]);
             let finished_worktree = root.path().join("finished-worktree");
             let active_worktree = root.path().join("active-worktree");
             for (id, path) in [
                 ("fixture@finished", &finished_worktree),
                 ("fixture@active", &active_worktree),
             ] {
-                git(
+                homeboy_test_support::git::GitFixture::with_identity(
                     &source,
-                    &[
-                        "worktree",
-                        "add",
-                        "-q",
-                        "-b",
-                        &format!("task/{id}"),
-                        path.to_str().unwrap(),
-                        "main",
-                    ],
-                );
+                    "Test",
+                    "test@example.com",
+                )
+                .run(&[
+                    "-c",
+                    "commit.gpgsign=false",
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    &format!("task/{id}"),
+                    path.to_str().unwrap(),
+                    "main",
+                ]);
             }
             std::fs::write(active_worktree.join("work"), "in flight\n").unwrap();
-            git(&active_worktree, &["add", "."]);
-            git(&active_worktree, &["commit", "-q", "-m", "in flight"]);
+            homeboy_test_support::git::GitFixture::with_identity(
+                &active_worktree,
+                "Test",
+                "test@example.com",
+            )
+            .run(&["-c", "commit.gpgsign=false", "add", "."]);
+            homeboy_test_support::git::GitFixture::with_identity(
+                &active_worktree,
+                "Test",
+                "test@example.com",
+            )
+            .run(&[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "in flight",
+            ]);
             homeboy::core::worktree::record_linked_active_for_test(
                 "fixture@finished",
                 &source,

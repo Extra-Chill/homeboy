@@ -3,7 +3,6 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
@@ -70,14 +69,16 @@ pub fn verify_candidate_symlink_portability(
     candidate: &str,
     evidence: Option<&RepositoryIntegrityEvidence>,
 ) -> Result<()> {
-    let tree = git_bytes(
+    let tree = crate::git::run_git_bytes_with_env(
         path,
         &["rev-parse", "--verify", &format!("{candidate}^{{tree}}")],
+        "inspect repository integrity",
+        &[],
     )?;
     let tree = std::str::from_utf8(&tree)
         .map_err(|_| Error::git_command_failed("non-UTF-8 Git tree id".to_string()))?
         .trim();
-    let changed = git_bytes(
+    let changed = crate::git::run_git_bytes_with_env(
         path,
         &[
             "diff-tree",
@@ -90,6 +91,8 @@ pub fn verify_candidate_symlink_portability(
             tree,
             "--",
         ],
+        "inspect repository integrity",
+        &[],
     )?;
     // Keep raw path bytes and disable rename collapsing: moving a link
     // changes the directory against which its target is interpreted.
@@ -106,7 +109,12 @@ fn verify_symlinks(
 ) -> Result<()> {
     let exceptions = tracked_exceptions(path, tree)?;
     let operator_exceptions = validate_evidence(path, evidence)?;
-    let entries = git_bytes(path, &["ls-tree", "-rz", "--full-tree", tree])?;
+    let entries = crate::git::run_git_bytes_with_env(
+        path,
+        &["ls-tree", "-rz", "--full-tree", tree],
+        "inspect repository integrity",
+        &[],
+    )?;
     for entry in entries
         .split(|byte| *byte == 0)
         .filter(|entry| !entry.is_empty())
@@ -131,7 +139,7 @@ fn verify_symlinks(
             ));
         };
         let link_path = String::from_utf8_lossy(raw_path).to_string();
-        let target = git_bytes(
+        let target = crate::git::run_git_bytes_with_env(
             path,
             &[
                 "cat-file",
@@ -140,6 +148,8 @@ fn verify_symlinks(
                     Error::git_command_failed("non-UTF-8 Git object id".to_string())
                 })?,
             ],
+            "inspect repository integrity",
+            &[],
         )?;
         let violation = if is_absolute(&target) {
             Some("absolute")
@@ -422,30 +432,11 @@ fn lexically_escapes(link_path: &str, target: &[u8]) -> bool {
 }
 
 fn git_optional(path: &Path, args: &[&str]) -> Result<Option<String>> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(path)
-        .output()
-        .map_err(|error| Error::git_command_failed(error.to_string()))?;
+    let output = crate::git::run_git_output(path.as_ref(), args, "git")?;
     if output.status.success() {
         Ok(Some(String::from_utf8_lossy(&output.stdout).to_string()))
     } else {
         Ok(None)
-    }
-}
-
-fn git_bytes(path: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(path)
-        .output()
-        .map_err(|error| Error::git_command_failed(error.to_string()))?;
-    if output.status.success() {
-        Ok(output.stdout)
-    } else {
-        Err(Error::git_command_failed(
-            String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        ))
     }
 }
 
@@ -454,17 +445,9 @@ mod tests {
     use super::*;
     use std::fs;
 
-    fn git(dir: &std::path::Path, args: &[&str]) {
-        Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .status()
-            .unwrap();
-    }
-
     fn commit_all(dir: &std::path::Path) {
-        git(dir, &["add", "."]);
-        git(
+        homeboy_test_support::git::run(dir, &["add", "."]);
+        homeboy_test_support::git::run(
             dir,
             &[
                 "-c",
@@ -482,7 +465,7 @@ mod tests {
     #[cfg(unix)]
     fn repo_with_links(links: &[(&str, &str)], config: Option<&str>) -> tempfile::TempDir {
         let repo = tempfile::tempdir().unwrap();
-        git(repo.path(), &["init"]);
+        homeboy_test_support::git::run(repo.path(), &["init"]);
         for (path, target) in links {
             let link = repo.path().join(path);
             fs::create_dir_all(link.parent().unwrap()).unwrap();
@@ -527,10 +510,8 @@ mod tests {
     fn candidate_check_scopes_to_symlinks_changed_from_base() {
         let fixture = repo_with_links(&[("build.sh", "../../../.github/build.sh")], None);
         let rev = |name: &str| {
-            let output = Command::new("git")
-                .args(["rev-parse", name])
-                .current_dir(fixture.path())
-                .output()
+            let output = homeboy_test_support::git::GitFixture::new(fixture.path())
+                .try_execute(&["rev-parse", name])
                 .unwrap();
             String::from_utf8(output.stdout).unwrap().trim().to_string()
         };
@@ -571,7 +552,7 @@ mod tests {
     #[test]
     fn common_dir_policy_is_bound_and_evidence_survives_policy_mutation() {
         let fixture = repo("/srv/example-assets", None);
-        git(
+        homeboy_test_support::git::run(
             fixture.path(),
             &["remote", "add", "origin", "ssh://example.test/homeboy.git"],
         );
@@ -622,7 +603,7 @@ mod tests {
         let error = collect_operator_policy_evidence(fixture.path()).unwrap_err();
         assert!(error.message.contains("mode 0600"));
 
-        git(
+        homeboy_test_support::git::run(
             fixture.path(),
             &["remote", "add", "origin", "ssh://example.test/homeboy.git"],
         );

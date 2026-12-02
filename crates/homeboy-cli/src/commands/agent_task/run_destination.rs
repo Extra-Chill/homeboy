@@ -497,15 +497,11 @@ pub(super) fn resolve_cook_base(
 /// other failure that outlasts the retry means GitHub was unreachable, so it is
 /// reported as retryable rather than as invalid input.
 fn task_url_github_lookup(
-    mut command: impl FnMut() -> std::process::Command,
+    output: homeboy::core::Result<std::process::Output>,
     what: &str,
     url: &str,
 ) -> homeboy::core::Result<std::process::Output> {
-    let output = homeboy::core::git::retry_transient_github_failures(|| {
-        command().output().map_err(|error| {
-            homeboy::core::Error::internal_io(error.to_string(), Some(format!("gh {what}")))
-        })
-    })?;
+    let output = output?;
     if output.status.success() {
         return Ok(output);
     }
@@ -540,24 +536,20 @@ pub(super) fn issue_closing_pull_requests(
 ) -> homeboy::core::Result<Vec<String>> {
     const QUERY: &str = "query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){issue(number:$number){closedByPullRequestsReferences(first:20,includeClosedPrs:false){nodes{url state}}}}}";
     let output = task_url_github_lookup(
-        || {
-            let mut command = std::process::Command::new("gh");
-            command.args([
-                "api",
-                "graphql",
-                "-f",
-                &format!("query={QUERY}"),
-                "-f",
-                &format!("owner={owner}"),
-                "-f",
-                &format!("repo={repo}"),
-                "-F",
-                &format!("number={number}"),
-                "--jq",
-                ".data.repository.issue.closedByPullRequestsReferences.nodes",
-            ]);
-            command
-        },
+        homeboy_core::git::GhClient::for_host("github.com").output(&[
+            "api",
+            "graphql",
+            "-f",
+            &format!("query={QUERY}"),
+            "-f",
+            &format!("owner={owner}"),
+            "-f",
+            &format!("repo={repo}"),
+            "-F",
+            &format!("number={number}"),
+            "--jq",
+            ".data.repository.issue.closedByPullRequestsReferences.nodes",
+        ]),
         "issue's linked PRs",
         url,
     )?;
@@ -770,19 +762,21 @@ pub(super) fn cook_pull_request_refs(
     path: Option<&Path>,
     url: &str,
 ) -> homeboy::core::Result<(String, String)> {
+    let cwd = if url.starts_with("https://github.com/") {
+        None
+    } else {
+        path.filter(|path| path.is_dir())
+    };
+    let client = cwd
+        .map(homeboy_core::git::GhClient::for_checkout)
+        .unwrap_or_else(|| homeboy_core::git::GhClient::for_host("github.com"));
     let output = task_url_github_lookup(
-        || {
-            let mut command = std::process::Command::new("gh");
-            command.args(["pr", "view", url, "--json", "baseRefName,headRefName"]);
-            // Full GitHub URLs identify their repository without a checkout.
-            // Even for relative PR identifiers, never pass a missing path to
-            // process spawning.
-            if !url.starts_with("https://github.com/") {
-                if let Some(path) = path.filter(|path| path.is_dir()) {
-                    command.current_dir(path);
-                }
-            }
-            command
+        match cwd {
+            Some(cwd) => client.output_in_checkout(
+                &["pr", "view", url, "--json", "baseRefName,headRefName"],
+                cwd,
+            ),
+            None => client.output(&["pr", "view", url, "--json", "baseRefName,headRefName"]),
         },
         "canonical pull request refs",
         url,
@@ -880,10 +874,11 @@ pub(super) fn project_preview_dirty_admission(provision: &mut Value) {
     let Some(path) = provision.get("path").and_then(Value::as_str) else {
         return;
     };
-    let output = Command::new("git")
-        .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
-        .current_dir(path)
-        .output();
+    let output = homeboy_core::git::run_git_output(
+        path.as_ref(),
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        "git",
+    );
     let Ok(output) = output else {
         return;
     };

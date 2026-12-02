@@ -187,10 +187,10 @@ fn results_reject_missing_empty_and_skipped_evaluation() {
 #[test]
 fn concurrent_compares_own_refs_and_candidate_files_and_fail_closed() {
     let repo = tempfile::tempdir().unwrap();
-    git(repo.path(), &["init", "--quiet"]);
+    homeboy_test_support::git::run(repo.path(), &["init", "--quiet"]);
     std::fs::write(repo.path().join("candidate"), "committed").unwrap();
-    git(repo.path(), &["add", "."]);
-    git(repo.path(), &["commit", "--quiet", "-m", "fixture"]);
+    homeboy_test_support::git::run(repo.path(), &["add", "."]);
+    homeboy_test_support::git::run(repo.path(), &["commit", "--quiet", "-m", "fixture"]);
     std::fs::write(repo.path().join("candidate"), "dirty").unwrap();
     let run = |id: usize, tools: Vec<String>, runner: &str| {
         let artifacts = tempfile::tempdir().unwrap();
@@ -256,19 +256,6 @@ fn concurrent_compares_own_refs_and_candidate_files_and_fail_closed() {
     }
 }
 
-fn git(root: &Path, args: &[&str]) {
-    let status = Command::new("git")
-        .args(args)
-        .current_dir(root)
-        .env("GIT_AUTHOR_NAME", "t")
-        .env("GIT_AUTHOR_EMAIL", "t@example.test")
-        .env("GIT_COMMITTER_NAME", "t")
-        .env("GIT_COMMITTER_EMAIL", "t@example.test")
-        .status()
-        .unwrap();
-    assert!(status.success(), "git {args:?}");
-}
-
 /// End to end: both sides run in their own revision, a backgrounded
 /// long-lived process (standing in for `php -S`) is torn down, the worktree is
 /// removed, and the artifact asserts zero leftover process scopes.
@@ -277,12 +264,12 @@ fn git(root: &Path, args: &[&str]) {
 fn compare_runs_both_sides_and_leaves_no_processes_or_worktrees() {
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();
-    git(root, &["init", "--quiet"]);
+    homeboy_test_support::git::run(root, &["init", "--quiet"]);
     std::fs::write(root.join("blocker.txt"), "missing-block\n").unwrap();
-    git(root, &["add", "."]);
-    git(root, &["commit", "--quiet", "-m", "base"]);
+    homeboy_test_support::git::run(root, &["add", "."]);
+    homeboy_test_support::git::run(root, &["commit", "--quiet", "-m", "base"]);
     std::fs::write(root.join("blocker.txt"), "").unwrap();
-    git(root, &["commit", "--quiet", "-am", "head"]);
+    homeboy_test_support::git::run(root, &["commit", "--quiet", "-am", "head"]);
 
     let corpus = tempfile::tempdir().unwrap();
     let artifacts = tempfile::tempdir().unwrap();
@@ -397,10 +384,10 @@ fn gate_evidence_round_trips_through_its_marker_line() {
 fn worktree_head_gate_passes_when_unchanged_and_fails_on_regression() {
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();
-    git(root, &["init", "--quiet"]);
+    homeboy_test_support::git::run(root, &["init", "--quiet"]);
     std::fs::write(root.join("blocker.txt"), "").unwrap();
-    git(root, &["add", "."]);
-    git(root, &["commit", "--quiet", "-m", "base"]);
+    homeboy_test_support::git::run(root, &["add", "."]);
+    homeboy_test_support::git::run(root, &["commit", "--quiet", "-m", "base"]);
 
     let corpus = tempfile::tempdir().unwrap();
     let runner = r#"b=$(cat blocker.txt); if [ -n "$b" ]; then bl="[\"$b\"]"; else bl="[]"; fi; printf '{"routes":[{"route":"/home","content":"same","blockers":%s}]}' "$bl" > "$HOMEBOY_BENCH_COMPARE_RESULTS""#;

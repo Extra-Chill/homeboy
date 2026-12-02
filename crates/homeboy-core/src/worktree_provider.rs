@@ -693,10 +693,9 @@ mod tests {
                     "init",
                 ],
             ] {
-                let status = std::process::Command::new("git")
-                    .args(args)
-                    .current_dir(&checkout)
-                    .status()
+                let status = homeboy_test_support::git::GitFixture::new(&checkout)
+                    .try_execute(&args)
+                    .map(|output| output.status)
                     .expect("git");
                 assert!(status.success(), "git {args:?}");
             }
@@ -821,24 +820,21 @@ mod tests {
                 vec!["config", "user.email", "homeboy@example.test"],
                 vec!["config", "user.name", "Homeboy Test"],
             ] {
-                assert!(std::process::Command::new("git")
-                    .args(args)
-                    .current_dir(source.path())
-                    .status()
+                assert!(homeboy_test_support::git::GitFixture::new(source.path())
+                    .try_execute(&args)
+                    .map(|output| output.status)
                     .expect("initialize source")
                     .success());
             }
             std::fs::write(source.path().join("README"), "fixture\n").expect("source file");
-            assert!(std::process::Command::new("git")
-                .args(["add", "README"])
-                .current_dir(source.path())
-                .status()
+            assert!(homeboy_test_support::git::GitFixture::new(source.path())
+                .try_execute(&["add", "README"])
+                .map(|output| output.status)
                 .expect("stage source")
                 .success());
-            assert!(std::process::Command::new("git")
-                .args(["commit", "-q", "-m", "fixture"])
-                .current_dir(source.path())
-                .status()
+            assert!(homeboy_test_support::git::GitFixture::new(source.path())
+                .try_execute(&["commit", "-q", "-m", "fixture"])
+                .map(|output| output.status)
                 .expect("commit source")
                 .success());
             crate::test_support::write_component_registration(
@@ -847,16 +843,15 @@ mod tests {
                 source.path(),
             );
             let valid = home.path().join("fixture@valid");
-            assert!(std::process::Command::new("git")
-                .args([
+            assert!(homeboy_test_support::git::GitFixture::new(source.path())
+                .try_execute(&[
                     "worktree",
                     "add",
                     "-b",
                     "valid",
                     valid.to_str().expect("UTF-8 worktree path"),
                 ])
-                .current_dir(source.path())
-                .status()
+                .map(|output| output.status)
                 .expect("create native worktree")
                 .success());
             worktree::record_active_for_test("fixture@valid", &valid);
@@ -1011,24 +1006,21 @@ mod tests {
                 vec!["config", "user.email", "homeboy@example.test"],
                 vec!["config", "user.name", "Homeboy Test"],
             ] {
-                assert!(std::process::Command::new("git")
-                    .args(args)
-                    .current_dir(&source)
-                    .status()
+                assert!(homeboy_test_support::git::GitFixture::new(&source)
+                    .try_execute(&args)
+                    .map(|output| output.status)
                     .expect("initialize source")
                     .success());
             }
             std::fs::write(source.join("README"), "fixture\n").expect("fixture file");
-            assert!(std::process::Command::new("git")
-                .args(["add", "README"])
-                .current_dir(&source)
-                .status()
+            assert!(homeboy_test_support::git::GitFixture::new(&source)
+                .try_execute(&["add", "README"])
+                .map(|output| output.status)
                 .expect("stage fixture")
                 .success());
-            assert!(std::process::Command::new("git")
-                .args(["commit", "-q", "-m", "fixture"])
-                .current_dir(&source)
-                .status()
+            assert!(homeboy_test_support::git::GitFixture::new(&source)
+                .try_execute(&["commit", "-q", "-m", "fixture"])
+                .map(|output| output.status)
                 .expect("commit fixture")
                 .success());
             crate::test_support::write_component_registration(home.path(), "fixture", &source);
@@ -1051,16 +1043,14 @@ mod tests {
             assert!(resolve_native_worktree_mutation_target(&created.record.id)
                 .expect("resolve dirty task mutation target")
                 .is_some());
-            assert!(std::process::Command::new("git")
-                .args(["add", "change"])
-                .current_dir(&path)
-                .status()
+            assert!(homeboy_test_support::git::GitFixture::new(&path)
+                .try_execute(&["add", "change"])
+                .map(|output| output.status)
                 .expect("stage candidate")
                 .success());
-            assert!(std::process::Command::new("git")
-                .args(["commit", "-q", "-m", "candidate"])
-                .current_dir(&path)
-                .status()
+            assert!(homeboy_test_support::git::GitFixture::new(&path)
+                .try_execute(&["commit", "-q", "-m", "candidate"])
+                .map(|output| output.status)
                 .expect("commit candidate")
                 .success());
 

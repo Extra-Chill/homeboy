@@ -2,7 +2,6 @@
 //! merge, and ready-for-review — plus the shared PR-list JSON parser and merge-method validator.
 
 use std::path::Path;
-use std::process::Command;
 
 use crate::error::{Error, Result};
 
@@ -260,15 +259,13 @@ pub fn pr_find_with_token(
         .as_deref()
         .and_then(|head| head.split_once(':'))
     {
-        let mut values: Vec<serde_json::Value> = serde_json::from_str(&raw)
-            .map_err(|error| Error::git_command_failed(error.to_string()))?;
+        let mut values: Vec<serde_json::Value> = serde_json::from_str(&raw)?;
         values.retain(|value| {
             value["headRepositoryOwner"]["login"]
                 .as_str()
                 .is_some_and(|login| login.eq_ignore_ascii_case(owner))
         });
-        serde_json::to_string(&values)
-            .map_err(|error| Error::git_command_failed(error.to_string()))?
+        serde_json::to_string(&values)?
     } else {
         raw
     };
@@ -319,20 +316,13 @@ pub fn pr_find_by_commit(
         args.push(repo.to_string());
     }
 
-    let mut command = Command::new("gh");
-    command.args(&args).current_dir(repo_path);
-    if client.host() != "github.com" {
-        command.env("GH_HOST", client.host());
-    }
-    let output = command
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| {
-            Error::git_command_failed(format!(
-                "gh pr list --search: {} (is `gh` installed and authenticated?)",
-                e
-            ))
-        })?;
+    let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
+    let output = client.output_in_checkout(&refs, repo_path).map_err(|e| {
+        Error::git_command_failed(format!(
+            "gh pr list --search: {} (is `gh` installed and authenticated?)",
+            e
+        ))
+    })?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);

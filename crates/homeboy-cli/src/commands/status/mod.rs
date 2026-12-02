@@ -1562,7 +1562,8 @@ mod tests {
     fn assert_hung_probe_is_bounded(needle: &str, expected_component: &str) {
         with_hung_git_probe(needle, |pid_file| {
             let (_dir, repo) = make_committed_git_repo("bounded-status");
-            run_git(&repo, &["tag", "v0.1.0"]);
+            homeboy_test_support::git::GitFixture::with_identity(&repo, "t", "t@t")
+                .run(&["tag", "v0.1.0"]);
             let component = component::Component {
                 id: expected_component.to_string(),
                 local_path: repo.to_string_lossy().to_string(),
@@ -2145,10 +2146,13 @@ mod tests {
         crate::test_support::with_isolated_home(|home| {
             let primary = home.path().join("fixture");
             fs::create_dir_all(&primary).expect("primary directory");
-            run_git(&primary, &["init"]);
+            homeboy_test_support::git::GitFixture::with_identity(&primary, "t", "t@t")
+                .run(&["init"]);
             fs::write(primary.join("file.txt"), "seed\n").expect("seed file");
-            run_git(&primary, &["add", "."]);
-            run_git(&primary, &["commit", "-m", "seed"]);
+            homeboy_test_support::git::GitFixture::with_identity(&primary, "t", "t@t")
+                .run(&["add", "."]);
+            homeboy_test_support::git::GitFixture::with_identity(&primary, "t", "t@t")
+                .run(&["commit", "-m", "seed"]);
 
             let registration_dir = home.path().join(".config/homeboy/components");
             fs::create_dir_all(&registration_dir).expect("registration directory");
@@ -2161,10 +2165,13 @@ mod tests {
             let registration_before = fs::read_to_string(&registration).expect("registration");
 
             let worktree = home.path().join("fixture@task");
-            run_git(
-                &primary,
-                &["worktree", "add", "-b", "task", worktree.to_str().unwrap()],
-            );
+            homeboy_test_support::git::GitFixture::with_identity(&primary, "t", "t@t").run(&[
+                "worktree",
+                "add",
+                "-b",
+                "task",
+                worktree.to_str().unwrap(),
+            ]);
 
             let original_cwd = env::current_dir().expect("current directory");
             env::set_current_dir(&worktree).expect("set worktree cwd");
@@ -2193,19 +2200,6 @@ mod tests {
                 "status must not attach the ephemeral worktree path"
             );
         });
-    }
-
-    fn run_git(repo: &std::path::Path, args: &[&str]) {
-        let status = Command::new("git")
-            .args(args)
-            .current_dir(repo)
-            .env("GIT_AUTHOR_NAME", "t")
-            .env("GIT_AUTHOR_EMAIL", "t@t")
-            .env("GIT_COMMITTER_NAME", "t")
-            .env("GIT_COMMITTER_EMAIL", "t@t")
-            .status()
-            .expect("git command");
-        assert!(status.success(), "git {:?} failed", args);
     }
 
     /// Component enrichment flags need an explicit scope, and `--full` rejects
@@ -2291,28 +2285,33 @@ mod tests {
         assert!(default_origin_branch(&repo.to_string_lossy(), &StatusBudget::new()).is_none());
 
         // Without origin/HEAD, a conventional remote-tracking ref is used.
-        run_git(&repo, &["update-ref", "refs/remotes/origin/trunk", "HEAD"]);
+        homeboy_test_support::git::GitFixture::with_identity(&repo, "t", "t@t").run(&[
+            "update-ref",
+            "refs/remotes/origin/trunk",
+            "HEAD",
+        ]);
         assert_eq!(
             default_origin_branch(&repo.to_string_lossy(), &StatusBudget::new()).as_deref(),
             Some("origin/trunk")
         );
 
         // Conventional fallback order prefers main over trunk...
-        run_git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        homeboy_test_support::git::GitFixture::with_identity(&repo, "t", "t@t").run(&[
+            "update-ref",
+            "refs/remotes/origin/main",
+            "HEAD",
+        ]);
         assert_eq!(
             default_origin_branch(&repo.to_string_lossy(), &StatusBudget::new()).as_deref(),
             Some("origin/main")
         );
 
         // ...but an explicit origin/HEAD symbolic ref wins over that order.
-        run_git(
-            &repo,
-            &[
-                "symbolic-ref",
-                "refs/remotes/origin/HEAD",
-                "refs/remotes/origin/trunk",
-            ],
-        );
+        homeboy_test_support::git::GitFixture::with_identity(&repo, "t", "t@t").run(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/trunk",
+        ]);
         assert_eq!(
             default_origin_branch(&repo.to_string_lossy(), &StatusBudget::new()).as_deref(),
             Some("origin/trunk")

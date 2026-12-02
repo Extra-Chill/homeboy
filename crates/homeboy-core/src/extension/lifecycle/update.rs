@@ -6,7 +6,6 @@
 //! the structural line/item thresholds (#5241).
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use homeboy_core::error::{Error, Result};
 use homeboy_core::git;
@@ -613,10 +612,8 @@ pub fn extension_update_dirty_paths(git_root: &Path, extension_dir: &Path) -> Op
         return Some(Vec::new());
     }
 
-    let Ok(output) = Command::new("git")
-        .args(["status", "--porcelain=v1"])
-        .current_dir(git_root)
-        .output()
+    let Ok(output) =
+        crate::git::run_git_output(git_root.as_ref(), &["status", "--porcelain=v1"], "git")
     else {
         return None;
     };
@@ -790,16 +787,11 @@ fn refresh_linked_extension_install(
 /// The gate prevents this from resetting a pre-existing dirty user worktree.
 fn restore_linked_checkout(git_root: &Path, branch: Option<&str>, revision: Option<&str>) {
     if let Some(branch) = branch {
-        let _ = Command::new("git")
-            .args(["checkout", branch])
-            .current_dir(git_root)
-            .output();
+        let _ = crate::git::run_git_output(git_root.as_ref(), &["checkout", branch], "git");
     }
     if let Some(revision) = revision {
-        let _ = Command::new("git")
-            .args(["reset", "--hard", revision])
-            .current_dir(git_root)
-            .output();
+        let _ =
+            crate::git::run_git_output(git_root.as_ref(), &["reset", "--hard", revision], "git");
     }
 }
 
@@ -1125,10 +1117,9 @@ mod transaction_tests {
     }
 
     fn git_succeeds(path: &Path, args: &[&str]) -> bool {
-        Command::new("git")
-            .args(args)
-            .current_dir(path)
-            .status()
+        homeboy_test_support::git::GitFixture::new(path.as_ref())
+            .try_execute(args)
+            .map(|output| output.status)
             .is_ok_and(|status| status.success())
     }
 }
