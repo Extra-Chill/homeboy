@@ -926,10 +926,16 @@ pub(super) fn gate_failure_diagnostic(failure: &Value) -> CollectedDiagnostic {
         .map(|code| format!(" (exit {code})"))
         .unwrap_or_default();
     let tail = failure["output_tail"].as_str().unwrap_or_default();
+    let message = failure["message"]
+        .as_str()
+        .map(|message| format!(": {message}"))
+        .unwrap_or_default();
     CollectedDiagnostic {
         task_id: failure["gate"].as_str().unwrap_or("gate").to_string(),
         class: format!("gate.{reason}"),
-        message: format!("{reason}{exit}\n{tail}").trim().to_string(),
+        message: format!("{reason}{exit}{message}\n{tail}")
+            .trim()
+            .to_string(),
         source: "gate_failure".to_string(),
         data: json!({ "command": failure["command"], "artifact": failure["artifact"] }),
     }

@@ -15,6 +15,8 @@ use homeboy::agents::agent_task_lifecycle::{
 fn status_args(run_id: &str, full: bool, exact: bool, strict_subject_exit: bool) -> StatusArgs {
     StatusArgs {
         run_id: run_id.to_string(),
+        more_run_ids: Vec::new(),
+        all: false,
         full,
         exact,
         strict_subject_exit,

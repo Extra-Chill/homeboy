@@ -4203,7 +4203,9 @@ fn project_summary_fields(
             crate::agent_task_service::recorded_promotion_report(&record.metadata)
                 .ok()
                 .flatten()
-                .and_then(|report| crate::agent_task_service::gate_failure_projection(&report))
+                .and_then(|report| {
+                    crate::agent_task_service::gate_failure_projection(&report, fence)
+                })
                 .filter(|failure| failure["error_code"] == "runner.lab_transport_failure")
         {
             resource.state = ControlPlaneState::Blocked;

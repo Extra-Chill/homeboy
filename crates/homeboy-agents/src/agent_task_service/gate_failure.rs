@@ -3,7 +3,12 @@ use serde_json::{json, Value};
 
 /// Project the first rejecting gate, including native Lab execution evidence.
 /// Successful reports (including accepted inherited failures) are not failures.
-pub fn gate_failure_projection(promotion: &Value) -> Option<Value> {
+///
+/// `cancellation` is the Cook's mission cancellation fence
+/// ([`crate::agent_task_lifecycle::cook_cancellation_fence`]). A gate that
+/// stopped without a verdict under that fence was cancelled, not starved of
+/// its environment.
+pub fn gate_failure_projection(promotion: &Value, cancellation: Option<&Value>) -> Option<Value> {
     let gates = promotion.get("deterministic_gates")?.as_array()?;
     let (index, gate) = gates.iter().enumerate().find(|(_, gate)| {
         matches!(
@@ -11,13 +16,87 @@ pub fn gate_failure_projection(promotion: &Value) -> Option<Value> {
             Some("failed" | "failure" | "unavailable" | "deferred")
         )
     })?;
+    Some(project_gate(
+        promotion,
+        index,
+        gate,
+        cancellation,
+        GATE_FAILURE_OUTPUT_TAIL_LINES,
+    ))
+}
+
+/// Output lines the rejecting gate's projection retains.
+const GATE_FAILURE_OUTPUT_TAIL_LINES: usize = 40;
+
+/// Output lines each gate in [`gate_failure_summaries`] retains.
+const GATE_FAILURE_SUMMARY_TAIL_LINES: usize = 10;
+
+/// Characters each gate in [`gate_failure_summaries`] retains of its tail.
+const GATE_FAILURE_SUMMARY_TAIL_CHARS: usize = 1024;
+
+/// Every failed or `accepted_inherited_failure` gate, projected like
+/// [`gate_failure_projection`] but bounded to what a status line needs: the
+/// gate, its reason, exit code, a short output tail and the artifact handle
+/// of its full output (#19838).
+pub fn gate_failure_summaries(promotion: &Value) -> Vec<Value> {
+    promotion
+        .get("deterministic_gates")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter(|(_, gate)| {
+            matches!(
+                gate["status"].as_str(),
+                Some("failed" | "failure" | "accepted_inherited_failure")
+            )
+        })
+        .map(|(index, gate)| {
+            let failure = project_gate(
+                promotion,
+                index,
+                gate,
+                None,
+                GATE_FAILURE_SUMMARY_TAIL_LINES,
+            );
+            let tail = failure["output_tail"].as_str().map(|tail| {
+                let skip = tail
+                    .chars()
+                    .count()
+                    .saturating_sub(GATE_FAILURE_SUMMARY_TAIL_CHARS);
+                tail.chars().skip(skip).collect::<String>()
+            });
+            json!({
+                "gate": failure["gate"],
+                "reason": failure["reason"],
+                "command": failure["command"],
+                "exit_code": failure["exit_code"],
+                "message": failure["message"],
+                "output_tail": tail,
+                "artifact": failure["artifact"],
+            })
+        })
+        .collect()
+}
+
+fn project_gate(
+    promotion: &Value,
+    index: usize,
+    gate: &Value,
+    cancellation: Option<&Value>,
+    tail_lines: usize,
+) -> Value {
     let text = |path: &str| gate.pointer(path).and_then(Value::as_str);
+    let inherited = text("/status") == Some("accepted_inherited_failure");
     let unavailable = matches!(text("/status"), Some("unavailable" | "deferred"));
     // A gate whose environment failed before a verdict (a Homeboy setup error,
     // a missing tool, disk exhaustion) is infrastructure, not a candidate
     // failure: its next step is a re-gate, not another provider attempt.
     let environment = text("/failure_evidence/classification") == Some("environment");
-    let termination = if text("/termination") == Some("cancelled") {
+    let fenced = cancellation.filter(|_| {
+        unavailable || (environment && text("/termination").unwrap_or("completed") == "completed")
+    });
+    let termination = if text("/termination") == Some("cancelled") || fenced.is_some() {
         "cancelled"
     } else if unavailable {
         "unavailable"
@@ -26,10 +105,14 @@ pub fn gate_failure_projection(promotion: &Value) -> Option<Value> {
             .or_else(|| text("/lab_receipt/termination"))
             .unwrap_or("completed")
     };
-    let reason = if unavailable || (environment && termination == "completed") {
+    let reason = if termination == "cancelled" {
+        "cancelled"
+    } else if unavailable || (environment && termination == "completed") {
         "gate_environment_unavailable"
     } else if matches!(termination, "timed_out" | "no_progress" | "cancelled") {
         termination
+    } else if inherited {
+        "accepted_inherited_failure"
     } else if text("/baseline_comparison/result") == Some("baseline_red")
         || promotion["reason_code"] == "baseline_red"
     {
@@ -76,7 +159,7 @@ pub fn gate_failure_projection(promotion: &Value) -> Option<Value> {
                 .collect::<Vec<_>>()
                 .join("\n"),
         };
-        let combined = if combined.is_empty() && unavailable {
+        let combined = if combined.is_empty() && unavailable && fenced.is_none() {
             text("/lab_receipt/diagnostic/details/diagnostic/details/stderr")
                 .or_else(|| text("/lab_receipt/diagnostic/details/stderr"))
                 .or_else(|| text("/lab_receipt/diagnostic/message"))
@@ -87,9 +170,11 @@ pub fn gate_failure_projection(promotion: &Value) -> Option<Value> {
         };
         let plain = strip_escaped_ansi(&crate::agent_task_review_dossier::plain_text(&combined));
         let lines = plain.lines().collect::<Vec<_>>();
-        homeboy_core::redaction::redact_string(&lines[lines.len().saturating_sub(40)..].join("\n"))
+        homeboy_core::redaction::redact_string(
+            &lines[lines.len().saturating_sub(tail_lines)..].join("\n"),
+        )
     });
-    let transport = unavailable
+    let transport = (unavailable && fenced.is_none())
         .then(|| transport_diagnostic(&gate["lab_receipt"]))
         .flatten();
     // A materialized `--verify @file` program is named by its content hash,
@@ -108,23 +193,52 @@ pub fn gate_failure_projection(promotion: &Value) -> Option<Value> {
             index + 1
         ),
     };
+    let cancelled = fenced.map(|fence| {
+        json!({
+            "actor": fence["actor"].as_str().unwrap_or("operator"),
+            "at": fence["cancelled_at"],
+            "reason": fence["reason"],
+        })
+    });
+    let message = match (transport, cancelled.as_ref()) {
+        (Some(cause), _) => cause["message"].as_str().map(str::to_owned),
+        (None, Some(cancel)) => Some(format!(
+            "cancelled by {} at {}",
+            cancel["actor"].as_str().unwrap_or("operator"),
+            cancel["at"].as_str().unwrap_or("unknown time")
+        )),
+        (None, None) => {
+            let summary = text("/failure_evidence/summary")
+                .filter(|summary| !summary.trim().is_empty())
+                .map(homeboy_core::redaction::redact_string);
+            // An accepted inherited failure is one the baseline shares.
+            match (inherited, summary) {
+                (true, Some(summary)) => {
+                    Some(format!("the baseline failed the same way: {summary}"))
+                }
+                (true, None) => Some("the baseline failed the same way".to_string()),
+                (false, summary) => summary,
+            }
+        }
+    };
     let test_counts = revealed
         .then(|| nested.as_ref().and_then(|nested| nested.counts.clone()))
         .flatten();
-    Some(json!({
+    json!({
         "gate": gate_name,
         "command": command,
         "failed_tests": failed_tests,
         "test_counts": test_counts,
         "exit_code": gate.get("exit_code").or_else(|| gate.pointer("/lab_receipt/exit_code")).or_else(|| gate.pointer("/failure_evidence/exit_code")),
         "error_code": transport.and_then(|cause| cause["code"].as_str()),
-        "message": transport.and_then(|cause| cause["message"].as_str()),
+        "message": message,
+        "cancellation": cancelled,
         "next_action": transport.and_then(|cause| transport_next_action(cause)),
         "termination": termination,
         "reason": reason,
         "output_tail": output_tail,
         "artifact": gate.pointer("/lab_receipt/artifact_ref").or_else(|| gate.get("artifact_ref")),
-    }))
+    })
 }
 
 /// Maximum failing test ids surfaced on the failure projection.
@@ -326,7 +440,7 @@ mod tests {
                 "details": {"reasons": ["not_connected"], "next_action": "homeboy runner connect homeboy-lab"}
             }}
         }]});
-        let failure = gate_failure_projection(&report).unwrap();
+        let failure = gate_failure_projection(&report, None).unwrap();
         assert_eq!(failure["error_code"], "runner.lab_transport_failure");
         assert_eq!(failure["next_action"], "homeboy runner connect homeboy-lab");
         assert!(failure["message"]
@@ -344,7 +458,7 @@ mod tests {
             "id": "gate-1", "status": "failed", "exit_code": 1,
             "stdout": "\"stdout_tail\": \" \\u001b[32m✓\\u001b[39m a.test.ts\n\\^[[31m✗\\^[[39m b.test.ts\n\u{1b}[1mdone\u{1b}[0m",
         }]});
-        let failure = gate_failure_projection(&report).unwrap();
+        let failure = gate_failure_projection(&report, None).unwrap();
         let tail = failure["output_tail"].as_str().unwrap();
         assert!(!tail.contains("\\^[") && !tail.contains("\\u001b") && !tail.contains('\u{1b}'));
         assert!(
@@ -372,7 +486,7 @@ mod tests {
                 "stdout_tail": format!("{{\"success\":false,\"diagnostics\":{{\"message\":\"{setup_error}\"}}}}"),
             }
         }]});
-        let failure = gate_failure_projection(&report).expect("failed gate");
+        let failure = gate_failure_projection(&report, None).expect("failed gate");
         assert_eq!(failure["reason"], "gate_environment_unavailable");
         assert!(failure["output_tail"]
             .as_str()
@@ -384,7 +498,7 @@ mod tests {
         let mut candidate = report.clone();
         candidate["deterministic_gates"][0]["failure_evidence"]["classification"] =
             json!("candidate_code");
-        let failure = gate_failure_projection(&candidate).expect("failed gate");
+        let failure = gate_failure_projection(&candidate, None).expect("failed gate");
         assert_eq!(failure["reason"], "gate_failed");
     }
 }

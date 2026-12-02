@@ -17,6 +17,7 @@ use clap::CommandFactory;
 /// (always present, `[]` when empty) and has a serialization test beside its
 /// handler asserting that.
 const ENTITY_LIST_COMMANDS: &[&str] = &[
+    "agent-task list",
     "component list",
     "extension list",
     "project list",

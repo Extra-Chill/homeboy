@@ -399,6 +399,12 @@ pub(super) fn compact_control_plane_status(value: Value) -> Value {
             compact[key] = bounded_control_plane_value(diagnostic);
         }
     }
+    // Self-bounded at their source (#19838), so carried whole for `--human`.
+    for key in ["gate_failures", "dependency_hydration_steps"] {
+        if let Some(items) = value.get(key) {
+            compact[key] = items.clone();
+        }
+    }
     // Retain the prior canonical blocker and safe retry guidance attached by
     // this command, but never duplicate the complete eligibility matrix.
     if let Some(reason) = value.get("reason").and_then(Value::as_str) {
@@ -456,6 +462,8 @@ pub(super) fn enforce_control_plane_status_budget(mut value: Value) -> Value {
     for field in [
         "lab_snapshot_failure",
         "lab_staging_diagnostic",
+        "dependency_hydration_steps",
+        "gate_failures",
         homeboy_lab_contract::LAB_HOST_TELEMETRY_KEY,
         "publication",
         "candidate",

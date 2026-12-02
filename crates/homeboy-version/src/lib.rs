@@ -230,7 +230,7 @@ mod checkout_less_release_version_tests {
         write_fake_binary(
             &bin_dir.path().join("curl"),
             "#!/bin/sh\ncat > /dev/null 2>&1\nfor arg in \"$@\"; do last=\"$arg\"; done\ncase \"$last\" in\n  \
-             *releases?per_page=*) printf '[{\"tag_name\":\"v1.4.2\"}]\\n200' ;;\n  \
+             *git/matching-refs/tags/*) printf '[]\\n200' ;;\n  \
              *releases/latest*) printf '%s' '{\"tag_name\":\"v1.4.2\"}'; printf '\\n200' ;;\n  \
              *) printf '\\n404' ;;\nesac\n",
         );
