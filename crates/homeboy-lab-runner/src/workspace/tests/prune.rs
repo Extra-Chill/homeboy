@@ -70,6 +70,86 @@ fn rooted_local_runner(roots: &homeboy_core::paths::PathRoots, id: &str, workspa
     .expect("write runner config");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn prune_materialization_stages_reclaims_dead_owners_and_old_legacy_scratch() {
+    crate::test_support::with_isolated_home(|_| {
+        use std::io::{BufRead, BufReader};
+
+        let roots = homeboy_core::paths::PathRoots::from_environment().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let id = "lab-stage-prune";
+        rooted_local_runner(&roots, id, root.path());
+        let scratch = root.path().join(".homeboy-tmp");
+        fs::create_dir(&scratch).unwrap();
+        let dead = scratch.join(".materialization.owned.Dead0001");
+        let live = scratch.join(".materialization.owned.Live0001");
+        // Simulate the remote shell's owner record and inherited directory lock.
+        let owner = |path: &Path| {
+            fs::create_dir(path).unwrap();
+            let mut child = Command::new("sh")
+                .args(["-ec", r#"exec 9<"$1"; flock -x 9; printf 'attempt=%s\npid=%s\n' "${1##*.}" "$$" > "$1/.owner"; echo ready; read -r line"#, "sh"])
+                .arg(path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn().unwrap();
+            let mut ready = String::new();
+            BufReader::new(child.stdout.take().unwrap())
+                .read_line(&mut ready)
+                .unwrap();
+            assert_eq!(ready.trim(), "ready");
+            child
+        };
+        let mut crashed = owner(&dead);
+        crashed.kill().unwrap();
+        crashed.wait().unwrap();
+        let mut running = owner(&live);
+        let legacy = scratch.join(".materialization.Legacy01");
+        let recent = scratch.join(".materialization.Recent01");
+        let malformed = scratch.join(".materialization.owned.Bad00001");
+        let unrelated = scratch.join(".materialization.operator-data");
+        for path in [&legacy, &recent, &malformed, &unrelated] {
+            fs::create_dir(path).unwrap();
+        }
+        fs::write(malformed.join(".owner"), "not an owner record").unwrap();
+        fs::File::open(&legacy)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(8 * 86400))
+            .unwrap();
+        let link = scratch.join(".materialization.owned.Link0001");
+        std::os::unix::fs::symlink(&unrelated, &link).unwrap();
+        let prune = |apply, cursor| {
+            prune_workspaces(
+                id,
+                RunnerWorkspacePruneOptions {
+                    apply,
+                    min_age_hours: 0,
+                    limit: 1,
+                    passes: 1,
+                    cursor,
+                    ..RunnerWorkspacePruneOptions::default()
+                },
+            )
+            .unwrap()
+            .0
+        };
+        let preview = prune(false, None);
+        assert_eq!(preview.candidates[0].remote_path, legacy.to_str().unwrap());
+        assert!(legacy.is_dir());
+        let first = prune(true, None);
+        assert_eq!(first.removed[0].remote_path, legacy.to_str().unwrap());
+        let second = prune(true, first.continuation_cursor);
+        assert_eq!(second.removed[0].remote_path, dead.to_str().unwrap());
+        assert!(!legacy.exists() && !dead.exists());
+        assert!(prune(true, second.continuation_cursor).scan_complete);
+        for path in [&live, &recent, &malformed, &unrelated, &link] {
+            assert!(path.exists(), "{} should be retained", path.display());
+        }
+        running.kill().unwrap();
+        running.wait().unwrap();
+    });
+}
+
 #[test]
 fn prune_workspaces_previews_orphans_without_deleting_by_default() {
     crate::test_support::with_isolated_home(|_| {
