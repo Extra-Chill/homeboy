@@ -448,6 +448,14 @@ pub struct TaskWorktreeRegistryQuarantine {
 /// Plan or apply bounded malformed-record quarantine. Every returned record
 /// remains active protection until `clear_task_worktree_registry_quarantine`
 /// records an explicit verified terminal reconciliation.
+///
+/// Binaries of different versions share one registry (a runner daemon, the
+/// CLI and long-running Cooks are upgraded at different moments). A record
+/// that is a well-formed JSON object this binary cannot type was written by
+/// another schema, not corrupted: it stays in place. Applying also restores
+/// any quarantined record that reads cleanly now and whose handle is free, so
+/// records an older binary moved aside come back once a binary that
+/// understands them runs repair.
 pub(crate) fn reconcile_malformed_task_worktree_records(
     apply: bool,
 ) -> Result<Vec<TaskWorktreeRegistryQuarantine>> {
@@ -470,6 +478,9 @@ fn reconcile_malformed_task_worktree_records_with_store(
             return Ok(Vec::new());
         }
         let quarantine = store.join(".quarantine");
+        if apply {
+            restore_readable_quarantines(store, &quarantine)?;
+        }
         let mut entries: Vec<_> = fs::read_dir(&store)
             .map_err(|error| {
                 Error::internal_io(error.to_string(), Some(store.display().to_string()))
@@ -496,6 +507,9 @@ fn reconcile_malformed_task_worktree_records_with_store(
             let Err(error) = read_record_path(&path) else {
                 continue;
             };
+            if written_by_another_schema(&path) {
+                continue;
+            }
             let quarantined_at = chrono::Utc::now().to_rfc3339();
             let name = entry.file_name().to_string_lossy().to_string();
             let quarantined_path = quarantine.join(format!("{name}-{}.json", uuid::Uuid::new_v4()));
@@ -541,6 +555,55 @@ fn reconcile_malformed_task_worktree_records_with_store(
         }
         Ok(quarantined)
     })
+}
+
+/// Whether an unreadable record is a well-formed JSON object this binary cannot
+/// type: another Homeboy schema's record, not corruption.
+fn written_by_another_schema(path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    serde_json::from_str::<serde_json::Value>(&raw).is_ok_and(|value| value.is_object())
+        && serde_json::from_str::<TaskWorktreeRecord>(&raw).is_err()
+}
+
+/// Return quarantined records that read cleanly now to their handle, unless
+/// that handle has since been reused. The quarantined bytes and provenance stay
+/// as evidence; the provenance is marked cleared so it no longer counts as an
+/// active quarantine.
+fn restore_readable_quarantines(store: &Path, quarantine: &Path) -> Result<()> {
+    for mut record in active_task_worktree_registry_quarantines(quarantine)? {
+        let record_path = Path::new(&record.record_path);
+        let quarantined = Path::new(&record.quarantine_path);
+        if record_path.parent() != Some(store)
+            || record_path.exists()
+            || read_record_path(quarantined).is_err()
+        {
+            continue;
+        }
+        let raw = fs::read_to_string(quarantined).map_err(|error| {
+            Error::internal_io(error.to_string(), Some(record.quarantine_path.clone()))
+        })?;
+        crate::io::write_output_file_atomically(
+            record_path,
+            raw,
+            crate::io::OutputWriteOptions::file(),
+        )
+        .map_err(|error| Error::internal_io(error.to_string(), Some(record.record_path.clone())))?;
+        record.cleared_at = Some(chrono::Utc::now().to_rfc3339());
+        let provenance = serde_json::to_string_pretty(&record).map_err(|error| {
+            Error::internal_json(error.to_string(), Some(record.provenance_path.clone()))
+        })?;
+        crate::io::write_output_file_atomically(
+            Path::new(&record.provenance_path),
+            format!("{provenance}\n"),
+            crate::io::OutputWriteOptions::file(),
+        )
+        .map_err(|error| {
+            Error::internal_io(error.to_string(), Some(record.provenance_path.clone()))
+        })?;
+    }
+    Ok(())
 }
 
 /// Mark one retained quarantine as terminally reconciled without deleting its
