@@ -24,7 +24,7 @@ mod probe_tests {
     use super::*;
 
     #[test]
-    fn disconnected_gate_is_blocked_and_connect_precedes_regate() {
+    fn disconnected_gate_is_blocked_and_keeps_transport_guidance() {
         let mut value = json!({"state": "running", "summary": "old"});
         project_gate_failure(
             &mut value,
@@ -34,15 +34,11 @@ mod probe_tests {
                 "error_code": "runner.lab_transport_failure",
                 "message": "not_connected", "next_action": "homeboy runner connect homeboy-lab"
             })),
-            "cook-disconnected",
         );
         assert_eq!(value["state"], "blocked");
         assert_eq!(
-            value["next_commands"],
-            json!([
-                "homeboy runner connect homeboy-lab",
-                "homeboy agent-task recover cook-disconnected --regate"
-            ])
+            value["failure"]["next_action"],
+            "homeboy runner connect homeboy-lab"
         );
         let summary = value["summary"].as_str().unwrap();
         assert!(summary.contains("runner.lab_transport_failure: not_connected"));
@@ -400,29 +396,23 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
             ),
         );
     }
-    // Gate classifications own their recovery guidance. Other diagnoses use
-    // the Cook recovery planner, including its durable no-progress marker.
-    // An admission-failed Cook has no recipe, but `recover` still plans it
-    // (relaunch, or guidance when nothing is legal), so diagnose reads the
-    // same plan instead of suggesting a command `recover` refuses (#18845).
-    let recovery_plan = gate_failure
-        .is_none()
-        .then(|| {
-            let plannable = agent_task_service::load_recipe_for_attempt(run_id)
-                .ok()
-                .flatten()
-                .is_some()
-                || (agent_task_lifecycle::is_unmaterialized_cook_admission(&record)
-                    && !persisted_cook_failure_diagnostic(&record)
-                        .is_some_and(|cause| cause.class == "runner.capacity_busy"));
-            plannable
-                .then(|| agent_task_service::plan_cook_recovery_recorded(run_id).ok())
-                .flatten()
-        })
+    // Retained gate evidence explains the failure; the planner owns what to do.
+    let plannable = agent_task_service::load_recipe_for_attempt(run_id)
+        .ok()
+        .flatten()
+        .is_some()
+        || (agent_task_lifecycle::is_unmaterialized_cook_admission(&record)
+            && !persisted_cook_failure_diagnostic(&record)
+                .is_some_and(|cause| cause.class == "runner.capacity_busy"));
+    let recovery_plan = plannable
+        .then(|| agent_task_service::plan_cook_recovery_recorded(run_id).ok())
         .flatten();
     let recovery_prefix = agent_task_service::cook_recovery_command_prefix_for_record(&record);
-    if gate_failure.is_some() {
-        project_gate_failure(&mut value, gate_failure, run_id);
+    if let Some(failure) = gate_failure {
+        project_gate_failure(&mut value, Some(failure));
+        if let Some(plan) = recovery_plan {
+            attach_gate_recovery_action(&mut value, &plan, &recovery_prefix);
+        }
     } else if let Some(plan) = recovery_plan {
         let actions = cook_diagnose_recovery_actions(
             &plan,
@@ -697,9 +687,17 @@ fn diagnose_controller_resources() -> Value {
     .unwrap_or_else(|| json!({ "state": "probe_timed_out" }))
 }
 
-/// Status and diagnose use the same retained-report projection and action table.
+/// Status and diagnose use the same retained report and recovery plan.
 pub(super) fn attach_gate_failure(value: &mut Value, record: &AgentTaskRunRecord) {
-    project_gate_failure(value, recorded_gate_failure(record), &record.run_id);
+    let failure = recorded_gate_failure(record);
+    let has_failure = failure.is_some();
+    project_gate_failure(value, failure);
+    if has_failure {
+        if let Ok(plan) = agent_task_service::plan_cook_recovery_recorded(&record.run_id) {
+            let prefix = agent_task_service::cook_recovery_command_prefix_for_record(record);
+            attach_gate_recovery_action(value, &plan, &prefix);
+        }
+    }
 }
 
 /// The retained gate failure, read under the Cook's mission cancellation fence.
@@ -713,40 +711,16 @@ fn recorded_gate_failure(record: &AgentTaskRunRecord) -> Option<Value> {
     agent_task_service::gate_failure_projection(&report, fence.as_ref())
 }
 
-pub(super) fn project_gate_failure(value: &mut Value, failure: Option<Value>, run: &str) {
+pub(super) fn project_gate_failure(value: &mut Value, failure: Option<Value>) {
     value["failure"] = failure.clone().unwrap_or(Value::Null);
     let Some(failure) = failure else { return };
-    let (command, description) = agent_task_service::gate_failure_next_action(
-        failure["reason"].as_str().unwrap_or("gate_failed"),
-        &posix_quote_arg(run),
-    );
-    let commands = failure["next_action"]
-        .as_str()
-        .map(|connect| vec![connect.to_string(), command.clone()])
-        .unwrap_or_else(|| vec![command.clone()]);
-    let command = commands.join(" && ");
-    let action = CommandNextAction::new(description.clone(), command.clone());
     if failure["error_code"] == "runner.lab_transport_failure" {
         value["state"] = json!("blocked");
         value["blocker"] = json!({
             "code": failure["error_code"],
             "message": failure["message"],
-            "reason": command,
         });
     }
-    value["next_action"] = json!({"command": command, "description": description});
-    if value["blocker"].is_object() {
-        value["blocker"]["reason"] = json!(command);
-    }
-    value["next_commands"] = json!(commands);
-    value["next_action_basis"] = json!(DIAGNOSE_ACTION_BASIS_DIAGNOSIS);
-    attach_actionable_metadata(
-        value,
-        CommandActionableMetadata {
-            next_actions: vec![action],
-            ..Default::default()
-        },
-    );
     if value.get("summary").is_some() {
         let failed_tests = failure["failed_tests"]
             .as_array()
@@ -781,6 +755,36 @@ pub(super) fn project_gate_failure(value: &mut Value, failure: Option<Value>, ru
             failure["artifact"].as_str().unwrap_or("unavailable")
         ));
     }
+}
+
+fn attach_gate_recovery_action(
+    value: &mut Value,
+    plan: &agent_task_service::CookRecoveryPlan,
+    prefix: &str,
+) {
+    let mut action = cook_diagnose_next_action(&plan.step, prefix, &plan.run_id);
+    let mut commands = Vec::new();
+    if plan.step == CookRecoveryStep::Regate {
+        if let Some(connect) = value["failure"]["next_action"].as_str() {
+            commands.push(connect.to_string());
+        }
+    }
+    commands.push(action.command);
+    action.command = commands.join(" && ");
+    value["next_action"] = json!({"command": action.command, "description": action.label});
+    if value["blocker"].is_object() {
+        value["blocker"]["reason"] = json!(action.command);
+    }
+    value["recovery_step"] = json!(plan.step);
+    value["next_commands"] = json!(commands);
+    value["next_action_basis"] = json!(DIAGNOSE_ACTION_BASIS_DIAGNOSIS);
+    attach_actionable_metadata(
+        value,
+        CommandActionableMetadata {
+            next_actions: vec![action],
+            ..Default::default()
+        },
+    );
 }
 
 pub(super) fn cook_diagnose_recovery_actions(

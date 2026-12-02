@@ -2949,6 +2949,119 @@ fn recover_public_entry_returns_before_blocking_gate_and_records_daemon_result()
     });
 }
 
+#[test]
+fn diagnose_and_recover_share_the_gate_recovery_step() {
+    // Exercise the public command path with the CLI's production stack budget.
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(assert_gate_recovery_steps)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn assert_gate_recovery_steps() {
+    use homeboy::agents::{agent_task_feedback::CookFeedbackStore, agent_task_service as service};
+    for (status, classification, override_gates, expected) in [
+        ("failed", "candidate_code", false, "repair"),
+        ("failed", "environment", false, "regate"),
+        ("unavailable", "environment", false, "regate"),
+        ("failed", "candidate_code", true, "regate"),
+    ] {
+        with_temp_home(|| {
+            let cook_id = "cook-gate-recovery";
+            let run_id = "cook-gate-recovery-attempt-1";
+            persist_candidateless_cook(cook_id, run_id, None);
+            let recipes = service::CookRecipeStore::from_current_data_root().unwrap();
+            let mut recipe = recipes.load_recipe(cook_id).unwrap();
+            recipe.retry_budget["max_attempts"] = json!(2);
+            recipes.persist_recipe(&recipe).unwrap();
+            let store = test_lifecycle_store();
+            let sha = "b".repeat(40);
+            let message = "fixture test failed: expected candidate to preserve the invariant";
+            store.record_promotion(run_id, json!({
+                "status": if status == "unavailable" { "gate_environment_unavailable" } else { "gate_failed" },
+                "source": {"kind": "run", "task_id": "provider", "run_id": run_id},
+                "to_worktree": "fixture@legacy-null-model",
+                "target": {"worktree": "fixture@legacy-null-model"},
+                "candidate": {"base_sha": "a".repeat(40), "candidate_sha": sha, "tree_sha": "c".repeat(40)},
+                "deterministic_gates": [{
+                    "id": "verify", "status": status, "command": ["sh", "-c", "false"], "exit_code": 1,
+                    "failure_evidence": {"classification": classification, "summary": message,
+                        "command": "false", "exit_code": 1, "agent_feedback": message}
+                }],
+                "operator_notification": {"status": "blocked", "message": message}
+            })).unwrap();
+            let invoke = |args: &[&str]| {
+                let cli = Cli::try_parse_from(
+                    ["homeboy", "agent-task"]
+                        .into_iter()
+                        .chain(args.iter().copied()),
+                )
+                .unwrap();
+                let Commands::AgentTask(args) = cli.command else {
+                    panic!("agent-task")
+                };
+                let (report, exit) = super::super::run(args).unwrap();
+                assert_eq!(exit, 0, "{report:#}");
+                report
+            };
+            let diagnosis = invoke(&["diagnose", run_id]);
+            let command = diagnosis["next_action"]["command"].as_str().unwrap();
+            assert!(
+                command.ends_with(&format!("agent-task recover {run_id}")),
+                "{diagnosis:#}"
+            );
+            let report = service::with_scheduling_daemon_start(
+                || Ok(()),
+                || {
+                    service::with_recovery_step_submit_for_test(
+                        |intent| {
+                            assert!(matches!(
+                                intent.mode,
+                                service::ExecutionStepMode::Recovery {
+                                    step: service::CookRecoveryStep::Regate,
+                                    ..
+                                }
+                            ));
+                            Ok("fixture-regate-job".into())
+                        },
+                        || {
+                            if override_gates {
+                                invoke(&["recover", run_id, "--regate", "--verify", "true"])
+                            } else {
+                                invoke(&["recover", run_id])
+                            }
+                        },
+                    )
+                },
+            );
+            assert_eq!(report["step"]["kind"], expected, "{report:#}");
+            if !override_gates {
+                assert_eq!(diagnosis["recovery_step"], report["step"]);
+            } else {
+                assert_eq!(diagnosis["recovery_step"]["kind"], "repair");
+            }
+            let feedback = CookFeedbackStore::from_current_data_root()
+                .unwrap()
+                .list(cook_id)
+                .unwrap();
+            if expected == "repair" {
+                let successor = report["run_id"].as_str().unwrap();
+                assert_ne!(successor, run_id);
+                let plan = store.read_controller_plan(successor).unwrap();
+                assert_eq!(plan.tasks[0].inputs["cook_loop"]["operator_feedback"], true);
+                assert_eq!(feedback.len(), 1);
+                assert_eq!(feedback[0].candidate_sha, sha);
+                assert!(feedback[0].text.contains(message));
+            } else {
+                assert!(feedback.is_empty());
+                assert_eq!(recipes.load_recipe(cook_id).unwrap().attempts.len(), 1);
+            }
+        });
+    }
+}
+
 /// An unjudged candidate whose agent declared the task incomplete still offers
 /// regate, and `--regate --verify` admits a regate step that runs the replaced
 /// command (#17802).

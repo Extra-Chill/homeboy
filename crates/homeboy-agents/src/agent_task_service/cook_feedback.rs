@@ -9,7 +9,12 @@
 use serde_json::Value;
 
 use crate::agent_task_feedback::{CookFeedbackStore, FeedbackState};
+use crate::agent_task_gate::{
+    AgentTaskGateFailureClassification, AgentTaskGateReport, AgentTaskGateStatus,
+    AgentTaskGateTermination,
+};
 use crate::agent_task_lifecycle;
+use crate::agent_task_promotion::AgentTaskPromotionReport;
 use homeboy_core::{Error, Result};
 
 pub const COOK_FEEDBACK_RESULT_SCHEMA: &str = "homeboy/agent-task-cook-feedback-result/v1";
@@ -130,6 +135,50 @@ pub fn submit_cook_feedback(submission: CookFeedbackSubmission) -> Result<Value>
             Err(error)
         }
     }
+}
+
+/// Select actual candidate verdicts, not failed gate setup or interrupted runs.
+pub(super) fn repairable_gates(
+    promotion: &AgentTaskPromotionReport,
+) -> impl Iterator<Item = &AgentTaskGateReport> {
+    promotion.finalization_blocking_gates().filter(|gate| {
+        gate.status == AgentTaskGateStatus::Failed
+            && gate.termination == AgentTaskGateTermination::Completed
+            && gate.failure_evidence.as_ref().is_some_and(|evidence| {
+                evidence.classification == AgentTaskGateFailureClassification::CandidateCode
+            })
+    })
+}
+
+pub(super) fn submit_gate_feedback(cook_id: &str, run_id: &str) -> Result<Value> {
+    let record = agent_task_lifecycle::exact_record(run_id)?;
+    let missing = || {
+        refusal(
+            cook_id,
+            "No retained candidate gate verdict".into(),
+            Value::Null,
+        )
+    };
+    let promotion = super::persisted_promotion_from_record(run_id, &record)?.ok_or_else(missing)?;
+    let candidate = crate::agent_task_feedback::candidate_sha(&record).ok_or_else(missing)?;
+    let gates = repairable_gates(&promotion)
+        .map(|gate| crate::agent_task_cook_loop::visible_gate_failure(gate, run_id))
+        .collect::<Vec<_>>();
+    if gates.is_empty() {
+        return Err(missing());
+    }
+    let evidence = serde_json::to_string_pretty(&gates)
+        .map_err(|error| Error::internal_json(error.to_string(), None))?;
+    submit_cook_feedback(CookFeedbackSubmission {
+        cook_id: cook_id.to_string(),
+        candidate: Some(candidate),
+        author: "homeboy".into(),
+        source: "deterministic_gate".into(),
+        text: homeboy_core::redaction::redact_string(&format!(
+            "Repair the candidate using the retained deterministic gate failure:\n{evidence}"
+        )),
+        ..Default::default()
+    })
 }
 
 /// The published PR head, else the Cook's selected candidate.

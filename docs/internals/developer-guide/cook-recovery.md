@@ -43,6 +43,7 @@ backfilled.
 | --- | --- | --- |
 | `Continue` | A continuation is admitted (also a disconnected runner). | Re-enters the Cook spine from the durable recipe. |
 | `Regate` | The candidate is ready to re-verify. | Re-runs the recorded gates on the existing candidate, then publishes. With operator gates (`--regate --verify …`) it re-verifies an applied candidate whose gates failed, deferred or timed out, recording the commands as the proof's operator authorization; with `--promotion` and `--authorize-external-proof` it records external candidate-bound proof instead. |
+| `Repair` | A retained deterministic gate verdict rejects the candidate code. | Submits candidate-bound, provider-visible failure evidence through the same path as `cook-feedback`, subject to its admission and attempt budget. |
 | `Rearm` | The terminal continuation failed. | Rearms that continuation. |
 | `Retry` | Retry admission accepts a fresh attempt. | Reserves and runs a successor attempt. |
 | `ForkReplacement` | The checkpoint no longer matches its destination. | Forks a replacement attempt that keeps the evidence. |
