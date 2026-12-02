@@ -367,6 +367,15 @@ fn assert_detached_cook_materializes_attempt(force_pressure: bool) {
     let cook_id = "local-detach-materializes-attempt";
     let output_path = context.root().join("local-detach-handoff.json");
     let mut command = context.command(TestBinary::HomeboyFixture);
+    // Hot pressure queues only behind a running local dispatch; this live
+    // test process holds one for the Cook to wait behind.
+    let _running_dispatch = force_pressure.then(|| {
+        homeboy_core::local_dispatch_admission::acquire_local_dispatch_lease(
+            &context.data_dir(),
+            "running-local-dispatch",
+        )
+        .expect("hold a running local dispatch")
+    });
     if force_pressure {
         command.env("HOMEBOY_TEST_LOAD_AVERAGES", "1000000,1000000,1000000");
     }
