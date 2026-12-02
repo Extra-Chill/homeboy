@@ -33,6 +33,7 @@
 //! them into one "you do not have it" verdict is exactly the ambiguity that
 //! made the manual query expensive.
 
+use homeboy_engine_primitives::text::short_sha;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -767,8 +768,7 @@ fn resolve_commit(
         )
     })?;
 
-    let short_commit = git::output_optional(root, &["rev-parse", "--short", &commit])
-        .unwrap_or_else(|| commit.chars().take(9).collect());
+    let short_commit = short_sha(&commit).to_owned();
     let subject = git::output_optional(root, &["log", "-1", "--format=%s", &commit]);
 
     Ok(ResolvedCommit {

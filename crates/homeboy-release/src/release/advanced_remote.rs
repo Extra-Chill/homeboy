@@ -22,6 +22,7 @@
 use homeboy_core::component::Component;
 use homeboy_core::error::{Error, Result};
 use homeboy_core::git;
+use homeboy_engine_primitives::text::short_sha;
 
 use crate::release::changelog;
 
@@ -263,7 +264,7 @@ fn amend_changelog_with_advanced_commits(
     }
 
     let changelog_path = changelog::resolve_changelog_path(component)?;
-    let content = homeboy_core::engine::local_files::local().read(&changelog_path)?;
+    let content = homeboy_core::engine::local_files::LocalFs::new().read(&changelog_path)?;
     let Some(version) = changelog::get_latest_finalized_version(&content) else {
         return Ok(0);
     };
@@ -283,7 +284,7 @@ fn amend_changelog_with_advanced_commits(
         return Ok(0);
     }
 
-    homeboy_core::engine::local_files::local().write(&changelog_path, &updated)?;
+    homeboy_core::engine::local_files::LocalFs::new().write(&changelog_path, &updated)?;
     let path = &component.local_path;
     let changelog_arg = changelog_path.to_string_lossy().to_string();
     git::run_git(
@@ -347,7 +348,7 @@ fn retag_rebased_release(
         "Moving release tag {} onto the rebased release commit on {} ({})...",
         tag_name,
         branch,
-        &head_commit[..head_commit.len().min(8)]
+        short_sha(&head_commit)
     );
 
     let message = format!("Release {}", tag_name);

@@ -482,10 +482,6 @@ pub fn available_extension_ids() -> Vec<String> {
     config::list_ids::<ExtensionManifest>().unwrap_or_default()
 }
 
-pub fn save_manifest(manifest: &ExtensionManifest) -> Result<()> {
-    config::save(manifest)
-}
-
 pub fn merge(id: Option<&str>, json_spec: &str, replace_fields: &[String]) -> Result<MergeOutput> {
     config::merge::<ExtensionManifest>(id, json_spec, replace_fields)
 }

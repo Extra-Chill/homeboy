@@ -19,7 +19,7 @@ homeboy_wordpress_bench_jsonl_filter() {
         --arg env_provider "${HOMEBOY_BENCH_PROVIDER:-${HOMEBOY_PROVIDER:-}}" \
         --arg env_model "${HOMEBOY_BENCH_MODEL:-${HOMEBOY_MODEL:-}}" \
         --arg env_seed "${HOMEBOY_BENCH_SEED:-${HOMEBOY_SEED:-}}" \
-        --arg env_run_id "${HOMEBOY_BENCH_RUN_ID:-${HOMEBOY_RUN_ID:-${HOMEBOY_BENCH_INSTANCE_ID:-}}}" \
+        --arg env_run_id "${HOMEBOY_WORKLOAD_RUN_ID:-${HOMEBOY_RUN_ID:-}}" \
         '
         . as $root
         | ($root.scenarios // [])[]
@@ -161,7 +161,7 @@ homeboy_wordpress_bench_summary_filter() {
 		--arg leaderboardFile "$leaderboard_file" \
 		--arg seriesFile "$series_file" \
 		--arg dependencyProvenanceFile "$dependency_provenance_file" \
-		--arg runId "${HOMEBOY_BENCH_RUN_ID:-${HOMEBOY_RUN_ID:-${HOMEBOY_BENCH_INSTANCE_ID:-}}}" \
+		--arg runId "${HOMEBOY_WORKLOAD_RUN_ID:-${HOMEBOY_RUN_ID:-}}" \
 		--arg artifactsCommand "${HOMEBOY_BENCH_ARTIFACTS_COMMAND:-}" \
 		--arg rerunCommand "${HOMEBOY_BENCH_RERUN_COMMAND:-}" \
 		--arg dependencyRefreshCommand "${HOMEBOY_BENCH_DEPENDENCY_REFRESH_COMMAND:-}" \

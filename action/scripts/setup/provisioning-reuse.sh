@@ -20,6 +20,7 @@
 # check env:
 #   PROVISIONING_INPUTS — newline-separated name=value lines (action inputs)
 #   COMPONENT_DIR       — component directory holding homeboy.json
+#   EXTENSION_SETUP     — true when this invocation needs extension runtime setup
 # check outputs: key, reuse, plus the recorded values below on reuse.
 #
 # record env:
@@ -27,6 +28,7 @@
 #   BINARY_SOURCE, HOMEBOY_VERSION_OUTPUT, TOOLING_IDENTITY,
 #   PORTABLE_PHP_OUTPUT, PORTABLE_NODE_OUTPUT — outputs to republish
 #   INSTALLED_EXTENSION — extension id installed by this invocation, if any
+#   EXTENSION_SETUP     — true when this invocation ran extension runtime setup
 
 set -euo pipefail
 
@@ -67,9 +69,13 @@ marker_field() {
 # Identifies what is installed for one extension, so a later invocation that
 # reinstalled it from another source or ref is not mistaken for this one.
 extension_identity() {
-  local dir="${HOME}/.config/homeboy/extensions/$1" name
+  local root="${HOMEBOY_CONFIG_ROOT:-}" dir name
+  if [ -z "${root//[[:space:]]/}" ]; then
+    root="${HOME}/.config/homeboy"
+  fi
+  dir="${root%/}/extensions/$1"
 
-  [ -n "$1" ] && [ -d "${dir}" ] || return 0
+  [ -n "$1" ] && [ -f "${dir}/$1.json" ] || return 0
   for name in .source-url .source-revision .source-requested-ref; do
     if [ -f "${dir}/${name}" ]; then
       printf '%s:%s;' "${name}" "$(tr -d '[:space:]' < "${dir}/${name}")"
@@ -101,6 +107,13 @@ live_state_matches() {
   field="$(marker_field installed-extension "${marker}")"
   if [ -n "${field}" ] && [ "$(extension_identity "${field}")" != "$(marker_field extension-identity "${marker}")" ]; then
     echo "extension '${field}' was removed or reinstalled"
+    return 1
+  fi
+
+  # An operations-only invocation skips extension runtime setup, so its
+  # provisioning cannot serve a later invocation that needs that setup.
+  if [ "${EXTENSION_SETUP:-true}" = "true" ] && [ "$(marker_field extension-setup "${marker}")" != "true" ]; then
+    echo "extension runtime setup was skipped by the earlier invocation"
     return 1
   fi
 
@@ -166,6 +179,7 @@ record() {
     printf 'tooling-identity=%s\n' "${TOOLING_IDENTITY:-}"
     printf 'portable-php=%s\n' "${PORTABLE_PHP_OUTPUT:-}"
     printf 'portable-node=%s\n' "${PORTABLE_NODE_OUTPUT:-}"
+    printf 'extension-setup=%s\n' "${EXTENSION_SETUP:-true}"
   } > "${tmp}"
   mv "${tmp}" "${marker_dir}/${PROVISIONING_KEY}"
   echo "Recorded provisioning for reuse by later invocations in this job."

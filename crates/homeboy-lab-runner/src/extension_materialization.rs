@@ -216,7 +216,7 @@ fn materialize_lab_job_extension_overlay_snapshots(
             id: id.clone(),
             source_path,
             remote_path,
-            source_revision: git_revision(&source),
+            source_revision: homeboy_core::git::head_sha(&source),
             content_hash,
             shared_assets,
             isolated_home_paths,
@@ -268,7 +268,7 @@ struct LabExtensionCacheBuild<'a> {
 /// The cache key covers the extension and every shared asset it is hydrated
 /// beside, so a changed asset gets a fresh, re-verified build.
 fn lab_extension_cache_key(content_hash: &str, assets: &[(String, PathBuf, String)]) -> String {
-    let mut hasher = homeboy_engine_primitives::content_hash::sha256_hasher();
+    let mut hasher = homeboy_engine_primitives::content_hash::Sha256::default();
     hasher.update(content_hash.as_bytes());
     for (path, _, hash) in assets {
         hasher.update([0]);
@@ -1170,7 +1170,7 @@ fn controller_snapshot_provenance(
         source_path: plan.source_path.clone(),
         synced_source_path: plan.synced_source_path.clone(),
         content_hash: plan.content_hash.clone(),
-        source_revision: git_revision(source),
+        source_revision: homeboy_core::git::head_sha(source),
         dirty: dirty_fingerprint.is_some(),
         dirty_fingerprint,
         synced_at: chrono::Utc::now().to_rfc3339(),
@@ -1257,7 +1257,7 @@ pub(crate) fn extension_source_content_hash(path: &Path) -> Result<String> {
     let mut entries = Vec::new();
     collect_hash_entries(path, path, &mut entries)?;
     entries.sort();
-    let mut hasher = homeboy_engine_primitives::content_hash::sha256_hasher();
+    let mut hasher = homeboy_engine_primitives::content_hash::Sha256::default();
     for (relative, path) in entries {
         hasher.update(relative.as_bytes());
         hasher.update([0]);
@@ -1406,10 +1406,6 @@ fn installed_extension_lifecycle(
 
 pub(crate) fn expand_path(path: &str) -> PathBuf {
     PathBuf::from(shellexpand::tilde(path).to_string())
-}
-
-pub(crate) fn git_revision(path: &Path) -> Option<String> {
-    homeboy_core::git::head_sha(path)
 }
 
 fn sanitize_ref(value: &str) -> String {

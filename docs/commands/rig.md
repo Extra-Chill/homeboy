@@ -1,6 +1,6 @@
 # `homeboy rig`
 
-Manage local dev **rigs**: reproducible multi-component environments that can start services, prepare checkouts, run health checks, and install desktop launchers.
+Manage local dev **rigs**: reproducible multi-component environments that can start services, prepare checkouts, and run health checks.
 
 ## Synopsis
 
@@ -23,7 +23,6 @@ rig package / local spec
         +-- rig up     -> services, git/build/patch/check steps, symlinks
         +-- rig check  -> health/preflight report
         +-- rig down   -> teardown
-        +-- rig app    -> optional desktop launcher
 ```
 
 ## Command Surface
@@ -31,22 +30,26 @@ rig package / local spec
 | Command | Purpose |
 |---|---|
 | `list` | List declared rigs. |
-| `show <id>` | Print one rig spec as JSON. |
-| `materialize <rig.json>` | Resolve a rig's local inheritance chain as machine-readable JSON. |
-| `up <id>` | Run the rig's `up` pipeline and materialize the environment. |
-| `check <id>` | Run the rig's `check` pipeline and report all failures. |
-| `lint <target>` | Lint a rig ID, package path, or `rig.json` without touching the environment. |
-| `package <target>` | Validate rig package artifacts without touching the environment. |
+| `show <id>` | Print one rig spec as JSON; `--resolved <rig.json>` resolves a rig file's inheritance chain. |
+| `up <id>` | Run the rig's `up` pipeline. Idempotent: re-running it repairs declared drift. |
+| `check <target>` | Run the rig's `check` pipeline and report all failures; `--static` lints without touching the environment. |
 | `down <id>` | Run the rig's `down` pipeline and stop managed services. |
-| `repair <id>` | Repair safe declared drift without running the full `up` pipeline. |
-| `run <id>` | Refresh, check, and benchmark a rig profile end-to-end. |
 | `status <id>` | Show running services and last `up` / `check` state. |
-| `runs <id>` | List persisted observation runs for the rig. |
-| `release-lock <id>` | Release a stuck active-run rig lease after verifying no owner is active. |
-| `install <source>` | Install rigs from a local package path or git URL. |
-| `update [id]` | Pull and refresh git-backed installed rig packages. |
-| `sources ...` | Inspect, refresh, or remove installed rig source packages. |
-| `app ...` | Install, update, or remove a rig's desktop launcher. |
+| `install <source>` | Install rigs from a local package path or git URL; `install list`, `install update`, and `install remove` manage installed sources. |
+
+Removed subcommands answer with a typed `command.removed` error naming their replacement:
+
+| Removed | Replacement |
+|---|---|
+| `rig lint` | `rig check <target> --static` |
+| `rig package lint` | `rig check <package> --static --all` |
+| `rig repair` | `rig up <id>` |
+| `rig materialize` | `rig show <rig.json> --resolved` |
+| `rig update` | `rig install update` |
+| `rig sources` | `rig install list` / `rig install update --source` / `rig install remove` |
+| `rig release-lock` | `homeboy runs resources --release-lock <rig>` |
+| `rig artifact register` | `homeboy runs artifact register` |
+| `rig app` | None; no rig package declares an app launcher. |
 
 All subcommands support `--output <path>` for structured JSON output in addition to stdout.
 
@@ -64,25 +67,21 @@ Lists every rig config currently visible under the Homeboy config directory.
 
 ```sh
 homeboy rig show studio
+homeboy rig show ./packages/example/rigs/example/rig.json --resolved
+homeboy rig show ./custom/rig.json --resolved --source-root ./custom
 ```
 
 Prints the resolved rig spec. This is the fastest way to inspect a package-installed rig without opening the linked source file manually.
 
-### `materialize`
-
-```sh
-homeboy rig materialize ./packages/example/rigs/example/rig.json
-homeboy rig materialize ./custom/rig.json --source-root ./custom
-```
-
-`materialize` is the public read-only contract for package tooling that needs
+`--resolved` reads the `rig.json` at the target path instead of an installed rig
+ID. It is the public read-only contract for package tooling that needs
 Homeboy's canonical inheritance behavior. Its JSON result has this stable shape:
 
 ```json
 {
   "variant": "materialize",
   "payload": {
-    "command": "rig.materialize",
+    "command": "rig.show.resolved",
     "rig": { "id": "example" }
   }
 }
@@ -99,8 +98,7 @@ must stay inside that source root.
 Library consumers can use `homeboy::core::rig::materialize_rig_spec_with_default_source_root`
 for the same default-root policy, or `materialize_rig_spec` when their caller
 supplies an explicit boundary. The CLI JSON envelope is the public
-machine-readable interchange contract; downstream rig-package tooling still
-needs to migrate to this command or core API.
+machine-readable interchange contract.
 
 ### `up`
 
@@ -153,7 +151,10 @@ reuse and inspection. After stopping users of a checkout, remove it with
 refuses dirty removals unless explicitly forced. Homeboy never automatically
 prunes checkouts that may hold uncommitted build/test artifacts.
 
-Runs the `up` pipeline. Mutating rig commands acquire a resource lease first when the rig declares `resources`, so two active rig commands cannot mutate the same declared paths, ports, process patterns, or exclusive tokens at once.
+Runs the `up` pipeline. `up` is idempotent, so it is also the repair command:
+re-running it re-applies its declared steps, relinks drifted symlinks, and
+recreates or relinks shared paths this rig owns. It never replaces a shared-path
+symlink, file, or directory this rig did not create. Mutating rig commands acquire a resource lease first when the rig declares `resources`, so two active rig commands cannot mutate the same declared paths, ports, process patterns, or exclusive tokens at once.
 
 `rig up` also participates in resource-policy warnings. If the machine is
 already warm or hot, Homeboy warns on stderr before adding more load. The warning
@@ -191,24 +192,21 @@ environment the runtime created. See [`lifecycle`](rig-spec.md#lifecycle).
 
 ```sh
 homeboy rig check studio
+homeboy rig check studio --static
+homeboy rig check ./packages/studio --id studio --static
+homeboy rig check ./packages --static --all
+homeboy rig check ./packages/studio/rigs/studio/rig.json --static --all
 ```
 
 Runs the `check` pipeline and reports every failing step instead of stopping at the first failure. Use this as the preflight for a local environment.
 
-### `lint`
-
-```sh
-homeboy rig lint studio
-homeboy rig lint ./packages/studio --id studio
-homeboy rig lint ./packages --all
-homeboy rig lint ./packages/studio/rigs/studio/rig.json
-```
-
-Runs env-independent rig package lint only: conflict markers, JSON validity, and
-`extends` template materialization, plus materialized rig-spec contract checks.
-It does not run requirements, component checkout probes, services, or live
-`check` steps, so CI can validate rig packages before a full environment exists.
-Use `--all` for a local package directory that contains multiple rigs.
+`--static` runs env-independent rig package lint only: conflict markers, JSON
+validity, and `extends` template materialization, plus materialized rig-spec
+contract checks. It does not run requirements, component checkout probes,
+services, or live `check` steps, so CI can validate rig packages before a full
+environment exists. Add `--all` to lint every rig and package-level manifest
+under a local package directory, or under the package that owns a `rig.json`
+path.
 
 ### `down`
 
@@ -217,48 +215,6 @@ homeboy rig down studio
 ```
 
 Runs the `down` pipeline, cleans rig-owned shared paths, and stops declared services. `external` services are adopted rather than spawned, so `down` can recycle stale daemons that were started by another tool.
-
-### `repair`
-
-```sh
-homeboy rig repair studio
-```
-
-Repairs safe declared drift without running the full `up` pipeline. Use it after
-`rig check` reports fixable local drift and you do not want to start services,
-run builds, or execute the full materialization sequence.
-
-`repair` is narrower than `up`: it applies only repairs the rig engine classifies
-as safe and declared by the rig spec, and it refuses broader environment
-materialization. `check` remains read-only; `repair` is the middle path for safe
-state correction; `up` is the full mutating setup pipeline.
-
-Every repair is ownership-checked. Repair never removes a file, directory, or
-symlink this rig did not create, and never signals a process it did not start.
-
-| Declared class | Coverage |
-|---|---|
-| `symlinks` | **Repaired.** Creates missing links and relinks drifted ones. A real file or directory at the link path is reported `blocked`, never removed. |
-| `shared_paths` | **Repaired** through the declared `ensure` / `cleanup` ops. Recreates a missing link, relinks or removes a link this rig owns, drops stale ownership records. A symlink this rig does not own, or a missing shared target, is reported `blocked`. |
-| `services` | **Repaired** for stale state only — a PID this rig recorded that is no longer alive. Running services are left alone. Repair does not start services (that is `up`), and adopted `external` services are reported, never signalled. |
-| `resources.paths` | Reported. Present paths are `unchanged`; missing ones are `skipped` — repair does not create paths whose shape the rig never described. |
-| `resources.ports` | Reported `skipped`. Port ownership is declarative; repair does not bind, probe, or reclaim ports. |
-| `resources.process_patterns` | Reported `skipped`. Repair does not signal matched processes. |
-| `resources.exclusive` | Reported `skipped`. Exclusive tokens are lease-scoped; repair does not adjust rig leases. |
-| `lifecycle_snapshots` | Reported. A live handle a declared `lifecycle` step still owns is `skipped`; a handle no declared step owns any more is `blocked`. Repair never deletes a handle record — the handle is opaque, so dropping it would strand a live environment rather than reap it. Reaping is the declared `teardown` step's job (`homeboy rig down`), or `homeboy runs resources --cleanup-plan`. |
-
-Each entry in the report carries a status and a `detail` explaining what
-happened:
-
-| Status | Meaning | Exit code |
-|---|---|---|
-| `repaired` | Drift this rig owned and corrected. | 0 |
-| `unchanged` | Already healthy. | 0 |
-| `skipped` | Declared, but outside what repair manages. The `detail` says what to run instead. | 0 |
-| `blocked` | Drift that needs manual attention — repair refuses to act. | 1 |
-
-The report totals each status (`repaired`, `unchanged`, `skipped`, `blocked`).
-`success` is false, and the command exits 1, only when something is `blocked`.
 
 ### `status`
 
@@ -287,85 +243,56 @@ Git sources may include a Terraform-style `repo.git//subpath` selector. Homeboy 
 
 If multiple packages declare the same rig ID, the last successful install for that ID selects the package for Lab offload, even when the primary checkout declares the same ID. Lab verifies that the selected package still produces the recorded installed spec, and that the runner installed that same spec, before launching the workload. A linked package whose checkout moved, or whose package content changed, outside Homeboy stays selected and is reported as stale package freshness; if its spec no longer matches the recorded install, reinstall it with `homeboy rig install <package-path> --id <rig-id> --reinstall` before offloading. The package content digest covers only the selected package directory; installs recorded with an older whole-source-root digest keep verifying and are re-recorded automatically when the source root is unchanged. If the runner's Homeboy is too old to report the installed spec digest, Lab fails with `runner.capability_missing`; upgrade it with `homeboy runner refresh-homeboy <runner-id>`.
 
-### `update`
+### `install list`, `install update`, `install remove`
 
 ```sh
-homeboy rig update studio
-homeboy rig update --all
+homeboy rig install list
+homeboy rig install list --stale
+homeboy rig install list --rig studio --json
+homeboy rig install list --source /path/to/package --output ./rig-sources.json
+homeboy rig install update studio
+homeboy rig install update --source example-org-homeboy-rigs
+homeboy rig install update --all
+homeboy rig install remove example-org-homeboy-rigs
 ```
 
-Updates git-backed package sources with `git pull`, then refreshes the installed rig config links. Local linked sources are skipped by `--all` and error for single-rig updates because the source is already the editable checkout.
-
-If the user replaced an installed config file with their own file, update preserves that user-owned config and reports it as skipped instead of overwriting it.
-
-### `sources`
-
-### `package`
-
-Validates rig package artifacts without touching the live environment.
-
-### `run`
-
-Refreshes, checks, and benchmarks a rig profile end-to-end.
-
-### `release-lock`
-
-Releases a stale active-run lock after the holder is gone or its TTL has expired.
-
-### `app`
-
-Installs, updates, or removes the rig's desktop app launcher.
-
-### `artifact`
-
-Registers local command-step evidence with the enclosing rig run:
-
-```sh
-homeboy rig artifact register --kind <kind> --path <file-or-directory> [--schema <format-id>]
-```
-
-Run this from an observed rig command step. Homeboy collects registrations when
-it completes the run, including failed runs, so leave the registered paths in
-place. The optional `--schema` identifies the artifact's format and appears in
-the rig artifact index and `runs artifacts` metadata.
-
-### `sources`
-
-```sh
-homeboy rig sources list
-homeboy rig sources list --stale
-homeboy rig sources list --rig studio --json
-homeboy rig sources list --source /path/to/package --output ./rig-sources.json
-homeboy rig sources refresh
-homeboy rig sources refresh example-org-homeboy-rigs
-homeboy rig sources remove example-org-homeboy-rigs
-```
-
-`sources list` defaults to a compact inventory of up to eight sources, with present sources first and a stale example when available. It reports active and stale source and rig counts for the selection, including rows not displayed. A source is stale if its package path is missing or any installed rig record is stale. Stale rows show a shell-ready cleanup command for the source package; removing a source affects **all** rigs installed from it, even when the listing is filtered to one rig.
+`install list` defaults to a compact inventory of up to eight sources, with present sources first and a stale example when available. It reports active and stale source and rig counts for the selection, including rows not displayed. A source is stale if its package path is missing or any installed rig record is stale. Stale rows show a shell-ready cleanup command for the source package; removing a source affects **all** rigs installed from it, even when the listing is filtered to one rig.
 
 Combine `--stale` with `--rig <id>` or `--source <id-or-path>` to narrow the listing. Use `--json` for the full structured selection on stdout or `--output <file>` to save it. The structured result retains package and rig details, including `source_status: "managed"`, `package_present`, and the paths and reasons behind stale records. Invalid source metadata is reported separately under `invalid`; it is excluded from the active/stale counts.
 
-`sources refresh` pulls recorded git-backed package paths, refreshes Homeboy-owned installed rig specs, and reports source, before/after revisions, installed config path, and source spec path. `sources remove` removes Homeboy-owned config links and metadata for one source package; it also removes cloned git packages, while linked local package directories are left in place.
+`install update` pulls git-backed package sources, refreshes Homeboy-owned installed rig specs, and reports source, before/after revisions, installed config path, and source spec path. Select exactly one of a rig ID (updates the package that owns it), `--source <id-or-path>`, or `--all`. Local linked sources are skipped by `--all` and error for single-rig updates because the source is already the editable checkout. If the user replaced an installed config file with their own file, update preserves that user-owned config and reports it as skipped instead of overwriting it.
+
+`install remove` removes Homeboy-owned config links and metadata for one source package; it also removes cloned git packages, while linked local package directories are left in place.
 
 ## Active-Run Locks
 
-```sh
-homeboy rig release-lock studio
-```
-
-Releases a stuck active-run lock for a rig lease so a new local run can proceed.
-Use it only after verifying the recorded owner process or runner is no longer
-active; normal `up`, `check`, `down`, and `repair` flows release their own locks.
-
-## App Launchers
+Rig leases are run resources, so their diagnostics and release live under
+[`runs resources`](runs.md):
 
 ```sh
-homeboy rig app install studio
-homeboy rig app update studio --dry-run
-homeboy rig app uninstall studio
+homeboy runs resources --actionable
+homeboy runs resources --release-lock studio
 ```
 
-`rig app` manages an optional desktop launcher declared in `app_launcher`. It can generate a macOS `.app` wrapper or a Linux `.desktop` file that runs rig preflight, runs `rig up`, and opens the target app when the rig is ready. Use `--dry-run` to preview generated paths without writing or deleting files.
+`--release-lock` releases a stuck active-run lock for a rig lease so a new local
+run can proceed. Without `--force` it only releases a lease whose holder is
+provably gone or past its TTL; `--force` reclaims a live but wedged holder's
+guardrail and never stops the holder process. Normal `up`, `check`, and `down`
+flows release their own locks.
+
+## Command-Step Evidence
+
+An observed rig command step registers local evidence with the enclosing run
+through the runs evidence owner:
+
+```sh
+homeboy runs artifact register --kind <kind> --path <file-or-directory> [--schema <format-id>]
+```
+
+Homeboy collects registrations when it completes the run, including failed runs,
+so leave the registered paths in place. The optional `--schema` identifies the
+artifact's format and appears in the rig artifact index and `runs artifacts`
+metadata.
 
 ## Minimal Example
 
@@ -425,12 +352,12 @@ Rig runtime state lives at `~/.config/homeboy/rigs/<id>.state/`:
 - `state.json` records service PIDs, shared-path ownership markers, and last `up` / `check` timestamps.
 - `logs/<service-id>.log` captures stdout/stderr for rig-managed services.
 
-Package source metadata lives next to Homeboy's rig config directory so `rig update` and `rig sources` can tell which files are Homeboy-owned.
+Package source metadata lives next to Homeboy's rig config directory so `rig install update`, `rig install list`, and `rig install remove` can tell which files are Homeboy-owned.
 
 State is ephemeral. Deleting it makes the next command re-probe the environment; it is not the source of truth for the rig spec.
 
 ## See Also
 
 - [rig-spec.md](./rig-spec.md) - full spec schema reference.
-- [bench.md](./bench.md) - rig-pinned benchmark runs.
+- [workload.md](./workload.md) - rig-pinned benchmark runs.
 - [rig-matrix-axis-composition.md](../architecture/rig-matrix-axis-composition.md) - future design for derived rig variants.

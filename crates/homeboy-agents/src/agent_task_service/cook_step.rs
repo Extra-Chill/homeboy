@@ -54,7 +54,6 @@ const HOMEBOY_ENV_PREFIX: &str = "HOMEBOY_";
 const INVOCATION_CONTEXT_ENV: &[&str] = &[
     "HOMEBOY_RUN_ID",
     "HOMEBOY_ACTIVE_RUN_ID",
-    "HOMEBOY_BENCH_RUN_ID",
     "HOMEBOY_COMMAND",
     "HOMEBOY_DAEMON_STATE_DIR",
     "HOMEBOY_SETTINGS_JSON",
@@ -381,11 +380,22 @@ pub(super) fn workflow_cook_progress(cook_id: &str) -> Option<Value> {
             .unwrap_or_else(|| json!(state)),
         "updated_at": record.updated_at,
         "provider": record.provider_handles.last().map(|handle| &handle.backend),
+        // The named pre-provider wait, so status and the stall watchdog name
+        // what a quiet Cook is blocked on (#20164).
+        "wait": super::cook_pre_provider_wait::cook_pre_provider_wait(&record),
     }))
 }
 
 fn observe_launch_exit(cook_id: &str, exit: &StepTerminalDelivery) -> Result<()> {
     let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
+    // A workflow `cook` step's child writes its own Cook record. A child that
+    // exited without one was refused at admission: nothing exists to
+    // reconcile, and no later writer will create it. A detached launch's
+    // parent is recorded before its step is submitted, so its absence stays
+    // a retryable lifecycle failure.
+    if !exit.key.starts_with(COOK_LAUNCH_STEP_KEY_PREFIX) && !store.record_exists(cook_id)? {
+        return Ok(());
+    }
     let parent = store.read_record(cook_id)?;
     if exit.cancelled {
         // A workflow `cook` step derives its Cook ID from its own step key, so

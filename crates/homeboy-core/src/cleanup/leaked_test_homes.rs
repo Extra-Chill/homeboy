@@ -89,13 +89,6 @@ const TEMPDIR_ENV: &str = "TMPDIR";
 /// That divergence is the entire bug this module exists for.
 const FIXED_TEMP_ROOTS: &[&str] = &["/tmp", "/var/tmp", "/dev/shm"];
 
-/// Entries described individually in one report.
-///
-/// Counts and byte totals always cover every inspected entry; only the
-/// per-entry detail list is bounded, so a 1232-entry leak stays summarizable
-/// without emitting 1232 records.
-const MAX_REPORTED_ENTRIES: usize = 50;
-
 /// Tempdir prefix that records the creating process, e.g. `hb-test-4127-`.
 ///
 /// Ownership is a fact, not something to infer from a clock. Stamping the PID
@@ -249,8 +242,6 @@ pub struct LeakedTestHomeCleanupOutput {
     /// True when the inspection limit stopped the scan before every entry was
     /// walked, so the totals are a floor rather than the whole leak.
     pub truncated: bool,
-    /// True when per-entry detail was capped. Counts and totals are unaffected.
-    pub entries_truncated: bool,
     pub entries: Vec<LeakedTestHome>,
 }
 
@@ -361,9 +352,6 @@ pub fn cleanup_leaked_test_homes(
             .cmp(&left.size_bytes)
             .then_with(|| left.path.cmp(&right.path))
     });
-    let entries_truncated = entries.len() > MAX_REPORTED_ENTRIES;
-    entries.truncate(MAX_REPORTED_ENTRIES);
-
     Ok(LeakedTestHomeCleanupOutput {
         command: "cleanup.leaked_test_homes",
         dry_run: !options.apply,
@@ -379,7 +367,6 @@ pub fn cleanup_leaked_test_homes(
         retained_size_bytes,
         total_size_bytes,
         truncated,
-        entries_truncated,
         entries,
     })
 }
@@ -418,7 +405,7 @@ fn observe_entry(path: &Path, now: SystemTime) -> Option<LeakedTestHome> {
         .and_then(|modified| now.duration_since(modified).ok())
         .unwrap_or(Duration::ZERO);
     let owner_pid = test_tempdir_owner_pid(name);
-    let owner_alive = owner_pid.is_some_and(owner_is_alive);
+    let owner_alive = owner_pid.is_some_and(homeboy_engine_primitives::command::process_is_running);
     Some(LeakedTestHome {
         path: path.to_path_buf(),
         size_bytes: entry_size_bytes(path),
@@ -432,12 +419,6 @@ fn observe_entry(path: &Path, now: SystemTime) -> Option<LeakedTestHome> {
         removed: false,
         removal_error: None,
     })
-}
-
-/// This process counts as alive without asking the OS: it is mid-run and still
-/// owns anything it created.
-fn owner_is_alive(pid: u32) -> bool {
-    pid == std::process::id() || crate::process::pid_is_running(pid)
 }
 
 /// Recursive on-disk size, never following symlinks.

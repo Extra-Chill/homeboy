@@ -54,7 +54,6 @@ Extension identity is path-derived: Homeboy derives the extension `id` from the 
 - **`materialization_source`** (object): Declares runner-resolvable source metadata for materializing this extension away from controller-local paths
 - **`contract_producers`** (array): Declares generic producer invocations Homeboy can call at explicit lifecycle phases
 - **`toolchain_readiness`** (array): Declares a required `program` and optional literal `args` vector for each usability probe used in execution admission. Public placement preflight reads runner-advertised capabilities; execution admission uses the extension's structured probe declaration.
-- **`fuzz`** (object): Declares fuzz workload metadata, optional runner script, and optional campaign portability metadata
 - **`commands`** (object): Additional CLI commands provided by extension
 - **`actions`** (array): Action definitions for `homeboy extension action`; release actions are normal actions whose IDs start with `release.`
 - **`hooks`** (object): Lifecycle hooks (pre/post version bump, deploy, release)
@@ -323,8 +322,12 @@ and classified error kinds survive instead of collapsing to an exit code.
 A transport confirms an event only through that object. Homeboy records an
 event as delivered when the transport exits `0` and its last stdout line is a
 JSON object whose `status` is `delivered`; under `--dry-run` it must print
-`status: dry_run` instead. An exit `0` with no envelope, prose only, or any
-other status returned no delivery confirmation: the event is queued for retry
+`status: dry_run` instead. An exit `0` with `status: skipped` is the
+transport's final, intentional non-delivery (for example progress events on a
+host with no post destination): it is not retried or dead-lettered, and the
+Cook's outcome records `skipped` with the envelope's `delivery.reason`. A
+skipped terminal event never counts as announced. An exit `0` with no envelope,
+prose only, or any other status returned no delivery confirmation: the event is queued for retry
 through the notification outbox like any other failed attempt, and an explicit
 `--notification-route` on that transport is refused at admission and in
 `--preview`.
@@ -522,45 +525,9 @@ Extensions can declare generic producer invocations for the times when Homeboy n
 
 `homeboy extension show <id>` includes `contract_producers` when the extension declares them, allowing orchestrators and runners to inspect available lifecycle data without reading extension files directly.
 
-## Fuzz Capability
+## Workload Kinds
 
-Extensions declare fuzz workload metadata with a top-level `fuzz` capability block. The block is first-class manifest support even when it only declares workloads. Execution remains opt-in: `extension_script` must be present before Homeboy can run a fuzz workload through an extension runner.
-
-```json
-{
-  "fuzz": {
-    "workloads": [
-      {
-        "id": "parser",
-        "label": "Parser fuzz",
-        "description": "Parser corpus and generated input workload"
-      }
-    ]
-  }
-}
-```
-
-### Fuzz Fields
-
-- **`fuzz.extension_script`** (string): Optional script path, relative to the extension directory, that executes a selected fuzz workload. Omit this for manifest-only workload discovery.
-- **`fuzz.workloads`** (array): Declarative workload entries surfaced by `homeboy fuzz list` and downstream rig/workload tooling.
-- **`fuzz.workloads[].id`** (string): Stable workload identifier.
-- **`fuzz.workloads[].label`** (string): Optional human-readable workload label.
-- **`fuzz.workloads[].description`** (string): Optional workload description.
-- **`fuzz.workload_json_probes`** (array): Extension-owned JSON declarations that
-  surface a workload when a pointer resolves to a non-empty string. Each probe
-  declares `path` relative to the component root, an RFC 6901 `pointer`, and a
-  stable workload `id`. For example, the Node.js extension declares
-  `package.json` with `/scripts/fuzz`; projects do not duplicate that command in
-  `homeboy.json`.
-- **`fuzz.case_artifact`** (string): Optional generic artifact id or semantic key for the primary replayable case artifact.
-- **`fuzz.corpus_artifacts`** (array): Optional generic artifact ids or semantic keys for persisted corpus artifacts.
-- **`fuzz.seed`** (string): Optional default seed surfaced in `fuzz run` output when the caller did not pass `--seed`.
-- **`fuzz.replay_command`** (string): Optional extension-owned command template for replaying a persisted case. Homeboy surfaces this metadata but does not execute `fuzz replay` yet.
-- **`fuzz.minimize_command`** (string): Optional extension-owned command template for minimizing a persisted case.
-- **`fuzz.result_schema`** (string): Optional campaign result schema identifier. Defaults to `homeboy/fuzz-campaign/v1` in `fuzz run` output.
-- **`fuzz.artifact_retention`** (string): Optional retention policy label for campaign artifacts.
-- **`fuzz.workloads[].lifecycle`** (object): Optional `homeboy/lifecycle-contract/v1` declaration with `prepare`, `seed`, `snapshot`, `reset`, `rollback`, and `teardown` phases. Extension hooks implement the runtime behavior; Homeboy core owns the contract and result metadata shape.
+Declare kinds under `workloads.<kind>`. See [workload](../../commands/workload.md) for manifest and result contracts.
 
 ## Test Drift Configuration
 

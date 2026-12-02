@@ -25,7 +25,9 @@ use homeboy_core::notification_payload::{
 };
 use homeboy_core::notification_route::{self, NotificationRoute};
 use homeboy_core::notify::{terminal_rejection_result, NotifyDelivery, NotifyEvent, NotifyOutcome};
-use homeboy_core::notify_outbox::{self, NotifyOnceMarker, NotifyOutboxDisposition};
+use homeboy_core::notify_outbox::{
+    self, NotifyOnceMarker, NotifyOutboxDispatch, NotifyOutboxDisposition,
+};
 use serde_json::{json, Map, Value};
 
 use crate::agent_task_service::AgentTaskCookReport;
@@ -133,11 +135,16 @@ pub fn cook_terminal_announced(cook_id: &str) -> bool {
 /// What a dispatch did to the exactly-once claim it held: the marker state
 /// that consumes it, or `None` when nothing durable exists and the claim must
 /// be released for a later observer. Only a transport-confirmed delivery is
-/// recorded as `delivered`; a durably queued event is `queued`.
-fn consumed_state(disposition: &NotifyOutboxDisposition) -> Option<&'static str> {
-    match disposition {
+/// recorded as `delivered`; a durably queued event is `queued`. A transport's
+/// intentional skip consumes a progress claim, but a skip must never hide a
+/// terminal outcome, so a skipped terminal event releases its claim.
+fn consumed_state(dispatch: &NotifyOutboxDispatch) -> Option<&'static str> {
+    match dispatch.disposition {
         NotifyOutboxDisposition::Delivered => Some("delivered"),
         NotifyOutboxDisposition::Queued { .. } => Some("queued"),
+        NotifyOutboxDisposition::Skipped => {
+            (!dispatch.outcome.event_kind.is_terminal()).then_some("skipped")
+        }
         NotifyOutboxDisposition::Dropped | NotifyOutboxDisposition::Rejected { .. } => None,
     }
 }
@@ -159,7 +166,7 @@ fn delivery_outcome(
             ..
         } => (
             Some(transport_id.clone()),
-            (!outcome.delivered).then_some(if outcome.unconfirmed() {
+            (!outcome.delivered && !outcome.skipped()).then_some(if outcome.unconfirmed() {
                 "transport_unconfirmed"
             } else if exit_code.is_some() {
                 "transport_rejected"
@@ -173,6 +180,8 @@ fn delivery_outcome(
     // operator's question is "will this arrive?", and the answer changed.
     let status = if outcome.delivered {
         "delivered"
+    } else if outcome.skipped() {
+        "skipped"
     } else if matches!(disposition, NotifyOutboxDisposition::Queued { .. }) {
         "queued"
     } else if matches!(disposition, NotifyOutboxDisposition::Rejected { .. }) {
@@ -196,6 +205,7 @@ fn delivery_outcome(
         "route_classification": if explicit_route { "explicit" } else { "default" },
         "status": status,
         "error_class": error_class,
+        "skip_reason": outcome.skip_reason(),
         "outbox_entry_id": outbox_entry_id,
         "transport_result": safe_transport_result(outcome.result.as_ref()),
         "rejection_reason": terminal_rejection_result(outcome.result.as_ref()).map(|rejection| rejection.reason_code),
@@ -209,6 +219,7 @@ fn safe_transport_result(result: Option<&Value>) -> Option<Value> {
     const KEYS: &[&str] = &[
         "schema",
         "status",
+        "reason",
         "attempts",
         "delivery_mode",
         "route_kind",
@@ -242,6 +253,13 @@ fn safe_transport_result(result: Option<&Value>) -> Option<Value> {
             safe.insert("delivery_mode".to_string(), json!(mode));
         }
     }
+    if let Some(reason) = object
+        .get("delivery")
+        .and_then(|delivery| delivery["reason"].as_str())
+        .filter(|reason| reason.len() <= 128)
+    {
+        safe.insert("reason".to_string(), json!(reason));
+    }
     if let Some(receipt) = object.get("receipt").and_then(Value::as_object) {
         let receipt: Map<String, Value> = ["exit_code", "http_status"]
             .into_iter()
@@ -253,6 +271,24 @@ fn safe_transport_result(result: Option<&Value>) -> Option<Value> {
             })
             .collect();
         safe.insert("receipt".to_string(), Value::Object(receipt));
+    }
+    // A failed attempt's classification and HTTP status say why it failed;
+    // the transport's free-text message stays out.
+    if let Some(error) = object.get("error").and_then(Value::as_object) {
+        let mut failure = Map::new();
+        if let Some(kind) = error
+            .get("kind")
+            .and_then(Value::as_str)
+            .filter(|kind| kind.len() <= 64)
+        {
+            failure.insert("kind".to_string(), json!(kind));
+        }
+        if let Some(status) = error.get("http_status").filter(|value| value.is_u64()) {
+            failure.insert("http_status".to_string(), status.clone());
+        }
+        if !failure.is_empty() {
+            safe.insert("error".to_string(), Value::Object(failure));
+        }
     }
     (!safe.is_empty()).then_some(Value::Object(safe))
 }
@@ -296,6 +332,13 @@ fn started_payload(
     .with_fact("Base", base)
     .with_fact("Provider", provider)
     .with_fact("Attempt budget", max_attempts.to_string());
+    // A Cook admitted without a task title is still named by its id, so the
+    // start never renders as a bare ` — started`.
+    let title = if title.trim().is_empty() {
+        cook_id
+    } else {
+        title
+    };
     payload.title = Some(terminal_work::work_title(component, title, "started"));
     payload
 }
@@ -366,7 +409,7 @@ pub(crate) fn cook_started(
             ),
         );
     }
-    match consumed_state(&dispatch.disposition) {
+    match consumed_state(&dispatch) {
         Some(state) => {
             let _ = lifecycle_store.confirm_cook_started_notification(cook_id, state);
         }
@@ -474,7 +517,24 @@ fn terminal_payload(
             payload = payload.with_fact(label, value);
         }
     }
-    let inherited_failures = report.inherited_failure_count();
+    let reverified_gates = report.finalization.as_ref().and_then(|value| {
+        if value.pointer("/publication_intent/target/publication_base_reverified")
+            == Some(&Value::Bool(true))
+        {
+            value["normalized_gate_results"].as_array()
+        } else {
+            None
+        }
+    });
+    let inherited_failures = reverified_gates.map_or_else(
+        || report.inherited_failure_count(),
+        |gates| {
+            gates
+                .iter()
+                .filter(|gate| gate["status"] == "accepted_inherited_failure")
+                .count()
+        },
+    );
     if inherited_failures > 0 {
         payload = payload.with_fact(
             "Inherited failures",
@@ -492,7 +552,7 @@ fn terminal_payload(
         .iter()
         .rev()
         .find_map(|attempt| attempt.promotion.as_ref())
-        .filter(|_| !cancelled)
+        .filter(|_| !cancelled && reverified_gates.is_none())
     {
         let gates = promotion
             .deterministic_gates
@@ -534,11 +594,12 @@ fn terminal_payload(
             payload = payload.with_fact("Bench compare", bench_compare_fact(evidence));
         }
     } else if !cancelled {
-        if let Some(gates) = report
-            .finalization
-            .as_ref()
-            .and_then(|value| value["gate_results"].as_array())
-        {
+        if let Some(gates) = reverified_gates.or_else(|| {
+            report
+                .finalization
+                .as_ref()
+                .and_then(|value| value["gate_results"].as_array())
+        }) {
             let gates = gates
                 .iter()
                 .filter_map(|gate| {
@@ -569,10 +630,10 @@ fn terminal_payload(
     // The pull request link is the single most useful thing a completed cook
     // can hand a reviewer.
     if let Some(finalization) = &report.finalization {
-        if let Some(fact) = base_drift_fact(finalization).filter(|_| !cancelled) {
-            payload = payload.with_fact("Base", fact);
-        }
         let publication = crate::agent_task_service::publication_receipt(finalization);
+        if let Some(revision) = publication.revision.filter(|_| !cancelled) {
+            payload = payload.with_fact("Publication", revision.headline());
+        }
         if publication.published {
             if let Some(url) = publication.pr_url.as_deref() {
                 if kind == NotifyEventKind::Completed {
@@ -634,29 +695,10 @@ fn terminal_payload(
     }
 }
 
-/// `base_behind_by: N (gated <sha>, <base> tip <sha>)` when the candidate was
-/// published on a base the remote has since moved past (#17610).
-pub(crate) fn base_drift_fact(finalization: &Value) -> Option<String> {
-    let target = finalization.pointer("/publication_intent/target")?;
-    let behind_by = target["publication_base_behind_by"]
-        .as_u64()
-        .filter(|count| *count > 0)?;
-    let short = |key: &str| {
-        target[key]
-            .as_str()
-            .map(|sha| sha.chars().take(12).collect::<String>())
-            .unwrap_or_else(|| "unknown".to_string())
-    };
-    let base = target["base"].as_str().unwrap_or("base");
-    Some(format!(
-        "base_behind_by: {behind_by} (gated {}, {base} tip {})",
-        short("verified_base_sha"),
-        short("publication_base_sha"),
-    ))
-}
-
 /// One bounded line per bench gate: verdict, policy, deltas, artifact (#18869).
-fn bench_compare_fact(evidence: &homeboy_core::bench_compare::BenchCompareGateEvidence) -> String {
+fn bench_compare_fact(
+    evidence: &homeboy_core::extension::workload::corpus::BenchCompareGateEvidence,
+) -> String {
     format!(
         "{}; artifact {}",
         evidence.headline(),
@@ -792,7 +834,7 @@ fn cook_terminal_in_store_with(
         &report.cook_id,
         persisted,
     );
-    match consumed_state(&dispatch.disposition) {
+    match consumed_state(&dispatch) {
         // Delivered, or durably queued: either way this cook's outcome will
         // reach its destination without another observer producing it. The
         // claim's exactly-once eligibility is consumed, which is precisely
@@ -933,7 +975,7 @@ fn cook_continuation_failed_with(
         .with_title(format!("cook needs attention — {cook_id}"))
         .with_payload(payload);
     let dispatch = notify_outbox::dispatch_with_outbox(&event, None);
-    match consumed_state(&dispatch.disposition) {
+    match consumed_state(&dispatch) {
         Some(state) => {
             let _ = lifecycle_store
                 .confirm_cook_continuation_failed_notification(cook_id, run_id, state);
@@ -1031,7 +1073,7 @@ pub fn run_reconciled(run_id: &str, state: &str, liveness: &str, reason: Option<
             RUN_RECONCILED_DELIVERED_BY,
         )),
     );
-    match consumed_state(&dispatch.disposition) {
+    match consumed_state(&dispatch) {
         Some(state) => {
             let _ = crate::agent_task_lifecycle::confirm_cook_terminal_notification_in_store(
                 &lifecycle_store,

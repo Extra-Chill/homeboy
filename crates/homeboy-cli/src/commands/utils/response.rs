@@ -4,6 +4,7 @@
 
 use homeboy::core::error::{ExecutableAction, Hint, ACTIONS_DETAILS_KEY};
 use homeboy::core::{Error, ErrorCode, Result};
+use homeboy_engine_primitives::text::truncate_chars;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::fmt::Write as _;
@@ -515,6 +516,8 @@ pub(crate) fn exit_code_for_error(code: ErrorCode) -> i32 {
         | ErrorCode::ValidationInvalidJson
         | ErrorCode::RigSchemaUnsupported
         | ErrorCode::ValidationMultipleErrors
+        | ErrorCode::PrAlreadyMerged
+        | ErrorCode::PrClosed
         | ErrorCode::CommandRemoved => 2,
 
         ErrorCode::ProjectNotFound
@@ -543,12 +546,15 @@ pub(crate) fn exit_code_for_error(code: ErrorCode) -> i32 {
         | ErrorCode::RunnerJobLost
         | ErrorCode::RunnerJobCancelled
         | ErrorCode::RunnerLabUnavailable
+        | ErrorCode::PlacementLocalDeniedByHost
         | ErrorCode::RunnerVersionSkew
         | ErrorCode::DaemonStaleCapability
+        | ErrorCode::DaemonUnavailable
         | ErrorCode::RunnerMachineAlreadyRegistered
         | ErrorCode::RuntimePromotionContended
         | ErrorCode::RuntimePromotionWaitTimeout
         | ErrorCode::DependencyStepFailed
+        | ErrorCode::DependencyHydrationFailed
         | ErrorCode::DependencyOutputMissing => 20,
 
         ErrorCode::SshServerInvalid
@@ -1006,7 +1012,10 @@ fn deploy_failure_diagnostics(exit_code: i32, data: &Value) -> Option<CommandDia
         .collect::<Vec<_>>();
     Some(CommandDiagnostics {
         code: "command.failed".to_string(),
-        message: format!("deploy failed for {id}: {}", bounded_text(error, 1000)),
+        message: format!(
+            "deploy failed for {id}: {}",
+            truncate_chars(error, 1000, "...")
+        ),
         details: serde_json::json!({ "exit_code": exit_code }),
         hints: (!hints.is_empty()).then_some(hints),
         retryable: None,
@@ -1715,9 +1724,9 @@ fn declared_failure_object(object: &Map<String, Value>) -> Option<DeclaredFailur
             .or_else(|| object.get("class"))
             .and_then(Value::as_str)
             .filter(|code| !code.trim().is_empty())
-            .map(|code| bounded_text(code.trim(), 128))
+            .map(|code| truncate_chars(code.trim(), 128, "..."))
             .unwrap_or_else(|| "command.failed".to_string()),
-        message: bounded_text(message, 1_000),
+        message: truncate_chars(message, 1_000, "..."),
         stdout_tail: stream_tail("stdout_tail").or_else(|| stream_tail("stdout")),
         stderr_tail: stream_tail("stderr_tail").or_else(|| stream_tail("stderr")),
         next_actions: object
@@ -1785,7 +1794,7 @@ fn unresolved_provider_workspace_failure(data: &Value) -> Option<DeclaredFailure
     let next_actions = failure_replay_action(&details).into_iter().collect();
     Some(DeclaredFailure {
         code: "worktree.provider_unresolved".to_string(),
-        message: bounded_text(message, 1_000),
+        message: truncate_chars(message, 1_000, "..."),
         stdout_tail: None,
         stderr_tail: None,
         next_actions,
@@ -1796,7 +1805,7 @@ fn unresolved_provider_workspace_failure(data: &Value) -> Option<DeclaredFailure
 
 fn bounded_failure_detail(value: &Value) -> Value {
     match value {
-        Value::String(value) => Value::String(bounded_text(value, 1_000)),
+        Value::String(value) => Value::String(truncate_chars(value, 1_000, "...")),
         Value::Array(items) => {
             Value::Array(items.iter().take(4).map(bounded_failure_detail).collect())
         }
@@ -1954,11 +1963,11 @@ fn incomplete_release_digest(data: &Value) -> Option<CommandFailureDigest> {
     let summary = match (tag, continuation) {
         (Some(tag), Some(command)) => format!(
             "Release is incomplete ({status}) at tag {tag}; publication has not run. Continue with: {}",
-            bounded_text(command, 400)
+            truncate_chars(command, 400, "...")
         ),
         (None, Some(command)) => format!(
             "Release is incomplete ({status}); publication has not run. Continue with: {}",
-            bounded_text(command, 400)
+            truncate_chars(command, 400, "...")
         ),
         (Some(tag), None) => {
             format!("Release is incomplete ({status}) at tag {tag}; publication has not run.")
@@ -2013,10 +2022,6 @@ fn release_failure_digest(data: &Value) -> Option<CommandFailureDigest> {
         next_actions: failure.next_actions,
         retryable: None,
     })
-}
-
-fn bounded_text(value: &str, max_chars: usize) -> String {
-    homeboy_engine_primitives::text::truncate_chars(value, max_chars, "...")
 }
 
 fn formatting_failure_digest(data: &Value) -> Option<CommandFailureDigest> {
@@ -3409,7 +3414,7 @@ mod tests {
             ),
         ] {
             let response = cli_response_for_json_result_for_identity(
-                &Ok(json!({ "command": "upgrade.status", "status": "fail", "failure": failure })),
+                &Ok(json!({ "command": "self.status", "status": "fail", "failure": failure })),
                 1,
                 &CommandIdentity::top_level("upgrade"),
                 None,
@@ -4426,7 +4431,7 @@ mod tests {
                 homeboy::core::observation::ObservationStore::open_initialized().expect("store");
             let run = store
                 .start_run(
-                    homeboy::core::observation::NewRunRecord::builder("test")
+                    homeboy::core::observation::NewRunRecordBuilder::new("test")
                         .component_id("homeboy")
                         .command("homeboy review test homeboy")
                         .cwd_path(std::path::Path::new("/tmp/homeboy-fixture"))

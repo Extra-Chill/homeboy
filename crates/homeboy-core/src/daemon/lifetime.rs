@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 use crate::error::Result;
 
 pub const IDLE_TIMEOUT_ENV: &str = "HOMEBOY_DAEMON_IDLE_TIMEOUT_SECS";
+/// The suffix Linux appends to `/proc/self/exe` once the running binary has
+/// been unlinked or replaced (for example by a Homeboy self-upgrade).
+pub const DELETED_EXECUTABLE_SUFFIX: &str = " (deleted)";
 pub(super) const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
 /// Idle time before a daemon whose binary was replaced stops itself.
 const REPLACED_BINARY_STOP_AFTER: Duration = Duration::from_secs(30);
@@ -84,7 +87,7 @@ pub(super) fn configured_idle_timeout() -> Result<Option<Duration>> {
 }
 
 /// The file identity of an executable: the path it was launched from and the
-/// `(dev, ino)` that path resolved to at the time.
+/// `(dev, ino)` of the running image.
 ///
 /// Installers replace a binary by renaming a new file over its path, so the
 /// path keeps resolving while its `(dev, ino)` changes. Comparing the two is a
@@ -97,13 +100,17 @@ pub struct ExecutableIdentity {
 }
 
 impl ExecutableIdentity {
-    pub fn of(path: &std::path::Path) -> std::io::Result<Self> {
-        let (dev, ino) = file_id(&std::fs::metadata(path)?);
-        Ok(Self {
+    pub fn of(path: &Path) -> std::io::Result<Self> {
+        Ok(Self::from_metadata(path, &std::fs::metadata(path)?))
+    }
+
+    fn from_metadata(path: &Path, metadata: &std::fs::Metadata) -> Self {
+        let (dev, ino) = file_id(metadata);
+        Self {
             path: path.to_path_buf(),
             dev,
             ino,
-        })
+        }
     }
 
     /// True when the recorded path now names a different file. A path that is
@@ -136,8 +143,36 @@ pub(super) fn running_executable() -> std::io::Result<&'static ExecutableIdentit
     if let Some(identity) = RUNNING_EXECUTABLE.get() {
         return Ok(identity);
     }
-    let identity = ExecutableIdentity::of(&std::env::current_exe()?)?;
+    let path = std::env::current_exe()?;
+    #[cfg(target_os = "linux")]
+    let identity = {
+        // Stat the magic link, not its readlink target: the installed path
+        // may already point to a different inode, or be missing altogether.
+        let metadata = std::fs::metadata("/proc/self/exe")?;
+        resolve_linux_executable(&path, &metadata)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let identity = ExecutableIdentity::of(&path)?;
     Ok(RUNNING_EXECUTABLE.get_or_init(|| identity))
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_linux_executable(path: &Path, metadata: &std::fs::Metadata) -> ExecutableIdentity {
+    use std::os::unix::ffi::OsStrExt;
+
+    // Work on path bytes so an upgrade does not corrupt non-UTF-8 paths.
+    let bytes = path.as_os_str().as_bytes();
+    let path = bytes
+        .strip_suffix(DELETED_EXECUTABLE_SUFFIX.as_bytes())
+        .map_or(path, |stripped| {
+            Path::new(std::ffi::OsStr::from_bytes(stripped))
+        });
+    ExecutableIdentity::from_metadata(path, metadata)
+}
+
+/// Best-effort startup snapshot. A failed lookup is retried on first use.
+pub fn record_running_executable() {
+    let _ = running_executable();
 }
 
 /// The executable path to launch Homeboy subcommands from this process.
@@ -478,6 +513,88 @@ mod tests {
         let recorded = ExecutableIdentity::of(&installed).unwrap();
         std::fs::remove_file(&installed).unwrap();
         assert!(!recorded.replaced());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn executable_resolution_strips_deleted_suffix_and_keeps_running_inode() {
+        let temp = tempfile::tempdir().unwrap();
+        use std::os::unix::ffi::OsStrExt;
+
+        let installed = temp
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"homeboy-\xff"));
+        std::fs::write(&installed, b"old build").unwrap();
+        let running = std::fs::metadata(&installed).unwrap();
+
+        let staged = temp.path().join("homeboy.new");
+        std::fs::write(&staged, b"new build").unwrap();
+        std::fs::rename(&staged, &installed).unwrap();
+        let mut deleted = installed.clone().into_os_string();
+        deleted.push(DELETED_EXECUTABLE_SUFFIX);
+
+        let identity = resolve_linux_executable(Path::new(&deleted), &running);
+        assert_eq!(identity.path, installed);
+        assert_eq!((identity.dev, identity.ino), file_id(&running));
+        assert!(identity.replaced());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn executable_resolution_leaves_normal_path_unchanged() {
+        let temp = tempfile::tempdir().unwrap();
+        let installed = temp.path().join("homeboy");
+        std::fs::write(&installed, b"running build").unwrap();
+        let running = std::fs::metadata(&installed).unwrap();
+
+        let identity = resolve_linux_executable(&installed, &running);
+        assert_eq!(identity.path, installed);
+        assert!(!identity.replaced());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn executable_resolution_survives_replacement_before_first_lookup() {
+        use std::io::{Read, Write};
+        use std::process::{Command, Stdio};
+
+        const CHILD_PATH: &str = "HOMEBOY_TEST_REPLACED_EXECUTABLE_PATH";
+        const VERIFIED: &str = "verified replaced executable";
+        if let Some(installed) = std::env::var_os(CHILD_PATH) {
+            // The parent sends this byte only after the rename has completed.
+            std::io::stdin().read_exact(&mut [0]).unwrap();
+            assert_eq!(launchable_executable().unwrap(), PathBuf::from(installed));
+            assert!(running_executable_replaced());
+            println!("{VERIFIED}");
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let installed = temp.path().canonicalize().unwrap().join("homeboy-test");
+        std::fs::copy(std::env::current_exe().unwrap(), &installed).unwrap();
+        let staged = installed.with_extension("new");
+        std::fs::write(&staged, b"new build").unwrap();
+        let test = concat!(
+            module_path!(),
+            "::executable_resolution_survives_replacement_before_first_lookup"
+        );
+        // Libtest takes the test name without the crate name from module_path!().
+        let (_, test) = test.split_once("::").unwrap();
+        let mut child = Command::new(&installed)
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD_PATH, &installed)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::fs::rename(&staged, &installed).unwrap();
+        child.stdin.take().unwrap().write_all(&[1]).unwrap();
+        let output = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains(VERIFIED),
+            "{stdout}"
+        );
     }
 
     const IDLE: LifetimeObservation = LifetimeObservation {

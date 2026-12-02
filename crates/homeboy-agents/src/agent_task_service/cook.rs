@@ -695,14 +695,17 @@ impl<'a> CookSideEffects<'a> {
 /// `succeeded`, so cleanup can reclaim it once safe; every other outcome keeps
 /// its evidence preserved. Caller-owned `--cwd` workspaces and destinations
 /// another run provisioned stay unfinalized.
+///
+/// A succeeded destination is then removed when the worktree removal safety
+/// gates hold (clean, fully pushed, no stash, no live owner), so the finished
+/// Cook no longer holds its PR branch checked out (#20074). Anything those
+/// gates refuse stays on disk for `cleanup` to reclaim later.
 pub(super) fn finalize_cook_destination_worktree(
     lifecycle_store: &AgentTaskLifecycleStore,
     options: &CookRequest,
     status: CookStatus,
 ) -> Result<()> {
-    use homeboy_core::worktree_provider::{
-        WorktreeCleanupPolicy, WorktreeProvisionLifecycle, WorktreeTerminalDisposition,
-    };
+    use homeboy_core::{worktree, worktree_provider::WorktreeTerminalDisposition};
     if status.is_in_flight() || super::cook_workspace::cook_uses_explicit_cwd_workspace(options) {
         return Ok(());
     }
@@ -732,16 +735,21 @@ pub(super) fn finalize_cook_destination_worktree(
         CookStatus::TimedOut => WorktreeTerminalDisposition::TimedOut,
         _ => WorktreeTerminalDisposition::Failed,
     };
-    let lifecycle = WorktreeProvisionLifecycle {
-        purpose: "agent_task_cook".to_string(),
-        owner_run_ref: owner,
-        cleanup_policy: if disposition == WorktreeTerminalDisposition::Succeeded {
-            WorktreeCleanupPolicy::RemoveOnSuccess
-        } else {
-            WorktreeCleanupPolicy::PreserveOnFailure
-        },
-    };
-    homeboy_core::worktree_provider::finalize_worktree(&record.id, &lifecycle, disposition)?;
+    let finalized = worktree::finalize_provider_lifecycle(&record.id, &owner, disposition)?;
+    if disposition == WorktreeTerminalDisposition::Succeeded {
+        if let Err(error) = worktree::remove_finalized(
+            &finalized,
+            "agent-task cook finalized succeeded",
+            &options.identity.cook_id,
+        ) {
+            homeboy_core::log_status!(
+                "agent-task",
+                "Cook destination worktree {} kept on disk: {}",
+                record.id,
+                error
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1083,6 +1091,8 @@ pub struct AgentTaskCookCompletion {
     pub finalization_requested: bool,
     /// `true` only when durable finalization evidence identifies a PR.
     pub pr_finalized: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published_revision: Option<super::cook_delivery::CookPublishedRevision>,
     /// Closed end-to-end outcome vocabulary for consumers that must not treat
     /// a provider-only success as Cook completion.
     pub state: &'static str,
@@ -1330,7 +1340,7 @@ pub fn live_owner_continuation_denial(
     );
     error.details["continuation_admission"] = serde_json::json!({
         "first_authoritative_denial": "live_owner_in_progress",
-        "owner_pid": child_owner_pid.or_else(|| record.owner_pid()),
+        (crate::agent_task_lifecycle::run_owner::OWNER_PID_DETAIL): child_owner_pid.or_else(|| record.owner_pid()),
         "phase": phase,
         "status_command": format!("homeboy agent-task status {}", record.run_id),
         "logs_command": format!("homeboy runs logs {}", record.run_id),
@@ -1408,7 +1418,7 @@ pub fn cook_continuation_owner_denial(
     );
     error.details["continuation_admission"] = serde_json::json!({
         "first_authoritative_denial": "live_owner_in_progress",
-        "owner_pid": owner.trim().parse::<u32>().ok(),
+        (crate::agent_task_lifecycle::run_owner::OWNER_PID_DETAIL): owner.trim().parse::<u32>().ok(),
         "phase": phase,
         "status_command": format!("homeboy agent-task status {}", record.run_id),
         "logs_command": format!("homeboy runs logs {}", record.run_id),
@@ -1499,19 +1509,22 @@ pub fn validate_reviewer_visible_gates(verify: &[String], cook_id: Option<&str>)
             }
         }
     }
+    let rejected_tokens = rejected.clone();
     let rejected = if rejected.is_empty() {
         "the gate command is empty".to_string()
     } else {
         format!("rejected tokens: {}", rejected.join(", "))
     };
-    Err(Error::validation_invalid_argument(
+    let mut error = Error::validation_invalid_argument(
         "verification",
         format!(
             "Cook has no visible gate that can produce a reviewer-safe command; {rejected}. Pass machine-local values as `--gate-env NAME=<path>` and reference \"$NAME\" in --verify, or assign them inline in the gate (`NAME=<path> && bash \"$NAME\"`); move checks that need runtime-computed local values into --private-verify, before provider work"
         ),
         cook_id.map(str::to_string),
         None,
-    ))
+    );
+    error.details[super::cook_input_error::REVIEWER_UNSAFE_GATE_DETAIL] = rejected_tokens.into();
+    Err(error)
 }
 
 /// A held draft's title, in precedence order: the operator's `--title`, the
@@ -1748,6 +1761,15 @@ pub(super) fn gate_environment_unavailable_stop_reason(
     } else {
         causes.join("; ")
     };
+    if promotion
+        .finalization_blocking_gates()
+        .any(|gate| gate.lab_dependency_hydration_error().is_some())
+    {
+        return format!(
+            "{causes}. The candidate patch is preserved and unverified. To verify on a different environment, run `homeboy agent-task recover {} --regate --placement local`.",
+            homeboy_core::error::posix_quote_arg(cook_id),
+        );
+    }
     format!(
         "{causes}. The candidate patch is promoted and unverified, not rejected. Next: re-run once \
          the required environment (e.g. a ready Lab runner) is available, or re-verify with \
@@ -1885,7 +1907,9 @@ mod cook_deadline_tests {
 
         let error = live_owner_continuation_denial(&record).expect("live gate owner denial");
         assert_eq!(
-            error.details["continuation_admission"]["owner_pid"], gate_owner_pid,
+            error.details["continuation_admission"]
+                [crate::agent_task_lifecycle::run_owner::OWNER_PID_DETAIL],
+            gate_owner_pid,
             "the batch parent PID is not the gate owner"
         );
         assert_eq!(error.details["continuation_admission"]["phase"], "gate");
@@ -1894,7 +1918,8 @@ mod cook_deadline_tests {
         let error = live_owner_continuation_denial(&record)
             .expect("live exact-child gate owner fences a dead parent");
         assert_eq!(
-            error.details["continuation_admission"]["owner_pid"],
+            error.details["continuation_admission"]
+                [crate::agent_task_lifecycle::run_owner::OWNER_PID_DETAIL],
             gate_owner_pid
         );
     }

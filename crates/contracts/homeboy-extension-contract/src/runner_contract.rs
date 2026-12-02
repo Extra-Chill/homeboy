@@ -86,6 +86,12 @@ pub struct ExtensionPhaseTiming {
     pub metadata: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
+/// Process exit code a review phase returns when it failed on infrastructure
+/// (a tool crash, a config error, a runner that analysed nothing) rather than
+/// on findings. Exit 1 is reserved for findings, so callers such as Cook gates
+/// can tell "retry the environment" from "the candidate was rejected".
+pub const PHASE_INFRASTRUCTURE_EXIT_CODE: i32 = 2;
+
 pub fn phase_status_from_exit_code(exit_code: i32) -> PhaseStatus {
     if exit_code == 0 {
         PhaseStatus::Passed

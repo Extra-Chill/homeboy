@@ -255,7 +255,7 @@ fn resolve_head_release(
         ));
     }
 
-    let latest_local = latest_release_tag(local_path, tag_prefix).unwrap_or(None);
+    let latest_local = git::get_latest_tag_any_with_prefix(local_path, tag_prefix).unwrap_or(None);
     let latest_remote = latest_remote_release_tag(local_path, tag_prefix).unwrap_or(None);
     let latest_known = latest_remote.as_ref().or(latest_local.as_ref());
     let checkout_hint = latest_known.map(|tag| {
@@ -313,10 +313,6 @@ fn release_tag_version(tag: &str, tag_prefix: Option<&str>) -> Option<Version> {
     };
     let version = tag.strip_prefix('v').unwrap_or(tag);
     Version::parse(version).ok()
-}
-
-fn latest_release_tag(local_path: &str, tag_prefix: Option<&str>) -> Result<Option<String>> {
-    git::get_latest_tag_any_with_prefix(local_path, tag_prefix)
 }
 
 fn latest_remote_release_tag(local_path: &str, tag_prefix: Option<&str>) -> Result<Option<String>> {

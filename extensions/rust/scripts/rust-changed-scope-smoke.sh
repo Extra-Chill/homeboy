@@ -100,6 +100,7 @@ cat > "$HELPER_DIR/runner-prelude.sh" <<'EOF'
 homeboy_runner_init() {
     PROJECT_PATH="$HOMEBOY_COMPONENT_PATH"
     EXTENSION_PATH="$HOMEBOY_EXTENSION_PATH"
+    cd "$PROJECT_PATH"
 }
 should_run_step() { return 0; }
 EOF
@@ -160,6 +161,23 @@ fi
 
 if [[ "$OUTPUT" != *"1 passed"* ]]; then
     printf 'Expected scoped inline test to run. Output:\n%s\n' "$OUTPUT" >&2
+    exit 1
+fi
+
+# Exact review replay must not execute the other tests in this workspace.
+OUTPUT=$(
+    HOMEBOY_EXTENSION_PATH="$(cd "$SCRIPT_DIR/.." && pwd)" \
+    HOMEBOY_COMPONENT_PATH="$PROJECT_DIR" \
+    HOMEBOY_SKIP_LINT=1 \
+    HOMEBOY_REVIEW_EXACT_TEST_IDS='["rust-changed-scope-smoke::test::renamed_integration::integration_scope_runs"]' \
+    HOMEBOY_RUNTIME_RUNNER_PRELUDE="$RUNNER_PRELUDE_HELPER" \
+    HOMEBOY_RUNTIME_COMMAND_CAPTURE="$COMMAND_CAPTURE_HELPER" \
+    HOMEBOY_RUNTIME_RESOLVE_CONTEXT="$HELPER_DIR/resolve-context.sh" \
+    HOMEBOY_RUNTIME_RUNNER_STEPS="$HELPER_DIR/runner-steps.sh" \
+    bash "$SCRIPT_DIR/test-runner.sh" --homeboy-review-exact-replay
+)
+if [[ "$OUTPUT" != *"integration_scope_runs ... ok"* || "$OUTPUT" == *"inline_scope_runs ... ok"* ]]; then
+    printf 'Expected only the exact review replay ID. Output:\n%s\n' "$OUTPUT" >&2
     exit 1
 fi
 
@@ -250,7 +268,8 @@ assert {test["name"] for test in inventory["tests"]} == {
     "core::daemon::daemon_test::inline_scope_runs",
     "integration_scope_runs",
 }, inventory
-fingerprint_record = {key: value for key, value in inventory.items() if key != "inventory_fingerprint"}
+fingerprint_record = {key: value for key, value in inventory.items()
+                      if key not in {"inventory_fingerprint", "selected_count", "total_count"}}
 expected = hashlib.sha256(json.dumps(fingerprint_record, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 assert inventory["inventory_fingerprint"] == expected, inventory
 selected_tests = inventory["tests"][:1]

@@ -267,7 +267,7 @@ fn readiness_identity(
     ready_check: &str,
     entrypoint: Option<&str>,
 ) -> String {
-    let mut hasher = homeboy_engine_primitives::content_hash::sha256_hasher();
+    let mut hasher = homeboy_engine_primitives::content_hash::Sha256::default();
     hasher.update(extension.id.as_bytes());
     hasher.update([0]);
     hasher.update(extension.version.as_bytes());
@@ -449,7 +449,7 @@ mod tests {
         )
         .unwrap();
         let timing_run = timing_store
-            .start_run(crate::observation::NewRunRecord::builder("test").build())
+            .start_run(crate::observation::NewRunRecordBuilder::new("test").build())
             .unwrap();
         let _timing = crate::observation::phase_context::for_run(&timing_store, &timing_run.id);
 

@@ -1786,5 +1786,12 @@ where
 }
 
 pub(super) fn primary_mirrored_run(remote_runs: &[RunRecord]) -> Option<RunRecord> {
-    remote_runs.iter().find(|run| run.kind == "fuzz").cloned()
+    remote_runs
+        .iter()
+        .find(|run| {
+            run.metadata_json
+                .get(homeboy_core::extension::workload::WORKLOAD_COMPARE_METADATA_KEY)
+                .is_some()
+        })
+        .cloned()
 }

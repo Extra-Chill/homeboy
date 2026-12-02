@@ -14,9 +14,8 @@
 //!                 --failure-type T --identity I --stdout-excerpt O --stderr-excerpt E]
 //!   test-failure-excerpt            (raw output on stdin)
 //!   bench-artifact-ref <path> [kind] [label]
-//!   bench-now-ms
-//!   bench-responsiveness-ping <file> <started-ms> [label]
-//!   bench-results [--inventory] [--results-file F] [--component ID] [--iterations N]
+//!   bench-results (measurement producer protocol, not a persisted run)
+//!                 [--inventory] [--results-file F] [--component ID] [--iterations N]
 //!                 [--metadata-json J] [--metric-groups-json J] [--span-definitions-json J]
 //!                 [--artifacts-json J] [--timeline-json J] [--extras-file F] [--] [record...]
 
@@ -89,18 +88,6 @@ fn run(args: &[String]) -> Result<String, Failure> {
             }
             let reference = bench::artifact_ref(arg(0), arg(1), arg(2));
             return Ok(format!("{}\n", reference.to_compact_ascii()));
-        }
-        "bench-now-ms" => return Ok(format!("{}\n", bench::now_ms())),
-        "bench-responsiveness-ping" => {
-            let started_ms = arg(1).trim().parse::<i64>().map_err(|_| {
-                Failure::Usage(format!(
-                    "homeboy_bench_responsiveness_ping: invalid start time `{}`",
-                    arg(1)
-                ))
-            })?;
-            bench::responsiveness_ping(arg(0), started_ms, arg(2)).map_err(|error| {
-                Failure::Runtime(format!("homeboy_bench_responsiveness_ping: {error}"))
-            })?;
         }
         "bench-results" => {
             const PREFIX: &str = "homeboy_write_bench_results_from_payload_files";

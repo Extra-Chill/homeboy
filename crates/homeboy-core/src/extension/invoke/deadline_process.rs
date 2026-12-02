@@ -1,7 +1,8 @@
-use std::io::{Read, Write};
+use std::io::Write;
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+use homeboy_engine_primitives::bounded_io::{read_bounded, CaptureMode};
 use homeboy_engine_primitives::command::ExecutionOwner;
 use tempfile::NamedTempFile;
 
@@ -66,20 +67,18 @@ impl CaptureFiles {
                 self.limit
             )));
         }
-        let mut snapshot = file.reopen().map_err(|error| {
+        let snapshot = file.reopen().map_err(|error| {
             failure(format!("{label} {stream} capture snapshot failed: {error}"))
         })?;
-        let mut output = Vec::with_capacity(length as usize);
-        Read::take(&mut snapshot, (self.limit + 1) as u64)
-            .read_to_end(&mut output)
+        let output = read_bounded(snapshot, self.limit, CaptureMode::Prefix)
             .map_err(|error| failure(format!("{label} {stream} capture read failed: {error}")))?;
-        if output.len() > self.limit {
+        if output.truncated {
             return Err(failure(format!(
                 "{label} output exceeded the {} byte limit.",
                 self.limit
             )));
         }
-        Ok(output)
+        Ok(output.bytes)
     }
 }
 

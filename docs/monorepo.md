@@ -1,18 +1,18 @@
 # Repository layout
 
-Homeboy, its extensions, and the desktop app live in this one repository (#16783).
+Homeboy, its extensions, and the desktop app live in this one repository.
 
 | Path | Contents | Releases | CI |
 |---|---|---|---|
 | `crates/`, root `Cargo.toml` | The Homeboy CLI and its internal crates | `release.yml`, tagged `vX.Y.Z` | `ci.yml` (skips extension- and desktop-only changes) |
-| `extensions/` | The extensions (`wordpress`, `rust`, `nodejs`, …), formerly `Extra-Chill/homeboy-extensions` | `extensions-release.yml`, tagged `<extension-id>-vX.Y.Z` | `extensions-self-checks.yml`, `extensions-wp-codebox-test-runtime-canary.yml` |
-| `desktop/` | The macOS app, formerly `Extra-Chill/homeboy-desktop` | `extensions-release.yml`, tagged `homeboy-desktop-vX.Y.Z` (tag and changelog; no signed DMG yet) | `desktop.yml` (macOS build and contract tests) |
-| `action/` | The GitHub Action, formerly developed in `Extra-Chill/homeboy-action` | `action-release.yml`, tagged `homeboy-action-vX.Y.Z`, then published to `Extra-Chill/homeboy-action` as `vX.Y.Z` | `action-ci.yml` |
+| `extensions/` | The extensions (`wordpress`, `rust`, `nodejs`, …) | `extensions-release.yml`, tagged `<extension-id>-vX.Y.Z` | `extensions-self-checks.yml`, `extensions-wp-codebox-test-runtime-canary.yml` |
+| `desktop/` | The macOS app | `extensions-release.yml`, tagged `homeboy-desktop-vX.Y.Z` (tag and changelog; no signed DMG yet) | `desktop.yml` (macOS build and contract tests) |
+| `action/` | The GitHub Action | `action-release.yml`, tagged `homeboy-action-vX.Y.Z`, then published to `Extra-Chill/homeboy-action` as `vX.Y.Z` | `action-ci.yml` |
 
-Both imports kept their full history, so `git log -- extensions/wordpress` and
-`git blame` work across the move. Tags that collided with core's `vX.Y.Z` were
-renamed: homeboy-extensions' own `v*` tags are now `homeboy-extensions-v*`, and
-homeboy-desktop's are `homeboy-desktop-v*`. Per-extension tags kept their names.
+`extensions/` and `desktop/` carry their full history, so
+`git log -- extensions/wordpress` and `git blame` work. Their repository-wide
+tags are `homeboy-extensions-v*` and `homeboy-desktop-v*`, so they never
+collide with core's `vX.Y.Z`; per-extension tags are `<extension-id>-vX.Y.Z`.
 
 ## How the parts stay separate
 
@@ -70,3 +70,11 @@ tag, and only then moves `v2`. Re-publish an existing version with
 repository is frozen; the publish job pushes with the `HOMEBOY_ACTION_DEPLOY_KEY`
 write deploy key (on the freeze bypass list), because releases can change
 `.github/workflows/` files and the `homeboy-ci` app has no `workflows` permission.
+
+The action's major version tracks its own consumer contract: the `action.yml`
+inputs and outputs and the `workflow_call` inputs, outputs and secrets of its
+reusable workflows. A breaking Homeboy CLI commit that the action absorbs
+without changing that contract releases as a minor
+(`action/scripts/release/contract-bump.py`). Removing an input, output or
+secret, making one required, or changing an input's type still needs an
+explicit `-f bump=major`.

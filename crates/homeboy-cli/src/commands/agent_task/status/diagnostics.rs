@@ -898,7 +898,15 @@ pub(super) fn attach_pre_provider_wait(value: &mut Value, record: &AgentTaskRunR
         "elapsed_ms": wait["elapsed_ms"],
         "detail": wait["detail"],
     });
-    for key in ["runner_id", "command", "holder", "gate_index", "gate_count"] {
+    for key in [
+        "runner_id",
+        "command",
+        "holder",
+        "gate_index",
+        "gate_count",
+        "lab_run_id",
+        "state",
+    ] {
         if let Some(field) = wait.get(key).filter(|field| !field.is_null()) {
             value["wait"][key] = field.clone();
         }

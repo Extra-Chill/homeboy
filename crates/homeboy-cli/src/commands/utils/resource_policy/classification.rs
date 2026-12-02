@@ -77,7 +77,7 @@ pub(super) fn agent_task_resource_behavior(
             AgentTaskResourceBehavior::BoundedMetadataRead
         }
         agent_task::AgentTaskCommand::CookFeedback(_)
-        | agent_task::AgentTaskCommand::BatchLand(_) => AgentTaskResourceBehavior::LocalControl,
+        | agent_task::AgentTaskCommand::Ship(_) => AgentTaskResourceBehavior::LocalControl,
         agent_task::AgentTaskCommand::Cook(_)
         | agent_task::AgentTaskCommand::RunPlan(_)
         | agent_task::AgentTaskCommand::Run(_)

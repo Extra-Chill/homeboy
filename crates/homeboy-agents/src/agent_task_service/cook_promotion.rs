@@ -613,18 +613,20 @@ fn cook_gate_supervision(
         on_heartbeat: Arc::new({
             let run_id = run_id.clone();
             let gate_store = gate_store.clone();
+            let throttle =
+                std::sync::Mutex::new(agent_task_lifecycle::PromotionHeartbeatThrottle::default());
             move |status| {
-                agent_task_lifecycle::record_promotion_progress_in_store(
+                let due = throttle
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .due(status.runner_job_id.as_deref(), std::time::Instant::now());
+                if !due {
+                    return Ok(());
+                }
+                agent_task_lifecycle::record_promotion_gate_heartbeat_in_store(
                     &gate_store,
                     &run_id,
-                    "gate",
-                    None,
-                    Some(&format!(
-                        "gate elapsed={}ms last-progress={}ms",
-                        status.elapsed_ms,
-                        status.last_progress_ms_ago.unwrap_or(status.elapsed_ms),
-                    )),
-                    Some(&status.output_tail),
+                    &status,
                 )
             }
         }),
@@ -640,6 +642,8 @@ fn cook_gate_supervision(
             // does not: regating a preserved candidate is the path that
             // mission cancellation keeps open.
             let fenced_at_start = fenced();
+            let cancel_store = lifecycle_store.clone();
+            let run_id = run_id.clone();
             // A signalled terminal continuation worker stops its gates too
             // (#19844). The scope is captured because gate supervision may be
             // polled off this thread.
@@ -649,6 +653,7 @@ fn cook_gate_supervision(
                     .as_ref()
                     .is_some_and(|scope| scope.stop_requested().is_some())
                     || (!fenced_at_start && fenced())
+                    || super::cook_gate_setup::promotion_cancel_requested(&cancel_store, &run_id)
             }
         }),
     }
@@ -973,7 +978,10 @@ pub(crate) fn promote_or_load_attempt_in_store(
             promotion.status,
             AgentTaskPromotionStatus::VerificationPending
                 | AgentTaskPromotionStatus::Gate(GateVerdict::GateEnvironmentUnavailable)
-        ) {
+        ) || promotion
+            .finalization_blocking_gates()
+            .any(|gate| gate.non_retryable_lab_failure())
+        {
             if promotion.provenance.get("replacement_gate_proof").is_some() {
                 validate_replacement_promotion_in_store(lifecycle_store, &promotion)?;
             }
@@ -1805,7 +1813,7 @@ fn regate_candidate_gates_owned(
     // scope: they reach the gate runner without explicit supervision and rely
     // on the active scope for the declared budgets on a Lab runner (#15856).
     let supervision = replacement_gate_supervision(&gates);
-    let repro = gates.repro.clone();
+    let declared_gates = gates.clone();
     let job_submission: std::rc::Rc<dyn Fn(&str, &str, &Value) -> Result<()>> = {
         let lifecycle_store = lifecycle_store.clone();
         let run_id = run_id.to_string();
@@ -1889,7 +1897,7 @@ fn regate_candidate_gates_owned(
         super::cook_baseline::compare_gate_failures_to_verified_base(
             &observation_store,
             &mut replacement,
-            &repro,
+            &declared_gates,
             &target_path,
             &verified_base.sha,
             gate_timeout,
@@ -2167,7 +2175,7 @@ pub(crate) fn replacement_gate_execution_owner_live(
 fn owns_replacement_gate(record: &agent_task_lifecycle::AgentTaskRunRecord) -> bool {
     record
         .run_owner(ReplacementGate)
-        .is_some_and(|owner| owner.process.pid == std::process::id())
+        .is_some_and(|owner| owner.pid() == Some(std::process::id()))
 }
 
 /// Written immediately before the first replacement gate command executes.
@@ -2296,7 +2304,7 @@ impl AdmittedGateJob {
         serde_json::json!({
             "runner_id": self.runner_id,
             "job_id": self.job_id,
-            "owner_pid": self.owner_pid,
+            (crate::agent_task_lifecycle::run_owner::OWNER_PID_DETAIL): self.owner_pid,
             "status": self.state.status,
             "running": self.running(),
             "adoptable": self.adoptable(),
@@ -2325,7 +2333,7 @@ fn dead_owner_admitted_gate_jobs(
     }
     let owner_pid = record
         .run_owner(ReplacementGate)
-        .map(|owner| owner.process.pid);
+        .and_then(|owner| owner.pid());
     let jobs = entry["jobs"].as_array()?;
     Some(
         jobs.iter()
@@ -2525,16 +2533,7 @@ pub(super) fn draft_publication_gap(
             failed.join(", ")
         )));
     }
-    // Eligible gates that include no pass are proven inherited failures: the
-    // candidate is publishable, but only as a draft without verified commands.
-    let unverified = crate::agent_task_review_dossier::verified_commands_from_promotion(promotion)
-        .is_empty()
-        && promotion.deterministic_gates.iter().any(|gate| {
-            gate.status == crate::agent_task_gate::AgentTaskGateStatus::AcceptedInheritedFailure
-        });
-    if crate::agent_task_review_dossier::verified_commands_from_promotion(promotion).is_empty()
-        && !unverified
-    {
+    if crate::agent_task_review_dossier::verified_commands_from_promotion(promotion).is_empty() {
         return Err(Error::validation_invalid_argument(
             "verification",
             "Cook cannot publish a test command without matching successful visible durable gate evidence bound to the promoted candidate",
@@ -2551,7 +2550,7 @@ pub(super) fn draft_publication_gap(
             review.findings.len()
         )));
     }
-    let review_failure = if unverified || supplied_form {
+    let review_failure = if supplied_form {
         None
     } else {
         let aggregate = lifecycle_store.read_aggregate(run_id)?;
@@ -2572,16 +2571,12 @@ pub(super) fn draft_publication_gap(
             Err(error) => Some(error.to_string()),
         }
     };
-    Ok(if unverified {
-        Some("No deterministic gate passed on this candidate; every gate failure is inherited from the base".to_string())
-    } else {
-        review_failure.map(|reason| {
-            format!(
-                "Review form unavailable: {}; completion not assessed; deterministic gates passed",
-                reason.replace(['\n', '\r'], " ")
-            )
-        })
-    })
+    Ok(review_failure.map(|reason| {
+        format!(
+            "Review form unavailable: {}; completion not assessed; deterministic gates passed",
+            reason.replace(['\n', '\r'], " ")
+        )
+    }))
 }
 
 /// The run's self-review of exactly this promotion's candidate.
@@ -2642,6 +2637,45 @@ fn publish_cook_finalization<B: AgentTaskPrFinalizationBackend + ?Sized>(
         Ok(())
     })?;
     let value = serde_json::to_value(&report).unwrap_or(Value::Null);
+    lifecycle_store.record_cook_finalization(run_id, value.clone())?;
+    Ok(value)
+}
+
+/// Publish a multi-component Cook's linked pull requests after its primary
+/// pull request (#20274). The primary receipt is already durable, so a failed
+/// linked push or PR leaves it for recovery; the merge order is recorded on
+/// the same finalization evidence.
+fn publish_linked_cook_finalization<B: AgentTaskPrFinalizationBackend + ?Sized>(
+    lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    run_id: &str,
+    backend: &mut B,
+    linked: Option<&crate::agent_task_linked_components::AgentTaskLinkedComponents>,
+    mut value: Value,
+) -> Result<Value> {
+    let Some(linked) = linked else {
+        return Ok(value);
+    };
+    let report: crate::agent_task_finalization::AgentTaskPrFinalizationReport =
+        serde_json::from_value(value.clone())
+            .map_err(|error| Error::internal_json(error.to_string(), None))?;
+    let (Some(number), Some(url)) = (report.pr_number, report.pr_url) else {
+        return Ok(value);
+    };
+    let publication = crate::agent_task_linked_components::publish_linked_pull_requests(
+        backend,
+        linked,
+        crate::agent_task_linked_components::AgentTaskLinkedPrimary {
+            path: &report.path,
+            pr: crate::agent_task_finalization::AgentTaskPrRef {
+                number,
+                url,
+                is_draft: report.pr_draft.unwrap_or(false),
+            },
+            title: &report.title,
+        },
+    )?;
+    value["linked_pull_requests"] = serde_json::to_value(publication)
+        .map_err(|error| Error::internal_json(error.to_string(), None))?;
     lifecycle_store.record_cook_finalization(run_id, value.clone())?;
     Ok(value)
 }
@@ -3114,7 +3148,7 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
                 options,
             )?;
         }
-        publish_cook_finalization(
+        let value = publish_cook_finalization(
             lifecycle_store,
             run_id,
             promotion,
@@ -3122,6 +3156,16 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
             backend,
             preflight,
             receipt,
+        )?;
+        if preflight {
+            return Ok(value);
+        }
+        publish_linked_cook_finalization(
+            lifecycle_store,
+            run_id,
+            backend,
+            options.gates.linked_components.as_ref(),
+            value,
         )
     };
     let (request, preflight, tracker) = match scope_input {
@@ -5529,7 +5573,7 @@ pub(crate) fn cook_failure_context_with_probe_policy(
                 .flatten();
             cook_recovery_actions_with_prefix(
                 status,
-                record.as_ref().map(agent_task_lifecycle::CookRunState::of),
+                record.as_ref(),
                 &chronological_latest_run_id,
                 lifecycle_store
                     .read_record(&chronological_latest_run_id)
@@ -5538,7 +5582,14 @@ pub(crate) fn cook_failure_context_with_probe_policy(
                             !wait.live_driver && wait.liveness.is_reconcilable()
                         }) || agent_task_lifecycle::disconnected_runner_recovery_available(&record)
                     }),
-                live_driver && stranded_job.is_none(),
+                // A driver only waiting for admission past the takeover
+                // threshold does not own the Cook (#20094).
+                live_driver
+                    && stranded_job.is_none()
+                    && record
+                        .as_ref()
+                        .and_then(agent_task_lifecycle::admission_waiting_owner)
+                        .is_none(),
                 recovery_legal,
                 blocking_claim.is_some(),
                 pending_operator_feedback,
@@ -6324,7 +6375,7 @@ fn cook_recovery_actions(
     let record = agent_task_lifecycle::exact_record(run_id).ok();
     cook_recovery_actions_with_prefix(
         status,
-        record.as_ref().map(agent_task_lifecycle::CookRunState::of),
+        record.as_ref(),
         run_id,
         record
             .as_ref()
@@ -6354,7 +6405,7 @@ fn cook_recovery_actions(
 
 fn cook_recovery_actions_with_prefix(
     status: &str,
-    run_state: Option<agent_task_lifecycle::CookRunState>,
+    record: Option<&agent_task_lifecycle::AgentTaskRunRecord>,
     run_id: &str,
     disconnected_runner: bool,
     live_driver: bool,
@@ -6383,7 +6434,8 @@ fn cook_recovery_actions_with_prefix(
     let step =
         super::cook_recovery::cook_recovery_step(&super::cook_recovery::CookRecoveryInputs {
             status,
-            run_state,
+            run_state: record.map(agent_task_lifecycle::CookRunState::of),
+            input_error: record.and_then(super::cook_input_error::recorded_cook_input_error),
             recovery_legal,
             disconnected_runner,
             live_driver,

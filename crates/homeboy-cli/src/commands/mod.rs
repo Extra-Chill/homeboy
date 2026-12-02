@@ -61,15 +61,6 @@ pub(crate) fn parse_key_json(s: &str) -> Result<(String, serde_json::Value), Str
 /// default `u64` parser would emit a raw `invalid digit found in string`
 /// error that gives no guidance. This parser points them at `--run-id`
 /// instead.
-pub(crate) fn parse_runs_count(s: &str) -> Result<u64, String> {
-    s.parse::<u64>().map_err(|_| {
-        format!(
-            "`{s}` is not a valid number. --runs is a numeric repetition count \
-             (how many independent substrate spawns to run); use --run-id for a \
-             custom proof label."
-        )
-    })
-}
 
 static SKIP_DEPS_HYDRATION: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -213,25 +204,20 @@ pub mod agent_task;
 pub(crate) mod agent_task_dispatch;
 pub(crate) mod agent_task_summary;
 pub mod artifact_postprocess;
-pub mod bench;
-pub(crate) mod bench_summary;
 pub mod build;
 pub mod ci;
 pub mod cleanup;
 pub mod component;
 pub mod config;
-pub mod contract;
 pub mod contract_lab_routing;
 #[cfg(test)]
 mod contract_lab_routing_tests;
 pub mod contract_output_routing;
-pub mod control_plane;
 pub(crate) mod cook_verdict;
 pub mod daemon;
 pub mod deploy;
 pub mod docs;
 pub mod extension;
-pub mod fuzz;
 pub mod git;
 pub mod harvest;
 pub mod json_output;
@@ -239,7 +225,6 @@ pub mod lint;
 pub(crate) mod operator_projection;
 pub mod project;
 pub mod raw_output;
-pub mod refactor;
 pub mod release;
 pub mod resources;
 pub mod review;
@@ -253,11 +238,8 @@ pub mod runtime_json;
 pub mod scratch;
 pub mod self_cmd;
 pub mod server;
-pub mod source;
 pub mod ssh;
-pub mod status;
 pub mod test;
-pub mod trace;
 pub mod upgrade;
 pub mod utils;
 pub mod workflow;
@@ -274,7 +256,6 @@ pub mod worktree;
 // original visibility) so callers import them unchanged.
 mod infra;
 
-pub(crate) use infra::adapter;
 pub use infra::cli;
 pub(crate) use infra::key_artifacts;
 pub use infra::manifest;

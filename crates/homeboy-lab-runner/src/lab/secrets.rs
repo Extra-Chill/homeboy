@@ -49,11 +49,6 @@ pub(crate) fn build_lab_secret_env_handoff_plan(
     } else {
         empty_agent_task_secret_env_metadata()
     };
-    let trace_secret_env = if secret_env_sources.contains(&LabSecretEnvSource::Trace) {
-        hydrate_trace_secret_env(args, &mut env_delta)?
-    } else {
-        homeboy_core::trace_secrets::empty_status()
-    };
     let tunnel_secret_env = if secret_env_sources.contains(&LabSecretEnvSource::Tunnel) {
         hydrate_tunnel_secret_env(args, &mut env_delta)?
     } else {
@@ -68,9 +63,6 @@ pub(crate) fn build_lab_secret_env_handoff_plan(
     let mut secret_env_names = Vec::new();
     if secret_env_sources.contains(&LabSecretEnvSource::AgentTask) {
         secret_env_names.extend(declared_agent_task_secret_env_for_handoff(args)?);
-    }
-    if secret_env_sources.contains(&LabSecretEnvSource::Trace) {
-        secret_env_names.extend(declared_trace_secret_env(args));
     }
     if secret_env_sources.contains(&LabSecretEnvSource::Tunnel) {
         secret_env_names.extend(declared_tunnel_secret_env(args));
@@ -127,7 +119,6 @@ pub(crate) fn build_lab_secret_env_handoff_plan(
         &env_delta,
         &runner_deferred_secret_env,
         &agent_task_secret_env,
-        &trace_secret_env,
         &tunnel_secret_env,
         &component_test_secret_env,
     );
@@ -147,7 +138,6 @@ pub(crate) fn build_lab_secret_env_handoff_plan(
             }))
             .collect::<Vec<_>>(),
         "agent_task_secret_env": agent_task_secret_env,
-        "trace_secret_env": trace_secret_env,
         "tunnel_secret_env": tunnel_secret_env,
         "component_test_secret_env": component_test_secret_env,
     });
@@ -362,7 +352,6 @@ fn lab_secret_env_handoff_entries(
     env_delta: &HashMap<String, String>,
     runner_deferred_secret_env: &[String],
     agent_task_secret_env: &serde_json::Value,
-    trace_secret_env: &serde_json::Value,
     tunnel_secret_env: &serde_json::Value,
     component_test_secret_env: &serde_json::Value,
 ) -> Vec<SecretEnvHandoffEntry> {
@@ -371,7 +360,7 @@ fn lab_secret_env_handoff_entries(
     let mut entries = names
         .into_iter()
         .map(|name| SecretEnvHandoffEntry {
-            source: secret_env_source_for_name(&name, &[agent_task_secret_env, trace_secret_env])
+            source: secret_env_source_for_name(&name, &[agent_task_secret_env])
                 .unwrap_or_else(|| "env-delta".to_string()),
             name,
             owner: "controller".to_string(),
@@ -477,25 +466,6 @@ pub(super) fn hydrate_agent_task_secret_env(
             }))
             .collect::<Vec<_>>(),
     }))
-}
-
-pub(super) fn hydrate_trace_secret_env(
-    args: &[String],
-    env: &mut HashMap<String, String>,
-) -> Result<serde_json::Value> {
-    let names = declared_trace_secret_env(args);
-    if names.is_empty() {
-        return Ok(homeboy_core::trace_secrets::empty_status());
-    }
-
-    let project_id = trace_project_id_from_args(args);
-    let (resolved, statuses) =
-        homeboy_core::trace_secrets::resolve_secret_env(&names, project_id.as_deref())?;
-    for (name, value) in resolved {
-        env.insert(name, value);
-    }
-
-    Ok(homeboy_core::trace_secrets::status_metadata(statuses))
 }
 
 pub(super) fn hydrate_tunnel_secret_env(
@@ -822,14 +792,6 @@ fn agent_task_dispatch_provider_plan_from_args(args: &[String]) -> Result<Option
     )))
 }
 
-pub(crate) fn declared_trace_secret_env(args: &[String]) -> Vec<String> {
-    if subcommand_index(args, "trace").is_none() {
-        return Vec::new();
-    }
-
-    declared_secret_env_args(args)
-}
-
 pub(super) fn hydrate_component_test_secret_env(
     args: &[String],
     _env: &mut HashMap<String, String>,
@@ -956,50 +918,6 @@ fn tunnel_service_start_uses_preview_client(args: &[String]) -> bool {
         index += 1;
     }
     false
-}
-
-pub(super) fn trace_project_id_from_args(args: &[String]) -> Option<String> {
-    let trace_index = subcommand_index(args, "trace")?;
-
-    for index in (trace_index + 1)..args.len() {
-        let arg = &args[index];
-        if let Some(component) = arg.strip_prefix("--component=") {
-            return non_empty_arg(component);
-        }
-        if arg == "--component" {
-            return args.get(index + 1).and_then(|value| non_empty_arg(value));
-        }
-    }
-
-    match args.get(trace_index + 1).map(String::as_str) {
-        Some("compare") => args
-            .get(trace_index + 2)
-            .and_then(|value| non_empty_arg(value)),
-        Some(command) if !command.starts_with('-') => Some(command.to_string()),
-        _ => None,
-    }
-}
-
-fn declared_secret_env_args(args: &[String]) -> Vec<String> {
-    let mut names = Vec::new();
-    let mut index = 0;
-    while index < args.len() {
-        let arg = &args[index];
-        if arg == "--secret-env" {
-            if let Some(name) = args.get(index + 1) {
-                names.push(name.clone());
-            }
-            index += 2;
-            continue;
-        }
-        if let Some(name) = arg.strip_prefix("--secret-env=") {
-            names.push(name.to_string());
-        }
-        index += 1;
-    }
-    names.sort();
-    names.dedup();
-    names
 }
 
 fn read_provider_config_value(spec: &str) -> Result<serde_json::Value> {

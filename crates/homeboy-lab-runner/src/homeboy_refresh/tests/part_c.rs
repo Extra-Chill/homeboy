@@ -351,7 +351,10 @@ fn upgrade_does_not_count_a_refresh_with_a_failure_as_installed() {
     let ControllerReleaseInstall::Failed(detail) = result else {
         panic!("a refresh that reports failure must not count as installed");
     };
-    assert_eq!(detail, "reconnect failed after service restart");
+    assert!(
+        detail.starts_with("reconnect failed after service restart;"),
+        "{detail}"
+    );
 }
 
 #[test]

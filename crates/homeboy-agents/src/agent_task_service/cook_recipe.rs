@@ -22,9 +22,7 @@ const COOK_DRIVER_CONTENTION_DETAIL: &str = "cook_driver_contention";
 pub(crate) fn is_cook_driver_contention(details: &Value) -> bool {
     details[COOK_DRIVER_CONTENTION_DETAIL].is_object()
 }
-use crate::agent_task_lifecycle::{
-    CookContinuation, CookContinuationScheduler, CookContinuationStage, CookContinuationWork,
-};
+use crate::agent_task_lifecycle::{CookContinuation, CookContinuationStage, CookContinuationWork};
 use crate::agent_task_scheduler::{AgentTaskAggregate, AgentTaskPlan};
 use crate::agent_task_service::cook::{
     AgentTaskCookAttemptDispatcher, CookDisposition, CookFinalization, CookIdentity,
@@ -328,7 +326,7 @@ impl CookRecipeStore {
         .with_retryable(true);
         error.details[COOK_DRIVER_CONTENTION_DETAIL] = serde_json::json!({
             "cook_id": cook_id,
-            "owner_pid": owner.parse::<u32>().ok(),
+            (crate::agent_task_lifecycle::run_owner::OWNER_PID_DETAIL): owner.parse::<u32>().ok(),
         });
         Ok(error)
     }
@@ -409,6 +407,16 @@ impl CookRecipeStore {
 
     pub fn recipe_exists(&self, cook_id: &str) -> bool {
         self.recipe_path(cook_id).exists()
+    }
+
+    /// The run that superseded attempt `run_id` of `cook_id`, if its recipe
+    /// records a replacement for it ([`super::cook_lineage::replacement_successor`]).
+    pub fn superseding_attempt(&self, cook_id: &str, run_id: &str) -> Option<String> {
+        if !self.recipe_exists(cook_id) {
+            return None;
+        }
+        let recipe = self.load_recipe(cook_id).ok()?;
+        super::cook_lineage::replacement_successor(&recipe.attempts, run_id).map(str::to_string)
     }
 
     pub fn load_recipe_for_attempt(&self, run_id: &str) -> Result<Option<AgentTaskCookRecipe>> {
@@ -722,7 +730,7 @@ impl CookRecipeStore {
             }
             lifecycle_store.advance_cook_continuation(
                 &attempt.run_id,
-                |record, continuation| {
+                |record, continuation, _| {
                     record.state().is_terminal()
                         && update_continuation_work(continuation, |work| {
                             if !matches!(work.stage, CookContinuationStage::Pending { .. }) {
@@ -824,10 +832,6 @@ fn lock_workspace_base_capture(lock: &File, lock_path: &Path, timeout: Duration)
     }
 }
 
-pub(crate) fn default_store() -> Result<CookRecipeStore> {
-    CookRecipeStore::from_current_data_root()
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct AgentTaskCookRecipe {
@@ -927,12 +931,7 @@ impl ClaimedCookContinuation {
     }
 
     fn transition(mut self, transition: LifecycleContinuationTransition<'_>) -> Result<()> {
-        let result = transition_lifecycle_continuation(
-            &self.lifecycle_store,
-            &self.continuation.run_id,
-            &self.claim_identity,
-            transition,
-        );
+        let result = transition_lifecycle_continuation(&self, transition);
         if result.is_ok() {
             self.active = false;
         }
@@ -1027,9 +1026,7 @@ impl Drop for ClaimedCookContinuation {
     fn drop(&mut self) {
         if self.active {
             let _ = transition_lifecycle_continuation(
-                &self.lifecycle_store,
-                &self.continuation.run_id,
-                &self.claim_identity,
+                self,
                 LifecycleContinuationTransition::RetryWithDiagnostic(
                     "Cook continuation worker exited before recording a result; retry scheduled",
                 ),
@@ -1040,7 +1037,7 @@ impl Drop for ClaimedCookContinuation {
 }
 
 pub fn persist_initial_recipe(options: &CookRequest) -> Result<AgentTaskCookRecipe> {
-    default_store()?.persist_initial_recipe(options)
+    CookRecipeStore::from_current_data_root()?.persist_initial_recipe(options)
 }
 
 fn persist_recipe_exclusively(
@@ -1169,12 +1166,15 @@ pub(super) fn admitted_gate_policy(
     }
     gates.include_repro_in_candidate_gates();
     default_gate_lab_runner_from_attempt_dispatch(&mut gates, &durable_attempt_dispatch(options)?);
+    gates.validate_gate_environment_placement(false)?;
+    gates.select_extension_inputs()?;
     Ok(gates)
 }
 
 fn initial_recipe(options: &CookRequest) -> Result<AgentTaskCookRecipe> {
     let attempt_dispatch = durable_attempt_dispatch(options)?;
     let gates = admitted_gate_policy(options)?;
+    gates.validate_extension_inputs()?;
     let defaulted_gate_runner = options.gates.gate_environment.lab_runner.is_none()
         && gates.gate_environment.lab_runner.is_some();
     let recipe = AgentTaskCookRecipe {
@@ -1662,7 +1662,7 @@ pub(crate) fn record_recipe_attempt(
     run_id: &str,
     plan: &AgentTaskPlan,
 ) -> Result<AgentTaskCookRecipe> {
-    default_store()?.record_recipe_attempt(cook_id, attempt, run_id, plan)
+    CookRecipeStore::from_current_data_root()?.record_recipe_attempt(cook_id, attempt, run_id, plan)
 }
 
 /// The one writer of appended-attempt lineage (#15567): the edge lands in the
@@ -1795,7 +1795,7 @@ fn record_recipe_attempt_replacement_in_store_with_plan(
 }
 
 pub fn load_recipe(cook_id: &str) -> Result<AgentTaskCookRecipe> {
-    default_store()?.load_recipe(cook_id)
+    CookRecipeStore::from_current_data_root()?.load_recipe(cook_id)
 }
 
 /// Whether a recipe-only Cook has been abandoned: no controller drives it and
@@ -1803,7 +1803,7 @@ pub fn load_recipe(cook_id: &str) -> Result<AgentTaskCookRecipe> {
 /// Cook's `running` rows are reconciliation work; `recover` stays available to
 /// resume it deliberately. An unreadable recipe timestamp is never abandoned.
 pub fn recipe_only_cook_is_abandoned(cook_id: &str) -> Result<bool> {
-    let store = default_store()?;
+    let store = CookRecipeStore::from_current_data_root()?;
     if store.cook_driver_held(cook_id)? {
         return Ok(false);
     }
@@ -1841,15 +1841,55 @@ fn load_recipe_at(path: PathBuf, cook_id: &str) -> Result<AgentTaskCookRecipe> {
     Ok(recipe)
 }
 
+/// How many deterministic gates a gate contract (the recipe's `gate_policy`,
+/// or the contract a promotion report recorded) declares: its visible and
+/// private verify commands and its typed test plan.
+pub(crate) fn declared_gate_count(gates: &Value) -> usize {
+    let commands = |key: &str| gates.get(key).and_then(Value::as_array).map_or(0, Vec::len);
+    commands("verify")
+        + commands("private_verify")
+        + usize::from(
+            gates
+                .get("test_execution_plan")
+                .is_some_and(|plan| !plan.is_null()),
+        )
+}
+
+/// What `cook_id` declared, read from its durable recipe in the recipe store
+/// bound to `lifecycle_store` (#20062). `None` when that store holds no
+/// readable recipe for the Cook.
+pub(crate) fn cook_declaration_in_store(
+    lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    cook_id: &str,
+) -> Option<agent_task_lifecycle::CookDeclaration> {
+    let recipe = CookRecipeStore::for_lifecycle_store(lifecycle_store)
+        .load_recipe(cook_id)
+        .ok()?;
+    Some(agent_task_lifecycle::CookDeclaration {
+        gates: declared_gate_count(&recipe.gate_policy),
+        publication_requested: recipe.finalization["no_finalize"] != true,
+    })
+}
+
 /// Check whether the requested identity has a durable scheduler recipe.
 pub fn recipe_exists(cook_id: &str) -> Result<bool> {
-    Ok(default_store()?.recipe_exists(cook_id))
+    Ok(CookRecipeStore::from_current_data_root()?.recipe_exists(cook_id))
 }
 
 /// Locate an orphaned attempt by its exact durable run ID. This permits an
 /// operator to disambiguate a cook whose retry attempts have different plans.
 pub fn load_recipe_for_attempt(run_id: &str) -> Result<Option<AgentTaskCookRecipe>> {
-    default_store()?.load_recipe_for_attempt(run_id)
+    CookRecipeStore::from_current_data_root()?.load_recipe_for_attempt(run_id)
+}
+
+/// The run that superseded Cook attempt `run_id`, for readers that hold only
+/// the run (`status`, `diagnose`). The Cook is the run's canonical mission.
+pub fn superseding_attempt_of_run(run_id: &str) -> Option<String> {
+    let identities =
+        agent_task_lifecycle::canonical_control_plane_identities_for_run(run_id, None).ok()??;
+    CookRecipeStore::from_current_data_root()
+        .ok()?
+        .superseding_attempt(identities.mission.as_str(), run_id)
 }
 
 /// The dependency scopes the admitted verify gates of the Cook that owns
@@ -2180,10 +2220,10 @@ pub fn preflight_recipe_attempt_for_continuation_in_store(
 }
 
 pub fn enqueue_terminal_continuation(cook_id: &str, run_id: &str) -> Result<bool> {
-    default_store()?.enqueue_terminal_continuation(cook_id, run_id)
+    CookRecipeStore::from_current_data_root()?.enqueue_terminal_continuation(cook_id, run_id)
 }
 
-const MAX_CONTINUATION_RETRIES: u32 = 3;
+pub(crate) const MAX_CONTINUATION_RETRIES: u32 = 3;
 const CONTINUATION_RETRY_BACKOFF_BASE_SECS: i64 = 60;
 const CONTINUATION_RETRY_BACKOFF_MAX_SECS: i64 = 600;
 
@@ -2376,17 +2416,11 @@ fn terminal_scheduler_job(
     store: &agent_task_lifecycle::AgentTaskLifecycleStore,
     record: &agent_task_lifecycle::AgentTaskRunRecord,
 ) -> Option<String> {
-    let Some(CookContinuationScheduler::Scheduled { job_id }) = record
-        .cook_continuation()
-        .and_then(|continuation| continuation.scheduler.as_ref())
-    else {
-        return None;
-    };
-    let jobs =
-        homeboy_core::api_jobs::JobStore::open_without_reconciliation(store.observation_db_path())
-            .ok()?;
-    let job = jobs.get(job_id.parse().ok()?).ok()?;
-    job.status.is_terminal().then(|| job_id.clone())
+    use agent_task_lifecycle::run_owner::OwnerLiveness;
+    let owner =
+        record.daemon_run_owner(agent_task_lifecycle::RunOwnerRole::ContinuationScheduler)?;
+    (owner.ledger_liveness(store.observation_db_path()) == OwnerLiveness::Dead)
+        .then(|| owner.job_id.clone())
 }
 
 /// Publish pending work for a terminal attempt with no continuation yet, or
@@ -2417,7 +2451,8 @@ fn enqueue_lifecycle_continuation(
     let stranded_job =
         terminal_scheduler_job(&lifecycle_store, &lifecycle_store.read_record(run_id)?);
     let mut enqueued = false;
-    lifecycle_store.advance_cook_continuation(run_id, |_, continuation| {
+    lifecycle_store.advance_cook_continuation(run_id, |record, continuation, write| {
+        let role = agent_task_lifecycle::RunOwnerRole::ContinuationScheduler;
         let previous = continuation.work.as_ref();
         // Scheduling never revives settled or claimed work; operator recovery
         // owns that. The job read above may have been replaced since, so only
@@ -2425,10 +2460,9 @@ fn enqueue_lifecycle_continuation(
         let stranded = match continuation_state(previous) {
             CookContinuationState::Absent | CookContinuationState::Pending => {
                 stranded_job.as_deref().is_some_and(|job| {
-                    matches!(
-                        &continuation.scheduler,
-                        Some(CookContinuationScheduler::Scheduled { job_id }) if job_id == job
-                    )
+                    record
+                        .daemon_run_owner(role)
+                        .is_some_and(|owner| owner.job_id == job)
                 })
             }
             _ => return false,
@@ -2450,6 +2484,7 @@ fn enqueue_lifecycle_continuation(
         }
         enqueued = matches!(work.stage, CookContinuationStage::Pending { .. });
         // New or rearmed work is not yet handed to any consumer job.
+        record.release_run_owner(write, role);
         *continuation = CookContinuation {
             work: Some(work),
             scheduler: None,
@@ -2652,7 +2687,7 @@ fn claim_lifecycle_record(
         .is_some();
     let claim_identity = format!("{}-{}", std::process::id(), Uuid::new_v4());
     let mut claimed = false;
-    lifecycle_store.advance_cook_continuation(run_id, |_, continuation| {
+    lifecycle_store.advance_cook_continuation(run_id, |_, continuation, _| {
         update_continuation_work(continuation, |work| {
             if work.cook_id != cook_id || !continuation_claimable(Some(work), foreign_driver) {
                 return false;
@@ -2660,6 +2695,8 @@ fn claim_lifecycle_record(
             work.stage = CookContinuationStage::Claimed {
                 claim_identity: claim_identity.clone(),
                 owner_pid: std::process::id(),
+                owner_boot_id: homeboy_core::process::boot_id(),
+                cancel_requested: false,
             };
             claimed = true;
             true
@@ -2700,20 +2737,36 @@ fn apply_continuation_decision(work: &mut CookContinuationWork, decision: Contin
     };
 }
 
+/// Settle a claimed continuation. An attempt its Cook already superseded
+/// owes nothing more: any settlement completes it, so it neither spends the
+/// Cook's retry budget nor terminalizes into a needs-attention alert while the
+/// successor runs (#20238).
 fn transition_lifecycle_continuation(
-    lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
-    run_id: &str,
-    claim_identity: &str,
+    claim: &ClaimedCookContinuation,
     transition: LifecycleContinuationTransition<'_>,
 ) -> Result<()> {
+    let claim_identity = claim.claim_identity.as_str();
+    let transition = if CookRecipeStore::from_data_root(claim.data_root.clone())
+        .superseding_attempt(&claim.continuation.cook_id, &claim.continuation.run_id)
+        .is_some()
+    {
+        LifecycleContinuationTransition::Complete
+    } else {
+        transition
+    };
     let mut transitioned = false;
-    lifecycle_store.advance_cook_continuation(run_id, |_, continuation| {
+    claim.lifecycle_store.advance_cook_continuation(&claim.continuation.run_id, |_, continuation, _| {
         update_continuation_work(continuation, |work| {
             if !matches!(
                 &work.stage,
                 CookContinuationStage::Claimed { claim_identity: held, .. } if held == claim_identity
             ) {
                 return false;
+            }
+            if work.cancel_requested() {
+                apply_continuation_decision(work, ContinuationDecision::Fail("Cook continuation cancelled by operator".into()));
+                transitioned = true;
+                return true;
             }
             match transition {
                 LifecycleContinuationTransition::Complete => {
@@ -2767,7 +2820,7 @@ pub struct CookContinuationClaim {
 /// Claim the next claimable continuation within a caller-owned admission
 /// budget.
 pub fn claim_continuation_with_budget(budget: usize) -> Result<CookContinuationClaim> {
-    default_store()?.claim_continuation_with_budget(budget)
+    CookRecipeStore::from_current_data_root()?.claim_continuation_with_budget(budget)
 }
 
 /// Claim one specific continuation without consuming another Cook's pending
@@ -2777,7 +2830,7 @@ pub fn claim_continuation_for(
     cook_id: &str,
     run_id: &str,
 ) -> Result<Option<ClaimedCookContinuation>> {
-    default_store()?.claim_continuation_for(cook_id, run_id)
+    CookRecipeStore::from_current_data_root()?.claim_continuation_for(cook_id, run_id)
 }
 
 /// The continuation's recorded failure diagnostic, when it is terminally
@@ -2843,7 +2896,7 @@ pub fn preflight_continuation_claim(
     run_id: &str,
     rearm: bool,
 ) -> Result<CookContinuationState> {
-    let store = default_store()?;
+    let store = CookRecipeStore::from_current_data_root()?;
     let lifecycle_store = store.lifecycle_store();
     if let Some(driver) = store.foreign_cook_driver(cook_id)? {
         return Err(Error::validation_invalid_argument(
@@ -2907,7 +2960,7 @@ pub fn claim_continuation_for_recovery_and_clear_failure_in_store(
 ) -> Result<Option<ClaimedCookContinuation>> {
     let claim_identity = format!("{}-{}", std::process::id(), Uuid::new_v4());
     let mut claimed = false;
-    lifecycle_store.advance_cook_continuation(run_id, |record, continuation| {
+    lifecycle_store.advance_cook_continuation(run_id, |record, continuation, _| {
         let rearmed = update_continuation_work(continuation, |work| {
             if !matches!(work.stage, CookContinuationStage::Failed { .. })
                 || work.cook_id != cook_id
@@ -2917,6 +2970,8 @@ pub fn claim_continuation_for_recovery_and_clear_failure_in_store(
             work.stage = CookContinuationStage::Claimed {
                 claim_identity: claim_identity.clone(),
                 owner_pid: std::process::id(),
+                owner_boot_id: homeboy_core::process::boot_id(),
+                cancel_requested: false,
             };
             work.retries = 0;
             true
@@ -3016,7 +3071,7 @@ pub fn cook_subject_run_id(cook_or_attempt_id: &str) -> Result<String> {
 /// attempt must remain the source of the next retry.
 pub fn resolve_cook_continuation_run_id(cook_or_attempt_id: &str) -> Result<String> {
     resolve_cook_continuation_run_id_in_store(
-        &default_store()?,
+        &CookRecipeStore::from_current_data_root()?,
         &agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?,
         cook_or_attempt_id,
     )
@@ -3087,7 +3142,9 @@ fn continuation_source_run_id(
     let Ok(latest) = lifecycle_store.read_record(&latest_run_id) else {
         return latest_run_id;
     };
-    if agent_task_lifecycle::disconnected_runner_recovery_available(&latest) {
+    if agent_task_lifecycle::CookRunState::is_live_attempt_in_store(lifecycle_store, &latest)
+        || agent_task_lifecycle::disconnected_runner_recovery_available(&latest)
+    {
         return latest_run_id;
     }
     let empty_terminal_attempt =
@@ -3299,7 +3356,8 @@ pub fn consume_claimed_with_dispatcher(
     dispatcher: &CookDispatcherResolver<'_>,
     execute: impl FnOnce(&str, &str) -> Result<(i32, CookDisposition)>,
 ) -> Result<i32> {
-    default_store()?.consume_claimed_with_dispatcher(claim, dispatcher, execute)
+    CookRecipeStore::from_current_data_root()?
+        .consume_claimed_with_dispatcher(claim, dispatcher, execute)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -3396,16 +3454,18 @@ fn consume_claimed_with_dispatcher_policy(
     let run_id = claim.continuation().run_id.clone();
     // Validate once, then feed every pre-pass failure to the same settlement
     // owner. Recipe identity/transport failures remain permanent; request and
-    // reconciliation failures retain their declared retryability.
-    let preparation = (|| -> std::result::Result<(), (Error, bool)> {
+    // reconciliation failures retain their declared retryability. `Some`
+    // settles the continuation without a pass: `true` when the task was
+    // resolved outside the Cook, which then announces its terminal.
+    let preparation = (|| -> std::result::Result<Option<bool>, (Error, bool)> {
         let recipe = store
             .load_recipe(&cook_id)
             .map_err(|error| (error, false))?;
-        if !recipe
+        let Some(attempt) = recipe
             .attempts
             .iter()
-            .any(|attempt| attempt.run_id == run_id)
-        {
+            .find(|attempt| attempt.run_id == run_id)
+        else {
             return Err((
                 Error::validation_invalid_argument(
                     "cook_continuation.run_id",
@@ -3415,6 +3475,34 @@ fn consume_claimed_with_dispatcher_policy(
                 ),
                 false,
             ));
+        };
+        // A superseded attempt runs no pass; its successor carries the Cook,
+        // so it announces no terminal.
+        if super::cook_lineage::replacement_successor(&recipe.attempts, &run_id).is_some() {
+            return Ok(Some(false));
+        }
+        if let Some(publication) = lifecycle_store
+            .read_record(&run_id)
+            .ok()
+            .and_then(|record| {
+                super::cook_continuation::external_candidate_publication(&recipe, attempt, &record)
+            })
+        {
+            lifecycle_store
+                .record_cook_finalization(&run_id, publication)
+                .map_err(|error| (error, true))?;
+            return Ok(Some(false));
+        }
+        // A task resolved outside the Cook settles it as superseded before
+        // the pass resolves its possibly removed workspace (#20239).
+        if super::cook_external_resolution::supersede_resolved_continuation(
+            &lifecycle_store,
+            &recipe,
+            &run_id,
+        )
+        .map_err(|error| (error, true))?
+        {
+            return Ok(Some(true));
         }
         let transport = cook_attempt_transport(&recipe, &run_id, None, dispatcher)
             .map_err(|error| (error, false))?;
@@ -3436,16 +3524,33 @@ fn consume_claimed_with_dispatcher_policy(
                 (error, retry)
             })?;
         }
-        Ok(())
+        Ok(None)
     })();
-    if let Err((error, retry)) = preparation {
-        let decision = if retry {
-            ContinuationDecision::Retry
-        } else {
-            ContinuationDecision::Fail(error.message.clone())
-        };
-        settle_continuation(claim, decision)?;
-        return Err(error);
+    match preparation {
+        Ok(Some(superseded)) => {
+            claim.complete()?;
+            if superseded {
+                if let Err(error) = super::finish_cook_terminal(&lifecycle_store, &cook_id) {
+                    homeboy_core::log_status!(
+                        "agent-task",
+                        "Cook {} terminal announcement after it was superseded failed: {}",
+                        cook_id,
+                        error
+                    );
+                }
+            }
+            return Ok(0);
+        }
+        Ok(None) => {}
+        Err((error, retry)) => {
+            let decision = if retry {
+                ContinuationDecision::Retry
+            } else {
+                ContinuationDecision::Fail(error.message.clone())
+            };
+            settle_continuation(claim, decision)?;
+            return Err(error);
+        }
     }
     lifecycle_store.mutate_record(&run_id, |record| {
         let progress = record
@@ -3461,7 +3566,11 @@ fn consume_claimed_with_dispatcher_policy(
         return execution.map(|(code, _)| code);
     };
     let current = lifecycle_store.read_record(&run_id)?;
-    let decision = continuation_decision(&current, &execution);
+    let decision = if homeboy_core::foreground_wait::stop_requested().is_some() {
+        ContinuationDecision::Fail("Cook continuation interrupted by cancellation".into())
+    } else {
+        continuation_decision(&current, &execution)
+    };
     // Preserve the controller's structured cause for the supervising work job.
     let controller_error = execution
         .as_ref()
@@ -3667,6 +3776,7 @@ mod tests {
         AgentTaskArtifact, AgentTaskExecutor, AgentTaskLimits, AgentTaskOutcome,
         AgentTaskOutcomeStatus, AgentTaskPolicy, AgentTaskRequest, AgentTaskWorkspace,
     };
+    use crate::agent_task_lifecycle::CookContinuationScheduler;
     use crate::agent_task_scheduler::{
         AgentTaskAggregate, AgentTaskAggregateTotals, AgentTaskProgressEvent,
     };
@@ -3691,14 +3801,95 @@ mod tests {
         record.set_cook_continuation_for_test(Some(continuation));
     }
 
-    fn scheduled(job_id: impl ToString) -> Option<CookContinuationScheduler> {
-        Some(CookContinuationScheduler::Scheduled {
-            job_id: job_id.to_string(),
-        })
+    fn scheduled(record: &mut agent_task_lifecycle::AgentTaskRunRecord, job_id: uuid::Uuid) {
+        use agent_task_lifecycle::{DaemonJobOwner, RunOwnerRole, StoredRunOwner};
+        record.set_run_owner_for_test(StoredRunOwner::job(
+            RunOwnerRole::ContinuationScheduler,
+            DaemonJobOwner::new(job_id.to_string()),
+        ));
+    }
+
+    fn assert_daemon_owner_liveness_across_commands() {
+        use agent_task_lifecycle::run_owner::OwnerLiveness::{Dead, Live, Unverifiable};
+        use agent_task_lifecycle::RunOwnerRole::ContinuationScheduler;
+        for (label, liveness) in [("live", Live), ("dead", Dead), ("missing", Unverifiable)] {
+            let context = homeboy_core::test_support::HermeticTestContext::new();
+            let recipes = CookRecipeStore::new(context.path_roots());
+            recipes.persist_recipe(&recipe()).unwrap();
+            recipes
+                .enqueue_terminal_continuation("cook", "run")
+                .unwrap();
+            let store = recipes.lifecycle_store();
+            agent_task_lifecycle::record_cook_attempt_in_store(&store, "cook", 1, "run").unwrap();
+            let jobs = homeboy_core::api_jobs::JobStore::open_without_reconciliation(
+                store.observation_db_path(),
+            )
+            .unwrap();
+            let id = match liveness {
+                Live => jobs.create_running("continuation").id,
+                Dead => {
+                    let job = jobs.create("continuation");
+                    jobs.cancel(job.id, "worker stopped").unwrap();
+                    job.id
+                }
+                Unverifiable => uuid::Uuid::new_v4(),
+            };
+            store
+                .mutate_record("run", |record| {
+                    agent_task_lifecycle::set_run_state(
+                        record,
+                        homeboy_lifecycle_contract::RunExecutionState::Succeeded,
+                    );
+                    scheduled(record, id);
+                    true
+                })
+                .unwrap();
+            let recovery = homeboy_core::test_support::with_isolated_home(|_| {
+                super::super::cook_promotion::cook_failure_context_with_probe_policy(
+                    &recipes,
+                    &store,
+                    "cook",
+                    Some("run"),
+                    "failed",
+                    false,
+                )
+                .unwrap()
+            });
+            assert_eq!(
+                recovery.reason_code == "stranded_continuation",
+                liveness == Dead,
+                "{label}"
+            );
+            let mut rearmed = false;
+            super::super::reconcile::reconcile_stranded_terminal_cooks(&store, |_| {
+                rearmed = true;
+                Ok(serde_json::json!({"scheduled": true, "job_id": jobs.create("replacement").id}))
+            })
+            .unwrap();
+            assert_eq!(rearmed, liveness == Dead, "{label}");
+            assert_eq!(
+                agent_task_lifecycle::cancel_run_in_store(&store, "cook", None)
+                    .unwrap()
+                    .state(),
+                homeboy_lifecycle_contract::RunExecutionState::Succeeded,
+                "{label}: cancelling the mission must not cancel its finished attempt"
+            );
+            let record = store.read_record("run").unwrap();
+            assert_eq!(
+                record
+                    .daemon_run_owner(ContinuationScheduler)
+                    .unwrap()
+                    .job_id
+                    == id.to_string(),
+                liveness != Dead,
+                "{label}"
+            );
+        }
     }
 
     #[test]
     fn continuation_decision_agrees_across_consumer_sweep_and_recovery() {
+        assert_daemon_owner_liveness_across_commands();
         for (name, exit, retryable, refusal, stranded, expected) in [
             (
                 "success",
@@ -3791,7 +3982,7 @@ mod tests {
                         record,
                         homeboy_lifecycle_contract::RunExecutionState::Succeeded,
                     );
-                    edit_continuation(record, |c| c.scheduler = scheduled(dead.id));
+                    scheduled(record, dead.id);
                     true
                 })
                 .unwrap();
@@ -3973,6 +4164,8 @@ mod tests {
                                     stage: CookContinuationStage::Claimed {
                                         claim_identity: "dead".into(),
                                         owner_pid: u32::MAX,
+                                        owner_boot_id: None,
+                                        cancel_requested: false,
                                     },
                                     retries: 0,
                                     generation: 0,
@@ -4984,6 +5177,72 @@ mod tests {
     }
 
     #[test]
+    fn cook_gate_extension_is_sealed_with_shared_assets_and_explicit_source_wins() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let source = homeboy_core::paths::extension("wordpress").unwrap();
+            let shared = source.with_file_name("scripts");
+            fs::create_dir_all(&shared).unwrap();
+            fs::create_dir_all(&source).unwrap();
+            fs::write(
+                source.join("wordpress.json"),
+                r#"{"name":"WordPress","version":"1.0.0"}"#,
+            )
+            .unwrap();
+            fs::write(
+                source.join(".homeboy-extension-root.json"),
+                r#"{"shared_assets":["scripts"]}"#,
+            )
+            .unwrap();
+            fs::write(shared.join("test-result-adapters.sh"), "helper").unwrap();
+
+            let mut request = reconstruct_options_without_dispatcher(&recipe()).unwrap();
+            request.gates.gate_environment.isolate_home = true;
+            request.gates.verify =
+                vec!["homeboy review test --path x --extension wordpress --skip-lint".into()];
+            request.gates.private_verify =
+                vec!["homeboy review test --path x --extension='wordpress'".into()];
+            let persisted = initial_recipe(&request).unwrap();
+            let replay = reconstruct_options_without_dispatcher(&persisted).unwrap();
+            let inputs = &replay.gates.gate_environment.extension_inputs;
+            assert_eq!(inputs.len(), 1);
+            assert_eq!(inputs[0].source, source.to_str().unwrap());
+            let seal = tempfile::tempdir().unwrap();
+            let (sealed, provenance) =
+                crate::agent_task_gate::placement::seal_extension_resources(seal.path(), inputs)
+                    .unwrap();
+            let packaged = Path::new(&sealed[0].source);
+            assert!(packaged.join("wordpress.json").is_file());
+            assert_eq!(provenance[0].shared_assets[0].path, "scripts");
+            assert!(packaged
+                .with_file_name("scripts")
+                .join("test-result-adapters.sh")
+                .is_file());
+
+            let explicit = tempfile::tempdir().unwrap();
+            request.gates.gate_environment.extension_inputs =
+                vec![crate::agent_task_gate::AgentTaskGateExtensionInput {
+                    id: "wordpress".into(),
+                    source: explicit.path().display().to_string(),
+                    identity: None,
+                    sealed_manifest: None,
+                }];
+            let persisted = initial_recipe(&request).unwrap();
+            let replay = reconstruct_options_without_dispatcher(&persisted).unwrap();
+            assert_eq!(
+                replay.gates.gate_environment.extension_inputs,
+                request.gates.gate_environment.extension_inputs
+            );
+
+            request.gates.gate_environment.extension_inputs.clear();
+            fs::remove_dir_all(source).unwrap();
+            let err = initial_recipe(&request).expect_err("missing controller install");
+            assert!(err
+                .message
+                .contains("gate extension 'wordpress' is not installed on the controller"));
+        });
+    }
+
+    #[test]
     fn cook_component_cwd_survives_gate_admission_and_legacy_reconstruction() {
         let mut request =
             reconstruct_options_without_dispatcher(&recipe()).expect("reconstruct fixture");
@@ -5206,8 +5465,137 @@ mod tests {
             .is_none());
     }
 
+    /// #20091: after a reboot a continuation claim's PID can name an unrelated
+    /// live process. A claim taken under an earlier boot is abandoned, so the
+    /// first reconcile pass after startup reclaims it instead of waiting for a
+    /// progress timeout and fencing whatever process now holds that PID.
     #[test]
-    fn stale_terminal_annotation_preserves_enqueued_continuation() {
+    fn a_continuation_claim_from_a_previous_boot_is_reclaimed() {
+        if homeboy_core::process::boot_id().is_none() {
+            return; // No boot evidence on this platform.
+        }
+        let context = homeboy_core::test_support::HermeticTestContext::new();
+        let store = CookRecipeStore::new(context.path_roots());
+        store.persist_recipe(&recipe()).unwrap();
+        store.enqueue_terminal_continuation("cook", "run").unwrap();
+        let claim_as = |owner_boot_id: Option<String>| {
+            store
+                .lifecycle_store()
+                .mutate_record("run", |record| {
+                    let mut continuation = record.cook_continuation().cloned().unwrap();
+                    continuation.work.as_mut().expect("continuation").stage =
+                        CookContinuationStage::Claimed {
+                            claim_identity: "pre-reboot".into(),
+                            // A live PID: this very process.
+                            owner_pid: std::process::id(),
+                            owner_boot_id,
+                            cancel_requested: false,
+                        };
+                    record.set_cook_continuation_for_test(Some(continuation));
+                    true
+                })
+                .unwrap();
+        };
+
+        claim_as(homeboy_core::process::boot_id());
+        assert!(matches!(
+            store.scheduled_continuation_gate("cook", "run"),
+            ScheduledContinuationGate::HeldByLiveOwner
+        ));
+
+        claim_as(Some("previous-boot".into()));
+        assert!(matches!(
+            store.scheduled_continuation_gate("cook", "run"),
+            ScheduledContinuationGate::Ready
+        ));
+        assert!(
+            store
+                .claim_continuation_for("cook", "run")
+                .unwrap()
+                .is_some(),
+            "the pre-reboot claim is reclaimable"
+        );
+    }
+
+    /// #20153: at most one live terminal continuation worker per Cook. A
+    /// worker started for another attempt while the first worker's pass runs
+    /// exits at once, claiming nothing and running no pass.
+    #[test]
+    fn a_second_continuation_worker_for_a_cook_exits_while_the_first_runs() {
+        let context = homeboy_core::test_support::HermeticTestContext::new();
+        let store = CookRecipeStore::new(context.path_roots());
+        let mut two_attempts = recipe();
+        let mut second = two_attempts.attempts[0].clone();
+        second.attempt = 2;
+        second.run_id = "run-2".to_string();
+        second.lineage = Some(super::super::cook_lineage::CookAttemptLineage::retry("run"));
+        two_attempts.attempts.push(second);
+        store.persist_recipe(&two_attempts).unwrap();
+        store.enqueue_terminal_continuation("cook", "run").unwrap();
+        store
+            .enqueue_terminal_continuation("cook", "run-2")
+            .unwrap();
+
+        let mut second_worker = None;
+        let first = crate::agent_task_service::run_terminal_cook_continuation(
+            &store,
+            "cook",
+            "run",
+            &|_| Ok(None),
+            |_, _| {
+                second_worker = Some(std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| {
+                            let mut ran = false;
+                            let step = crate::agent_task_service::run_terminal_cook_continuation(
+                                &store,
+                                "cook",
+                                "run-2",
+                                &|_| Ok(None),
+                                |_, _| {
+                                    ran = true;
+                                    Ok((0, CookDisposition::Terminal, None))
+                                },
+                                Value::Null,
+                                Value::Null,
+                            );
+                            (step, ran)
+                        })
+                        .join()
+                        .unwrap()
+                }));
+                Ok((0, CookDisposition::Terminal, None))
+            },
+            Value::Null,
+            Value::Null,
+        );
+
+        assert!(
+            matches!(
+                first,
+                Ok(crate::agent_task_service::WorkJobStep::Complete(_))
+            ),
+            "the first worker's pass completes"
+        );
+        let (step, ran) = second_worker.expect("first pass ran");
+        assert!(!ran, "a second worker ran a pass beside the live one");
+        match step {
+            Ok(crate::agent_task_service::WorkJobStep::Continue { progress, .. }) => {
+                assert_eq!(progress["waiting_for"], "cook_driver_or_claim");
+                assert_eq!(progress["driver_pid"], std::process::id().to_string());
+            }
+            Ok(_) => panic!("the second worker did not exit for the live one"),
+            Err(error) => panic!("the second worker failed: {error:?}"),
+        }
+        assert_eq!(
+            continuation_state_in_store(&store, "cook", "run-2").unwrap(),
+            CookContinuationState::Pending,
+            "the second worker claimed nothing"
+        );
+    }
+
+    #[test]
+    fn terminal_annotation_preserves_enqueued_continuation() {
         let context = homeboy_core::test_support::HermeticTestContext::new();
         let store = CookRecipeStore::new(context.path_roots());
         store.persist_recipe(&recipe()).unwrap();
@@ -5223,13 +5611,16 @@ mod tests {
                 true
             })
             .unwrap();
-        let mut stale = lifecycle.read_record("run").unwrap();
         store.enqueue_terminal_continuation("cook", "run").unwrap();
-        stale.ensure_metadata_object().insert(
-            "lifecycle".into(),
-            serde_json::json!({"cleanup": {"status": "completed"}}),
-        );
-        lifecycle.commit_record(&mut stale).unwrap();
+        lifecycle
+            .mutate_record("run", |record| {
+                record.ensure_metadata_object().insert(
+                    "lifecycle".into(),
+                    serde_json::json!({"cleanup": {"status": "completed"}}),
+                );
+                true
+            })
+            .unwrap();
         assert!(matches!(
             work_of(&lifecycle.read_record("run").unwrap()).stage,
             CookContinuationStage::Pending { .. }
@@ -5280,7 +5671,7 @@ mod tests {
             jobs.cancel(job.id, "worker stopped").unwrap();
             lifecycle
                 .mutate_record("run", |record| {
-                    edit_continuation(record, |c| c.scheduler = scheduled(job.id));
+                    scheduled(record, job.id);
                     record.metadata["cook_controller_failure"] = serde_json::json!({
                         "message": "worker stopped", "job_id": job.id.to_string(),
                     });
@@ -5328,7 +5719,7 @@ mod tests {
                     record,
                     homeboy_lifecycle_contract::RunExecutionState::Succeeded,
                 );
-                edit_continuation(record, |c| c.scheduler = scheduled(dead.id));
+                scheduled(record, dead.id);
                 record.metadata["cook_controller_failure"] =
                     serde_json::json!({"message": "worker stopped"});
                 true
@@ -5355,10 +5746,13 @@ mod tests {
         assert_eq!(work_of(&record).generation, 1);
         assert_eq!(work_of(&record).retries, 1);
         assert!(store.terminal_continuation_superseded("run", 0));
-        assert!(matches!(
-            record.cook_continuation().unwrap().scheduler,
-            Some(CookContinuationScheduler::Scheduled { .. })
-        ));
+        assert_ne!(
+            record
+                .daemon_run_owner(agent_task_lifecycle::RunOwnerRole::ContinuationScheduler)
+                .unwrap()
+                .job_id,
+            dead.id.to_string()
+        );
         assert_eq!(
             record.metadata["cook_controller_failure"]["message"],
             "worker stopped"
@@ -5392,6 +5786,8 @@ mod tests {
             CookContinuationStage::Claimed {
                 claim_identity: "dead".into(),
                 owner_pid: u32::MAX,
+                owner_boot_id: None,
+                cancel_requested: false,
             },
         ] {
             store
@@ -5585,6 +5981,115 @@ mod tests {
                 .as_deref(),
             Some("cook continuation retry budget exhausted")
         );
+    }
+
+    /// #20238: an attempt a `-transport-retry` run replaced is superseded.
+    /// However its continuation pass settles, it completes without spending
+    /// the retry budget or sending a needs-attention alert, and its status
+    /// names the successor. An attempt nobody replaced still alerts.
+    #[test]
+    fn transport_retried_attempt_settles_superseded_without_alerting() {
+        type Settle = fn(ClaimedCookContinuation);
+        let cases: [(&str, bool, Settle); 4] = [
+            ("retry", true, |claim| claim.retry().unwrap()),
+            ("fail", true, |claim| {
+                claim.fail("transport dropped").unwrap()
+            }),
+            ("abandoned", true, drop),
+            ("unreplaced", false, |claim| {
+                claim.fail("transport dropped").unwrap()
+            }),
+        ];
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let mut manifest: homeboy_extension_contract::ExtensionManifest =
+                serde_json::from_value(serde_json::json!({
+                    "name": "Test transport", "version": "1.0.0",
+                    "notification_transports": [{
+                        "schema": homeboy_extension_contract::notification_transport_config::NOTIFICATION_TRANSPORT_SCHEMA,
+                        "id": "test.cook",
+                        "command": homeboy_core::test_support::confirming_transport_command(),
+                    }]
+                }))
+                .unwrap();
+            manifest.id = "cook-notify-test".to_string();
+            homeboy_core::config::save(&manifest).unwrap();
+            let mut config = homeboy_core::defaults::load_config();
+            config.notifications.default_transport = Some("test.cook".to_string());
+            homeboy_core::defaults::save_config(&config).unwrap();
+
+            let store = CookRecipeStore::from_current_data_root().unwrap();
+            let lifecycle = store.lifecycle_store();
+            for (name, replaced, settle) in cases {
+                let cook_id = format!("cook-{name}");
+                let run_id = format!("{cook_id}-attempt-1-48453768");
+                let mut recipe = recipe();
+                recipe.cook_id = cook_id.clone();
+                recipe.attempts[0].run_id = run_id.clone();
+                let plan = recipe.attempts[0].plan.clone();
+                store.persist_recipe(&recipe).unwrap();
+                lifecycle
+                    .submit_plan_with_runtime_admission(&plan, &run_id, |_| {
+                        Ok(serde_json::json!({}))
+                    })
+                    .unwrap();
+                agent_task_lifecycle::record_cook_attempt_in_store(
+                    &lifecycle, &cook_id, 1, &run_id,
+                )
+                .unwrap();
+                // The attempt's transport drops while the Cook driver lives.
+                let driver = store.try_acquire_cook_driver(&cook_id).unwrap();
+                agent_task_lifecycle::record_pre_execution_failure_in_store(
+                    &lifecycle,
+                    &run_id,
+                    &plan,
+                    "lab_handoff",
+                    &Error::internal_unexpected("transport dropped"),
+                )
+                .unwrap();
+                drop(driver);
+                store
+                    .enqueue_terminal_continuation(&cook_id, &run_id)
+                    .unwrap();
+                let successor = super::super::next_transport_retry_run_id(&run_id);
+                if replaced {
+                    store
+                        .record_recipe_attempt_replacement(&cook_id, &run_id, &successor)
+                        .unwrap();
+                }
+
+                settle(
+                    store
+                        .claim_continuation_for(&cook_id, &run_id)
+                        .unwrap()
+                        .unwrap(),
+                );
+                // The daemon's supervising work job is what announces a stop.
+                let _ = super::super::terminal_cook_supervision_step(&store, &cook_id, &run_id);
+
+                let work = work_of(&lifecycle.read_record(&run_id).unwrap());
+                let announced = !lifecycle
+                    .claim_cook_continuation_failed_notification(&cook_id, &run_id)
+                    .unwrap();
+                let blocker = crate::orchestration::run_exact_from_current_environment(&run_id)
+                    .unwrap()
+                    .blocker
+                    .map(|blocker| blocker.message);
+                let superseded_by = format!("superseded by {successor}");
+                if replaced {
+                    assert_eq!(work.stage, CookContinuationStage::Completed, "{name}");
+                    assert_eq!(work.retries, 0, "{name}: no retry budget spent");
+                    assert!(!announced, "{name}: no needs-attention alert");
+                    assert_eq!(blocker.as_deref(), Some(superseded_by.as_str()), "{name}");
+                } else {
+                    assert!(
+                        matches!(work.stage, CookContinuationStage::Failed { .. }),
+                        "{name}"
+                    );
+                    assert!(announced, "{name}: an unreplaced stop still alerts");
+                    assert_ne!(blocker.as_deref(), Some(superseded_by.as_str()), "{name}");
+                }
+            }
+        });
     }
 
     fn record_feedback_candidate(record: &mut agent_task_lifecycle::AgentTaskRunRecord) {
@@ -5850,7 +6355,7 @@ mod tests {
     #[test]
     fn continuation_preflight_observes_claim_and_rearm_without_renaming_queue_state() {
         homeboy_core::test_support::with_isolated_home(|_| {
-            let store = default_store().unwrap();
+            let store = CookRecipeStore::from_current_data_root().unwrap();
             store.persist_recipe(&recipe()).unwrap();
             store.enqueue_terminal_continuation("cook", "run").unwrap();
 
@@ -5881,7 +6386,7 @@ mod tests {
     #[test]
     fn continuation_preflight_rejects_a_live_execution_step_owner() {
         homeboy_core::test_support::with_isolated_home(|_| {
-            let store = default_store().unwrap();
+            let store = CookRecipeStore::from_current_data_root().unwrap();
             let lifecycle_store = store.lifecycle_store();
             store.persist_recipe(&recipe()).unwrap();
             lifecycle_store
@@ -6040,6 +6545,8 @@ mod tests {
                     c.work.as_mut().expect("continuation").stage = CookContinuationStage::Claimed {
                         claim_identity: "dead".into(),
                         owner_pid: u32::MAX,
+                        owner_boot_id: None,
+                        cancel_requested: false,
                     };
                 });
                 true
@@ -6273,7 +6780,7 @@ mod tests {
     #[test]
     fn status_only_enqueues_and_never_invokes_the_consumer() {
         homeboy_core::test_support::with_isolated_home(|_| {
-            let store = default_store().expect("Cook store");
+            let store = CookRecipeStore::from_current_data_root().expect("Cook store");
             let lifecycle_store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
                 .expect("lifecycle store");
             let (_, plan) = persist_recipe_run(&store, &lifecycle_store);
@@ -6478,7 +6985,7 @@ mod tests {
             assert_eq!(superseded.attempts.len(), 2);
             assert_eq!(superseded.attempts[0].run_id, "run-1");
             assert_eq!(superseded.attempts[1].run_id, "run-2");
-            let history = default_store()
+            let history = CookRecipeStore::from_current_data_root()
                 .unwrap()
                 .recipe_path("cook")
                 .parent()

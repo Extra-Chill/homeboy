@@ -1,5 +1,59 @@
 use super::*;
 
+pub(super) fn select_command_extension_inputs(gates: &mut VerifyGateOptions) -> Result<()> {
+    let policy = &mut gates.gate_environment;
+    if !policy.isolate_home {
+        return Ok(());
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    for command in gates
+        .verify
+        .iter()
+        .chain(&gates.private_verify)
+        .chain(&gates.repro)
+    {
+        gate_runtime::for_each_command_argv(command, |argv| {
+            if Path::new(&argv[0]).file_name() != Some("homeboy".as_ref()) {
+                return;
+            }
+            let mut args = argv[1..]
+                .iter()
+                .map(String::as_str)
+                .take_while(|arg| *arg != "--");
+            while let Some(arg) = args.next() {
+                let id = match arg {
+                    "--extension" => args.next(),
+                    _ => arg.strip_prefix("--extension="),
+                };
+                if let Some(id) = id {
+                    ids.insert(id.to_owned());
+                }
+            }
+        });
+    }
+    for id in ids {
+        if policy.extension_inputs.iter().any(|input| input.id == id) {
+            continue;
+        }
+        validate_extension_input_id(&id)?;
+        let source = homeboy_core::paths::extension(&id)?;
+        if !source.is_dir() {
+            return Err(Error::invalid_argument(
+                "extension",
+                format!("gate extension '{id}' is not installed on the controller (searched {}); install it or pass --gate-extension-input", source.display()),
+            ));
+        }
+        homeboy_core::extension::catalog::load_extension(&id)?;
+        policy.extension_inputs.push(AgentTaskGateExtensionInput {
+            id,
+            source: source.display().to_string(),
+            identity: None,
+            sealed_manifest: None,
+        });
+    }
+    Ok(())
+}
+
 /// Extensions declared by the admitted component and by every portable
 /// `homeboy.json` in the executing checkout (#15383, #17569), plus the
 /// extensions the gate names by id.
@@ -33,7 +87,7 @@ pub(super) fn declared_component_extension_ids(
     }) {
         for file in files.split('\0') {
             let path = Path::new(file);
-            if !path.file_name().is_some_and(|name| name == "homeboy.json") {
+            if path.file_name() != Some("homeboy.json".as_ref()) {
                 continue;
             }
             let manifest = root.join(path);

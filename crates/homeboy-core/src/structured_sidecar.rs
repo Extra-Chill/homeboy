@@ -11,8 +11,6 @@ use crate::{Error, Result};
 pub enum StructuredSidecarShape {
     Array,
     Object,
-    /// Newline-delimited JSON: each non-empty line is one object record.
-    ObjectLines,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -113,41 +111,11 @@ pub const REGISTRY: &[StructuredSidecarSchema] = &[
         seed_on_start: false,
     },
     StructuredSidecarSchema {
-        key: "bench.responsiveness",
-        env: Some("BENCH_RESPONSIVENESS_FILE"),
-        schema_version: "v1",
-        path: run_dir::files::BENCH_RESPONSIVENESS,
-        producer: Some("bench"),
-        shape: StructuredSidecarShape::ObjectLines,
-        required_fields: &[],
-        seed_on_start: false,
-    },
-    StructuredSidecarSchema {
-        key: "fuzz.artifacts",
-        env: Some("FUZZ_ARTIFACTS_DIR"),
-        schema_version: "v1",
-        path: run_dir::files::FUZZ_ARTIFACTS_DIR,
-        producer: Some("fuzz"),
-        shape: StructuredSidecarShape::Array,
-        required_fields: &[],
-        seed_on_start: false,
-    },
-    StructuredSidecarSchema {
         key: "bench.results",
         env: Some("BENCH_RESULTS_FILE"),
         schema_version: "v1",
         path: run_dir::files::BENCH_RESULTS,
         producer: Some("bench"),
-        shape: StructuredSidecarShape::Object,
-        required_fields: &[],
-        seed_on_start: false,
-    },
-    StructuredSidecarSchema {
-        key: "fuzz.results",
-        env: Some("FUZZ_RESULTS_FILE"),
-        schema_version: "v1",
-        path: run_dir::files::FUZZ_RESULTS,
-        producer: Some("fuzz"),
         shape: StructuredSidecarShape::Object,
         required_fields: &[],
         seed_on_start: false,
@@ -235,9 +203,7 @@ impl StructuredSidecarSchema {
     /// before a run so a clean pass still leaves readable evidence.
     pub fn empty_payload(&self) -> Value {
         match self.shape {
-            StructuredSidecarShape::Array | StructuredSidecarShape::ObjectLines => {
-                Value::Array(Vec::new())
-            }
+            StructuredSidecarShape::Array => Value::Array(Vec::new()),
             StructuredSidecarShape::Object => Value::Object(serde_json::Map::new()),
         }
     }
@@ -277,9 +243,7 @@ pub fn validate_payload(key: &str, payload: &Value) -> Result<()> {
     })?;
 
     match schema.shape {
-        StructuredSidecarShape::Array | StructuredSidecarShape::ObjectLines => {
-            validate_array_payload(schema, payload)
-        }
+        StructuredSidecarShape::Array => validate_array_payload(schema, payload),
         StructuredSidecarShape::Object => validate_object_payload(schema, payload),
     }?;
 
@@ -362,18 +326,7 @@ pub fn validate_sidecar_file(key: &str, path: &Path) -> Result<SidecarFileCheck>
         return Ok(SidecarFileCheck::Absent);
     }
 
-    let parsed =
-        if schema(key).is_some_and(|entry| entry.shape == StructuredSidecarShape::ObjectLines) {
-            trimmed
-                .lines()
-                .filter(|line| !line.trim().is_empty())
-                .map(serde_json::from_str)
-                .collect::<std::result::Result<Vec<Value>, _>>()
-                .map(Value::Array)
-        } else {
-            serde_json::from_str(trimmed)
-        };
-    let payload: Value = parsed.map_err(|err| {
+    let payload: Value = serde_json::from_str(trimmed).map_err(|err| {
         Error::validation_invalid_argument(
             "structured_sidecar",
             format!(
@@ -511,24 +464,11 @@ mod tests {
     }
 
     #[test]
-    fn object_lines_sidecar_validates_each_record() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("bench-responsiveness.jsonl");
-        std::fs::write(&path, "{\"label\":\"a\"}\n{\"label\":\"b\"}\n").unwrap();
-        assert_eq!(
-            validate_sidecar_file("bench.responsiveness", &path).unwrap(),
-            SidecarFileCheck::Valid
-        );
-        std::fs::write(&path, "{\"label\":\"a\"}\n[1]\n").unwrap();
-        assert!(validate_sidecar_file("bench.responsiveness", &path).is_err());
-    }
-
-    #[test]
     fn empty_payload_matches_declared_shape() {
         for entry in REGISTRY {
             let empty = entry.empty_payload();
             match entry.shape {
-                StructuredSidecarShape::Array | StructuredSidecarShape::ObjectLines => {
+                StructuredSidecarShape::Array => {
                     assert!(empty.is_array(), "{}", entry.key)
                 }
                 StructuredSidecarShape::Object => assert!(empty.is_object(), "{}", entry.key),
@@ -573,7 +513,6 @@ mod tests {
         )
         .unwrap();
         validate_payload("fix.results", &empty_payload("fix.results").unwrap()).unwrap();
-        validate_payload("fuzz.artifacts", &empty_payload("fuzz.artifacts").unwrap()).unwrap();
         // Heterogeneous runners may omit optional test failure fields.
         validate_payload("test.failures", &json!([{ "test_id": "demo" }])).unwrap();
     }

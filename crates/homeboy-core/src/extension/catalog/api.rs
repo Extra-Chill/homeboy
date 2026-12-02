@@ -55,9 +55,6 @@ fn api_descriptor_from_manifest(extension: &ExtensionManifest) -> ExtensionApiDe
         ExtensionCapability::Lint,
         ExtensionCapability::Test,
         ExtensionCapability::Build,
-        ExtensionCapability::Bench,
-        ExtensionCapability::Fuzz,
-        ExtensionCapability::Trace,
         ExtensionCapability::Deps,
     ]
     .into_iter()

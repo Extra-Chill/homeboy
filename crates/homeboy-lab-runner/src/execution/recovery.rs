@@ -106,7 +106,7 @@ pub fn schedule_terminal_runner_exec_recovery(
     let lease_expires_at_ms =
         chrono::Utc::now().timestamp_millis() + RECOVERY_OWNER_LEASE.as_millis() as i64;
     let owner = store.claim_expiring_singleton_run(
-        NewRunRecord::builder(RECOVERY_KIND)
+        homeboy_core::observation::NewRunRecordBuilder::new(RECOVERY_KIND)
             .metadata(json!({
                 "phase": "accepted",
                 "deferred_count": candidates.len(),
@@ -622,7 +622,7 @@ fn schedule_recovery_children(
         let lease_expires_at_ms =
             chrono::Utc::now().timestamp_millis() + RECOVERY_OWNER_LEASE.as_millis() as i64;
         let claimed = store.claim_expiring_singleton_run(
-            NewRunRecord::builder(RECOVERY_CHILD_KIND)
+            homeboy_core::observation::NewRunRecordBuilder::new(RECOVERY_CHILD_KIND)
                 .metadata(json!({
                     "phase": "scheduled",
                     "source_run_id": run.id,
@@ -1018,7 +1018,7 @@ mod tests {
         with_isolated_home(|_| {
             let store = ObservationStore::open_initialized().expect("store");
             let unrelated = store
-                .start_run(NewRunRecord::builder("unrelated").build())
+                .start_run(homeboy_core::observation::NewRunRecordBuilder::new("unrelated").build())
                 .expect("unrelated run");
             drop(store);
 
@@ -1045,7 +1045,7 @@ mod tests {
         with_isolated_home(|_| {
             let store = ObservationStore::open_initialized().expect("store");
             let candidate = store
-                .start_run(NewRunRecord::builder("runner_execution")
+                .start_run(homeboy_core::observation::NewRunRecordBuilder::new("runner_execution")
                     .cwd_path(std::path::Path::new("/workspace"))
                     .metadata(json!({"kind": "runner_exec", "runner_id": "runner", "runner_job_id": "job"}))
                     .build())
@@ -1053,7 +1053,10 @@ mod tests {
             orphan(&candidate.id);
             for _ in 0..=STARTUP_RUNNER_EXEC_RECOVERY_LIMIT {
                 store
-                    .start_run(NewRunRecord::builder("runner_execution").build())
+                    .start_run(
+                        homeboy_core::observation::NewRunRecordBuilder::new("runner_execution")
+                            .build(),
+                    )
                     .expect("untyped run");
             }
             let candidates = recovery_candidates(&store).expect("candidates");
@@ -1415,7 +1418,7 @@ mod tests {
             let token = "child-token";
             store
                 .claim_expiring_singleton_run(
-                    NewRunRecord::builder(RECOVERY_CHILD_KIND)
+                    homeboy_core::observation::NewRunRecordBuilder::new(RECOVERY_CHILD_KIND)
                         .metadata(json!({ "phase": "scheduled" }))
                         .build(),
                     child_id.to_string(),
@@ -1445,7 +1448,7 @@ mod tests {
             };
             store
                 .claim_expiring_singleton_run(
-                    NewRunRecord::builder(RECOVERY_CHILD_KIND)
+                    homeboy_core::observation::NewRunRecordBuilder::new(RECOVERY_CHILD_KIND)
                         .metadata(json!({ "source_run_id": child.source_run_id }))
                         .build(),
                     child.child_id.clone(),

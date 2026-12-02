@@ -204,6 +204,7 @@ pub(super) fn run_gate_argv_with_supervision(
     package_artifacts: &[AgentTaskGatePackageArtifactRequirement],
     declared_plan: Option<&homeboy_engine_primitives::test_execution::TestExecutionPlan>,
 ) -> Result<AgentTaskGateReport> {
+    let demand_key = super::gate_weight::demand_key(&command_vec, declared_plan, gate_environment);
     let run = || {
         homeboy_engine_primitives::phase_timing::PhaseTimer::current()
             .time_with_outcome::<_, homeboy_core::Error>(
@@ -229,7 +230,7 @@ pub(super) fn run_gate_argv_with_supervision(
                         declared_plan,
                     )
                     .inspect(|report| {
-                        telemetry::record(report);
+                        telemetry::record(report, demand_key.as_deref());
                     })
                 },
                 |report| {
@@ -404,12 +405,17 @@ pub(crate) fn cached_gate(
         .passed(index, visibility, reveal)
 }
 
+/// The literal revision a gate program pins with `HOMEBOY_LINT_BASE=<rev>`.
+/// A value that the shell expands at runtime (`$B`, `$(git merge-base ...)`,
+/// a backtick substitution) is not a revision Homeboy can resolve from the
+/// program text, so it is left to the gate to resolve (#20111).
 pub fn component_lint_base(command: &str) -> Option<&str> {
     command
         .split("HOMEBOY_LINT_BASE=")
         .nth(1)?
         .split_whitespace()
         .next()
+        .filter(|base| !base.contains(['$', '`']))
 }
 
 #[expect(
@@ -484,6 +490,9 @@ pub(super) fn run_gate_argv(
             visibility,
             reveal_policy,
             environment: with_controller_extension_sources(gate_environment, cwd),
+            required_environment_features: placement::required_environment_features(
+                gate_environment,
+            )?,
             package_artifacts: package_artifacts.to_vec(),
             declared_plan: declared_plan.cloned(),
             timeout_seconds,
@@ -501,16 +510,53 @@ pub(super) fn run_gate_argv(
         return placement::dispatch(cwd, &request, supervision);
     }
     // Local placement queues through the host-wide gate admission the Lab
-    // daemon on this host also charges (#18555). Runner-admitted Lab gates
+    // daemon on this host also charges (#18555), reserving the gate's
+    // measured or declared CPU weight (#20171). Runner-admitted Lab gates
     // call `run_gate_argv_local` directly and are never queued twice.
+    let weight = super::gate_weight::resolve(
+        &command_vec,
+        declared_plan,
+        command,
+        gate_environment,
+        homeboy_core::local_dispatch_admission::host_cpu_count(),
+    );
     let (permit, wait) = match homeboy_engine_primitives::phase_timing::PhaseTimer::current().time(
         "stage.local_gate_admission",
         || {
-            admission::acquire(cwd, index, || {
-                execution
-                    .supervision
-                    .is_some_and(|policy| (policy.is_cancelled)())
-            })
+            let started = std::time::Instant::now();
+            let mut last = None::<(String, std::time::Instant)>;
+            admission::acquire(
+                cwd,
+                index,
+                weight,
+                || {
+                    execution
+                        .supervision
+                        .is_some_and(|policy| (policy.is_cancelled)())
+                },
+                |reason, poll| {
+                    if let Some(policy) = execution.supervision {
+                        if last.as_ref().is_none_or(|(prior, at)| {
+                            prior != reason || at.elapsed() >= policy.heartbeat_interval
+                        }) {
+                            (policy.on_heartbeat)(&AgentTaskGateLiveStatus {
+                                visibility,
+                                reveal_policy,
+                                elapsed_ms: started.elapsed().as_millis(),
+                                admission_wait: Some(super::GateAdmissionWait {
+                                    waiting_for: reason.to_owned(),
+                                    next_check_at: chrono::Utc::now() + poll,
+                                    cpu_weight: Some(weight.cpus),
+                                    weight_source: Some(weight.source),
+                                }),
+                                ..Default::default()
+                            })?;
+                            last = Some((reason.to_owned(), std::time::Instant::now()));
+                        }
+                    }
+                    Ok(())
+                },
+            )
         },
     )? {
         admission::Admission::Admitted(permit, wait) => (permit, wait),
@@ -763,7 +809,10 @@ pub(super) fn run_gate_argv_local(
                     let live_status = AgentTaskGateLiveStatus {
                         visibility,
                         reveal_policy,
+                        admission_wait: None,
                         elapsed_ms: heartbeat.elapsed.as_millis(),
+                        runner_job_id: None,
+                        lab_run_id: None,
                         last_progress_ms_ago: heartbeat
                             .last_progress_elapsed
                             .map(|elapsed| elapsed.as_millis()),
@@ -890,13 +939,18 @@ pub(super) fn run_gate_argv_local(
     });
 
     selected_environment.report.resources =
-        telemetry::delta(resources_before, telemetry::children());
+        telemetry::delta(resources_before, telemetry::children()).map(|resources| {
+            telemetry::GateResources {
+                wall_ms: u64::try_from(executed.as_millis()).unwrap_or(u64::MAX),
+                ..resources
+            }
+        });
     selected_environment.report.host_pressure_end = Some(host_pressure_end);
     selected_environment.finish_cargo_target(exit_code == 0)?;
-    let bench_compare = homeboy_core::bench_compare::is_cook_gate_command(command)
+    let bench_compare = homeboy_core::extension::workload::corpus::is_cook_gate_command(command)
         .then(|| {
-            homeboy_core::bench_compare::parse_gate_evidence(&stderr)
-                .or_else(|| homeboy_core::bench_compare::parse_gate_evidence(&stdout))
+            homeboy_core::extension::workload::corpus::parse_gate_evidence(&stderr)
+                .or_else(|| homeboy_core::extension::workload::corpus::parse_gate_evidence(&stdout))
         })
         .flatten();
     let mut report = AgentTaskGateReport::new(

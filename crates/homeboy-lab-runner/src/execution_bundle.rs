@@ -44,7 +44,7 @@ pub(crate) fn build(inputs: ExecutionBundleInputs<'_>) -> serde_json::Value {
         // terminal result, bounding content-addressed transport retention.
         "provenance_dir": format!(
             "{}/provenance",
-            crate::lab::offload::remote_lab_artifact_dir(inputs.remote_cwd)
+            homeboy_lab_contract::lab_workspace_artifact_dir(inputs.remote_cwd)
         ),
         "admission": {
             "daemon_lease_id": inputs.daemon_lease_id,
@@ -294,7 +294,7 @@ mod tests {
             bundle["provenance_dir"],
             format!(
                 "{}/provenance",
-                crate::lab::offload::remote_lab_artifact_dir(
+                homeboy_lab_contract::lab_workspace_artifact_dir(
                     "/srv/homeboy/_lab_workspaces/app-abc"
                 )
             )

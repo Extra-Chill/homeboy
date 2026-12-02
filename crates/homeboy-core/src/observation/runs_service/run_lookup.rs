@@ -622,14 +622,14 @@ mod guidance_tests {
 #[cfg(test)]
 mod stale_runner_tests {
     use super::*;
-    use crate::observation::{NewRunRecord, ObservationStore};
+    use crate::observation::ObservationStore;
 
     #[test]
     fn stale_runner_child_finalizes_matching_running_observation() {
         crate::test_support::with_isolated_home(|_| {
             let store = ObservationStore::open_initialized().expect("store");
             let started = store
-                .start_run(NewRunRecord::builder("bench").build())
+                .start_run(crate::observation::NewRunRecordBuilder::new("bench").build())
                 .expect("run");
             let run_id = started.id;
             let job = StaleRunnerJobInfo {
@@ -735,14 +735,19 @@ mod dedup_tests {
     #[test]
     fn command_run_id_label_extracts_run_id_argument() {
         assert_eq!(
-            command_run_id_label("homeboy bench sample --run-id cook-42 --head"),
+            command_run_id_label(
+                "homeboy workload run --kind bench sample --run-id cook-42 --head"
+            ),
             Some("cook-42")
         );
         assert_eq!(
-            command_run_id_label("homeboy bench sample --run-id=cook-99"),
+            command_run_id_label("homeboy workload run --kind bench sample --run-id=cook-99"),
             Some("cook-99")
         );
-        assert_eq!(command_run_id_label("homeboy bench sample"), None);
+        assert_eq!(
+            command_run_id_label("homeboy workload run --kind bench sample"),
+            None
+        );
         assert_eq!(
             command_run_id_label("homeboy agent-task run-plan --record-run-id cook-100"),
             Some("cook-100")

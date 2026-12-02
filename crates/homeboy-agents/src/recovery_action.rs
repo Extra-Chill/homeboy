@@ -141,7 +141,24 @@ pub fn adopt(
 /// Perform `recover` for `id`. A nonzero exit always carries a structured
 /// failure naming the run state, the refusal and the next command (#18845).
 pub fn execute(id: &str, parameters: RecoverParameters) -> Result<(Value, i32)> {
-    let (report, code) = execute_step(id, parameters)?;
+    let id = &service::resolve_recovery_target(id)?;
+    let regate = parameters.regate;
+    let (report, code) = match execute_step(id, parameters) {
+        Err(error)
+            if regate
+                && error.details["field"] == "regate"
+                && error.details["next_command"].is_string() =>
+        {
+            (
+                serde_json::json!({
+                    "run_id": id,
+                    "failure": {"code": "agent_task.recover_refused", "message": error.message, "details": error.details},
+                }),
+                1,
+            )
+        }
+        result => result?,
+    };
     Ok((
         service::ensure_recover_failure_contract(report, code, id),
         code,

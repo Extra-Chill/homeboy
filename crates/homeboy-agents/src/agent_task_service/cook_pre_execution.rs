@@ -529,9 +529,12 @@ pub(super) fn can_replace_pre_execution_attempt(
 }
 
 pub fn retryable_pre_execution_failure(record: &agent_task_lifecycle::AgentTaskRunRecord) -> bool {
+    let failure = &record.metadata["pre_execution_failure"];
     !record.has_cook_agent_progress()
-        && (record.metadata["pre_execution_failure"]["retryable"] == Value::Bool(true)
-            || record.metadata["pre_execution_failure"]["phase"] == "local_retry_supervisor")
+        && (failure["retryable"] == Value::Bool(true)
+            || failure["phase"] == "local_retry_supervisor"
+            || (can_replace_pre_execution_attempt(record)
+                && homeboy_core::substrate_wait::capacity_refusal(&failure["details"])))
 }
 
 #[derive(Debug)]
@@ -705,6 +708,10 @@ pub(crate) fn pre_execution_failure_report(
     // already carry the specific cause — the git command, its exit status,
     // and its stderr, for a `committed_harvest_*` reason code — report that
     // instead of the wrapper alone.
+    let task_pr_terminal = matches!(
+        error.code,
+        homeboy_core::ErrorCode::PrAlreadyMerged | homeboy_core::ErrorCode::PrClosed
+    );
     let error_message = error.to_string();
     let cause = failure.detail.as_deref().unwrap_or(&error_message);
     // The stop reason is what an operator sees before reading deeper run
@@ -726,13 +733,17 @@ pub(crate) fn pre_execution_failure_report(
         cook_id,
         status: if post_provider {
             homeboy_core::cook_status::CookStatus::Failed
+        } else if error.code == homeboy_core::ErrorCode::DependencyHydrationFailed {
+            homeboy_core::cook_status::CookStatus::DependencyHydrationFailed
         } else {
             homeboy_core::cook_status::CookStatus::PreExecutionFailure
         },
         disposition: CookDisposition::Terminal,
         attempts,
         finalization: None,
-        stop_reason: Some(if post_provider {
+        stop_reason: Some(if task_pr_terminal {
+            error.message.clone()
+        } else if post_provider {
             format!("post-provider continuation failure: {cause}")
         } else {
             format!(
@@ -747,7 +758,9 @@ pub(crate) fn pre_execution_failure_report(
     } else {
         failure.phase
     };
-    report.value.terminal_failure_classification = if post_provider {
+    report.value.terminal_failure_classification = if task_pr_terminal {
+        Some(error.code.as_str().to_string())
+    } else if post_provider {
         Some("controller_failure".to_string())
     } else {
         failure.classification

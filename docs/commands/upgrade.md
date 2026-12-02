@@ -12,7 +12,7 @@ Upgrades Homeboy to the latest version. The command auto-detects the installatio
 
 When a controller upgrade finds multiple distinct executable `homeboy` binaries on `PATH`, it warns on stderr and names the first match and the paths it shadows. The warning does not change which controller is selected for upgrade or the exit status. Use the intended binary's full path or adjust `PATH` order.
 
-By default, `homeboy upgrade` upgrades the controller and refreshes its extensions without preflighting, downloading releases for, or restarting configured runners. Use `--upgrade-runner <runner-id>` to opt in for each runner. A service-managed runner can share its daemon with other controllers; an explicitly targeted upgrade can restart that shared service.
+By default, `homeboy upgrade` upgrades the controller and converges all configured, connected runners, even if the controller is already current. Repeat `--upgrade-runner <runner-id>` to limit convergence to a subset. Convergence can restart a service-managed runner's shared daemon while its jobs are running.
 
 ### GitHub authentication
 
@@ -30,7 +30,7 @@ with the install script. This historical escape hatch does not disable the
 
 ### Runner convergence
 
-Each selected SSH runner goes through the same runner-binary convergence as `homeboy runner connect` (see [runner connection](../architecture/runner-connection.md#binary-convergence)). The target is the controller identity the upgrade just installed, not the build of the process running the upgrade. Convergence compares the runner's configured `homeboy_path` (its `self identity`) with that target and installs the target's exact release tag through `refresh-homeboy`'s verified release path only when the runner is older. It never downgrades. Busy and idle runners use the same in-place refresh; the restarted daemon re-adopts active jobs.
+Each selected SSH runner goes through the same runner-binary convergence as `homeboy runner connect` (see [runner connection](../architecture/runner-connection.md#binary-convergence)). The target is the controller identity the upgrade just installed, not the build of the process running the upgrade. Convergence compares the runner's configured `homeboy_path` (its `self identity`) with that target and installs the target's exact release tag through `refresh-homeboy`'s verified release path only when the runner is older. It never downgrades. SSH maintenance runs outside the workload queue, so workload admission, reservations, and pressure holds do not block it. Busy and idle runners use the same in-place refresh; the restarted daemon re-adopts active jobs. The upgrade reports the version transition and the number of jobs observed across the handoff.
 
 Outside an upgrade, `homeboy runner connect <runner>` runs this same convergence against the current controller, so it is the normal way to bring a single runner up to date. `homeboy runner refresh-homeboy` is for explicit refs (`--ref`), selecting an existing binary (`--select`), downgrades (`--allow-downgrade`), dev builds (`runner dev-sync`), and the manual fallback below when convergence failed.
 
@@ -65,7 +65,7 @@ binaries unchanged.
 - `--force`: Force upgrade even if already at the latest version; does not cancel active work.
 - `--skip-extensions`: Skip automatic extension updates.
 - `--upgrade-runner`: Select configured runners to converge with the controller upgrade. Repeat to target multiple runners.
-- `--runner-only`: With `--upgrade-runner`, preserve the controller and refresh only the selected runners. The response explicitly reports this partial scope and the exact controller-plus-runner convergence command.
+- `--runner-only`: Preserve the controller and refresh only runners: those selected with `--upgrade-runner`, or every connected runner when none is selected. The response explicitly reports this partial scope and the exact controller-plus-runner convergence command. A controller upgrade hands its runner phase to the newly installed binary this way, so runner convergence follows the installed release's policy rather than the replaced binary's.
 - `--method`: Override install method detection (`homebrew|source|binary`).
 - `--version <TAG>`: Pin the published release to install (`v0.332.0` or `0.332.0`). When `--method` is omitted, this infers `--method binary` and reports that choice before mutation. An explicit incompatible method is rejected. A pin also implies `--force` at the release gate so a deliberate downgrade is not discarded as "already at latest".
 
@@ -156,9 +156,9 @@ homeboy upgrade --upgrade-runner lab
 - `uninstallable_versions`: Releases newer than `latest_version` passed over for want of a `target` asset, newest first
 - `notice`: Plain-language explanation when `latest_version` is not the newest release, when nothing installable was found, or when the target could not be determined
 
-`homeboy upgrade status [ID]` data payload:
+`homeboy self status <ID>` returns the operation directly. Without an ID, `homeboy self status` includes the latest operation under `upgrade` when present. Operation fields:
 
-- `command`: `upgrade.status`
+- `command`: `self.status`
 - `operation_id`: Persisted observation-run id
 - `status`: Observation run status (`running`, `pass`, `error`, ...)
 - `phase`: Current or terminal upgrade phase
@@ -182,7 +182,7 @@ restarted daemon. No separate refresh command is needed.
 `homeboy upgrade` data payload:
 
 - `command`: `upgrade`
-- `operation_id`: Durable observation-run id persisted before mutation. Inspect later with `homeboy upgrade status <id>`
+- `operation_id`: Durable observation-run id persisted before mutation. Inspect later with `homeboy self status <id>`
 - `install_method`: Installation method used for upgrade
 - `previous_version`: Version before upgrade
 - `new_version`: Version after upgrade (may be null)
@@ -208,7 +208,7 @@ Runner upgrade entries include the configured `homeboy_path`, observed configure
 
 - Version checking queries the GitHub Releases API. Network failures are handled gracefully.
 - On Unix platforms, successful source installs automatically restart into the new binary. Binary and package-manager installs do not require a restart.
-- Upgrade persists a durable operation before controller mutation. Long extension refresh emits bounded `[upgrade] phase=... elapsed=Ns` heartbeats. `homeboy upgrade status` reconciles dead foreground owners and reports whether the destination hash matches the selected release's durably recorded sha256; optional refresh is marked interrupted when its owner exits.
+- Upgrade persists a durable operation before controller mutation. Long extension refresh emits bounded `[upgrade] phase=... elapsed=Ns` heartbeats. `homeboy self status <ID>` reconciles dead foreground owners and reports whether the destination hash matches the selected release's durably recorded sha256; optional refresh is marked interrupted when its owner exits.
 
 ## Related
 

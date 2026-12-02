@@ -23,7 +23,6 @@ homeboy-rig = { version = "0.1.0", path = "../homeboy-rig" }
 homeboy-runner-contract = { version = "0.1.0", path = "../contracts/homeboy-runner-contract" }
 homeboy-lab-contract = { version = "0.1.0", path = "../contracts/homeboy-lab-contract" }
 homeboy-agents = { version = "0.1.0", path = "../homeboy-agents" }
-homeboy-fuzz = { version = "0.1.0", path = "../homeboy-fuzz" }
 homeboy-product-identity = { version = "0.1.0", path = "../homeboy-product-identity" }
 base64 = "0.22"
 chrono = "0.4"

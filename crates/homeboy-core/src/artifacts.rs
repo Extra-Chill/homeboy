@@ -45,6 +45,4 @@ pub use super::matrix_artifact_summary::{
 pub use super::publication_artifacts::index_remote_published_artifact_refs_for_run;
 
 /// Resolve the artifact root used for copied/downloaded run artifacts.
-pub fn root() -> super::Result<std::path::PathBuf> {
-    super::artifact_root()
-}
+pub use crate::paths::artifact_root as root;

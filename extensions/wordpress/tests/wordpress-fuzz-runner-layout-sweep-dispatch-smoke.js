@@ -137,7 +137,7 @@ async function assertLayoutSweepWorkloadDispatchesThroughCodebox(root) {
 	assert.equal(finding.status, 'open');
 	assert.deepEqual(finding.identity, { kind: 'overflow', container: '#0 .wp-block-tabor-canvas', item: '#1 .canvas__item' });
 	// The stable identity fingerprint is the field Homeboy fuzz findings use
-	// for identity, so `homeboy fuzz compare` can match findings across runs.
+	// for identity, so `homeboy workload compare --kind fuzz` can match findings across runs.
 	assert.equal(typeof finding.fingerprint, 'string');
 	assert.ok(finding.fingerprint.length > 0);
 	assert.equal(finding.id, finding.fingerprint);

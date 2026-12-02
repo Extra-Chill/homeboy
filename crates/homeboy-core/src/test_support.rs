@@ -450,18 +450,16 @@ impl crate::api_jobs::agent_task_terminal_recovery::AgentTaskTerminalRecoveryPro
         else {
             return None;
         };
-        Some(
-            crate::api_jobs::agent_task_terminal_recovery::recovered_terminal_job(
-                status,
-                serde_json::json!({
-                    "kind": "test_agent_task_aggregate",
-                    "run_id": run_id,
-                    "status": status,
-                }),
-                run_id.to_string(),
-                Vec::new(),
-            ),
-        )
+        Some(crate::api_jobs::RecoveredTerminalJob::new(
+            status,
+            serde_json::json!({
+                "kind": "test_agent_task_aggregate",
+                "run_id": run_id,
+                "status": status,
+            }),
+            run_id.to_string(),
+            Vec::new(),
+        ))
     }
 
     fn linked_durable_run_state(
@@ -681,6 +679,7 @@ impl HermeticTestContext {
             // never to fixture subprocesses unless a test explicitly injects it.
             .env_remove(crate::observation::SOURCE_SNAPSHOT_METADATA_ENV)
             .env_remove(crate::observation::LAB_OFFLOAD_METADATA_ENV)
+            .env_remove(crate::placement_policy::HOST_POLICY_PATH_ENV)
             .env_remove(crate::lab_contract::LAB_EXECUTION_RUNNER_ID_ENV)
             .env_remove(crate::runner_job_execution_context::RUNNER_JOB_ID_ENV)
             .env_remove(crate::runner_job_execution_context::RUNNER_CHILD_RESERVATION_ENV)
@@ -1365,7 +1364,7 @@ fn sweep_leaked_test_tempdirs(roots: &[PathBuf], active_tempdir: Option<&Path>) 
                 // Never reclaim our own directories: this process is mid-run
                 // and still owns them.
                 Some(pid) if pid == std::process::id() => false,
-                Some(pid) => !crate::process::pid_is_running(pid),
+                Some(pid) => !homeboy_engine_primitives::command::process_is_running(pid),
                 // No owner recorded — written by a binary predating the PID
                 // prefix. Fall back to the age heuristic.
                 None => metadata
@@ -2202,11 +2201,13 @@ mod tests {
     #[cfg(unix)]
     fn assert_pid_reaped(pid: libc::pid_t) {
         let deadline = Instant::now() + Duration::from_secs(2);
-        while crate::process::pid_is_running(pid as u32) && Instant::now() < deadline {
+        while homeboy_engine_primitives::command::process_is_running(pid as u32)
+            && Instant::now() < deadline
+        {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(
-            !crate::process::pid_is_running(pid as u32),
+            !homeboy_engine_primitives::command::process_is_running(pid as u32),
             "hermetic cleanup left descendant {pid} alive"
         );
     }
@@ -2652,15 +2653,13 @@ mod tests {
         let root = tempfile::tempdir().expect("sweep root");
 
         // A conclusively dead PID: spawn a child, reap it, and reuse its id.
-        // Not PID 0 — `kill(0, 0)` addresses the caller's whole process group
-        // and therefore reports *alive*, which would make this test vacuous.
         let mut child = std::process::Command::new("true")
             .spawn()
             .expect("spawn short-lived child");
         let dead_pid = child.id();
         child.wait().expect("reap short-lived child");
         assert!(
-            !crate::process::pid_is_running(dead_pid),
+            !homeboy_engine_primitives::command::process_is_running(dead_pid),
             "reaped child must read as dead"
         );
         let dead = root
@@ -2780,4 +2779,57 @@ mod tests {
             "an allocated state leaf at the budget must fit"
         );
     }
+}
+
+#[cfg(test)]
+pub(crate) fn write_extension_manifest(home: &Path, extension_id: &str, capability: &str) {
+    let extension_dir = home.join(".config/homeboy/extensions").join(extension_id);
+    std::fs::create_dir_all(&extension_dir).expect("extension dir");
+    std::fs::write(
+        extension_dir.join(format!("{extension_id}.json")),
+        format!(
+            r#"{{"name":"{extension_id}","version":"1.0.0","{capability}":{{"extension_script":"{capability}.sh"}}}}"#
+        ),
+    )
+    .expect("extension manifest");
+}
+
+#[cfg(test)]
+pub(crate) fn write_standalone_component(
+    home: &TempDir,
+    component_id: &str,
+    extra: serde_json::Value,
+) {
+    let components_dir = home
+        .path()
+        .join(".config")
+        .join("homeboy")
+        .join("components");
+    std::fs::create_dir_all(&components_dir).expect("components dir");
+    std::fs::write(
+        components_dir.join(format!("{component_id}.json")),
+        extra.to_string(),
+    )
+    .expect("write standalone component config");
+}
+
+#[cfg(test)]
+pub(crate) fn write_shared_asset_manifest(root: &Path, paths: &[&str]) {
+    let shared_assets = paths
+        .iter()
+        .map(|path| format!(r#"    {{ "path": "{}" }}"#, path))
+        .collect::<Vec<_>>()
+        .join(",\n");
+    fs::write(
+        root.join("homeboy-extension-root.json"),
+        format!(
+            r#"{{
+  "shared_assets": [
+{}
+  ]
+}}"#,
+            shared_assets
+        ),
+    )
+    .expect("extension root manifest");
 }

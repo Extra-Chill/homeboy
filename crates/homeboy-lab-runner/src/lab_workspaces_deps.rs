@@ -296,7 +296,8 @@ pub(super) fn discovered_validation_dependency_workspaces(
     for dependency in
         homeboy_core::hygiene::effective_validation_dependency_ids(source_path, settings)?
     {
-        let path = resolve_dependency_workspace_path(source_path, &dependency)?;
+        let path =
+            homeboy_core::hygiene::resolve_validation_dependency_path(source_path, &dependency)?;
         if homeboy_core::hygiene::validation_dependency_is_in_source_repository(source_path, &path)
         {
             continue;
@@ -349,13 +350,6 @@ pub(crate) fn take_validation_dependency_settings(
         selected = Some(vec![("validation_dependencies".to_string(), value)]);
     }
     Ok((retained, selected))
-}
-
-pub(super) fn resolve_dependency_workspace_path(
-    source_path: &Path,
-    dependency: &str,
-) -> Result<PathBuf> {
-    homeboy_core::hygiene::resolve_validation_dependency_path(source_path, dependency)
 }
 
 pub(super) fn canonical_existing_dir(path: &str, field: &str) -> Result<PathBuf> {

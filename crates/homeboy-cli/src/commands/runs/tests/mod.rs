@@ -11,7 +11,6 @@ fn test_store() -> homeboy::core::observation::ObservationStore {
 mod export_import;
 mod interventions;
 
-use super::bench::bench_compare;
 use super::dossier::runs_dossier_in_store;
 use super::handlers::{artifact_get, artifacts, env, show_run_in_store};
 use super::reconcile::{reconcile_runs, RunsReconcileArgs};
@@ -21,9 +20,7 @@ use super::{
 };
 
 use homeboy::core::observation::runs_service;
-use homeboy::core::observation::{
-    NewFindingRecord, NewRunRecord, ObservationStore, RunRecord, RunStatus,
-};
+use homeboy::core::observation::{NewFindingRecord, ObservationStore, RunRecord, RunStatus};
 use homeboy::test_support::{
     serve_public_artifact_base, serve_public_artifact_base_once, with_isolated_home,
 };
@@ -157,7 +154,7 @@ fn run_list_collapses_runner_execution_mirrors_by_default() {
         for _ in 0..2 {
             let mirror = store
                 .start_run(
-                    NewRunRecord::builder("runner-exec")
+                    homeboy::core::observation::NewRunRecordBuilder::new("runner-exec")
                         .component_id("homeboy")
                         .metadata(lineage.clone())
                         .build(),
@@ -208,10 +205,10 @@ fn run_list_applies_kind_component_rig_status_command_and_id_filters() {
         let store = ObservationStore::open_initialized().expect("store");
         let keep = store
             .start_run(
-                NewRunRecord::builder("bench")
+                homeboy::core::observation::NewRunRecordBuilder::new("bench")
                     .component_id("homeboy")
                     .rig_id("studio")
-                    .command("homeboy bench gutenberg --run-id cook-79020")
+                    .command("homeboy workload run --kind bench gutenberg --run-id cook-79020")
                     .build(),
             )
             .expect("keep");
@@ -226,10 +223,10 @@ fn run_list_applies_kind_component_rig_status_command_and_id_filters() {
             .expect("finish trace");
         let other = store
             .start_run(
-                NewRunRecord::builder("bench")
+                homeboy::core::observation::NewRunRecordBuilder::new("bench")
                     .component_id("homeboy")
                     .rig_id("other-rig")
-                    .command("homeboy bench unrelated --run-id cook-00001")
+                    .command("homeboy workload run --kind bench unrelated --run-id cook-00001")
                     .build(),
             )
             .expect("other");
@@ -762,7 +759,7 @@ fn runs_dossier_loads_artifacts_for_a_durable_run_label() {
         let store = ObservationStore::open_initialized().expect("store");
         let run = store
             .start_run(
-                NewRunRecord::builder("agent-task")
+                homeboy::core::observation::NewRunRecordBuilder::new("agent-task")
                     .metadata(serde_json::json!({"run_id": "dossier-label"}))
                     .build(),
             )
@@ -991,7 +988,7 @@ fn runner_job_artifact_listing_includes_related_sibling_lab_run_artifacts() {
             started_at: "2026-06-12T00:00:00Z".to_string(),
             finished_at: None,
             status: "running".to_string(),
-            command: Some("homeboy bench".to_string()),
+            command: Some("homeboy workload run --kind bench".to_string()),
             cwd: Some("/srv/homeboy/project".to_string()),
             homeboy_version: None,
             git_sha: None,
@@ -1011,7 +1008,7 @@ fn runner_job_artifact_listing_includes_related_sibling_lab_run_artifacts() {
             started_at: "2026-06-12T00:00:01Z".to_string(),
             finished_at: Some("2026-06-12T00:10:00Z".to_string()),
             status: "pass".to_string(),
-            command: Some("homeboy bench".to_string()),
+            command: Some("homeboy workload run --kind bench".to_string()),
             cwd: Some("/srv/homeboy/project".to_string()),
             homeboy_version: None,
             git_sha: None,
@@ -1049,7 +1046,7 @@ fn runner_job_artifact_listing_includes_related_lab_run_artifacts() {
             started_at: "2026-06-12T00:00:00Z".to_string(),
             finished_at: None,
             status: "running".to_string(),
-            command: Some("homeboy bench".to_string()),
+            command: Some("homeboy workload run --kind bench".to_string()),
             cwd: Some("/srv/homeboy/project".to_string()),
             homeboy_version: None,
             git_sha: None,
@@ -1069,7 +1066,7 @@ fn runner_job_artifact_listing_includes_related_lab_run_artifacts() {
             started_at: "2026-06-12T00:00:01Z".to_string(),
             finished_at: Some("2026-06-12T00:10:00Z".to_string()),
             status: "fail".to_string(),
-            command: Some("homeboy fuzz".to_string()),
+            command: Some("homeboy workload run --kind fuzz".to_string()),
             cwd: Some("/srv/homeboy/woocommerce".to_string()),
             homeboy_version: None,
             git_sha: None,
@@ -1133,7 +1130,7 @@ fn bench_artifact_listing_does_not_include_sibling_lab_run_artifacts() {
             started_at: "2026-06-12T00:00:00Z".to_string(),
             finished_at: Some("2026-06-12T00:10:00Z".to_string()),
             status: "fail".to_string(),
-            command: Some("homeboy bench".to_string()),
+            command: Some("homeboy workload run --kind bench".to_string()),
             cwd: Some("/srv/homeboy/project".to_string()),
             homeboy_version: None,
             git_sha: None,
@@ -1155,7 +1152,7 @@ fn bench_artifact_listing_does_not_include_sibling_lab_run_artifacts() {
             started_at: "2026-06-12T00:00:01Z".to_string(),
             finished_at: Some("2026-06-12T00:10:00Z".to_string()),
             status: "pass".to_string(),
-            command: Some("homeboy bench".to_string()),
+            command: Some("homeboy workload run --kind bench".to_string()),
             cwd: Some("/srv/homeboy/project".to_string()),
             homeboy_version: None,
             git_sha: None,
@@ -1199,7 +1196,7 @@ fn runner_job_show_and_artifacts_keep_local_evidence_when_refresh_runner_is_unav
             started_at: "2026-06-12T00:00:00Z".to_string(),
             finished_at: None,
             status: "running".to_string(),
-            command: Some("homeboy bench".to_string()),
+            command: Some("homeboy workload run --kind bench".to_string()),
             cwd: Some("/srv/homeboy/project".to_string()),
             homeboy_version: None,
             git_sha: None,
@@ -1551,10 +1548,22 @@ fn artifact_get_accepts_listed_tokens_and_names_the_default_destination() {
             panic!("get")
         };
         let path = std::path::Path::new(&output.output_path);
-        assert!(path.is_absolute());
-        assert_eq!(path.file_name().unwrap(), "candidate.bundle");
+        let root = homeboy::core::paths::PathRoots::from_environment().unwrap();
+        assert_eq!(
+            path,
+            root.artifacts()
+                .join("runner/controller")
+                .join(&output.run_id)
+                .join("candidate.bundle")
+        );
         assert_eq!(std::fs::read(path).unwrap(), b"candidate");
-        std::fs::remove_file(path).unwrap();
+        use homeboy::core::runner_download_cache::{
+            read_download_ownership, RunnerDownloadIntent, RunnerDownloadOwnership,
+        };
+        assert_eq!(
+            read_download_ownership(path.parent().unwrap()),
+            RunnerDownloadOwnership::Tagged(RunnerDownloadIntent::OperatorPull)
+        );
     });
 }
 
@@ -2073,10 +2082,7 @@ fn bench_history_orders_and_filters_by_scenario() {
                 "homeboy",
                 "studio",
                 serde_json::json!({
-                    "scenario_metrics": [{
-                        "scenario_id": "cold",
-                        "metrics": { "p95_ms": 10.0 }
-                    }]
+                    "case_ids": ["cold"], "metrics": { "cold/p95_ms": 10.0 }
                 }),
             ))
             .expect("old");
@@ -2089,10 +2095,7 @@ fn bench_history_orders_and_filters_by_scenario() {
                 "homeboy",
                 "studio",
                 serde_json::json!({
-                    "scenario_metrics": [{
-                        "scenario_id": "cold",
-                        "metrics": { "p95_ms": 12.0 }
-                    }]
+                    "case_ids": ["cold"], "metrics": { "cold/p95_ms": 12.0 }
                 }),
             ))
             .expect("new");
@@ -2338,10 +2341,16 @@ fn missing_and_mismatched_run_ids_return_clear_errors() {
         assert_eq!(missing.code.as_str(), "validation.invalid_argument");
         assert!(missing.message.contains("run record not found"));
 
-        let mismatch = bench_compare(&store, &trace.id, &trace.id, &[])
-            .err()
-            .expect("kind mismatch should fail");
+        let mismatch = crate::commands::workload::compare_runs(
+            &store,
+            "bench",
+            &trace.id,
+            &trace.id,
+            "runs.compare",
+        )
+        .err()
+        .expect("kind mismatch should fail");
         assert_eq!(mismatch.code.as_str(), "validation.invalid_argument");
-        assert!(mismatch.message.contains("expected 'bench'"));
+        assert!(mismatch.message.contains("not `bench`"));
     });
 }

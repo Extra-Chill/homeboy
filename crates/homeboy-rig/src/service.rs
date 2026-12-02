@@ -181,6 +181,8 @@ mod platform {
     use std::os::unix::process::CommandExt;
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
+
+    use homeboy_engine_primitives::command::process_is_running;
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -215,7 +217,7 @@ mod platform {
         let mut state = state_store.load(&rig.id)?;
         if let Some(svc_state) = state.services.get(service_id) {
             if let Some(pid) = svc_state.pid {
-                if pid_alive(pid) {
+                if process_is_running(pid) {
                     return Ok(pid);
                 }
             }
@@ -307,7 +309,7 @@ mod platform {
             }
         };
 
-        if !pid_alive(pid) {
+        if !process_is_running(pid) {
             state.services.remove(service_id);
             state_store.save(&rig.id, &state)?;
             return Ok(());
@@ -350,7 +352,7 @@ mod platform {
             None => return Ok(ServiceStatus::Stopped),
         };
 
-        if pid_alive(pid) {
+        if process_is_running(pid) {
             Ok(ServiceStatus::Running(pid))
         } else {
             Ok(ServiceStatus::Stale(pid))
@@ -476,10 +478,6 @@ mod platform {
             })
     }
 
-    fn pid_alive(pid: u32) -> bool {
-        homeboy_core::process::pid_is_running(pid)
-    }
-
     fn process_group_alive(pgid: u32) -> bool {
         homeboy_engine_primitives::command::process_group_is_running(pgid).unwrap_or(false)
     }
@@ -488,7 +486,7 @@ mod platform {
         if process_group {
             process_group_alive(pid)
         } else {
-            pid_alive(pid)
+            process_is_running(pid)
         }
     }
 

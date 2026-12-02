@@ -18,6 +18,13 @@
 #
 # A failed diff (for example an unknown base) is infrastructure, never "no
 # changes": it exits with git's status.
+#
+# Selected crates run under cargo-nextest, the runner the homeboy component
+# declares (`rust_test_runner`) and CI uses. nextest runs every test in its own
+# process. The suite depends on that: isolated-home fixtures repoint
+# process-global HOME, HOMEBOY_RUNTIME_TMPDIR and PATH, so one shared
+# `cargo test` process lets a concurrent test resolve another's runtime root or
+# fake `git` and fail on a directory it never owned.
 set -eu
 
 if [ "$#" -ne 1 ] || [ -z "$1" ]; then
@@ -82,9 +89,14 @@ if [ -z "$packages" ]; then
     exit 0
 fi
 
+if ! cargo nextest --version >/dev/null 2>&1; then
+    echo "cook gate: cargo-nextest is required (cargo install --locked cargo-nextest)" >&2
+    exit 2
+fi
+
 echo "cook gate: testing changed crates since $base: $packages" >&2
 set --
 for package in $packages; do
     set -- "$@" -p "$package"
 done
-exec cargo test --locked "$@" --tests
+exec cargo nextest run --locked --no-fail-fast "$@"

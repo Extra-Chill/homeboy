@@ -41,6 +41,7 @@ fn fixture(transport: &Path, destination: &Path) -> CommitRequest {
         changed_since_base: None,
         git_fetch_refs: Vec::new(),
         snapshot_includes: Vec::new(),
+        exact_snapshot: false,
         allow_dirty_lab_workspace: false,
         validation_dependency_ids: None,
         run_isolation_token: None,
@@ -80,6 +81,7 @@ fn fixture(transport: &Path, destination: &Path) -> CommitRequest {
                 object_cache: String::new(),
                 manifest,
                 content_hash: hash,
+                exact_snapshot: false,
             },
             metadata,
             install_git: None,
@@ -125,7 +127,12 @@ fn commit_rejects_corrupt_bytes_before_publishing_anything() {
             .contains("digest mismatch")
     );
     assert!(!destination.exists());
-    assert!(!Path::new(&workspace_metadata_path(destination.to_str().unwrap())).exists());
+    assert!(!Path::new(
+        &homeboy_lab_contract::lab::handoff::runner_workspace_metadata_path(
+            destination.to_str().unwrap()
+        )
+    )
+    .exists());
 }
 
 #[test]
@@ -153,7 +160,12 @@ fn interrupted_commit_replay_converges_without_replacing_another_lease() {
     assert!(materialization_commit_controlled(incoming.path(), &control).is_err());
     assert!(destination.exists());
     assert!(
-        Path::new(&workspace_metadata_path(destination.to_str().unwrap())).exists(),
+        Path::new(
+            &homeboy_lab_contract::lab::handoff::runner_workspace_metadata_path(
+                destination.to_str().unwrap()
+            )
+        )
+        .exists(),
         "metadata precedes visibility"
     );
     // A reconnect re-sends the immutable stream. The existing complete tree is
@@ -273,5 +285,106 @@ fn plan_accepts_different_build_with_same_contract_and_refuses_contract_mismatch
         "Lab contract version mismatch: received {}, expected {version}",
         version + 1
     )));
+    assert!(!destination.exists());
+}
+
+/// #20279: a protocol child that fails without stderr, or is killed by a
+/// signal, must still name its action and exit status in both the message and
+/// the structured details, never a bare `IO error` with an empty `error`.
+#[cfg(unix)]
+#[test]
+fn protocol_child_failure_reports_action_and_status_without_stderr() {
+    let run = |script: &str| {
+        std::process::Command::new("sh")
+            .args(["-c", script])
+            .output()
+            .unwrap()
+    };
+    for action in [
+        "build batch Git bundle",
+        "install materialization Git metadata",
+    ] {
+        let silent = child_output(run("exit 7"), action).unwrap_err();
+        assert_ne!(silent.message, "IO error");
+        assert!(silent.message.contains(action), "{}", silent.message);
+        assert!(
+            silent.message.contains("exit status 7"),
+            "{}",
+            silent.message
+        );
+        assert!(
+            silent.message.contains("without stdout or stderr"),
+            "{}",
+            silent.message
+        );
+        assert_eq!(silent.details["action"], action);
+        assert_eq!(silent.details["exit_code"], 7);
+        assert_eq!(silent.details["signal"], serde_json::Value::Null);
+        assert_eq!(silent.details["stderr"], "");
+        assert_eq!(
+            silent.details["context"],
+            "workspace materialization protocol"
+        );
+
+        let partial = child_output(run("printf progress; exit 3"), action).unwrap_err();
+        assert!(
+            partial.message.contains("stdout: progress"),
+            "{}",
+            partial.message
+        );
+        assert_eq!(partial.details["stdout"], "progress");
+
+        let killed = child_output(run("kill -KILL $$"), action).unwrap_err();
+        assert!(killed.message.contains(action), "{}", killed.message);
+        assert!(
+            killed.message.contains("terminated by signal 9"),
+            "{}",
+            killed.message
+        );
+        assert_eq!(killed.details["action"], action);
+        assert_eq!(killed.details["signal"], 9);
+        assert_eq!(killed.details["exit_code"], -1);
+        assert_eq!(killed.retryable, Some(true));
+        assert_eq!(
+            killed.details["context"],
+            "workspace materialization protocol"
+        );
+    }
+}
+
+/// The runner commit endpoint routes a failed Git metadata install through the
+/// same evidence instead of the child's (possibly empty) stderr alone.
+#[test]
+fn failed_git_metadata_install_names_the_action_and_exit_status() {
+    let root = tempfile::tempdir().unwrap();
+    let incoming = tempfile::tempdir_in(root.path()).unwrap();
+    let destination = root.path().join("workspace");
+    let mut request = fixture(incoming.path(), &destination);
+    request.roots[0].summary.object_cache = root.path().join("cache").display().to_string();
+    request.roots[0].install_git = Some(GitInstall {
+        head: "0123456789abcdef0123456789abcdef01234567".into(),
+        branch: None,
+        remote_url: "https://example.invalid/repo.git".into(),
+        sha256: "0".repeat(64),
+        prerequisites: Vec::new(),
+        retain: Vec::new(),
+    });
+    fs::write(incoming.path().join("0/workspace.bundle"), b"").unwrap();
+    write_json(&incoming.path().join("commit.json"), &request).unwrap();
+    let error = materialization_commit(incoming.path()).unwrap_err();
+    assert_ne!(error.message, "IO error");
+    assert!(
+        error
+            .message
+            .contains("install materialization Git metadata"),
+        "{}",
+        error.message
+    );
+    assert!(error.message.contains("exit status"), "{}", error.message);
+    assert_eq!(
+        error.details["action"],
+        "install materialization Git metadata"
+    );
+    assert!(error.details["exit_code"].is_i64(), "{:?}", error.details);
     assert!(!destination.exists());
 }

@@ -145,6 +145,7 @@ fn changed_since_private_origin_without_controller_closure_falls_back_to_snapsho
             changed_since_base: changed_since.resolved_base,
             git_fetch_refs: Vec::new(),
             snapshot_includes: Vec::new(),
+            exact_snapshot: false,
             allow_dirty_lab_workspace: false,
             validation_dependency_ids: None,
             run_isolation_token: None,
@@ -310,6 +311,7 @@ fn changed_since_promisor_base_without_controller_closure_falls_back_to_snapshot
                 changed_since_base: Some(base.clone()),
                 git_fetch_refs: Vec::new(),
                 snapshot_includes: Vec::new(),
+                exact_snapshot: false,
                 allow_dirty_lab_workspace: false,
                 validation_dependency_ids: None,
                 run_isolation_token: None,
@@ -486,6 +488,7 @@ fn git_materialization_keeps_homeboy_state_outside_checkout_and_refuses_dirty_st
                     changed_since_base: None,
                     git_fetch_refs: Vec::new(),
                     snapshot_includes: Vec::new(),
+                    exact_snapshot: false,
                     allow_dirty_lab_workspace: false,
                     validation_dependency_ids: None,
                     run_isolation_token: None,
@@ -554,6 +557,7 @@ fn controller_routed_git_sync_materializes_bundle_for_public_remote() {
                 changed_since_base: None,
                 git_fetch_refs: Vec::new(),
                 snapshot_includes: Vec::new(),
+                exact_snapshot: false,
                 allow_dirty_lab_workspace: false,
                 validation_dependency_ids: None,
                 run_isolation_token: None,
@@ -876,6 +880,7 @@ fn controller_routed_git_sync_rejects_shallow_source_checkout() {
                 changed_since_base: None,
                 git_fetch_refs: Vec::new(),
                 snapshot_includes: Vec::new(),
+                exact_snapshot: false,
                 allow_dirty_lab_workspace: false,
                 validation_dependency_ids: None,
                 run_isolation_token: None,
@@ -918,6 +923,7 @@ fn controller_routed_git_sync_rejects_shallow_source_checkout() {
                 changed_since_base: None,
                 git_fetch_refs: Vec::new(),
                 snapshot_includes: Vec::new(),
+                exact_snapshot: false,
                 allow_dirty_lab_workspace: false,
                 validation_dependency_ids: None,
                 run_isolation_token: None,
@@ -1020,6 +1026,7 @@ fn git_sync_of_detached_extension_source_preserves_source_revision() {
                 changed_since_base: None,
                 git_fetch_refs: Vec::new(),
                 snapshot_includes: Vec::new(),
+                exact_snapshot: false,
                 allow_dirty_lab_workspace: false,
                 validation_dependency_ids: None,
                 run_isolation_token: None,
@@ -1404,6 +1411,105 @@ fn promisor_bundle_hydration_fetches_missing_blobs_in_one_batch() {
     });
 }
 
+/// #20279: a bundle with runner-cached prerequisites is a thin pack, so
+/// `pack-objects --thin` reads the prerequisite's old blobs at every changed
+/// path as delta bases. In a blob:none controller checkout those blobs are
+/// promised, and with lazy fetching disabled `git bundle create` died.
+#[test]
+fn promisor_bundle_with_prerequisites_hydrates_thin_pack_delta_bases() {
+    crate::test_support::with_isolated_home(|_| {
+        let origin = tempfile::tempdir().expect("origin tempdir");
+        let author = tempfile::tempdir().expect("author tempdir");
+        let source = tempfile::tempdir().expect("source tempdir");
+        git(origin.path(), &["init", "--bare", "-b", "main"]);
+        git(origin.path(), &["config", "uploadpack.allowFilter", "true"]);
+        git(
+            origin.path(),
+            &["config", "uploadpack.allowAnySHA1InWant", "true"],
+        );
+        git(author.path(), &["init", "-b", "main"]);
+        git(author.path(), &["config", "user.email", "test@example.com"]);
+        git(author.path(), &["config", "user.name", "Test User"]);
+        for revision in 0..2 {
+            let body: String = (0..4000)
+                .map(|line| format!("{revision}-{line}\n"))
+                .collect();
+            fs::write(author.path().join("tracked.txt"), body).expect("write file");
+            git(author.path(), &["add", "."]);
+            git(
+                author.path(),
+                &["commit", "-m", &format!("revision {revision}")],
+            );
+        }
+        git(
+            author.path(),
+            &[
+                "remote",
+                "add",
+                "origin",
+                &format!("file://{}", origin.path().display()),
+            ],
+        );
+        git(author.path(), &["push", "origin", "main"]);
+        git(
+            source.path(),
+            &[
+                "clone",
+                "--no-checkout",
+                "--filter=blob:none",
+                &format!("file://{}", origin.path().display()),
+                ".",
+            ],
+        );
+        let prerequisite =
+            homeboy_test_support::git::output(source.path(), &["rev-parse", "HEAD~1"]);
+        let base_blob = homeboy_test_support::git::output(
+            source.path(),
+            &["rev-parse", &format!("{prerequisite}:tracked.txt")],
+        );
+        let head_blob =
+            homeboy_test_support::git::output(source.path(), &["rev-parse", "HEAD:tracked.txt"]);
+        // Hydrate exactly the objects the bundle sends, as a delta transfer
+        // from the runner's cached commit would need.
+        git(
+            source.path(),
+            &[
+                "-c",
+                "fetch.negotiationAlgorithm=noop",
+                "fetch",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--filter=blob:none",
+                "origin",
+                &head_blob,
+            ],
+        );
+        assert!(
+            git_without_lazy_fetch(source.path(), &["cat-file", "-e", &base_blob]).is_err(),
+            "the fixture must start with the prerequisite's blob promised"
+        );
+
+        let bundle = source.path().join(".git/thin.bundle");
+        let control = crate::workspace::WorkspaceControl::default();
+        let output = crate::workspace::git::create_controller_bundle(
+            source.path(),
+            &bundle,
+            &["HEAD".to_string()],
+            &[prerequisite],
+            "build batch Git bundle",
+            &control,
+        )
+        .expect("bundle child runs");
+        assert!(
+            output.status.success(),
+            "thin bundle over a partial clone must succeed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        git_without_lazy_fetch(source.path(), &["cat-file", "-e", &base_blob])
+            .expect("the delta base was hydrated");
+    });
+}
+
 #[test]
 fn promisor_bundle_hydration_is_a_no_op_when_the_closure_is_complete() {
     crate::test_support::with_isolated_home(|_| {
@@ -1767,7 +1873,7 @@ fn promisor_configured_transport_seals_local_lab_bundle_without_runner_transport
         )
         .unwrap();
         let timing_run = timing_store
-            .start_run(homeboy_core::observation::NewRunRecord::builder("test").build())
+            .start_run(homeboy_core::observation::NewRunRecordBuilder::new("test").build())
             .unwrap();
         let _timing =
             homeboy_core::observation::phase_context::for_run(&timing_store, &timing_run.id);

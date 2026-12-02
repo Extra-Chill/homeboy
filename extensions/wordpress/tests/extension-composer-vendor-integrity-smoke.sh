@@ -25,7 +25,7 @@ if [[ -e "${vendor}/.incomplete" || -e "${vendor}/composer/installed.php" ]]; th
     exit 91
 fi
 
-printf '%s\n' "$*" > "${FAKE_COMPOSER_ARGS}"
+printf '%s\n' "$*" >> "${FAKE_COMPOSER_ARGS}"
 if [[ "${FAKE_COMPOSER_FAIL:-0}" == "1" ]]; then
     mkdir -p "${vendor}/partial"
     echo "network failure mid-install" >&2
@@ -47,6 +47,7 @@ PHP
 
 cat > "${vendor}/bin/phpcs" <<'SH_BIN'
 #!/usr/bin/env bash
+printf '%s\n' "$*" >> "${FAKE_PHPCS_ARGS}"
 echo "PHP_CodeSniffer fixture"
 SH_BIN
 
@@ -71,9 +72,13 @@ printf '%s\n' '<?php' > "${vendor}/wp-phpunit/wp-phpunit/wp-tests-config.php"
 SH
 chmod +x "${BIN_DIR}/composer"
 
-FAKE_COMPOSER_ARGS="${WORK_DIR}/composer-args.txt" \
-PATH="${BIN_DIR}:${PATH}" \
-    bash "${EXTENSION_DIR}/scripts/build/install-composer-dependencies.sh"
+export FAKE_COMPOSER_ARGS="${WORK_DIR}/composer-args.txt"
+export FAKE_PHPCS_ARGS="${WORK_DIR}/phpcs-args.txt"
+install_dependencies() {
+    PATH="${BIN_DIR}:${PATH}" bash "${EXTENSION_DIR}/scripts/build/install-composer-dependencies.sh"
+}
+
+install_dependencies
 
 if [[ -e "${EXTENSION_DIR}/vendor/.incomplete" ]]; then
     echo "Incomplete vendor payload survived the clean install." >&2
@@ -85,19 +90,35 @@ if ! grep -q -- 'install --quiet --no-interaction --prefer-dist' "${WORK_DIR}/co
     exit 1
 fi
 
-# Re-running over a healthy, already-installed vendor/ must succeed: the staged
-# tree is verified while the live tree still exists next to it (#2932).
-if ! FAKE_COMPOSER_ARGS="${WORK_DIR}/composer-args.txt" \
-    PATH="${BIN_DIR}:${PATH}" \
-        bash "${EXTENSION_DIR}/scripts/build/install-composer-dependencies.sh" >/dev/null 2>&1; then
-    echo "Re-installing over an existing healthy vendor/ failed (staged and live autoloaders collided)." >&2
-    exit 1
-fi
+for setup_case in matching changed-lock missing-tree corrupt-tree; do
+    : > "${FAKE_COMPOSER_ARGS}"
+    : > "${FAKE_PHPCS_ARGS}"
+    case "${setup_case}" in
+        changed-lock)
+            # The staged and live autoloaders must not collide (#2932).
+            printf '%s\n' '{"packages":[]}' > "${EXTENSION_DIR}/composer.lock"
+            ;;
+        missing-tree) rm -rf "${EXTENSION_DIR}/vendor" ;;
+        corrupt-tree)
+            # Leave the matching stamp intact but make the live PHPStan fail.
+            printf '%s\n' '#!/usr/bin/env bash' 'exit 2' > "${EXTENSION_DIR}/vendor/bin/phpstan"
+            ;;
+    esac
 
-if FAKE_COMPOSER_ARGS="${WORK_DIR}/composer-args.txt" \
-    FAKE_CORRUPT_PHPSTAN=1 \
-    PATH="${BIN_DIR}:${PATH}" \
-        bash "${EXTENSION_DIR}/scripts/build/install-composer-dependencies.sh" >/dev/null 2>&1; then
+    install_dependencies > "${WORK_DIR}/setup.out"
+    if [[ "${setup_case}" == matching ]]; then
+        [[ ! -s "${FAKE_COMPOSER_ARGS}" ]]
+        grep -q '^Composer dependencies already current (lock [0-9a-f]\{8\})$' "${WORK_DIR}/setup.out"
+    else
+        grep -q '^install ' "${FAKE_COMPOSER_ARGS}"
+    fi
+    grep -qx -- '--version' "${FAKE_PHPCS_ARGS}"
+    grep -q '^PHP dependency integrity checks passed\.$' "${WORK_DIR}/setup.out"
+done
+
+# Force a staged install for the failure cases below.
+printf '%s\n' '{"packages-dev":[]}' > "${EXTENSION_DIR}/composer.lock"
+if FAKE_CORRUPT_PHPSTAN=1 install_dependencies >/dev/null 2>&1; then
     echo "A corrupt PHPStan executable passed the vendor integrity check." >&2
     exit 1
 fi
@@ -107,10 +128,7 @@ if [[ ! -f "${EXTENSION_DIR}/vendor/wp-phpunit/wp-phpunit/wp-tests-config.php" ]
     exit 1
 fi
 
-if FAKE_COMPOSER_ARGS="${WORK_DIR}/composer-args.txt" \
-    FAKE_COMPOSER_FAIL=1 \
-    PATH="${BIN_DIR}:${PATH}" \
-        bash "${EXTENSION_DIR}/scripts/build/install-composer-dependencies.sh" >/dev/null 2>&1; then
+if FAKE_COMPOSER_FAIL=1 install_dependencies >/dev/null 2>&1; then
     echo "A failed Composer install reported success." >&2
     exit 1
 fi

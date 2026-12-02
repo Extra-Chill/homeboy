@@ -135,6 +135,91 @@ fn review_test_runtime_evidence_accepts_live_provenance_shard_fixture() {
 }
 
 #[test]
+fn review_test_hydrates_the_selected_package_unless_skipped() {
+    use homeboy_test_support::git;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let home = fixture.path();
+    let primary = git::repo();
+    let scope = "projects/plugins/example";
+    fs::create_dir_all(primary.path().join(scope)).unwrap();
+    fs::write(
+        primary.path().join("package.json"),
+        r#"{"packageManager":"pnpm@^12.22.0"}"#,
+    )
+    .unwrap();
+    fs::write(primary.path().join("pnpm-lock.yaml"), "").unwrap();
+    fs::write(primary.path().join("homeboy.json"), r#"{"id":"monorepo","deps":{"provider":"pnpm","commands":{"install":{"argv":["sh","-c","exit 99"]}}}}"#).unwrap();
+    fs::write(primary.path().join(scope).join("homeboy.json"), r#"{"id":"plugin","deps":{"provider":"composer","commands":{"install":{"argv":["sh","-c","printf composer > \"$HOME/hydrated\""]}}}}"#).unwrap();
+    git::commit_all(primary.path(), "monorepo fixture");
+    let checkout = home.join("checkout");
+    git::run(
+        primary.path(),
+        &["worktree", "add", "--detach", checkout.to_str().unwrap()],
+    );
+    let registration = home.join(".config/homeboy/components");
+    fs::create_dir_all(&registration).unwrap();
+    fs::write(
+        registration.join("monorepo.json"),
+        serde_json::json!({"local_path": primary.path()}).to_string(),
+    )
+    .unwrap();
+
+    let extension = home.join(".config/homeboy/extensions/wordpress-fixture");
+    fs::create_dir_all(&extension).unwrap();
+    fs::write(
+        extension.join("wordpress-fixture.json"),
+        r#"{"name":"WordPress fixture","version":"1.0.0","test":{"extension_script":"test.sh"}}"#,
+    )
+    .unwrap();
+    write_executable(
+        &extension.join("test.sh"),
+        r#"#!/bin/sh
+set -eu
+printf 'fixture runtime on %s\n' "$HOMEBOY_COMPONENT_PATH"
+exit 1
+"#,
+    );
+
+    let plugin = checkout.join(scope).canonicalize().unwrap();
+    let args = [
+        "--placement",
+        "local",
+        "review",
+        "test",
+        "--path",
+        plugin.to_str().unwrap(),
+        "--extension",
+        "wordpress-fixture",
+        "--skip-lint",
+    ];
+    let marker = home.join("hydrated");
+    for skip in [false, true] {
+        let result = run_homeboy(
+            home,
+            args.into_iter()
+                .chain(skip.then_some("--skip-deps-hydration")),
+        );
+        let output = format!(
+            "{}\n{}",
+            stderr(&result),
+            String::from_utf8_lossy(&result.stdout)
+        );
+        assert_eq!(result.status.code(), Some(1), "{output}");
+        assert!(
+            output.contains(&format!("fixture runtime on {}", plugin.display())),
+            "{output}"
+        );
+        if skip {
+            assert!(!marker.exists());
+        } else {
+            assert_eq!(fs::read_to_string(&marker).unwrap(), "composer");
+            fs::remove_file(&marker).unwrap();
+        }
+    }
+}
+
+#[test]
 fn failing_provider_test_artifacts_remain_retrievable_after_scratch_cleanup() {
     let temp = tempfile::tempdir().expect("temp dir");
     let home = temp.path().join("home");
@@ -422,10 +507,11 @@ fn artifact_by_locator<'a>(artifacts: &'a [Value], locator: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("missing indexed artifact {locator}: {artifacts:?}"))
 }
 
-fn run_homeboy<const N: usize>(home: &Path, args: [&str; N]) -> Output {
+fn run_homeboy<'a>(home: &Path, args: impl IntoIterator<Item = &'a str>) -> Output {
     Command::new(homeboy_bin())
         .args(args)
         .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
         .env_remove("XDG_DATA_HOME")
         .env("HOMEBOY_NO_UPDATE_CHECK", "1")
         .output()

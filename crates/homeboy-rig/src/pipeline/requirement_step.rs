@@ -1,6 +1,7 @@
 //! Requirement pipeline step — path / executable preconditions with optional
 //! prepare command.
 
+use homeboy_engine_primitives::command_path::is_executable_file;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -237,22 +238,6 @@ fn find_executable(candidate: &str, env: &HashMap<String, String>) -> Option<Pat
     std::env::split_paths(&path_var)
         .map(|dir| dir.join(candidate))
         .find(|path| is_executable_file(path))
-}
-
-#[cfg(unix)]
-fn is_executable_file(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-
-    path.is_file()
-        && path
-            .metadata()
-            .map(|metadata| metadata.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
-}
-
-#[cfg(not(unix))]
-fn is_executable_file(path: &Path) -> bool {
-    path.is_file()
 }
 
 fn resolve_requirement_path(rig: &RigSpec, cwd: Option<&str>, declared: &str) -> PathBuf {

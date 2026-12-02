@@ -101,7 +101,9 @@ pub fn evidence(run_id: &str) -> CmdResult<RunsOutput> {
     );
 
     if let Some(gate) = super::gate_output::report(&store, run_id) {
-        if let Some(excerpt) = super::gate_output::excerpt(&gate) {
+        if let Some(excerpt) =
+            homeboy::agents::agent_task_service::gate_failure_excerpt_from_value(&gate)
+        {
             report.failure.gate_failures.push(excerpt);
         }
     }
@@ -136,7 +138,9 @@ pub(crate) fn evidence_projection(
         store.bounded_artifact_projection_for_runs(&run_ids, DEFAULT_ARTIFACT_LIMIT)?;
     let mut summary = compact_projection(&run, projection);
     if let Some(report) = super::gate_output::report(store, run_id) {
-        if let Some(excerpt) = super::gate_output::excerpt(&report) {
+        if let Some(excerpt) =
+            homeboy::agents::agent_task_service::gate_failure_excerpt_from_value(&report)
+        {
             summary.failure["gate_failures"] = json!([excerpt]);
         }
     }
@@ -315,7 +319,7 @@ mod tests {
     }
     use homeboy::core::artifact_address::ArtifactAddressKind;
     use homeboy::core::artifact_links::PUBLIC_ARTIFACT_BASE_URL_ENV;
-    use homeboy::core::observation::{NewRunRecord, ObservationStore, RunStatus};
+    use homeboy::core::observation::{ObservationStore, RunStatus};
     use homeboy::test_support::with_isolated_home;
     use serde_json::Value;
     use std::path::Path;
@@ -993,7 +997,7 @@ mod tests {
         with_isolated_home(|home| {
             let store = ObservationStore::open_initialized().expect("store");
             let child = store
-                .start_run(NewRunRecord::builder("bench").build())
+                .start_run(homeboy::core::observation::NewRunRecordBuilder::new("bench").build())
                 .expect("child run");
             let diagnostic = home.path().join("child-diagnostic.txt");
             std::fs::write(&diagnostic, "child failed").expect("diagnostic");
@@ -1011,7 +1015,7 @@ mod tests {
 
             let parent = store
                 .start_run(
-                    NewRunRecord::builder("runner_execution")
+                    homeboy::core::observation::NewRunRecordBuilder::new("runner_execution")
                         .metadata(serde_json::json!({
                             "descendant_run_evidence": [{
                                 "schema": "homeboy/descendant-run-evidence-ref/v1",

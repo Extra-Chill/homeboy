@@ -5,6 +5,7 @@
 //! reach for `libc` directly.
 
 use crate::error::{Error, Result};
+use homeboy_engine_primitives::command::process_is_running;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -337,10 +338,6 @@ pub fn spawn_detached(command: &mut Command) -> std::io::Result<u32> {
     Ok(pid)
 }
 
-pub fn pid_is_running(pid: u32) -> bool {
-    homeboy_engine_primitives::command::process_is_running(pid)
-}
-
 /// Stable OS machine identity, independent of the hostname and controller user.
 /// Unsupported platforms and hosts without an OS identity return `None`.
 pub fn machine_identity() -> Option<String> {
@@ -368,6 +365,59 @@ pub fn machine_identity() -> Option<String> {
     {
         None
     }
+}
+
+/// Identity of the current host boot. Every process recorded under another
+/// boot is gone, whatever process now holds its PID: PIDs restart after a
+/// reboot, so a recorded PID alone cannot prove its owner survived (#20091).
+/// Linux reads the kernel boot id; macOS reads `kern.boottime`. Unsupported
+/// platforms return `None`, which is no boot evidence either way.
+pub fn boot_id() -> Option<String> {
+    static BOOT_ID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    BOOT_ID.get_or_init(read_boot_id).clone()
+}
+
+fn read_boot_id() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut boottime = libc::timeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        };
+        let mut size = std::mem::size_of::<libc::timeval>();
+        let mut mib = [libc::CTL_KERN, libc::KERN_BOOTTIME];
+        let read = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                (&mut boottime as *mut libc::timeval).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (read == 0 && boottime.tv_sec > 0)
+            .then(|| format!("boottime:{}.{:06}", boottime.tv_sec, boottime.tv_usec))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+/// Whether `recorded` names a host boot other than the current one. A missing
+/// recorded or current boot id is no evidence, so it never reads as stale.
+pub fn recorded_on_previous_boot(recorded: Option<&str>) -> bool {
+    recorded
+        .zip(boot_id())
+        .is_some_and(|(recorded, current)| recorded != current)
 }
 
 /// Best-effort identity of the host on which local process evidence is valid.
@@ -806,11 +856,10 @@ pub(crate) fn signal_pid(pid: u32, signal: libc::c_int) -> Result<()> {
     }
 }
 
-/// Poll until a process has exited. This reaps direct children on Unix so a
-/// macOS zombie does not look like a surviving process.
+/// Poll until a process exits, reaping it if it is a direct child on Unix.
 pub(crate) fn wait_for_pid_exit(pid: u32, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
-    while process_is_running_after_sigterm(pid) {
+    while !try_reap_child(pid) && process_is_running(pid) {
         if Instant::now() >= deadline {
             return false;
         }
@@ -819,21 +868,14 @@ pub(crate) fn wait_for_pid_exit(pid: u32, timeout: Duration) -> bool {
     true
 }
 
-#[cfg(unix)]
-fn process_is_running_after_sigterm(pid: u32) -> bool {
-    // A directly owned child can remain a zombie after SIGTERM. Reap it before
-    // falling back to PID liveness so bounded termination works on macOS too.
-    let mut status = 0;
-    let reaped = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
-    if reaped == pid as libc::pid_t {
-        return false;
+fn try_reap_child(pid: u32) -> bool {
+    #[cfg(unix)]
+    if pid != 0 && pid <= i32::MAX as u32 {
+        return unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG) }
+            == pid as libc::pid_t;
     }
-    pid_is_running(pid)
-}
-
-#[cfg(not(unix))]
-fn process_is_running_after_sigterm(pid: u32) -> bool {
-    pid_is_running(pid)
+    let _ = pid;
+    false
 }
 
 /// Read Linux `/proc/<pid>/stat` field 22, the kernel tick at which this
@@ -1489,13 +1531,7 @@ fn wait_for_exit_with_owner_reap(
         let survivors: Vec<u32> = pids
             .iter()
             .copied()
-            .filter(|pid| {
-                if *pid == owner_pid {
-                    process_is_running_after_sigterm(*pid)
-                } else {
-                    pid_is_running(*pid)
-                }
-            })
+            .filter(|pid| !(*pid == owner_pid && try_reap_child(*pid)) && process_is_running(*pid))
             .collect();
         let now = std::time::Instant::now();
         if survivors.is_empty() || now >= deadline {
@@ -1775,14 +1811,8 @@ mod process_tree_tests {
         assert!(error.message.contains("7 9"));
     }
 
-    /// Reap a test-owned child as soon as it exits, off-thread, so the kernel
-    /// clears the zombie promptly while `terminate_process_tree` is still
-    /// polling. The test process is the direct parent of these children, so it
-    /// alone is responsible for reaping them. On platforms without a /proc-based
-    /// zombie check (e.g. macOS), `pid_is_running` answers `kill(pid, 0) == 0`,
-    /// which stays `true` for an un-reaped zombie — so a child reaped only after
-    /// the assertions would be misreported as a survivor. Reaping concurrently
-    /// keeps the test honest about whether SIGTERM/SIGKILL actually took.
+    /// Reap test-owned children concurrently so even platforms without zombie
+    /// detection can observe their exit while termination is polling.
     fn reap_in_background(mut child: std::process::Child) -> std::thread::JoinHandle<()> {
         std::thread::spawn(move || {
             let _ = child.wait();
@@ -1814,7 +1844,7 @@ mod process_tree_tests {
             .any(|cmd| cmd.contains(&pid.to_string())));
 
         let _ = reaper.join();
-        assert!(!pid_is_running(pid));
+        assert!(!process_is_running(pid));
     }
 
     fn process_group_of(pid: u32) -> libc::pid_t {
@@ -1884,7 +1914,7 @@ mod process_tree_tests {
         assert!(termination.surviving_pids.is_empty());
 
         let _ = reaper.join();
-        assert!(!pid_is_running(pid));
+        assert!(!process_is_running(pid));
     }
 
     #[cfg(unix)]

@@ -1,7 +1,8 @@
 //! Canonical durable events, independent of the observation store.
 
 use clap::Args;
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{Map, Value};
 
 use super::CmdResult;
 
@@ -12,6 +13,14 @@ pub(crate) struct RunsLogsArgs {
     /// Resume events after this opaque cursor.
     #[arg(long, value_name = "CURSOR")]
     pub cursor: Option<String>,
+}
+
+/// Read the existing review observation payload without adding generic run metadata keys.
+#[derive(Deserialize)]
+struct ReviewLogSnapshot {
+    progress: Option<Map<String, Value>>,
+    stages: Option<Vec<Value>>,
+    error: Option<String>,
 }
 
 pub(crate) fn logs(args: RunsLogsArgs) -> CmdResult<Value> {
@@ -40,6 +49,31 @@ pub(crate) fn logs(args: RunsLogsArgs) -> CmdResult<Value> {
                 None,
             )
         })?;
+    // Local review persists progress and the terminal diagnostic as an
+    // observation, not as an agent-task event stream.
+    if let Some(run) = store.get_run(&args.run_id)? {
+        if run.metadata_json["schema"] == "homeboy/review-observation/v1" {
+            if cursor.is_some() {
+                return Err(homeboy::core::Error::validation_invalid_argument(
+                    "cursor",
+                    "local review logs are a snapshot and do not support cursors",
+                    args.cursor,
+                    None,
+                ));
+            }
+            let snapshot = ReviewLogSnapshot::deserialize(&run.metadata_json)?;
+            return Ok((
+                serde_json::json!({
+                    "run_id": run.id,
+                    "status": run.status,
+                    "progress": snapshot.progress,
+                    "stages": snapshot.stages,
+                    "error": snapshot.error,
+                }),
+                0,
+            ));
+        }
+    }
     let events =
         homeboy::agents::agent_task_service::logs_from_cursor(&args.run_id, cursor.as_ref())?;
     Ok((serde_json::to_value(events).unwrap_or(Value::Null), 0))

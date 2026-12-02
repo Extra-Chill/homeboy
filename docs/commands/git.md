@@ -311,7 +311,7 @@ Machine-readable output includes the raw state, interpreted state, blockers, and
 
 ```sh
 homeboy git pr refresh homeboy 5806
-homeboy git pr refresh homeboy https://github.com/Extra-Chill/homeboy/pull/5806 --strategy rebase
+homeboy git pr refresh "homeboy" https://github.com/Extra-Chill/homeboy/pull/5806 --strategy rebase
 homeboy git pr refresh homeboy 5806 --check "git diff --check" --push
 ```
 

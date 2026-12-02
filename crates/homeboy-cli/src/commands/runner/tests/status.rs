@@ -88,6 +88,8 @@ fn admission_fixture() -> homeboy::runner::runners::RunnerAdmissionSummary {
         readiness_state: None,
         active_job_count: Some(0),
         live_daemon_job_count: Some(0),
+        held_slot_count: Some(0),
+        queued_job_count: Some(0),
         stale_job_count: 0,
         daemon_build_identity: None,
         safe_to_rotate: false,

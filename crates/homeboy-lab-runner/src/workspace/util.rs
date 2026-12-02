@@ -69,7 +69,7 @@ pub(super) fn deterministic_remote_path(
     snapshot: &str,
     run_isolation_token: Option<&str>,
 ) -> String {
-    let mut hasher = homeboy_engine_primitives::content_hash::sha256_hasher();
+    let mut hasher = homeboy_engine_primitives::content_hash::Sha256::default();
     hasher.update(local_path.display().to_string().as_bytes());
     hasher.update(snapshot.as_bytes());
     // Fold a per-run isolation token (when present) into the digest so two
@@ -288,10 +288,36 @@ pub(super) fn shell_output_failure(output: std::process::Output, action: &str) -
         (true, false) => format!("stderr: {stderr}"),
         (false, false) => format!("stdout: {stdout}; stderr: {stderr}"),
     };
-    Err(Error::internal_unexpected(format!(
-        "{action} failed during command execution (exit status {}): {evidence}",
-        output.status.code().unwrap_or(-1),
-    )))
+    let (exit_code, signal) = exit_status_evidence(&output.status);
+    let mut error = Error::internal_unexpected(format!(
+        "{action} failed during command execution ({}): {evidence}",
+        describe_exit_status(exit_code, signal),
+    ));
+    error.details = serde_json::json!({
+        "action": action,
+        "exit_code": exit_code,
+        "signal": signal,
+        "stdout": stdout,
+        "stderr": stderr,
+    });
+    Err(error)
+}
+
+/// The exit code (`-1` when the child had none) and terminating signal of a
+/// finished child process.
+fn exit_status_evidence(status: &std::process::ExitStatus) -> (i32, Option<i32>) {
+    #[cfg(unix)]
+    let signal = std::os::unix::process::ExitStatusExt::signal(status);
+    #[cfg(not(unix))]
+    let signal = None;
+    (status.code().unwrap_or(-1), signal)
+}
+
+fn describe_exit_status(exit_code: i32, signal: Option<i32>) -> String {
+    match signal {
+        Some(signal) => format!("exit status {exit_code}, terminated by signal {signal}"),
+        None => format!("exit status {exit_code}"),
+    }
 }
 
 /// Execute a workspace transport command within the runner-exec preparation
@@ -397,6 +423,7 @@ fn classify_transport_failure(
         return None;
     }
 
+    let (exit_code, signal) = exit_status_evidence(status);
     let close_reason = stderr
         .lines()
         .find(|line| !line.trim().is_empty())
@@ -404,20 +431,23 @@ fn classify_transport_failure(
         .or_else(|| matched_transient.map(str::to_string))
         .unwrap_or_else(|| {
             if signal_death {
-                "SSH transport closed the command without an exit code".to_string()
+                "the command was terminated by a signal without stderr".to_string()
             } else {
                 "SSH connection error (exit 255) without stderr".to_string()
             }
         });
 
-    let exit_code = status.code().unwrap_or(-1);
     Some(
         Error::new(
             ErrorCode::RunnerLabTransportFailure,
-            format!("{action} failed (exit status {exit_code}): {close_reason}"),
+            format!(
+                "{action} failed ({}): {close_reason}",
+                describe_exit_status(exit_code, signal)
+            ),
             serde_json::json!({
                 "action": action,
                 "exit_code": exit_code,
+                "signal": signal,
                 "signal_death": signal_death,
                 "transport_close_reason": close_reason,
                 "stdout": stdout,
@@ -496,7 +526,7 @@ mod tests {
             .expect("numeric descendant pid");
         std::thread::sleep(Duration::from_millis(20));
         assert!(
-            !homeboy_core::process::pid_is_running(pid),
+            !homeboy_engine_primitives::command::process_is_running(pid),
             "timed workspace transport leaked descendant {pid}"
         );
     }

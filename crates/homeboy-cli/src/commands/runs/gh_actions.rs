@@ -22,7 +22,7 @@ use homeboy_engine_primitives::content_hash;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Cursor, Read};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use clap::Args;
 use serde::{Deserialize, Serialize};
@@ -416,8 +416,16 @@ fn list_workflow_runs(
 ) -> homeboy::core::Result<(Vec<GhWorkflowRun>, bool)> {
     let repo = gh.repo_path()?;
     let cache_key = list_runs_cache_key(repo, workflow);
-    let etag_path = list_runs_cache_path(config_root, &cache_key, "etag")?;
-    let body_path = list_runs_cache_path(config_root, &cache_key, "json")?;
+    let etag_path = crate::commands::runs::gh_actions_cache::list_runs_cache_path_in_roots(
+        config_root,
+        &cache_key,
+        "etag",
+    )?;
+    let body_path = crate::commands::runs::gh_actions_cache::list_runs_cache_path_in_roots(
+        config_root,
+        &cache_key,
+        "json",
+    )?;
 
     // Build the API path. We list with --paginate and let `gh` walk pages
     // (it caps via per_page=100). `created` filter narrows to recent runs.
@@ -717,18 +725,6 @@ mod helpers {
     pub(crate) fn list_runs_cache_key(repo: &str, workflow: &str) -> String {
         let composite = format!("{repo}::{workflow}");
         content_hash::sha256_hex(composite.as_bytes())
-    }
-
-    pub(crate) fn list_runs_cache_path(
-        config_root: &Path,
-        key: &str,
-        ext: &str,
-    ) -> homeboy::core::Result<PathBuf> {
-        crate::commands::runs::gh_actions_cache::list_runs_cache_path_in_roots(
-            config_root,
-            key,
-            ext,
-        )
     }
 
     // ── Glob compilation ────────────────────────────────────────────────────

@@ -130,7 +130,10 @@ impl RunnerExecWork {
             source_snapshot,
             path_materialization_plan,
         } = self;
-        if crate::lab_capacity::is_gate(&job_store.get(job.job_id())?) {
+        // A readiness job holds no gate slot, so it is not pinned to one.
+        if crate::lab_capacity::is_gate(&job_store.get(job.job_id())?)
+            && !job_store.is_readiness_job(job.job_id())?
+        {
             let reserve = crate::lab_capacity::gate_reserve(&crate::lab_capacity::allowed_cpus());
             if !reserve.is_empty() {
                 let slot = job_store
@@ -348,7 +351,8 @@ impl RunnerExecWork {
             &plan,
             &execution_context,
             Box::new(move || {
-                driver_cancellation.load(Ordering::SeqCst) || cancel_job.is_cancelled()
+                driver_cancellation.load(Ordering::SeqCst)
+                    || super::replacement_stop::cancellation_actionable(&cancel_job)
             }),
             Some(progress_sink),
             true,

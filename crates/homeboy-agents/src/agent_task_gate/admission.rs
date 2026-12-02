@@ -55,7 +55,9 @@ pub fn lab_parent_job_id() -> Option<String> {
 pub(super) fn acquire(
     cwd: &std::path::Path,
     index: usize,
+    weight: homeboy_core::lab_capacity::gate_weight::GateWeight,
     cancelled: impl Fn() -> bool,
+    on_wait: impl FnMut(&str, Duration) -> Result<()>,
 ) -> Result<Admission> {
     // Unit tests run gates in parallel processes; a host-wide queue would
     // couple them. The registry itself is covered by its own tests.
@@ -81,9 +83,10 @@ pub(super) fn acquire(
         // A Cook supervised by a daemon step or runner child already holds a
         // daemon slot; its gates queue here but the daemon does not charge them.
         daemon_job: lab_parent_job_id(),
+        weight,
     };
     let permit = registry.enqueue(claim)?;
-    Ok(match permit.wait(cancelled)? {
+    Ok(match permit.wait(cancelled, on_wait)? {
         Some(wait) => Admission::Admitted(Some(permit), wait),
         None => Admission::Cancelled,
     })

@@ -1,6 +1,6 @@
 //! Store run custody once and observe owners in one place.
 //!
-//! A run's process custody is typed [`StoredRunOwner`]s on its record, at most
+//! A run's process and daemon-job custody is typed [`StoredRunOwner`]s on its record, at most
 //! one per role; handing a role on replaces its owner instead of adding a key.
 //! Missing evidence is not proof of death; callers decide whether uncertainty
 //! fences a phase or permits a deadline fallback.
@@ -11,11 +11,18 @@ use uuid::Uuid;
 
 use super::{AgentTaskRunRecord, ExecutionStepProcess, ExecutionSupervisor};
 
-/// Durable identity of a local process, observed through `RunOwner`.
+/// Public diagnostic property, never a source of run custody.
+pub(crate) const OWNER_PID_DETAIL: &str = "owner_pid";
+
+/// Durable identity of a local process.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProcessOwner {
     pub pid: u32,
     pub start_identity: Option<ProcessStartIdentity>,
+    /// The host boot the owner was recorded under. An owner from an earlier
+    /// boot is dead whatever process now holds its PID (#20091).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
 }
 
 impl ProcessOwner {
@@ -32,14 +39,23 @@ impl ProcessOwner {
         Self {
             pid,
             start_identity,
+            boot_id: homeboy_core::process::boot_id(),
         }
     }
 
-    pub(crate) fn observed_owner(&self) -> RunOwner<'static> {
-        RunOwner::Process {
-            pid: self.pid,
-            start_identity: ProcessEvidence::StartIdentity(self.start_identity.clone()),
+    pub(crate) fn liveness(&self) -> OwnerLiveness {
+        self.observation().into()
+    }
+
+    pub(crate) fn observation(&self) -> ProcessIdentityState {
+        if homeboy_core::process::recorded_on_previous_boot(self.boot_id.as_deref()) {
+            return ProcessIdentityState::Dead;
         }
+        homeboy_core::process::process_identity_state_with_start_identity(
+            self.pid,
+            None,
+            self.start_identity.as_ref(),
+        )
     }
 }
 
@@ -60,18 +76,81 @@ pub enum RunOwnerRole {
     ReplacementGate,
     /// The adoption controller, distinct from its cancellable gate process group.
     CandidateAdoption,
+    /// A recovery step on a terminal attempt, fenced by its execution intent.
+    RecoveryStep,
+    /// The interrupted step associated with the current runtime deferral.
+    RuntimeAdmission,
+    /// The daemon consumer of pending continuation work, not its process claim.
+    ContinuationScheduler,
+    /// A reservation before a Lab runner accepts the handoff.
+    LabAdmission,
 }
 
-/// Stored process custody of a run in one role (#19767). A handoff replaces
+/// Stored custody of a run in one role (#19767). A handoff replaces
 /// the role's owner; no metadata key records who holds the run.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StoredRunOwner {
     pub role: RunOwnerRole,
     #[serde(flatten)]
-    pub process: ProcessOwner,
+    identity: StoredOwnerIdentity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum StoredOwnerIdentity {
+    Process(ProcessOwner),
+    Job(DaemonJobOwner),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DaemonJobOwner {
+    pub job_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_expires_at_ms: Option<u64>,
+    /// The execution intent (recovery) or runner installation (Lab).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+}
+
+impl DaemonJobOwner {
+    pub(crate) fn new(job_id: impl Into<String>) -> Self {
+        Self {
+            job_id: job_id.into(),
+            lease_id: None,
+            lease_expires_at_ms: None,
+            scope: None,
+        }
+    }
 }
 
 impl StoredRunOwner {
+    pub(crate) fn job(role: RunOwnerRole, job: DaemonJobOwner) -> Self {
+        Self {
+            role,
+            identity: StoredOwnerIdentity::Job(job),
+        }
+    }
+
+    pub fn job_owner(&self) -> Option<&DaemonJobOwner> {
+        match &self.identity {
+            StoredOwnerIdentity::Job(job) => Some(job),
+            _ => None,
+        }
+    }
+
+    pub fn process_owner(&self) -> Option<&ProcessOwner> {
+        match &self.identity {
+            StoredOwnerIdentity::Process(process) => Some(process),
+            _ => None,
+        }
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.process_owner().map(|process| process.pid)
+    }
+
     /// Custody held by this process in `role`.
     pub(crate) fn current_process(role: RunOwnerRole) -> Self {
         Self::process(role, std::process::id())
@@ -80,7 +159,10 @@ impl StoredRunOwner {
     /// Custody held by `pid` in `role`, with its current start identity.
     pub(crate) fn process(role: RunOwnerRole, pid: u32) -> Self {
         let process = ProcessOwner::of(pid);
-        Self { role, process }
+        Self {
+            role,
+            identity: StoredOwnerIdentity::Process(process),
+        }
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -91,33 +173,31 @@ impl StoredRunOwner {
     ) -> Self {
         Self {
             role,
-            process: ProcessOwner {
+            identity: StoredOwnerIdentity::Process(ProcessOwner {
                 pid,
                 start_identity,
-            },
+                boot_id: None,
+            }),
+        }
+    }
+
+    /// This process in `role`, as if recorded under an earlier host boot: its
+    /// PID and start identity match a live process, its boot does not.
+    #[cfg(test)]
+    pub(crate) fn current_process_on_previous_boot_for_test(role: RunOwnerRole) -> Self {
+        Self {
+            role,
+            identity: StoredOwnerIdentity::Process(ProcessOwner {
+                boot_id: Some("previous-boot".to_string()),
+                ..ProcessOwner::current()
+            }),
         }
     }
 
     pub(crate) fn liveness(&self) -> OwnerLiveness {
-        run_owner_liveness(&self.process.observed_owner())
+        self.process_owner()
+            .map_or(OwnerLiveness::Unverifiable, ProcessOwner::liveness)
     }
-}
-
-pub(crate) enum RunOwner<'a> {
-    Process {
-        pid: u32,
-        start_identity: ProcessEvidence,
-    },
-    /// Uses the same lease-scoped observation for every run in a reconcile pass.
-    DaemonJob {
-        job_id: Uuid,
-        jobs: &'a SupervisorJobs,
-    },
-}
-
-pub(crate) enum ProcessEvidence {
-    PidOnly,
-    StartIdentity(Option<ProcessStartIdentity>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,58 +207,42 @@ pub(crate) enum OwnerLiveness {
     Unverifiable,
 }
 
-impl<'a> RunOwner<'a> {
-    pub(crate) fn process(pid: u32) -> Self {
-        Self::Process {
-            pid,
-            start_identity: ProcessEvidence::PidOnly,
+impl From<ProcessIdentityState> for OwnerLiveness {
+    fn from(state: ProcessIdentityState) -> Self {
+        match state {
+            ProcessIdentityState::Live => Self::Live,
+            ProcessIdentityState::Dead | ProcessIdentityState::IdentityMismatch => Self::Dead,
+            ProcessIdentityState::Unverifiable => Self::Unverifiable,
         }
-    }
-
-    fn has_start_identity(&self) -> bool {
-        matches!(
-            self,
-            Self::Process {
-                start_identity: ProcessEvidence::StartIdentity(Some(_)),
-                ..
-            }
-        )
-    }
-
-    fn execution_step(step: &ExecutionStepProcess) -> Self {
-        Self::Process {
-            pid: step.pid,
-            start_identity: ProcessEvidence::StartIdentity(step.process_start_identity.clone()),
-        }
-    }
-
-    pub(crate) fn execution_supervisor(
-        record: &AgentTaskRunRecord,
-        jobs: &'a SupervisorJobs,
-    ) -> Option<Self> {
-        Some(Self::DaemonJob {
-            job_id: Uuid::parse_str(supervisor_step_job_id(record)?).ok()?,
-            jobs,
-        })
     }
 }
 
-/// The sole kernel/job-store observation for run custody. PID reuse means the
-/// recorded owner is dead, even when a different process now occupies its PID.
-pub(crate) fn run_owner_liveness(owner: &RunOwner) -> OwnerLiveness {
-    match owner {
-        RunOwner::Process { .. } => match process_observation(owner) {
-            ProcessIdentityState::Live => OwnerLiveness::Live,
-            ProcessIdentityState::Dead | ProcessIdentityState::IdentityMismatch => {
-                OwnerLiveness::Dead
-            }
-            ProcessIdentityState::Unverifiable => OwnerLiveness::Unverifiable,
-        },
-        RunOwner::DaemonJob { job_id, jobs } => match &jobs.live {
-            Some(live) if live.contains(job_id) => OwnerLiveness::Live,
-            Some(_) => OwnerLiveness::Dead,
-            None => OwnerLiveness::Unverifiable,
-        },
+impl From<homeboy_core::api_jobs::JobStatus> for OwnerLiveness {
+    fn from(status: homeboy_core::api_jobs::JobStatus) -> Self {
+        if status.is_terminal() {
+            Self::Dead
+        } else {
+            Self::Live
+        }
+    }
+}
+
+impl DaemonJobOwner {
+    pub(crate) fn ledger_liveness(&self, path: std::path::PathBuf) -> OwnerLiveness {
+        let status = self.job_id.parse().ok().and_then(|id| {
+            let job = homeboy_core::api_jobs::JobStore::job_at_path(&path, id).ok()??;
+            self.lease_id
+                .as_ref()
+                .is_none_or(|lease| job.daemon_lease_id.as_ref() == Some(lease))
+                .then_some(job.status)
+        });
+        status.map_or(OwnerLiveness::Unverifiable, OwnerLiveness::from)
+    }
+
+    pub(crate) fn controller_liveness(&self) -> homeboy_core::Result<OwnerLiveness> {
+        let client =
+            homeboy_core::daemon::LocalControllerJobClient::connect_existing_job(&self.job_id)?;
+        Ok(client.status(&self.job_id)?.status.into())
     }
 }
 
@@ -195,6 +259,12 @@ impl SupervisorJobs {
         Self {
             live: Some(live.into_iter().collect()),
         }
+    }
+
+    pub(crate) fn has_live_supervisor(&self, record: &AgentTaskRunRecord) -> bool {
+        matches!(record.execution_supervisor(), Some(ExecutionSupervisor::Supervising { job_id, job_type, .. })
+            if job_type == homeboy_core::daemon::step_job::STEP_JOB_TYPE
+                && Uuid::parse_str(job_id).ok().is_some_and(|id| self.live.as_ref().is_some_and(|live| live.contains(&id))))
     }
 
     pub(crate) fn read() -> Self {
@@ -234,45 +304,13 @@ impl SupervisorJobs {
     }
 }
 
-/// Detailed process evidence retained for diagnostic annotations and safe signalling.
-/// All custody decisions use `run_owner_liveness`.
-pub(crate) fn process_observation(owner: &RunOwner) -> ProcessIdentityState {
-    let RunOwner::Process {
-        pid,
-        start_identity,
-    } = owner
-    else {
-        return ProcessIdentityState::Unverifiable;
-    };
-    let identity = match start_identity {
-        ProcessEvidence::PidOnly => {
-            return if homeboy_core::process::pid_is_running(*pid) {
-                ProcessIdentityState::Live
-            } else {
-                ProcessIdentityState::Dead
-            };
+impl From<&ExecutionStepProcess> for ProcessOwner {
+    fn from(step: &ExecutionStepProcess) -> Self {
+        Self {
+            pid: step.pid,
+            start_identity: step.process_start_identity.clone(),
+            boot_id: None,
         }
-        ProcessEvidence::StartIdentity(identity) => identity.as_ref(),
-    };
-    homeboy_core::process::process_identity_state_with_start_identity(*pid, None, identity)
-}
-
-/// Detached custody falls back to its lease only without usable identity.
-pub(crate) fn detached_process_liveness(owner: Option<RunOwner>) -> Option<bool> {
-    let owner = owner.filter(RunOwner::has_start_identity)?;
-    match run_owner_liveness(&owner) {
-        OwnerLiveness::Live => Some(true),
-        OwnerLiveness::Dead => Some(false),
-        OwnerLiveness::Unverifiable => None,
-    }
-}
-
-fn supervisor_step_job_id(record: &AgentTaskRunRecord) -> Option<&str> {
-    match record.execution_supervisor()? {
-        ExecutionSupervisor::Supervising {
-            job_id, job_type, ..
-        } if job_type == homeboy_core::daemon::step_job::STEP_JOB_TYPE => Some(job_id),
-        _ => None,
     }
 }
 
@@ -290,21 +328,8 @@ pub(crate) fn has_live_execution_step_owner(record: &AgentTaskRunRecord) -> bool
     record.current_execution_step_process().is_some_and(|step| {
         step.job_id.is_some()
             && (step.process_start_identity.is_none()
-                || run_owner_liveness(&RunOwner::execution_step(step)) != OwnerLiveness::Dead)
+                || ProcessOwner::from(step).liveness() != OwnerLiveness::Dead)
     })
-}
-
-pub(crate) fn local_owner_liveness(record: &AgentTaskRunRecord) -> super::LocalOwnerLiveness {
-    use super::LocalOwnerLiveness;
-    match record
-        .run_owner(RunOwnerRole::Runner)
-        .map(StoredRunOwner::liveness)
-    {
-        None => LocalOwnerLiveness::Absent,
-        Some(OwnerLiveness::Live) => LocalOwnerLiveness::Live,
-        Some(OwnerLiveness::Dead) => LocalOwnerLiveness::Dead,
-        Some(OwnerLiveness::Unverifiable) => LocalOwnerLiveness::Unverifiable,
-    }
 }
 
 /// The live stored owner's PID while it holds the run in `role`.
@@ -312,7 +337,7 @@ pub(crate) fn live_run_owner_pid(record: &AgentTaskRunRecord, role: RunOwnerRole
     record
         .run_owner(role)
         .filter(|owner| owner.liveness() == OwnerLiveness::Live)
-        .map(|owner| owner.process.pid)
+        .and_then(StoredRunOwner::pid)
 }
 
 /// The stored runner takes precedence; cancellation requires exact start evidence.
@@ -320,19 +345,32 @@ pub(crate) fn local_cancellable_owner(
     record: &AgentTaskRunRecord,
 ) -> Option<(u32, ProcessStartIdentity)> {
     let owner = match record.run_owner(RunOwnerRole::Runner) {
-        Some(owner) => owner.process.observed_owner(),
-        None => RunOwner::execution_step(record.current_execution_step_process()?),
+        Some(owner) => owner.process_owner()?.clone(),
+        None => ProcessOwner::from(record.current_execution_step_process()?),
     };
-    let RunOwner::Process {
-        pid,
-        start_identity: ProcessEvidence::StartIdentity(Some(ref identity)),
-        ..
-    } = owner
-    else {
-        return None;
-    };
-    if pid == std::process::id() || run_owner_liveness(&owner) != OwnerLiveness::Live {
+    if owner.pid == std::process::id() || owner.observation() != ProcessIdentityState::Live {
         return None;
     }
-    Some((pid, identity.clone()))
+    Some((owner.pid, owner.start_identity?))
+}
+
+#[cfg(test)]
+mod boot_tests {
+    use super::*;
+
+    /// #20091: an owner recorded under an earlier host boot is dead, even when
+    /// its PID and start identity now match a live process.
+    #[test]
+    fn an_owner_from_a_previous_boot_is_dead_whatever_holds_its_pid() {
+        let current = ProcessOwner::current();
+        if current.boot_id.is_none() {
+            return; // No boot evidence on this platform.
+        }
+        assert_eq!(current.liveness(), OwnerLiveness::Live);
+        let previous_boot = ProcessOwner {
+            boot_id: Some("previous-boot".to_string()),
+            ..current
+        };
+        assert_eq!(previous_boot.observation(), ProcessIdentityState::Dead);
+    }
 }

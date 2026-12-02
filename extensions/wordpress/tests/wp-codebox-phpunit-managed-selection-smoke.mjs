@@ -201,6 +201,7 @@ try {
   assert.equal(discovery.status, 0, discovery.stderr || discovery.stdout);
   assert.match(discovery.stdout, /wp-codebox\/phpunit-discovery\/v1/);
   const discoveryRecipeOptions = JSON.parse(await readFile(discoveryOptions, 'utf8'));
+  assert.equal('hostProcess' in discoveryRecipeOptions, false, 'discovery-only runs stay sandboxed and omit hostProcess');
   assert.deepEqual(discoveryRecipeOptions.preloadFiles || [], [], 'discovery must not preload a harness file that is not mounted');
   // `sample-plugin` declares managed bootstrap with no phpunit.xml(.dist), so
   // discovery reaches the same synthesized default suite a real run does: its

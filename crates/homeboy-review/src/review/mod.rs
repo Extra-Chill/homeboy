@@ -13,6 +13,7 @@ use homeboy_finding::HomeboyFinding;
 
 pub mod ai;
 mod artifact_findings;
+pub mod batch;
 pub mod render;
 pub mod top_n;
 
@@ -469,7 +470,7 @@ mod tests {
         let steps = vec![
             PlanStep::ready("review.lint", "review.lint").build(),
             PlanStep::disabled_with_reason("review.audit", "review.audit", "disabled").build(),
-            PlanStep::builder(
+            homeboy_core::plan::PlanStepBuilder::new(
                 "review.ci",
                 "review.ci",
                 homeboy_core::plan::PlanStepStatus::Skipped,

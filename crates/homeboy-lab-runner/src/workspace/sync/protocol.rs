@@ -11,12 +11,36 @@ pub(super) struct PlanRequest {
     pub(super) roots: Vec<RootSummary>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct RootSummary {
     pub(super) remote_path: String,
     pub(super) object_cache: String,
     pub(super) manifest: super::super::snapshot::WorkspaceContentManifest,
     pub(super) content_hash: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) exact_snapshot: bool,
+}
+
+impl RootSummary {
+    fn scan(
+        &self,
+        path: &Path,
+        excludes: &[String],
+        control: &WorkspaceControl,
+    ) -> Result<(super::super::snapshot::WorkspaceContentManifest, String)> {
+        if self.exact_snapshot {
+            let (_, manifest, digest) =
+                super::super::snapshot::exact_snapshot_content(path, control)?;
+            Ok((manifest, digest))
+        } else {
+            super::super::snapshot::workspace_content_manifest_and_hash_unspanned(
+                path,
+                excludes,
+                WORKSPACE_CONTENT_DEFAULT_PERMISSION_POLICY,
+                control,
+            )
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -93,6 +117,18 @@ pub(super) fn io(error: impl std::fmt::Display) -> Error {
         error.to_string(),
         Some("workspace materialization protocol".into()),
     )
+}
+
+/// A finished protocol child that exited unsuccessfully, reported through the
+/// canonical command-failure evidence (action, exit status or signal, bounded
+/// stdout and stderr) under the materialization protocol context.
+pub(super) fn child_output(output: std::process::Output, action: &str) -> Result<()> {
+    super::super::util::shell_output_failure(output, action).map_err(|mut error| {
+        if error.details.get("context").is_none() {
+            error.details["context"] = serde_json::json!("workspace materialization protocol");
+        }
+        error
+    })
 }
 
 pub(super) fn json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
@@ -273,13 +309,7 @@ pub(super) fn materialization_commit_controlled(
         }
         let source = input.join(index.to_string()).join("source");
         super::blobs::assemble(&root.summary, &source, control)?;
-        let (actual, digest) =
-            super::super::snapshot::workspace_content_manifest_and_hash_unspanned(
-                &source,
-                &[],
-                WORKSPACE_CONTENT_DEFAULT_PERMISSION_POLICY,
-                control,
-            )?;
+        let (actual, digest) = root.summary.scan(&source, &[], control)?;
         if digest != root.summary.content_hash {
             return Err(io("runner materialization content digest mismatch"));
         }
@@ -317,9 +347,7 @@ pub(super) fn materialization_commit_controlled(
                 fs::File::open(&bundle).materialization("open", &bundle, "runner")?,
                 "install materialization Git metadata",
             )?;
-            if !output.status.success() {
-                return Err(io(String::from_utf8_lossy(&output.stderr)));
-            }
+            child_output(output, "install materialization Git metadata")?;
         }
         if root.prepared_git {
             let command = super::super::snapshot::synthetic_git_checkout_command(
@@ -369,9 +397,18 @@ pub(super) fn materialization_commit_controlled(
             // share these siblings: require a lease only for job-owned roots.
             if root.source_evidence.is_none() {
                 let previous: RunnerWorkspaceMetadata = json(
-                    &fs::read(workspace_metadata_path(&root.summary.remote_path)).materialization(
+                    &fs::read(
+                        homeboy_lab_contract::lab::handoff::runner_workspace_metadata_path(
+                            &root.summary.remote_path,
+                        ),
+                    )
+                    .materialization(
                         "read",
-                        Path::new(&workspace_metadata_path(&root.summary.remote_path)),
+                        Path::new(
+                            &homeboy_lab_contract::lab::handoff::runner_workspace_metadata_path(
+                                &root.summary.remote_path,
+                            ),
+                        ),
                         "runner",
                     )?,
                 )?;
@@ -386,12 +423,8 @@ pub(super) fn materialization_commit_controlled(
                 }
             }
             let (_, digest) =
-                super::super::snapshot::workspace_content_manifest_and_hash_unspanned(
-                    destination,
-                    &root.metadata.snapshot_excludes,
-                    WORKSPACE_CONTENT_DEFAULT_PERMISSION_POLICY,
-                    control,
-                )?;
+                root.summary
+                    .scan(destination, &root.metadata.snapshot_excludes, control)?;
             if digest != root.summary.content_hash {
                 if root.source_evidence.is_none() {
                     return Err(io("existing materialization has different content"));
@@ -412,7 +445,7 @@ pub(super) fn materialization_commit_controlled(
             "stage.lab.source_materialization.record_writes",
             || -> Result<()> {
                 let metadata_path =
-                    PathBuf::from(workspace_metadata_path(&root.summary.remote_path));
+                    PathBuf::from(homeboy_lab_contract::lab::handoff::runner_workspace_metadata_path(&root.summary.remote_path));
                 fs::create_dir_all(
                     metadata_path
                         .parent()

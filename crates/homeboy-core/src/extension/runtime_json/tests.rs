@@ -279,7 +279,7 @@ fn bench_inventory_accepts_payloadless_records() {
 }
 
 #[test]
-fn bench_artifact_ref_and_ping_shapes() {
+fn bench_artifact_ref_shapes() {
     assert_eq!(
         bench::artifact_ref("bench.log", "text", "Bénch").to_compact_ascii(),
         r#"{"path":"bench.log","kind":"text","label":"B\u00e9nch"}"#
@@ -288,19 +288,4 @@ fn bench_artifact_ref_and_ping_shapes() {
         bench::artifact_ref("bench.log", "", "").to_compact_ascii(),
         r#"{"path":"bench.log"}"#
     );
-
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("nested").join("pings.jsonl");
-    let started = bench::now_ms() as i64;
-    bench::responsiveness_ping(&path_str(&file), started, "warm").unwrap();
-    bench::responsiveness_ping(&path_str(&file), started + 60_000, "").unwrap();
-    let text = std::fs::read_to_string(&file).unwrap();
-    let lines = text.lines().collect::<Vec<_>>();
-    assert_eq!(lines.len(), 2);
-    let first: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
-    assert_eq!(first["label"], "warm");
-    assert!(first["at"].as_str().unwrap().ends_with('Z'));
-    let second: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
-    assert_eq!(second["t_ms"], 0, "t_ms clamps at zero");
-    assert!(second.get("label").is_none());
 }

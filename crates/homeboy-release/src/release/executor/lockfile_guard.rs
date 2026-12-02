@@ -21,7 +21,8 @@
 //! are intentionally contained in this module rather than leaking into deep
 //! core; the release pipeline simply invokes the guard during preflight.
 
-use std::path::{Component as PathComponent, Path, PathBuf};
+use homeboy_core::paths::{canonical_or_normalized_local_path, normalize_local_path};
+use std::path::{Path, PathBuf};
 
 use homeboy_core::component::Component;
 use homeboy_core::error::{Error, Result};
@@ -137,7 +138,7 @@ pub(crate) fn declared_local_workspace_dependencies(
             };
             let mut resolved = resolve_file_dependency_path(component_root, path);
             if let Some(package_dir) = field("package_dir") {
-                resolved = normalize_path(&resolved.join(package_dir));
+                resolved = normalize_local_path(&resolved.join(package_dir));
             }
             declared.push(DeclaredLocalWorkspaceDependency {
                 name: name.to_string(),
@@ -340,26 +341,7 @@ fn local_file_dependency_offenders(
 }
 
 fn resolve_file_dependency_path(manifest_dir: &Path, local_path: &str) -> PathBuf {
-    let path = Path::new(local_path);
-    if path.is_absolute() {
-        normalize_path(path)
-    } else {
-        normalize_path(&manifest_dir.join(path))
-    }
-}
-
-fn normalize_path(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            PathComponent::CurDir => {}
-            PathComponent::ParentDir => {
-                normalized.pop();
-            }
-            other => normalized.push(other.as_os_str()),
-        }
-    }
-    normalized
+    normalize_local_path(manifest_dir.join(local_path))
 }
 
 fn is_declared_local_workspace_dependency(
@@ -373,14 +355,14 @@ fn is_declared_local_workspace_dependency(
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
-    let a = std::fs::canonicalize(a).unwrap_or_else(|_| normalize_path(a));
-    let b = std::fs::canonicalize(b).unwrap_or_else(|_| normalize_path(b));
+    let a = canonical_or_normalized_local_path(a);
+    let b = canonical_or_normalized_local_path(b);
     a == b
 }
 
 fn path_is_inside(root: &Path, path: &Path) -> bool {
-    let root = std::fs::canonicalize(root).unwrap_or_else(|_| normalize_path(root));
-    let path = std::fs::canonicalize(path).unwrap_or_else(|_| normalize_path(path));
+    let root = canonical_or_normalized_local_path(root);
+    let path = canonical_or_normalized_local_path(path);
     path == root || path.starts_with(root)
 }
 
