@@ -22,7 +22,7 @@ pub use submodules::{
 };
 pub use tool_preflight::{
     is_nested_repository, missing_dependency_tools, DependencyToolVersionMismatch,
-    MissingDependencyTool,
+    MissingDependencyTool, PackageManagerVersionCheck,
 };
 #[path = "deps_provider.rs"]
 pub(crate) mod provider;
@@ -2289,12 +2289,12 @@ esac
             std::os::unix::fs::symlink("/bin/sh", bin.path().join("sh")).expect("sh on PATH");
             let previous_path = std::env::var_os("PATH");
             std::env::set_var("PATH", bin.path());
-            let missing = missing_dependency_tools(project.path(), None);
+            let missing = missing_dependency_tools(&Component::default(), project.path(), ".").0;
 
             let pnpm = bin.path().join("pnpm");
             homeboy_test_support::write_executable(&pnpm, "#!/bin/sh\n", 0o755).expect("fake pnpm");
 
-            let available = missing_dependency_tools(project.path(), None);
+            let available = missing_dependency_tools(&Component::default(), project.path(), ".").0;
             match previous_path {
                 Some(path) => std::env::set_var("PATH", path),
                 None => std::env::remove_var("PATH"),
@@ -2324,7 +2324,7 @@ esac
             std::os::unix::fs::symlink("/bin/sh", bin.path().join("sh")).expect("sh on PATH");
             homeboy_test_support::write_executable(
                 &bin.path().join("pnpm"),
-                "#!/bin/sh\necho 1.2.3\n",
+                "#!/bin/sh\nif test -f package.json; then\n  echo 'Invalid package manager specification in package.json (pnpm@^12.22.0); expected a semver version' >&2\n  exit 1\nfi\necho 1.2.3\n",
                 0o755,
             )
             .expect("fake pnpm");
@@ -2340,6 +2340,10 @@ esac
                 (
                     r#""devEngines":{"packageManager":{"name":"pnpm","version":"^99.0.0"}}"#,
                     Some(("^99.0.0", "package.json devEngines.packageManager")),
+                ),
+                (
+                    r#""devEngines":{"packageManager":{"name":"pnpm","version":"^12.22.0"}}"#,
+                    Some(("^12.22.0", "package.json devEngines.packageManager")),
                 ),
                 (r#""engines":{"node":">=20"}"#, None),
                 (
@@ -2368,7 +2372,7 @@ esac
                     )
                     .expect("package");
                     std::fs::write(project.path().join("pnpm-lock.yaml"), "").expect("lockfile");
-                    missing_dependency_tools(project.path(), None)
+                    missing_dependency_tools(&Component::default(), project.path(), ".").0
                 })
                 .collect::<Vec<_>>();
             match previous_path {
@@ -2382,7 +2386,7 @@ esac
                     .map(|finding| {
                         assert_eq!(finding.program, "pnpm", "{declarations}");
                         let mismatch = finding.version_mismatch.as_ref().expect("installed");
-                        assert_eq!(mismatch.found, "1.2.3");
+                        assert_eq!(mismatch.found.as_deref(), Some("1.2.3"));
                         (mismatch.declared.as_str(), mismatch.declared_in.as_str())
                     })
                     .collect::<Vec<_>>();

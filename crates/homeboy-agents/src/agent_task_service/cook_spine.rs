@@ -791,10 +791,9 @@ fn admit_cook_spine(
             Some(&options.identity.initial_run_id),
         )));
     }
-    // Promotion gate setup installs dependencies on this controller with the
-    // providers' declared commands (e.g. `pnpm install --frozen-lockfile` for
-    // a pnpm lockfile). A missing package manager would otherwise fail only
-    // after a provider attempt was paid for, stranding its candidate (#15364).
+    // Local gate setup installs dependencies on this controller. Check its
+    // tools before spending a provider attempt (#15364). Lab checks its own
+    // package-manager versions while hydrating the runner workspace.
     if options.gates.hydrate_dependencies && !verification_pending_continuation {
         let dependency_preflight = run_cook_startup_phase(
             lifecycle_store,

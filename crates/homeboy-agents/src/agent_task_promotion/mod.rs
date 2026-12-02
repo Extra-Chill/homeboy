@@ -31,10 +31,10 @@ pub use destination::cook_can_be_succeeded;
 pub use fingerprint::{
     candidate_fingerprint, AgentTaskCandidateFingerprint, AgentTaskPromotionCandidate,
 };
-pub(crate) use promote::gate_setup_outcome_failure;
 pub(crate) use promote::{active_gate_supervision, with_gate_supervision};
 pub(crate) use promote::{capture_declared_base, materialize_declared_base_sha};
 pub(crate) use promote::{emit_promotion_progress, emit_promotion_progress_with_output};
+pub(crate) use promote::{gate_setup_outcome_failure, promotion_gate_commands};
 pub use promote::{
     promote, promote_with_checkpoint, promotion_is_resumable, resume_promoted_patch,
     with_promotion_progress, PromotionProgress, PromotionProgressCallback,

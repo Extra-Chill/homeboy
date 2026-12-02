@@ -1923,6 +1923,7 @@ pub(crate) fn huge_review_test_failure_capture() -> (String, String) {
 mod dependency_setup;
 pub(crate) use dependency_setup::{
     hydrate_gate_dependencies, hydrate_gate_dependency_roots_for_component,
+    preflight_gate_dependency_tools,
 };
 
 mod diagnostics;
