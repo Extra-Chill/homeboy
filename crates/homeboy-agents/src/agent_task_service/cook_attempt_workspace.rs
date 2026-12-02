@@ -357,7 +357,12 @@ pub fn rebased_gate_base(
 ) -> String {
     let resolve = || -> Option<String> {
         let target = target_branch.map(str::trim).filter(|t| !t.is_empty())?;
-        let target_sha = resolve_target_branch(workspace, target)?;
+        let target_sha = newest_merged_target_tip(
+            workspace,
+            base,
+            head,
+            resolve_target_branch(workspace, target)?,
+        );
         let current = git(workspace, &["merge-base", &target_sha, head], None).ok()?;
         // The candidate carries target commits `base` lacks: diffing from
         // `base` would count them. `base` is not necessarily on the target
@@ -375,6 +380,44 @@ pub fn rebased_gate_base(
         (behind_base == 1).then_some(current)
     };
     resolve().unwrap_or_else(|| base.to_string())
+}
+
+/// The target tip a candidate is measured against: the resolved target ref,
+/// or a newer commit on that line the candidate merged itself (#16527). A
+/// rework that merged a freshly fetched target must not be diffed from this
+/// checkout's stale target ref, or the target commits between the two (its
+/// release changelog) count as candidate edits.
+///
+/// A merged line counts as the target only when it lacks `base`'s own work:
+/// every file `base` changed since their fork still differs in the candidate.
+/// A rebased head the candidate keeps as a parent already carries that work,
+/// and diffing from it would hide the candidate's own changes.
+fn newest_merged_target_tip(workspace: &Path, base: &str, head: &str, target: String) -> String {
+    let merged = homeboy_core::git::merged_parents(workspace, base, head).unwrap_or_default();
+    merged.into_iter().fold(target, |tip, merged| {
+        let is_target_line = || -> Option<bool> {
+            let newer = std::process::Command::new("git")
+                .arg("-C")
+                .arg(workspace)
+                .args(["merge-base", "--is-ancestor", &tip, &merged])
+                .status()
+                .ok()?
+                .success();
+            if !newer {
+                return Some(false);
+            }
+            let fork = git(workspace, &["merge-base", &merged, base], None).ok()?;
+            let own = git(workspace, &["diff", "--name-only", &fork, base], None).ok()?;
+            let kept = git(workspace, &["diff", "--name-only", &merged, head], None).ok()?;
+            let kept: Vec<&str> = kept.lines().collect();
+            Some(!own.is_empty() && own.lines().all(|file| kept.contains(&file)))
+        };
+        if is_target_line().unwrap_or(false) {
+            merged
+        } else {
+            tip
+        }
+    })
 }
 
 /// Resolve a target branch name, preferring the authoritative remote-tracking
