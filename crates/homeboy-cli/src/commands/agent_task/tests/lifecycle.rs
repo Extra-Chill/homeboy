@@ -2935,10 +2935,23 @@ fn recover_public_entry_returns_before_blocking_gate_and_records_daemon_result()
         owned.store().deliver_pending_step_terminals().unwrap();
         let record = test_lifecycle_store().read_record(run_id).unwrap();
         assert_eq!(record.metadata["recovery_step_terminal"]["exit_code"], 7);
-        // `recover --wait` names the step's own cause instead of a bare exit.
         assert_eq!(
-            service::recovery_step_failure(run_id).unwrap().unwrap()["message"],
+            record.metadata["recovery_step_terminal"]["error"]["message"],
             "promotion resume refused"
+        );
+        let job_id = owned.job().unwrap().id.to_string();
+        std::fs::remove_file(
+            homeboy::core::daemon::step_job::recorded_step_log_path(&job_id).unwrap(),
+        )
+        .unwrap();
+        let (diagnosis, _) = diagnose(DiagnoseArgs {
+            run_id: run_id.into(),
+            full: false,
+        })
+        .unwrap();
+        assert!(
+            diagnosis.to_string().contains("promotion resume refused"),
+            "{diagnosis:#}"
         );
         assert_eq!(
             record.metadata["recovery_step_terminal"]["job_id"],

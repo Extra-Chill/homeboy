@@ -2624,11 +2624,10 @@ fn decide_cook_attempt(
         .pointer("/cook_delivery/artifacts/promotion/status")
         .and_then(Value::as_str)
         == Some("verification_pending");
-    let valid_review_form = matches!(review_form_from_aggregate(&aggregate), Ok(Some(form)) if form.validate(crate::agent_task_review_dossier::PrTitlePolicy::from_plan(&options.identity.initial_plan)).is_ok());
     let review_form_unavailable = !verification_pending
         && persisted_promotion_for_attempt_in_store(lifecycle_store, &run_id)?
             .is_some_and(|promotion| promotion.applied_with_passing_verdict())
-        && !valid_review_form;
+        && !matches!(review_form_from_aggregate(&aggregate), Ok(Some(form)) if form.validate(crate::agent_task_review_dossier::PrTitlePolicy::from_plan(&options.identity.initial_plan)).is_ok());
     let recorded_status =
         super::CookOutcome::from_run_metadata(&record.metadata).and_then(|outcome| outcome.status);
     if let Some(status @ (CookStatus::IntentionalNoChange | CookStatus::NoCandidate)) =
@@ -2882,45 +2881,6 @@ fn decide_cook_attempt(
         return Ok(ControlFlow::Break(report));
     }
 
-    // A candidate recovered without its review form (a provider timeout) has
-    // no agent title. Decide before the gates whether publication can still
-    // resolve a conventional title, so an unpublishable candidate does not
-    // spend the gate cycle first (#19771).
-    if !options.finalization.no_finalize
-        && !verification_pending
-        && aggregate.outcomes.iter().any(|outcome| {
-            outcome.status == crate::agent_task::AgentTaskOutcomeStatus::CandidateRecoverable
-        })
-        && !valid_review_form
-        && persisted_promotion_for_attempt_in_store(lifecycle_store, &run_id)?.is_none()
-    {
-        if let Err(error) = super::cook_promotion::formless_publication_title(&options) {
-            attempts.push(AgentTaskCookAttemptReport {
-                attempt,
-                run_id: run_id.clone(),
-                run_state: format!("{:?}", record.state()),
-                promotion: None,
-                feedback: None,
-            });
-            let stop_reason = format!(
-                "the candidate was recovered without a review form and kept before its gates ran: {}",
-                error.message.replace("<ID>", &cook_id)
-            );
-            let mut report = stores.report(CookReportInput {
-                cook_id,
-                status: CookStatus::CandidateRecoverable,
-                disposition: CookDisposition::Terminal,
-                attempts,
-                finalization: None,
-                stop_reason: Some(stop_reason),
-                exit_code: 1,
-                invocation_latest_run_id: Some(&run_id),
-            });
-            report.value.terminal_phase = Some("publication_title".to_string());
-            return Ok(ControlFlow::Break(report));
-        }
-    }
-
     // Arms that end the Cook without delivery use the spine's state directly.
     let mut delivery = CookDeliveryContext {
         store,
@@ -3075,7 +3035,8 @@ fn decide_cook_attempt(
         AgentTaskCookLoopStatus::GreenCompleted => {
             let mut report =
                 super::cook_delivery::ensure_published(&mut delivery, promotion.clone())?;
-            if review_form_unavailable {
+            if review_form_unavailable && report.exit_code == 0 && !options.finalization.no_finalize
+            {
                 report.value.terminal_phase = Some("review_form".to_string());
                 report.value.stop_reason = Some(
                     "review form unavailable; published the gated candidate as a draft".to_string(),
