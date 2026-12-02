@@ -10443,9 +10443,12 @@ fn cook_observation_agrees_across_real_stores_without_mutation() {
                     }
                     if live_owner {
                         let pid = std::process::id();
-                        record.metadata["runner_pid"] = serde_json::json!(pid);
-                        record.metadata["runner_process_start_identity"] = serde_json::json!(
-                            homeboy_core::process::process_start_identity(pid).unwrap()
+                        record.set_run_owner_for_test(
+                            agent_task_lifecycle::StoredRunOwner::for_test(
+                                agent_task_lifecycle::RunOwnerRole::Runner,
+                                pid,
+                                homeboy_core::process::process_start_identity(pid).unwrap(),
+                            ),
                         );
                     }
                     if receipt {

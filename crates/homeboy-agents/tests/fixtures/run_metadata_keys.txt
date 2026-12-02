@@ -309,8 +309,6 @@ decisional runner_job_id
 decisional runner_job_last_seen_at
 decisional runner_job_status
 decisional runner_liveness
-decisional runner_pid
-decisional runner_process_start_identity
 decisional runner_queue
 decisional runner_result_synchronization
 decisional runner_started_at

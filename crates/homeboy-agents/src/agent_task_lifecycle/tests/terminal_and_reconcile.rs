@@ -1882,7 +1882,7 @@ fn stale_reconcile_keeps_an_accepted_runner_job_active_after_controller_owner_ex
         }));
 
         rewrite_record_for_test(run_id, |record| {
-            record.metadata["runner_pid"] = json!(u32::MAX);
+            record.set_runner_pid_for_test(u32::MAX);
         })
         .expect("persist dead controller owner");
 
@@ -1976,7 +1976,7 @@ fn accepted_runner_cancellation_does_not_signal_a_controller_local_pid() {
             lifecycle_store.roots().data(),
         );
         rewrite_record_for_test(run_id, |record| {
-            record.metadata["runner_pid"] = json!(local_controller.id());
+            record.set_runner_pid_for_test(local_controller.id());
         })
     })
     .expect("persist stale controller pid");
@@ -3554,7 +3554,7 @@ fn cancel_run_reclaims_stale_running_record() {
         .expect("record");
     record.set_state_for_test(RunExecutionState::Running);
     record.tasks[0].set_state_for_test(ControlPlaneState::Running);
-    record.metadata["runner_pid"] = json!(u32::MAX);
+    record.set_runner_pid_for_test(u32::MAX);
     // Reserving provider execution records the libtest process as its owner.
     // Leaving that live PID in this stale-owner fixture makes cancellation
     // terminate every subprocess owned by parallel peer tests (#11897).
@@ -3874,7 +3874,7 @@ fn pid_starttime_mismatch_reclaims_a_reused_provider_pid_without_signalling_it()
         )
         .expect("reserved");
         rewrite_record_for_test("owner-pid-reused", |record| {
-            record.metadata["runner_pid"] = json!(u32::MAX);
+            record.set_runner_pid_for_test(u32::MAX);
             record.metadata["provider_executions"][0]["owner_linux_starttime_ticks"] = json!(0);
         })
         .expect("reused PID fixture");
@@ -3900,10 +3900,7 @@ fn interrupted_owner_without_provider_execution_reports_before_provider_start() 
         submit_plan(&plan, Some(run_id)).expect("submitted");
         mark_running(run_id).expect("running");
         rewrite_record_for_test(run_id, |record| {
-            record.ensure_metadata_object().remove("runner_pid");
-            record
-                .ensure_metadata_object()
-                .remove("runner_process_start_identity");
+            record.release_run_owner(crate::agent_task_lifecycle::RunOwnerRole::Runner);
         })
         .expect("unverifiable observer");
 
@@ -3945,7 +3942,7 @@ fn dead_local_provider_owner_terminalizes_running_reservation_once() {
             .spawn()
             .expect("start provider owner");
         rewrite_record_for_test("owner-dead", |record| {
-            record.metadata["runner_pid"] = json!(u32::MAX);
+            record.set_runner_pid_for_test(u32::MAX);
             record.metadata["provider_executions"][0]["owner_pid"] = json!(owner.id());
             record.metadata["provider_executions"][0]["owner_linux_starttime_ticks"] = Value::Null;
         })
@@ -4009,10 +4006,7 @@ fn observer_interruption_is_retryable_but_operator_cancellation_stays_terminal()
             reserve_provider_execution_in_store(&store, run_id, &plan.tasks[0], 1)
                 .expect("reserved");
             rewrite_record_for_test(run_id, |record| {
-                record.ensure_metadata_object().remove("runner_pid");
-                record
-                    .ensure_metadata_object()
-                    .remove("runner_process_start_identity");
+                record.release_run_owner(crate::agent_task_lifecycle::RunOwnerRole::Runner);
                 let execution = record.metadata["provider_executions"][0]
                     .as_object_mut()
                     .expect("provider execution");
@@ -4103,7 +4097,7 @@ fn dead_owner_does_not_call_late_provider_success_a_candidate_without_artifact()
             .spawn()
             .expect("start provider owner");
         rewrite_record_for_test("owner-late-success", |record| {
-            record.metadata["runner_pid"] = json!(u32::MAX);
+            record.set_runner_pid_for_test(u32::MAX);
             record.metadata["provider_executions"][0]["owner_pid"] = json!(owner.id());
             record.metadata["provider_executions"][0]["owner_linux_starttime_ticks"] = Value::Null;
         })
@@ -4170,7 +4164,7 @@ fn ownerless_terminal_provider_results_converge_once() {
             )
             .expect("provider result recorded");
             rewrite_record_for_test(&run_id, |record| {
-                record.metadata["runner_pid"] = json!(u32::MAX);
+                record.set_runner_pid_for_test(u32::MAX);
                 let execution = record.metadata["provider_executions"][0]
                     .as_object_mut()
                     .expect("provider execution");
@@ -4236,7 +4230,7 @@ fn interrupted_foreground_owner_converges_terminal_provider_failure() {
             .spawn()
             .expect("start foreground owner");
         rewrite_record_for_test("provider-failed-owner-dead", |record| {
-            record.metadata["runner_pid"] = json!(u32::MAX);
+            record.set_runner_pid_for_test(u32::MAX);
             record.metadata["provider_executions"][0]["owner_pid"] = json!(owner.id());
             record.metadata["provider_executions"][0]["owner_linux_starttime_ticks"] = Value::Null;
         })
@@ -4316,10 +4310,7 @@ fn provider_terminalization_observes_cancellation_that_won_the_race() {
             execution.remove("owner_pid");
             execution.remove("owner_linux_starttime_ticks");
             execution.remove("owner_identity");
-            record.ensure_metadata_object().remove("runner_pid");
-            record
-                .ensure_metadata_object()
-                .remove("runner_process_start_identity");
+            record.release_run_owner(crate::agent_task_lifecycle::RunOwnerRole::Runner);
         })
         .expect("remove ambient test-harness owner");
         cancel_run("provider-terminal-cancel-race", Some("stale owner"))

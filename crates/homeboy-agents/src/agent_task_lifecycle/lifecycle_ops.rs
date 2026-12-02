@@ -1301,10 +1301,7 @@ pub(crate) fn apply_cook_handoff_event(
 /// admission step) is no longer its owner, so its pid stops being evidence
 /// about the parent's liveness (#19561).
 fn release_launcher_ownership(parent: &mut AgentTaskRunRecord) {
-    if let Some(metadata) = parent.metadata.as_object_mut() {
-        metadata.remove("runner_pid");
-        metadata.remove("runner_process_start_identity");
-    }
+    parent.release_run_owner(super::RunOwnerRole::Runner);
 }
 
 /// Return custody of a reconciler-cancelled handoff parent to the child attempt

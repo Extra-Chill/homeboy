@@ -2463,7 +2463,7 @@ fn branch_scoped_active_stale_output_never_suggests_fleet_reconciliation() {
             RunExecutionState::Queued,
         );
         agent_task_lifecycle::rewrite_record_for_test("branch-scoped-stale", |record| {
-            record.metadata["runner_pid"] = json!(i32::MAX as u32);
+            record.set_runner_pid_for_test(i32::MAX as u32);
         })
         .expect("make selected record stale");
         persist_discovery_record(
@@ -2472,7 +2472,7 @@ fn branch_scoped_active_stale_output_never_suggests_fleet_reconciliation() {
             RunExecutionState::Queued,
         );
         agent_task_lifecycle::rewrite_record_for_test("other-branch-stale", |record| {
-            record.metadata["runner_pid"] = json!(i32::MAX as u32);
+            record.set_runner_pid_for_test(i32::MAX as u32);
         })
         .expect("make other record stale");
 

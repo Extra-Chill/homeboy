@@ -951,7 +951,7 @@ mod tests {
         agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("submitted");
         agent_task_lifecycle::mark_running(run_id).expect("running");
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.metadata["runner_pid"] = serde_json::json!(999_999u32);
+            record.set_runner_pid_for_test(999_999u32);
         })
         .expect("orphaned owner");
     }
@@ -1087,9 +1087,7 @@ mod tests {
             agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("submitted");
             agent_task_lifecycle::mark_running(run_id).expect("running");
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-                let metadata = record.metadata.as_object_mut().expect("metadata");
-                metadata.remove("runner_pid");
-                metadata.remove("runner_process_start_identity");
+                record.release_run_owner(crate::agent_task_lifecycle::RunOwnerRole::Runner);
                 record.set_unmaterialized_admission_for_test(
                     agent_task_lifecycle::UnmaterializedAdmissionState::Queued,
                     "",
@@ -1149,7 +1147,7 @@ mod tests {
             // A row written before the transfer released it still names the
             // exited launcher; the live child, not that pid, decides liveness.
             agent_task_lifecycle::rewrite_record_for_test(cook_id, |record| {
-                record.metadata["runner_pid"] = serde_json::json!(999_999u32);
+                record.set_runner_pid_for_test(999_999u32);
             })
             .expect("dead launcher pid");
             let parent = store.read_record(cook_id).expect("parent");
@@ -1202,7 +1200,7 @@ mod tests {
             assert!(retained.metadata.get("reconciliation").is_none());
 
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-                record.metadata["runner_pid"] = serde_json::json!(999_999u32);
+                record.set_runner_pid_for_test(999_999u32);
             })
             .expect("controller exited");
             let report = reconcile_stale_active_runs(false).expect("dead controller sweep");
@@ -1320,11 +1318,7 @@ mod tests {
             let orphan_run_id = "reconcile-tick-ownerless-runner";
             orphaned_running_run(orphan_run_id);
             agent_task_lifecycle::rewrite_record_for_test(orphan_run_id, |record| {
-                record
-                    .metadata
-                    .as_object_mut()
-                    .expect("metadata object")
-                    .remove("runner_pid");
+                record.release_run_owner(crate::agent_task_lifecycle::RunOwnerRole::Runner);
             })
             .expect("owner identity removed");
             let stale = agent_task_lifecycle::reconcile_status(orphan_run_id)
@@ -1377,11 +1371,7 @@ mod tests {
             )
             .expect("planned Lab proxy");
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-                record
-                    .metadata
-                    .as_object_mut()
-                    .expect("metadata object")
-                    .remove("runner_pid");
+                record.release_run_owner(crate::agent_task_lifecycle::RunOwnerRole::Runner);
             })
             .expect("initiating client ended");
 
@@ -1424,11 +1414,7 @@ mod tests {
             let plan = AgentTaskPlan::new("reconcile-tick-plan", Vec::new());
             agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("submitted");
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-                record
-                    .metadata
-                    .as_object_mut()
-                    .expect("metadata object")
-                    .remove("runner_pid");
+                record.release_run_owner(crate::agent_task_lifecycle::RunOwnerRole::Runner);
                 record.metadata["runner_id"] = serde_json::json!("homeboy-lab");
             })
             .expect("runner has not been submitted yet");
@@ -1572,7 +1558,12 @@ mod tests {
                         run_id
                     )),
                 );
-                assert_eq!(record.metadata["runner_pid"], std::process::id());
+                assert_eq!(
+                    record
+                        .run_owner(agent_task_lifecycle::RunOwnerRole::Runner)
+                        .map(|owner| owner.process.pid),
+                    Some(std::process::id())
+                );
                 assert!(record.owner_process_is_running());
                 assert!(record.metadata.get("cancel_reason").is_none());
             }
@@ -1588,11 +1579,7 @@ mod tests {
             agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("submitted");
             agent_task_lifecycle::mark_running(run_id).expect("running");
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-                record
-                    .metadata
-                    .as_object_mut()
-                    .expect("metadata object")
-                    .remove("runner_pid");
+                record.release_run_owner(crate::agent_task_lifecycle::RunOwnerRole::Runner);
                 record.metadata["runner_id"] = serde_json::json!("homeboy-lab");
                 record.metadata["cook_progress"] = serde_json::json!({
                     "phase": "runner_submission",
@@ -1629,8 +1616,8 @@ mod tests {
             let plan = AgentTaskPlan::new("reconcile-tick-plan", Vec::new());
             agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("submitted");
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
+                record.release_run_owner(crate::agent_task_lifecycle::RunOwnerRole::Runner);
                 let metadata = record.metadata.as_object_mut().expect("metadata object");
-                metadata.remove("runner_pid");
                 metadata.insert("cook_id".to_string(), serde_json::json!(cook_id));
                 metadata.insert(
                     "cook_progress".to_string(),
@@ -1770,7 +1757,7 @@ mod tests {
                 .unwrap();
             agent_task_lifecycle::rewrite_record_for_test(cook_id, |record| {
                 agent_task_lifecycle::set_run_state(record, RunExecutionState::Running);
-                record.metadata["runner_pid"] = serde_json::json!(999_999u32);
+                record.set_runner_pid_for_test(999_999u32);
                 let handoff = record.detached_handoff_for_test();
                 handoff.admission = agent_task_lifecycle::DetachedAdmission::Materialized;
                 handoff.attempt_run_id = Some(attempt_id.to_string());
@@ -1872,9 +1859,7 @@ mod tests {
         agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("submitted");
         agent_task_lifecycle::mark_running(run_id).expect("running");
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            let metadata = record.metadata.as_object_mut().expect("metadata object");
-            metadata.remove("runner_pid");
-            metadata.remove("runner_process_start_identity");
+            record.release_run_owner(crate::agent_task_lifecycle::RunOwnerRole::Runner);
             record.metadata["runner_job_id"] = serde_json::json!(runner_job_id);
             record.updated_at = Some(
                 (chrono::Utc::now() - chrono::Duration::hours(2))

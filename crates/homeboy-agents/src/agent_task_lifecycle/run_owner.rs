@@ -1,8 +1,9 @@
-//! Resolve recorded custody and observe owners in one place.
+//! Store run custody once and observe owners in one place.
 //!
-//! Storage and phase-specific admission/deadline policies are unchanged. Missing
-//! evidence is not proof of death; callers decide whether uncertainty fences a
-//! phase or permits a deadline fallback.
+//! A run's process custody is typed [`StoredRunOwner`]s on its record, at most
+//! one per role; handing a role on replaces its owner instead of adding a key.
+//! Missing evidence is not proof of death; callers decide whether uncertainty
+//! fences a phase or permits a deadline fallback.
 use std::collections::BTreeSet;
 
 use homeboy_core::process::{ProcessIdentityState, ProcessStartIdentity};
@@ -19,11 +20,70 @@ pub struct ProcessOwner {
 }
 
 impl ProcessOwner {
+    /// This process, with the start identity that survives PID reuse.
+    pub(crate) fn current() -> Self {
+        let pid = std::process::id();
+        Self {
+            pid,
+            start_identity: homeboy_core::process::process_start_identity(pid)
+                .ok()
+                .flatten(),
+        }
+    }
+
     pub(crate) fn observed_owner(&self) -> RunOwner<'static> {
         RunOwner::Process {
             pid: self.pid,
             start_identity: ProcessEvidence::StartIdentity(self.start_identity.clone()),
         }
+    }
+}
+
+/// What the stored run owner is doing with the run it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunOwnerRole {
+    /// The process executing the run (local Cook worker or runner exec).
+    Runner,
+    /// The process promoting the run's candidate (gates, publication).
+    Promotion,
+}
+
+/// Stored process custody of a run in one role (#19767). A handoff replaces
+/// the role's owner; no metadata key records who holds the run.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StoredRunOwner {
+    pub role: RunOwnerRole,
+    #[serde(flatten)]
+    pub process: ProcessOwner,
+}
+
+impl StoredRunOwner {
+    /// Custody held by this process in `role`.
+    pub(crate) fn current_process(role: RunOwnerRole) -> Self {
+        Self {
+            role,
+            process: ProcessOwner::current(),
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_test(
+        role: RunOwnerRole,
+        pid: u32,
+        start_identity: Option<ProcessStartIdentity>,
+    ) -> Self {
+        Self {
+            role,
+            process: ProcessOwner {
+                pid,
+                start_identity,
+            },
+        }
+    }
+
+    pub(crate) fn liveness(&self) -> OwnerLiveness {
+        run_owner_liveness(&self.process.observed_owner())
     }
 }
 
@@ -58,16 +118,6 @@ impl<'a> RunOwner<'a> {
             pid,
             start_identity: ProcessEvidence::PidOnly,
         }
-    }
-
-    /// Field names belong to the existing object's schema, not a role string.
-    pub(crate) fn from_process_metadata(value: &Value, pid: &str, identity: &str) -> Option<Self> {
-        Some(Self::Process {
-            pid: u32::try_from(value[pid].as_u64()?).ok()?,
-            start_identity: ProcessEvidence::StartIdentity(
-                serde_json::from_value(value[identity].clone()).ok(),
-            ),
-        })
     }
 
     fn has_start_identity(&self) -> bool {
@@ -250,32 +300,32 @@ pub(crate) fn has_live_execution_step_owner(record: &AgentTaskRunRecord) -> bool
 
 pub(crate) fn local_owner_liveness(record: &AgentTaskRunRecord) -> super::LocalOwnerLiveness {
     use super::LocalOwnerLiveness;
-    let Some(owner) = RunOwner::from_process_metadata(
-        &record.metadata,
-        "runner_pid",
-        "runner_process_start_identity",
-    ) else {
-        return LocalOwnerLiveness::Absent;
-    };
-    match run_owner_liveness(&owner) {
-        OwnerLiveness::Live => LocalOwnerLiveness::Live,
-        OwnerLiveness::Dead => LocalOwnerLiveness::Dead,
-        OwnerLiveness::Unverifiable => LocalOwnerLiveness::Unverifiable,
+    match record
+        .run_owner(RunOwnerRole::Runner)
+        .map(StoredRunOwner::liveness)
+    {
+        None => LocalOwnerLiveness::Absent,
+        Some(OwnerLiveness::Live) => LocalOwnerLiveness::Live,
+        Some(OwnerLiveness::Dead) => LocalOwnerLiveness::Dead,
+        Some(OwnerLiveness::Unverifiable) => LocalOwnerLiveness::Unverifiable,
     }
 }
 
-/// A runner takes precedence; cancellation requires exact start evidence.
+/// The live stored owner's PID while it holds the run in `role`.
+pub(crate) fn live_run_owner_pid(record: &AgentTaskRunRecord, role: RunOwnerRole) -> Option<u32> {
+    record
+        .run_owner(role)
+        .filter(|owner| owner.liveness() == OwnerLiveness::Live)
+        .map(|owner| owner.process.pid)
+}
+
+/// The stored runner takes precedence; cancellation requires exact start evidence.
 pub(crate) fn local_cancellable_owner(
     record: &AgentTaskRunRecord,
 ) -> Option<(u32, ProcessStartIdentity)> {
-    let owner = if record.metadata.get("runner_pid").is_some() {
-        RunOwner::from_process_metadata(
-            &record.metadata,
-            "runner_pid",
-            "runner_process_start_identity",
-        )?
-    } else {
-        RunOwner::execution_step(record.current_execution_step_process()?)
+    let owner = match record.run_owner(RunOwnerRole::Runner) {
+        Some(owner) => owner.process.observed_owner(),
+        None => RunOwner::execution_step(record.current_execution_step_process()?),
     };
     let RunOwner::Process {
         pid,

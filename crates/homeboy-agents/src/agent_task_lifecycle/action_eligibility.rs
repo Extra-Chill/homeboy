@@ -456,10 +456,12 @@ mod tests {
     fn reconcile_cancel_and_recover_share_run_owner_liveness() {
         use super::super::cook_run_state::classify_liveness;
         use super::super::run_owner::SupervisorJobs;
-        use super::super::{ExecutionStepProcess, ExecutionSupervisor};
+        use super::super::{
+            ExecutionStepProcess, ExecutionSupervisor, RunOwnerRole, StoredRunOwner,
+        };
         use crate::agent_task_service::AgentTaskLiveness;
         use serde_json::json;
-        use AgentTaskLiveness::{Active, Stale};
+        use AgentTaskLiveness::{Active, Stale, Unreconciled};
         use ControlPlaneActionAvailability::{Available, Indeterminate, Unavailable};
 
         let now = chrono::Utc::now();
@@ -467,7 +469,7 @@ mod tests {
         let identity = homeboy_core::process::process_start_identity(pid)
             .unwrap()
             .unwrap();
-        let other_identity = match identity {
+        let other_identity = match identity.clone() {
             homeboy_core::process::ProcessStartIdentity::Linux { starttime_ticks } => {
                 homeboy_core::process::ProcessStartIdentity::Linux {
                     starttime_ticks: starttime_ticks + 1,
@@ -482,6 +484,7 @@ mod tests {
             },
         };
         let job_id = uuid::Uuid::new_v4();
+        let owner = StoredRunOwner::for_test;
         let process = |pid, identity| ExecutionStepProcess {
             intent_id: "step".into(),
             job_id: Some(job_id.to_string()),
@@ -491,6 +494,7 @@ mod tests {
         let cases = [
             (
                 "live step",
+                None,
                 Some(process(pid, Some(identity.clone()))),
                 None,
                 Active,
@@ -498,13 +502,15 @@ mod tests {
             ),
             (
                 "reused step PID",
-                Some(process(pid, Some(other_identity))),
+                None,
+                Some(process(pid, Some(other_identity.clone()))),
                 None,
                 Stale,
                 Available,
             ),
             (
                 "superseded step",
+                None,
                 Some(ExecutionStepProcess {
                     intent_id: "superseded".into(),
                     ..process(pid, Some(identity.clone()))
@@ -516,6 +522,7 @@ mod tests {
             // A matching admitted step with missing start evidence still fences recovery.
             (
                 "unverifiable step",
+                None,
                 Some(process(pid, None)),
                 None,
                 Active,
@@ -524,12 +531,14 @@ mod tests {
             (
                 "live supervisor",
                 None,
+                None,
                 Some(SupervisorJobs::observed([job_id])),
                 Active,
                 Indeterminate,
             ),
             (
                 "dead supervisor",
+                None,
                 None,
                 Some(SupervisorJobs::observed([])),
                 Stale,
@@ -538,14 +547,47 @@ mod tests {
             (
                 "unverifiable supervisor",
                 None,
+                None,
                 Some(SupervisorJobs::default()),
                 Stale,
                 Available,
             ),
-            ("legacy metadata only", None, None, Stale, Available),
+            ("legacy metadata only", None, None, None, Stale, Available),
+            // The stored runner owner, live, reused and unverifiable.
+            (
+                "live runner",
+                Some(owner(RunOwnerRole::Runner, pid, Some(identity.clone()))),
+                None,
+                None,
+                Active,
+                Unavailable,
+            ),
+            (
+                "reused runner PID",
+                Some(owner(
+                    RunOwnerRole::Runner,
+                    pid,
+                    Some(other_identity.clone()),
+                )),
+                None,
+                None,
+                Stale,
+                Available,
+            ),
+            (
+                "unverifiable runner",
+                Some(owner(RunOwnerRole::Runner, u32::MAX, None)),
+                None,
+                None,
+                Unreconciled,
+                Available,
+            ),
         ];
-        for (label, step, jobs, liveness, recover) in cases {
+        for (label, owner, step, jobs, liveness, recover) in cases {
             let mut record = record(RunExecutionState::Running);
+            if let Some(owner) = owner {
+                record.set_run_owner_for_test(owner);
+            }
             record.metadata["execution_scheduling"] = json!({"current_intent_id": "step"});
             if let Some(step) = step {
                 record.execution_custody_mut().step = Some(step);
@@ -750,7 +792,7 @@ mod tests {
 
         let mut running = record(RunExecutionState::Running);
         stale(&mut running);
-        running.metadata["runner_pid"] = serde_json::json!(std::process::id());
+        running.set_runner_pid_for_test(std::process::id());
         assert_eq!(
             decision(
                 &lifecycle_action_eligibility(&running, None),
@@ -811,7 +853,7 @@ mod tests {
     #[test]
     fn cancel_is_available_for_a_live_owner_staging_job_or_pending_runner_transport() {
         let mut recovered = record(RunExecutionState::CandidateRecoverable);
-        recovered.metadata["runner_pid"] = serde_json::json!(std::process::id());
+        recovered.set_runner_pid_for_test(std::process::id());
 
         let mut staging = record(RunExecutionState::Queued);
         staging.metadata["lab_staging_controller_job_id"] = serde_json::json!("controller-job");

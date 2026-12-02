@@ -347,9 +347,9 @@ fn write_promotion_progress_in_store(
                 "phase_started_at": phase_started_at,
                 "updated_at": now,
                 "elapsed_seconds": elapsed_seconds,
-                "owner_pid": std::process::id(),
             });
             record.metadata["promotion_progress"] = progress;
+            record.hand_run_owner_to_current_process(super::RunOwnerRole::Promotion);
             record.updated_at = Some(now);
             true
         })?

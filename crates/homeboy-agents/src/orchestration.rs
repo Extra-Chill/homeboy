@@ -7013,8 +7013,15 @@ mod tests {
             "detail": "gate elapsed=204000ms last-progress=100ms",
             "started_at": (now - chrono::Duration::seconds(204)).to_rfc3339(),
             "updated_at": now.to_rfc3339(),
-            "owner_pid": std::process::id(),
         });
+        let promotion_owner = |pid| {
+            crate::agent_task_lifecycle::StoredRunOwner::for_test(
+                crate::agent_task_lifecycle::RunOwnerRole::Promotion,
+                pid,
+                None,
+            )
+        };
+        record.set_run_owner_for_test(promotion_owner(std::process::id()));
         let projected = project_record(&record, None, None).expect("project run");
         assert_eq!(projected.state, ControlPlaneState::Running);
         assert_eq!(
@@ -7033,7 +7040,7 @@ mod tests {
         );
 
         // The owner stopped heartbeating: the latch is the verdict again.
-        record.metadata["promotion_progress"]["owner_pid"] = json!(99_999_999u32);
+        record.set_run_owner_for_test(promotion_owner(99_999_999u32));
         let projected = project_record(&record, None, None).expect("project run");
         assert_eq!(projected.state, ControlPlaneState::CandidateRecoverable);
     }
@@ -10608,7 +10615,7 @@ mod tests {
     #[test]
     fn completed_run_with_a_reused_owner_pid_stays_terminal() {
         let mut record = record(AGENT_TASK_RUN);
-        record.metadata["runner_pid"] = json!(std::process::id());
+        record.set_runner_pid_for_test(std::process::id());
 
         let resource = project_record(&record, None, None).expect("project completed run");
         assert_eq!(resource.state, ControlPlaneState::Succeeded);

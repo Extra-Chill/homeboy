@@ -1529,7 +1529,7 @@ mod tests {
             let child = CancellationChild::spawn();
             let id = "queued-step-owner";
             let record = queued_step_owner(&store, id, child.0.id());
-            assert!(record.metadata.get("runner_pid").is_none());
+            assert!(record.run_owner(super::RunOwnerRole::Runner).is_none());
             let cancelled = cancel_run_in_store(&store, id, None).unwrap();
             assert_eq!(cancelled.state(), RunExecutionState::Cancelled);
             assert_eq!(
@@ -1568,7 +1568,7 @@ mod tests {
                         "unverifiable" => owner.pid = u32::MAX,
                         // A runner without start evidence must not fall back to
                         // the otherwise valid step owner or signal the runner.
-                        "runner" => record.metadata["runner_pid"] = json!(child.0.id()),
+                        "runner" => record.set_runner_pid_for_test(child.0.id()),
                         _ => unreachable!(),
                     }
                 })
@@ -1593,13 +1593,15 @@ mod tests {
                 if runner {
                     store
                         .mutate_record(&id, |stored| {
-                            stored.metadata["runner_pid"] = json!(std::process::id());
-                            stored.metadata["runner_process_start_identity"] = json!(
+                            stored.set_run_owner_for_test(super::super::StoredRunOwner::for_test(
+                                super::super::RunOwnerRole::Runner,
+                                std::process::id(),
                                 record
                                     .execution_step_process()
                                     .unwrap()
                                     .process_start_identity
-                            );
+                                    .clone(),
+                            ));
                             true
                         })
                         .unwrap();
