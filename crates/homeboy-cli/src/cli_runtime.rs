@@ -708,28 +708,29 @@ pub(crate) fn select_unmaterialized_cook_runner(
         )
     };
     if let Some(runner_id) = runner_ref {
-        if crate::runner::runners::runner_admission_snapshot(
+        let admission = crate::runner::runners::runner_admission_snapshot(
             runner_id,
             None,
             crate::runner::runners::RunnerAdmissionReadiness::Observation,
         )?
-        .summary
-        .accepting_jobs
-        {
+        .summary;
+        if admission.accepting_jobs {
             return eligible(runner_id.to_string());
         }
-        let snapshot = crate::runner::runners::runner_admission_snapshot(
-            runner_id,
-            None,
-            crate::runner::runners::RunnerAdmissionReadiness::Observation,
-        )?;
-        return Ok(Err(snapshot.summary.next_action.unwrap_or_else(|| {
+        if let Some(error) = admission_capacity_refusal(&admission) {
+            return Err(error);
+        }
+        return Ok(Err(admission.next_action.unwrap_or_else(|| {
             format!("runner `{runner_id}` is not accepting jobs")
         })));
     }
     let readiness = crate::runner::refresh_lab_runner_readiness_for_admission()?;
-    // A capacity-blocked runner is not eligible: admission reports the
-    // readiness reason instead of queueing work behind the busy runner.
+    if let Some(error) = crate::core::parsed_command_preflight::lab_readiness_capacity_refusal(
+        None,
+        &resource_policy::lab_readiness_snapshot(&readiness),
+    ) {
+        return Err(error);
+    }
     let selection = match readiness.state {
         Readiness::ConnectedReady => readiness.selected_runner_id.clone(),
         _ => None,
@@ -1975,15 +1976,25 @@ pub(crate) fn execution_step_cook_preflight(
             .as_ref()
             .and_then(|value| value.selected_runner_id.clone())
     });
+    if let Some(error) = readiness.as_ref().and_then(|readiness| {
+        preflight::lab_readiness_capacity_refusal(
+            selected.as_deref(),
+            &parsed_lab_readiness_snapshot(cli, readiness),
+        )
+    }) {
+        return Err(error);
+    }
     if let Some(runner_id) = runner {
-        if !crate::runner::runners::runner_admission_snapshot(
+        let admission = crate::runner::runners::runner_admission_snapshot(
             runner_id,
             None,
             crate::runner::runners::RunnerAdmissionReadiness::Observation,
         )?
-        .summary
-        .accepting_jobs
-        {
+        .summary;
+        if !admission.accepting_jobs {
+            if let Some(error) = admission_capacity_refusal(&admission) {
+                return Err(error);
+            }
             let mut error = crate::core::Error::validation_invalid_argument(
                 "runner",
                 "runner lost eligibility before execution-step transport preparation",
@@ -2032,6 +2043,22 @@ pub(crate) fn execution_step_cook_preflight(
     preflight::capture_result(result.clone());
     crate::commands::utils::execution_provenance::capture(&result);
     Ok(result)
+}
+
+fn admission_capacity_refusal(
+    admission: &crate::runner::runners::RunnerAdmissionSummary,
+) -> Option<crate::core::Error> {
+    let reason = crate::core::substrate_wait::capacity_only_reason(
+        admission.reasons.iter().map(String::as_str),
+    )?;
+    let runner_id = &admission.runner_id;
+    let mut error = crate::core::substrate_wait::capacity_refusal(
+        Some(runner_id),
+        reason,
+        format!("Lab runner {runner_id} is busy ({reason})"),
+    );
+    error.details["runner_availability"] = serde_json::json!({"reasons": admission.reasons});
+    Some(error)
 }
 
 fn strip_human_flag(args: &mut Vec<String>) {

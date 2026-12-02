@@ -75,6 +75,12 @@ fn busy_default_runner_fails_closed_for_release_gate() {
     .expect_err("release gates must not become local when Lab is full");
 
     assert!(err.message.contains("none can accept jobs"));
+    assert_eq!(err.code, homeboy_core::ErrorCode::RunnerCapacityBusy);
+    assert_eq!(err.retryable, Some(true));
+    assert_eq!(
+        err.details["execution_step_disposition"],
+        "runner_ineligible"
+    );
     assert_eq!(
         err.details["runner_availability"]["reasons"][0],
         "capacity_reached"

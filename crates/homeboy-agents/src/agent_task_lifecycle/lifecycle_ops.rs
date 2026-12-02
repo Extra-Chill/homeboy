@@ -2962,6 +2962,23 @@ pub fn defer_cook_runtime_admission_in_store(
     defer_cook_admission_in_store(lifecycle_store, run_id, owner, None)
 }
 
+/// Requeue the same attempt behind runner eligibility without spending either budget.
+pub(crate) fn defer_cook_runner_capacity_in_store(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    run_id: &str,
+    error: &Error,
+) -> Result<bool> {
+    defer_cook_admission_in_store(
+        lifecycle_store,
+        run_id,
+        json!({
+            "runner_capacity_blocker": error.message,
+            "admission_reason": error.details["admission_reason"],
+        }),
+        None,
+    )
+}
+
 /// Recover a lost execution child only while its zero-provider attempt still
 /// lacks a successor owner. The failure count travels with the attempt, not
 /// the handoff parent, so subsequent queued executions share the same budget.
@@ -3024,6 +3041,13 @@ fn defer_cook_admission_in_store(
         {
             intent_error = Some(error);
             return None;
+        }
+        if let Some(blocker) = owner["runner_capacity_blocker"].as_str() {
+            record.metadata["execution_scheduling"]["admission_wait"] = json!({
+                "status": "pending_resource_admission",
+                "reason": owner["admission_reason"],
+                "message": blocker,
+            });
         }
         Some(AgentTaskTransition::Advance {
             kind: AgentTaskAdvance::Requeue,

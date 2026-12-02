@@ -5519,14 +5519,18 @@ fn lab_preacceptance_failure_falls_back_before_ensuring_one_worktree() {
                     &store, &lifecycle, &staged, materialized.created,
                 ).unwrap();
                 let mut recipe = materialized.recipe;
-                super::super::cook_preacceptance::resolve_before_provisioning(
-                    &store,
-                    &lifecycle,
-                    &mut recipe,
-                    &mut staged,
-                    None,
-                )
-                .unwrap();
+                assert!(
+                    super::super::cook_preacceptance::resolve_before_provisioning(
+                        &store,
+                        &lifecycle,
+                        &mut recipe,
+                        &mut staged,
+                        None,
+                        std::time::Duration::ZERO,
+                    )
+                    .unwrap()
+                    .is_continue()
+                );
                 let record = agent_task_lifecycle::exact_record(&run_id).expect("fallback record");
                 assert_eq!(
                     record.metadata["execution_placement_outcome"]["effective"],
@@ -5628,7 +5632,13 @@ fn lab_preacceptance_waits_through_transient_capacity_but_not_hard_refusals() {
             if self.probes.fetch_add(1, Ordering::SeqCst) >= self.refusals {
                 return Ok(());
             }
-            // The shape `lab_runner_availability_error` produces.
+            if self.reason == "capacity_reached" {
+                return Err(homeboy_core::substrate_wait::capacity_refusal(
+                    Some("fixture-lab"),
+                    self.reason,
+                    "fixture runner full".into(),
+                ));
+            }
             Err(Error::new(
                 homeboy_core::ErrorCode::ValidationInvalidArgument,
                 "Invalid argument 'runner': Lab offload selected runner `fixture-lab` for `agent-task cook`, but that runner cannot accept jobs",
@@ -5651,9 +5661,11 @@ fn lab_preacceptance_waits_through_transient_capacity_but_not_hard_refusals() {
         }
     }
 
-    for (reason, refusals, ready, expected_probes) in [
-        ("capacity_reached", 2, true, 3),
-        ("stale_daemon", usize::MAX, false, 1),
+    for (reason, refusals, expected_probes) in [
+        ("capacity_reached", 2, 3),
+        ("capacity_reached", usize::MAX, 1),
+        ("stale_daemon", usize::MAX, 1),
+        ("not_connected", usize::MAX, 1),
     ] {
         homeboy_core::test_support::with_isolated_home(|_| {
             let (_repo, source) =
@@ -5719,13 +5731,20 @@ fn lab_preacceptance_waits_through_transient_capacity_but_not_hard_refusals() {
                 &mut recipe,
                 &mut options,
                 None,
+                if refusals == usize::MAX {
+                    std::time::Duration::ZERO
+                } else {
+                    std::time::Duration::from_secs(10)
+                },
             );
 
             assert_eq!(probes.load(Ordering::SeqCst), expected_probes, "{reason}");
             let record = agent_task_lifecycle::exact_record(&run_id).expect("durable attempt");
-            let receipt = record.lab_preacceptance().expect("preacceptance receipt");
-            if ready {
-                result.expect("transient capacity is waited through");
+            if refusals != usize::MAX {
+                assert!(result
+                    .expect("transient capacity is waited through")
+                    .is_continue());
+                let receipt = record.lab_preacceptance().expect("preacceptance receipt");
                 assert_eq!(
                     receipt.state,
                     agent_task_lifecycle::LabPreacceptanceState::Ready
@@ -5735,8 +5754,23 @@ fn lab_preacceptance_waits_through_transient_capacity_but_not_hard_refusals() {
                     "{:?}",
                     record.metadata["pre_execution_failure"]
                 );
+            } else if reason == "capacity_reached" {
+                assert!(result.expect("capacity deadline requeues").is_break());
+                assert_eq!(record.state(), RunExecutionState::Queued);
+                assert!(record.lab_preacceptance().is_none());
+                assert!(record.metadata["pre_execution_failure"].is_null());
+                assert_eq!(record.provider_executions_consumed(), 0);
+                assert_eq!(
+                    record.metadata["execution_scheduling"]["recovery_failures"],
+                    0
+                );
+                assert_eq!(
+                    record.metadata["execution_scheduling"]["admission_wait"]["status"],
+                    "pending_resource_admission"
+                );
             } else {
                 result.expect_err("hard refusal fails immediately");
+                let receipt = record.lab_preacceptance().expect("preacceptance receipt");
                 assert_eq!(
                     receipt.state,
                     agent_task_lifecycle::LabPreacceptanceState::Failed

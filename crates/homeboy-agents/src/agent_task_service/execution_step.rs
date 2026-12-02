@@ -897,6 +897,13 @@ pub(super) fn consume_execution_terminal_in_store(
         })
         .cloned()
         .unwrap_or(Value::Null);
+    let capacity_wait = diagnostic.as_ref().and_then(|value| {
+        [&value["details"], &value["data"]]
+            .into_iter()
+            .find(|details| details["execution_step_disposition"] == "runner_ineligible")
+            .and_then(|details| details["admission_reason"].as_str())
+            .filter(|reason| homeboy_core::substrate_wait::RUNNER_BUSY_REASONS.contains(reason))
+    });
     let runner_ineligible = diagnostic.as_ref().is_some_and(|value| {
         value["details"]["execution_step_disposition"] == "runner_ineligible"
             || value["data"]["execution_step_disposition"] == "runner_ineligible"
@@ -1154,8 +1161,18 @@ pub(super) fn consume_execution_terminal_in_store(
                 "limit": EXECUTION_RECOVERY_LIMIT,
             });
         } else if let Some(scheduling) = prepared.metadata["execution_scheduling"].as_object_mut() {
-            scheduling.remove("admission_wait");
             scheduling.remove(READINESS_UNOBSERVED_OBSERVATIONS);
+            if let Some(capacity_reason) = capacity_wait {
+                scheduling.insert(
+                    "admission_wait".into(),
+                    json!({
+                        "status": "pending_resource_admission",
+                        "reason": capacity_reason,
+                    }),
+                );
+            } else {
+                scheduling.remove("admission_wait");
+            }
         }
         prepared.metadata["execution_step_failure"] = failure_record(
             json!({"message": reason, "diagnostic": diagnostic, "step_key": delivery.key}),

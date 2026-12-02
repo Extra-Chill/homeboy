@@ -71,6 +71,40 @@ pub const RUNNER_DISCONNECTED_REASONS: &[&str] = &[
 /// would not help and must not be attempted.
 pub const RUNNER_BUSY_REASONS: &[&str] = &["capacity_reached", "pressure"];
 
+/// A nonempty set of reasons that can all be cleared by freeing capacity.
+pub fn capacity_only_reason<'a>(
+    reasons: impl IntoIterator<Item = &'a str>,
+) -> Option<&'static str> {
+    let mut reason = None;
+    for item in reasons {
+        match item {
+            "capacity_reached" => reason = Some("capacity_reached"),
+            "pressure" => reason = reason.or(Some("pressure")),
+            _ => return None,
+        }
+    }
+    reason
+}
+
+/// A pre-acceptance capacity refusal is a queue deferral, not a failed attempt.
+pub fn capacity_refusal(runner_id: Option<&str>, reason: &str, message: String) -> Error {
+    let delay = crate::runner_pressure::CAPACITY_RETRY_AFTER_SECONDS;
+    let retry_at = (chrono::Utc::now() + chrono::Duration::seconds(delay)).to_rfc3339();
+    Error::new(
+        ErrorCode::RunnerCapacityBusy,
+        format!("{message}; retry at {retry_at}"),
+        serde_json::json!({
+            "runner_id": runner_id,
+            "runner_eligible": runner_id,
+            "retry_at": retry_at,
+            "retry_after_seconds": delay,
+            "admission_reason": reason,
+            "execution_step_disposition": "runner_ineligible",
+        }),
+    )
+    .with_retryable(true)
+}
+
 /// Minimum spacing between automatic reconnect attempts for one runner.
 pub const RUNNER_RECONNECT_INTERVAL: Duration = Duration::from_secs(5 * 60);
 

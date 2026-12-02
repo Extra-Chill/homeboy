@@ -149,9 +149,6 @@ impl RunnerPressure {
     }
 
     pub fn capacity_refusal(&self, runner_id: Option<&str>) -> crate::Error {
-        let retry_at = (chrono::Utc::now()
-            + chrono::Duration::seconds(CAPACITY_RETRY_AFTER_SECONDS))
-        .to_rfc3339();
         let host = runner_id.unwrap_or("host");
         let load = match (self.observed_load_per_cpu, self.logical_cpus) {
             (Some(load), Some(cpus)) => format!(
@@ -160,20 +157,13 @@ impl RunnerPressure {
             ),
             _ => String::new(),
         };
-        let mut error = crate::Error::new(
-            crate::ErrorCode::RunnerCapacityBusy,
-            format!("Lab {host} busy{load}; retry at {retry_at}"),
-            serde_json::json!({
-                "runner_id": runner_id,
-                "retry_at": retry_at,
-                "retry_after_seconds": CAPACITY_RETRY_AFTER_SECONDS,
-            }),
-        )
-        .with_retryable(true);
+        let mut error = crate::substrate_wait::capacity_refusal(
+            runner_id,
+            "pressure",
+            format!("Lab {host} busy{load}"),
+        );
         error.details["reason"] = serde_json::json!("runner_pressure");
-        error.details["admission_reason"] = serde_json::json!("pressure");
         error.details["pressure"] = serde_json::json!(self);
-        error.details["execution_step_disposition"] = serde_json::json!("runner_ineligible");
         error
     }
 

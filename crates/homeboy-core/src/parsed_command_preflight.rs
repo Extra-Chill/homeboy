@@ -698,6 +698,30 @@ fn attach_readiness_evidence(
     error
 }
 
+/// A selected, live runner that lost capacity between admission and dispatch.
+pub fn lab_readiness_capacity_refusal(
+    runner_id: Option<&str>,
+    readiness: &LabReadinessSnapshot,
+) -> Option<crate::Error> {
+    if readiness.state != "capacity_blocked" {
+        return None;
+    }
+    let reason =
+        crate::substrate_wait::capacity_only_reason(readiness.reasons.iter().map(String::as_str))?;
+    let runner_id = runner_id.or(readiness.selected_runner_id.as_deref());
+    let runner = runner_id.unwrap_or("Lab");
+    let error = crate::substrate_wait::capacity_refusal(
+        runner_id,
+        reason,
+        format!(
+            "selected runner {runner} is busy (readiness: {}; reasons: {})",
+            readiness.state,
+            readiness.reasons.join(", ")
+        ),
+    );
+    Some(attach_readiness_evidence(error, Some(readiness)))
+}
+
 /// The refusal for an explicitly selected runner without admitted readiness.
 /// It names the readiness state and reasons.
 fn selected_runner_readiness_error(
@@ -705,6 +729,11 @@ fn selected_runner_readiness_error(
     readiness: Option<&LabReadinessSnapshot>,
     remediation: Vec<String>,
 ) -> crate::Error {
+    if let Some(error) =
+        readiness.and_then(|value| lab_readiness_capacity_refusal(runner_id.as_deref(), value))
+    {
+        return error;
+    }
     let mut problem = "selected runner requires admitted connected readiness evidence".to_string();
     if let Some(readiness) = readiness {
         problem.push_str(&format!(" (readiness: {}", readiness.state));

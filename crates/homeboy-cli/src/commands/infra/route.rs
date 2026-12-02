@@ -3486,6 +3486,10 @@ impl crate::agents::agent_task_service::AgentTaskCookAttemptDispatcher
                 // remain sufficient for later authoritative reconciliation.
                 return Ok(());
             }
+            Err(error) if error.code == homeboy::core::ErrorCode::RunnerCapacityBusy => {
+                // The Cook spine requeues this same attempt if no runner owns it.
+                return Err(error);
+            }
             Err(error) => {
                 // This boundary is reached only after runner preflight has
                 // accepted the Cook but before a provider command is handed

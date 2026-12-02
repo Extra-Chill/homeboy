@@ -1062,6 +1062,66 @@ fn unobserved_readiness_requeues_until_the_bound_then_fails_with_evidence() {
 }
 
 #[test]
+fn execution_step_capacity_readiness_revalidation_requeues() {
+    use homeboy_core::parsed_command_preflight::{
+        lab_readiness_capacity_refusal, LabReadinessSnapshot,
+    };
+
+    struct FullRunner;
+    impl ExecutionStepTransport for FullRunner {
+        fn admission(&self, _: Vec<String>, _: Option<String>) -> homeboy_core::Result<i32> {
+            Err(lab_readiness_capacity_refusal(
+                None,
+                &LabReadinessSnapshot {
+                    state: "capacity_blocked".into(),
+                    selected_runner_id: Some("homeboy-lab".into()),
+                    available_runner_ids: vec![],
+                    reasons: vec!["capacity_reached".into()],
+                    remediation_commands: vec![],
+                    repair_admitted_runner_ids: vec![],
+                },
+            )
+            .expect("capacity refusal"))
+        }
+    }
+    with_isolated_home(|home| {
+        let store = test_lifecycle_store();
+        let subject = "capacity-readiness-wait";
+        record_queued_admission(&store, home.path(), subject);
+        for _ in 0..25 {
+            let intent = current_intent(&store, subject);
+            let error = execute_counted(
+                &intent.intent_id,
+                &Arc::new(AtomicUsize::new(0)),
+                &FullRunner,
+            )
+            .unwrap_err();
+            assert_eq!(error.code, homeboy_core::ErrorCode::RunnerCapacityBusy);
+            let mut delivery = terminal_delivery(&intent);
+            delivery.outcome = homeboy_core::daemon::step_job::StepTerminalOutcome::Failed;
+            delivery.error = Some(serde_json::json!({
+                "message": error.message, "details": error.details, "retryable": error.retryable,
+            }));
+            let receipt = consume_execution_terminal_in_store(&store, &delivery).unwrap();
+            assert_eq!(receipt["disposition"], "runner_wait");
+            let record = store.read_record(subject).unwrap();
+            assert_eq!(record.state(), RunExecutionState::Queued);
+            let scheduling = &record.metadata["execution_scheduling"];
+            assert_eq!(scheduling["recovery_failures"], 0);
+            assert_eq!(
+                scheduling["admission_wait"]["status"],
+                "pending_resource_admission"
+            );
+            assert_eq!(scheduling["admission_wait"]["reason"], "capacity_reached");
+            assert_eq!(
+                current_intent(&store, subject).runner.as_deref(),
+                Some("homeboy-lab")
+            );
+        }
+    });
+}
+
+#[test]
 fn execution_step_substrate_refusal_fails() {
     with_isolated_home(|_| {
         let store = test_lifecycle_store();

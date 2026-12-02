@@ -1144,10 +1144,21 @@ pub(super) fn lab_runner_availability_error(
         .and_then(|freshness| freshness.runtime_paths.as_ref())
         .and_then(|paths| paths.pressure.clone());
 
-    if reasons.iter().any(|reason| reason == "pressure") {
-        let mut error = pressure
-            .unwrap_or_default()
-            .capacity_refusal(selected_runner_id.as_deref());
+    if let Some(reason) =
+        homeboy_core::substrate_wait::capacity_only_reason(reasons.iter().map(String::as_str))
+    {
+        let mut error = if reasons.iter().any(|reason| reason == "pressure") {
+            pressure
+                .unwrap_or_default()
+                .capacity_refusal(selected_runner_id.as_deref())
+        } else {
+            homeboy_core::substrate_wait::capacity_refusal(
+                selected_runner_id.as_deref(),
+                reason,
+                message,
+            )
+        };
+        error.details["admission_reason"] = serde_json::json!(reason);
         error.details["runner_availability"] = serde_json::json!({
             "selected": selected, "eligible": eligible, "reasons": reasons,
         });

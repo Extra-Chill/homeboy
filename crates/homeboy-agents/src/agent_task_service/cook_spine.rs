@@ -282,13 +282,23 @@ fn admit_cook_spine(
             &options.identity.initial_run_id,
         )
     {
-        super::cook_preacceptance::resolve_before_provisioning(
+        if super::cook_preacceptance::resolve_before_provisioning(
             store,
             lifecycle_store,
             &mut recipe,
             &mut options,
             durable_observer,
-        )?;
+            homeboy_core::substrate_wait::SUBSTRATE_WAIT_DEADLINE,
+        )?
+        .is_break()
+        {
+            return Ok(ControlFlow::Break(queued_for_lab_capacity(
+                stores,
+                &options.identity.cook_id,
+                &options.identity.initial_run_id,
+                Vec::new(),
+            )));
+        }
     }
     // Canonicalization and native-worktree discovery can block on provider
     // runtime state. The recipe and lifecycle attempt above must therefore own
@@ -1042,6 +1052,20 @@ fn admit_cook_spine(
             .filter(|dispatcher| dispatcher.placement_decision().is_none())
         {
             if let Err(error) = dispatcher.prepare_for_cook() {
+                if error.code == homeboy_core::ErrorCode::RunnerCapacityBusy
+                    && agent_task_lifecycle::defer_cook_runner_capacity_in_store(
+                        lifecycle_store,
+                        &options.identity.initial_run_id,
+                        &error,
+                    )?
+                {
+                    return Ok(ControlFlow::Break(queued_for_lab_capacity(
+                        stores,
+                        &options.identity.cook_id,
+                        &options.identity.initial_run_id,
+                        Vec::new(),
+                    )));
+                }
                 lifecycle_store.record_pre_execution_failure(
                     &options.identity.initial_run_id,
                     &options.identity.initial_plan,
@@ -1070,6 +1094,24 @@ fn admit_cook_spine(
         _materialization_capacity,
         _runtime_generation,
     }))
+}
+
+fn queued_for_lab_capacity(
+    stores: CookStores<'_>,
+    cook_id: &str,
+    run_id: &str,
+    attempts: Vec<AgentTaskCookAttemptReport>,
+) -> AgentTaskRunResult<AgentTaskCookReport> {
+    stores.report(CookReportInput {
+        cook_id: cook_id.to_string(),
+        status: CookStatus::Queued,
+        disposition: CookDisposition::InFlight,
+        attempts,
+        finalization: None,
+        stop_reason: Some("queued for Lab runner capacity".into()),
+        exit_code: 75,
+        invocation_latest_run_id: Some(run_id),
+    })
 }
 
 /// The Cook spine, bound to explicit recipe and lifecycle roots. Every durable
@@ -1858,6 +1900,17 @@ fn settle_failed_dispatch(
             &run_id,
             dispatch_plan,
         )?;
+    }
+    if error.code == homeboy_core::ErrorCode::RunnerCapacityBusy
+        && agent_task_lifecycle::defer_cook_runner_capacity_in_store(
+            lifecycle_store,
+            &run_id,
+            &error,
+        )?
+    {
+        return Ok(ControlFlow::Break(queued_for_lab_capacity(
+            stores, &cook_id, &run_id, attempts,
+        )));
     }
     let record = match rooted_status(lifecycle_store, &run_id) {
         Ok(record)
