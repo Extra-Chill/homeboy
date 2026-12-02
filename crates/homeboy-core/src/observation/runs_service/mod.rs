@@ -61,6 +61,8 @@ pub struct PersistedArtifactCleanupOptions {
     pub limit: i64,
     /// Only terminal, known run states may release persisted evidence.
     pub terminal_only: bool,
+    pub cursor: Option<String>,
+    pub deadline: Option<std::time::SystemTime>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -78,6 +80,8 @@ pub struct PersistedArtifactCleanupOutcome {
     pub removed_directory_count: usize,
     pub skipped_count: usize,
     pub rows: Vec<PersistedArtifactCleanupRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

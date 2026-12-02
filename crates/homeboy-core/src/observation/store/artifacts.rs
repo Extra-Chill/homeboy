@@ -1739,7 +1739,7 @@ impl ObservationStore {
         &self,
         filter: ArtifactCleanupFilter,
     ) -> Result<Vec<ArtifactCleanupCandidateRecord>> {
-        let limit = filter.limit.unwrap_or(1000).clamp(1, 10_000);
+        let limit = filter.limit.unwrap_or(1000).clamp(1, 10_001);
         let mut statement = self
             .connection
             .prepare(
@@ -1756,6 +1756,7 @@ impl ObservationStore {
                   AND (?4 IS NULL OR a.artifact_type = ?4)
                   AND (?5 IS NULL OR r.kind = ?5)
                   AND (?6 IS NULL OR r.component_id = ?6)
+                  AND (?8 IS NULL OR (a.created_at, a.id) > (?8, ?9))
                 ORDER BY a.created_at ASC, a.id ASC
                 LIMIT ?7
                 "#,
@@ -1771,6 +1772,8 @@ impl ObservationStore {
                     filter.run_kind.as_deref(),
                     filter.component_id.as_deref(),
                     limit,
+                    filter.after.as_ref().map(|key| &key.0),
+                    filter.after.as_ref().map(|key| &key.1),
                 ],
                 row_to_artifact_cleanup_candidate,
             )

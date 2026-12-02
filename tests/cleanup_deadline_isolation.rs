@@ -49,6 +49,68 @@ fn hanging_category_returns_typed_partial_evidence_and_later_category_completes(
 }
 
 #[test]
+fn bare_apply_protects_cargo_budget_from_slow_inventories() {
+    let fixture = CleanupHangFixture::new();
+    let root = fixture.root.path();
+    let config = root.join("config");
+    std::fs::create_dir(&config).unwrap();
+    std::fs::write(
+        config.join("homeboy.json"),
+        r#"{"retention":{"cleanup_aggregate_max_seconds":32}}"#,
+    )
+    .unwrap();
+
+    let shared = root
+        .join("shared")
+        .join(format!("homeboy-{}", "a".repeat(64)));
+    let caller = root.join("caller");
+    let stale = std::time::SystemTime::now() - Duration::from_secs(400 * 86_400);
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(shared.join("artifact"), b"shared payload").unwrap();
+    std::fs::write(shared.join(".homeboy-last-used-ms"), "1").unwrap();
+    std::fs::File::create(shared.join(".homeboy-lock")).unwrap();
+    std::fs::create_dir_all(caller.join("debug/.fingerprint")).unwrap();
+    std::fs::write(caller.join("debug/app"), b"caller payload").unwrap();
+    std::fs::write(caller.join(".rustc_info.json"), "{}").unwrap();
+    std::fs::write(
+        caller.join("CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .unwrap();
+    for path in [
+        shared.clone(),
+        shared.join("artifact"),
+        shared.join(".homeboy-last-used-ms"),
+        caller.clone(),
+        caller.join("debug"),
+        caller.join("debug/.fingerprint"),
+        caller.join(".rustc_info.json"),
+        caller.join("CACHEDIR.TAG"),
+    ] {
+        std::fs::File::open(path)
+            .unwrap()
+            .set_modified(stale)
+            .unwrap();
+    }
+
+    let output = fixture.run_with_timeout(&["--placement", "local", "cleanup", "--apply"], 14_000);
+    assert_eq!(output["status"], "partial_failure", "{output:#}");
+    let rows = output["data"]["categories"].as_array().unwrap();
+    assert!(
+        rows.iter().any(|row| row["outcome"] == "timed_out"),
+        "{output:#}"
+    );
+    for name in ["shared_cargo_targets", "caller_cargo_targets"] {
+        let row = rows.iter().find(|row| row["category"] == name).unwrap();
+        // 11 s minimum wall allowance, less the 5 s supervisor reap allowance.
+        assert!(row["timeout_ms"].as_u64().unwrap() >= 6_000, "{row:#}");
+        assert_eq!(row["applied_count"], 1, "{row:#}");
+    }
+    assert!(!shared.exists());
+    assert!(!caller.exists());
+}
+
+#[test]
 fn excluded_worktree_categories_never_enter_their_internals() {
     let fixture = CleanupHangFixture::new();
     let output = fixture.run(&[
@@ -174,6 +236,16 @@ impl CleanupHangFixture {
             .args(args)
             .current_dir(self.root.path())
             .env("HOME", self.root.path())
+            .env("HOMEBOY_CONFIG_ROOT", self.root.path().join("config"))
+            .env("HOMEBOY_DATA_DIR", self.root.path().join("data"))
+            .env("HOMEBOY_ARTIFACT_ROOT", self.root.path().join("artifacts"))
+            .env("HOMEBOY_CARGO_TARGET_ROOT", self.root.path().join("shared"))
+            .env(
+                "HOMEBOY_RUNTIME_TMPDIR",
+                self.root.path().join("runtime-tmp"),
+            )
+            .env("XDG_CACHE_HOME", self.root.path().join("cache"))
+            .env("TMPDIR", self.root.path())
             .env("HOMEBOY_NO_UPDATE_CHECK", "1")
             .env("HOMEBOY_TEST_CLEANUP_CATEGORY_FIXTURE", &self.script)
             .env(

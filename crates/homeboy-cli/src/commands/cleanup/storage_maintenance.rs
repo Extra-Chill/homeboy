@@ -171,7 +171,13 @@ fn reclaim_per_attempt_storage(deadline: Instant) -> homeboy::core::Result<Vec<S
             / categories_left;
         let mut budget = CleanupPassBudget::until(SystemTime::now().checked_add(share));
         let first = categories.len();
-        run_cleanup_category(&sweep, category, &mut budget, &mut categories);
+        run_cleanup_category(
+            &sweep,
+            category,
+            &mut budget,
+            Duration::ZERO,
+            &mut categories,
+        );
         let rows = &categories[first..];
         for row in rows {
             if let Some(failure) = row

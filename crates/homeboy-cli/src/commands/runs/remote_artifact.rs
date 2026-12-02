@@ -724,6 +724,8 @@ pub(crate) fn cleanup_persisted(args: RunsArtifactCleanupPersistedArgs) -> CmdRe
         // is still executing, or whose state cannot be read, is a data-loss
         // path, not a retention preference.
         terminal_only: true,
+        cursor: None,
+        deadline: None,
     })?;
 
     Ok((

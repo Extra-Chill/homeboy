@@ -21,6 +21,22 @@ pub fn cleanup_persisted_artifacts_with_store(
     validate_persisted_cleanup_options(&options)?;
 
     let created_before = (Utc::now() - Duration::days(options.older_than_days)).to_rfc3339();
+    let limit = options.limit.clamp(1, 10_000);
+    let after = options
+        .cursor
+        .as_deref()
+        .filter(|cursor| !cursor.is_empty())
+        .map(|cursor| {
+            serde_json::from_str(cursor).map_err(|error| {
+                Error::validation_invalid_argument(
+                    "cursor",
+                    format!("invalid artifact cursor: {error}"),
+                    None,
+                    None,
+                )
+            })
+        })
+        .transpose()?;
     let candidates = store.list_artifact_cleanup_candidates(ArtifactCleanupFilter {
         created_before: Some(created_before),
         run_id: options.run_id.clone(),
@@ -28,7 +44,8 @@ pub fn cleanup_persisted_artifacts_with_store(
         artifact_type: options.artifact_type.clone(),
         run_kind: options.run_kind.clone(),
         component_id: options.component_id.clone(),
-        limit: Some(options.limit),
+        limit: Some(limit + 1),
+        after,
     })?;
 
     let mut rows = Vec::new();
@@ -42,7 +59,15 @@ pub fn cleanup_persisted_artifacts_with_store(
     let mut removed_size_bytes = 0;
     let mut skipped_count = 0;
 
-    for candidate in candidates.iter() {
+    let expired = || {
+        options
+            .deadline
+            .is_some_and(|deadline| std::time::SystemTime::now() >= deadline)
+    };
+    for candidate in candidates.iter().take(limit as usize) {
+        if expired() {
+            break;
+        }
         let mut row = classify_persisted_artifact(candidate, artifact_root, options.terminal_only)?;
         if row.action == "remove" {
             planned_record_count += 1;
@@ -67,7 +92,19 @@ pub fn cleanup_persisted_artifacts_with_store(
         rows.push(row);
     }
 
-    if options.run_id.is_none()
+    let next_cursor = if rows.len() < candidates.len() {
+        Some(match rows.last() {
+            Some(row) => serde_json::to_string(&(&row.created_at, &row.artifact_id))
+                .map_err(|error| Error::internal_json(error.to_string(), None))?,
+            None => options.cursor.clone().unwrap_or_default(),
+        })
+    } else {
+        None
+    };
+    // Sweep global metadata only once per inventory, not between pages.
+    if next_cursor.is_none()
+        && !expired()
+        && options.run_id.is_none()
         && options.kind.is_none()
         && options.artifact_type.is_none()
         && options.run_kind.is_none()
@@ -87,7 +124,7 @@ pub fn cleanup_persisted_artifacts_with_store(
         artifact_root: artifact_root.to_path_buf(),
         older_than_days: options.older_than_days,
         totals: CleanupSizeTotals {
-            inspected_count: candidates.len(),
+            inspected_count: rows.len(),
             planned_size_bytes,
             removed_size_bytes,
         },
@@ -99,7 +136,64 @@ pub fn cleanup_persisted_artifacts_with_store(
         removed_directory_count,
         skipped_count,
         rows,
+        next_cursor,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persisted_artifact_cleanup_resumes_past_retained_rows() {
+        crate::test_support::with_isolated_home(|home| {
+            let store = ObservationStore::open_initialized().unwrap();
+            let root = store.artifact_root().unwrap();
+            let run = store
+                .start_run(crate::observation::NewRunRecord::builder("test").build())
+                .unwrap();
+            store
+                .record_url_artifact(&run.id, "remote", "https://example.test/result")
+                .unwrap();
+            let source = home.path().join("local.txt");
+            fs::write(&source, b"reclaim me").unwrap();
+            let path = PathBuf::from(
+                store
+                    .record_artifact(&run.id, "local", &source)
+                    .unwrap()
+                    .path,
+            );
+            store.finish_run(&run.id, RunStatus::Pass, None).unwrap();
+            let mut options = PersistedArtifactCleanupOptions {
+                apply: true,
+                older_than_days: 0,
+                run_id: Some(run.id),
+                kind: None,
+                artifact_type: None,
+                run_kind: None,
+                component_id: None,
+                limit: 1,
+                terminal_only: true,
+                cursor: None,
+                deadline: Some(std::time::SystemTime::UNIX_EPOCH),
+            };
+            let expired =
+                cleanup_persisted_artifacts_with_store(&store, &root, options.clone()).unwrap();
+            assert_eq!(expired.totals.inspected_count, 0);
+            assert!(expired.next_cursor.is_some());
+            options.deadline = None;
+            options.cursor = expired.next_cursor;
+            let first =
+                cleanup_persisted_artifacts_with_store(&store, &root, options.clone()).unwrap();
+            assert_eq!(first.skipped_count, 1);
+            assert!(path.exists());
+            options.cursor = Some(first.next_cursor.unwrap());
+            let second = cleanup_persisted_artifacts_with_store(&store, &root, options).unwrap();
+            assert_eq!(second.removed_record_count, 1);
+            assert!(second.next_cursor.is_none());
+            assert!(!path.exists());
+        });
+    }
 }
 
 fn validate_persisted_cleanup_options(options: &PersistedArtifactCleanupOptions) -> Result<()> {

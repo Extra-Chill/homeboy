@@ -587,6 +587,8 @@ mod tests {
                 component_id: None,
                 limit: 100,
                 terminal_only: true,
+                cursor: None,
+                deadline: None,
             };
             super::super::super::runs_service::cleanup_persisted_artifacts_with_store(
                 &store, &root, options,

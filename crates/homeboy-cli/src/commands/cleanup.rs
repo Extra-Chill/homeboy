@@ -36,7 +36,6 @@ pub use homeboy_command_contract::cleanup::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::runs::{runs_resources, RunsOutput, RunsResourcesArgs, RunsResourcesOutput};
 use super::utils::response::{CommandActionableMetadata, CommandNextAction, CommandNextActionKind};
 use super::CmdResult;
 
@@ -389,9 +388,8 @@ impl CleanupJobDriver {
                 report: Box::new(move |progress| progress_handle.progress(progress)),
             },
             || {
-                // A durable job retains partial, resumable evidence as a
-                // successful pass. Only an interactive cleanup must turn that
-                // state into a failing command envelope.
+                // A bare apply with incomplete inventory is not a completed
+                // sweep, even when running as a durable job.
                 let deadline = SystemTime::now().checked_add(cleanup_inventory_timeout(args.apply));
                 cleanup_inventory_with_deadline(args, deadline)
             },
@@ -425,7 +423,7 @@ fn completed_cleanup_job_result(output: Value) -> homeboy::core::Result<Value> {
         .cloned()
         .unwrap_or(Value::Null);
     let mut error = homeboy::core::Error::internal_unexpected(
-        "cleanup completed with one or more failed categories",
+        "cleanup completed with failed or incomplete categories",
     );
     error.details = serde_json::json!({
         "kind": "cleanup_partial_failure",
@@ -1408,6 +1406,8 @@ fn artifact_root_records(
         component_id: None,
         limit: policy.limit,
         terminal_only: true,
+        cursor: None,
+        deadline: None,
     })?;
     let artifact_root = persisted.artifact_root.display().to_string();
     for row in persisted.rows {
@@ -1917,18 +1917,18 @@ impl AutomaticRetentionPhase {
 /// Every phase of an unattended pass, in canonical order. Each phase is in the
 /// rotation and draws on the one pass budget; none runs ahead of it.
 fn automatic_retention_phases() -> Vec<AutomaticRetentionPhase> {
-    std::iter::once(AutomaticRetentionPhase::RepoArtifacts)
-        .chain(
-            CLEANUP_CATEGORY_ORDER
-                .into_iter()
-                .filter(|category| AUTOMATIC_RETENTION_CATEGORIES.contains(category))
-                .map(AutomaticRetentionPhase::Category),
-        )
-        .chain([
-            AutomaticRetentionPhase::CargoTargets,
-            AutomaticRetentionPhase::RuntimeTmpRetention,
-        ])
-        .collect()
+    [
+        AutomaticRetentionPhase::CargoTargets,
+        AutomaticRetentionPhase::RuntimeTmpRetention,
+    ]
+    .into_iter()
+    .chain(
+        cleanup_category_order(true)
+            .filter(|category| AUTOMATIC_RETENTION_CATEGORIES.contains(category))
+            .map(AutomaticRetentionPhase::Category),
+    )
+    .chain([AutomaticRetentionPhase::RepoArtifacts])
+    .collect()
 }
 
 /// This pass's phase order: the canonical order rotated to start at the phase
@@ -1974,8 +1974,9 @@ fn deferred_phase_value(reason: &str) -> Value {
 fn automatic_repo_artifacts(
     data: &Path,
     deadline: Option<SystemTime>,
+    cursor: Option<&str>,
 ) -> homeboy::core::Result<Value> {
-    let roots = homeboy::core::component::registered()
+    let roots = homeboy::core::component::registered_base()
         .unwrap_or_default()
         .into_iter()
         .map(|component| PathBuf::from(component.local_path))
@@ -1988,7 +1989,12 @@ fn automatic_repo_artifacts(
         }));
     }
     Ok(
-        match cleanup::try_run_automatic_artifact_retention_in_root(data, roots, deadline) {
+        match cleanup::try_run_automatic_artifact_retention_in_root(
+            data,
+            roots,
+            deadline,
+            cursor.and_then(|cursor| cleanup::parse_artifact_cleanup_cursor(cursor).ok()),
+        ) {
             Ok(Some(output)) => serde_json::to_value(output).map_err(|error| {
                 homeboy::core::Error::internal_json(
                     error.to_string(),
@@ -2056,14 +2062,27 @@ fn automatic_retention() -> CmdResult<Value> {
     for phase in rotation_order {
         let started = match phase {
             AutomaticRetentionPhase::Category(category) => {
-                // Only the remote workspace child receives the automatic per-runner map.
-                args.cursor = (category == CleanupCategoryArg::RemoteLabWorkspaces).then(|| {
-                    serde_json::to_string(pass.remote_workspace_cursors()).expect("cursor map")
-                });
+                args.cursor = if category == CleanupCategoryArg::RemoteLabWorkspaces {
+                    Some(
+                        serde_json::to_string(pass.remote_workspace_cursors()).expect("cursor map"),
+                    )
+                } else {
+                    pass.category_cursor(phase.name()).map(str::to_owned)
+                };
                 let sweep = CleanupSweep::new(&args)?;
-                let started = run_cleanup_category(&sweep, category, &mut budget, &mut categories);
+                let first = categories.len();
+                let started = run_cleanup_category(
+                    &sweep,
+                    category,
+                    &mut budget,
+                    Duration::ZERO,
+                    &mut categories,
+                );
+                let rows = &categories[first..];
                 if category == CleanupCategoryArg::RemoteLabWorkspaces {
-                    save_remote_workspace_cursors(&mut pass, &categories);
+                    save_remote_workspace_cursors(&mut pass, rows);
+                } else if started {
+                    save_automatic_category_cursor(&mut pass, phase.name(), rows);
                 }
                 started
             }
@@ -2081,7 +2100,19 @@ fn automatic_retention() -> CmdResult<Value> {
                     let deadline = automatic_owner_phase_deadline(deadline);
                     match owner {
                         AutomaticRetentionPhase::RepoArtifacts => {
-                            repo_artifacts = automatic_repo_artifacts(&data, deadline)?;
+                            let phase = phase.name();
+                            repo_artifacts = automatic_repo_artifacts(
+                                &data,
+                                deadline,
+                                pass.category_cursor(phase),
+                            )?;
+                            if repo_artifacts["status"] != "busy" {
+                                let cursor = repo_artifacts
+                                    .get("next_cursor")
+                                    .filter(|value| !value.is_null())
+                                    .map(Value::to_string);
+                                pass.set_category_cursor(phase, cursor.as_deref());
+                            }
                         }
                         AutomaticRetentionPhase::CargoTargets => {
                             let output = cleanup::run_automatic_cargo_retention(deadline)?;
@@ -2139,10 +2170,8 @@ fn automatic_retention() -> CmdResult<Value> {
         if runtime_tmp["status"] == "retained" {
             "partial_failure"
         } else if cleanup_continuation_required
-            || (runtime_tmp["continuation_required"] == true
-                && cargo_targets
-                    .as_ref()
-                    .is_some_and(|output| output.status == "completed"))
+            || runtime_tmp["continuation_required"] == true
+            || repo_artifacts["scan_complete"] == false
         {
             "partial"
         } else {
@@ -2257,10 +2286,30 @@ fn cleanup_inventory_with_deadline(
             let sweep = CleanupSweep::new(&args)?;
             let mut budget = CleanupPassBudget::until(deadline);
             let mut categories = Vec::new();
-            for category in sweep.selected_categories() {
-                run_cleanup_category(&sweep, category, &mut budget, &mut categories);
+            let selected = sweep.selected_categories();
+            let protect_caller_targets =
+                args.apply && selected.contains(&CleanupCategoryArg::CallerCargoTargets);
+            for category in selected {
+                // Leave caller Cargo its admission floor plus dispatch slack
+                // when shared Cargo consumes its entire slice.
+                let reserve = if protect_caller_targets
+                    && category == CleanupCategoryArg::SharedCargoTargets
+                {
+                    cleanup_category_start_minimum(CALLER_CARGO_TARGETS_METADATA)
+                        + Duration::from_secs(1)
+                } else {
+                    Duration::ZERO
+                };
+                run_cleanup_category(&sweep, category, &mut budget, reserve, &mut categories);
             }
-            sweep.finish(categories)
+            let mut result = sweep.finish(categories)?;
+            // An unscoped apply cannot conclude there is nothing left to
+            // reclaim from categories it did not finish inventorying.
+            if args.apply && args.include.is_empty() && result.output["status"] == "partial" {
+                result.output["status"] = Value::String("partial_failure".to_string());
+                result.exit_code = 1;
+            }
+            Ok(result)
         },
         |result| result.exit_code != 0,
     )
@@ -2294,7 +2343,8 @@ fn observe_cleanup<T>(
     result
 }
 
-/// The order an aggregate sweep visits its categories in.
+/// The inventory order. Apply starts with the byte-dense caches and scratch
+/// stores before walking slower inventories.
 const CLEANUP_CATEGORY_ORDER: [CleanupCategoryArg; 15] = [
     CleanupCategoryArg::RepoArtifacts,
     CleanupCategoryArg::TaskWorktrees,
@@ -2312,6 +2362,24 @@ const CLEANUP_CATEGORY_ORDER: [CleanupCategoryArg; 15] = [
     CleanupCategoryArg::CallerCargoTargets,
     CleanupCategoryArg::ExternalStorage,
 ];
+
+const CLEANUP_APPLY_PRIORITY: [CleanupCategoryArg; 4] = [
+    CleanupCategoryArg::SharedCargoTargets,
+    CleanupCategoryArg::CallerCargoTargets,
+    CleanupCategoryArg::RuntimeTmp,
+    CleanupCategoryArg::ControllerScratch,
+];
+
+fn cleanup_category_order(apply: bool) -> impl Iterator<Item = CleanupCategoryArg> {
+    CLEANUP_APPLY_PRIORITY
+        .into_iter()
+        .filter(move |_| apply)
+        .chain(
+            CLEANUP_CATEGORY_ORDER
+                .into_iter()
+                .filter(move |category| !apply || !CLEANUP_APPLY_PRIORITY.contains(category)),
+        )
+}
 
 fn cleanup_category_metadata(category: CleanupCategoryArg) -> CleanupInventoryCategoryMetadata {
     match category {
@@ -2361,17 +2429,24 @@ impl CleanupPassBudget {
     }
 
     fn admit(&mut self, minimum: Duration) -> CleanupPhaseAdmission {
+        self.admit_reserving(minimum, Duration::ZERO)
+    }
+
+    fn admit_reserving(&mut self, minimum: Duration, reserve: Duration) -> CleanupPhaseAdmission {
         if let Some(reason) = &self.deferred {
             return CleanupPhaseAdmission::Deferred(reason.clone());
         }
         let Some(deadline) = self.deadline else {
             return CleanupPhaseAdmission::Run(None);
         };
-        let remaining = deadline
-            .duration_since(SystemTime::now())
-            .unwrap_or(Duration::ZERO);
+        let now = SystemTime::now();
+        let remaining = deadline.duration_since(now).unwrap_or(Duration::ZERO);
         if remaining >= minimum {
-            return CleanupPhaseAdmission::Run(Some(deadline));
+            // Reserve what fits, without cutting the current phase below its
+            // own minimum. Under the default budget both Cargo phases get a
+            // full slice; a deliberately short pass may not fit both floors.
+            let reserve = reserve.min(remaining - minimum);
+            return CleanupPhaseAdmission::Run(Some(deadline - reserve));
         }
         let reason = format!(
             "deferred to the next pass: {} ms of the pass budget remained, below the {} ms a phase needs to start",
@@ -2424,8 +2499,7 @@ impl<'a> CleanupSweep<'a> {
     }
 
     fn selected_categories(&self) -> Vec<CleanupCategoryArg> {
-        CLEANUP_CATEGORY_ORDER
-            .into_iter()
+        cleanup_category_order(self.args.apply)
             .filter(|category| self.selected.includes(*category))
             .collect()
     }
@@ -2526,6 +2600,7 @@ fn run_cleanup_category(
     sweep: &CleanupSweep<'_>,
     category: CleanupCategoryArg,
     budget: &mut CleanupPassBudget,
+    reserve: Duration,
     categories: &mut Vec<CleanupInventoryCategory>,
 ) -> bool {
     let started = Instant::now();
@@ -2533,7 +2608,7 @@ fn run_cleanup_category(
     let args = sweep.args;
     let apply = args.apply;
     let metadata = cleanup_category_metadata(category);
-    let deadline = match budget.admit(cleanup_category_start_minimum(metadata)) {
+    let deadline = match budget.admit_reserving(cleanup_category_start_minimum(metadata), reserve) {
         CleanupPhaseAdmission::Run(deadline) => deadline,
         CleanupPhaseAdmission::Deferred(reason) => {
             categories.push(cleanup_category_deferred(
@@ -2682,23 +2757,11 @@ fn run_cleanup_category(
                             component_id: None,
                             limit,
                             terminal_only: true,
+                            cursor: args.cursor.clone(),
+                            deadline: cleanup_category_action_deadline(deadline),
                         },
                     )?;
-                    let resources = runs_resources(RunsResourcesArgs {
-                        cleanup_plan: true,
-                        apply: false,
-                        cleanup_root: None,
-                        limit: 1000,
-                        ..RunsResourcesArgs::default()
-                    })?
-                    .0;
-                    let RunsOutput::Resources(resources) = resources else {
-                        return Err(homeboy::core::Error::internal_unexpected(
-                            "runs resources returned unexpected output",
-                        ));
-                    };
-                    persisted_artifacts_category(persisted, resources, apply)
-                        .map(|category| vec![category])
+                    persisted_artifacts_category(persisted, args).map(|category| vec![category])
                 },
             );
         }
@@ -3083,7 +3146,15 @@ fn run_cleanup_category(
                         },
                         output,
                     )
-                    .map(|category| vec![category])
+                    .map(|mut category| {
+                        if category.output["continuation_required"] == true {
+                            category.inventory_completeness = "partial".to_string();
+                            if let Some(next) = category.output["next_command"].as_str() {
+                                category.continuation_command = next.to_string();
+                            }
+                        }
+                        vec![category]
+                    })
                 },
             );
         }
@@ -3809,10 +3880,7 @@ fn cleanup_category_action_deadline(deadline: Option<SystemTime>) -> Option<Syst
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
         .and_then(|milliseconds| {
-            SystemTime::now().checked_add(
-                Duration::from_millis(milliseconds)
-                    .saturating_sub(CLEANUP_CHILD_TERMINATION_ALLOWANCE),
-            )
+            SystemTime::now().checked_add(Duration::from_millis(milliseconds))
         });
     match (deadline, child_deadline) {
         (Some(parent), Some(child)) => Some(parent.min(child)),
@@ -3944,6 +4012,14 @@ fn cleanup_category_replay_command(
     metadata: CleanupInventoryCategoryMetadata,
     args: &CleanupArgs,
 ) -> String {
+    cleanup_category_replay_with_cursor(metadata, args, args.cursor.as_deref())
+}
+
+fn cleanup_category_replay_with_cursor(
+    metadata: CleanupInventoryCategoryMetadata,
+    args: &CleanupArgs,
+    cursor: Option<&str>,
+) -> String {
     let mut command = "homeboy cleanup".to_string();
     command.push_str(&format!(" --include {}", metadata.include_arg));
     if !args.exclude.is_empty() {
@@ -3971,7 +4047,7 @@ fn cleanup_category_replay_command(
     if let Some(limit) = args.limit {
         command.push_str(&format!(" --limit {limit}"));
     }
-    if let Some(cursor) = &args.cursor {
+    if let Some(cursor) = cursor {
         command.push_str(&format!(" --cursor {}", posix_quote_arg(cursor)));
     }
     if args.full {
@@ -4779,26 +4855,19 @@ fn task_worktrees_category(
 
 fn persisted_artifacts_category(
     persisted: runs_service::PersistedArtifactCleanupOutcome,
-    resources: RunsResourcesOutput,
-    apply: bool,
+    args: &CleanupArgs,
 ) -> homeboy::core::Result<CleanupInventoryCategory> {
-    let resource_cleanup_candidates = resources
-        .cleanup
-        .as_ref()
-        .map(|cleanup| cleanup.candidate_count)
-        .unwrap_or(0);
-    // The full index grows with every run (thousands of records); the sweep
-    // carries counts and the command that lists them, keeping category
-    // evidence bounded.
+    let apply = args.apply;
+    // The resource index is a separate inventory, not work this category
+    // applies. Do not scan it after applying a bounded page of artifacts.
     let output = serde_json::json!({
         "persisted_artifacts": persisted,
         "resource_lifecycle": {
-            "resource_count": resources.resource_count,
-            "actionable_count": resources.actionable_count,
-            "cleanup_eligible_count": resources.cleanup_eligible_count,
-            "cleanup_candidate_count": resource_cleanup_candidates,
             "detail_command": "homeboy runs resources --cleanup-plan --cleanup-eligible",
         },
+    });
+    let continuation = persisted.next_cursor.as_ref().map(|cursor| {
+        cleanup_category_replay_with_cursor(PERSISTED_RUN_ARTIFACTS_METADATA, args, Some(cursor))
     });
     Ok(CleanupInventoryCategory {
         category: PERSISTED_RUN_ARTIFACTS_METADATA.category.to_string(),
@@ -4812,14 +4881,21 @@ fn persisted_artifacts_category(
         skip_reason: None,
         failure: None,
         outcome: "completed".to_string(),
-        inventory_completeness: "complete".to_string(),
+        inventory_completeness: if continuation.is_some() {
+            "partial"
+        } else {
+            "complete"
+        }
+        .to_string(),
         timeout_ms: 0,
         last_progress: None,
-        continuation_command: PERSISTED_RUN_ARTIFACTS_METADATA
-            .specialist_command(apply)
-            .to_string(),
+        continuation_command: continuation.unwrap_or_else(|| {
+            PERSISTED_RUN_ARTIFACTS_METADATA
+                .specialist_command(apply)
+                .to_string()
+        }),
         cleanup_run_ref: None,
-        candidate_count: persisted.planned_record_count + resource_cleanup_candidates,
+        candidate_count: persisted.planned_record_count,
         applied_count: persisted.removed_record_count,
         skipped_count: persisted.skipped_count,
         reconciliation_blocker_count: 0,
@@ -4829,6 +4905,23 @@ fn persisted_artifacts_category(
         reclaimed_bytes: persisted.totals.removed_size_bytes,
         output,
     })
+}
+
+fn save_automatic_category_cursor(
+    pass: &mut cleanup::AutomaticRetentionPass,
+    phase: &str,
+    rows: &[CleanupInventoryCategory],
+) {
+    if let [row] = rows {
+        let cursor = row
+            .output
+            .get("next_cursor")
+            .or_else(|| row.output.pointer("/persisted_artifacts/next_cursor"))
+            .and_then(Value::as_str);
+        if cursor.is_some() || (row.failure.is_none() && !is_bounded_continuation(row)) {
+            pass.set_category_cursor(phase, cursor);
+        }
+    }
 }
 
 fn save_remote_workspace_cursors(
@@ -5591,59 +5684,43 @@ mod tests {
 
     use super::*;
 
-    /// The Lab's resource index (5,692 records) made this category's evidence
-    /// 6 MB, past the 4 MiB category output cap, so every retention pass
-    /// failed to parse it. Evidence stays the same size as the index grows.
     #[test]
-    fn persisted_artifacts_category_evidence_is_independent_of_index_size() {
-        let record: homeboy::core::resource_lifecycle_index::ResourceLifecycleRecord =
-            serde_json::from_value(json!({
-                "owner": "agent-task.executor-evidence", "run_id": "run-1",
-                "kind": "executor_evidence_directory", "path": "/tmp/run-1",
-                "root_bound": "/tmp", "status": "cleanup_pending",
-                "cleanup_policy": "delete_after_ttl", "evidence_retention": "metadata",
-                "ttl": "P30D", "cleanup_intent": "dry_run",
-            }))
-            .expect("resource record");
-        let evidence = |count: usize| {
-            let category = persisted_artifacts_category(
-                runs_service::PersistedArtifactCleanupOutcome {
-                    dry_run: false,
-                    artifact_root: "/tmp".into(),
-                    older_than_days: 30,
-                    totals: homeboy::core::engine::temp::CleanupSizeTotals {
-                        inspected_count: 0,
-                        planned_size_bytes: 0,
-                        removed_size_bytes: 0,
-                    },
-                    planned_record_count: 0,
-                    planned_file_count: 0,
-                    planned_directory_count: 0,
-                    removed_record_count: 0,
-                    removed_file_count: 0,
-                    removed_directory_count: 0,
-                    skipped_count: 0,
-                    rows: Vec::new(),
+    fn persisted_artifacts_category_publishes_a_scoped_resume_command() {
+        let args: CleanupArgs = serde_json::from_value(json!({
+            "apply": true,
+            "include": [CleanupCategoryArg::PersistedRunArtifacts],
+            "exclude": [],
+            "include_untagged": false,
+            "full": false,
+            "limit": 10,
+            "cursor": "old cursor",
+        }))
+        .unwrap();
+        let category = persisted_artifacts_category(
+            runs_service::PersistedArtifactCleanupOutcome {
+                dry_run: false,
+                artifact_root: "/tmp".into(),
+                older_than_days: 30,
+                totals: homeboy::core::engine::temp::CleanupSizeTotals {
+                    inspected_count: 0,
+                    planned_size_bytes: 0,
+                    removed_size_bytes: 0,
                 },
-                RunsResourcesOutput {
-                    command: "runs.resources",
-                    schema: "homeboy/resource-lifecycle-index/v1",
-                    mode: serde_json::from_value(json!("dry_run")).unwrap(),
-                    source_count: 1,
-                    resource_count: count,
-                    actionable_count: count,
-                    cleanup_eligible_count: count,
-                    sources: Vec::new(),
-                    resources: vec![record.clone(); count],
-                    diagnostics: Vec::new(),
-                    cleanup: None,
-                },
-                true,
-            )
-            .expect("category");
-            serde_json::to_vec(&category.output).unwrap().len()
-        };
-        assert!(evidence(10_000) < 1024, "{} bytes", evidence(10_000));
+                planned_record_count: 0,
+                planned_file_count: 0,
+                planned_directory_count: 0,
+                removed_record_count: 0,
+                removed_file_count: 0,
+                removed_directory_count: 0,
+                skipped_count: 0,
+                rows: Vec::new(),
+                next_cursor: Some("new cursor".into()),
+            },
+            &args,
+        )
+        .expect("category");
+        assert!(is_bounded_continuation(&category));
+        assert_eq!(category.continuation_command, "homeboy cleanup --include persisted-run-artifacts --apply --limit 10 --cursor 'new cursor'");
     }
 
     /// A runtime-tmp pass that stopped with inventory left must say so. The
@@ -7067,7 +7144,16 @@ mod tests {
     #[test]
     fn automatic_retention_rotation_resumes_at_the_first_deferred_phase() {
         let canonical = automatic_retention_rotation(None);
-        assert_eq!(canonical[0], AutomaticRetentionPhase::RepoArtifacts);
+        assert_eq!(
+            &canonical[..4],
+            &[
+                AutomaticRetentionPhase::CargoTargets,
+                AutomaticRetentionPhase::RuntimeTmpRetention,
+                AutomaticRetentionPhase::Category(CleanupCategoryArg::RuntimeTmp),
+                AutomaticRetentionPhase::Category(CleanupCategoryArg::ControllerScratch),
+            ]
+        );
+        assert!(canonical.contains(&AutomaticRetentionPhase::RepoArtifacts));
         assert_eq!(
             canonical.len(),
             AUTOMATIC_RETENTION_CATEGORIES.len() + 3,

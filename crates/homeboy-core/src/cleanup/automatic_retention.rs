@@ -104,6 +104,8 @@ struct AutomaticRetentionState {
     cursor: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     remote_workspace_cursors: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    category_cursors: BTreeMap<String, String>,
 }
 
 /// One admitted retention pass. It holds the kind's exclusive running lease
@@ -120,6 +122,22 @@ impl AutomaticRetentionPass {
     /// The resume cursor the previous pass of this kind left behind.
     pub fn cursor(&self) -> Option<&str> {
         self.state.cursor.as_deref()
+    }
+
+    /// Resume a paginated category independently of the phase rotation.
+    pub fn category_cursor(&self, phase: &str) -> Option<&str> {
+        self.state.category_cursors.get(phase).map(String::as_str)
+    }
+
+    /// Save the next page, or clear the cursor when the category finishes.
+    pub fn set_category_cursor(&mut self, phase: &str, cursor: Option<&str>) {
+        if let Some(cursor) = cursor {
+            self.state
+                .category_cursors
+                .insert(phase.to_owned(), cursor.to_owned());
+        } else {
+            self.state.category_cursors.remove(phase);
+        }
     }
 
     /// Remote workspace scan positions, keyed by runner id.

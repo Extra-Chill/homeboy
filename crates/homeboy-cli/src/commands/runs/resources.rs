@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 
 use clap::Args;
 use homeboy::core::observation::{ObservationStore, RunListFilter, RunStatus};
-use homeboy::core::paths::PathRoots;
 use homeboy::core::resource_cleanup_intent::ResourceCleanupIntent;
 use homeboy::core::resource_lifecycle_index::{
     resource_lifecycle_index_from_artifacts, resource_lifecycle_record_is_actionable,
@@ -186,12 +185,6 @@ pub struct RunsResourcesDiagnosticOutput {
     pub safe_cleanup_command: Option<String>,
     pub reconcile_command: String,
     pub force_release_warning: String,
-}
-
-pub(crate) fn runs_resources(args: RunsResourcesArgs) -> CmdResult<RunsOutput> {
-    let roots = PathRoots::from_environment()?;
-    let store = ObservationStore::open_initialized_in_roots(&roots)?;
-    runs_resources_in_store(&store, roots.config(), args)
 }
 
 pub(crate) fn runs_resources_in_store(
@@ -958,10 +951,16 @@ mod tests {
     #[test]
     fn sample_resources_output_is_contract_valid() {
         homeboy::core::test_support::with_isolated_home(|_| {
-            let (RunsOutput::Resources(output), exit_code) = runs_resources(RunsResourcesArgs {
-                sample: true,
-                ..Default::default()
-            })
+            let roots = homeboy::core::paths::PathRoots::from_environment().unwrap();
+            let store = ObservationStore::open_initialized_in_roots(&roots).unwrap();
+            let (RunsOutput::Resources(output), exit_code) = runs_resources_in_store(
+                &store,
+                roots.config(),
+                RunsResourcesArgs {
+                    sample: true,
+                    ..Default::default()
+                },
+            )
             .expect("sample resources") else {
                 panic!("expected resources output");
             };

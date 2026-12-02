@@ -374,6 +374,7 @@ pub fn admit_reconstructable_artifact_work_in_root(
             &repository_roots,
             &retention,
             automatic_retention_deadline(&retention),
+            None,
         )?;
     }
 
@@ -425,9 +426,12 @@ pub fn try_run_automatic_artifact_retention_in_root(
     data_root: &Path,
     roots: Vec<PathBuf>,
     deadline: Option<SystemTime>,
+    cursor: Option<ArtifactCleanupCursor>,
 ) -> Result<Option<ArtifactCleanupOutput>> {
     let retention = crate::defaults::load_config().retention;
-    try_run_automatic_artifact_retention_with_config(data_root, &roots, &retention, deadline)
+    try_run_automatic_artifact_retention_with_config(
+        data_root, &roots, &retention, deadline, cursor,
+    )
 }
 
 fn try_run_automatic_artifact_retention_with_config(
@@ -435,6 +439,7 @@ fn try_run_automatic_artifact_retention_with_config(
     roots: &[PathBuf],
     retention: &crate::defaults::RetentionConfig,
     deadline: Option<SystemTime>,
+    cursor: Option<ArtifactCleanupCursor>,
 ) -> Result<Option<ArtifactCleanupOutput>> {
     let Ok(_admission) = AUTOMATIC_ARTIFACT_RETENTION_ADMISSION
         .get_or_init(|| Mutex::new(()))
@@ -455,7 +460,7 @@ fn try_run_automatic_artifact_retention_with_config(
     let Some(_cross_process_owner) = FsIndexLock::try_acquire_in(data, lock)? else {
         return Ok(None);
     };
-    run_automatic_artifact_retention_at(data, roots, retention, deadline).map(Some)
+    run_automatic_artifact_retention_at(data, roots, retention, deadline, cursor).map(Some)
 }
 
 fn existing_unique_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
@@ -653,7 +658,13 @@ fn run_automatic_artifact_retention_in(
     retention: &crate::defaults::RetentionConfig,
     deadline: Option<SystemTime>,
 ) -> Result<ArtifactCleanupOutput> {
-    run_automatic_artifact_retention_at(&crate::paths::homeboy_data()?, roots, retention, deadline)
+    run_automatic_artifact_retention_at(
+        &crate::paths::homeboy_data()?,
+        roots,
+        retention,
+        deadline,
+        None,
+    )
 }
 
 fn run_automatic_artifact_retention_at(
@@ -661,6 +672,7 @@ fn run_automatic_artifact_retention_at(
     roots: &[PathBuf],
     retention: &crate::defaults::RetentionConfig,
     deadline: Option<SystemTime>,
+    cursor: Option<ArtifactCleanupCursor>,
 ) -> Result<ArtifactCleanupOutput> {
     // Resolve the shared cleanup policy before acquiring a cleanup run or
     // inspecting paths. Invalid persisted policy must never reach deletion.
@@ -671,12 +683,12 @@ fn run_automatic_artifact_retention_at(
                 .duration_since(SystemTime::now())
                 .unwrap_or(Duration::ZERO)
     });
-    let options = ArtifactCleanupOptions {
+    let mut options = ArtifactCleanupOptions {
         apply: true,
         scope: ArtifactCleanupScope::RepositoryWorktrees,
         sort: ArtifactCleanupSort::Size,
         limit: Some(policy.scan_limit()),
-        cursor: None,
+        cursor,
         ..Default::default()
     };
     let automatic_policy = AutomaticArtifactRetentionPolicy {
@@ -726,6 +738,15 @@ fn run_automatic_artifact_retention_at(
                 None,
             )
         })?;
+        worktrees.sort_by(|left, right| left.path.cmp(&right.path));
+        // A registry change can invalidate the repository behind a saved cursor.
+        if options
+            .cursor
+            .as_ref()
+            .is_some_and(|cursor| cursor.root != root.to_string_lossy())
+        {
+            options.cursor = None;
+        }
         cleanup_artifacts_in_worktrees_with_active(
             root,
             worktrees,
@@ -4300,6 +4321,7 @@ mod tests {
                 &homeboy_paths::homeboy_data().expect("data root"),
                 &[repo.path().to_path_buf()],
                 &crate::defaults::RetentionConfig::default(),
+                None,
                 None,
             )
             .expect("busy admission is not an error");

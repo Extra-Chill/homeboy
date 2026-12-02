@@ -179,6 +179,7 @@ pub struct ArtifactCleanupFilter {
     pub run_kind: Option<String>,
     pub component_id: Option<String>,
     pub limit: Option<i64>,
+    pub after: Option<(String, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
