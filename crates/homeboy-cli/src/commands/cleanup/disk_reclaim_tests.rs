@@ -82,6 +82,142 @@ fn planned_worktrees(task_worktrees: &Value) -> Vec<PathBuf> {
 }
 
 #[test]
+fn automatic_retention_resumes_repo_artifacts_across_registered_roots() {
+    with_isolated_home(|home| {
+        let mut config = defaults::load_config();
+        // Bound the page deterministically, without relying on Git being slow.
+        config.retention.limit = 1;
+        config.retention.reconstructable_artifact_days = 2;
+        config.retention.reconstructable_artifact_reserve_bytes = 0;
+        defaults::save_config(&config).expect("save retention policy");
+
+        let old = SystemTime::now() - Duration::from_secs(3 * 86_400);
+        let mut eligible = Vec::new();
+        let mut protected = Vec::new();
+        for index in 0..3 {
+            let component = format!("repo-{index}");
+            let repo = home.path().join(&component);
+            std::fs::create_dir(&repo).unwrap();
+            git(&repo, &["init", "-b", "main"]);
+            std::fs::write(repo.join(".gitignore"), "target/\n").unwrap();
+            git(&repo, &["add", ".gitignore"]);
+            git(&repo, &["commit", "-m", "initial"]);
+            write_component_registration(home.path(), &component, &repo);
+
+            for branch in ["old", "fresh"] {
+                let handle = format!("{component}@{branch}");
+                let worktree = home.path().join(&handle);
+                git(
+                    &repo,
+                    &["worktree", "add", "-b", branch, worktree.to_str().unwrap()],
+                );
+                let run = format!("finished-{handle}");
+                homeboy::core::worktree::import(homeboy::core::worktree::WorktreeImportOptions {
+                    component_id: component.clone(),
+                    handle: handle.clone(),
+                    path: worktree.display().to_string(),
+                    branch: branch.into(),
+                    base_ref: "main".into(),
+                    task_url: None,
+                    owner_run_ref: Some(run.clone()),
+                    cleanup_policy: homeboy::core::worktree::CleanupPolicy::PreserveOnFailure,
+                    created_at: None,
+                })
+                .expect("register linked worktree");
+                homeboy::core::worktree::finalize_provider_lifecycle(
+                    &handle,
+                    &run,
+                    homeboy::core::worktree_provider::WorktreeTerminalDisposition::Succeeded,
+                )
+                .expect("finalize worktree owner");
+                let target = write_retention_target(&worktree);
+                if branch == "old" {
+                    backdate_retention_target(&target, old);
+                    eligible.push(target);
+                } else {
+                    protected.push(target);
+                }
+            }
+            let caller_target = write_retention_target(&repo);
+            backdate_retention_target(&caller_target, old);
+            protected.push(caller_target);
+        }
+
+        let mut last_cursor = Value::Null;
+        let mut completed = false;
+        let mut reclaimed = 0;
+        for page in 0..12 {
+            let (output, _) = automatic_retention().expect("controller retention pass");
+            let artifacts = &output["repo_artifacts"];
+            if artifacts["status"] == "deferred" {
+                continue;
+            }
+            assert_eq!(artifacts["inspected_count"], 1, "{artifacts:#}");
+            let cursor = &artifacts["next_cursor"];
+            assert_ne!(cursor, &last_cursor, "pass {page} must advance");
+            let store =
+                homeboy::core::observation::ObservationStore::open_initialized_for_lifecycle()
+                    .unwrap();
+            let record = store
+                .coordination_record(cleanup::AUTOMATIC_RETENTION_NAMESPACE, "controller")
+                .unwrap()
+                .expect("controller coordination record");
+            assert_eq!(cursor, &record.payload["repo_artifacts_cursor"]);
+            reclaimed += artifacts["applied_count"].as_u64().unwrap();
+            if artifacts["scan_complete"] == true {
+                assert!(cursor.is_null(), "a complete sweep clears the cursor");
+                completed = true;
+                break;
+            }
+            assert_eq!(
+                output["status"], "partial",
+                "incomplete inventory must be visible"
+            );
+            last_cursor = cursor.clone();
+        }
+        assert!(completed, "the bounded pages must finish the inventory");
+        assert_eq!(reclaimed, eligible.len() as u64);
+        assert!(eligible.iter().all(|target| !target.exists()));
+        assert!(protected.iter().all(|target| target.exists()));
+
+        let first_target = write_retention_target(eligible[0].parent().unwrap());
+        backdate_retention_target(&first_target, old);
+        for _ in 0..4 {
+            automatic_retention().expect("next sweep");
+            if !first_target.exists() {
+                break;
+            }
+        }
+        assert!(!first_target.exists());
+    });
+}
+
+fn write_retention_target(worktree: &Path) -> PathBuf {
+    let target = worktree.join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(
+        target.join("CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .unwrap();
+    std::fs::write(target.join("artifact"), "rebuildable").unwrap();
+    target
+}
+
+fn backdate_retention_target(target: &Path, old: SystemTime) {
+    for path in [
+        target.to_path_buf(),
+        target.join("artifact"),
+        target.join("CACHEDIR.TAG"),
+    ] {
+        std::fs::File::open(path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+}
+
+#[test]
 fn bare_cleanup_reclaims_idle_cook_baselines() {
     with_isolated_home(|home| {
         let repo = home.path().join("source");

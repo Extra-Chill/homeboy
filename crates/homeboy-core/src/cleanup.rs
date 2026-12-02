@@ -375,6 +375,7 @@ pub fn admit_reconstructable_artifact_work_in_root(
             &repository_roots,
             &retention,
             automatic_retention_deadline(&retention),
+            None,
         )?;
     }
 
@@ -426,9 +427,12 @@ pub fn try_run_automatic_artifact_retention_in_root(
     data_root: &Path,
     roots: Vec<PathBuf>,
     deadline: Option<SystemTime>,
+    cursor: Option<ArtifactCleanupCursor>,
 ) -> Result<Option<ArtifactCleanupOutput>> {
     let retention = crate::defaults::load_config().retention;
-    try_run_automatic_artifact_retention_with_config(data_root, &roots, &retention, deadline)
+    try_run_automatic_artifact_retention_with_config(
+        data_root, &roots, &retention, deadline, cursor,
+    )
 }
 
 fn try_run_automatic_artifact_retention_with_config(
@@ -436,6 +440,7 @@ fn try_run_automatic_artifact_retention_with_config(
     roots: &[PathBuf],
     retention: &crate::defaults::RetentionConfig,
     deadline: Option<SystemTime>,
+    cursor: Option<ArtifactCleanupCursor>,
 ) -> Result<Option<ArtifactCleanupOutput>> {
     let Ok(_admission) = AUTOMATIC_ARTIFACT_RETENTION_ADMISSION
         .get_or_init(|| Mutex::new(()))
@@ -456,7 +461,7 @@ fn try_run_automatic_artifact_retention_with_config(
     let Some(_cross_process_owner) = FsIndexLock::try_acquire_in(data, lock)? else {
         return Ok(None);
     };
-    run_automatic_artifact_retention_at(data, roots, retention, deadline).map(Some)
+    run_automatic_artifact_retention_at(data, roots, retention, deadline, cursor).map(Some)
 }
 
 fn existing_unique_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
@@ -654,7 +659,13 @@ fn run_automatic_artifact_retention_in(
     retention: &crate::defaults::RetentionConfig,
     deadline: Option<SystemTime>,
 ) -> Result<ArtifactCleanupOutput> {
-    run_automatic_artifact_retention_at(&crate::paths::homeboy_data()?, roots, retention, deadline)
+    run_automatic_artifact_retention_at(
+        &crate::paths::homeboy_data()?,
+        roots,
+        retention,
+        deadline,
+        None,
+    )
 }
 
 fn run_automatic_artifact_retention_at(
@@ -662,6 +673,7 @@ fn run_automatic_artifact_retention_at(
     roots: &[PathBuf],
     retention: &crate::defaults::RetentionConfig,
     deadline: Option<SystemTime>,
+    cursor: Option<ArtifactCleanupCursor>,
 ) -> Result<ArtifactCleanupOutput> {
     // Resolve the shared cleanup policy before acquiring a cleanup run or
     // inspecting paths. Invalid persisted policy must never reach deletion.
@@ -675,9 +687,8 @@ fn run_automatic_artifact_retention_at(
     let options = ArtifactCleanupOptions {
         apply: true,
         scope: ArtifactCleanupScope::RepositoryWorktrees,
-        sort: ArtifactCleanupSort::Size,
         limit: Some(policy.scan_limit()),
-        cursor: None,
+        cursor,
         ..Default::default()
     };
     let automatic_policy = AutomaticArtifactRetentionPolicy {
@@ -689,47 +700,9 @@ fn run_automatic_artifact_retention_at(
     let registry_quarantines =
         crate::worktree::reconcile_malformed_task_worktree_records_in_root(true, data_root)?;
     crate::worktree::with_task_worktree_registry_read_lock_in_root(data_root, || {
-        let mut worktrees = Vec::new();
-        let mut root = None;
-        for candidate_root in roots {
-            let Ok(root_path) = git_root(candidate_root) else {
-                continue;
-            };
-            root.get_or_insert_with(|| root_path.clone());
-            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                break;
-            }
-            worktrees.extend(discover_worktrees(&root_path)?);
-        }
-        let mut seen_worktrees = HashSet::new();
-        worktrees.retain(|worktree| seen_worktrees.insert(canonical_or_owned(&worktree.path)));
-        // Unattended retention reclaims only checkouts Homeboy created. Other
-        // worktrees of the same repository are caller-owned: an operator's
-        // checkout used as a workflow `cwd` lost its `node_modules` mid-run
-        // because it merely shared a repository with a Cook (#17871).
-        // `homeboy cleanup artifacts --path` still targets them explicitly.
-        let listing = crate::worktree::list_unlocked_in_root(data_root);
-        let recorded: HashSet<PathBuf> = listing
-            .as_ref()
-            .map(|listing| {
-                listing
-                    .worktrees
-                    .iter()
-                    .map(|record| canonical_or_owned(Path::new(&record.worktree_path)))
-                    .collect()
-            })
-            .unwrap_or_default();
-        worktrees.retain(|worktree| homeboy_owns_worktree(&worktree.path, data_root, &recorded));
-        let root = root.ok_or_else(|| {
-            Error::validation_invalid_argument(
-                "roots",
-                "automatic artifact retention requires at least one repository root",
-                None,
-                None,
-            )
-        })?;
-        cleanup_artifacts_in_worktrees_with_active(
-            root,
+        let worktrees = discover_repo_artifact_worktrees(roots, data_root, true)?;
+        let mut output = cleanup_artifacts_in_worktrees_with_active(
+            data_root.to_path_buf(),
             worktrees,
             &options,
             false,
@@ -742,7 +715,10 @@ fn run_automatic_artifact_retention_at(
             },
             ActiveWorktrees::resolve_in_root(data_root),
             Some(data_root),
-        )
+        )?;
+        output.next_command = (!output.scan_complete || output.remaining_count > 0)
+            .then(|| "homeboy cleanup automatic-retention".to_string());
+        Ok(output)
     })
 }
 
@@ -808,6 +784,8 @@ pub struct ArtifactCleanupOutput {
     pub worktree_count: usize,
     /// Number of artifact paths that reached bounded Git and usage inspection.
     pub inspected_count: usize,
+    /// Number of worktrees entered, including those with no declared artifacts on disk.
+    pub inspected_worktree_count: usize,
     /// False when the automatic inspection budget or runtime deadline stopped
     /// discovery. Counts and estimates then describe only the inspected prefix.
     pub scan_complete: bool,
@@ -1229,6 +1207,19 @@ fn canonical_or_owned(path: &Path) -> PathBuf {
 }
 
 pub fn cleanup_artifacts(options: ArtifactCleanupOptions) -> Result<ArtifactCleanupOutput> {
+    cleanup_artifact_checkouts(options, false)
+}
+
+/// Aggregate repo-artifacts inventory. The operator's sweep also includes
+/// caller-owned Git worktrees, unlike unattended retention.
+pub fn cleanup_repo_artifacts(options: ArtifactCleanupOptions) -> Result<ArtifactCleanupOutput> {
+    cleanup_artifact_checkouts(options, true)
+}
+
+fn cleanup_artifact_checkouts(
+    options: ArtifactCleanupOptions,
+    repo_sweep: bool,
+) -> Result<ArtifactCleanupOutput> {
     let registry_quarantines =
         crate::worktree::reconcile_malformed_task_worktree_records(options.apply)?;
     if options.apply {
@@ -1238,6 +1229,13 @@ pub fn cleanup_artifacts(options: ArtifactCleanupOptions) -> Result<ArtifactClea
         let root = resolve_root(&options)?;
         let worktrees = match options.scope {
             ArtifactCleanupScope::ExactCheckout => vec![WorktreeInfo { path: root.clone() }],
+            ArtifactCleanupScope::RepositoryWorktrees if repo_sweep => {
+                discover_repo_artifact_worktrees(
+                    std::slice::from_ref(&root),
+                    &crate::paths::homeboy_data()?,
+                    false,
+                )?
+            }
             ArtifactCleanupScope::RepositoryWorktrees => discover_worktrees(&root)?,
         };
         let bounds = ArtifactInventoryBounds {
@@ -1792,13 +1790,27 @@ fn cleanup_artifacts_in_worktrees_with_active(
             .get(start)
             .is_some_and(|worktree| cursor.worktree == worktree.path.to_string_lossy())
     };
+    let automatic = automatic_policy.is_some();
+    let cursor_for = |worktree: &WorktreeInfo, relative_path, measurement| {
+        repository_artifact_cursor(
+            &root,
+            worktree,
+            relative_path,
+            measurement,
+            options,
+            automatic,
+        )
+    };
     let measurement_checkpoint = options
         .cursor
         .as_ref()
         .filter(resumes_cursor_worktree)
         .filter(|cursor| cursor.measurement_ref.is_some() || cursor.measurement_checksum.is_some())
-        .map(|cursor| load_artifact_measurement_checkpoint(&root, cursor))
-        .transpose()?;
+        .map(|cursor| load_artifact_measurement_checkpoint(&root, cursor, automatic));
+    let measurement_checkpoint = match measurement_checkpoint.transpose() {
+        Err(_) if automatic => None, // A lost checkpoint can be remeasured.
+        result => result?,
+    };
     let resumed_relative_path = options
         .cursor
         .as_ref()
@@ -1820,9 +1832,9 @@ fn cleanup_artifacts_in_worktrees_with_active(
     let mut candidates = Vec::new();
     let mut skipped = Vec::new();
     let mut inspected_count = 0;
-    // A cursor past the last worktree resumes into an empty, finished slice.
-    let mut scan_complete =
-        inspection_limit.is_none() || !worktrees.is_empty() || options.cursor.is_some();
+    let mut inspected_worktree_count = 0;
+    // An empty inventory (including a cursor past the last path) is complete.
+    let mut scan_complete = true;
     let cleanup_run = options
         .apply
         .then(|| start_artifact_cleanup_run(&root, data_root))
@@ -1859,15 +1871,14 @@ fn cleanup_artifacts_in_worktrees_with_active(
         if !enters_on_expired_budget && deadline.is_some_and(|deadline| Instant::now() >= deadline)
         {
             scan_complete = false;
-            next_cursor = repository_artifact_cursor(&root, worktree, None, None, options)?;
+            next_cursor = cursor_for(worktree, None, None)?;
             break;
         }
         let remaining_inspections =
             inspection_limit.map(|limit| limit.saturating_sub(inspected_count));
         if remaining_inspections == Some(0) {
             scan_complete = false;
-            next_cursor = repository_artifact_cursor(
-                &root,
+            next_cursor = cursor_for(
                 worktree,
                 (index == 0)
                     .then(|| resumed_relative_path.clone())
@@ -1879,13 +1890,13 @@ fn cleanup_artifacts_in_worktrees_with_active(
                             .map(|checkpoint| checkpoint.measurement.clone())
                     })
                     .flatten(),
-                options,
             )?;
             break;
         }
         // A single stale/non-Git/vanished worktree candidate must not abort the
         // whole batch: classify it, record a bounded diagnostic, and continue so
         // independent valid worktrees are still cleaned (#9925).
+        inspected_worktree_count += 1;
         match collect_worktree_candidates_bounded(
             worktree,
             options,
@@ -1938,26 +1949,14 @@ fn cleanup_artifacts_in_worktrees_with_active(
                 skipped.extend(worktree_skipped);
                 if !worktree_scan_complete {
                     scan_complete = false;
-                    next_cursor = repository_artifact_cursor(
-                        &root,
-                        worktree,
-                        next_relative_path,
-                        measurement,
-                        options,
-                    )?;
+                    next_cursor = cursor_for(worktree, next_relative_path, measurement)?;
                     break;
                 }
                 if inspection_limit.is_some_and(|limit| inspected_count >= limit)
                     && index + 1 < worktrees.len()
                 {
                     scan_complete = false;
-                    next_cursor = repository_artifact_cursor(
-                        &root,
-                        &worktrees[index + 1],
-                        None,
-                        None,
-                        options,
-                    )?;
+                    next_cursor = cursor_for(&worktrees[index + 1], None, None)?;
                     break;
                 }
             }
@@ -1967,10 +1966,10 @@ fn cleanup_artifacts_in_worktrees_with_active(
                     format!("worktree could not be inspected and was skipped: {error}"),
                 ));
                 if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                    scan_complete = false;
+                    scan_complete = index + 1 == worktrees.len();
                     next_cursor = worktrees
                         .get(index + 1)
-                        .map(|next| repository_artifact_cursor(&root, next, None, None, options))
+                        .map(|next| cursor_for(next, None, None))
                         .transpose()?
                         .flatten();
                     break;
@@ -2049,6 +2048,7 @@ fn cleanup_artifacts_in_worktrees_with_active(
     let remaining_candidate_bytes = remaining_candidate_bytes + bounded_remaining_bytes;
     let summary = cleanup_summary(
         &root,
+        automatic,
         options.apply,
         reclaimed_bytes,
         remaining_count,
@@ -2062,6 +2062,7 @@ fn cleanup_artifacts_in_worktrees_with_active(
         root: root.to_string_lossy().to_string(),
         worktree_count: total_worktree_count,
         inspected_count,
+        inspected_worktree_count,
         scan_complete,
         next_cursor: next_cursor.clone(),
         candidate_count: candidates.len(),
@@ -2121,6 +2122,7 @@ fn artifact_cleanup_cursor(
     next_relative_path: Option<String>,
     measurement: Option<ArtifactMeasurementCursor>,
     options: &ArtifactCleanupOptions,
+    automatic: bool,
 ) -> Result<ArtifactCleanupCursor> {
     let (measurement_ref, measurement_checksum) = match measurement {
         Some(measurement) => write_artifact_measurement_checkpoint(
@@ -2132,6 +2134,7 @@ fn artifact_cleanup_cursor(
                 )
             })?,
             measurement,
+            automatic,
         )?,
         None => (None, None),
     };
@@ -2147,7 +2150,11 @@ fn artifact_cleanup_cursor(
     })
 }
 
-fn artifact_measurement_checkpoint_path(root: &Path, reference: &str) -> Result<PathBuf> {
+fn artifact_measurement_checkpoint_path(
+    root: &Path,
+    reference: &str,
+    automatic: bool,
+) -> Result<PathBuf> {
     let reference = uuid::Uuid::parse_str(reference).map_err(|_| {
         Error::validation_invalid_argument(
             "cursor",
@@ -2156,9 +2163,11 @@ fn artifact_measurement_checkpoint_path(root: &Path, reference: &str) -> Result<
             None,
         )
     })?;
-    Ok(cleanup_session_state_path(root)?.with_file_name(format!(
-        "homeboy-cleanup-artifacts-measurement-{reference}.json"
-    )))
+    Ok(
+        artifact_state_path(root, automatic)?.with_file_name(format!(
+            "homeboy-cleanup-artifacts-measurement-{reference}.json"
+        )),
+    )
 }
 
 fn measurement_checkpoint_checksum(bytes: &[u8]) -> String {
@@ -2170,6 +2179,7 @@ fn write_artifact_measurement_checkpoint(
     worktree: &Path,
     relative_path: &str,
     measurement: ArtifactMeasurementCursor,
+    automatic: bool,
 ) -> Result<(Option<String>, Option<String>)> {
     let reference = uuid::Uuid::new_v4().to_string();
     let checkpoint = ArtifactMeasurementCheckpoint {
@@ -2184,7 +2194,7 @@ fn write_artifact_measurement_checkpoint(
             Some("serialize artifact cleanup measurement checkpoint".to_string()),
         )
     })?;
-    let path = artifact_measurement_checkpoint_path(root, &reference)?;
+    let path = artifact_measurement_checkpoint_path(root, &reference, automatic)?;
     if path.exists() {
         return Err(Error::internal_unexpected(
             "artifact cleanup measurement checkpoint reference already exists",
@@ -2209,6 +2219,7 @@ fn write_artifact_measurement_checkpoint(
 fn load_artifact_measurement_checkpoint(
     root: &Path,
     cursor: &ArtifactCleanupCursor,
+    automatic: bool,
 ) -> Result<LoadedArtifactMeasurementCheckpoint> {
     let (reference, checksum) = match (&cursor.measurement_ref, &cursor.measurement_checksum) {
         (None, None) => {
@@ -2233,7 +2244,7 @@ fn load_artifact_measurement_checkpoint(
             ))
         }
     };
-    let path = artifact_measurement_checkpoint_path(root, reference)?;
+    let path = artifact_measurement_checkpoint_path(root, reference, automatic)?;
     let bytes = fs::read(&path).map_err(|_| {
         Error::validation_invalid_argument(
             "cursor",
@@ -2282,9 +2293,19 @@ fn repository_artifact_cursor(
     next_relative_path: Option<String>,
     measurement: Option<ArtifactMeasurementCursor>,
     options: &ArtifactCleanupOptions,
+    automatic: bool,
 ) -> Result<Option<ArtifactCleanupCursor>> {
     (options.scope == ArtifactCleanupScope::RepositoryWorktrees)
-        .then(|| artifact_cleanup_cursor(root, worktree, next_relative_path, measurement, options))
+        .then(|| {
+            artifact_cleanup_cursor(
+                root,
+                worktree,
+                next_relative_path,
+                measurement,
+                options,
+                automatic,
+            )
+        })
         .transpose()
 }
 
@@ -2422,6 +2443,7 @@ fn order_and_limit_candidates(
 
 fn cleanup_summary(
     root: &Path,
+    automatic: bool,
     apply: bool,
     invocation_reclaimed_bytes: u64,
     remaining_candidate_count: usize,
@@ -2432,7 +2454,7 @@ fn cleanup_summary(
     let mut previous_session_reclaimed_bytes = 0;
     let mut cumulative_session_reclaimed_bytes = invocation_reclaimed_bytes;
 
-    match cleanup_session_state_path(root) {
+    match artifact_state_path(root, automatic) {
         Ok(path) => {
             session_state_path = Some(path.to_string_lossy().to_string());
             let mut state = read_cleanup_session_state(&path);
@@ -2463,6 +2485,13 @@ fn cleanup_summary(
         session_state_path,
         session_state_error,
     }
+}
+
+fn artifact_state_path(root: &Path, automatic: bool) -> Result<PathBuf> {
+    if automatic {
+        return Ok(root.join("automatic-repo-artifacts-session.json"));
+    }
+    cleanup_session_state_path(root)
 }
 
 fn cleanup_session_state_path(root: &Path) -> Result<PathBuf> {
@@ -2725,6 +2754,103 @@ fn resolve_root(options: &ArtifactCleanupOptions) -> Result<PathBuf> {
     git_root(&start)
 }
 
+/// Start with persisted task worktrees, supplementing them with local Git
+/// registrations for checkouts without a Homeboy record. No Git subprocess is
+/// needed per configured root before the first artifact inspection.
+fn discover_repo_artifact_worktrees(
+    roots: &[PathBuf],
+    data_root: &Path,
+    owned_only: bool,
+) -> Result<Vec<WorktreeInfo>> {
+    let registered = crate::worktree::list_unlocked_in_root(data_root)?;
+    let recorded: HashSet<_> = registered
+        .worktrees
+        .iter()
+        .map(|record| canonical_or_owned(Path::new(&record.worktree_path)))
+        .collect();
+    let mut paths = HashSet::new();
+    let mut common_dirs = HashSet::new();
+    for root in roots
+        .iter()
+        .filter(|root| root.is_absolute() && root.is_dir())
+    {
+        let root = canonical_or_owned(root);
+        if let Some((checkout, common)) = root
+            .ancestors()
+            .find_map(|path| checkout_common_dir(path).map(|common| (path, common)))
+        {
+            paths.insert(checkout.to_path_buf());
+            common_dirs.insert(common);
+        }
+    }
+    paths.extend(
+        recorded
+            .iter()
+            .filter(|path| {
+                path.is_absolute()
+                    && checkout_common_dir(path).is_some_and(|common| common_dirs.contains(&common))
+            })
+            .cloned(),
+    );
+    for common in common_dirs {
+        if common.file_name().is_some_and(|name| name == ".git") {
+            if let Some(primary) = common
+                .parent()
+                .filter(|primary| checkout_common_dir(primary).as_ref() == Some(&common))
+            {
+                paths.insert(primary.to_path_buf());
+            }
+        }
+        let Ok(entries) = fs::read_dir(common.join("worktrees")) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let registration = entry.path();
+            let Some(gitfile) = read_git_path(&registration, "gitdir", "") else {
+                continue;
+            };
+            let Some(checkout) = gitfile.parent() else {
+                continue;
+            };
+            if gitfile.file_name().is_some_and(|name| name == ".git")
+                && read_git_path(checkout, ".git", "gitdir:").as_deref() == Some(&registration)
+            {
+                paths.insert(checkout.to_path_buf());
+            }
+        }
+    }
+    // Sharing a repository with a Cook does not confer ownership (#17871).
+    let mut worktrees: Vec<_> = paths
+        .into_iter()
+        .filter(|path| !owned_only || homeboy_owns_worktree(path, data_root, &recorded))
+        .map(|path| WorktreeInfo { path })
+        .collect();
+    sort_artifact_worktrees(&mut worktrees);
+    Ok(worktrees)
+}
+
+fn checkout_common_dir(checkout: &Path) -> Option<PathBuf> {
+    let dot_git = checkout.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        dot_git.canonicalize().ok()?
+    } else {
+        read_git_path(checkout, ".git", "gitdir:")?
+    };
+    if !git_dir.join("HEAD").is_file() {
+        return None;
+    }
+    Some(read_git_path(&git_dir, "commondir", "").unwrap_or(git_dir))
+}
+
+fn read_git_path(directory: &Path, file: &str, prefix: &str) -> Option<PathBuf> {
+    let raw = fs::read_to_string(directory.join(file)).ok()?;
+    let path = raw.trim().strip_prefix(prefix)?.trim();
+    if path.is_empty() {
+        return None;
+    }
+    directory.join(path).canonicalize().ok()
+}
+
 fn discover_worktrees(root: &Path) -> Result<Vec<WorktreeInfo>> {
     let output = git::run_git(
         root,
@@ -2744,14 +2870,17 @@ fn discover_worktrees(root: &Path) -> Result<Vec<WorktreeInfo>> {
             path: root.to_path_buf(),
         });
     }
-    // Path order is the cursor order: a resumed pass starts at the first path
-    // at or after the cursor's worktree.
+    sort_artifact_worktrees(&mut worktrees);
+    Ok(worktrees)
+}
+
+fn sort_artifact_worktrees(worktrees: &mut [WorktreeInfo]) {
+    // Path order is the cursor order.
     worktrees.sort_by(|left, right| {
         left.path
             .to_string_lossy()
             .cmp(&right.path.to_string_lossy())
     });
-    Ok(worktrees)
 }
 
 pub fn artifact_declarations(worktree: &Path) -> Result<Vec<ArtifactDeclaration>> {
@@ -3667,8 +3796,11 @@ mod tests {
             assert_eq!(output.inspected_count, 1);
             assert!(!output.scan_complete);
             assert!(output.next_command.is_some());
-            assert!(!small.path().join("target").exists());
-            assert!(large.path().join("target").exists());
+            assert_ne!(
+                small.path().join("target").exists(),
+                large.path().join("target").exists(),
+                "exactly one root fits on this page"
+            );
         });
     }
 
@@ -3800,9 +3932,10 @@ mod tests {
     }
 
     #[test]
-    fn exhausted_automatic_deadline_reports_partial_inventory_without_deleting() {
+    fn exhausted_automatic_deadline_checkpoints_the_first_owned_worktree() {
         crate::test_support::with_isolated_home(|_| {
             let repo = git_repo();
+            crate::worktree::record_removed_for_test("fixture-idle", repo.path());
             write_file(&repo.path().join("target/debug/app"), "artifact");
             let retention = crate::defaults::RetentionConfig {
                 automatic_retention_max_run_seconds: 0,
@@ -3818,9 +3951,10 @@ mod tests {
             .expect("expired retention remains a bounded partial pass");
 
             assert!(!output.scan_complete);
-            assert_eq!(output.inspected_count, 0);
+            assert_eq!(output.inspected_count, 1);
+            assert_eq!(output.inspected_worktree_count, 1);
             assert_eq!(output.applied_count, 0);
-            assert!(output.next_command.is_some());
+            assert!(output.next_cursor.unwrap().measurement_ref.is_some());
             assert!(repo.path().join("target/debug/app").exists());
         });
     }
@@ -4324,6 +4458,7 @@ mod tests {
                 &homeboy_paths::homeboy_data().expect("data root"),
                 &[repo.path().to_path_buf()],
                 &crate::defaults::RetentionConfig::default(),
+                None,
                 None,
             )
             .expect("busy admission is not an error");
@@ -5734,6 +5869,7 @@ mod tests {
                     .measurement_ref
                     .as_deref()
                     .expect("checkpoint reference"),
+                false,
             )
             .expect("checkpoint path");
             assert!(

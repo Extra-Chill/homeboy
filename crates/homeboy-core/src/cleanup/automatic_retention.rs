@@ -104,6 +104,8 @@ struct AutomaticRetentionState {
     cursor: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     remote_workspace_cursors: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repo_artifacts_cursor: Option<super::ArtifactCleanupCursor>,
 }
 
 /// One admitted retention pass. It holds the kind's exclusive running lease
@@ -136,6 +138,16 @@ impl AutomaticRetentionPass {
         } else {
             self.state.remote_workspace_cursors.remove(&runner_id);
         }
+    }
+
+    /// The next declaration or worktree in the controller's repo-artifact sweep.
+    pub fn repo_artifacts_cursor(&self) -> Option<&super::ArtifactCleanupCursor> {
+        self.state.repo_artifacts_cursor.as_ref()
+    }
+
+    /// Save the repo-artifact position, or clear it when the sweep is complete.
+    pub fn set_repo_artifacts_cursor(&mut self, cursor: Option<super::ArtifactCleanupCursor>) {
+        self.state.repo_artifacts_cursor = cursor;
     }
 
     /// Record the pass outcome and release the running lease.
