@@ -67,7 +67,7 @@ fn list_active_folds_attempts_into_one_row_per_cook_across_repos() {
         let (value, code) = list(&["list", "--active"]).expect("list succeeds");
         assert_eq!(code, 0);
         assert_eq!(value["count"], 2, "{value}");
-        let cooks = value["cooks"].as_array().unwrap();
+        let cooks = value["entities"].as_array().unwrap();
         assert_eq!(cooks[0]["cook_id"], "cook-beta");
         assert_eq!(cooks[0]["repo"], "beta");
         assert_eq!(cooks[0]["task_url"], beta_url);
@@ -86,10 +86,10 @@ fn list_active_folds_attempts_into_one_row_per_cook_across_repos() {
 
         let (scoped, _) = list(&["list", "--active", "--repo", "alpha"]).unwrap();
         assert_eq!(scoped["count"], 1);
-        assert_eq!(scoped["cooks"][0]["cook_id"], "cook-alpha");
+        assert_eq!(scoped["entities"][0]["cook_id"], "cook-alpha");
         let (scoped, _) = list(&["list", "--active", "--task-url", beta_url]).unwrap();
         assert_eq!(scoped["count"], 1);
-        assert_eq!(scoped["cooks"][0]["cook_id"], "cook-beta");
+        assert_eq!(scoped["entities"][0]["cook_id"], "cook-beta");
 
         let error = list(&["history"]).expect_err("history needs a task URL");
         assert!(

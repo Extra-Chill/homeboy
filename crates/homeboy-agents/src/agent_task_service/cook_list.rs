@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
-use homeboy_core::Result;
+use homeboy_core::{EntityRows, Result};
 use serde::Serialize;
 
 use super::cook_pre_provider_wait_at;
@@ -34,7 +34,9 @@ pub struct InFlightCookListOptions {
 pub struct InFlightCookList {
     pub schema: &'static str,
     pub count: usize,
-    pub cooks: Vec<InFlightCook>,
+    /// One row per Cook, under `data.entities` (#14876).
+    #[serde(flatten)]
+    pub cooks: EntityRows<InFlightCook>,
 }
 
 /// One in-flight Cook with its attempts folded in.
@@ -110,7 +112,7 @@ fn in_flight_cooks(
     InFlightCookList {
         schema: IN_FLIGHT_COOK_LIST_SCHEMA,
         count: cooks.len(),
-        cooks,
+        cooks: EntityRows::new(cooks),
     }
 }
 
