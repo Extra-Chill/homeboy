@@ -46,7 +46,14 @@ pub struct ControlPlaneRecoverParameters<G = Value, P = Value, R = Value> {
     /// gate correction.
     pub corrected_gates: Option<G>,
     pub publish: Option<P>,
-    pub replace_gates: Option<R>,
+    /// With `regate`, external candidate-bound proof recorded instead of
+    /// executing gates.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_proof: Option<R>,
+    /// With `regate`, operator authorization recorded when the gates rerun
+    /// after an interrupted execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupted_rerun_authorization: Option<String>,
     /// Per-gate wall-clock limit for a `regate`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_timeout_seconds: Option<u64>,

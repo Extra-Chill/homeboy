@@ -1137,8 +1137,7 @@ mod tests {
                 &[
                     "recover",
                     "cook-1-attempt-2",
-                    "--authorize-external-proof",
-                    "approved",
+                    "--regate",
                     "--verify",
                     "cargo test",
                 ],

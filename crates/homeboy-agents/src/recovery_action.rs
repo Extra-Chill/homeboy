@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 pub type RecoverParameters = homeboy_control_plane_contract::ControlPlaneRecoverParameters<
     crate::agent_task_gate::VerifyGateOptions,
     service::CookPublishRequest,
-    service::CookReplaceGatesRequest,
+    service::CookExternalProof,
 >;
 type Dispatcher = fn(&Value) -> Result<Option<Arc<dyn service::AgentTaskCookAttemptDispatcher>>>;
 static DISPATCHER: OnceLock<Dispatcher> = OnceLock::new();
@@ -173,10 +173,21 @@ fn execute_step(id: &str, parameters: RecoverParameters) -> Result<(Value, i32)>
                 gate_timeout_seconds: parameters.gate_timeout_seconds,
                 gate_no_progress_timeout_seconds: parameters.gate_no_progress_timeout_seconds,
                 placement: parameters.gate_placement,
+                external_proof: parameters.external_proof,
+                interrupted_rerun_authorization: parameters.interrupted_rerun_authorization,
             },
         )
     } else {
-        (parameters.corrected_gates, Default::default())
+        // Regate-only inputs reach the planner, which refuses them without
+        // `regate` rather than dropping them.
+        (
+            parameters.corrected_gates,
+            service::CookRegateInputs {
+                external_proof: parameters.external_proof,
+                interrupted_rerun_authorization: parameters.interrupted_rerun_authorization,
+                ..Default::default()
+            },
+        )
     };
     let request = service::CookRecoveryRequest {
         preflight: parameters.preflight,
@@ -191,7 +202,6 @@ fn execute_step(id: &str, parameters: RecoverParameters) -> Result<(Value, i32)>
             timeout_ms: parameters.timeout_ms,
         },
         corrected_gates,
-        replace_gates: parameters.replace_gates,
         publish: parameters.publish.unwrap_or_default(),
     };
     let (report, code) = service::recover_cook(id, request, &ControlPlaneRecoveryPerformer)?;
