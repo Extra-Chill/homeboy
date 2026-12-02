@@ -715,10 +715,11 @@ impl CookRegateInputs {
     /// The authorization recorded with the replacement gate proof. It names
     /// any replacement so reviewers can see which gates the candidate passed.
     pub fn authorization(&self) -> String {
-        let mut authorization = "recover regate recorded deterministic gates".to_string();
+        let mut authorization = super::candidate_proof::REGATE_DECLARED_AUTHORIZATION.to_string();
         if let Some(gates) = &self.gates {
             authorization = format!(
-                "recover --regate replaced the declared verify commands with: {}",
+                "{}: {}",
+                super::candidate_proof::REGATE_REPLACED_AUTHORIZATION,
                 gates
                     .verify
                     .iter()
