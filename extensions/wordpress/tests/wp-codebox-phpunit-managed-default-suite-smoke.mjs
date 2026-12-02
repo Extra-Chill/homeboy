@@ -3,8 +3,7 @@
  * config at all must run its own tests/ suite with a real count, not reach WP
  * Codebox with an empty config and report a shape-of-success zero.
  *
- * `resolveSuiteConfigHostPath` returned null for such a plugin, `phpunitXml`
- * reached WP Codebox empty, discovery found no members, and the recipe
+ * `phpunitXml` reached WP Codebox empty, discovery found no members, and the recipe
  * dispatched no steps -- a `PHPUNIT_ZERO_TESTS cause=recipe_run_no_executions`
  * that read as a completed, passing run. `extrachill-analytics` hit exactly
  * this with 46 real test files and no phpunit.xml(.dist).
@@ -191,6 +190,17 @@ try {
     const options = JSON.parse(await readFile(capturedOptions, 'utf8'));
     assert.equal(options.phpunitXml, 'phpunit-custom.xml.dist');
     assert.ok(!(options.mounts || []).some((entry) => /wp-codebox-managed-phpunit-default\.xml$/.test(entry.target)), 'no synthesis mount may be added for an explicitly declared suite');
+  }
+
+  // --- a compatible versioned config does not trigger synthesis ------------
+  {
+    await writeFile(path.join(withTests, 'phpunit.9.xml'), '<phpunit/>\n');
+    const { run, capturedOptions, capturedSynthesizedConfig } = execute('versioned-config', withTests);
+    assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+    const options = JSON.parse(await readFile(capturedOptions, 'utf8'));
+    assert.match(options.phpunitXml, /\/with-tests\/phpunit\.9\.xml$/);
+    assert.equal(await exists(capturedSynthesizedConfig), false);
+    await rm(path.join(withTests, 'phpunit.9.xml'));
   }
 
   // --- non-managed bootstrap is unaffected by the absence of a config ------
