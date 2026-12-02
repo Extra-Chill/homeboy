@@ -18071,3 +18071,117 @@ esac
         });
     }
 }
+
+/// #19592: a gated, passed candidate parked at `candidate_recoverable` after
+/// its terminal continuation stopped on a Cook policy failure takes the
+/// `publish` step. Status's recovery projection, the legal set and `recover`
+/// agree; recovery never replays provider work with `retry`.
+#[test]
+fn gated_policy_failure_candidate_publishes_instead_of_retrying() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let cook_id = "cook-19592";
+        let run_id = "cook-19592-attempt-1";
+        let target = tempfile::tempdir().expect("fixture target");
+        let mut options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
+        options.identity.initial_run_id = run_id.to_string();
+        options.identity.initial_plan.tasks[0].executor.model = Some("fixture-model".to_string());
+        persist_initial_recipe(&options).expect("persist recipe");
+        agent_task_lifecycle::submit_plan(&options.identity.initial_plan, Some(run_id))
+            .expect("submit run");
+        agent_task_lifecycle::record_cook_attempt_in_store(
+            &test_lifecycle_store(),
+            cook_id,
+            1,
+            run_id,
+        )
+        .expect("link recipe attempt");
+        seed_substantive_candidate_aggregate(
+            run_id,
+            &options.identity.initial_plan,
+            &target.path().join("candidate.patch"),
+            "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n",
+        );
+        let applied = promotion_with_existing_path(run_id, target.path());
+        agent_task_lifecycle::record_promotion(run_id, serde_json::to_value(&applied).unwrap())
+            .expect("record verified promotion");
+        agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
+            crate::agent_task_service::CookOutcome::write(
+                &mut record.metadata,
+                Some(crate::agent_task_service::CookOutcome {
+                    status: Some(CookStatus::PolicyFailure),
+                    exit_code: 1,
+                }),
+            );
+            record.metadata["cook_controller_failure"] = serde_json::json!({
+                "code": "internal.unexpected",
+                "message": "terminal Cook continuation exited with status 1: Cook policy_failure: candidaterecoverable",
+                "phase": "terminal_continuation",
+            });
+            record.set_state_for_test(
+                homeboy_lifecycle_contract::RunExecutionState::CandidateRecoverable,
+            );
+        })
+        .expect("park the gated candidate");
+
+        let plan = crate::agent_task_service::plan_cook_recovery(cook_id).expect("plan");
+        assert_eq!(plan.status, "policy_failure");
+        assert_eq!(
+            plan.step,
+            crate::agent_task_service::CookRecoveryStep::Publish
+        );
+
+        // The status projection reads the same planner: its step and legal set
+        // name `recover`, never only `status, diagnose`.
+        let store = test_lifecycle_store();
+        let context = super::super::cook_promotion::cook_failure_context_with_probe_policy(
+            &CookRecipeStore::for_lifecycle_store(&store),
+            &store,
+            cook_id,
+            Some(run_id),
+            &plan.status,
+            false,
+        )
+        .expect("failure context");
+        assert_eq!(context.recovery_step, Some(plan.step.clone()));
+        let legal = context
+            .legal_actions
+            .iter()
+            .map(|action| action.action.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(legal, ["status", "diagnose", "publish"]);
+        assert!(
+            context.legal_actions[2]
+                .command
+                .ends_with(&format!(" agent-task recover {cook_id}"))
+                || context.legal_actions[2]
+                    .command
+                    .ends_with(&format!(" agent-task recover {run_id}")),
+            "{}",
+            context.legal_actions[2].command
+        );
+        assert_eq!(
+            context.recovery_reason,
+            "Legal recovery actions for this Cook state: status, diagnose, publish."
+        );
+
+        // `recover` pushes the candidate's destination branch and opens its
+        // pull request; the performer panics on `retry`.
+        let performer = CapturePublishRecoveryPerformer::new(applied);
+        let (published, exit_code) = crate::agent_task_service::recover_cook(
+            cook_id,
+            crate::agent_task_service::CookRecoveryRequest::default(),
+            &performer,
+        )
+        .expect("recover publishes the gated candidate");
+        assert_eq!(exit_code, 0, "{:?}", published.failure);
+        assert_eq!(
+            published.step,
+            crate::agent_task_service::CookRecoveryStep::Publish
+        );
+        assert!(
+            performer.pushed.get(),
+            "recover pushes the destination branch"
+        );
+        assert!(performer.created.get(), "recover opens the pull request");
+    });
+}

@@ -6420,6 +6420,18 @@ fn cook_recovery_actions_with_prefix(
         },
     ];
     actions.extend(step.recovery_actions(&prefix, run_id));
+    // A gate-green candidate is never stranded behind `status, diagnose`
+    // (#19592): when `recover` has no step for it, the candidate itself is
+    // still the way forward, checked out into a clean worktree.
+    if delivered_candidate.verified_unpublished && step.action_name().is_none() && !live_driver {
+        actions.push(super::AgentTaskCookRecoveryAction {
+            action: "candidate_checkout".to_string(),
+            command: format!(
+                "{} --into <clean-worktree>",
+                command(&["candidate", "checkout", run_id])
+            ),
+        });
+    }
     let next_actions = actions.clone();
     if let Some(recovery) = lab_runtime_recovery {
         actions.push(super::AgentTaskCookRecoveryAction {
@@ -6707,6 +6719,107 @@ mod recovery_action_tests {
             false
         ));
         assert!(continuation_action_admitted(None, true));
+    }
+
+    /// #19592: a gate-green, unpublished candidate always has a legal forward
+    /// action. Publish is the step when it can be taken; when `recover` has
+    /// no step, the legal set still names the candidate checkout, never only
+    /// `status, diagnose`.
+    #[test]
+    fn verified_candidate_always_has_a_legal_forward_action() {
+        let run_id = "cook-19592-attempt-1";
+        let verified = DeliveredCandidateFacts {
+            verified_unpublished: true,
+            ..DeliveredCandidateFacts::default()
+        };
+        let actions = |status: &str,
+                       live_driver: bool,
+                       candidate: DeliveredCandidateFacts,
+                       incomplete: Option<&str>| {
+            let recovery = cook_recovery_actions_with_prefix(
+                status,
+                None,
+                run_id,
+                false,
+                live_driver,
+                true,
+                false,
+                false,
+                true,
+                None,
+                false,
+                false,
+                false,
+                false,
+                None,
+                false,
+                incomplete,
+                None,
+                candidate,
+                None,
+                None,
+                None,
+                Some("homeboy".to_string()),
+            );
+            let names = recovery
+                .legal_actions
+                .iter()
+                .map(|action| action.action.clone())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                recovery
+                    .next_actions
+                    .iter()
+                    .map(|action| &action.command)
+                    .collect::<Vec<_>>(),
+                recovery
+                    .legal_actions
+                    .iter()
+                    .map(|action| &action.command)
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                recovery.reason,
+                format!(
+                    "Legal recovery actions for this Cook state: {}.",
+                    names.join(", ")
+                )
+            );
+            (recovery.step, names, recovery.legal_actions)
+        };
+
+        for status in ["candidate_recoverable", "policy_failure"] {
+            let (step, names, legal) = actions(status, false, verified, None);
+            assert_eq!(step, super::super::CookRecoveryStep::Publish, "{status}");
+            assert_eq!(names, ["status", "diagnose", "publish"], "{status}");
+            assert_eq!(
+                legal[2].command,
+                format!("homeboy agent-task recover {run_id}")
+            );
+        }
+
+        // The agent declared its green candidate incomplete: `recover` has no
+        // step, but the candidate is still reachable.
+        let (step, names, legal) =
+            actions("candidate_recoverable", false, verified, Some("not done"));
+        assert!(step.is_none(), "{step:?}");
+        assert_eq!(names, ["status", "diagnose", "candidate_checkout"]);
+        assert_eq!(
+            legal[2].command,
+            format!("homeboy agent-task candidate checkout {run_id} --into <clean-worktree>")
+        );
+
+        // A live driver owns the Cook, and a Cook without a verified
+        // candidate has nothing to check out.
+        let (_, names, _) = actions("candidate_recoverable", true, verified, None);
+        assert_eq!(names, ["status", "diagnose"]);
+        let (_, names, _) = actions(
+            "candidate_recoverable",
+            false,
+            DeliveredCandidateFacts::default(),
+            Some("not done"),
+        );
+        assert_eq!(names, ["status", "diagnose"]);
     }
 }
 
