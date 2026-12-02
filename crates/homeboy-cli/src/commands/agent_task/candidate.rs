@@ -18,7 +18,7 @@ fn git_operation(path: &Path, args: &[&str], field: &str, operation: &str) -> Re
     homeboy_core::git::run_git_trimmed(path, args).map_err(|error| {
         Error::validation_invalid_argument(
             field,
-            error.message,
+            format!("{operation} at {}: {}", path.display(), error.message),
             Some(path.display().to_string()),
             None,
         )
