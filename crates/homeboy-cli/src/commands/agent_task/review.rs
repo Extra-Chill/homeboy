@@ -3182,9 +3182,12 @@ mod tests {
                 "--verify",
                 &race_gate,
             ]);
-            assert!(mutation
-                .message
-                .contains("candidate tree changed after verification"));
+            assert!(
+                mutation
+                    .message
+                    .contains("candidate tree changed after verification"),
+                "unexpected error: {mutation:?}"
+            );
             std::fs::write(checkout.join("feature.txt"), "feature\n")
                 .expect("restore fixture candidate");
             run_git(&checkout, &["add", "-A"]);

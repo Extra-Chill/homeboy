@@ -80,6 +80,21 @@ fn prune_materialization_stages_reclaims_dead_owners_and_old_legacy_scratch() {
         let root = tempfile::tempdir().unwrap();
         let id = "lab-stage-prune";
         rooted_local_runner(&roots, id, root.path());
+        // Keep the real lock and prune protocol, but supply the legacy
+        // open-file probe's "no open files" result without scanning the
+        // entire CI host under the production one-second deadline.
+        let bin = root.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        homeboy_test_support::write_executable(
+            &bin.join("lsof"),
+            "#!/bin/sh\n[ \"$1\" = -t ] && [ \"$2\" = +D ] && [ -d \"$3\" ] || exit 2\nexit 1\n",
+            0o755,
+        )
+        .unwrap();
+        let path = std::env::var_os("PATH").unwrap();
+        let path =
+            std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap();
+        let _path = homeboy_core::test_support::EnvVarGuard::set("PATH", path);
         let scratch = root.path().join(".homeboy-tmp");
         fs::create_dir(&scratch).unwrap();
         let dead = scratch.join(".materialization.owned.Dead0001");
@@ -134,7 +149,15 @@ fn prune_materialization_stages_reclaims_dead_owners_and_old_legacy_scratch() {
             .0
         };
         let preview = prune(false, None);
-        assert_eq!(preview.candidates[0].remote_path, legacy.to_str().unwrap());
+        assert_eq!(
+            preview
+                .candidates
+                .first()
+                .map(|entry| entry.remote_path.as_str()),
+            legacy.to_str(),
+            "{}",
+            prune_diagnosis(&preview)
+        );
         assert!(legacy.is_dir());
         let first = prune(true, None);
         assert_eq!(first.removed[0].remote_path, legacy.to_str().unwrap());
