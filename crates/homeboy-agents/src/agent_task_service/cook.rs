@@ -1652,6 +1652,9 @@ pub(super) fn gate_budget_exceeded_stop_reason(
     promotion: &AgentTaskPromotionReport,
     cook_id: &str,
 ) -> String {
+    if let Some(reason) = gate_wall_clock_timeout_stop_reason(promotion, cook_id) {
+        return reason;
+    }
     let stopped = promotion
         .deterministic_gates
         .iter()
@@ -1678,6 +1681,18 @@ pub(super) fn gate_budget_exceeded_stop_reason(
     )
 }
 
+fn gate_wall_clock_timeout_stop_reason(
+    promotion: &AgentTaskPromotionReport,
+    cook_id: &str,
+) -> Option<String> {
+    let timeout = super::cook_recovery::promotion_timeout(promotion)?;
+    let next = super::cook_recovery::timeout_recovery_command(cook_id, promotion, &timeout);
+    Some(format!(
+        "stop: gate infrastructure timeout; {} Candidate preserved and unverified. Next: `{next}`",
+        timeout.diagnosis()
+    ))
+}
+
 /// A deferred gate never executed, so the stop reason names each typed cause
 /// and the concrete next step instead of a candidate verdict (#16932).
 pub(super) fn gate_environment_unavailable_stop_reason(
@@ -1694,6 +1709,9 @@ pub(super) fn gate_environment_unavailable_stop_reason(
                 failure["message"].as_str().unwrap_or("runner transport unavailable"),
                 homeboy_core::error::posix_quote_arg(cook_id));
         }
+    }
+    if let Some(reason) = gate_wall_clock_timeout_stop_reason(promotion, cook_id) {
+        return reason;
     }
     let causes = promotion
         .deterministic_gates

@@ -911,6 +911,16 @@ pub(super) fn run_gate_argv_local(
     report.cargo_selection = cargo_selection;
     report.bench_compare = bench_compare;
     report.termination = termination;
+    if termination == AgentTaskGateTermination::TimedOut {
+        if let Some(limit) = timeout {
+            let source = if declared_plan.is_some() {
+                GateTimeoutSource::TestPlan
+            } else {
+                gate_environment.timeout_source.unwrap_or_default()
+            };
+            report.timeout = Some(GateTimeoutEvidence::new(limit, source, executed));
+        }
+    }
     if let Ok(mut collector) = phase_collector.lock() {
         let zero_tests = [&report.stderr, &report.stdout].into_iter().any(|text| {
             super::test_evidence::adapter_test_results(text.lines())
@@ -931,7 +941,7 @@ pub(super) fn run_gate_argv_local(
                 .take(20)
                 .collect::<Vec<_>>()
                 .join("\n");
-            if !diagnostics.is_empty() {
+            if !diagnostics.is_empty() && termination == AgentTaskGateTermination::Completed {
                 report.stderr = format!("{diagnostics}\n{}", report.stderr);
                 report.failure_evidence = Some(gate_failure_evidence(
                     command,
@@ -943,6 +953,11 @@ pub(super) fn run_gate_argv_local(
             }
         }
         report.phases = std::mem::take(&mut *collector).finish();
+    }
+    if let (Some(timeout), Some(evidence)) = (&report.timeout, &mut report.failure_evidence) {
+        let diagnosis = timeout.diagnosis();
+        evidence.summary.push_str(&format!("; {diagnosis}"));
+        evidence.agent_feedback.push_str(&format!(" {diagnosis}"));
     }
     report.cleanup_warning = cleanup_warning;
     #[cfg(unix)]

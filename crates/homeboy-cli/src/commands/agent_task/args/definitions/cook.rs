@@ -416,6 +416,9 @@ pub struct VerifyGateArgs {
     /// passed, so `recover --regate` can tell an explicit value from the default.
     #[arg(long = "gate-timeout-seconds", value_name = "SECONDS")]
     pub gate_timeout_seconds: Option<u64>,
+
+    #[arg(skip)]
+    pub(crate) component_gate_timeout_seconds: Option<u64>,
     /// How often, in seconds, to emit a heartbeat while a gate runs so long
     /// gates are not mistaken for a stalled cook (default 5).
     #[arg(
@@ -541,7 +544,9 @@ impl VerifyGateArgs {
     /// The per-gate wall-clock timeout this contract runs with.
     pub(crate) fn effective_gate_timeout_seconds(&self) -> u64 {
         self.gate_timeout_seconds
+            .or(self.component_gate_timeout_seconds)
             .unwrap_or_else(|| VerifyGateOptions::default().gate_timeout_seconds)
+            .max(1)
     }
 
     /// The per-gate no-progress window this contract runs with; `0` disables it.
@@ -847,6 +852,12 @@ impl From<VerifyGateArgs> for VerifyGateOptions {
             rerun_completed_gates: args.rerun_completed_gates,
 
             gate_environment: AgentTaskGateEnvironmentPolicy {
+                timeout_source: if args.gate_timeout_seconds.is_some() {
+                    Some(homeboy::agents::agent_task_gate::GateTimeoutSource::Flag)
+                } else {
+                    args.component_gate_timeout_seconds
+                        .map(|_| homeboy::agents::agent_task_gate::GateTimeoutSource::Component)
+                },
                 lab_runner: args.gate_runner,
                 requirements: args.gate_requirements.unwrap_or_default(),
                 mode: match args.gate_environment_mode.as_str() {

@@ -11304,6 +11304,66 @@ fn persist_deferred_fixture(run_id: &str) {
         .unwrap();
 }
 
+#[test]
+fn recover_refuses_to_repeat_a_wall_clock_timeout_without_a_raised_budget() {
+    use crate::agent_task_service::{recover_cook, CookRecoveryRequest, CookRegateInputs};
+    with_corrected_gate_failure(false, |options, _| {
+        let run_id = &options.identity.initial_run_id;
+        persist_deferred_fixture(run_id);
+        let mut promotion = persisted_promotion_for_attempt(run_id).unwrap().unwrap();
+        let gate = &mut promotion.deterministic_gates[0];
+        gate.termination = crate::agent_task_gate::AgentTaskGateTermination::TimedOut;
+        gate.timeout = Some(crate::agent_task_gate::GateTimeoutEvidence::new(
+            Duration::from_secs(3600),
+            crate::agent_task_gate::GateTimeoutSource::Flag,
+            Duration::from_secs(3603),
+        ));
+        promotion.normalize_gate_outcome();
+        test_lifecycle_store()
+            .record_promotion(run_id, serde_json::to_value(promotion).unwrap())
+            .unwrap();
+
+        for (regate, seconds) in [(false, None), (true, None), (true, Some(3600))] {
+            let error = recover_cook(
+                run_id,
+                CookRecoveryRequest {
+                    regate,
+                    regate_inputs: CookRegateInputs {
+                        gate_timeout_seconds: seconds,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                &ReplacementOnlyRecoveryPerformer,
+            )
+            .unwrap_err();
+            assert!(
+                error.message.contains("without a higher limit"),
+                "{error:?}"
+            );
+            assert!(
+                error.message.contains("--gate-timeout-seconds 7206"),
+                "{error:?}"
+            );
+        }
+        let (_, exit) = recover_cook(
+            run_id,
+            CookRecoveryRequest {
+                preflight: true,
+                regate: true,
+                regate_inputs: CookRegateInputs {
+                    gate_timeout_seconds: Some(3601),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            &ReplacementOnlyRecoveryPerformer,
+        )
+        .unwrap();
+        assert_eq!(exit, 0);
+    });
+}
+
 /// #19427: the provider committed a candidate, then gate dispatch failed with a
 /// Lab transport error before promotion persisted. The attempt keeps its
 /// candidate but has no promotion; recovery must re-gate that attempt instead
