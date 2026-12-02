@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.519.4] - 2026-12-02
+
+### Fixed
+- repair candidate-code gate failures through Cook feedback
+
 ## [0.519.3] - 2026-12-02
 
 ### Changed
