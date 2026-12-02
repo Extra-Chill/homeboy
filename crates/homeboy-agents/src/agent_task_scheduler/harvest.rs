@@ -115,11 +115,20 @@ fn harvest_candidate_commit_with_bundle(
         .as_ref()
         .map(|c| c.base_sha.as_str())
         .unwrap_or(base);
+    // The attempt's starting commit bounds which commits arrived during it.
+    let start = running
+        .request
+        .workspace
+        .attempt
+        .as_ref()
+        .map(|attempt| attempt.base_ref.as_str())
+        .filter(|start| !start.trim().is_empty());
     let mut harvested_from_source = false;
     let root = if git_is_repository(attempt_root)? {
         outcome.candidate = candidate_from_workspace_with_parent(
             attempt_root,
             base,
+            start,
             run_id,
             feedback.as_ref().map(|_| base),
             commit,
@@ -128,7 +137,8 @@ fn harvest_candidate_commit_with_bundle(
     } else if let Some(source_root) = reaped_attempt_source_root(running, attempt_root)? {
         // The attempt checkout was reaped (#15980). Its committed change set
         // survives in the durable source workspace, so harvest it from there.
-        outcome.candidate = candidate_from_committed_head(source_root, base, run_id, commit)?;
+        outcome.candidate =
+            candidate_from_committed_head(source_root, base, start, run_id, commit)?;
         harvested_from_source = outcome.candidate.is_some();
         source_root
     } else {
@@ -178,10 +188,19 @@ fn harvest_candidate_commit_with_bundle(
     if !outcome.metadata.is_object() {
         outcome.metadata = serde_json::json!({});
     }
-    let (head, rebased) = harvest_head(root, base)?;
-    if rebased {
-        outcome.metadata["candidate_harvest_shape"] = serde_json::json!("rebased_head_merged");
-        outcome.metadata["candidate_rebased_head_sha"] = serde_json::json!(head);
+    let HarvestHead { head, shape } = harvest_head(root, base, start)?;
+    match shape {
+        HeadShape::Rebased => {
+            outcome.metadata["candidate_harvest_shape"] = serde_json::json!("rebased_head_merged");
+            outcome.metadata["candidate_rebased_head_sha"] = serde_json::json!(head);
+        }
+        // The run metadata key set only shrinks (#19285): the shape and the
+        // provider HEAD record the re-anchor without a new top-level key.
+        HeadShape::UpstreamAdvanced { .. } => {
+            outcome.metadata["candidate_harvest_shape"] = serde_json::json!("upstream_reanchored");
+            outcome.metadata["candidate_rebased_head_sha"] = serde_json::json!(head);
+        }
+        HeadShape::Descendant => {}
     }
     outcome.metadata["source_provenance"] = serde_json::json!(running.source_provenance);
     if let Some(feedback) = feedback {
@@ -245,11 +264,179 @@ fn reaped_attempt_source_root<'a>(
     Ok(git_is_repository(source_root)?.then_some(source_root))
 }
 
+/// How the provider's HEAD relates to the pinned base.
+enum HeadShape {
+    /// HEAD descends from the base through the attempt's own commits.
+    Descendant,
+    /// HEAD rewrote history but still shares it with the base.
+    Rebased,
+    /// HEAD descends from the base through upstream commits the provider
+    /// fetched or fast-forwarded onto (#19697): only the delta above
+    /// `advance.tip` is the agent's, and it is replayed onto `start`.
+    UpstreamAdvanced {
+        start: String,
+        advance: UpstreamAdvance,
+    },
+}
+
+struct HarvestHead {
+    head: String,
+    shape: HeadShape,
+}
+
+/// Upstream commits a change picked up above the commit it started from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UpstreamAdvance {
+    /// The upstream commit the agent's own commits sit on.
+    pub tip: String,
+    /// The upstream commits between the start and `tip`, newest first.
+    pub commits: Vec<String>,
+}
+
+/// The one owner of "which commits above `floor` are not the agent's"
+/// (#19697). A commit reachable from a remote-tracking ref (`refs/remotes/*`)
+/// is upstream: attempt checkouts cannot push, so anything a remote already
+/// has was fetched, not authored. Commits only reachable from `head` are the
+/// agent's.
+///
+/// Returns `None` when `floor..head` holds no upstream commit, or when the
+/// agent's commits are rooted on `floor` itself (the agent explicitly merged
+/// upstream into its work, which the candidate keeps, #17346). Otherwise the
+/// agent's commits must sit on exactly one upstream commit, the returned tip;
+/// anything else cannot be isolated and is refused.
+pub(crate) fn upstream_advance(
+    root: &Path,
+    floor: &str,
+    head: &str,
+) -> Result<Option<UpstreamAdvance>, HarvestError> {
+    let range = [head.to_string(), format!("^{floor}")];
+    let all = git_output(root, &["rev-list", &range[0], &range[1]])?;
+    let agent = git_output(
+        root,
+        &[
+            "rev-list",
+            "--parents",
+            &range[0],
+            &range[1],
+            "--not",
+            "--remotes",
+        ],
+    )?;
+    let agent: Vec<Vec<&str>> = agent
+        .lines()
+        .map(|line| line.split_whitespace().collect())
+        .collect();
+    let agent_commits: std::collections::HashSet<&str> = agent
+        .iter()
+        .filter_map(|line| line.first().copied())
+        .collect();
+    let upstream: Vec<String> = all
+        .lines()
+        .filter(|sha| !agent_commits.contains(sha))
+        .map(str::to_string)
+        .collect();
+    if upstream.is_empty() {
+        return Ok(None);
+    }
+    let mut roots: Vec<&str> = Vec::new();
+    for parent in agent.iter().flat_map(|line| line.iter().skip(1).copied()) {
+        if !agent_commits.contains(parent) && !roots.contains(&parent) {
+            roots.push(parent);
+        }
+    }
+    let floor_sha = git_output(root, &["rev-parse", &format!("{floor}^{{commit}}")])?;
+    if roots.contains(&floor_sha.as_str()) {
+        return Ok(None);
+    }
+    let tip = match roots.as_slice() {
+        [] => head.to_string(),
+        [tip] if upstream.iter().any(|sha| sha == tip) => tip.to_string(),
+        _ => {
+            return Err(HarvestError::CandidateBaseAdvanced {
+                base: floor.to_string(),
+                head: head.to_string(),
+                upstream_commits: upstream,
+                reason: format!(
+                    "the agent's commits do not sit on one upstream commit (roots: {})",
+                    roots.join(", ")
+                ),
+            })
+        }
+    };
+    Ok(Some(UpstreamAdvance {
+        tip,
+        commits: upstream,
+    }))
+}
+
+/// The tree of `onto` plus only the change `advance.tip..change` (#19697).
+/// A delta that does not apply cleanly is refused, never approximated.
+pub(crate) fn replay_agent_delta(
+    root: &Path,
+    advance: &UpstreamAdvance,
+    onto: &str,
+    change: &str,
+) -> Result<String, HarvestError> {
+    let merge_base = format!("--merge-base={}", advance.tip);
+    let args = [
+        "merge-tree",
+        "--write-tree",
+        "--no-messages",
+        merge_base.as_str(),
+        onto,
+        change,
+    ];
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .output()
+        .map_err(|error| HarvestError::Git {
+            command: format!("git {}", args.join(" ")),
+            cwd: root.to_path_buf(),
+            message: error.to_string(),
+        })?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    match output.status.code() {
+        Some(0) => Ok(stdout.lines().next().unwrap_or_default().trim().to_string()),
+        Some(1) => Err(HarvestError::CandidateBaseAdvanced {
+            base: onto.to_string(),
+            head: change.to_string(),
+            upstream_commits: advance.commits.clone(),
+            reason: format!(
+                "the agent's change {}..{change} does not apply cleanly onto {onto}",
+                advance.tip
+            ),
+        }),
+        _ => Err(HarvestError::Git {
+            command: format!("git {}", args.join(" ")),
+            cwd: root.to_path_buf(),
+            message: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        }),
+    }
+}
+
 /// Accept rewritten history only when it still shares history with the base.
-fn harvest_head(root: &Path, base: &str) -> Result<(String, bool), HarvestError> {
+/// A descendant HEAD is checked for upstream commits above `start` (the
+/// attempt's starting commit, else the base).
+fn harvest_head(root: &Path, base: &str, start: Option<&str>) -> Result<HarvestHead, HarvestError> {
     let head = git_output(root, &["rev-parse", "HEAD^{commit}"])?;
     let rebased = !git_is_ancestor(root, base, &head)?;
-    if rebased {
+    if !rebased {
+        let start = match start {
+            Some(start)
+                if git_is_ancestor(root, base, start)? && git_is_ancestor(root, start, &head)? =>
+            {
+                git_output(root, &["rev-parse", &format!("{start}^{{commit}}")])?
+            }
+            _ => base.to_string(),
+        };
+        let shape = match upstream_advance(root, &start, &head)? {
+            Some(advance) => HeadShape::UpstreamAdvanced { start, advance },
+            None => HeadShape::Descendant,
+        };
+        return Ok(HarvestHead { head, shape });
+    }
+    {
         let output = Command::new("git")
             .args(["merge-base", base, &head])
             .current_dir(root)
@@ -273,7 +460,10 @@ fn harvest_head(root: &Path, base: &str) -> Result<(String, bool), HarvestError>
             });
         }
     }
-    Ok((head, rebased))
+    Ok(HarvestHead {
+        head,
+        shape: HeadShape::Rebased,
+    })
 }
 
 fn pin_candidate_ref(root: &Path, run_id: &str, candidate_sha: &str) -> Result<(), HarvestError> {
@@ -287,28 +477,41 @@ fn pin_candidate_ref(root: &Path, run_id: &str, candidate_sha: &str) -> Result<(
 
 /// Harvest only the committed change set of a workspace whose uncommitted
 /// state Homeboy does not own (the source workspace standing in for a reaped
-/// attempt checkout). Descendant HEADs are reused; rewritten HEADs are merged.
+/// attempt checkout). Descendant HEADs are reused; rewritten HEADs are merged;
+/// HEADs that picked up upstream commits are re-anchored on the start.
 fn candidate_from_committed_head(
     root: &Path,
     base: &str,
+    start: Option<&str>,
     run_id: &str,
     commit: Option<&AgentTaskCandidateCommit>,
 ) -> Result<Option<crate::agent_task::AgentTaskCandidate>, HarvestError> {
-    let (head, rebased) = harvest_head(root, base)?;
-    let tree = git_output(root, &["rev-parse", &format!("{head}^{{tree}}")])?;
+    let HarvestHead { head, shape } = harvest_head(root, base, start)?;
+    let tree = match &shape {
+        HeadShape::UpstreamAdvanced { start, advance } => {
+            replay_agent_delta(root, advance, start, &head)?
+        }
+        _ => git_output(root, &["rev-parse", &format!("{head}^{{tree}}")])?,
+    };
     if tree == git_output(root, &["rev-parse", &format!("{base}^{{tree}}")])? {
         return Ok(None);
     }
-    let candidate_sha = if rebased {
-        write_candidate_commit(
+    let candidate_sha = match shape {
+        HeadShape::Rebased => write_candidate_commit(
             root,
             &tree,
             &[base.to_string(), head.clone()],
             &head,
             commit,
-        )?
-    } else {
-        head
+        )?,
+        HeadShape::UpstreamAdvanced { start, .. } => {
+            if tree == git_output(root, &["rev-parse", &format!("{start}^{{tree}}")])? {
+                start
+            } else {
+                write_candidate_commit(root, &tree, &[start], &head, commit)?
+            }
+        }
+        HeadShape::Descendant => head,
     };
     pin_candidate_ref(root, run_id, &candidate_sha)?;
     Ok(Some(crate::agent_task::AgentTaskCandidate {
@@ -325,12 +528,13 @@ pub(crate) fn candidate_from_workspace(
     run_id: &str,
     commit: Option<&AgentTaskCandidateCommit>,
 ) -> Result<Option<crate::agent_task::AgentTaskCandidate>, HarvestError> {
-    candidate_from_workspace_with_parent(root, base, run_id, None, commit)
+    candidate_from_workspace_with_parent(root, base, None, run_id, None, commit)
 }
 
 fn candidate_from_workspace_with_parent(
     root: &Path,
     base: &str,
+    start: Option<&str>,
     run_id: &str,
     parent: Option<&str>,
     commit: Option<&AgentTaskCandidateCommit>,
@@ -338,27 +542,34 @@ fn candidate_from_workspace_with_parent(
     if !git_is_repository(root)? {
         return Ok(None);
     }
-    let (head, rebased) = harvest_head(root, base)?;
+    let HarvestHead { head, shape } = harvest_head(root, base, start)?;
+    let merged_parents = |parent: &str, head: &str| {
+        homeboy_core::git::merged_parents(root, parent, head).map_err(|error| HarvestError::Git {
+            command: format!("list merges in {parent}..{head}"),
+            cwd: root.to_path_buf(),
+            message: error.to_string(),
+        })
+    };
     // A flattened continuation keeps what the agent merged (trunk, an
     // upstream) as later parents, so the merge survives into promotion and
     // publication instead of conflicting again (#17346).
     let mut parents = vec![parent
-        .unwrap_or(if rebased { base } else { &head })
+        .unwrap_or(match &shape {
+            HeadShape::Rebased => base,
+            HeadShape::UpstreamAdvanced { start, .. } => start,
+            HeadShape::Descendant => &head,
+        })
         .to_string()];
-    if rebased {
+    match (&shape, parent) {
         // Preserve both fast-forward ancestry from the destination and the
         // provider's rewritten history, including its newer upstream base.
-        parents.push(head.clone());
-    } else if let Some(parent) = parent {
-        parents.extend(
-            homeboy_core::git::merged_parents(root, parent, &head).map_err(|error| {
-                HarvestError::Git {
-                    command: format!("list merges in {parent}..{head}"),
-                    cwd: root.to_path_buf(),
-                    message: error.to_string(),
-                }
-            })?,
-        );
+        (HeadShape::Rebased, _) => parents.push(head.clone()),
+        // Upstream commits the provider fetched are never candidate parents.
+        (HeadShape::UpstreamAdvanced { start, .. }, Some(parent)) => {
+            parents.extend(merged_parents(parent, start)?)
+        }
+        (HeadShape::Descendant, Some(parent)) => parents.extend(merged_parents(parent, &head)?),
+        _ => {}
     }
     // A merge the provider staged but did not commit (`git merge --no-commit`,
     // or a resolved conflict) is still a merge: keep its merged-in parents
@@ -382,17 +593,31 @@ fn candidate_from_workspace_with_parent(
     let index_env: &[(&str, &str)] = &[("GIT_INDEX_FILE", index_path.as_str())];
     git_output_with_env(root, &["read-tree", "HEAD"], index_env)?;
     git_output_with_env(root, &["add", "--all", "--", "."], index_env)?;
-    let tree = git_output_with_env(root, &["write-tree"], index_env)?;
-    if tree == git_output(root, &["rev-parse", &format!("{base}^{{tree}}")])? {
-        return Ok(None);
-    }
+    let worktree_tree = git_output_with_env(root, &["write-tree"], index_env)?;
     // A clean committed destination is already an immutable candidate; do not
     // manufacture an empty child commit merely because the provider was a no-op.
     if parent.is_none()
         && pending.is_empty()
-        && tree == git_output(root, &["rev-parse", "HEAD^{tree}"])?
+        && worktree_tree == git_output(root, &["rev-parse", "HEAD^{tree}"])?
     {
-        return candidate_from_committed_head(root, base, run_id, commit);
+        return candidate_from_committed_head(root, base, start, run_id, commit);
+    }
+    let tree = match &shape {
+        HeadShape::UpstreamAdvanced { start, advance } => {
+            // Replay needs the worktree as a commit; it is never recorded.
+            let worktree = write_candidate_commit(
+                root,
+                &worktree_tree,
+                std::slice::from_ref(&head),
+                &head,
+                None,
+            )?;
+            replay_agent_delta(root, advance, start, &worktree)?
+        }
+        _ => worktree_tree,
+    };
+    if tree == git_output(root, &["rev-parse", &format!("{base}^{{tree}}")])? {
+        return Ok(None);
     }
     let candidate_sha = write_candidate_commit(root, &tree, &parents, &head, commit)?;
     pin_candidate_ref(root, run_id, &candidate_sha)?;
@@ -601,6 +826,14 @@ pub(crate) enum HarvestError {
         base: String,
         head: String,
     },
+    /// HEAD carries upstream commits whose surrounding agent delta could not
+    /// be isolated or replayed onto the pinned base (#19697).
+    CandidateBaseAdvanced {
+        base: String,
+        head: String,
+        upstream_commits: Vec<String>,
+        reason: String,
+    },
     Git {
         command: String,
         cwd: PathBuf,
@@ -694,6 +927,20 @@ pub(super) fn committed_harvest_failure(
             "workspace HEAD shares no history with the task base; refusing to harvest unrelated commits"
                 .to_string(),
             serde_json::json!({ "base": base, "head": head }),
+        ),
+        HarvestError::CandidateBaseAdvanced {
+            base,
+            head,
+            upstream_commits,
+            reason,
+        } => (
+            "agent_task.candidate_base_advanced",
+            format!(
+                "workspace HEAD {head} carries {} upstream commit(s) above the Cook base {base} that are not the agent's ({}); refusing to publish them as candidate work: {reason}",
+                upstream_commits.len(),
+                upstream_commits.join(", ")
+            ),
+            serde_json::json!({ "base": base, "head": head, "upstream_commits": upstream_commits, "reason": reason }),
         ),
         HarvestError::Git {
             command,
@@ -2246,11 +2493,12 @@ mod committed_harvest_tests {
                 std::fs::write(workspace.join("uncommitted.txt"), "agent work\n").unwrap();
             }
             let result = if case == "clean_rebase" {
-                candidate_from_committed_head(&workspace, &base, "rebase-test", None)
+                candidate_from_committed_head(&workspace, &base, None, "rebase-test", None)
             } else {
                 candidate_from_workspace_with_parent(
                     &workspace,
                     &base,
+                    None,
                     "rebase-test",
                     (case == "feedback_rebase").then_some(base.as_str()),
                     None,
@@ -2259,7 +2507,7 @@ mod committed_harvest_tests {
             if case == "orphan" {
                 assert!(matches!(result, Err(HarvestError::UnrelatedHead { .. })));
                 assert!(matches!(
-                    candidate_from_committed_head(&workspace, &base, "orphan-test", None),
+                    candidate_from_committed_head(&workspace, &base, None, "orphan-test", None),
                     Err(HarvestError::UnrelatedHead { .. })
                 ));
                 continue;
@@ -2393,6 +2641,94 @@ mod committed_harvest_tests {
                 "feature.txt\ntests.txt",
                 "{case}: the target's changelog and files are not candidate edits"
             );
+        }
+    }
+
+    /// #19697: the provider fast-forwarded onto a moved origin/main before
+    /// committing. The candidate carries only the agent's change on the base.
+    #[test]
+    fn upstream_commits_the_provider_fetched_are_not_candidate_work() {
+        for case in ["committed", "dirty", "conflict"] {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let (workspace, base) = candidate_attempt_repo(temp.path());
+            let remote = temp.path().join("remote.git");
+            let remote_arg = remote.to_str().unwrap();
+            git(
+                temp.path(),
+                &["init", "--quiet", "--bare", "-b", "main", remote_arg],
+            );
+            git(&workspace, &["remote", "add", "origin", remote_arg]);
+            git(&workspace, &["push", "--quiet", "origin", "main"]);
+            // Upstream moves on in another clone.
+            let upstream = temp.path().join("upstream");
+            git(
+                temp.path(),
+                &["clone", "--quiet", remote_arg, upstream.to_str().unwrap()],
+            );
+            git(&upstream, &["config", "user.email", "up@example.com"]);
+            git(&upstream, &["config", "user.name", "Upstream"]);
+            std::fs::write(upstream.join("upstream.txt"), "release\n").unwrap();
+            git(&upstream, &["add", "."]);
+            git(&upstream, &["commit", "--quiet", "-m", "release: upstream"]);
+            git(&upstream, &["push", "--quiet", "origin", "main"]);
+            // The provider fetches and fast-forwards, then does its work.
+            git(&workspace, &["fetch", "--quiet", "origin"]);
+            git(
+                &workspace,
+                &["merge", "--ff-only", "--quiet", "origin/main"],
+            );
+            let touched = if case == "conflict" {
+                "upstream.txt"
+            } else {
+                "file.txt"
+            };
+            std::fs::write(workspace.join(touched), "agent change\n").unwrap();
+            if case != "dirty" {
+                git(&workspace, &["commit", "--quiet", "-am", "agent change"]);
+            }
+            let running =
+                committed_harvest_running_task(temp.path(), &workspace, None, base.clone());
+            let mut outcome = committed_harvest_preflight_outcome(running.task_id.clone());
+            outcome.status = AgentTaskOutcomeStatus::Succeeded;
+            let result = harvest_candidate_commit(&mut outcome, &running);
+            if case == "conflict" {
+                let error = result.expect_err("an inseparable delta is refused");
+                let failed = committed_harvest_failure(outcome, error);
+                assert_eq!(
+                    failed.diagnostics[0].class,
+                    "agent_task.candidate_base_advanced"
+                );
+                assert_eq!(
+                    failed.diagnostics[0].data["upstream_commits"][0],
+                    git(&workspace, &["rev-parse", "origin/main"])
+                );
+                continue;
+            }
+            result.expect(case);
+            let candidate = outcome.candidate.clone().expect("candidate");
+            let sha = &candidate.candidate_sha;
+            assert_eq!(candidate.base_sha, base);
+            assert_eq!(
+                git(&workspace, &["diff", "--name-only", &base, sha]),
+                "file.txt",
+                "{case}: only the agent's path"
+            );
+            assert_eq!(
+                git(&workspace, &["show", "-s", "--format=%P", sha]),
+                base,
+                "{case}: the candidate is re-anchored on the pinned base"
+            );
+            assert_eq!(
+                git(&workspace, &["show", &format!("{sha}:file.txt")]),
+                "agent change"
+            );
+            assert_eq!(
+                outcome.metadata["candidate_harvest_shape"],
+                "upstream_reanchored"
+            );
+            let patch =
+                std::fs::read_to_string(outcome.artifacts[0].path.as_ref().unwrap()).unwrap();
+            assert!(!patch.contains("upstream.txt"), "{case}: {patch}");
         }
     }
 
