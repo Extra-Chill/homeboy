@@ -85,6 +85,7 @@ use daemon_lease::{
 /// build-specific durable store, so runner drivers launch Homeboy children
 /// from this path rather than from configuration or `PATH`.
 pub use lifetime::launchable_executable;
+pub use lifetime::record_running_executable;
 pub use lifetime::ExecutableIdentity;
 /// Idle window, in seconds, for automatically launched daemons; `0` selects a
 /// resident launch. See `lifetime::launch_idle_timeout`.
@@ -1621,6 +1622,7 @@ pub fn serve_with_analysis_runner_and_shutdown<R>(
 where
     R: AnalysisJobRunner,
 {
+    lifetime::record_running_executable();
     let owner_lock = acquire_daemon_owner_lock()?;
     let listener = TcpListener::bind(addr)
         .map_err(|e| Error::internal_io(e.to_string(), Some(format!("bind daemon to {}", addr))))?;

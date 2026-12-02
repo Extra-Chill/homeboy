@@ -72,9 +72,7 @@ const RUNNER_WAIT_CAP: Duration = Duration::from_secs(30);
 const RUNNER_WAIT_HIGH_CAP: Duration = Duration::from_secs(5);
 const RUNNER_WAIT_DEADLINE: Duration = Duration::from_secs(10 * 60);
 
-/// The suffix Linux appends to `/proc/self/exe` once the running binary has
-/// been unlinked or replaced (for example by a Homeboy self-upgrade).
-pub const DELETED_EXECUTABLE_SUFFIX: &str = " (deleted)";
+pub use super::lifetime::DELETED_EXECUTABLE_SUFFIX;
 
 /// The path a durable step program must be launched from.
 ///
@@ -96,15 +94,12 @@ pub fn launchable_step_program(program: &str) -> String {
 /// raw `std::env::current_exe()`, which names `<path> (deleted)` at that
 /// point; this resolves the launchable startup path instead.
 pub fn durable_step_program() -> Result<PathBuf> {
-    let program = crate::daemon::launchable_executable().map_err(|error| {
+    crate::daemon::launchable_executable().map_err(|error| {
         Error::internal_io(
             error.to_string(),
             Some("resolve launchable Homeboy executable for a durable step".to_string()),
         )
-    })?;
-    Ok(PathBuf::from(launchable_step_program(
-        &program.to_string_lossy(),
-    )))
+    })
 }
 
 /// Runner convergence and pressure refusals have a bounded wait budget.
