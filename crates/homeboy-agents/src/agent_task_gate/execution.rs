@@ -514,17 +514,12 @@ pub(super) fn run_gate_argv(
     )? {
         admission::Admission::Admitted(permit, wait) => (permit, wait),
         admission::Admission::Cancelled => {
-            let error = Error::new(
-                homeboy_core::ErrorCode::InternalUnexpected,
-                "local gate admission cancelled before the gate started",
-                serde_json::json!({"gate_disposition": "cancelled", "stage": "local_admission"}),
-            );
-            let mut report = placement::gate_non_execution_report(
+            let mut report = placement::gate_cancelled_before_start_report(
                 index,
                 command_vec,
                 visibility,
                 reveal_policy,
-                &error,
+                "local_admission",
             );
             report.test_execution_outcome = declared_plan.map(|_| {
                 homeboy_engine_primitives::test_execution::TestExecutionOutcome::Cancelled

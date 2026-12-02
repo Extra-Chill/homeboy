@@ -1364,6 +1364,24 @@ pub(crate) fn gate_non_execution_report(
     report
 }
 
+/// A gate its supervisor cancelled before it started: `Unavailable` with a
+/// `Cancelled` termination, the shape a cancelled running gate also takes.
+/// `stage` names where the cancellation stopped it.
+pub(crate) fn gate_cancelled_before_start_report(
+    index: usize,
+    argv: Vec<String>,
+    visibility: AgentTaskGateVisibility,
+    reveal_policy: AgentTaskGateRevealPolicy,
+    stage: &str,
+) -> AgentTaskGateReport {
+    let error = Error::new(
+        homeboy_core::ErrorCode::InternalUnexpected,
+        format!("gate cancelled before it started ({stage})"),
+        serde_json::json!({"gate_disposition": "cancelled", "stage": stage}),
+    );
+    gate_non_execution_report(index, argv, visibility, reveal_policy, &error)
+}
+
 pub(super) fn preflight(
     cwd: &Path,
     runner_id: &str,
