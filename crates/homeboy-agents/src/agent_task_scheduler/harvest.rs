@@ -194,14 +194,11 @@ fn harvest_candidate_commit_with_bundle(
             outcome.metadata["candidate_harvest_shape"] = serde_json::json!("rebased_head_merged");
             outcome.metadata["candidate_rebased_head_sha"] = serde_json::json!(head);
         }
-        HeadShape::UpstreamAdvanced { start, advance } => {
+        // The run metadata key set only shrinks (#19285): the shape and the
+        // provider HEAD record the re-anchor without a new top-level key.
+        HeadShape::UpstreamAdvanced { .. } => {
             outcome.metadata["candidate_harvest_shape"] = serde_json::json!("upstream_reanchored");
             outcome.metadata["candidate_rebased_head_sha"] = serde_json::json!(head);
-            outcome.metadata["candidate_upstream_advance"] = serde_json::json!({
-                "start": start,
-                "upstream_tip": advance.tip,
-                "upstream_commits": advance.commits,
-            });
         }
         HeadShape::Descendant => {}
     }
