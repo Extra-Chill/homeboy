@@ -845,6 +845,7 @@ fn status_and_diagnose_project_lab_dependency_hydration_failure_output() {
                     "-c".to_string(),
                     "pnpm install --frozen-lockfile".to_string(),
                 ],
+                package_root: None,
                 exit_code: 1,
                 stdout: String::new(),
                 stderr: format!(
@@ -8023,6 +8024,144 @@ fn real_failed_gate_is_visible_in_diagnose_and_failure_only_evidence() {
             assert!(outputs.contains("Error: ENOENT fixture"));
             assert!(outputs.contains("output tail:"));
             assert!(outputs.contains("homeboy://run/lab-gate-fixture/artifact/output"));
+        }
+    });
+}
+
+/// A run whose gate failed on the baseline and the candidate alike, recorded
+/// with the real output of the failing command, and the Lab dependency install
+/// its hydration stage receipt recorded (#19838).
+fn record_inherited_gate_failure_and_hydration(run_id: &str) {
+    agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).unwrap();
+    let output = std::process::Command::new("sh")
+        .args([
+            "-c",
+            "printf 'Installing test suite\\n'; printf 'Could not find /tmp/wordpress-tests-lib/includes/functions.php\\n' >&2; exit 1",
+        ])
+        .output()
+        .unwrap();
+    agent_task_lifecycle::record_promotion(
+        run_id,
+        json!({
+            "schema": "homeboy/agent-task-promotion-report/v1",
+            "status": "gate_failed",
+            "deterministic_gates": [{
+                "id": "gate-1", "status": "accepted_inherited_failure",
+                "exit_code": output.status.code(),
+                "command": "composer test",
+                "stdout": String::from_utf8_lossy(&output.stdout),
+                "stderr": String::from_utf8_lossy(&output.stderr),
+                "lab_receipt": {"artifact_ref": "homeboy://run/lab-gate/artifact/output"}
+            }]
+        }),
+    )
+    .unwrap();
+    let applied = json!({
+        "schema": "homeboy/lab-workspace-dependency-hydration/v1",
+        "status": "hydrated", "workspace": "/runner/ws", "duration_ms": 9,
+        "steps": [{
+            "provider_id": "pnpm", "command": ["pnpm", "install", "--frozen-lockfile"],
+            "package_root": "/runner/ws", "exit_code": 0,
+            "stdout": "", "stderr": "", "event_count": 0
+        }]
+    });
+    agent_task_lifecycle::persist_private_run_attachment(
+        run_id,
+        "durable-lab-hydration-stage",
+        &json!({
+            "schema": "homeboy/durable-lab-hydration-stage/v1",
+            "run_id": run_id, "runner_id": "homeboy-lab",
+            "recipe_digest": "r", "plan_digest": "p",
+            "workspace_id": "/runner/ws", "runtime_id": "rt", "hydration_id": "h",
+            "plan": {}, "hydration_record": {"Applied": applied},
+            "hydration_metadata": applied, "execution_ids": [], "dispatch_inputs": {}
+        }),
+    )
+    .unwrap();
+}
+
+#[test]
+fn diagnose_names_an_accepted_inherited_gate_failure_and_its_output() {
+    with_temp_home(|| {
+        let run_id = "run-inherited-gate-diagnose";
+        record_inherited_gate_failure_and_hydration(run_id);
+        let (diagnosis, _) = diagnose(DiagnoseArgs {
+            run_id: run_id.into(),
+            full: false,
+        })
+        .unwrap();
+        assert_eq!(diagnosis["diagnosis_outcome"], "root_cause_identified");
+        assert_eq!(
+            diagnosis["root_cause"]["class"],
+            "gate.accepted_inherited_failure"
+        );
+        let message = diagnosis["root_cause"]["message"].as_str().unwrap();
+        assert!(message.contains("gate gate-1#1"), "{message}");
+        assert!(message.contains("baseline failed the same way"));
+        assert!(message.contains("Could not find /tmp/wordpress-tests-lib"));
+        assert_eq!(diagnosis["gate_failures"][0]["exit_code"], 1);
+        assert_eq!(
+            diagnosis["dependency_hydration_steps"][0]["provider"],
+            "pnpm"
+        );
+    });
+}
+
+#[test]
+fn status_full_projects_gate_failure_output_and_hydration_steps() {
+    with_temp_home(|| {
+        let run_id = "run-inherited-gate-status-full";
+        record_inherited_gate_failure_and_hydration(run_id);
+        let (value, _) = status(StatusArgs {
+            run_id: run_id.into(),
+            full: true,
+            interval: "5s".into(),
+            timeout: "30m".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let gate = &value["gate_failures"][0];
+        assert_eq!(gate["reason"], "accepted_inherited_failure");
+        assert_eq!(gate["exit_code"], 1);
+        assert_eq!(gate["artifact"], "homeboy://run/lab-gate/artifact/output");
+        assert!(gate["output_tail"]
+            .as_str()
+            .unwrap()
+            .contains("Could not find /tmp/wordpress-tests-lib"));
+        assert_eq!(
+            value["dependency_hydration_steps"],
+            json!([{
+                "provider": "pnpm", "command": "pnpm install --frozen-lockfile",
+                "package_root": "/runner/ws", "exit_code": 0
+            }])
+        );
+    });
+}
+
+#[test]
+fn status_human_renders_gate_failure_output_and_hydration_steps() {
+    with_temp_home(|| {
+        let run_id = "run-inherited-gate-status-human";
+        record_inherited_gate_failure_and_hydration(run_id);
+        let (value, _) = status(StatusArgs {
+            run_id: run_id.into(),
+            interval: "5s".into(),
+            timeout: "30m".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let human = crate::commands::agent_task_summary::render_agent_task_summary(
+            crate::commands::agent_task_summary::AgentTaskSummaryKind::Status,
+            &value,
+        )
+        .unwrap();
+        for line in [
+            "Gate gate-1#1: accepted_inherited_failure (exit 1): the baseline failed the same way",
+            "  Could not find /tmp/wordpress-tests-lib/includes/functions.php",
+            "  Full output: homeboy://run/lab-gate/artifact/output",
+            "Dependency hydration: pnpm `pnpm install --frozen-lockfile` in /runner/ws (exit 0)",
+        ] {
+            assert!(human.contains(line), "{human}");
         }
     });
 }

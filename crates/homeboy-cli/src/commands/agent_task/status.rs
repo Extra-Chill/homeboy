@@ -394,6 +394,8 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
             value["lab_staging_diagnostic"] = collected_diagnostic_value(diagnostic);
         }
         attach_gate_failure(&mut value, &record);
+        // The decisive attempt's evidence, as `diagnose` reads it (#19838).
+        attach_recorded_gate_and_hydration_evidence(&mut value, outcome);
         attach_recovery_step(&mut value, &record);
         attach_local_dispatch_wait(&mut value, &record);
         attach_pre_provider_wait(&mut value, &record);
