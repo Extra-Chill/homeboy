@@ -1816,7 +1816,7 @@ fn refresh_execution_route(
     }
     let live_jobs = admission
         .summary
-        .active_job_count
+        .live_daemon_job_count
         .filter(|count| *count > 0)
         .map(|count| {
             format!(

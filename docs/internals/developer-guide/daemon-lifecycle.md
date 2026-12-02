@@ -51,8 +51,9 @@ directory. A daemon answers for a job in its own daemon scope that carries its
 lease, or that carries no lease (no proven owner). A state directory with no
 lease answers only for jobs with no lease. A dead generation's in-scope job
 awaiting attestation is always reported, because only this scope can attest
-it. Those answered-for jobs, and nothing else, count against capacity and
-protect the daemon from replacement.
+it. Recovery uses both queued and running jobs to decide whether replacement
+is safe. Lab admission instead counts only running jobs from the runner's
+live job snapshot; queued jobs do not occupy slots.
 
 ## Draining and replacement
 

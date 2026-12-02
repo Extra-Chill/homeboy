@@ -211,7 +211,7 @@ impl RunnerContinuationProvider for RunnerContinuation {
             super::RunnerAdmissionReadiness::Observation,
         ) {
             Ok(snapshot) => runner_live_job_authority_from_admission(
-                snapshot.summary.active_job_count,
+                snapshot.summary.live_daemon_job_count,
                 snapshot.summary.safe_to_rotate,
             ),
             Err(_) => RunnerLiveJobAuthority::Unknown,

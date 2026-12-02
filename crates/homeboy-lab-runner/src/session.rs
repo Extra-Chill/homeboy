@@ -581,6 +581,7 @@ pub struct RunnerStatusReport {
     pub active_jobs: Vec<ActiveRunnerJobSummary>,
     pub active_runner_jobs: Vec<RunnerJob>,
     pub stale_runner_jobs: Vec<RunnerJob>,
+    /// Live workload for lifecycle decisions, including jobs still queued.
     pub active_job_count: usize,
     pub stale_runner_job_count: usize,
     pub active_job_state: RunnerActiveJobState,
@@ -706,7 +707,7 @@ pub struct RunnerAdmissionSummary {
     /// from that same projection. Present on `runner status` and `runner list`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub readiness_state: Option<String>,
-    /// Runner-owned live count; absent when the job observation is unavailable.
+    /// Running jobs occupying capacity; absent when the job observation is unavailable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_job_count: Option<usize>,
     /// Jobs currently observed by the selected daemon.
@@ -837,6 +838,15 @@ impl RunnerStatusReport {
         self.daemon_compatible_for_admission() && self.daemon_fresh()
     }
 
+    /// Only running jobs occupy capacity. Queued jobs remain visible in the
+    /// ownership snapshot and can still matter for daemon recovery or rotation.
+    pub(crate) fn slot_holding_job_count(&self) -> usize {
+        self.active_jobs
+            .iter()
+            .filter(|job| job.status == JobStatus::Running)
+            .count()
+    }
+
     /// Project the authoritative current-state admission summary from the
     /// supplied live report without reading or mutating any external state.
     pub fn admission_summary(&self) -> RunnerAdmissionSummary {
@@ -909,7 +919,7 @@ impl RunnerStatusReport {
             accepts_jobs: None,
             reasons: Vec::new(),
             readiness_state: None,
-            active_job_count: active_jobs_available.then_some(active_job_count),
+            active_job_count: active_jobs_available.then(|| self.slot_holding_job_count()),
             live_daemon_job_count: active_jobs_available.then_some(active_job_count),
             stale_job_count: self.stale_runner_job_count,
             daemon_build_identity,
@@ -1251,7 +1261,7 @@ mod status_serialization_tests {
         report.active_job_count = 3;
         let busy = report.admission_summary();
         assert!(busy.accepting_jobs, "a busy fresh runner still admits work");
-        assert_eq!(busy.active_job_count, Some(3));
+        assert_eq!(busy.live_daemon_job_count, Some(3));
         assert!(
             !busy.safe_to_rotate,
             "an authoritative active job blocks rotation"
@@ -1466,7 +1476,7 @@ mod status_serialization_tests {
 
         let summary = report.admission_summary();
         assert!(!summary.safe_to_rotate);
-        assert_eq!(summary.active_job_count, Some(1));
+        assert_eq!(summary.live_daemon_job_count, Some(1));
         assert_eq!(
             summary.next_action.as_deref(),
             Some("homeboy runner job list homeboy-lab")

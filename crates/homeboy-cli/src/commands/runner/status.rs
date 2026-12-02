@@ -43,7 +43,7 @@ pub(super) fn render_human_status(output: &RunnerOutput) -> String {
                 summary.reasons.join(", ")
             },
             summary
-                .active_job_count
+                .live_daemon_job_count
                 .map(|n| n.to_string())
                 .unwrap_or_else(|| "unknown".to_string()),
             summary

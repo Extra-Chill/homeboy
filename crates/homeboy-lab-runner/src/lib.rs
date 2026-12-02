@@ -1349,7 +1349,7 @@ fn lab_runner_admission_candidate(
         },
         admission_remediation: admission_warning
             .map(|warning| warning.safe_recovery_commands().join(" && ")),
-        active_jobs: status.active_job_count.max(status.active_jobs.len()),
+        active_jobs: status.slot_holding_job_count(),
         active_jobs_available: status.active_job_state == RunnerActiveJobState::Available,
         capabilities_ready,
     }

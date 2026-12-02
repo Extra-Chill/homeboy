@@ -821,7 +821,7 @@ pub(super) fn preflight_lab_runner_availability_from_status_with_transport(
         selection.runner_id.clone(),
         status.connected,
         status.admission_blocking_stale_daemon().is_some(),
-        status.active_jobs.len(),
+        status.slot_holding_job_count(),
         &status.active_job_state,
         capacity,
     );

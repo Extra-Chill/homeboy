@@ -2963,28 +2963,77 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn post_rotation_admission_counts_draining_generation_capacity() {
-        // Admission reads the controller drain ledger; keep it hermetic.
-        let _home = homeboy_core::test_support::HomeGuard::new();
-        // The replacement daemon is idle after a generation rotation, but the
-        // authoritative aggregate retains work owned by the draining daemon.
-        let mut post_rotation = runner_status(true);
-        post_rotation.active_job_count = 1;
-        assert!(post_rotation.active_jobs.is_empty());
+    fn runner_with_queued_and_running_jobs() -> RunnerStatusReport {
+        let mut status = runner_status(true);
+        status.active_jobs = ["running", "queued", "queued"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, state)| {
+                serde_json::from_value(serde_json::json!({
+                    "runner_id": "homeboy-lab",
+                    "job_id": format!("job-{i}"),
+                    "operation": "runner.exec",
+                    "source": "direct-daemon",
+                    "kind": "gate",
+                    "status": state,
+                    "command": "homeboy test",
+                    "started_at_ms": 0,
+                    "elapsed_ms": 0,
+                }))
+                .expect("job summary")
+            })
+            .collect();
+        status.active_job_count = status.active_jobs.len();
+        status.daemon_freshness.as_mut().unwrap().active_jobs = status.active_job_count;
+        status
+    }
 
-        let blocked = require_available_lab_runner("homeboy-lab", &post_rotation, Some(1), "cook")
-            .expect_err("a full runner must not admit over its active job");
+    fn preflight_availability(
+        status: &RunnerStatusReport,
+        capacity: usize,
+    ) -> crate::RunnerAvailability {
+        let selection = LabRunnerSelection {
+            runner_id: status.runner_id.clone(),
+            source: LabRunnerSelectionSource::Explicit,
+            mode: RunnerTunnelMode::DirectSsh,
+        };
+        crate::lab_selection::preflight_lab_runner_availability_from_status_with_transport(
+            &selection,
+            |_| Ok(status.clone()),
+            Some(capacity),
+            None,
+            false,
+        )
+        .expect("preflight observation")
+        .0
+    }
+
+    #[test]
+    fn slot_holding_count_excludes_queued_jobs_from_lab_admission() {
+        let status = runner_with_queued_and_running_jobs();
+        let summary = status.admission_summary();
+        assert_eq!(summary.active_job_count, Some(1));
+        assert_eq!(summary.live_daemon_job_count, Some(3));
+        assert!(preflight_availability(&status, 2).accepts_jobs);
+        require_available_lab_runner("homeboy-lab", &status, Some(2), "cook")
+            .expect("queued jobs should not fill the remaining slot");
+    }
+
+    #[test]
+    fn slot_holding_count_still_blocks_admission_at_capacity() {
+        let status = runner_with_queued_and_running_jobs();
+        assert_eq!(
+            preflight_availability(&status, 1).reasons,
+            ["capacity_reached"]
+        );
+        let blocked = require_available_lab_runner("homeboy-lab", &status, Some(1), "cook")
+            .expect_err("a full runner must not admit another job");
         assert_eq!(
             blocked.details["runner_availability"]["reasons"],
             serde_json::json!(["capacity_reached"])
         );
-
-        require_available_lab_runner("homeboy-lab", &post_rotation, Some(2), "cook")
-            .expect("an explicit higher limit retains capacity after rotation");
-
-        let unknown = require_available_lab_runner("homeboy-lab", &post_rotation, None, "cook")
-            .expect_err("unbounded runners retain capacity_unknown blocking while draining");
+        let unknown = require_available_lab_runner("homeboy-lab", &status, None, "cook")
+            .expect_err("a running job still blocks when capacity is unknown");
         assert_eq!(
             unknown.details["runner_availability"]["reasons"],
             serde_json::json!(["capacity_unknown"])

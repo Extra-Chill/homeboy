@@ -1545,8 +1545,8 @@ fn direct_daemon_fresh_live_job_suppresses_false_orphan_inference() {
 #[test]
 fn direct_daemon_count_remains_authoritative_when_typed_projection_lags() {
     assert_eq!(reconciled_active_job_count(1, Some(2)), 2);
-    // The direct daemon count is authoritative even when the ownership
-    // projection has not caught up; this conservatively retains capacity.
+    // Keep live-work evidence for lifecycle decisions even when the typed
+    // ownership projection has not caught up.
     assert_eq!(reconciled_active_job_count(0, Some(2)), 2);
 }
 
