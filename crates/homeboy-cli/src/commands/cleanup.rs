@@ -175,7 +175,7 @@ const AUTOMATIC_RETENTION_CATEGORIES: [CleanupCategoryArg; 10] = [
 const AUTOMATIC_RETENTION_OUT_OF_SCOPE: [(CleanupCategoryArg, &str); 6] = [
     (
         CleanupCategoryArg::CookBaselines,
-        "explicit baseline worktree reclamation",
+        "manual cursor only; baseline Git safety probes and removal can consume a full category turn",
     ),
     (
         CleanupCategoryArg::RunnerDownloads,
@@ -1976,29 +1976,28 @@ fn deferred_phase_value(reason: &str) -> Value {
 }
 
 fn automatic_repo_artifacts(
+    pass: &mut cleanup::AutomaticRetentionPass,
     data: &Path,
     deadline: Option<SystemTime>,
 ) -> homeboy::core::Result<Value> {
-    let roots = homeboy::core::component::registered()
+    let roots = homeboy::core::component::registered_base()
         .unwrap_or_default()
         .into_iter()
         .map(|component| PathBuf::from(component.local_path))
         .filter(|path| path.is_dir())
         .collect::<Vec<_>>();
-    if roots.is_empty() {
-        return Ok(serde_json::json!({
-            "status": "retained",
-            "reason": "no controller-accessible registered workspace roots",
-        }));
-    }
+    let cursor = pass.repo_artifacts_cursor().cloned();
     Ok(
-        match cleanup::try_run_automatic_artifact_retention_in_root(data, roots, deadline) {
-            Ok(Some(output)) => serde_json::to_value(output).map_err(|error| {
-                homeboy::core::Error::internal_json(
-                    error.to_string(),
-                    Some("serialize automatic artifact retention".to_string()),
-                )
-            })?,
+        match cleanup::try_run_automatic_artifact_retention_in_root(data, roots, deadline, cursor) {
+            Ok(Some(output)) => {
+                pass.set_repo_artifacts_cursor(output.next_cursor.clone());
+                serde_json::to_value(output).map_err(|error| {
+                    homeboy::core::Error::internal_json(
+                        error.to_string(),
+                        Some("serialize automatic artifact retention".to_string()),
+                    )
+                })?
+            }
             Ok(None) => serde_json::json!({
                 "status": "busy",
                 "reason": "automatic artifact retention is already running",
@@ -2085,7 +2084,7 @@ fn automatic_retention() -> CmdResult<Value> {
                     let deadline = cleanup_category_deadline(false, deadline);
                     match owner {
                         AutomaticRetentionPhase::RepoArtifacts => {
-                            repo_artifacts = automatic_repo_artifacts(&data, deadline)?;
+                            repo_artifacts = automatic_repo_artifacts(&mut pass, &data, deadline)?;
                         }
                         AutomaticRetentionPhase::CargoTargets => {
                             let output = cleanup::run_automatic_cargo_retention(deadline)?;
@@ -2135,12 +2134,17 @@ fn automatic_retention() -> CmdResult<Value> {
     // pass, leaves the aggregate resumable, not broken. Reporting that as
     // `partial` keeps the run out of the scheduler's failure count while still
     // telling the operator another pass is owed (#12727).
-    let cleanup_continuation_required =
-        cleanup.output["continuation_required"] == true || !rotation.deferred.is_empty();
+    let cleanup_continuation_required = cleanup.output["continuation_required"] == true
+        || repo_artifacts["scan_complete"] == false
+        || repo_artifacts["status"] == "busy"
+        || !rotation.deferred.is_empty();
     let status = if reconciliation.failed > 0 {
         "partial_failure"
     } else if cleanup_exit_code == 0 {
-        if runtime_tmp["status"] == "retained" {
+        if runtime_tmp["status"] == "retained"
+            || repo_artifacts["status"] == "retained"
+            || repo_artifacts["failure_count"].as_u64().unwrap_or_default() > 0
+        {
             "partial_failure"
         } else if cleanup_continuation_required
             || (runtime_tmp["continuation_required"] == true
@@ -4456,7 +4460,7 @@ fn cleanup_repo_artifact_roots(
                     .saturating_sub(REPO_ARTIFACT_REPORTING_HEADROOM),
             );
         }
-        match cleanup::cleanup_artifacts(options) {
+        match cleanup::cleanup_repo_artifacts(options) {
             Ok(root_output) => {
                 let scan_complete = root_output.scan_complete;
                 output.candidate_count += root_output.candidate_count;
@@ -6580,6 +6584,7 @@ mod tests {
             (CleanupCategoryArg::RunnerBinaryCaches, true),
             (CleanupCategoryArg::LeakedTestHomes, true),
             (CleanupCategoryArg::ReleaseArtifacts, true),
+            (CleanupCategoryArg::CookBaselines, false),
             (CleanupCategoryArg::RunnerDownloads, false),
             (CleanupCategoryArg::TaskWorktrees, false),
             (CleanupCategoryArg::SharedCargoTargets, false),
