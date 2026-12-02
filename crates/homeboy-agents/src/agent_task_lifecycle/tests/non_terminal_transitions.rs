@@ -264,6 +264,37 @@ fn a_stale_handoff_binding_preserves_concurrent_progress() {
     assert_eq!(stored.runner_job_id(), Some(RUNNER_JOB_ID));
 }
 
+/// An annotation prepared before another writer advanced the run (recover's
+/// annotate racing the retry it just admitted) re-applies onto the advanced
+/// run instead of failing with an `expected_revision` conflict, and the run
+/// keeps running (#17777).
+#[test]
+fn a_stale_annotation_rebases_over_a_concurrent_state_advance() {
+    use crate::agent_task_lifecycle::{start_run, AgentTaskAdvance};
+
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    planned_proxy(&store);
+    let mut stale = store.read_record(RUN_ID).expect("recover reads the run");
+    assert_eq!(stale.state(), RunExecutionState::Queued);
+
+    let mut advanced = store.read_record(RUN_ID).expect("retry reads the run");
+    start_run(&mut advanced);
+    store
+        .advance_record(&mut advanced, AgentTaskAdvance::Start)
+        .expect("the retry starts the run");
+    assert!(advanced.revision > stale.revision);
+
+    stale.metadata["recover_annotation"] = serde_json::json!("kept");
+    store
+        .commit_record(&mut stale)
+        .expect("the stale annotation re-applies onto the advanced run");
+    let stored = store.read_record(RUN_ID).expect("stored");
+    assert_eq!(stored.state(), RunExecutionState::Running);
+    assert_eq!(stored.metadata["recover_annotation"], "kept");
+    assert_eq!(stale, stored, "the caller's copy is the committed record");
+}
+
 /// State and ownership move only through typed transitions: an annotation
 /// that changes the state or the Lab handoff is refused, and the typed
 /// transition validates the state it leaves.
