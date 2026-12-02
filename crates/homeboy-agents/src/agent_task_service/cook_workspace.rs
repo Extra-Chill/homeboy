@@ -733,11 +733,12 @@ pub(super) fn preflight_cook_workspace_base_ancestry(
     // A provider-owned Git destination can intentionally have no origin. When
     // origin is configured, resolve its authoritative base directly instead of
     // trusting a potentially absent shallow or single-branch tracking ref.
-    let origin = std::process::Command::new("git")
-        .args(["remote", "get-url", "origin"])
-        .current_dir(target)
-        .output()
-        .map_err(|error| Error::git_command_failed(error.to_string()))?;
+    let origin = homeboy_core::git::run_git_output(
+        target,
+        &["remote", "get-url", "origin"],
+        "read workspace origin",
+    )
+    .map_err(|error| Error::git_command_failed(error.to_string()))?;
     if !origin.status.success() {
         return Ok(None);
     }
@@ -792,11 +793,12 @@ pub fn prepare_cook_workspace_base(
     base: &str,
     task_url: Option<&str>,
 ) -> Result<CookBasePreparation> {
-    let origin = std::process::Command::new("git")
-        .args(["remote", "get-url", "origin"])
-        .current_dir(target)
-        .output()
-        .map_err(|error| Error::git_command_failed(error.to_string()))?;
+    let origin = homeboy_core::git::run_git_output(
+        target,
+        &["remote", "get-url", "origin"],
+        "read workspace origin",
+    )
+    .map_err(|error| Error::git_command_failed(error.to_string()))?;
     if !origin.status.success() {
         return Ok(CookBasePreparation {
             schema: "homeboy/cook-base-preparation/v1",

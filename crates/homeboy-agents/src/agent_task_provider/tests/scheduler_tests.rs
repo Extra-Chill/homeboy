@@ -36,7 +36,7 @@ fn shell_quote(value: &str) -> String {
 
 static DEFAULT_TIMEOUT_ENV_LOCK: Mutex<()> = Mutex::new(());
 
-use homeboy_core::test_support::run_git_command as git;
+use homeboy_test_support::git::run as git;
 
 fn linked_cook_source(temp: &tempfile::TempDir) -> std::path::PathBuf {
     let repository = temp.path().join("repository");
@@ -82,11 +82,8 @@ fn remapped_lab_cook_spawns_and_harvests_from_runner_snapshot_identity() {
     let (controller, source) = remapped_cook_source(&temp);
     let marker = temp.path().join("provider-started");
     let base = String::from_utf8(
-        std::process::Command::new("git")
-            .args(["rev-parse", "HEAD"])
-            .current_dir(&source)
-            .output()
-            .unwrap()
+        homeboy_test_support::git::GitFixture::new(&source)
+            .execute(&["rev-parse", "HEAD"])
             .stdout,
     )
     .unwrap()
@@ -745,14 +742,10 @@ fn scheduler_deadline_stops_an_editing_provider_and_harvests_its_candidate() {
         .iter()
         .any(|diagnostic| diagnostic.class == "agent_task.provider_cancelled"));
     let candidate = outcome.candidate.as_ref().expect("harvested candidate");
-    let change = std::process::Command::new("git")
-        .args([
-            "show",
-            &format!("{}:provider-change.txt", candidate.candidate_sha),
-        ])
-        .current_dir(&source)
-        .output()
-        .expect("git show");
+    let change = homeboy_test_support::git::GitFixture::new(&source).execute(&[
+        "show",
+        &format!("{}:provider-change.txt", candidate.candidate_sha),
+    ]);
     assert_eq!(String::from_utf8_lossy(&change.stdout), "partial\n");
 }
 
@@ -1656,11 +1649,8 @@ fn fixture_provider_timeout_retains_edits_but_not_a_clean_worktree() {
                 );
                 assert_eq!(outcome.metadata["timeout_recovery"]["incomplete"], true);
                 let candidate = outcome.candidate.as_ref().expect("captured candidate");
-                let output = std::process::Command::new("git")
-                    .current_dir(&source)
-                    .args(["rev-parse", &format!("refs/homeboy/candidates/{run_id}")])
-                    .output()
-                    .unwrap();
+                let output = homeboy_test_support::git::GitFixture::new(&source)
+                    .execute(&["rev-parse", &format!("refs/homeboy/candidates/{run_id}")]);
                 assert_eq!(
                     String::from_utf8(output.stdout).unwrap().trim(),
                     candidate.candidate_sha

@@ -1,6 +1,5 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
@@ -104,20 +103,17 @@ pub fn apply_materialized_workspace_patch(workspace: &Path, request_json: &str) 
             )
         });
     }
-    let mut command = Command::new("git");
-    command
-        .arg("-C")
-        .arg(workspace)
-        .args(["apply", "--whitespace=nowarn", &patch_path]);
+    let mut args = vec!["apply", "--whitespace=nowarn", &patch_path];
     if request.dry_run {
-        command.arg("--check");
+        args.push("--check");
     }
-    let output = command.output().map_err(|error| {
-        Error::internal_io(
-            error.to_string(),
-            Some("apply agent-task promotion patch".to_string()),
-        )
-    })?;
+    let output = homeboy_core::git::run_git_output(workspace, &args, "apply candidate patch")
+        .map_err(|error| {
+            Error::internal_io(
+                error.to_string(),
+                Some("apply agent-task promotion patch".to_string()),
+            )
+        })?;
     if !output.status.success() {
         return Err(Error::validation_invalid_argument(
             "promotion_provider.patch",
@@ -220,18 +216,14 @@ fn trusted_candidate_destination_matches(
         return false;
     };
     workspace == path
-        && Command::new("git")
-            .args([
-                "-C",
-                workspace.to_str().unwrap_or_default(),
-                "rev-parse",
-                "--verify",
-                "HEAD^{commit}",
-            ])
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .is_some_and(|output| String::from_utf8_lossy(&output.stdout).trim() == trusted.head)
+        && homeboy_core::git::run_git_output(
+            &workspace,
+            &["rev-parse", "--verify", "HEAD^{commit}"],
+            "inspect candidate patch",
+        )
+        .ok()
+        .filter(|output| output.status.success())
+        .is_some_and(|output| String::from_utf8_lossy(&output.stdout).trim() == trusted.head)
 }
 
 /// True when the working tree (index and files) differs from HEAD by exactly
@@ -254,17 +246,17 @@ fn worktree_holds_exactly_patch(workspace: &Path, patch_path: &str) -> Result<bo
         .collect::<Vec<_>>();
     actual.sort();
     actual.dedup();
-    let patched = Command::new("git")
-        .arg("-C")
-        .arg(workspace)
-        .args(["apply", "--numstat", patch_path])
-        .output()
-        .map_err(|error| {
-            Error::internal_io(
-                error.to_string(),
-                Some("list agent-task promotion patch paths".to_string()),
-            )
-        })?;
+    let patched = homeboy_core::git::run_git_output(
+        workspace,
+        &["apply", "--numstat", patch_path],
+        "inspect candidate patch",
+    )
+    .map_err(|error| {
+        Error::internal_io(
+            error.to_string(),
+            Some("list agent-task promotion patch paths".to_string()),
+        )
+    })?;
     if !patched.status.success() {
         return Ok(false);
     }
@@ -302,26 +294,24 @@ fn normalized_diff_body(diff: &str) -> Vec<&str> {
 }
 
 fn patch_is_already_applied(workspace: &Path, patch_path: &str) -> Result<bool> {
-    Command::new("git")
-        .arg("-C")
-        .arg(workspace)
-        .args([
+    homeboy_core::git::run_git_output(
+        workspace,
+        &[
             "apply",
             "--reverse",
             "--check",
             "--whitespace=nowarn",
             patch_path,
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .map_err(|error| {
-            Error::internal_io(
-                error.to_string(),
-                Some("verify already-applied agent-task promotion patch".to_string()),
-            )
-        })
+        ],
+        "check reverse patch",
+    )
+    .map(|output| output.status.success())
+    .map_err(|error| {
+        Error::internal_io(
+            error.to_string(),
+            Some("verify already-applied agent-task promotion patch".to_string()),
+        )
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -1,5 +1,4 @@
 use std::path::Path;
-use std::process::Command;
 
 use serde_json::{json, Value};
 
@@ -50,7 +49,11 @@ pub(crate) fn adopted_commit(
         }
     }
     if options.candidate_ref.is_some() {
-        let head = git_stdout(worktree_path, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+        let head = homeboy_core::git::run_git(
+            worktree_path,
+            &["rev-parse", "--verify", "HEAD^{commit}"],
+            "inspect candidate commits",
+        )?;
         if candidate != head.trim()
             && !(options.dry_run
                 && recover_candidate_destination(
@@ -87,12 +90,14 @@ pub(crate) fn adopted_commit(
         };
         (base_ref, None, None)
     };
-    let is_ancestor = Command::new("git")
-        .args(["merge-base", "--is-ancestor", &base_ref, &candidate])
-        .current_dir(worktree_path)
-        .status()
-        .map_err(|error| Error::git_command_failed(error.to_string()))?
-        .success();
+    let is_ancestor = homeboy_core::git::run_git_output(
+        worktree_path,
+        &["merge-base", "--is-ancestor", &base_ref, &candidate],
+        "inspect commit ancestry",
+    )
+    .map(|output| output.status)
+    .map_err(|error| Error::git_command_failed(error.to_string()))?
+    .success();
     if !is_ancestor {
         return Err(Error::validation_invalid_argument(
             "candidate_ref",
@@ -108,9 +113,10 @@ pub(crate) fn adopted_commit(
     if changed_files.is_empty() {
         return Ok(None);
     }
-    let tree_sha = git_stdout(
+    let tree_sha = homeboy_core::git::run_git(
         worktree_path,
         &["rev-parse", &format!("{candidate}^{{tree}}")],
+        "inspect candidate commits",
     )?
     .trim()
     .to_string();
@@ -139,16 +145,21 @@ fn resolve_adoption_candidate_base(
     task_base_sha: Option<&str>,
     resolved_base_ref: Option<&str>,
 ) -> Result<(String, Option<String>, Option<AdoptionMergeProof>)> {
-    let parents = git_stdout(cwd, &["rev-list", "--parents", "-n", "1", candidate])?;
+    let parents = homeboy_core::git::run_git(
+        cwd,
+        &["rev-list", "--parents", "-n", "1", candidate],
+        "inspect candidate commits",
+    )?;
     let mut identities = parents.split_whitespace();
     let _commit = identities.next();
     let parents = identities.map(str::to_string).collect::<Vec<_>>();
     let historical_task_base = task_base_sha
         .filter(|base| !base.trim().is_empty())
         .map(|base| {
-            git_stdout(
+            homeboy_core::git::run_git(
                 cwd,
                 &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
+                "inspect candidate commits",
             )
             .map(|base| base.trim().to_string())
         })
@@ -211,15 +222,17 @@ fn resolve_adoption_candidate_base(
                 Some(AdoptionMergeProof {
                     candidate_parent: candidate_parent.clone(),
                     resolved_base_parent: resolved_base_parent.clone(),
-                    candidate_tree: git_stdout(
+                    candidate_tree: homeboy_core::git::run_git(
                         cwd,
                         &["rev-parse", &format!("{candidate}^{{tree}}")],
+                        "inspect candidate commits",
                     )?
                     .trim()
                     .to_string(),
-                    resolved_base_tree: git_stdout(
+                    resolved_base_tree: homeboy_core::git::run_git(
                         cwd,
                         &["rev-parse", &format!("{resolved_base_parent}^{{tree}}")],
+                        "inspect candidate commits",
                     )?
                     .trim()
                     .to_string(),
@@ -247,9 +260,10 @@ fn resolve_adoption_base_ref(cwd: &Path, requested: &str) -> Result<String> {
     candidates
         .into_iter()
         .find_map(|candidate| {
-            git_stdout(
+            homeboy_core::git::run_git(
                 cwd,
                 &["rev-parse", "--verify", &format!("{candidate}^{{commit}}")],
+                "inspect candidate commits",
             )
             .ok()
         })
@@ -281,11 +295,12 @@ fn validate_adoption_parent_lineage(
         // parent is behind task base). Adoption's normal gates re-verify the
         // candidate tree; freshness is not an ancestry admission requirement.
         if !is_ancestor(cwd, historical, parent)? && !is_ancestor(cwd, parent, historical)? {
-            let merge_base = Command::new("git")
-                .args(["merge-base", historical, parent])
-                .current_dir(cwd)
-                .output()
-                .map_err(|error| Error::git_command_failed(error.to_string()))?;
+            let merge_base = homeboy_core::git::run_git_output(
+                cwd,
+                &["merge-base", historical, parent],
+                "inspect commit ancestry",
+            )
+            .map_err(|error| Error::git_command_failed(error.to_string()))?;
             let relationship = match merge_base.status.code() {
                 Some(0) => "diverged",
                 Some(1) => "unrelated",
@@ -309,12 +324,14 @@ fn validate_adoption_parent_lineage(
 }
 
 fn is_ancestor(cwd: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
-    Command::new("git")
-        .args(["merge-base", "--is-ancestor", ancestor, descendant])
-        .current_dir(cwd)
-        .status()
-        .map(|status| status.success())
-        .map_err(|error| Error::git_command_failed(error.to_string()))
+    homeboy_core::git::run_git_output(
+        cwd,
+        &["merge-base", "--is-ancestor", ancestor, descendant],
+        "inspect commit ancestry",
+    )
+    .map(|output| output.status)
+    .map(|status| status.success())
+    .map_err(|error| Error::git_command_failed(error.to_string()))
 }
 
 fn adoption_graph_error(candidate: &str, message: &str) -> Error {
@@ -329,17 +346,30 @@ pub(crate) fn recover_candidate_destination(
     base: Option<&str>,
     dry_run: bool,
 ) -> Result<bool> {
-    let head = git_stdout(cwd, &["rev-parse", "HEAD"])?;
-    let tree = git_stdout(cwd, &["rev-parse", &format!("{candidate}^{{tree}}")])?;
-    let index_tree = git_stdout(cwd, &["write-tree"])?;
+    let head =
+        homeboy_core::git::run_git(cwd, &["rev-parse", "HEAD"], "inspect candidate commits")?;
+    let tree = homeboy_core::git::run_git(
+        cwd,
+        &["rev-parse", &format!("{candidate}^{{tree}}")],
+        "inspect candidate commits",
+    )?;
+    let index_tree = homeboy_core::git::run_git(cwd, &["write-tree"], "inspect candidate commits")?;
     if head.trim() != candidate && index_tree.trim() != tree.trim() {
         let Some(base) = base else { return Ok(false) };
-        let base = git_stdout(cwd, &["rev-parse", &format!("{base}^{{commit}}")])?;
+        let base = homeboy_core::git::run_git(
+            cwd,
+            &["rev-parse", &format!("{base}^{{commit}}")],
+            "inspect candidate commits",
+        )?;
         if head.trim() != base.trim() || !is_ancestor(cwd, head.trim(), candidate)? {
             return Ok(false);
         }
     }
-    let head_tree = git_stdout(cwd, &["rev-parse", "HEAD^{tree}"])?;
+    let head_tree = homeboy_core::git::run_git(
+        cwd,
+        &["rev-parse", "HEAD^{tree}"],
+        "inspect candidate commits",
+    )?;
     if index_tree.trim() != tree.trim() && index_tree.trim() != head_tree.trim() {
         return Ok(false);
     }
@@ -349,13 +379,18 @@ pub(crate) fn recover_candidate_destination(
     }
     if !dry_run {
         // Mixed reset updates HEAD and index, never the authenticated worktree.
-        git_stdout(cwd, &["reset", "--mixed", candidate])?;
+        homeboy_core::git::run_git(
+            cwd,
+            &["reset", "--mixed", candidate],
+            "inspect candidate commits",
+        )?;
     }
     Ok(true)
 }
 
 fn ensure_clean_source(cwd: &Path) -> Result<()> {
-    let status = git_stdout(cwd, &["status", "--porcelain"])?;
+    let status =
+        homeboy_core::git::run_git(cwd, &["status", "--porcelain"], "inspect candidate commits")?;
     if status.trim().is_empty() {
         return Ok(());
     }
@@ -373,9 +408,10 @@ pub(crate) fn resolve_candidate_revision(cwd: &Path, requested: &str) -> Result<
 
 fn resolve_candidate(cwd: &Path, requested: Option<&str>) -> Result<String> {
     let candidate = requested.unwrap_or("HEAD");
-    git_stdout(
+    homeboy_core::git::run_git(
         cwd,
         &["rev-parse", "--verify", &format!("{candidate}^{{commit}}")],
+        "inspect candidate commits",
     )
     .map(|value| value.trim().to_string())
     .map_err(|_| {
@@ -394,16 +430,19 @@ fn resolve_committed_changes_base(
     requested: Option<&str>,
 ) -> Result<Option<String>> {
     if let Some(base) = task_base_sha.filter(|value| !value.trim().is_empty()) {
-        let base = git_stdout(
+        let base = homeboy_core::git::run_git(
             cwd,
             &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
+            "inspect candidate commits",
         )?;
-        let is_ancestor = Command::new("git")
-            .args(["merge-base", "--is-ancestor", base.trim(), "HEAD"])
-            .current_dir(cwd)
-            .status()
-            .map_err(|error| Error::git_command_failed(error.to_string()))?
-            .success();
+        let is_ancestor = homeboy_core::git::run_git_output(
+            cwd,
+            &["merge-base", "--is-ancestor", base.trim(), "HEAD"],
+            "inspect commit ancestry",
+        )
+        .map(|output| output.status)
+        .map_err(|error| Error::git_command_failed(error.to_string()))?
+        .success();
         if !is_ancestor {
             return Err(Error::validation_invalid_argument(
                 "task_base_sha",
@@ -423,13 +462,18 @@ fn resolve_committed_changes_base(
     }
     candidates.push("@{upstream}".to_string());
     for candidate in candidates {
-        if git_stdout(
+        if homeboy_core::git::run_git(
             cwd,
             &["rev-parse", "--verify", &format!("{candidate}^{{commit}}")],
+            "inspect candidate commits",
         )
         .is_ok()
         {
-            let merge_base = git_stdout(cwd, &["merge-base", &candidate, "HEAD"])?;
+            let merge_base = homeboy_core::git::run_git(
+                cwd,
+                &["merge-base", &candidate, "HEAD"],
+                "inspect candidate commits",
+            )?;
             return Ok(Some(merge_base.trim().to_string()));
         }
     }
@@ -437,9 +481,10 @@ fn resolve_committed_changes_base(
 }
 
 fn committed_change_evidence(cwd: &Path, range: &str) -> Result<Vec<Value>> {
-    let output = git_stdout(
+    let output = homeboy_core::git::run_git(
         cwd,
         &["log", "--reverse", "--format=%H%x1f%an%x1f%ae%x1f%s", range],
+        "inspect candidate commits",
     )?;
     Ok(output
         .lines()
@@ -456,26 +501,12 @@ fn committed_change_evidence(cwd: &Path, range: &str) -> Result<Vec<Value>> {
 }
 
 fn git_lines(cwd: &Path, args: &[&str]) -> Result<Vec<String>> {
-    Ok(git_stdout(cwd, args)?
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_string)
-        .collect())
-}
-
-fn git_stdout(cwd: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .map_err(|error| Error::git_command_failed(error.to_string()))?;
-    if !output.status.success() {
-        return Err(Error::git_command_failed(format!(
-            "git {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr)
-        )));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    Ok(
+        homeboy_core::git::run_git(cwd, args, "inspect candidate commits")?
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect(),
+    )
 }

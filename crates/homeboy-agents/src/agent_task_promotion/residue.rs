@@ -7,6 +7,9 @@
 //! can attribute to itself (an index that is exactly a recorded Homeboy
 //! candidate tree, with no unstaged or untracked edits) is then reset away.
 //! Anything else stops promotion, and the error names the snapshot ref.
+
+use homeboy_core::git::run_git_trimmed;
+use homeboy_core::git::run_git_trimmed_with_env;
 use std::path::Path;
 
 use homeboy_core::{Error, Result};
@@ -23,30 +26,6 @@ const HOMEBOY_CANDIDATE_REF_PREFIXES: &[&str] = &[
     "refs/homeboy/superseded-worktree/",
 ];
 
-fn git(repo: &Path, args: &[&str]) -> Result<String> {
-    git_with_index(repo, args, None)
-}
-
-fn git_with_index(repo: &Path, args: &[&str], index: Option<&Path>) -> Result<String> {
-    let mut command = std::process::Command::new("git");
-    command.arg("-C").arg(repo).args(args);
-    if let Some(index) = index {
-        command.env("GIT_INDEX_FILE", index);
-    }
-    let output = command
-        .output()
-        .map_err(|e| Error::internal_io(e.to_string(), None))?;
-    if !output.status.success() {
-        return Err(Error::validation_invalid_argument(
-            "to_worktree",
-            String::from_utf8_lossy(&output.stderr).trim(),
-            None,
-            None,
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
 /// Snapshot and release non-clean destination state before a candidate is
 /// materialized. Returns `None` for a clean destination, the snapshot
 /// evidence after Homeboy-owned residue was reset to `HEAD`, and an error
@@ -57,12 +36,12 @@ pub(crate) fn release_homeboy_residue(
     run_id: &str,
     dry_run: bool,
 ) -> Result<Option<Value>> {
-    let dirty_paths = git(repo, &["status", "--porcelain", "--untracked-files=all"])?;
+    let dirty_paths = run_git_trimmed(repo, &["status", "--porcelain", "--untracked-files=all"])?;
     if dirty_paths.is_empty() {
         return Ok(None);
     }
-    let head = git(repo, &["rev-parse", "HEAD"])?;
-    let index_tree = git(repo, &["write-tree"])?;
+    let head = run_git_trimmed(repo, &["rev-parse", "HEAD"])?;
+    let index_tree = run_git_trimmed(repo, &["write-tree"])?;
     let attributed = homeboy_owned_index(repo, &index_tree)?;
     let base_reference = format!(
         "{SUPERSEDED_WORKTREE_REF_PREFIX}/{}",
@@ -85,7 +64,7 @@ pub(crate) fn release_homeboy_residue(
     let Some(attributed) = attributed else {
         return Err(unattributed_error(&reference, &dirty_paths, false));
     };
-    git(repo, &["reset", "--hard", "HEAD"])?;
+    run_git_trimmed(repo, &["reset", "--hard", "HEAD"])?;
     Ok(Some(json!({
         "schema": "homeboy/promotion-destination-residue/v1",
         "head": head,
@@ -99,12 +78,12 @@ pub(crate) fn release_homeboy_residue(
 /// The Homeboy ref whose tree the index exactly is, provided the working tree
 /// holds nothing beyond the index (no unstaged or untracked edits).
 fn homeboy_owned_index(repo: &Path, index_tree: &str) -> Result<Option<String>> {
-    let unstaged = git(repo, &["diff", "--name-only"])?;
-    let untracked = git(repo, &["ls-files", "--others", "--exclude-standard"])?;
+    let unstaged = run_git_trimmed(repo, &["diff", "--name-only"])?;
+    let untracked = run_git_trimmed(repo, &["ls-files", "--others", "--exclude-standard"])?;
     if !unstaged.is_empty() || !untracked.is_empty() {
         return Ok(None);
     }
-    let refs = git(
+    let refs = run_git_trimmed(
         repo,
         &[
             "for-each-ref",
@@ -122,7 +101,7 @@ fn homeboy_owned_index(repo: &Path, index_tree: &str) -> Result<Option<String>> 
         {
             continue;
         }
-        if git(repo, &["rev-parse", &format!("{object}^{{tree}}")])
+        if run_git_trimmed(repo, &["rev-parse", &format!("{object}^{{tree}}")])
             .ok()
             .as_deref()
             == Some(index_tree)
@@ -139,10 +118,14 @@ fn homeboy_owned_index(repo: &Path, index_tree: &str) -> Result<Option<String>> 
 fn snapshot(repo: &Path, head: &str, base_reference: &str) -> Result<(String, String)> {
     let index_file = homeboy_core::git::private_index(repo)?;
     let index = index_file.path();
-    git_with_index(repo, &["read-tree", head], Some(index))?;
-    git_with_index(repo, &["add", "--all"], Some(index))?;
-    let tree = git_with_index(repo, &["write-tree"], Some(index))?;
-    let commit = git(
+    let index_env = [(
+        "GIT_INDEX_FILE".into(),
+        index.to_string_lossy().into_owned(),
+    )];
+    run_git_trimmed_with_env(repo, &["read-tree", head], &index_env)?;
+    run_git_trimmed_with_env(repo, &["add", "--all"], &index_env)?;
+    let tree = run_git_trimmed_with_env(repo, &["write-tree"], &index_env)?;
+    let commit = run_git_trimmed(
         repo,
         &[
             "-c",
@@ -163,11 +146,11 @@ fn snapshot(repo: &Path, head: &str, base_reference: &str) -> Result<(String, St
         } else {
             format!("{base_reference}-{suffix}")
         };
-        match git(repo, &["rev-parse", "--verify", "--quiet", &reference]) {
+        match run_git_trimmed(repo, &["rev-parse", "--verify", "--quiet", &reference]) {
             Ok(existing) if existing == commit => return Ok((reference, commit)),
             Ok(_) => continue,
             Err(_) => {
-                git(repo, &["update-ref", &reference, &commit, ""])?;
+                run_git_trimmed(repo, &["update-ref", &reference, &commit, ""])?;
                 return Ok((reference, commit));
             }
         }

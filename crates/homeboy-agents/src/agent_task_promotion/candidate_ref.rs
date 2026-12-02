@@ -43,12 +43,9 @@ fn try_pin_applied_candidate(
     super::destination::check(Path::new(path), Some(cook_id))?;
     let reference = format!("refs/homeboy/candidates/{cook_id}");
     let git = |args: &[&str]| -> Result<String> {
-        let output = std::process::Command::new("git")
-            .arg("-C")
-            .arg(Path::new(path))
-            .args(args)
-            .output()
-            .map_err(|error| Error::internal_io(error.to_string(), None))?;
+        let output =
+            homeboy_core::git::run_git_output(Path::new(path), args, "inspect candidate ref")
+                .map_err(|error| Error::internal_io(error.to_string(), None))?;
         if !output.status.success() {
             return Err(Error::validation_invalid_argument(
                 "candidate_ref",
@@ -90,12 +87,10 @@ fn try_pin_applied_candidate(
 #[test]
 fn missing_candidate_object_records_error_without_failing() {
     let dir = tempfile::tempdir().unwrap();
-    assert!(std::process::Command::new("git")
-        .args(["init", "-q"])
-        .arg(dir.path())
-        .status()
-        .unwrap()
-        .success());
+    homeboy_test_support::git::run(
+        &std::env::current_dir().unwrap(),
+        &["init", "-q", &dir.path().to_string_lossy()],
+    );
     let mut promotion = serde_json::json!({
         "status": "applied",
         "target": {"path": dir.path()},

@@ -5,7 +5,6 @@
 //! included), so a candidate published outside Homeboy needs no rewrite.
 
 use std::path::Path;
-use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
@@ -130,9 +129,9 @@ pub fn goal_headline(goal: &str) -> Option<&str> {
 /// The tracker title of a task URL. A tracker outage yields `None`; it never
 /// blocks the caller.
 pub fn tracker_issue_title(url: &str) -> Option<String> {
-    let output = Command::new("gh")
-        .args(["issue", "view", url, "--json", "title"])
-        .output()
+    let output = homeboy_core::git::GhClient::for_url(url)
+        .ok()?
+        .output(&["issue", "view", url, "--json", "title"])
         .ok()?;
     if !output.status.success() {
         return None;
@@ -146,12 +145,12 @@ pub fn tracker_issue_title(url: &str) -> Option<String> {
 }
 
 fn git_config(checkout: &Path, key: &str) -> Option<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(checkout)
-        .args(["config", "--get", key])
-        .output()
-        .ok()?;
+    let output = homeboy_core::git::run_git_output(
+        checkout,
+        &["config", "--get", key],
+        "read candidate commit config",
+    )
+    .ok()?;
     output
         .status
         .success()

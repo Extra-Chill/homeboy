@@ -8,6 +8,9 @@
 //! build them from a source root or a prior promotion. The private `git_output`
 //! helpers live here because this cluster is their only user.
 
+use homeboy_core::git::run_git_trimmed;
+use homeboy_core::git::run_git_trimmed_with_env;
+
 use crate::agent_task_gate::{AgentTaskGatePackageArtifactProvenance, AgentTaskGateReport};
 use homeboy_core::observation::store::{
     coordination::{ExpectedRevision, RecordWrite},
@@ -17,7 +20,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
-use std::process::Command;
 
 use crate::agent_task_gate::{
     failure_fingerprint, run_declared_test_with_timeout, run_gate_command_with_timeout,
@@ -145,7 +147,7 @@ pub(crate) fn materialize_initial_candidate_baseline(
     let Some(source_root) = source_root else {
         return Ok(None);
     };
-    let status = git_output(
+    let status = run_git_trimmed(
         source_root,
         &["status", "--porcelain", "--untracked-files=all"],
     )?;
@@ -182,25 +184,25 @@ pub(crate) fn materialize_initial_candidate_baseline(
             &plan.tasks[0].inputs["cook_loop"],
         )?;
     }
-    let base = git_output(source_root, &["rev-parse", "HEAD"])?;
+    let base = run_git_trimmed(source_root, &["rev-parse", "HEAD"])?;
     let index = homeboy_core::git::private_index(source_root)?;
     let index_path = index.path().display().to_string();
-    git_output_with_env(
+    run_git_trimmed_with_env(
         source_root,
         &["read-tree", &base],
-        &[("GIT_INDEX_FILE", &index_path)],
+        &[("GIT_INDEX_FILE".into(), index_path.clone())],
     )?;
-    git_output_with_env(
+    run_git_trimmed_with_env(
         source_root,
         &["add", "--all"],
-        &[("GIT_INDEX_FILE", &index_path)],
+        &[("GIT_INDEX_FILE".into(), index_path.clone())],
     )?;
-    let tree = git_output_with_env(
+    let tree = run_git_trimmed_with_env(
         source_root,
         &["write-tree"],
-        &[("GIT_INDEX_FILE", &index_path)],
+        &[("GIT_INDEX_FILE".into(), index_path.clone())],
     )?;
-    let commit = git_output_with_env(
+    let commit = run_git_trimmed_with_env(
         source_root,
         &[
             "-c",
@@ -214,7 +216,7 @@ pub(crate) fn materialize_initial_candidate_baseline(
             "-m",
             "homeboy: Cook pre-existing candidate baseline",
         ],
-        &[("GIT_INDEX_FILE", &index_path)],
+        &[("GIT_INDEX_FILE".into(), index_path.clone())],
     )?;
     // A Cook baseline is a full `git worktree` checkout of the candidate tree.
     // Placing it in `std::env::temp_dir()` put a whole working tree outside
@@ -231,7 +233,7 @@ pub(crate) fn materialize_initial_candidate_baseline(
     })?;
     let path = parent.join(format!("baseline-{}", uuid::Uuid::new_v4()));
     let path_string = path.display().to_string();
-    git_output(
+    run_git_trimmed(
         source_root,
         &["worktree", "add", "--detach", &path_string, &commit],
     )?;
@@ -263,15 +265,23 @@ pub(crate) fn materialize_initial_candidate_baseline(
 
 impl Drop for CookFollowUpBaseline {
     fn drop(&mut self) {
-        let _ = Command::new("git")
-            .args(["worktree", "remove", "--force"])
-            .arg(&self.path)
-            .current_dir(&self.source_root)
-            .status();
-        let _ = Command::new("git")
-            .args(["worktree", "prune"])
-            .current_dir(&self.source_root)
-            .status();
+        let _ = homeboy_core::git::run_git_output(
+            &self.source_root,
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                &&self.path.to_string_lossy(),
+            ],
+            "manage Cook baseline worktree",
+        )
+        .map(|output| output.status);
+        let _ = homeboy_core::git::run_git_output(
+            &self.source_root,
+            &["worktree", "prune"],
+            "manage Cook baseline worktree",
+        )
+        .map(|output| output.status);
     }
 }
 
@@ -645,7 +655,7 @@ fn base_observation_identity(
 ) -> Value {
     let repository = match component {
         Some(component) => serde_json::json!({ "component": component }),
-        None => match git_output(root, &["config", "--get", "remote.origin.url"]) {
+        None => match run_git_trimmed(root, &["config", "--get", "remote.origin.url"]) {
             Ok(origin) if !origin.is_empty() => serde_json::json!({ "origin": origin }),
             _ => serde_json::json!({ "root": root }),
         },
@@ -1660,18 +1670,23 @@ pub(crate) fn with_detached_base_checkout<T>(
             )
         })?;
     let baseline_path = baseline_root.path().join("base");
-    let output = std::process::Command::new("git")
-        .args(["worktree", "add", "--detach"])
-        .arg(&baseline_path)
-        .arg(base_sha)
-        .current_dir(&repository_root)
-        .output()
-        .map_err(|error| {
-            Error::internal_io(
-                error.to_string(),
-                Some("materialize Cook gate baseline".to_string()),
-            )
-        })?;
+    let output = homeboy_core::git::run_git_output(
+        &repository_root,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            &&baseline_path.to_string_lossy(),
+            base_sha,
+        ],
+        "manage Cook baseline worktree",
+    )
+    .map_err(|error| {
+        Error::internal_io(
+            error.to_string(),
+            Some("materialize Cook gate baseline".to_string()),
+        )
+    })?;
     if !output.status.success() {
         return Err(Error::internal_io(
             String::from_utf8_lossy(&output.stderr).trim().to_string(),
@@ -1679,17 +1694,23 @@ pub(crate) fn with_detached_base_checkout<T>(
         ));
     }
     let result = run(&baseline_path);
-    let cleanup = std::process::Command::new("git")
-        .args(["worktree", "remove", "--force"])
-        .arg(&baseline_path)
-        .current_dir(&repository_root)
-        .status()
-        .map_err(|error| {
-            Error::internal_io(
-                error.to_string(),
-                Some("remove Cook gate baseline".to_string()),
-            )
-        })?;
+    let cleanup = homeboy_core::git::run_git_output(
+        &repository_root,
+        &[
+            "worktree",
+            "remove",
+            "--force",
+            &&baseline_path.to_string_lossy(),
+        ],
+        "manage Cook baseline worktree",
+    )
+    .map(|output| output.status)
+    .map_err(|error| {
+        Error::internal_io(
+            error.to_string(),
+            Some("remove Cook gate baseline".to_string()),
+        )
+    })?;
     if !cleanup.success() {
         return Err(Error::internal_io(
             "git worktree remove failed".to_string(),
@@ -1777,7 +1798,7 @@ fn materialize_follow_up_baseline_at(
         }
     };
     let path_string = path.display().to_string();
-    git_output(
+    run_git_trimmed(
         &source_root,
         &[
             "worktree",
@@ -1834,38 +1855,6 @@ fn parent_snapshot_from_transport(raw: &str) -> Result<Value> {
             None,
         )
     })
-}
-
-pub(crate) fn git_output(cwd: &std::path::Path, args: &[&str]) -> Result<String> {
-    git_output_with_env(cwd, args, &[])
-}
-
-pub(crate) fn git_output_with_env(
-    cwd: &std::path::Path,
-    args: &[&str],
-    env: &[(&str, &str)],
-) -> Result<String> {
-    let output = Command::new("git")
-        .args(args)
-        .envs(env.iter().copied())
-        .current_dir(cwd)
-        .output()
-        .map_err(|error| {
-            Error::internal_io(error.to_string(), Some(format!("git {}", args.join(" "))))
-        })?;
-    if !output.status.success() {
-        return Err(Error::validation_invalid_argument(
-            "promotion",
-            format!(
-                "git {} failed: {}",
-                args.join(" "),
-                String::from_utf8_lossy(&output.stderr).trim()
-            ),
-            None,
-            None,
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 #[cfg(test)]
@@ -2273,13 +2262,13 @@ mod tests {
         homeboy_core::test_support::with_isolated_home(|home| {
             let temp = tempfile::tempdir().expect("repository");
             let root = temp.path();
-            git_output(root, &["init", "-b", "main"]).expect("init");
-            git_output(root, &["config", "user.name", "Homeboy Test"]).expect("name");
-            git_output(root, &["config", "user.email", "test@example.test"]).expect("email");
+            run_git_trimmed(root, &["init", "-b", "main"]).expect("init");
+            run_git_trimmed(root, &["config", "user.name", "Homeboy Test"]).expect("name");
+            run_git_trimmed(root, &["config", "user.email", "test@example.test"]).expect("email");
             std::fs::write(root.join("README"), "base\n").expect("base file");
-            git_output(root, &["add", "README"]).expect("add");
-            git_output(root, &["commit", "-m", "base"]).expect("commit");
-            let head = git_output(root, &["rev-parse", "HEAD"]).expect("head");
+            run_git_trimmed(root, &["add", "README"]).expect("add");
+            run_git_trimmed(root, &["commit", "-m", "base"]).expect("commit");
+            let head = run_git_trimmed(root, &["rev-parse", "HEAD"]).expect("head");
             let promotion: AgentTaskPromotionReport = serde_json::from_value(serde_json::json!({
                 "schema": "homeboy/agent-task-promotion-report/v1",
                 "status": "no_changes",
@@ -2312,12 +2301,12 @@ mod tests {
         homeboy_core::test_support::with_isolated_home(|_| {
             let temp = tempfile::tempdir().expect("repository");
             let root = temp.path();
-            git_output(root, &["init", "-b", "main"]).expect("init");
-            git_output(root, &["config", "user.name", "Homeboy Test"]).expect("name");
-            git_output(root, &["config", "user.email", "test@example.test"]).expect("email");
+            run_git_trimmed(root, &["init", "-b", "main"]).expect("init");
+            run_git_trimmed(root, &["config", "user.name", "Homeboy Test"]).expect("name");
+            run_git_trimmed(root, &["config", "user.email", "test@example.test"]).expect("email");
             std::fs::write(root.join("README"), "base\n").expect("base file");
-            git_output(root, &["add", "README"]).expect("add");
-            git_output(root, &["commit", "-m", "base"]).expect("commit");
+            run_git_trimmed(root, &["add", "README"]).expect("add");
+            run_git_trimmed(root, &["commit", "-m", "base"]).expect("commit");
 
             std::fs::write(root.join("README"), "candidate\n").expect("candidate");
             let plan: AgentTaskPlan = serde_json::from_value(serde_json::json!({
@@ -2406,14 +2395,15 @@ mod tests {
                 ),
             ] {
                 let temp = tempfile::tempdir().expect("repository");
-                git_output(temp.path(), &["init", "-b", "main"]).expect("init");
-                git_output(temp.path(), &["config", "user.name", "Homeboy Test"]).expect("name");
-                git_output(temp.path(), &["config", "user.email", "test@example.test"])
+                run_git_trimmed(temp.path(), &["init", "-b", "main"]).expect("init");
+                run_git_trimmed(temp.path(), &["config", "user.name", "Homeboy Test"])
+                    .expect("name");
+                run_git_trimmed(temp.path(), &["config", "user.email", "test@example.test"])
                     .expect("email");
                 std::fs::write(temp.path().join("state"), "base\n").expect("base state");
-                git_output(temp.path(), &["add", "state"]).expect("add");
-                git_output(temp.path(), &["commit", "-m", "base"]).expect("commit");
-                let base = git_output(temp.path(), &["rev-parse", "HEAD"]).expect("base sha");
+                run_git_trimmed(temp.path(), &["add", "state"]).expect("add");
+                run_git_trimmed(temp.path(), &["commit", "-m", "base"]).expect("commit");
+                let base = run_git_trimmed(temp.path(), &["rev-parse", "HEAD"]).expect("base sha");
                 std::fs::write(temp.path().join("state"), "candidate\n").expect("candidate state");
                 let mut promotion: AgentTaskPromotionReport =
                     serde_json::from_value(serde_json::json!({
@@ -2560,10 +2550,10 @@ mod tests {
                     )
                     .expect("changed command");
                     assert_eq!(runs(), 2);
-                    git_output(temp.path(), &["add", "state"]).expect("add changed state");
-                    git_output(temp.path(), &["commit", "-m", "new base"]).expect("new base");
+                    run_git_trimmed(temp.path(), &["add", "state"]).expect("add changed state");
+                    run_git_trimmed(temp.path(), &["commit", "-m", "new base"]).expect("new base");
                     let new_base =
-                        git_output(temp.path(), &["rev-parse", "HEAD"]).expect("new sha");
+                        run_git_trimmed(temp.path(), &["rev-parse", "HEAD"]).expect("new sha");
                     let mut changed = original.clone();
                     compare_gate_failures_to_verified_base(
                         &store,
@@ -2749,14 +2739,15 @@ mod tests {
         ] {
             homeboy_core::test_support::with_isolated_home(|_| {
                 let temp = tempfile::tempdir().expect("repository");
-                git_output(temp.path(), &["init", "-b", "main"]).expect("init");
-                git_output(temp.path(), &["config", "user.name", "Homeboy Test"]).expect("name");
-                git_output(temp.path(), &["config", "user.email", "test@example.test"])
+                run_git_trimmed(temp.path(), &["init", "-b", "main"]).expect("init");
+                run_git_trimmed(temp.path(), &["config", "user.name", "Homeboy Test"])
+                    .expect("name");
+                run_git_trimmed(temp.path(), &["config", "user.email", "test@example.test"])
                     .expect("email");
                 std::fs::write(temp.path().join("README"), "base\n").expect("base file");
-                git_output(temp.path(), &["add", "README"]).expect("add");
-                git_output(temp.path(), &["commit", "-m", "base"]).expect("commit");
-                let base = git_output(temp.path(), &["rev-parse", "HEAD"]).expect("base sha");
+                run_git_trimmed(temp.path(), &["add", "README"]).expect("add");
+                run_git_trimmed(temp.path(), &["commit", "-m", "base"]).expect("commit");
+                let base = run_git_trimmed(temp.path(), &["rev-parse", "HEAD"]).expect("base sha");
 
                 let candidate = std::process::Command::new("sh")
                     .args(&crate::agent_task_gate::legacy_gate_argv(command)[1..])
@@ -2862,17 +2853,18 @@ mod tests {
             )
             .expect("adapter manifest");
             let temp = tempfile::tempdir().expect("repository");
-            git_output(temp.path(), &["init", "-b", "main"]).expect("init");
-            git_output(temp.path(), &["config", "user.name", "Homeboy Test"]).expect("name");
-            git_output(temp.path(), &["config", "user.email", "test@example.test"]).expect("email");
+            run_git_trimmed(temp.path(), &["init", "-b", "main"]).expect("init");
+            run_git_trimmed(temp.path(), &["config", "user.name", "Homeboy Test"]).expect("name");
+            run_git_trimmed(temp.path(), &["config", "user.email", "test@example.test"])
+                .expect("email");
             let tool = temp.path().join("tool");
             std::fs::create_dir(&tool).expect("tool");
             std::fs::write(tool.join("project.json"), "{}").expect("project signal");
             std::fs::write(tool.join("workspace.lock"), "").expect("lockfile");
             std::fs::write(temp.path().join(".gitignore"), "deps/\n").expect("ignore");
-            git_output(temp.path(), &["add", "."]).expect("add");
-            git_output(temp.path(), &["commit", "-m", "base"]).expect("commit");
-            let base = git_output(temp.path(), &["rev-parse", "HEAD"]).expect("base sha");
+            run_git_trimmed(temp.path(), &["add", "."]).expect("add");
+            run_git_trimmed(temp.path(), &["commit", "-m", "base"]).expect("commit");
+            let base = run_git_trimmed(temp.path(), &["rev-parse", "HEAD"]).expect("base sha");
             // The candidate workspace was hydrated before its gate ran.
             std::fs::create_dir(tool.join("deps")).expect("deps");
             std::fs::write(tool.join("deps/installed"), "installed").expect("installed");
@@ -2943,13 +2935,14 @@ mod tests {
     fn differential_gate_comparison_replays_a_declared_plan_without_shell_projection() {
         homeboy_core::test_support::with_isolated_home(|_| {
             let temp = tempfile::tempdir().expect("repository");
-            git_output(temp.path(), &["init", "-b", "main"]).expect("init");
-            git_output(temp.path(), &["config", "user.name", "Homeboy Test"]).expect("name");
-            git_output(temp.path(), &["config", "user.email", "test@example.test"]).expect("email");
+            run_git_trimmed(temp.path(), &["init", "-b", "main"]).expect("init");
+            run_git_trimmed(temp.path(), &["config", "user.name", "Homeboy Test"]).expect("name");
+            run_git_trimmed(temp.path(), &["config", "user.email", "test@example.test"])
+                .expect("email");
             std::fs::write(temp.path().join("marker"), "base\n").expect("base marker");
-            git_output(temp.path(), &["add", "marker"]).expect("add");
-            git_output(temp.path(), &["commit", "-m", "base"]).expect("commit");
-            let base = git_output(temp.path(), &["rev-parse", "HEAD"]).expect("base sha");
+            run_git_trimmed(temp.path(), &["add", "marker"]).expect("add");
+            run_git_trimmed(temp.path(), &["commit", "-m", "base"]).expect("commit");
+            let base = run_git_trimmed(temp.path(), &["rev-parse", "HEAD"]).expect("base sha");
             std::fs::write(temp.path().join("marker"), "candidate\n").expect("candidate marker");
 
             let bin = temp.path().join("bin");

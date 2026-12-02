@@ -16,7 +16,6 @@ use crate::agent_task_gate::{AgentTaskGateRevealPolicy, VerifyGateOptions};
 use crate::agent_task_scheduler::AgentTaskAggregate;
 use homeboy_core::cook_status::GateVerdict;
 use serde_json::Value;
-use std::process::Command;
 
 #[test]
 fn promotion_uses_recovered_controller_projection_without_public_artifact_path() {
@@ -265,11 +264,10 @@ fn promote_exports_committed_changes_when_executor_reports_no_candidate() {
     git(&repo, &["add", "lib.rs"]);
     git(&repo, &["commit", "-m", "base"]);
     let remote = temp.path().join("origin.git");
-    assert!(Command::new("git")
-        .args(["init", "--bare", remote.to_str().expect("remote path")])
-        .status()
-        .expect("create remote")
-        .success());
+    homeboy_test_support::git::run(
+        &std::env::current_dir().unwrap(),
+        &["init", "--bare", remote.to_str().expect("remote path")],
+    );
     git(
         &repo,
         &[
@@ -407,11 +405,10 @@ fn post_apply_checkpoint_resume_refuses_candidate_tree_mismatch_without_gating()
     git(&worktree_path, &["commit", "-m", "base"]);
     git(&worktree_path, &["branch", "-M", "main"]);
     let remote = temp.path().join("origin.git");
-    assert!(Command::new("git")
-        .args(["init", "--bare", remote.to_str().expect("remote path")])
-        .status()
-        .expect("create remote")
-        .success());
+    homeboy_test_support::git::run(
+        &std::env::current_dir().unwrap(),
+        &["init", "--bare", remote.to_str().expect("remote path")],
+    );
     git(
         &worktree_path,
         &[
@@ -492,11 +489,8 @@ fn post_apply_checkpoint_resume_refuses_candidate_tree_mismatch_without_gating()
         Some("main")
     );
     assert_eq!(
-        Command::new("git")
-            .args(["status", "--porcelain"])
-            .current_dir(&worktree_path)
-            .output()
-            .expect("git status")
+        homeboy_test_support::git::GitFixture::new(&worktree_path)
+            .execute(&["status", "--porcelain"])
             .stdout,
         b"M  src/lib.rs\n"
     );
@@ -692,11 +686,10 @@ fn promotion_validates_declared_base_before_mutating_the_target_worktree() {
         git(&worktree_path, &["commit", "-m", "base"]);
         git(&worktree_path, &["branch", "-M", "main"]);
         let remote = temp.path().join("origin.git");
-        assert!(Command::new("git")
-            .args(["init", "--bare", remote.to_str().expect("remote path")])
-            .status()
-            .expect("create remote")
-            .success());
+        homeboy_test_support::git::run(
+            &std::env::current_dir().unwrap(),
+            &["init", "--bare", remote.to_str().expect("remote path")],
+        );
         git(
             &worktree_path,
             &[
@@ -760,11 +753,8 @@ fn promotion_validates_declared_base_before_mutating_the_target_worktree() {
             "no post-apply state may be recorded"
         );
         assert_eq!(
-            Command::new("git")
-                .args(["status", "--porcelain"])
-                .current_dir(&worktree_path)
-                .output()
-                .expect("git status")
+            homeboy_test_support::git::GitFixture::new(&worktree_path)
+                .execute(&["status", "--porcelain"])
                 .stdout,
             b"",
             "the working tree must be clean"

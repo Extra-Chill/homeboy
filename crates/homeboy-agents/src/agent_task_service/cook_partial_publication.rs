@@ -225,9 +225,13 @@ mod tests {
 }
 
 pub(in crate::agent_task_service) fn partial_tracker_command(args: &[&str]) -> Result<String> {
-    let output = std::process::Command::new("gh")
-        .args(args)
-        .output()
+    let client = if let Some(repo) = args.windows(2).find(|pair| pair[0] == "-R") {
+        homeboy_core::git::GhClient::from_repo_arg(repo[1])?
+    } else {
+        homeboy_core::git::GhClient::for_url(args[2])?
+    };
+    let output = client
+        .output(args)
         .map_err(|error| Error::internal_json(error.to_string(), None))?;
     if !output.status.success() {
         return Err(Error::validation_invalid_argument(

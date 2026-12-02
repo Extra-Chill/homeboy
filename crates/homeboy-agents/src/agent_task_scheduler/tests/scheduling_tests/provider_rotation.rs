@@ -1,6 +1,8 @@
 //! Scheduler dispatch, concurrency, retry, dependency-binding, matrix, and
 //! cancellation behavior.
 
+use homeboy_core::git::run_git_trimmed;
+
 use super::shared::*;
 use homeboy_lifecycle_contract::RunExecutionState;
 
@@ -593,11 +595,8 @@ mod provider_rotation_tests {
         assert_eq!(observed.len(), 2);
         assert_eq!(observed[0].0, observed[1].0, "retry reuses one blob");
         assert_ne!(observed[0].1, observed[1].1, "retry owns a fresh attempt");
-        let status = Command::new("git")
-            .args(["status", "--porcelain=v1"])
-            .current_dir(&workspace)
-            .output()
-            .expect("candidate status");
+        let status = homeboy_test_support::git::GitFixture::new(&workspace)
+            .execute(&["status", "--porcelain=v1"]);
         assert!(status.status.success());
         assert!(status.stdout.is_empty(), "candidate remains clean");
         assert!(
@@ -704,17 +703,15 @@ mod provider_rotation_tests {
         let workspace = temp.path().join("workspace");
         let run_id = "timeout-candidate-terminal-rotation";
         super::super::concurrency::concurrency_tests::init_git_workspace(&workspace);
-        assert!(Command::new("git")
-            .args([
+        homeboy_test_support::git::run(
+            &workspace,
+            &[
                 "remote",
                 "add",
                 "origin",
                 "https://github.com/example/repo.git",
-            ])
-            .current_dir(&workspace)
-            .status()
-            .expect("configure repository identity")
-            .success());
+            ],
+        );
         let mut plan = plan_with_tasks(1);
         plan.tasks[0].workspace.root = Some(workspace.display().to_string());
         plan.options.rotation = Some(rotation_policy(vec![entry("fallback-backend-a")]));
@@ -761,15 +758,15 @@ mod provider_rotation_tests {
         super::super::concurrency::concurrency_tests::init_git_workspace(&workspace);
         let candidate_file = workspace.join("adopted.txt");
         fs::write(&candidate_file, "candidate\n").expect("candidate change");
-        git_output(&workspace, &["add", "adopted.txt"]).expect("stage candidate");
-        let base = git_output(&workspace, &["rev-parse", "HEAD"]).unwrap();
-        git_output(&workspace, &["commit", "-m", "candidate"]).unwrap();
+        run_git_trimmed(&workspace, &["add", "adopted.txt"]).expect("stage candidate");
+        let base = run_git_trimmed(&workspace, &["rev-parse", "HEAD"]).unwrap();
+        run_git_trimmed(&workspace, &["commit", "-m", "candidate"]).unwrap();
         let candidate = crate::agent_task::AgentTaskCandidate {
             base_sha: base.clone(),
-            candidate_sha: git_output(&workspace, &["rev-parse", "HEAD"]).unwrap(),
-            tree_sha: git_output(&workspace, &["rev-parse", "HEAD^{tree}"]).unwrap(),
+            candidate_sha: run_git_trimmed(&workspace, &["rev-parse", "HEAD"]).unwrap(),
+            tree_sha: run_git_trimmed(&workspace, &["rev-parse", "HEAD^{tree}"]).unwrap(),
         };
-        git_output(&workspace, &["reset", "--hard", &base]).unwrap();
+        run_git_trimmed(&workspace, &["reset", "--hard", &base]).unwrap();
         let observed = Arc::new(Mutex::new(None));
         let scheduler = AgentTaskScheduler::new(Arc::new(AdoptionExecutor {
             observed: Arc::clone(&observed),

@@ -172,16 +172,16 @@ fn candidate_repo(home: &std::path::Path) -> (std::path::PathBuf, String, String
         vec!["config", "user.name", "Test"],
         vec!["config", "user.email", "test@example.test"],
     ] {
-        git_output(&repo, &args).unwrap();
+        homeboy_test_support::git::output(&repo, &args);
     }
     std::fs::write(repo.join("AGENTS.md"), "Validate inputs at boundaries.\n").unwrap();
     std::fs::write(repo.join("src/lib.rs"), "pub fn base() {}\n").unwrap();
-    git_output(&repo, &["add", "."]).unwrap();
-    git_output(&repo, &["commit", "-qm", "base"]).unwrap();
-    let base = git_output(&repo, &["rev-parse", "HEAD"]).unwrap();
+    homeboy_test_support::git::output(&repo, &["add", "."]);
+    homeboy_test_support::git::output(&repo, &["commit", "-qm", "base"]);
+    let base = homeboy_test_support::git::output(&repo, &["rev-parse", "HEAD"]);
     std::fs::write(repo.join("src/lib.rs"), "pub fn candidate() {}\n").unwrap();
-    git_output(&repo, &["commit", "-qam", "candidate"]).unwrap();
-    let head = git_output(&repo, &["rev-parse", "HEAD"]).unwrap();
+    homeboy_test_support::git::output(&repo, &["commit", "-qam", "candidate"]);
+    let head = homeboy_test_support::git::output(&repo, &["rev-parse", "HEAD"]);
     (repo, base.trim().to_string(), head.trim().to_string())
 }
 

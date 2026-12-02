@@ -8,11 +8,8 @@ fn repository() -> tempfile::TempDir {
         vec!["config", "user.name", "Gate"],
         vec!["commit", "--allow-empty", "-m", "base"],
     ] {
-        assert!(Command::new("git")
-            .args(args)
-            .current_dir(directory.path())
-            .output()
-            .unwrap()
+        assert!(homeboy_test_support::git::GitFixture::new(directory.path())
+            .execute(&args)
             .status
             .success());
     }

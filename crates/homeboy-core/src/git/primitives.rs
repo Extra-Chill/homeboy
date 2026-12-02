@@ -212,6 +212,21 @@ pub fn run_git(git_root: &Path, args: &[&str], context: &str) -> Result<String> 
     run_git_with_env(git_root, args, context, &[])
 }
 
+/// Run Git for metadata whose surrounding whitespace is not significant.
+pub fn run_git_trimmed(git_root: &Path, args: &[&str]) -> Result<String> {
+    run_git_trimmed_with_env(git_root, args, &[])
+}
+
+/// Trimmed metadata with explicit environment overrides (e.g. a private index).
+pub fn run_git_trimmed_with_env(
+    git_root: &Path,
+    args: &[&str],
+    env: &[(String, String)],
+) -> Result<String> {
+    run_git_with_env(git_root, args, &git_command_display(args), env)
+        .map(|stdout| stdout.trim().to_owned())
+}
+
 /// Run Git with an explicit transport environment.
 ///
 /// Configured host proxy/env is applied first for remote-capable commands, then
@@ -286,6 +301,40 @@ pub fn run_git_output_with_env_timeout(
     env: &[(String, String)],
     timeout: Duration,
 ) -> Result<std::process::Output> {
+    run_git_bounded_output(
+        git_root,
+        args,
+        context,
+        env,
+        timeout,
+        command::DEFAULT_CAPTURE_LIMIT_BYTES,
+        false,
+    )
+}
+
+/// Run Git under a deadline, rejecting truncated evidence on either stream.
+pub fn run_git_complete_output_timeout(
+    git_root: &Path,
+    args: &[&str],
+    context: &str,
+    timeout: Duration,
+    capture_limit: usize,
+) -> Result<std::process::Output> {
+    let output =
+        run_git_bounded_output(git_root, args, context, &[], timeout, capture_limit, true)?;
+    ensure_git_success(git_root, args, context, &output)?;
+    Ok(output)
+}
+
+fn run_git_bounded_output(
+    git_root: &Path,
+    args: &[&str],
+    context: &str,
+    env: &[(String, String)],
+    timeout: Duration,
+    capture_limit: usize,
+    require_complete: bool,
+) -> Result<std::process::Output> {
     let mut command = Command::new("git");
     command
         .args(args)
@@ -294,8 +343,7 @@ pub fn run_git_output_with_env_timeout(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     super::transport::apply_configured_transport(&mut command, git_root, args, env);
-    command::isolate_process_tree(&mut command);
-    let mut child = command.spawn().map_err(|error| {
+    let mut owner = command::ExecutionOwner::spawn(&mut command).map_err(|error| {
         Error::git_command_failed_with_details(
             git_failure_message(context, &error.to_string()),
             GitCommandFailedDetails {
@@ -310,34 +358,36 @@ pub fn run_git_output_with_env_timeout(
     })?;
     let started = Instant::now();
     let mut timed_out = false;
-    let output = command::wait_with_bounded_output_until_cancelled(
-        &mut child,
-        command::DEFAULT_CAPTURE_LIMIT_BYTES,
-        || {
+    let capture =
+        command::wait_with_bounded_output_until_cancelled_owned(&mut owner, capture_limit, || {
             timed_out = started.elapsed() >= timeout;
             timed_out
-        },
-    )
-    .map_err(|error| {
-        Error::git_command_failed_with_details(
-            git_failure_message(context, &error.to_string()),
-            GitCommandFailedDetails {
-                command: git_command_display(args),
-                cwd: git_cwd_display(git_root),
-                exit_code: None,
-                stdout: String::new(),
-                stderr: String::new(),
-                io_error: Some(error.to_string()),
-            },
-        )
-    })?
-    .into_output();
-    if timed_out {
+        })
+        .map_err(|error| {
+            Error::git_command_failed_with_details(
+                git_failure_message(context, &error.to_string()),
+                GitCommandFailedDetails {
+                    command: git_command_display(args),
+                    cwd: git_cwd_display(git_root),
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    io_error: Some(error.to_string()),
+                },
+            )
+        })?;
+    let truncated = capture.capture.stdout.truncated || capture.capture.stderr.truncated;
+    let output = capture.into_output();
+    if timed_out || (require_complete && truncated) {
         return Err(Error::git_command_failed_with_details(
-            format!(
-                "{context} timed out after {}s; terminated child process group.",
-                timeout.as_secs()
-            ),
+            if timed_out {
+                format!(
+                    "{context} timed out after {}s; terminated child process group.",
+                    timeout.as_secs()
+                )
+            } else {
+                format!("{context} exceeded its output budget ({capture_limit} bytes)")
+            },
             GitCommandFailedDetails {
                 command: git_command_display(args),
                 cwd: git_cwd_display(git_root),
@@ -445,6 +495,7 @@ pub fn run_git_output_with_env(
         .current_dir(git_root)
         .stdin(std::process::Stdio::null());
     super::transport::apply_configured_transport(&mut command, git_root, args, env);
+    command::isolate_process_tree(&mut command);
     command.output().map_err(|e| {
         Error::git_command_failed_with_details(
             git_failure_message(context, &e.to_string()),

@@ -1349,13 +1349,19 @@ mod tests {
         use crate::agent_task_service::cook_attempt_workspace as workspace;
         let dir = tempfile::tempdir().expect("tempdir");
         let git = |args: &[&str]| {
-            let output = std::process::Command::new("git")
-                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
-                .args(["-c", "commit.gpgsign=false"])
-                .args(args)
-                .current_dir(dir.path())
-                .output()
-                .expect("git");
+            let output = homeboy_test_support::git::GitFixture::new(dir.path()).execute(
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "commit.gpgsign=false",
+                ]
+                .into_iter()
+                .chain(args.iter().copied())
+                .collect::<Vec<_>>(),
+            );
             assert!(output.status.success(), "git {args:?}");
             String::from_utf8(output.stdout).unwrap().trim().to_string()
         };

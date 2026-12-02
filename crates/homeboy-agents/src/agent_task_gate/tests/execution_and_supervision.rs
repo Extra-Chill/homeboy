@@ -452,19 +452,16 @@ fn legacy_gate_runs_unchanged_action_release_wrapper_suite() {
         std::env::var("HOMEBOY_TEST_ACTION_EVIDENCE_DIR").expect("owned evidence directory"),
     );
     fs::create_dir_all(&evidence).unwrap();
-    let source = Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .current_dir(&action)
-        .output()
-        .unwrap();
+    let source =
+        homeboy_test_support::git::GitFixture::new(&action).execute(&["rev-parse", "HEAD"]);
     assert!(source.status.success());
     let source = String::from_utf8(source.stdout).unwrap().trim().to_string();
     let clean = || {
-        let status = Command::new("git")
-            .args(["status", "--porcelain=v1", "--untracked-files=all"])
-            .current_dir(&action)
-            .output()
-            .unwrap();
+        let status = homeboy_test_support::git::GitFixture::new(&action).execute(&[
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+        ]);
         assert!(status.status.success());
         assert!(
             status.stdout.is_empty(),
@@ -673,13 +670,7 @@ fn subdirectory_component_dev_tools_are_hydrated_before_gate_execution() {
         let checkout = tempfile::tempdir().expect("checkout");
         let root = checkout.path();
         let git = |args: &[&str]| {
-            assert!(std::process::Command::new("git")
-                .arg("-C")
-                .arg(root)
-                .args(args)
-                .status()
-                .unwrap()
-                .success());
+            homeboy_test_support::git::run(root, args);
         };
         git(&["init", "-q"]);
         fs::write(root.join(".gitignore"), "ignored/\n").unwrap();
@@ -748,12 +739,9 @@ fn nested_gitignore_rules_apply_to_their_own_subtree() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let checkout = tempfile::tempdir().expect("checkout");
         let root = checkout.path();
-        let status = std::process::Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(["init", "-q"])
-            .status()
-            .expect("git");
+        let status = homeboy_test_support::git::GitFixture::new(root)
+            .execute(&["init", "-q"])
+            .status;
         assert!(status.success());
         fs::write(root.join(".gitignore"), "/build/\n").expect("root gitignore");
         fs::create_dir_all(root.join("extensions")).expect("extensions");

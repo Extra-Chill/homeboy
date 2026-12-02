@@ -1,5 +1,6 @@
+use homeboy_core::git::run_git_trimmed;
+use homeboy_core::git::run_git_trimmed_with_env;
 use std::path::Path;
-use std::process::Command;
 
 use homeboy_core::{Error, Result};
 use serde_json::Value;
@@ -27,7 +28,8 @@ pub(crate) fn validate_immutable_candidate_tree(root: &Path, candidate_sha: &str
     {
         return Err(invalid("adopted candidate has no valid immutable commit"));
     }
-    let expected_tree = git(root, &["rev-parse", &format!("{candidate_sha}^{{tree}}")])?;
+    let expected_tree =
+        run_git_trimmed(root, &["rev-parse", &format!("{candidate_sha}^{{tree}}")])?;
     if workspace_tree(root)? != expected_tree {
         return Err(invalid(
             "candidate worktree differs from the adopted immutable commit",
@@ -42,13 +44,13 @@ pub(crate) fn validate_immutable_candidate_tree(root: &Path, candidate_sha: &str
 pub(crate) fn current_workspace_candidate(
     root: &Path,
 ) -> Result<crate::agent_task::AgentTaskCandidate> {
-    let head = git(root, &["rev-parse", "HEAD"])?;
+    let head = run_git_trimmed(root, &["rev-parse", "HEAD"])?;
     let tree = workspace_tree(root)?;
-    let head_tree = git(root, &["rev-parse", "HEAD^{tree}"])?;
+    let head_tree = run_git_trimmed(root, &["rev-parse", "HEAD^{tree}"])?;
     let commit = if tree == head_tree {
         head.clone()
     } else {
-        git(
+        run_git_trimmed(
             root,
             &[
                 "-c",
@@ -78,40 +80,18 @@ pub(crate) fn current_workspace_candidate(
 pub(crate) fn workspace_tree(root: &Path) -> Result<String> {
     let index = homeboy_core::git::private_index(root)?;
     let index_path = index.path().display().to_string();
-    let own_index = root.join(git(root, &["rev-parse", "--git-path", "index"])?);
+    let own_index = root.join(run_git_trimmed(
+        root,
+        &["rev-parse", "--git-path", "index"],
+    )?);
+    let index_env = [("GIT_INDEX_FILE".into(), index_path)];
     if own_index.is_file() {
         std::fs::copy(&own_index, index.path()).map_err(|error| invalid(&error.to_string()))?;
     } else {
-        git_with_index(root, &["read-tree", "HEAD"], &index_path)?;
+        run_git_trimmed_with_env(root, &["read-tree", "HEAD"], &index_env)?;
     }
-    git_with_index(root, &["add", "--all"], &index_path)?;
-    git_with_index(root, &["write-tree"], &index_path)
-}
-
-fn git(root: &Path, args: &[&str]) -> Result<String> {
-    run_git(root, args, None)
-}
-
-fn git_with_index(root: &Path, args: &[&str], index_path: &str) -> Result<String> {
-    run_git(root, args, Some(index_path))
-}
-
-fn run_git(root: &Path, args: &[&str], index: Option<&str>) -> Result<String> {
-    let mut command = Command::new("git");
-    command.args(args).current_dir(root);
-    if let Some(index) = index {
-        command.env("GIT_INDEX_FILE", index);
-    }
-    let output = command
-        .output()
-        .map_err(|error| invalid(&error.to_string()))?;
-    if !output.status.success() {
-        return Err(invalid(&format!(
-            "candidate baseline Git operation failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    run_git_trimmed_with_env(root, &["add", "--all"], &index_env)?;
+    run_git_trimmed_with_env(root, &["write-tree"], &index_env)
 }
 
 fn invalid(message: &str) -> Error {
@@ -131,19 +111,19 @@ mod tests {
     fn candidate_repo() -> (tempfile::TempDir, Value) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        git(root, &["init", "-b", "main"]).unwrap();
-        git(root, &["config", "user.name", "Homeboy Test"]).unwrap();
-        git(root, &["config", "user.email", "test@example.test"]).unwrap();
+        homeboy_test_support::git::output(root, &["init", "-b", "main"]);
+        homeboy_test_support::git::output(root, &["config", "user.name", "Homeboy Test"]);
+        homeboy_test_support::git::output(root, &["config", "user.email", "test@example.test"]);
         std::fs::write(root.join("tracked.txt"), "base\n").unwrap();
-        git(root, &["add", "."]).unwrap();
-        git(root, &["commit", "-m", "base"]).unwrap();
-        let base = git(root, &["rev-parse", "HEAD"]).unwrap();
+        homeboy_test_support::git::output(root, &["add", "."]);
+        homeboy_test_support::git::output(root, &["commit", "-m", "base"]);
+        let base = homeboy_test_support::git::output(root, &["rev-parse", "HEAD"]);
         std::fs::write(root.join("tracked.txt"), "candidate\n").unwrap();
         std::fs::write(root.join("new.txt"), "new\n").unwrap();
-        git(root, &["add", "."]).unwrap();
-        git(root, &["commit", "-m", "candidate"]).unwrap();
-        let sha = git(root, &["rev-parse", "HEAD"]).unwrap();
-        let tree = git(root, &["rev-parse", "HEAD^{tree}"]).unwrap();
+        homeboy_test_support::git::output(root, &["add", "."]);
+        homeboy_test_support::git::output(root, &["commit", "-m", "candidate"]);
+        let sha = homeboy_test_support::git::output(root, &["rev-parse", "HEAD"]);
+        let tree = homeboy_test_support::git::output(root, &["rev-parse", "HEAD^{tree}"]);
         (
             temp,
             json!({"candidate_commit":{"base_sha":base,"candidate_sha":sha,"tree_sha":tree}}),
@@ -167,7 +147,7 @@ mod tests {
         let candidate = validate_gate_feedback_candidate_baseline(temp.path(), &baseline).unwrap();
         assert_eq!(
             candidate.candidate_sha,
-            git(temp.path(), &["rev-parse", "HEAD"]).unwrap()
+            homeboy_test_support::git::output(temp.path(), &["rev-parse", "HEAD"])
         );
         std::fs::write(temp.path().join("unrelated.txt"), "drift\n").unwrap();
         assert!(validate_gate_feedback_candidate_baseline(temp.path(), &baseline).is_err());
@@ -179,14 +159,17 @@ mod tests {
         // `info/exclude` lists; the tree is still the candidate's tree.
         let (temp, _) = candidate_repo();
         let root = temp.path();
-        let exclude = root.join(git(root, &["rev-parse", "--git-path", "info/exclude"]).unwrap());
+        let exclude = root.join(homeboy_test_support::git::output(
+            root,
+            &["rev-parse", "--git-path", "info/exclude"],
+        ));
         std::fs::write(exclude, "AGENTS.md\n").unwrap();
         std::fs::write(root.join("AGENTS.md"), "context\n").unwrap();
-        git(root, &["add", "--force", "AGENTS.md"]).unwrap();
+        homeboy_test_support::git::output(root, &["add", "--force", "AGENTS.md"]);
 
         assert_eq!(
             workspace_tree(root).unwrap(),
-            git(root, &["write-tree"]).unwrap()
+            homeboy_test_support::git::output(root, &["write-tree"])
         );
     }
 

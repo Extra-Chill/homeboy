@@ -479,18 +479,14 @@ fn normalize_fixture_diff_reads_changed_files_from_header_only_sections() {
         git(repo, &["commit", "-q", "-m", "base"]);
         change(repo);
         git(repo, &["add", "-A"]);
-        let output = Command::new("git")
-            .current_dir(repo)
-            .args([
-                "diff",
-                "--cached",
-                "--binary",
-                "--full-index",
-                "--find-renames",
-                "HEAD",
-            ])
-            .output()
-            .expect("git diff");
+        let output = homeboy_test_support::git::GitFixture::new(repo).execute(&[
+            "diff",
+            "--cached",
+            "--binary",
+            "--full-index",
+            "--find-renames",
+            "HEAD",
+        ]);
         let patch = String::from_utf8(output.stdout).expect("utf8 patch");
         assert!(patch.starts_with("diff --git "), "{name} produced a patch");
 

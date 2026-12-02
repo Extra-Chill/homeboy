@@ -20,12 +20,7 @@ fn isolated_gate_resolves_monorepo_packages_by_id_and_cwd() {
     let host = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
     for repo in [host.path(), workspace.path()] {
-        assert!(Command::new("git")
-            .arg("init")
-            .arg(repo)
-            .status()
-            .unwrap()
-            .success());
+        homeboy_test_support::git::init(repo);
         for id in ["first", "second"] {
             let package = repo.join("plugins").join(id);
             fs::create_dir_all(&package).unwrap();
@@ -124,12 +119,7 @@ fn isolated_gate_resolves_unregistered_monorepo_package_from_cook_cwd() {
     fs::create_dir_all(&registry).unwrap();
     assert_eq!(fs::read_dir(&registry).unwrap().count(), 0);
     let workspace = tempfile::tempdir().unwrap();
-    assert!(Command::new("git")
-        .arg("init")
-        .arg(workspace.path())
-        .status()
-        .unwrap()
-        .success());
+    homeboy_test_support::git::init(workspace.path());
     let package = workspace.path().join("plugins/events");
     fs::create_dir_all(&package).unwrap();
     fs::write(
@@ -293,12 +283,7 @@ fn gate_probe_sees_the_components_linked_extensions_under_isolated_home() {
     .expect("extension manifest");
 
     let workspace = tempfile::tempdir().expect("workspace");
-    assert!(Command::new("git")
-        .arg("init")
-        .current_dir(workspace.path())
-        .status()
-        .expect("git init")
-        .success());
+    homeboy_test_support::git::run(workspace.path(), &["init"]);
     fs::write(
         workspace.path().join("homeboy.json"),
         r#"{"id":"probe-root"}"#,
@@ -410,12 +395,7 @@ fn gate_env_provisions_declared_extension_so_review_test_preflight_is_ready() {
     .expect("extension manifest");
 
     let workspace = tempfile::tempdir().expect("workspace");
-    assert!(Command::new("git")
-        .arg("init")
-        .current_dir(workspace.path())
-        .status()
-        .expect("git init")
-        .success());
+    homeboy_test_support::git::run(workspace.path(), &["init"]);
     fs::write(
         workspace.path().join("homeboy.json"),
         r#"{"id":"probe-component","extensions":{"probe-ext":{}}}"#,

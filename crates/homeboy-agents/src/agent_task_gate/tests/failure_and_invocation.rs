@@ -1626,11 +1626,7 @@ fn commit_cargo_gate_workspace(cwd: &Path) {
             "fixture",
         ],
     ] {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(cwd)
-            .output()
-            .unwrap();
+        let output = homeboy_test_support::git::GitFixture::new(cwd).execute(&args);
         assert!(
             output.status.success(),
             "{}",

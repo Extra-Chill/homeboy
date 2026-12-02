@@ -188,9 +188,8 @@ pub fn capture_task_source(url: &str) -> Result<Option<TaskSourceSnapshot>> {
         TaskSourceKind::PullRequest => ("pr", "title,body,comments,reviews,commits,headRefOid"),
     };
     // One read: admission records a failed snapshot rather than stall on it.
-    let output = std::process::Command::new("gh")
-        .args([subcommand, "view", url, "--json", fields])
-        .output()
+    let output = homeboy_core::git::GhClient::for_url(url)?
+        .output(&[subcommand, "view", url, "--json", fields])
         .map_err(|error| {
             Error::internal_io(error.to_string(), Some("gh task source".to_string()))
         })?;

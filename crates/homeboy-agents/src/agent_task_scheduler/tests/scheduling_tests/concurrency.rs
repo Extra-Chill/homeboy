@@ -111,26 +111,11 @@ pub(super) mod concurrency_tests {
             ["config", "user.email", "test@example.com"].as_slice(),
             ["config", "user.name", "Homeboy Test"].as_slice(),
         ] {
-            assert!(Command::new("git")
-                .args(args)
-                .current_dir(path)
-                .status()
-                .expect("git command")
-                .success());
+            homeboy_test_support::git::run(path, args);
         }
         fs::write(path.join("base.txt"), "base\n").expect("base file");
-        assert!(Command::new("git")
-            .args(["add", "."])
-            .current_dir(path)
-            .status()
-            .expect("stage base")
-            .success());
-        assert!(Command::new("git")
-            .args(["commit", "-m", "base"])
-            .current_dir(path)
-            .status()
-            .expect("commit base")
-            .success());
+        homeboy_test_support::git::run(path, &["add", "."]);
+        homeboy_test_support::git::run(path, &["commit", "-m", "base"]);
     }
 
     #[test]
@@ -590,18 +575,8 @@ pub(super) mod concurrency_tests {
                     ..Default::default()
                 };
             }
-            assert!(Command::new("git")
-                .args(["add", "agent-change.txt"])
-                .current_dir(&workspace)
-                .status()
-                .expect("stage change")
-                .success());
-            assert!(Command::new("git")
-                .args(["commit", "-m", "agent change"])
-                .current_dir(&workspace)
-                .status()
-                .expect("commit change")
-                .success());
+            homeboy_test_support::git::run(&workspace, &["add", "agent-change.txt"]);
+            homeboy_test_support::git::run(&workspace, &["commit", "-m", "agent change"]);
             outcome(request.task_id, AgentTaskOutcomeStatus::Succeeded)
         }
     }
@@ -616,15 +591,14 @@ pub(super) mod concurrency_tests {
         let source = temp.path().join("source");
         let target = temp.path().join("target");
         init_git_workspace(&source);
-        assert!(Command::new("git")
-            .args([
+        homeboy_test_support::git::run(
+            &std::env::current_dir().unwrap(),
+            &[
                 "clone",
                 source.to_str().expect("source path"),
-                target.to_str().expect("target path")
-            ])
-            .status()
-            .expect("clone target")
-            .success());
+                target.to_str().expect("target path"),
+            ],
+        );
         let executor = PermissionDeniedThenCommitExecutor {
             attempts: Arc::new(AtomicUsize::new(0)),
             workspaces: Arc::new(Mutex::new(Vec::new())),
@@ -664,11 +638,8 @@ pub(super) mod concurrency_tests {
             .diagnostics
             .iter()
             .any(|diagnostic| { diagnostic.class == "agent_task.attempt_workspace_retained" }));
-        assert!(Command::new("git")
-            .args(["status", "--porcelain"])
-            .current_dir(&source)
-            .output()
-            .expect("source status")
+        assert!(homeboy_test_support::git::GitFixture::new(&source)
+            .execute(&["status", "--porcelain"])
             .stdout
             .is_empty());
         assert!(!target.join("agent-change.txt").exists());

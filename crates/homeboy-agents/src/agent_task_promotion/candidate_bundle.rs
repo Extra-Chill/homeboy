@@ -1,5 +1,7 @@
 //! Immutable candidate transport; never falls back to patch evidence.
+
 use crate::agent_task::AgentTaskCandidate;
+use homeboy_core::git::run_git_trimmed;
 use homeboy_core::{Error, Result};
 use std::path::Path;
 pub const CANDIDATE_BUNDLE_ARTIFACT_KIND: &str = "git_bundle";
@@ -53,7 +55,6 @@ fn bundle_error(run_id: &str, kind: &'static str, expected: &str, observed: Stri
     }
     .into()
 }
-use super::promote::git_output as git;
 
 pub fn fetch_candidate_bundle(
     repo: &Path,
@@ -74,8 +75,8 @@ pub fn fetch_candidate_bundle(
         )
     };
     let bundle = bundle.to_string_lossy();
-    git(repo, &["bundle", "verify", "--quiet", &bundle]).map_err(missing)?;
-    git(
+    run_git_trimmed(repo, &["bundle", "verify", "--quiet", &bundle]).map_err(missing)?;
+    run_git_trimmed(
         repo,
         &[
             "fetch",
@@ -88,7 +89,7 @@ pub fn fetch_candidate_bundle(
     .map_err(missing)?;
     let verified = verify_candidate_ref(repo, run_id, candidate);
     if verified.is_err() {
-        let _ = git(repo, &["update-ref", "-d", &reference]);
+        let _ = run_git_trimmed(repo, &["update-ref", "-d", &reference]);
     }
     verified.map(|_| reference)
 }
@@ -109,7 +110,8 @@ pub fn verify_candidate_ref(
             error.to_string(),
         )
     };
-    let observed = git(repo, &["rev-parse", "--verify", &reference]).map_err(missing)?;
+    let observed =
+        run_git_trimmed(repo, &["rev-parse", "--verify", &reference]).map_err(missing)?;
     if observed != candidate.candidate_sha {
         return Err(bundle_error(
             run_id,
@@ -118,7 +120,8 @@ pub fn verify_candidate_ref(
             observed,
         ));
     }
-    let observed = git(repo, &["rev-parse", &format!("{reference}^{{tree}}")]).map_err(missing)?;
+    let observed =
+        run_git_trimmed(repo, &["rev-parse", &format!("{reference}^{{tree}}")]).map_err(missing)?;
     if observed != candidate.tree_sha {
         return Err(bundle_error(
             run_id,
@@ -139,7 +142,7 @@ pub(crate) fn validate_destination(
     feedback: Option<&serde_json::Value>,
 ) -> Result<()> {
     super::validate_candidate_commit(repo, candidate)?;
-    let head = git(repo, &["rev-parse", "HEAD"])?;
+    let head = run_git_trimmed(repo, &["rev-parse", "HEAD"])?;
     if feedback.is_none()
         && super::committed_changes::recover_candidate_destination(
             repo,
@@ -169,7 +172,7 @@ pub(crate) fn validate_destination(
             repo, baseline,
         )?;
         if previous.base_sha != candidate.base_sha
-            || git(repo, &["write-tree"])? != previous.tree_sha
+            || run_git_trimmed(repo, &["write-tree"])? != previous.tree_sha
         {
             return Err(Error::validation_invalid_argument(
                 "to_worktree",
@@ -180,7 +183,7 @@ pub(crate) fn validate_destination(
         }
         return Ok(());
     }
-    if !git(repo, &["status", "--porcelain", "--untracked-files=all"])?.is_empty() {
+    if !run_git_trimmed(repo, &["status", "--porcelain", "--untracked-files=all"])?.is_empty() {
         return Err(Error::validation_invalid_argument(
             "to_worktree",
             "candidate destination must be clean",
@@ -192,8 +195,8 @@ pub(crate) fn validate_destination(
 }
 /// The destination is checked out at `base` with no edits or untracked files.
 fn clean_at(repo: &Path, base: &str) -> Result<bool> {
-    Ok(git(repo, &["rev-parse", "HEAD"])? == base
-        && git(repo, &["status", "--porcelain", "--untracked-files=all"])?.is_empty())
+    Ok(run_git_trimmed(repo, &["rev-parse", "HEAD"])? == base
+        && run_git_trimmed(repo, &["status", "--porcelain", "--untracked-files=all"])?.is_empty())
 }
 
 pub fn materialize_candidate_tree(repo: &Path, candidate: &AgentTaskCandidate) -> Result<()> {
@@ -223,7 +226,7 @@ pub(crate) fn materialize_candidate_tree_with_feedback(
         .and_then(|baseline| baseline.pointer("/candidate_commit/candidate_sha"))
         .and_then(serde_json::Value::as_str)
         .unwrap_or("HEAD");
-    git(
+    run_git_trimmed(
         repo,
         &["read-tree", "-u", "-m", previous, &candidate.candidate_sha],
     )?;
@@ -379,7 +382,7 @@ mod tests {
     use super::*;
 
     fn run(repo: &Path, args: &[&str]) -> String {
-        git(repo, args).unwrap_or_else(|error| panic!("git {args:?}: {error}"))
+        run_git_trimmed(repo, args).unwrap_or_else(|error| panic!("git {args:?}: {error}"))
     }
 
     /// A runner clone holding a harvested candidate bundle, and a controller
@@ -483,7 +486,7 @@ mod tests {
     fn controller_fetches_the_identical_candidate_commit_and_tree() {
         let fixture = fixture();
         let candidate = &fixture.candidate;
-        assert!(git(
+        assert!(run_git_trimmed(
             &fixture.controller,
             &["cat-file", "-e", &candidate.candidate_sha]
         )

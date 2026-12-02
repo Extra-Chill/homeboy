@@ -87,11 +87,10 @@ fn recover_rearms_gate_feedback_promotion_refused_before_apply() {
             .unwrap()
             .fail(&refusal.message)
             .unwrap();
-        git_output(
+        homeboy_test_support::git::output(
             &target,
             &["reset", "--hard", candidate["base_sha"].as_str().unwrap()],
-        )
-        .unwrap();
+        );
         options.gates.verify = vec!["test \"$(cat tracked.txt)\" = promoted".into()];
         let performer = RearmCandidate(options.clone());
         let plan =

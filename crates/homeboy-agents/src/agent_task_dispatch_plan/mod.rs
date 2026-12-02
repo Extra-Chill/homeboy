@@ -527,13 +527,13 @@ fn config_string(config: &Value, key: &str) -> Option<String> {
 }
 
 fn is_git_checkout(path: &std::path::Path) -> bool {
-    std::process::Command::new("git")
-        .arg("-C")
-        .arg(path)
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false)
+    homeboy_core::git::run_git_output(
+        std::path::Path::new(path),
+        &["rev-parse", "--is-inside-work-tree"],
+        "detect task checkout",
+    )
+    .map(|output| output.status.success())
+    .unwrap_or(false)
 }
 
 /// Reject a dispatch whose task secrets cannot be resolved.
@@ -1888,7 +1888,7 @@ mod tests {
         run_git(path, &["commit", "-m", "init"]);
     }
 
-    use homeboy_core::test_support::run_git_command as run_git;
+    use homeboy_test_support::git::run as run_git;
 
     #[test]
     fn resolves_workspace_path_without_specialized_coupling() {
@@ -2135,5 +2135,5 @@ mod tests {
         }
     }
 
-    use homeboy_core::test_support::run_git_command as git;
+    use homeboy_test_support::git::run as git;
 }
