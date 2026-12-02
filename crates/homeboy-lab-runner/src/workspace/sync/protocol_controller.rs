@@ -166,12 +166,14 @@ fn sync_workspace_batch_once(
         let directory = transfer.path().join(index.to_string());
         fs::create_dir(&directory).materialization("create_dir", &directory, "controller")?;
         let head = if options.mode == RunnerWorkspaceSyncMode::SnapshotGit {
-            control.git(&local_path, &["rev-parse", "HEAD"]).ok()
+            control
+                .read_git_evidence(&local_path, &["rev-parse", "HEAD"])
+                .ok()
         } else {
             None
         };
         let remote_url = control
-            .git(&local_path, &["config", "--get", "remote.origin.url"])
+            .read_git_evidence(&local_path, &["config", "--get", "remote.origin.url"])
             .unwrap_or_else(|_| "homeboy-controller-bundle".into());
         let cache = super::super::git::git_object_cache_path(&remote_path, &remote_url);
         let summary = RootSummary {
@@ -425,13 +427,12 @@ fn sync_workspace_batch_once(
             "stage.lab.source_materialization.bundle_build",
             || {
                 control.output(
-                    Command::new("git")
-                        .args(["bundle", "create"])
-                        .arg(&bundle)
-                        .args(&refs)
-                        .args(prerequisites.iter().map(|commit| format!("^{commit}")))
-                        .env("GIT_NO_LAZY_FETCH", "1")
-                        .current_dir(local_path),
+                    &mut super::super::git::bundle_create_command(
+                        local_path,
+                        &bundle,
+                        &refs,
+                        &prerequisites,
+                    ),
                     "build batch Git bundle",
                 )
             },
@@ -446,7 +447,7 @@ fn sync_workspace_batch_once(
         )?;
         let retain = super::super::git::bundled_ref_commits(local_path, &refs, control)?;
         let branch = control
-            .git(local_path, &["symbolic-ref", "--short", "HEAD"])
+            .read_git_evidence(local_path, &["symbolic-ref", "--short", "HEAD"])
             .ok();
         root.install_git = Some(GitInstall {
             head: head.clone(),

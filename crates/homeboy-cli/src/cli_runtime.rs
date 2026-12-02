@@ -5046,10 +5046,8 @@ mod tests {
             let checkout = home.path().join("repository@candidate");
             std::fs::create_dir_all(&repository).unwrap();
             let git = |args: &[&str]| {
-                let result = std::process::Command::new("git")
-                    .args(args)
-                    .current_dir(&repository)
-                    .output()
+                let result = homeboy_test_support::git::GitFixture::new(&repository)
+                    .try_execute(args)
                     .unwrap();
                 assert!(
                     result.status.success(),

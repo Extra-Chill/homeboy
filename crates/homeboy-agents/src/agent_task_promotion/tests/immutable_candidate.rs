@@ -31,28 +31,21 @@ fn fixture(
     std::fs::write(repo.join("dirty"), "uncommitted\n").unwrap();
     git(&repo, &["add", "."]);
     let tree_sha = String::from_utf8(
-        Command::new("git")
-            .arg("write-tree")
-            .current_dir(&repo)
-            .output()
-            .unwrap()
+        homeboy_test_support::git::GitFixture::new(&repo)
+            .execute(&["write-tree"])
             .stdout,
     )
     .unwrap()
     .trim()
     .to_string();
-    let output = Command::new("git")
-        .args([
-            "commit-tree",
-            &tree_sha,
-            "-p",
-            &provider_sha,
-            "-m",
-            "candidate",
-        ])
-        .current_dir(&repo)
-        .output()
-        .unwrap();
+    let output = homeboy_test_support::git::GitFixture::new(&repo).execute(&[
+        "commit-tree",
+        &tree_sha,
+        "-p",
+        &provider_sha,
+        "-m",
+        "candidate",
+    ]);
     assert!(output.status.success());
     let candidate_sha = String::from_utf8(output.stdout).unwrap().trim().to_string();
     git(
@@ -216,27 +209,23 @@ fn fresh_candidate_without_patch_promotes_provider_commits_and_dirty_state_as_on
             Some(candidate.tree_sha.as_str())
         );
         assert_eq!(report.changed_files, vec!["dirty", "provider"]);
-        let diff = Command::new("git")
-            .args([
-                "diff",
-                "--name-only",
-                &candidate.base_sha,
-                &candidate.candidate_sha,
-            ])
-            .current_dir(repo)
-            .output()
-            .unwrap();
+        let diff = homeboy_test_support::git::GitFixture::new(repo).execute(&[
+            "diff",
+            "--name-only",
+            &candidate.base_sha,
+            &candidate.candidate_sha,
+        ]);
         assert_eq!(
             report.changed_files.join("\n"),
             String::from_utf8(diff.stdout).unwrap().trim()
         );
         assert_eq!(git_head(repo, "HEAD"), branch);
         assert_eq!(git_head(repo, "HEAD"), candidate.base_sha);
-        let branch = Command::new("git")
-            .args(["symbolic-ref", "--short", "HEAD"])
-            .current_dir(repo)
-            .output()
-            .unwrap();
+        let branch = homeboy_test_support::git::GitFixture::new(repo).execute(&[
+            "symbolic-ref",
+            "--short",
+            "HEAD",
+        ]);
         assert_eq!(
             String::from_utf8(branch.stdout).unwrap().trim(),
             "destination"
@@ -684,11 +673,7 @@ fn patch_only_records_are_explicitly_non_recoverable() {
 }
 
 fn write_tree(repo: &Path) -> String {
-    let output = Command::new("git")
-        .arg("write-tree")
-        .current_dir(repo)
-        .output()
-        .unwrap();
+    let output = homeboy_test_support::git::GitFixture::new(repo).execute(&["write-tree"]);
     assert!(output.status.success());
     String::from_utf8(output.stdout).unwrap().trim().to_string()
 }
@@ -776,11 +761,8 @@ fn unattributed_destination_edits_refuse_promotion_and_name_the_snapshot() {
             std::fs::read_to_string(repo.join("user.txt")).unwrap(),
             "keep me\n"
         );
-        let shown = Command::new("git")
-            .args(["show", &format!("{reference}:user.txt")])
-            .current_dir(repo)
-            .output()
-            .unwrap();
+        let shown = homeboy_test_support::git::GitFixture::new(repo)
+            .execute(&["show", &format!("{reference}:user.txt")]);
         assert_eq!(shown.stdout, b"keep me\n");
         assert_eq!(git_head(repo, "HEAD"), candidate.base_sha);
         assert!(!repo.join("dirty").exists());

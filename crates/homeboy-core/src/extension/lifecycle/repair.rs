@@ -646,7 +646,7 @@ mod tests {
     };
     use std::fs;
     use std::path::Path;
-    use std::process::Command;
+
     use tempfile::TempDir;
 
     fn write_extension_fixture_with_setup_command(root: &Path, id: &str, setup_command: &str) {
@@ -718,80 +718,66 @@ mod tests {
         write_shared_runtime_fixture(root);
     }
 
-    fn run_git(dir: &Path, args: &[&str]) -> bool {
-        Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false)
-    }
-
     fn commit_all(dir: &Path, message: &str) -> bool {
-        run_git(dir, &["add", "."])
-            && run_git(
-                dir,
-                &[
-                    "-c",
-                    "user.name=Test",
-                    "-c",
-                    "user.email=test@example.com",
-                    "commit",
-                    "-m",
-                    message,
-                ],
-            )
-    }
-
-    fn git_output(dir: &Path, args: &[&str]) -> Option<String> {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .output()
-            .ok()?;
-
-        if !output.status.success() {
-            return None;
-        }
-
-        Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        homeboy_test_support::git::GitFixture::new(dir).succeeds(&["add", "."])
+            && homeboy_test_support::git::GitFixture::new(dir).succeeds(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                message,
+            ])
     }
 
     fn prepare_git_extension_repo(repo: &Path, extension_id: &str) -> Option<TempDir> {
         write_extension_fixture(repo, extension_id);
-        if !run_git(repo, &["init", "--quiet"]) || !commit_all(repo, "init") {
+        if !homeboy_test_support::git::GitFixture::new(repo).succeeds(&["init", "--quiet"])
+            || !commit_all(repo, "init")
+        {
             return None;
         }
 
         let remote_parent = TempDir::new().expect("remote parent");
         let remote_path = remote_parent.path().join("extension.git");
         let remote_path_str = remote_path.to_string_lossy().to_string();
-        if !run_git(
-            repo,
-            &["clone", "--bare", repo.to_str().unwrap(), &remote_path_str],
-        ) {
+        if !homeboy_test_support::git::GitFixture::new(repo).succeeds(&[
+            "clone",
+            "--bare",
+            repo.to_str().unwrap(),
+            &remote_path_str,
+        ]) {
             return None;
         }
-        if !run_git(repo, &["remote", "add", "origin", &remote_path_str]) {
+        if !homeboy_test_support::git::GitFixture::new(repo).succeeds(&[
+            "remote",
+            "add",
+            "origin",
+            &remote_path_str,
+        ]) {
             return None;
         }
-        if !run_git(repo, &["fetch", "origin", "--quiet"]) {
+        if !homeboy_test_support::git::GitFixture::new(repo)
+            .succeeds(&["fetch", "origin", "--quiet"])
+        {
             return None;
         }
-        let branch = if run_git(repo, &["rev-parse", "--verify", "main"]) {
+        let branch = if homeboy_test_support::git::GitFixture::new(repo).succeeds(&[
+            "rev-parse",
+            "--verify",
+            "main",
+        ]) {
             "main"
         } else {
             "master"
         };
-        if !run_git(
-            repo,
-            &[
-                "branch",
-                "--set-upstream-to",
-                &format!("origin/{branch}"),
-                branch,
-            ],
-        ) {
+        if !homeboy_test_support::git::GitFixture::new(repo).succeeds(&[
+            "branch",
+            "--set-upstream-to",
+            &format!("origin/{branch}"),
+            branch,
+        ]) {
             return None;
         }
 
@@ -896,10 +882,12 @@ mod tests {
             let worktree = home.join("pi-worktree");
             write_extension_fixture(&durable_source, "pi");
             write_extension_fixture_with_version(&worktree, "pi", "2.0.0");
-            assert!(run_git(&worktree, &["init", "--quiet"]));
+            assert!(homeboy_test_support::git::GitFixture::new(&worktree)
+                .succeeds(&["init", "--quiet"]));
             assert!(commit_all(&worktree, "initial worktree"));
-            let revision =
-                git_output(&worktree, &["rev-parse", "HEAD"]).expect("worktree revision");
+            let revision = homeboy_test_support::git::GitFixture::new(&worktree)
+                .optional_output(&["rev-parse", "HEAD"])
+                .expect("worktree revision");
 
             install(&durable_source.join("pi").to_string_lossy(), Some("pi"))
                 .expect("install durable linked extension");
@@ -1081,7 +1069,8 @@ mod tests {
 
             write_extension_fixture_with_version(&source, "swift", "2.0.0");
             assert!(commit_all(&source, "update extension"));
-            assert!(run_git(&source, &["push", "origin", "HEAD"]));
+            assert!(homeboy_test_support::git::GitFixture::new(&source)
+                .succeeds(&["push", "origin", "HEAD"]));
 
             let result = replace(&remote_url.to_string_lossy(), Some("swift"))
                 .expect("replace copied extension");
@@ -1110,7 +1099,9 @@ mod tests {
                 Some(remote) => remote,
                 None => return,
             };
-            let pinned_revision = match git_output(&source, &["rev-parse", "HEAD"]) {
+            let pinned_revision = match homeboy_test_support::git::GitFixture::new(&source)
+                .optional_output(&["rev-parse", "HEAD"])
+            {
                 Some(revision) => revision,
                 None => return,
             };
@@ -1121,7 +1112,8 @@ mod tests {
 
             write_extension_fixture_with_version(&source, "swift", "2.0.0");
             assert!(commit_all(&source, "update extension"));
-            assert!(run_git(&source, &["push", "origin", "HEAD"]));
+            assert!(homeboy_test_support::git::GitFixture::new(&source)
+                .succeeds(&["push", "origin", "HEAD"]));
 
             let result = replace_with_revision(
                 &remote_url.to_string_lossy(),

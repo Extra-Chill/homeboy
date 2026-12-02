@@ -14,6 +14,7 @@ import { createRequire } from 'node:module';
  * Internal dependencies
  */
 import { createTimeoutLineRedactor, recipeRunProjection, readBoundedText, wpCodeboxTimeoutDiagnostics } from '../lib/wp-codebox-timeout-diagnostics.mjs';
+import { detectProjectPhpunit, discoverPhpunitConfig, HARNESS_PHPUNIT_MAJOR } from '../lib/wp-codebox-phpunit-discovery.mjs';
 import { configuredWpCodeboxPhpunitTimeoutSeconds } from '../lib/wp-codebox-phpunit-timeout.mjs';
 import { configuredWpCodeboxRuntimeCrashGraceSeconds, createWpCodeboxRuntimeCrashDetector } from '../lib/wp-codebox-runtime-crash.mjs';
 import { applyLocalWorkspaceDependenciesBeforePrepare } from '../lib/local-workspace-prepare.mjs';
@@ -81,7 +82,16 @@ const PHPUNIT_SUITE_RUNTIMES = ['sandbox', 'host'];
 
 const phpunitSuites = resolvePhpunitSuites(settings);
 const configuredBootstrapMode = settings.wp_codebox_phpunit_bootstrap_mode || 'auto';
+// Homeboy materializes the component's dependencies before invoking this adapter.
+// Explicit managed mode still uses the harness regardless of what's installed.
+const projectPhpunit = configuredBootstrapMode === 'managed' ? null : await detectProjectPhpunit(pluginSourceDirectory);
+const defaultPhpunitConfig = phpunitSuites.some((suite) => !suite.config)
+  ? discoverPhpunitConfig(pluginSourceDirectory, projectPhpunit?.major ?? HARNESS_PHPUNIT_MAJOR)
+  : '';
 await assertSuiteRuntimesMatchConfigs(phpunitSuites, pluginSourceDirectory, configuredBootstrapMode);
+// Declaration is a routing signal even before a compatible config can be selected.
+const hasPhpunitDeclaration = Boolean(defaultPhpunitConfig) || phpunitSuites.some((suite) => Boolean(suite.config))
+  || Boolean(discoverPhpunitConfig(pluginSourceDirectory));
 const [defaultSuite] = phpunitSuites;
 let defaultProfile;
 if (!defaultSuite.name && configuredBootstrapMode === 'auto') {
@@ -122,7 +132,7 @@ if (!activeSuite) {
 }
 
 // A managed-bootstrap component that declares neither wp_codebox_phpunit_config
-// nor wp_codebox_phpunit_suites, and ships no phpunit.xml(.dist), used to reach
+// nor wp_codebox_phpunit_suites, and ships no compatible config, used to reach
 // WP Codebox with an empty config and silently execute nothing. Resolving that
 // here -- before anything sandbox-related is prepared -- means a component that
 // ships tests just runs, and one that does not fails immediately with a named
@@ -253,7 +263,6 @@ const options = clean({
   phpunitArgs: discoveryOnly ? [] : process.argv.slice(2),
   env: settings.bench_env,
   wpConfigDefines: settings.wp_config_defines,
-  autoloadFile: '/wp-codebox-vendor/autoload.php',
   bootstrapMode: phpunitBootstrap.mode,
   projectBootstrap: phpunitBootstrap.projectBootstrap,
   multisite: discoveryOnly ? false : topology.multisite,
@@ -263,6 +272,7 @@ const options = clean({
     { source: wpCliBootstrapSource, target: wpCliBootstrapTarget, mode: 'readonly' },
   ] : [])],
 });
+Object.assign(options, phpunitAutoloadOptions(phpunitBootstrap.mode));
 
 try {
   const runtimePreflight = preflightWpCodeboxCommand(wpCodeboxCommand());
@@ -368,6 +378,7 @@ async function runAdditionalSuite(suite) {
       // another suite's bootstrap.
       preloadFiles: managedPreloadFiles(bootstrap.mode, suite.preloadFiles === null ? settings.wp_codebox_phpunit_preload_files : suite.preloadFiles),
     });
+    Object.assign(suiteOptions, phpunitAutoloadOptions(bootstrap.mode));
     const suiteOptionsPath = path.join(suiteDirectory, 'options.json');
     const suiteRecipePath = path.join(suiteDirectory, 'recipe.json');
     await writeFile(suiteOptionsPath, `${JSON.stringify(suiteOptions)}\n`);
@@ -920,7 +931,7 @@ function phpunitChangedTestFiles() {
   const scoped = process.env.HOMEBOY_WORDPRESS_PHPUNIT_CHANGED_TEST_FILES;
   const raw = scoped === undefined || scoped === '' ? process.env.HOMEBOY_CHANGED_TEST_FILES || '' : scoped;
   const entries = raw.split('\n').map((entry) => entry.trim()).filter(Boolean);
-  const phpunitFile = declaresPhpunitConfig() ? /(?:Test\.php|\/test-[^/]*\.php)$/ : /Test\.php$/;
+  const phpunitFile = hasPhpunitDeclaration ? /(?:Test\.php|\/test-[^/]*\.php)$/ : /Test\.php$/;
   const selected = entries.filter((entry) => phpunitFile.test(`/${entry}`));
   if (scoped !== undefined && scoped !== '') {
     const rejected = entries.filter((entry) => !selected.includes(entry));
@@ -929,19 +940,6 @@ function phpunitChangedTestFiles() {
     }
   }
   return [...new Set(selected)];
-}
-// Mirrors the router's homeboy_wordpress_declares_phpunit_config: only a
-// declared PHPUnit config or suite opts `test-*.php` files into PHPUnit.
-// Without one, `test-*.php` is a plain script name and only `*Test.php` counts,
-// matching the synthesized managed-bootstrap default suite.
-function declaresPhpunitConfig() {
-  if (['phpunit.xml', 'phpunit.xml.dist'].some((candidate) => {
-    try { return statSync(path.join(componentPath, candidate)).isFile(); } catch { return false; }
-  })) {
-    return true;
-  }
-  return (typeof settings.wp_codebox_phpunit_config === 'string' && settings.wp_codebox_phpunit_config !== '')
-    || (Array.isArray(settings.wp_codebox_phpunit_suites) && settings.wp_codebox_phpunit_suites.length > 0);
 }
 function canonicalMounts(value) {
   return Array.isArray(value) ? value : [];
@@ -1042,21 +1040,9 @@ function sandboxTestPath(hostRelative, mounts) {
 // suffix/prefix matchers, and <exclude> entries removing files again. This is
 // what lets a changed file run in the suites that declare it and in no
 // others, instead of in every suite the runner dispatches.
-async function resolveSuiteConfigHostPath(suite) {
-  if (suite.config) {
-    return path.isAbsolute(suite.config) ? suite.config : path.join(pluginSourceDirectory, suite.config);
-  }
-  for (const candidate of ['phpunit.xml', 'phpunit.xml.dist']) {
-    const candidatePath = path.join(pluginSourceDirectory, candidate);
-    try {
-      await access(candidatePath);
-      return candidatePath;
-    } catch {}
-  }
-  return null;
-}
 async function readSuiteMembership(suite) {
-  const configPath = await resolveSuiteConfigHostPath(suite);
+  const config = suite.config || defaultPhpunitConfig;
+  const configPath = config ? path.resolve(pluginSourceDirectory, config) : null;
   let xml = '';
   if (configPath !== null) {
     try {
@@ -2575,7 +2561,7 @@ function resolvePhpunitSuites(configuration) {
 // no PHPUnit config at all.
 //
 // Before this, an empty `suite.config` reached WP Codebox with nothing to
-// probe but the component's own phpunit.xml(.dist) -- absent here by
+// probe but the component's own config -- absent here by
 // definition, since a discoverable one is handled below -- so discovery found
 // no members, the recipe dispatched no steps, and the run reported a
 // zero-test pass. A component that ships tests under the conventional tests/
@@ -2586,17 +2572,11 @@ function resolvePhpunitSuites(configuration) {
 //
 // Returns the mount this run must add so the generated config is readable
 // inside the sandbox at the path this function assigns to `suite.config`, or
-// null when no synthesis applies (explicit config, discoverable
-// phpunit.xml(.dist), or non-managed bootstrap).
+// null when no synthesis applies (explicit config, compatible discovered
+// config, or non-managed bootstrap).
 async function synthesizeManagedDefaultSuite(suite, pluginDirectory, configuration, componentSlug, workDirectory) {
-  if (suite.config || (configuration.wp_codebox_phpunit_bootstrap_mode || 'auto') !== 'managed') {
+  if (suite.config || defaultPhpunitConfig || (configuration.wp_codebox_phpunit_bootstrap_mode || 'auto') !== 'managed') {
     return null;
-  }
-  for (const candidate of ['phpunit.xml', 'phpunit.xml.dist']) {
-    try {
-      await access(path.join(pluginDirectory, candidate));
-      return null; // Discoverable already; resolvePhpunitProfile's own probe picks it up.
-    } catch {}
   }
   // Reuses `suiteDeclaresFile` -- the same rule a real <directory suffix="Test.php">
   // config entry would produce -- instead of a second membership implementation.
@@ -2611,7 +2591,7 @@ async function synthesizeManagedDefaultSuite(suite, pluginDirectory, configurati
   const discovered = await findDeclaredTestFiles(pluginDirectory, pluginRelativeMembership);
   if (discovered.length === 0) {
     throw new Error(
-      `wp_codebox_phpunit_bootstrap_mode is "managed" for "${componentSlug}" but no PHPUnit config (phpunit.xml, phpunit.xml.dist) exists and no ${MANAGED_DEFAULT_SUITE_TEST_DIRECTORY}/**/*Test.php files were found under ${pluginDirectory}. `
+      `wp_codebox_phpunit_bootstrap_mode is "managed" for "${componentSlug}" but no PHPUnit config compatible with the harness exists and no ${MANAGED_DEFAULT_SUITE_TEST_DIRECTORY}/**/*Test.php files were found under ${pluginDirectory}. `
       + `Declare wp_codebox_phpunit_config or wp_codebox_phpunit_suites, or add PHPUnit tests under ${MANAGED_DEFAULT_SUITE_TEST_DIRECTORY}/ so the managed runner has something to execute.`,
     );
   }
@@ -2632,7 +2612,7 @@ async function synthesizeManagedDefaultSuite(suite, pluginDirectory, configurati
   const sandboxConfigPath = `${sandboxRoot}/${configFileName}`;
   // Mutates the shared suite object so every later consumer -- the recipe
   // profile, the artifact provenance -- sees exactly the same config a
-  // declared suite would carry. `resolveSuiteConfigHostPath` still treats this
+  // declared suite would carry. `readSuiteMembership` still treats this
   // as a config to try reading from the host filesystem, where it does not
   // exist (it is sandbox-mounted, not plugin-relative); that failure is caught
   // there exactly as an unreadable declared config already is, so
@@ -2760,10 +2740,9 @@ async function resolvePhpunitProfile(configuration, pluginDirectory, pluginSlug,
   let hostConfig = '';
   if (configured) {
     hostConfig = path.isAbsolute(configured) ? configured : path.join(pluginDirectory, configured);
-  } else {
-    for (const candidate of ['phpunit.xml', 'phpunit.xml.dist']) {
-      try { await access(path.join(pluginDirectory, candidate)); config = `${sandboxRoot}/${candidate}`; hostConfig = path.join(pluginDirectory, candidate); break; } catch {}
-    }
+  } else if (defaultPhpunitConfig) {
+    config = `${sandboxRoot}/${defaultPhpunitConfig}`;
+    hostConfig = path.join(pluginDirectory, defaultPhpunitConfig);
   }
   const testRoot = configuration.wp_codebox_phpunit_test_root || `${sandboxRoot}/tests`;
   const cwd = configuration.wp_codebox_phpunit_cwd || sandboxRoot;
@@ -2800,14 +2779,34 @@ function resolvePhpunitBootstrap(configuration, profile) {
     projectBootstrap: mode === 'project' ? override : '',
   };
 }
+function phpunitAutoloadOptions(mode) {
+  // Do not let the harness polyfills pin PHPUnit classes before the project
+  // autoloader runs. Keep the empty string even though clean() drops it.
+  return mode === 'project' && projectPhpunit
+    ? { autoloadFile: '', projectAutoloadFile: `${sandboxPluginDirectory(slug)}/vendor/autoload.php` }
+    : { autoloadFile: '/wp-codebox-vendor/autoload.php', projectAutoloadFile: undefined };
+}
 async function persistRecipeEvidence(artifactDirectory, recipeOptions, generatedRecipePath, profile, resolvedDependencies) {
+  const projectAutoload = Boolean(recipeOptions.projectAutoloadFile);
+  const phpunit = {
+    config: profile.config,
+    source: projectAutoload ? 'project' : 'harness',
+    major: projectAutoload ? projectPhpunit.major : HARNESS_PHPUNIT_MAJOR,
+    cwd: profile.cwd,
+    test_root: profile.testRoot,
+    environment: profile.environment,
+    bootstrap_mode: recipeOptions.bootstrapMode,
+    project_bootstrap: recipeOptions.projectBootstrap || null,
+    passthrough_args: recipeOptions.phpunitArgs,
+    extra_mounts: recipeOptions.mounts,
+  };
   const sourceRefs = [{ slug, source: root, source_subpath: subpath || null }, ...resolvedDependencies.map((dependency) => ({ slug: dependency.slug, source: dependency.source }))];
   const wpCodeboxArgv = wpCodeboxCommand();
   const wpCodeboxCli = wpCodeboxArgv[wpCodeboxArgv.length - 1];
   await Promise.all([
     copyFile(generatedRecipePath, path.join(artifactDirectory, 'wp-codebox-phpunit-recipe.json')),
     writeFile(path.join(artifactDirectory, 'wp-codebox-phpunit-recipe-options.json'), `${JSON.stringify(recipeOptions, null, 2)}\n`),
-    writeFile(path.join(artifactDirectory, 'wp-codebox-phpunit-profile.json'), `${JSON.stringify({ wordpress: { topology }, phpunit: { config: profile.config, cwd: profile.cwd, test_root: profile.testRoot, environment: profile.environment, bootstrap_mode: recipeOptions.bootstrapMode, project_bootstrap: recipeOptions.projectBootstrap || null, passthrough_args: recipeOptions.phpunitArgs, extra_mounts: recipeOptions.mounts } }, null, 2)}\n`),
+    writeFile(path.join(artifactDirectory, 'wp-codebox-phpunit-profile.json'), `${JSON.stringify({ wordpress: { topology }, phpunit }, null, 2)}\n`),
     writeFile(path.join(artifactDirectory, 'wp-codebox-phpunit-provenance.json'), `${JSON.stringify({ source_refs: sourceRefs, activation: { order: activationPlan.map(({ role, slug: planSlug }) => ({ role, slug: planSlug, activate: true })) }, scope: { selected_test_file: selectedTestFile || null, changed_test_files: changedTestFiles, changed_test_files_sandbox: changedTestFileScope.sandbox, changed_test_files_by_suite: Object.fromEntries([...suiteChangedScopeBySuite].map(([suite, suiteScope]) => [suite.name || 'default', suiteScope.sandbox])), orphaned_changed_test_files: orphanedChangedTestFiles }, wp_codebox: { cli_bin: wpCodeboxCli, resolved_cli_path: wpCodeboxCli, command: wpCodeboxArgv } }, null, 2)}\n`),
   ]);
 }

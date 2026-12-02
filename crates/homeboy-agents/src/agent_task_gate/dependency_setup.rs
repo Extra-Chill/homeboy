@@ -296,14 +296,12 @@ pub(super) fn git_ignored_children(checkout: &Path, children: &[PathBuf]) -> Vec
     if children.is_empty() {
         return Vec::new();
     }
-    let Ok(mut child) = std::process::Command::new("git")
-        .arg("-C")
-        .arg(checkout)
-        .args(["check-ignore", "--stdin", "-z"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
+    let Ok(mut child) =
+        homeboy_core::git::git_command(checkout, &["check-ignore", "--stdin", "-z"], &[])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
     else {
         return Vec::new();
     };

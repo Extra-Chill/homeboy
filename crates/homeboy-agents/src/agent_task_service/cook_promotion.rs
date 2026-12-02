@@ -4591,26 +4591,6 @@ pub fn candidate_publication_title(
     super::cook::draft_title(operator, agent, tracker.as_deref(), goal, title_policy)
 }
 
-/// The publication title a Cook resolves without an agent review form: the
-/// operator `--title`, the tracker title, or the goal headline, under the
-/// plan's title policy. Errors carry the `agent-task recover --title` guidance.
-pub(super) fn formless_publication_title(options: &CookRequest) -> Result<String> {
-    let plan = &options.identity.initial_plan;
-    let operator = options.finalization.title.as_str();
-    let tracker = operator
-        .trim()
-        .is_empty()
-        .then(|| tracker_publication_title(plan))
-        .flatten();
-    super::cook::draft_title(
-        Some(operator),
-        None,
-        tracker.as_deref(),
-        plan.metadata["cook_goal"].as_str(),
-        crate::agent_task_review_dossier::PrTitlePolicy::from_plan(plan),
-    )
-}
-
 /// Resolve tracker framing only when a task URL is available. Tracker outages
 /// must not prevent publishing an otherwise authenticated candidate.
 fn tracker_publication_title(plan: &crate::agent_task_scheduler::AgentTaskPlan) -> Option<String> {
@@ -6148,43 +6128,32 @@ fn no_changes_adoption_candidate(recipe: &super::AgentTaskCookRecipe) -> Option<
 /// means at least one commit between the two; unrelated histories and a HEAD
 /// equal to base are not adoptable candidates.
 pub(crate) fn head_ahead_of_base(worktree: &std::path::Path, base: &str) -> Option<String> {
-    let head = git_stdout(worktree, &["rev-parse", "--verify", "HEAD^{commit}"])?
-        .trim()
-        .to_string();
-    git_success(worktree, &["merge-base", "--is-ancestor", base, &head])?;
-    let ahead = git_stdout(
+    let head = homeboy_core::git::run_git(
+        worktree,
+        &["rev-parse", "--verify", "HEAD^{commit}"],
+        "inspect Cook candidate history",
+    )
+    .ok()?
+    .trim()
+    .to_string();
+    homeboy_core::git::run_git(
+        worktree,
+        &["merge-base", "--is-ancestor", base, &head],
+        "check Cook candidate ancestry",
+    )
+    .ok()?;
+    let ahead = homeboy_core::git::run_git(
         worktree,
         &["rev-list", "--count", &format!("{base}..{head}")],
-    )?;
+        "inspect Cook candidate history",
+    )
+    .ok()?;
     ahead
         .trim()
         .parse::<u64>()
         .ok()
         .filter(|count| *count > 0)?;
     Some(head)
-}
-
-fn git_success(dir: &std::path::Path, args: &[&str]) -> Option<()> {
-    std::process::Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .status()
-        .ok()
-        .filter(|status| status.success())
-        .map(|_| ())
-}
-
-fn git_stdout(dir: &std::path::Path, args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8(output.stdout).ok())
-        .flatten()
 }
 
 fn delivered_candidate_facts(

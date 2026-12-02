@@ -545,10 +545,8 @@ mod tests {
     }
 
     fn init_git(path: &Path) {
-        let output = std::process::Command::new("git")
-            .arg("init")
-            .current_dir(path)
-            .output()
+        let output = homeboy_test_support::git::GitFixture::new(path.as_ref())
+            .try_execute(&["init"])
             .expect("git init");
         assert!(
             output.status.success(),
@@ -598,10 +596,8 @@ mod tests {
             init_git(&primary);
             std::fs::write(primary.join("file.txt"), "seed\n").expect("seed file");
             let git = |args: &[&str]| {
-                let out = std::process::Command::new("git")
-                    .args(args)
-                    .current_dir(&primary)
-                    .output()
+                let out = homeboy_test_support::git::GitFixture::new(&primary)
+                    .try_execute(args)
                     .expect("git");
                 assert!(out.status.success(), "git {args:?} failed");
             };
@@ -613,16 +609,14 @@ mod tests {
 
             // A managed worktree named `<component>@<branch>` beside the primary.
             let worktree = home.path().join("wp-build-repo@audit-branch");
-            let add = std::process::Command::new("git")
-                .args([
+            let add = homeboy_test_support::git::GitFixture::new(&primary)
+                .try_execute(&[
                     "worktree",
                     "add",
                     "-b",
                     "audit-branch",
                     worktree.to_str().unwrap(),
                 ])
-                .current_dir(&primary)
-                .output()
                 .expect("git worktree add");
             assert!(
                 add.status.success(),

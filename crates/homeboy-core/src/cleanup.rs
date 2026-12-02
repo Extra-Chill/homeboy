@@ -288,11 +288,12 @@ pub fn reconstructable_artifact_capacity_preview(root: &Path) -> serde_json::Val
 pub fn estimated_checkout_allocation_bytes(repository: &Path) -> Option<u64> {
     const BLOCK_BYTES: u64 = 4096;
     const WORKTREE_METADATA_ALLOWANCE_BYTES: u64 = 64 * 1024 * 1024;
-    let output = std::process::Command::new("git")
-        .args(["ls-tree", "-r", "-l", "--full-tree", "HEAD"])
-        .current_dir(repository)
-        .output()
-        .ok()?;
+    let output = crate::git::run_git_output(
+        repository.as_ref(),
+        &["ls-tree", "-r", "-l", "--full-tree", "HEAD"],
+        "git",
+    )
+    .ok()?;
     if !output.status.success() {
         return None;
     }

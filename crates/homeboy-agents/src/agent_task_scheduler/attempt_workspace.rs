@@ -1,5 +1,6 @@
+use homeboy_core::git::run_git_trimmed;
+use homeboy_core::git::run_git_trimmed_with_env;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -22,8 +23,7 @@ fn run_snapshot_fence_test_hook() {
 }
 
 use super::harvest::{
-    git_is_repository, git_output_with_env, git_status_ignoring_snapshot_excludes,
-    git_status_porcelain,
+    git_is_repository, git_status_ignoring_snapshot_excludes, git_status_porcelain,
 };
 use super::*;
 
@@ -255,7 +255,7 @@ impl AttemptWorkspace {
         if !status.trim().is_empty() {
             return Err("attempt workspace has uncommitted changes".to_string());
         }
-        let unpushed = git_output(
+        let unpushed = run_git_trimmed(
             &self.root,
             &["rev-list", "--count", &format!("{}..HEAD", self.base_sha)],
         )
@@ -276,16 +276,16 @@ impl AttemptWorkspace {
     }
 
     fn remove(&self, force: bool) -> Result<(), String> {
-        let mut command = Command::new("git");
-        command.args(["worktree", "remove"]);
+        let mut args = vec!["worktree", "remove"];
         if force {
-            command.arg("--force");
+            args.push("--force");
         }
-        let remove = command
-            .arg(&self.root)
-            .current_dir(&self.source_root)
-            .status()
-            .map_err(|error| error.to_string())?;
+        let root = self.root.to_string_lossy();
+        args.push(&root);
+        let remove =
+            homeboy_core::git::run_git_output(&self.source_root, &args, "remove attempt worktree")
+                .map_err(|error| error.to_string())?
+                .status;
         if !remove.success() {
             return Err(format!("git worktree remove exited {remove}"));
         }
@@ -407,7 +407,7 @@ pub(super) fn prepare_committed_harvest(
             message,
         })?;
     }
-    let git_root = git_output(root, &["rev-parse", "--show-toplevel"])?;
+    let git_root = run_git_trimmed(root, &["rev-parse", "--show-toplevel"])?;
     let canonical_root = root.canonicalize().map_err(|error| HarvestError::Git {
         command: "canonicalize workspace root".to_string(),
         cwd: root.to_path_buf(),
@@ -454,7 +454,7 @@ pub(super) fn prepare_committed_harvest(
     // The fence deliberately reads after the hook/boundary: an earlier source
     // observation is only a candidate baseline, never authorization to create
     // the provider attempt worktree.
-    let source_head = git_output(root, &["rev-parse", "HEAD"])?;
+    let source_head = run_git_trimmed(root, &["rev-parse", "HEAD"])?;
     let snapshot_status =
         git_status_ignoring_snapshot_excludes(root, context.snapshot_sync_excludes())?;
     let base_sha =
@@ -501,7 +501,7 @@ fn pinned_cook_workspace_base_snapshot(
             message: "Cook workspace changed after base snapshot admission".to_string(),
         });
     }
-    git_output(
+    run_git_trimmed(
         root,
         &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
     )
@@ -524,8 +524,8 @@ fn pinned_cook_workspace_base_snapshot(
                 && branch.bytes().all(|byte| byte.is_ascii_hexdigit()))
         {
             let reference = format!("refs/remotes/origin/{branch}");
-            git_output(root, &["check-ref-format", &reference])?;
-            git_output(root, &["update-ref", &reference, base])?;
+            run_git_trimmed(root, &["check-ref-format", &reference])?;
+            run_git_trimmed(root, &["update-ref", &reference, base])?;
         }
     }
     Ok(Some(base.to_string()))
@@ -562,9 +562,9 @@ fn verified_initial_cook_candidate_baseline(
                 .to_string(),
         });
     }
-    let parent = git_output(root, &["rev-parse", &format!("{commit}^")])?;
-    if git_output(root, &["rev-parse", "HEAD^{tree}"])?
-        != git_output(root, &["rev-parse", &format!("{parent}^{{tree}}")])?
+    let parent = run_git_trimmed(root, &["rev-parse", &format!("{commit}^")])?;
+    if run_git_trimmed(root, &["rev-parse", "HEAD^{tree}"])?
+        != run_git_trimmed(root, &["rev-parse", &format!("{parent}^{{tree}}")])?
     {
         return Err(HarvestError::CandidateTreeMismatch {
             message: "initial Cook candidate source HEAD changed before retry".to_string(),
@@ -576,11 +576,11 @@ fn verified_initial_cook_candidate_baseline(
         message: error.to_string(),
     })?;
     let index_path = index.path().display().to_string();
-    let index_env: &[(&str, &str)] = &[("GIT_INDEX_FILE", index_path.as_str())];
-    git_output_with_env(root, &["read-tree", "HEAD"], index_env)?;
+    let index_env = &[("GIT_INDEX_FILE".into(), index_path)];
+    run_git_trimmed_with_env(root, &["read-tree", "HEAD"], index_env)?;
     let add_args = ["add", "--all", "--", "."];
-    git_output_with_env(root, &add_args, index_env)?;
-    let actual_tree = git_output_with_env(root, &["write-tree"], index_env)?;
+    run_git_trimmed_with_env(root, &add_args, index_env)?;
+    let actual_tree = run_git_trimmed_with_env(root, &["write-tree"], index_env)?;
     if actual_tree != expected_tree {
         return Err(HarvestError::CandidateTreeMismatch {
             message: "initial Cook candidate workspace changed after admission failure".to_string(),
@@ -665,8 +665,8 @@ fn verified_clean_cook_baseline(
         if baseline["preexisting_candidate"] != true
             && baseline["bound_task_id"].as_str() == Some(request.task_id.as_str())
         {
-            let head = git_output(root, &["rev-parse", "HEAD"])?;
-            let tree = git_output(root, &["rev-parse", "HEAD^{tree}"])?;
+            let head = run_git_trimmed(root, &["rev-parse", "HEAD"])?;
+            let tree = run_git_trimmed(root, &["rev-parse", "HEAD^{tree}"])?;
             if baseline["baseline_commit"].as_str() != Some(head.as_str())
                 || baseline["baseline_tree"].as_str() != Some(tree.as_str())
             {
@@ -795,8 +795,8 @@ fn validate_derived_cook_baseline(
     if !status.is_empty() {
         return Err(HarvestError::DirtyWorkspace { status });
     }
-    let head = git_output(root, &["rev-parse", "HEAD"])?;
-    let tree = git_output(root, &["rev-parse", "HEAD^{tree}"])?;
+    let head = run_git_trimmed(root, &["rev-parse", "HEAD"])?;
+    let tree = run_git_trimmed(root, &["rev-parse", "HEAD^{tree}"])?;
     if head != capability.commit() || tree != capability.tree() {
         return Err(snapshot_harvest_error(
             root,
@@ -864,9 +864,9 @@ pub(super) fn prepare_attempt_workspace_in_root(
         .filter(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
     {
         let pr_ref = format!("refs/pull/{number}/head");
-        let fetched = git_output(&root, &["fetch", "--no-tags", "origin", &pr_ref])
-            .and_then(|_| git_output(&root, &["rev-parse", "FETCH_HEAD^{commit}"]));
-        let local = git_output(&root, &["rev-parse", "HEAD"])?;
+        let fetched = run_git_trimmed(&root, &["fetch", "--no-tags", "origin", &pr_ref])
+            .and_then(|_| run_git_trimmed(&root, &["rev-parse", "FETCH_HEAD^{commit}"]));
+        let local = run_git_trimmed(&root, &["rev-parse", "HEAD"])?;
         match fetched {
             Ok(remote) => {
                 request.metadata["cook_pr_head_resolution"] = serde_json::json!({
@@ -895,7 +895,7 @@ pub(super) fn prepare_attempt_workspace_in_root(
     let destination_head =
         request.metadata["cook_workspace_base_snapshot"]["destination_head"].as_str();
     let destination_head = match destination_head {
-        Some(head) if git_output(&root, &["merge-base", base, head])? == base => Some(head),
+        Some(head) if run_git_trimmed(&root, &["merge-base", base, head])? == base => Some(head),
         // A behind destination still starts at the pinned publication base.
         _ => None,
     };
@@ -917,7 +917,7 @@ pub(super) fn prepare_attempt_workspace_in_root(
             });
         }
     }
-    git_output(
+    run_git_trimmed(
         &root,
         &[
             "worktree",
@@ -952,7 +952,7 @@ pub(super) fn prepare_attempt_workspace_in_root(
         apply_adopted_candidate(&attempt_root, adoption)?;
     }
     if let Some(candidate_baseline) = candidate_baseline {
-        git_output(
+        run_git_trimmed(
             &attempt_root,
             &["checkout", "--detach", &candidate_baseline.candidate_sha],
         )?;
@@ -966,7 +966,7 @@ pub(super) fn prepare_attempt_workspace_in_root(
             .unwrap_or(true),
     );
     request.metadata["cook_attempt_workspace_setup"] = setup;
-    let attempt_base_sha = git_output(&attempt_root, &["rev-parse", "HEAD"])?;
+    let attempt_base_sha = run_git_trimmed(&attempt_root, &["rev-parse", "HEAD"])?;
     Arc::get_mut(&mut workspace)
         .expect("attempt workspace has no other owners during setup")
         .base_sha = attempt_base_sha;
@@ -1061,11 +1061,11 @@ fn attempt_component_id(request: &AgentTaskRequest) -> Option<String> {
 /// credential stripping applied to the provider environment. Failure to set it
 /// is non-fatal — the credential boundary still holds. (#8486)
 fn block_attempt_worktree_push(attempt_root: &Path) {
-    let _ = git_output(
+    let _ = run_git_trimmed(
         attempt_root,
         &["config", "extensions.worktreeConfig", "true"],
     );
-    let _ = git_output(
+    let _ = run_git_trimmed(
         attempt_root,
         &[
             "config",
@@ -1112,7 +1112,7 @@ fn apply_adopted_candidate(
             message: error.message,
         },
     )?;
-    git_output(
+    run_git_trimmed(
         root,
         &["checkout", "--detach", &adoption.candidate.candidate_sha],
     )?;
@@ -1130,7 +1130,6 @@ mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
     use std::fs;
-    use std::process::Command;
 
     #[test]
     fn harvest_context_resolves_direct_lab_transport_references() {
@@ -1219,7 +1218,7 @@ mod tests {
         let workspace = AttemptWorkspace {
             source_root: source.path().to_path_buf(),
             root: attempt_root.clone(),
-            base_sha: git_output(&attempt_root, &["rev-parse", "HEAD"]).expect("attempt head"),
+            base_sha: run_git_trimmed(&attempt_root, &["rev-parse", "HEAD"]).expect("attempt head"),
             data_root: source.path().to_path_buf(),
         };
         let error = workspace
@@ -1281,26 +1280,28 @@ mod tests {
         );
         fs::write(attempt_root.join("f.txt"), "executor change").expect("attempt edit");
         git(&attempt_root, &["commit", "-am", "executor change"]);
-        let push = Command::new("git")
-            .args(["push", "origin", "HEAD:main"])
-            .current_dir(&attempt_root)
-            .output()
-            .expect("run git push");
+        let push = homeboy_test_support::git::GitFixture::new(&attempt_root).execute(&[
+            "push",
+            "origin",
+            "HEAD:main",
+        ]);
         assert!(
             !push.status.success(),
             "push from the attempt worktree must be blocked"
         );
 
         // The bare origin's main is unchanged (still the base commit).
-        let origin_head = git_output(origin.path(), &["rev-parse", "main"]).expect("origin head");
-        let base_head = git_output(source.path(), &["rev-parse", "main"]).expect("source head");
+        let origin_head =
+            run_git_trimmed(origin.path(), &["rev-parse", "main"]).expect("origin head");
+        let base_head =
+            run_git_trimmed(source.path(), &["rev-parse", "main"]).expect("source head");
         assert_eq!(
             origin_head, base_head,
             "the remote branch must not advance from a blocked attempt push"
         );
 
         // The parent repo's origin push URL is untouched (block is worktree-scoped).
-        let parent_pushurl = git_output(
+        let parent_pushurl = run_git_trimmed(
             source.path(),
             &["config", "--get-all", "remote.origin.pushurl"],
         )
@@ -1311,7 +1312,7 @@ mod tests {
         );
 
         // Homeboy's local diff harvest still works in the attempt.
-        let diff = git_output(&attempt_root, &["diff", "--name-only", "HEAD~1", "HEAD"])
+        let diff = run_git_trimmed(&attempt_root, &["diff", "--name-only", "HEAD~1", "HEAD"])
             .expect("local diff");
         assert!(diff.contains("f.txt"), "local diff harvest must still work");
     }
@@ -1385,5 +1386,5 @@ mod tests {
         assert!(summary.contains("no work was produced"));
     }
 
-    use homeboy_core::test_support::run_git_command as git;
+    use homeboy_test_support::git::run as git;
 }

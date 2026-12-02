@@ -16,6 +16,9 @@
 //! the candidate's tree out on top of the Cook base, keeping the attempt's
 //! candidate measured against the Cook base.
 
+use homeboy_core::git::run_git_trimmed;
+use homeboy_core::git::run_git_trimmed_with_env;
+
 use std::path::{Path, PathBuf};
 
 use homeboy_core::{Error, Result};
@@ -67,36 +70,11 @@ impl From<AttemptWorkspaceNotAtBase> for Error {
     }
 }
 
-fn git(workspace: &Path, args: &[&str], index: Option<&Path>) -> Result<String> {
-    let mut command = std::process::Command::new("git");
-    command.arg("-C").arg(workspace).args(args);
-    if let Some(index) = index {
-        command.env("GIT_INDEX_FILE", index);
-    }
-    let output = command
-        .output()
-        .map_err(|error| Error::internal_io(error.to_string(), None))?;
-    if !output.status.success() {
-        return Err(Error::validation_invalid_argument(
-            "attempt_workspace",
-            format!(
-                "git {}: {}",
-                args.join(" "),
-                String::from_utf8_lossy(&output.stderr).trim()
-            ),
-            Some(workspace.display().to_string()),
-            None,
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
 fn head_and_dirty_paths(workspace: &Path) -> Result<(String, Vec<String>)> {
-    let head = git(workspace, &["rev-parse", "--verify", "HEAD^{commit}"], None)?;
-    let status = git(
+    let head = run_git_trimmed(workspace, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    let status = run_git_trimmed(
         workspace,
         &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-        None,
     )?;
     let dirty = status
         .split('\0')
@@ -109,10 +87,9 @@ fn head_and_dirty_paths(workspace: &Path) -> Result<(String, Vec<String>)> {
 /// Refuse to start an attempt unless the workspace HEAD is exactly `base` and
 /// the tree is clean (ignored files excepted).
 pub(crate) fn assert_attempt_workspace_at_base(workspace: &Path, base: &str) -> Result<()> {
-    let base_sha = git(
+    let base_sha = run_git_trimmed(
         workspace,
         &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
-        None,
     )?;
     let (head, dirty_paths) = head_and_dirty_paths(workspace)?;
     if head == base_sha && dirty_paths.is_empty() {
@@ -139,18 +116,17 @@ pub(crate) fn reset_attempt_workspace_to_base(
     base: &str,
     label: &str,
 ) -> Result<Option<Value>> {
-    let base_sha = git(
+    let base_sha = run_git_trimmed(
         workspace,
         &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
-        None,
     )?;
     let (head, dirty_paths) = head_and_dirty_paths(workspace)?;
     if head == base_sha && dirty_paths.is_empty() {
         return Ok(None);
     }
     let (reference, snapshot) = snapshot_workspace(workspace, &head, label, "fresh")?;
-    git(workspace, &["reset", "--hard", &base_sha], None)?;
-    git(workspace, &["clean", "-fd"], None)?;
+    run_git_trimmed(workspace, &["reset", "--hard", &base_sha])?;
+    run_git_trimmed(workspace, &["clean", "-fd"])?;
     assert_attempt_workspace_at_base(workspace, &base_sha)?;
     Ok(Some(serde_json::json!({
         "schema": "homeboy/cook-attempt-workspace-reset/v1",
@@ -168,9 +144,13 @@ pub(crate) fn reset_attempt_workspace_to_base(
 fn workspace_tree(workspace: &Path) -> Result<String> {
     let index_file = homeboy_core::git::private_index(workspace)?;
     let index = index_file.path().to_path_buf();
-    git(workspace, &["read-tree", "HEAD"], Some(&index))?;
-    git(workspace, &["add", "--all"], Some(&index))?;
-    git(workspace, &["write-tree"], Some(&index))
+    let index_env = [(
+        "GIT_INDEX_FILE".into(),
+        index.to_string_lossy().into_owned(),
+    )];
+    run_git_trimmed_with_env(workspace, &["read-tree", "HEAD"], &index_env)?;
+    run_git_trimmed_with_env(workspace, &["add", "--all"], &index_env)?;
+    run_git_trimmed_with_env(workspace, &["write-tree"], &index_env)
 }
 
 /// Preserve whatever `workspace` holds (commits ahead of base plus
@@ -183,10 +163,10 @@ fn snapshot_workspace(
     purpose: &str,
 ) -> Result<(String, String)> {
     let reference = format!("refs/homeboy/attempt-reset/{label}");
-    git(workspace, &["check-ref-format", &reference], None)?;
+    run_git_trimmed(workspace, &["check-ref-format", &reference])?;
     let tree = workspace_tree(workspace)?;
     let message = format!("homeboy: snapshot before {purpose} Cook attempt ({label})");
-    let snapshot = git(
+    let snapshot = run_git_trimmed(
         workspace,
         &[
             "-c",
@@ -200,9 +180,8 @@ fn snapshot_workspace(
             "-m",
             &message,
         ],
-        None,
     )?;
-    git(workspace, &["update-ref", &reference, &snapshot], None)?;
+    run_git_trimmed(workspace, &["update-ref", &reference, &snapshot])?;
     Ok((reference, snapshot))
 }
 
@@ -212,7 +191,7 @@ pub(crate) fn resolve_candidate_tree(workspace: &Path, candidate_sha: &str) -> O
     if candidate_sha.is_empty() {
         return None;
     }
-    git(
+    run_git_trimmed(
         workspace,
         &[
             "rev-parse",
@@ -220,7 +199,6 @@ pub(crate) fn resolve_candidate_tree(workspace: &Path, candidate_sha: &str) -> O
             "--quiet",
             &format!("{candidate_sha}^{{tree}}"),
         ],
-        None,
     )
     .ok()
     .filter(|tree| !tree.is_empty())
@@ -241,10 +219,9 @@ pub(crate) fn checkout_candidate_on_base(
     candidate_sha: &str,
     label: &str,
 ) -> Result<Option<Value>> {
-    let base_sha = git(
+    let base_sha = run_git_trimmed(
         workspace,
         &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
-        None,
     )?;
     let candidate_tree = resolve_candidate_tree(workspace, candidate_sha).ok_or_else(|| {
         Error::validation_invalid_argument(
@@ -256,14 +233,13 @@ pub(crate) fn checkout_candidate_on_base(
             None,
         )
     })?;
-    let candidate_commit = git(
+    let candidate_commit = run_git_trimmed(
         workspace,
         &[
             "rev-parse",
             "--verify",
             &format!("{candidate_sha}^{{commit}}"),
         ],
-        None,
     )?;
     // A candidate whose history carries upstream commits above the base
     // (#19697) contributes only its own delta, replayed onto the base.
@@ -285,16 +261,12 @@ pub(crate) fn checkout_candidate_on_base(
     }
     let (head, dirty_paths) = head_and_dirty_paths(workspace)?;
     let (reference, snapshot) = snapshot_workspace(workspace, &head, label, "gate-guided")?;
-    git(workspace, &["reset", "--hard", &base_sha], None)?;
-    git(workspace, &["clean", "-fd"], None)?;
-    git(
-        workspace,
-        &["read-tree", "--reset", "-u", &target_tree],
-        None,
-    )?;
+    run_git_trimmed(workspace, &["reset", "--hard", &base_sha])?;
+    run_git_trimmed(workspace, &["clean", "-fd"])?;
+    run_git_trimmed(workspace, &["read-tree", "--reset", "-u", &target_tree])?;
     // Unstage: HEAD and the index stay at the base, the candidate is the
     // working tree's uncommitted change.
-    git(workspace, &["reset", "-q"], None)?;
+    run_git_trimmed(workspace, &["reset", "-q"])?;
     let (head_after, _) = head_and_dirty_paths(workspace)?;
     if head_after != base_sha || workspace_tree(workspace)? != target_tree {
         return Err(Error::validation_invalid_argument(
@@ -429,19 +401,20 @@ pub fn rebased_gate_base(
             head,
             resolve_target_branch(workspace, target)?,
         );
-        let current = git(workspace, &["merge-base", &target_sha, head], None).ok()?;
+        let current = run_git_trimmed(workspace, &["merge-base", &target_sha, head]).ok()?;
         // The candidate carries target commits `base` lacks: diffing from
         // `base` would count them. `base` is not necessarily on the target
         // branch (a review rework's base is the old PR head, which a
         // history-preserving candidate keeps as a parent), so ask whether the
         // current merge base is behind `base`, not whether `base` is on trunk.
-        let behind_base = std::process::Command::new("git")
-            .arg("-C")
-            .arg(workspace)
-            .args(["merge-base", "--is-ancestor", &current, base])
-            .status()
-            .ok()?
-            .code()?;
+        let behind_base = homeboy_core::git::run_git_output(
+            workspace,
+            &["merge-base", "--is-ancestor", &current, base],
+            "inspect attempt ancestry",
+        )
+        .map(|output| output.status)
+        .ok()?
+        .code()?;
         // Exit 1 is "not an ancestor"; anything else keeps `base`.
         (behind_base == 1).then_some(current)
     };
@@ -462,19 +435,20 @@ fn newest_merged_target_tip(workspace: &Path, base: &str, head: &str, target: St
     let merged = homeboy_core::git::merged_parents(workspace, base, head).unwrap_or_default();
     merged.into_iter().fold(target, |tip, merged| {
         let is_target_line = || -> Option<bool> {
-            let newer = std::process::Command::new("git")
-                .arg("-C")
-                .arg(workspace)
-                .args(["merge-base", "--is-ancestor", &tip, &merged])
-                .status()
-                .ok()?
-                .success();
+            let newer = homeboy_core::git::run_git_output(
+                workspace,
+                &["merge-base", "--is-ancestor", &tip, &merged],
+                "inspect attempt ancestry",
+            )
+            .map(|output| output.status)
+            .ok()?
+            .success();
             if !newer {
                 return Some(false);
             }
-            let fork = git(workspace, &["merge-base", &merged, base], None).ok()?;
-            let own = git(workspace, &["diff", "--name-only", &fork, base], None).ok()?;
-            let kept = git(workspace, &["diff", "--name-only", &merged, head], None).ok()?;
+            let fork = run_git_trimmed(workspace, &["merge-base", &merged, base]).ok()?;
+            let own = run_git_trimmed(workspace, &["diff", "--name-only", &fork, base]).ok()?;
+            let kept = run_git_trimmed(workspace, &["diff", "--name-only", &merged, head]).ok()?;
             let kept: Vec<&str> = kept.lines().collect();
             Some(!own.is_empty() && own.lines().all(|file| kept.contains(&file)))
         };
@@ -495,7 +469,7 @@ fn resolve_target_branch(workspace: &Path, target: &str) -> Option<String> {
     }
     candidates.push(target.to_string());
     candidates.into_iter().find_map(|candidate| {
-        git(
+        run_git_trimmed(
             workspace,
             &[
                 "rev-parse",
@@ -503,7 +477,6 @@ fn resolve_target_branch(workspace: &Path, target: &str) -> Option<String> {
                 "--quiet",
                 &format!("{candidate}^{{commit}}"),
             ],
-            None,
         )
         .ok()
         .filter(|sha| !sha.is_empty())
@@ -617,19 +590,19 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().to_path_buf();
         let run = move |args: &[&str]| {
-            let output = std::process::Command::new("git")
-                .args([
+            let output = homeboy_test_support::git::GitFixture::new(&path).execute(
+                &[
                     "-c",
                     "user.name=t",
                     "-c",
                     "user.email=t@t",
                     "-c",
                     "commit.gpgsign=false",
-                ])
-                .args(args)
-                .current_dir(&path)
-                .output()
-                .expect("git");
+                ]
+                .into_iter()
+                .chain(args.iter().copied())
+                .collect::<Vec<_>>(),
+            );
             assert!(output.status.success(), "git {args:?}");
             String::from_utf8(output.stdout).unwrap().trim().to_string()
         };

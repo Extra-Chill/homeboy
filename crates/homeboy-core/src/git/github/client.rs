@@ -3,7 +3,6 @@
 //! reused across the issue, pull-request, fleet, and readiness submodules.
 
 use std::path::Path;
-use std::process::Command;
 
 use crate::component;
 use crate::error::{Error, Result};
@@ -84,9 +83,7 @@ pub(in crate::git) fn resolve_component_github(
 /// Public so other modules can consolidate on one probe helper instead of
 /// reimplementing the same `Command::new + null stdio + status` pattern.
 pub fn gh_probe_succeeds(args: &[&str]) -> bool {
-    let mut command = Command::new("gh");
-    command.args(args);
-    super::super::gh_client::command_probe_succeeds(command)
+    GhClient::for_default_host().probe(args)
 }
 
 /// Resolve a GitHub token for scripts that require `GH_TOKEN` explicitly.
@@ -119,7 +116,9 @@ fn non_empty_token(token: String) -> Option<String> {
 }
 
 fn gh_auth_token() -> Option<String> {
-    let output = Command::new("gh").args(["auth", "token"]).output().ok()?;
+    let output = GhClient::for_default_host()
+        .output(&["auth", "token"])
+        .ok()?;
     if !output.status.success() {
         return None;
     }

@@ -5,6 +5,7 @@ pub(super) use serde_json::{json, Value};
 pub(super) use std::collections::BTreeMap;
 pub(super) use std::io::{Read, Write};
 pub(super) use std::path::{Path, PathBuf};
+#[cfg(test)]
 pub(super) use std::process::Command;
 pub(super) use std::sync::Arc;
 pub(super) use std::time::Duration;
@@ -399,10 +400,7 @@ pub(super) fn workspace_identity_attestation(path: &Path) -> homeboy::core::Resu
     let metadata = std::fs::symlink_metadata(&canonical).map_err(|error| {
         homeboy::core::Error::internal_io(error.to_string(), Some(canonical.display().to_string()))
     })?;
-    let git_dir = Command::new("git")
-        .args(["rev-parse", "--git-dir"])
-        .current_dir(&canonical)
-        .output()
+    let git_dir = homeboy_core::git::run_git_output(&canonical, &["rev-parse", "--git-dir"], "git")
         .ok()
         .filter(|output| output.status.success())
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string());
@@ -447,11 +445,8 @@ pub(super) fn record_cook_goal(plan: &mut AgentTaskPlan, goal: Option<&str>) {
 }
 
 pub(super) fn git_head_sha(path: &Path) -> Option<String> {
-    let output = Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .current_dir(path)
-        .output()
-        .ok()?;
+    let output =
+        homeboy_core::git::run_git_output(path.as_ref(), &["rev-parse", "HEAD"], "git").ok()?;
     output
         .status
         .success()

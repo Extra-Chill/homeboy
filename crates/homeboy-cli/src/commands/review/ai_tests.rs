@@ -8,39 +8,18 @@ struct Cli {
     review: ReviewArgs,
 }
 
-fn git(repo: &Path, args: &[&str]) -> String {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args([
-            "-c",
-            "user.name=Fixture",
-            "-c",
-            "user.email=fixture@example.test",
-        ])
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
-}
-
 fn fixture(home: &Path, mode: &str) -> (std::path::PathBuf, String, String) {
     let repo = home.join("candidate");
     fs::create_dir_all(&repo).unwrap();
-    git(&repo, &["init", "-q"]);
+    homeboy_test_support::git::init(&repo);
     fs::write(repo.join("source.txt"), "base\n").unwrap();
-    git(&repo, &["add", "."]);
-    git(&repo, &["commit", "-qm", "base"]);
-    let base = git(&repo, &["rev-parse", "HEAD"]);
+    homeboy_test_support::git::output(&repo, &["add", "."]);
+    homeboy_test_support::git::output(&repo, &["commit", "-qm", "base"]);
+    let base = homeboy_test_support::git::output(&repo, &["rev-parse", "HEAD"]);
     fs::write(repo.join("source.txt"), "head\n").unwrap();
-    git(&repo, &["add", "."]);
-    git(&repo, &["commit", "-qm", "candidate"]);
-    let head = git(&repo, &["rev-parse", "HEAD"]);
+    homeboy_test_support::git::output(&repo, &["add", "."]);
+    homeboy_test_support::git::output(&repo, &["commit", "-qm", "candidate"]);
+    let head = homeboy_test_support::git::output(&repo, &["rev-parse", "HEAD"]);
     let extension = home.join(".config/homeboy/extensions/fixture-review");
     fs::create_dir_all(&extension).unwrap();
     fs::write(extension.join("fixture-review.json"), serde_json::to_vec(&serde_json::json!({

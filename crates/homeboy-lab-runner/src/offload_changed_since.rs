@@ -1,5 +1,4 @@
 use std::path::Path;
-use std::process::Command;
 
 use homeboy_core::error::{Error, Result};
 
@@ -192,18 +191,16 @@ fn rewrite_changed_since_ref(args: &[String], resolved_base: &str) -> Vec<String
 }
 
 fn resolve_changed_since_base(path: &Path, git_ref: &str) -> Result<String> {
-    git_output(
+    resolve_requested_base(
         path,
         &["rev-parse", "--verify", &format!("{git_ref}^{{commit}}")],
     )
 }
 
 fn ensure_local_merge_base(path: &Path, git_ref: &str) -> Result<()> {
-    let output = Command::new("git")
-        .args(["merge-base", git_ref, "HEAD"])
-        .current_dir(path)
-        .output()
-        .map_err(|err| {
+    let output =
+        homeboy_core::git::run_git_output(path.as_ref(), &["merge-base", git_ref, "HEAD"], "git")
+            .map_err(|err| {
             Error::internal_io(err.to_string(), Some("run git merge-base".to_string()))
         })?;
     if output.status.success() {
@@ -221,11 +218,8 @@ fn ensure_local_merge_base(path: &Path, git_ref: &str) -> Result<()> {
     ))
 }
 
-fn git_output(path: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(path)
-        .output()
+fn resolve_requested_base(path: &Path, args: &[&str]) -> Result<String> {
+    let output = homeboy_core::git::run_git_output(path.as_ref(), args, "git")
         .map_err(|err| Error::internal_io(err.to_string(), Some("run git".to_string())))?;
     if output.status.success() {
         return Ok(String::from_utf8_lossy(&output.stdout).trim().to_string());
@@ -398,7 +392,7 @@ mod tests {
         git(dir.path(), &["push", "origin", "base"]);
         std::fs::write(dir.path().join("file.txt"), "head\n").expect("write head");
         git(dir.path(), &["commit", "-am", "head"]);
-        let base_sha = git_stdout(dir.path(), &["rev-parse", "base"]);
+        let base_sha = homeboy_test_support::git::output(dir.path(), &["rev-parse", "base"]);
 
         let args = vec![
             "homeboy".to_string(),
@@ -425,14 +419,4 @@ mod tests {
     }
 
     use homeboy_core::test_support::run_git_command as git;
-
-    fn git_stdout(path: &Path, args: &[&str]) -> String {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(path)
-            .output()
-            .expect("run git");
-        assert!(output.status.success());
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
-    }
 }

@@ -43,11 +43,10 @@ fn make_multi_attempt(
     let sha = promotion.provenance["candidate_commit"]["candidate_sha"]
         .as_str()
         .unwrap();
-    git_output(
+    homeboy_test_support::git::output(
         target,
         &["update-ref", &format!("refs/homeboy/candidates/{run}"), sha],
-    )
-    .unwrap();
+    );
     promotion
         .provenance
         .as_object_mut()
@@ -144,7 +143,7 @@ fn multi_attempt_candidate_recoverable_recover_publishes_candidate_sha() {
             .as_str()
             .unwrap();
         assert_eq!(
-            git_output(
+            homeboy_test_support::git::output(
                 &target,
                 &[
                     "rev-parse",
@@ -153,8 +152,7 @@ fn multi_attempt_candidate_recoverable_recover_publishes_candidate_sha() {
                         options.identity.initial_run_id
                     )
                 ]
-            )
-            .unwrap(),
+            ),
             sha
         );
         assert!(promotion
@@ -190,8 +188,8 @@ fn multi_attempt_candidate_recoverable_recover_publishes_candidate_sha() {
 
 fn publication_origin(target: &Path) -> tempfile::TempDir {
     let origin = tempfile::tempdir().unwrap();
-    git_output(origin.path(), &["init", "--bare", "-b", "main"]).unwrap();
-    git_output(
+    homeboy_core::git::run_git_trimmed(origin.path(), &["init", "--bare", "-b", "main"]).unwrap();
+    homeboy_core::git::run_git_trimmed(
         target,
         &[
             "remote",
@@ -201,7 +199,7 @@ fn publication_origin(target: &Path) -> tempfile::TempDir {
         ],
     )
     .unwrap();
-    git_output(target, &["push", "origin", "main", "fix/8058"]).unwrap();
+    homeboy_core::git::run_git_trimmed(target, &["push", "origin", "main", "fix/8058"]).unwrap();
     origin
 }
 
@@ -211,14 +209,20 @@ fn assert_published_candidate(
     backend: &CaptureBackend,
     promotion: &AgentTaskPromotionReport,
 ) {
-    let published = git_output(origin, &["rev-parse", "refs/heads/fix/8058"]).unwrap();
+    let published =
+        homeboy_core::git::run_git_trimmed(origin, &["rev-parse", "refs/heads/fix/8058"]).unwrap();
     assert_eq!(backend.pushed_sha.as_deref(), Some(published.as_str()));
     assert_eq!(
-        git_output(target, &["rev-parse", &format!("{published}^{{tree}}")]).unwrap(),
+        homeboy_core::git::run_git_trimmed(
+            target,
+            &["rev-parse", &format!("{published}^{{tree}}")]
+        )
+        .unwrap(),
         promotion.candidate.as_ref().unwrap().tree_sha
     );
     assert_eq!(
-        git_output(target, &["rev-parse", &format!("{published}^")]).unwrap(),
+        homeboy_core::git::run_git_trimmed(target, &["rev-parse", &format!("{published}^")])
+            .unwrap(),
         promotion.verified_base.as_ref().unwrap().sha
     );
 }
@@ -232,7 +236,7 @@ fn publication_failure_recover_publishes_same_candidate_without_provider_executi
             .as_str()
             .unwrap()
             .to_string();
-        let before_head = git_output(&target, &["rev-parse", "HEAD"]).unwrap();
+        let before_head = homeboy_test_support::git::output(&target, &["rev-parse", "HEAD"]);
         let before_runtime = test_lifecycle_store()
             .read_record(run)
             .unwrap()
@@ -259,7 +263,7 @@ fn publication_failure_recover_publishes_same_candidate_without_provider_executi
         );
         assert!(performer.0.lock().unwrap().created);
         assert_eq!(
-            git_output(&target, &["rev-parse", "HEAD"]).unwrap(),
+            homeboy_test_support::git::output(&target, &["rev-parse", "HEAD"]),
             before_head
         );
         let after = persisted_promotion_for_attempt(run).unwrap().unwrap();
@@ -285,7 +289,10 @@ fn multi_attempt_substantive_adopt_uses_terminal_execution_lineage() {
             .as_str()
             .unwrap();
         // The candidate commit, not destination HEAD or any patch evidence.
-        assert_ne!(git_output(&target, &["rev-parse", "HEAD"]).unwrap(), sha);
+        assert_ne!(
+            homeboy_test_support::git::output(&target, &["rev-parse", "HEAD"]),
+            sha
+        );
         let mut backend = CaptureBackend {
             hydrate_run_id: Some(options.identity.initial_run_id.clone()),
             committed_sha: Some(sha.to_string()),

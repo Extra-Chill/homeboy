@@ -695,7 +695,8 @@ mod tests {
     }
 
     fn build_identity(checkout: &Path) -> BuildIdentity {
-        let commit = git_output(checkout, &["rev-parse", "--short=12", "HEAD"]);
+        let commit =
+            homeboy_test_support::git::output(checkout, &["rev-parse", "--short=12", "HEAD"]);
         BuildIdentity {
             version: "0.1.0".to_string(),
             git_commit: Some(commit.clone()),
@@ -719,19 +720,6 @@ mod tests {
                 "initial",
             ],
         );
-    }
-
-    fn git_output(path: &Path, args: &[&str]) -> String {
-        let output = std::process::Command::new("git")
-            .args(args)
-            .current_dir(path)
-            .output()
-            .expect("run git");
-        assert!(output.status.success(), "git {} failed", args.join(" "));
-        String::from_utf8(output.stdout)
-            .expect("git output")
-            .trim()
-            .to_string()
     }
 
     use crate::test_support::run_git_command as run_git;

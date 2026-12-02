@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use homeboy_core::finding::HomeboyFinding;
 
@@ -18,9 +17,9 @@ pub(crate) fn source_groups(
     base: &str,
     files: &[String],
 ) -> homeboy_core::Result<SourceGroups> {
-    let output = Command::new("git")
-        .current_dir(repo)
-        .args([
+    let output = crate::git::run_git_output(
+        repo.as_ref(),
+        &[
             "diff",
             "-M",
             "--name-status",
@@ -28,9 +27,10 @@ pub(crate) fn source_groups(
             "--diff-filter=R",
             base,
             "--",
-        ])
-        .output()
-        .map_err(|error| homeboy_core::Error::git_command_failed(error.to_string()))?;
+        ],
+        "git",
+    )
+    .map_err(|error| homeboy_core::Error::git_command_failed(error.to_string()))?;
     if !output.status.success() {
         return Err(homeboy_core::Error::git_command_failed(
             String::from_utf8_lossy(&output.stderr).to_string(),
@@ -117,10 +117,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let repo = temp.path();
         let git = |args: &[&str]| {
-            assert!(Command::new("git")
-                .current_dir(repo)
-                .args(args)
-                .output()
+            assert!(homeboy_test_support::git::GitFixture::new(repo.as_ref())
+                .try_execute(args)
                 .unwrap()
                 .status
                 .success());

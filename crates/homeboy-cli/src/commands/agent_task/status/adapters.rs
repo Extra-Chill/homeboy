@@ -366,6 +366,12 @@ pub(super) fn watch_status_output(
             ))
             .expect("a Cook summary always serializes")
         });
+    if let Some(failure) = observed_latest
+        .pointer("/recovery_step/failure")
+        .filter(|failure| failure.is_object())
+    {
+        output["failure"] = failure.clone();
+    }
     enforce_watch_output_budget(&mut output, &continuation);
     let exit_code = if timed_out {
         TIMEOUT_EXIT_CODE

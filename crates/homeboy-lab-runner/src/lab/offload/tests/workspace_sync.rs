@@ -107,21 +107,12 @@ fn lab_source_snapshot_handoff_requires_the_materialized_workspace() {
     }
 }
 
-fn git(dir: &std::path::Path, args: &[&str]) {
-    let status = std::process::Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .status()
-        .expect("run git");
-    assert!(status.success(), "git {args:?} failed");
-}
-
 /// A fresh git checkout with an optional `origin` remote.
 fn git_checkout(origin: Option<&str>) -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("temp dir");
-    git(dir.path(), &["init", "-q", "-b", "main"]);
+    homeboy_test_support::git::run(dir.path(), &["init", "-q", "-b", "main"]);
     if let Some(origin) = origin {
-        git(dir.path(), &["remote", "add", "origin", origin]);
+        homeboy_test_support::git::run(dir.path(), &["remote", "add", "origin", origin]);
     }
     dir
 }
@@ -175,8 +166,8 @@ fn lab_workspace_sync_mode_follows_source_privacy_and_policy() {
 fn lab_source_snapshot_uses_git_workspace_for_committed_git_source() {
     let dir = git_checkout(None);
     std::fs::write(dir.path().join("package.json"), "{}\n").expect("source file");
-    git(dir.path(), &["add", "."]);
-    git(
+    homeboy_test_support::git::run(dir.path(), &["add", "."]);
+    homeboy_test_support::git::run(
         dir.path(),
         &[
             "-c",

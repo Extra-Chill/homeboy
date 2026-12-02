@@ -1,23 +1,34 @@
 //! Git owns attribute matching; Cook applies it to immutable tree snapshots.
 use std::io::{Seek, Write};
 use std::path::Path;
-use std::process::Command;
 
 use homeboy_core::{Error, Result};
 
-fn git(root: &Path, args: &[&str], index: Option<&Path>, input: &[u8]) -> Result<Vec<u8>> {
-    let mut command = Command::new("git");
-    command.current_dir(root).args(args);
+fn git_with_input(
+    root: &Path,
+    args: &[&str],
+    index: Option<&Path>,
+    input: &[u8],
+) -> Result<Vec<u8>> {
+    if input.is_empty() {
+        let env = index.map(|path| ("GIT_INDEX_FILE".into(), path.to_string_lossy().into_owned()));
+        return homeboy_core::git::run_git_bytes_with_env(
+            root,
+            args,
+            "inspect generated paths",
+            env.as_slice(),
+        );
+    }
+    // check-attr and update-index take NUL-delimited path bytes on stdin.
+    let mut command = homeboy_core::git::git_command(root, args, &[]);
     if let Some(index) = index {
         command.env("GIT_INDEX_FILE", index);
     }
     let io_error = |error: std::io::Error| Error::git_command_failed(error.to_string());
-    if !input.is_empty() {
-        let mut stdin = tempfile::tempfile().map_err(io_error)?;
-        stdin.write_all(input).map_err(io_error)?;
-        stdin.rewind().map_err(io_error)?;
-        command.stdin(stdin);
-    }
+    let mut stdin = tempfile::tempfile().map_err(io_error)?;
+    stdin.write_all(input).map_err(io_error)?;
+    stdin.rewind().map_err(io_error)?;
+    command.stdin(stdin);
     let output = command.output().map_err(io_error)?;
     if !output.status.success() {
         return Err(Error::git_command_failed(format!(
@@ -36,7 +47,7 @@ fn paths(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
 }
 
 fn generated_in_index(root: &Path, index: &Path, paths: &[u8]) -> Result<Vec<Vec<u8>>> {
-    let attrs = git(
+    let attrs = git_with_input(
         root,
         &[
             "check-attr",
@@ -57,7 +68,7 @@ fn generated_in_index(root: &Path, index: &Path, paths: &[u8]) -> Result<Vec<Vec
 }
 
 fn changed_paths(root: &Path, base: &str, tree: &str, filter: &str) -> Result<Vec<u8>> {
-    git(
+    git_with_input(
         root,
         &[
             "diff",
@@ -79,7 +90,7 @@ fn restore(root: &Path, source: &str, index: Option<&Path>, generated: &[Vec<u8>
         .iter()
         .flat_map(|path| path.iter().copied().chain([0]))
         .collect();
-    git(
+    git_with_input(
         root,
         &[
             "--literal-pathspecs",
@@ -112,7 +123,7 @@ pub(super) fn restore_gate_generated_paths(
         return Ok(Vec::new());
     }
     let index = homeboy_core::git::private_index(root)?;
-    git(root, &["read-tree", expected], Some(index.path()), &[])?;
+    git_with_input(root, &["read-tree", expected], Some(index.path()), &[])?;
     let mut generated = generated_in_index(root, index.path(), &changed)?;
     // Restoring a generated file must not remove non-generated descendants
     // the gate created in its place. Leave these structural changes failing.
@@ -149,9 +160,9 @@ pub(super) fn candidate_without_generated_changes(
         return Ok(tree.to_string());
     }
     let index = homeboy_core::git::private_index(root)?;
-    git(root, &["read-tree", base], Some(index.path()), &[])?;
+    git_with_input(root, &["read-tree", base], Some(index.path()), &[])?;
     let mut generated = generated_in_index(root, index.path(), &changed)?;
-    git(root, &["read-tree", tree], Some(index.path()), &[])?;
+    git_with_input(root, &["read-tree", tree], Some(index.path()), &[])?;
     generated.extend(generated_in_index(root, index.path(), &changed)?);
     if generated.is_empty() {
         return Ok(tree.to_string());
@@ -159,9 +170,14 @@ pub(super) fn candidate_without_generated_changes(
     generated.sort();
     generated.dedup();
     restore(root, base, Some(index.path()), &generated)?;
-    let filtered = String::from_utf8_lossy(&git(root, &["write-tree"], Some(index.path()), &[])?)
-        .trim()
-        .to_string();
+    let filtered = String::from_utf8_lossy(&git_with_input(
+        root,
+        &["write-tree"],
+        Some(index.path()),
+        &[],
+    )?)
+    .trim()
+    .to_string();
     // A file/directory replacement cannot silently drop source files while
     // restoring a generated path. Refuse that candidate instead.
     let rewritten = changed_paths(root, tree, &filtered, "--diff-filter=AMDT")?;

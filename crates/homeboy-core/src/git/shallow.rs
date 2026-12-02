@@ -1,38 +1,9 @@
 //! Read-only source preflight, separate from admission's explicit network mutation.
 use crate::{Error, Result};
 use std::path::Path;
-use std::process::Command;
-
-fn git(path: &Path, args: &[&str]) -> Result<String> {
-    let command = format!(
-        "git -C {} {}",
-        crate::error::posix_quote_arg(&path.display().to_string()),
-        args.iter()
-            .map(|arg| crate::error::posix_quote_arg(arg))
-            .collect::<Vec<_>>()
-            .join(" ")
-    );
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(path)
-        .args(args)
-        .output()
-        .map_err(|error| {
-            Error::validation_invalid_argument("source", format!("{command}: {error}"), None, None)
-        })?;
-    if !output.status.success() {
-        return Err(Error::validation_invalid_argument(
-            "source",
-            format!("{command}: {}", String::from_utf8_lossy(&output.stderr)),
-            Some(path.display().to_string()),
-            None,
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
 
 pub fn is_shallow_repository(path: &Path) -> Result<bool> {
-    Ok(git(path, &["rev-parse", "--is-shallow-repository"])? == "true")
+    Ok(crate::git::run_git_trimmed(path, &["rev-parse", "--is-shallow-repository"])? == "true")
 }
 
 /// Returns a fetchable remote only when history needs deepening. Never fetches.
@@ -40,10 +11,11 @@ pub fn shallow_source_remote(path: &Path) -> Result<Option<String>> {
     if !is_shallow_repository(path)? {
         return Ok(None);
     }
-    let remotes = git(path, &["remote"])?;
-    let branch = git(path, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
+    let remotes = crate::git::run_git_trimmed(path, &["remote"])?;
+    let branch =
+        crate::git::run_git_trimmed(path, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
     let preferred = branch.and_then(|branch| {
-        git(
+        crate::git::run_git_trimmed(
             path,
             &["config", "--get", &format!("branch.{branch}.remote")],
         )
@@ -66,14 +38,14 @@ pub fn shallow_source_remote(path: &Path) -> Result<Option<String>> {
             None,
         ));
     };
-    git(path, &["remote", "get-url", &remote])?;
+    crate::git::run_git_trimmed(path, &["remote", "get-url", &remote])?;
     Ok(Some(remote))
 }
 
 /// Admission only: fetch objects without updating branch/tag refs or the worktree.
 pub fn deepen_shallow_source(path: &Path) -> Result<()> {
     if let Some(remote) = shallow_source_remote(path)? {
-        git(
+        crate::git::run_git_trimmed(
             path,
             &[
                 "fetch",

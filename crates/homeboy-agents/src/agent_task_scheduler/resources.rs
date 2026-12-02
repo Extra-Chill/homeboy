@@ -1,5 +1,4 @@
 use std::path::Path;
-use std::process::Command;
 
 use serde_json::Value;
 
@@ -39,16 +38,16 @@ pub(super) fn resource_is_busy(
 impl AgentTaskScheduleSupport {
     pub(crate) fn workspace_key(request: &AgentTaskRequest) -> Option<String> {
         let root = request.workspace.root.as_deref()?;
-        let git_identity = Command::new("git")
-            .args([
-                "-C",
-                root,
+        let git_identity = homeboy_core::git::run_git_output(
+            Path::new(root),
+            &[
                 "rev-parse",
                 "--show-toplevel",
                 "--path-format=absolute",
                 "--git-common-dir",
-            ])
-            .output();
+            ],
+            "identify scheduler worktree",
+        );
         if let Ok(output) = git_identity {
             if output.status.success() {
                 let identity = String::from_utf8_lossy(&output.stdout);

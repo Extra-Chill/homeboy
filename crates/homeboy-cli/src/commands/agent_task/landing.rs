@@ -8,7 +8,6 @@ use observations::{main_check_passed, observation_failures};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    process::Command,
     time::{Duration, Instant},
 };
 
@@ -52,9 +51,8 @@ fn invalid_child(message: &str) -> Error {
 }
 
 fn gh(args: &[&str]) -> Result<String> {
-    let output = Command::new("gh")
-        .args(args)
-        .output()
+    let output = homeboy_core::git::GhClient::for_host("github.com")
+        .output(args)
         .map_err(|e| Error::internal_io(e.to_string(), None))?;
     if !output.status.success() {
         return Err(Error::internal_unexpected(

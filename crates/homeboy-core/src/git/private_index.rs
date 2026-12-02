@@ -6,17 +6,13 @@
 //! filesystem cannot fail tree computation for an unrelated checkout.
 
 use std::path::Path;
-use std::process::Command;
 
 use crate::error::{Error, Result};
 
 /// A private index file in `repo`'s per-worktree Git directory, removed on drop.
 pub fn private_index(repo: &Path) -> Result<tempfile::NamedTempFile> {
-    let output = Command::new("git")
-        .args(["rev-parse", "--absolute-git-dir"])
-        .current_dir(repo)
-        .output()
-        .map_err(|error| io_error(error, repo))?;
+    let output =
+        crate::git::run_git_output(repo.as_ref(), &["rev-parse", "--absolute-git-dir"], "git")?;
     if !output.status.success() {
         return Err(Error::git_command_failed(format!(
             "resolve the Git directory of {}: {}",
@@ -43,10 +39,9 @@ mod tests {
     #[test]
     fn the_private_index_lives_in_the_repository_git_dir() {
         let repo = tempfile::tempdir().unwrap();
-        let status = std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(repo.path())
-            .status()
+        let status = homeboy_test_support::git::GitFixture::new(repo.path())
+            .try_execute(&["init", "-q"])
+            .map(|output| output.status)
             .unwrap();
         assert!(status.success());
         let index = super::private_index(repo.path()).unwrap();

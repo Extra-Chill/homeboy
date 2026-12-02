@@ -2,7 +2,6 @@
 pub(crate) mod patch_fixture;
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use sha2::{Digest, Sha256};
 
@@ -69,10 +68,11 @@ impl FakePromotionWorkspaceProvider {
                 Some("promotion gate transport".to_string()),
             ));
         }
-        let status = Command::new("git")
-            .args(["status", "--porcelain", "--untracked-files=all"])
-            .current_dir(cwd)
-            .output();
+        let status = homeboy_core::git::run_git_output(
+            cwd,
+            &["status", "--porcelain", "--untracked-files=all"],
+            "check fixture worktree cleanliness",
+        );
         self.verify_worktrees_clean
             .push(status.is_ok_and(|status| status.status.success() && status.stdout.is_empty()));
         if self.run_verify_command {
@@ -318,11 +318,7 @@ pub(super) fn adopted_commit_repo() -> (tempfile::TempDir, PathBuf, String, Stri
 }
 
 pub(super) fn git_head(cwd: &Path, reference: &str) -> String {
-    let output = Command::new("git")
-        .args(["rev-parse", reference])
-        .current_dir(cwd)
-        .output()
-        .expect("resolve git ref");
+    let output = homeboy_test_support::git::GitFixture::new(cwd).execute(&["rev-parse", reference]);
     assert!(output.status.success());
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }

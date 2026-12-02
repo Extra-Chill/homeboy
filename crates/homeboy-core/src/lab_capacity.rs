@@ -424,7 +424,7 @@ impl RemoteWaiters {
             return Some(entry.waiter.ticket);
         }
         let ticket = NEXT_TICKET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let now_ms = epoch_ms();
+        let now_ms = homeboy_engine_primitives::clock::now_ms();
         // A clock ahead of the Lab's cannot jump the queue.
         let arrived_ms = beat
             .first_waited_at
@@ -720,13 +720,6 @@ fn runner_job_holders() -> Vec<LabHolder> {
     provider.map(|holders| holders()).unwrap_or_default()
 }
 
-fn epoch_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 /// Queue and occupied slots share a lock so ranking and admission are atomic.
 #[derive(Default)]
 struct StepState {
@@ -765,7 +758,7 @@ pub fn step_queue_snapshot() -> serde_json::Value {
     let runners = runner_job_holders();
     let mut state = STEP_STATE.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
-    let now_ms = epoch_ms();
+    let now_ms = homeboy_engine_primitives::clock::now_ms();
     state.remote.expire(now);
     let budget = fallback;
     let share = owner_max_share_percent();
@@ -835,7 +828,7 @@ pub fn heartbeat_remote_waiter(beat: &RemoteWaiterHeartbeat) -> serde_json::Valu
         "effective_budget": budget,
         "owner_slot_cap": cap,
         "load_average_1m": observation.load_average_1m,
-        "holders": holders_json(&holders, epoch_ms()),
+        "holders": holders_json(&holders, homeboy_engine_primitives::clock::now_ms()),
         "ttl_seconds": REMOTE_WAITER_TTL.as_secs(),
         "eta_kind": "upper_bound_from_declared_budgets",
     })
@@ -1011,7 +1004,7 @@ fn acquire_step_with_observation(
             ticket,
             owner: claim.owner.to_owned(),
             priority: claim.priority,
-            arrived_ms: epoch_ms(),
+            arrived_ms: homeboy_engine_primitives::clock::now_ms(),
         });
     struct Queued(usize);
     impl Drop for Queued {
@@ -1059,7 +1052,7 @@ fn acquire_step_with_observation(
                     owner: claim.owner.to_owned(),
                     priority: claim.priority,
                     kind: HolderKind::Step,
-                    started_at_ms: epoch_ms(),
+                    started_at_ms: homeboy_engine_primitives::clock::now_ms(),
                     budget: claim.budget,
                     job_id: claim.job_id.map(str::to_string),
                     parent_job_id: None,
@@ -1084,7 +1077,7 @@ fn acquire_step_with_observation(
                 priority: claim.priority,
                 owner_slot_cap: cap,
                 eta_seconds: eta_upper_bound_seconds(
-                    &remaining_budgets(&holders, epoch_ms()),
+                    &remaining_budgets(&holders, homeboy_engine_primitives::clock::now_ms()),
                     position,
                     budget,
                 ),
@@ -1489,7 +1482,7 @@ mod tests {
         let c = waiters
             .heartbeat(&beat("c", Some("2999-01-01T00:00:00Z"), false), at(300))
             .unwrap();
-        assert!(arrival(&waiters, c).unwrap() <= epoch_ms());
+        assert!(arrival(&waiters, c).unwrap() <= homeboy_engine_primitives::clock::now_ms());
         // Cleared but not claiming: holds others back only within the grace.
         waiters.mark(a_again, true, at(300));
         waiters.mark(a_again, true, at(310));

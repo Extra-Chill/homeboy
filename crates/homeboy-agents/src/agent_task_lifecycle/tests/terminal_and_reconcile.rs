@@ -3188,11 +3188,8 @@ fn completed_generic_executor_outcome_preserves_runtime_evidence_without_provide
     with_isolated_home(|_| {
         let mut plan = test_plan();
         let workspace = TempDir::new().expect("workspace");
-        Command::new("git")
-            .args(["init", "-b", "main"])
-            .current_dir(workspace.path())
-            .output()
-            .expect("initialize workspace");
+        homeboy_test_support::git::GitFixture::new(workspace.path())
+            .execute(&["init", "-b", "main"]);
         std::fs::write(
             workspace.path().join("Cargo.toml"),
             "[package]\nname = \"fixture\"\n",
@@ -3764,7 +3761,7 @@ fn prepare_dirty_scheduler_workspace(scratch: &std::path::Path) {
     std::fs::write(fixture.join("untracked.txt"), "generated\n").expect("fixture state");
 }
 
-use homeboy_core::test_support::run_git_command as run_git;
+use homeboy_test_support::git::run as run_git;
 
 #[test]
 fn local_provider_reservation_persists_reusable_owner_identity_before_execution() {

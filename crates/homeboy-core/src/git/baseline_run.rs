@@ -145,31 +145,25 @@ fn tail(bytes: &[u8]) -> (String, bool) {
 mod tests {
     use super::*;
 
-    fn git(dir: &Path, args: &[&str]) -> String {
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
-    }
-
     #[test]
     fn runs_against_base_without_touching_worktree_index_or_stash() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path();
-        git(repo, &["init", "-q", "-b", "main"]);
+        homeboy_test_support::git::GitFixture::with_identity(repo, "t", "t@example.com")
+            .output(&["init", "-q", "-b", "main"]);
         std::fs::create_dir(repo.join("sub")).unwrap();
         std::fs::write(repo.join("sub/a.txt"), "base\n").unwrap();
-        git(repo, &["add", "."]);
-        git(repo, &["commit", "-qm", "base"]);
+        homeboy_test_support::git::GitFixture::with_identity(repo, "t", "t@example.com")
+            .output(&["add", "."]);
+        homeboy_test_support::git::GitFixture::with_identity(repo, "t", "t@example.com")
+            .output(&["commit", "-qm", "base"]);
         std::fs::write(repo.join("sub/a.txt"), "candidate\n").unwrap();
         std::fs::write(repo.join("sub/new.txt"), "untracked\n").unwrap();
-        git(repo, &["add", "sub/a.txt"]);
-        let status_before = git(repo, &["status", "--porcelain"]);
+        homeboy_test_support::git::GitFixture::with_identity(repo, "t", "t@example.com")
+            .output(&["add", "sub/a.txt"]);
+        let status_before =
+            homeboy_test_support::git::GitFixture::with_identity(repo, "t", "t@example.com")
+                .output(&["status", "--porcelain"]);
 
         let output = run_against_base(
             &repo.join("sub"),
@@ -185,14 +179,23 @@ mod tests {
         assert_eq!(output.exit_code, 0, "{output:?}");
         assert_eq!(output.stdout, "base\n");
         assert_eq!(output.cwd, "sub");
-        assert_eq!(git(repo, &["status", "--porcelain"]), status_before);
+        assert_eq!(
+            homeboy_test_support::git::GitFixture::with_identity(repo, "t", "t@example.com")
+                .output(&["status", "--porcelain"]),
+            status_before
+        );
         assert_eq!(
             std::fs::read_to_string(repo.join("sub/a.txt")).unwrap(),
             "candidate\n"
         );
-        assert!(git(repo, &["stash", "list"]).is_empty());
+        assert!(
+            homeboy_test_support::git::GitFixture::with_identity(repo, "t", "t@example.com")
+                .output(&["stash", "list"])
+                .is_empty()
+        );
         assert_eq!(
-            git(repo, &["worktree", "list", "--porcelain"])
+            homeboy_test_support::git::GitFixture::with_identity(repo, "t", "t@example.com")
+                .output(&["worktree", "list", "--porcelain"])
                 .matches("worktree ")
                 .count(),
             1

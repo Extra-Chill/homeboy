@@ -162,43 +162,42 @@ fn bare_homeboy_argv_uses_configured_runner_executable_in_real_subprocess() {
 #[cfg(unix)]
 #[test]
 fn homeboy_execution_keeps_direct_script_and_login_shell_worktrees_on_owner_repo() {
-    fn git(args: &[&str]) -> String {
-        let output = Command::new("git")
-            .args(args)
-            .output()
-            .expect("run git fixture command");
-        assert!(
-            output.status.success(),
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8(output.stdout)
-            .expect("git output")
-            .trim()
-            .to_string()
-    }
-
     fn init_repo(path: &PathBuf) {
         std::fs::create_dir_all(path).expect("create repository");
-        git(&["-C", path.to_str().unwrap(), "init", "-q"]);
-        git(&[
-            "-C",
-            path.to_str().unwrap(),
-            "config",
-            "user.name",
-            "Runner Test",
-        ]);
-        git(&[
-            "-C",
-            path.to_str().unwrap(),
-            "config",
-            "user.email",
-            "runner@example.test",
-        ]);
+        homeboy_test_support::git::output(
+            std::path::Path::new("."),
+            &["-C", path.to_str().unwrap(), "init", "-q"],
+        );
+        homeboy_test_support::git::output(
+            std::path::Path::new("."),
+            &[
+                "-C",
+                path.to_str().unwrap(),
+                "config",
+                "user.name",
+                "Runner Test",
+            ],
+        );
+        homeboy_test_support::git::output(
+            std::path::Path::new("."),
+            &[
+                "-C",
+                path.to_str().unwrap(),
+                "config",
+                "user.email",
+                "runner@example.test",
+            ],
+        );
         std::fs::write(path.join("README.md"), "runner worktree authority\n")
             .expect("write repository file");
-        git(&["-C", path.to_str().unwrap(), "add", "README.md"]);
-        git(&["-C", path.to_str().unwrap(), "commit", "-qm", "initial"]);
+        homeboy_test_support::git::output(
+            std::path::Path::new("."),
+            &["-C", path.to_str().unwrap(), "add", "README.md"],
+        );
+        homeboy_test_support::git::output(
+            std::path::Path::new("."),
+            &["-C", path.to_str().unwrap(), "commit", "-qm", "initial"],
+        );
     }
 
     fn run(runner: Runner, cwd: &PathBuf, command: Vec<String>, path: &PathBuf) -> ProcessOutput {
@@ -279,12 +278,15 @@ fn homeboy_execution_keeps_direct_script_and_login_shell_worktrees_on_owner_repo
         "baseline shell should run the PATH decoy: {}",
         String::from_utf8_lossy(&baseline.stderr)
     );
-    let baseline_common = git(&[
-        "-C",
-        baseline_worktree.to_str().unwrap(),
-        "rev-parse",
-        "--git-common-dir",
-    ]);
+    let baseline_common = homeboy_test_support::git::output(
+        std::path::Path::new("."),
+        &[
+            "-C",
+            baseline_worktree.to_str().unwrap(),
+            "rev-parse",
+            "--git-common-dir",
+        ],
+    );
     assert_eq!(
         std::fs::canonicalize(baseline_worktree.join(baseline_common)).expect("baseline store"),
         decoy_repo.join(".git"),
@@ -355,21 +357,27 @@ fn homeboy_execution_keeps_direct_script_and_login_shell_worktrees_on_owner_repo
     for name in ["direct-wt", "script-wt", "login-wt"] {
         let worktree = root.path().join(name);
         assert!(worktree.is_dir(), "{name} should be created");
-        let common = git(&[
-            "-C",
-            worktree.to_str().unwrap(),
-            "rev-parse",
-            "--git-common-dir",
-        ]);
+        let common = homeboy_test_support::git::output(
+            std::path::Path::new("."),
+            &[
+                "-C",
+                worktree.to_str().unwrap(),
+                "rev-parse",
+                "--git-common-dir",
+            ],
+        );
         let common = std::fs::canonicalize(worktree.join(common)).expect("canonical git store");
         assert_eq!(common, owner_repo.join(".git"));
     }
-    let decoy_common = git(&[
-        "-C",
-        explicit_worktree.to_str().unwrap(),
-        "rev-parse",
-        "--git-common-dir",
-    ]);
+    let decoy_common = homeboy_test_support::git::output(
+        std::path::Path::new("."),
+        &[
+            "-C",
+            explicit_worktree.to_str().unwrap(),
+            "rev-parse",
+            "--git-common-dir",
+        ],
+    );
     assert_eq!(
         std::fs::canonicalize(explicit_worktree.join(decoy_common)).expect("decoy store"),
         decoy_repo.join(".git"),
@@ -422,13 +430,21 @@ fn homeboy_execution_keeps_direct_script_and_login_shell_worktrees_on_owner_repo
         assert_eq!(output.exit_code, 0, "{form}: {}", output.stderr);
         let worktree = root.path().join(name);
         assert!(worktree.is_dir(), "{form} creates worktree");
-        assert!(git(&["-C", worktree.to_str().unwrap(), "branch", "--show-current"]) == branch);
-        let common = git(&[
-            "-C",
-            worktree.to_str().unwrap(),
-            "rev-parse",
-            "--git-common-dir",
-        ]);
+        assert!(
+            homeboy_test_support::git::output(
+                std::path::Path::new("."),
+                &["-C", worktree.to_str().unwrap(), "branch", "--show-current"]
+            ) == branch
+        );
+        let common = homeboy_test_support::git::output(
+            std::path::Path::new("."),
+            &[
+                "-C",
+                worktree.to_str().unwrap(),
+                "rev-parse",
+                "--git-common-dir",
+            ],
+        );
         assert_eq!(
             std::fs::canonicalize(worktree.join(common)).expect("configured Git store"),
             owner_repo.join(".git"),
@@ -436,13 +452,16 @@ fn homeboy_execution_keeps_direct_script_and_login_shell_worktrees_on_owner_repo
         );
     }
     assert_eq!(
-        git(&[
-            "-C",
-            decoy_repo.to_str().unwrap(),
-            "worktree",
-            "list",
-            "--porcelain"
-        ])
+        homeboy_test_support::git::output(
+            std::path::Path::new("."),
+            &[
+                "-C",
+                decoy_repo.to_str().unwrap(),
+                "worktree",
+                "list",
+                "--porcelain"
+            ]
+        )
         .lines()
         .filter(|line| line.starts_with("worktree "))
         .count(),

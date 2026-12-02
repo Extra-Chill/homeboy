@@ -866,8 +866,8 @@ pub struct CookRecoveryRequest {
     pub overrides: CookRecoveryOverrides,
     /// Correct the recipe gates before retrying a pre-provider failure.
     pub corrected_gates: Option<crate::agent_task_gate::VerifyGateOptions>,
-    /// Inputs for [`CookRecoveryStep::Publish`]. Supplying them selects
-    /// publication when no other mutating step must come first.
+    /// Publication inputs. A title alone is recorded for later publication
+    /// when recovery must first continue an ungated candidate.
     pub publish: CookPublishRequest,
 }
 
@@ -1866,47 +1866,28 @@ pub(super) fn published_feedback_pr_url(pr: &str) -> Result<&str> {
 }
 
 fn check_published_pr_open(pr: &str) -> Result<()> {
-    use homeboy_core::engine::command::{
-        wait_with_bounded_output_supervised, SupervisedCommandTermination,
-    };
-    use std::process::{Command, Stdio};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     let pr = published_feedback_pr_url(pr)?;
     let refuse = |reason: String| {
         Error::validation_invalid_argument("cook_feedback", reason, Some(pr.to_string()), None)
     };
-    let mut command = Command::new("gh");
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    let mut child = command
-        .args(["pr", "view", pr, "--json", "state"])
-        .env("GH_PROMPT_DISABLED", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| refuse(format!("Could not inspect published PR: {error}")))?;
-    let timeout = Duration::from_secs(5);
-    let result = wait_with_bounded_output_supervised(
-        &mut child,
-        16 * 1024,
-        timeout,
-        timeout,
-        || false,
-        |_, _| Ok(()),
-    )
-    .map_err(|error| refuse(format!("Could not inspect published PR: {error}")))?;
-    if result.termination != SupervisedCommandTermination::Completed {
-        return Err(refuse(
-            "Timed out inspecting the published PR; check GitHub connectivity and retry"
-                .to_string(),
-        ));
-    }
-    let output = result.output;
+    let output = homeboy_core::git::GhClient::for_url(pr)?
+        .output_noninteractive_until(
+            &["pr", "view", pr, "--json", "state"],
+            Instant::now() + Duration::from_secs(5),
+            16 * 1024,
+        )
+        .map_err(|error| {
+            if error.message.contains("deadline") {
+                refuse(
+                    "Timed out inspecting the published PR; check GitHub connectivity and retry"
+                        .into(),
+                )
+            } else {
+                refuse(format!("Could not inspect published PR: {error}"))
+            }
+        })?;
     if !output.status.success() {
         return Err(refuse(format!(
             "Could not inspect published PR: {}",
@@ -2007,8 +1988,8 @@ pub fn cook_recovery_delegation(id: &str) -> Option<CookRecoveryPlan> {
 /// explicit operator inputs that reserve a successor attempt with a changed
 /// parameter; they are refused where the step forbids a fresh provider attempt
 /// (a held claim, an artifact choice, a replacement fork). `request.publish`
-/// feeds the publication step; supplying it selects that step when the Cook's
-/// state admits it, and it never combines with the continuation inputs.
+/// feeds publication, or records a title for it before resuming an ungated
+/// candidate. It never combines with continuation overrides.
 /// Operator gates and external proof for an applied candidate are regate
 /// inputs (`request.regate_inputs`).
 ///
@@ -2415,7 +2396,7 @@ fn plan_recovery_step(
             0,
         )));
     }
-    validate_step_inputs(&mut plan, &overrides, &publish)?;
+    let continuation_title = validate_step_inputs(&mut plan, &overrides, &publish)?;
     if !overrides.is_empty() {
         validate_overrides(&plan, preflight)?;
     }
@@ -2522,6 +2503,10 @@ fn plan_recovery_step(
     let continuation =
         !overrides.is_empty() || matches!(report.step, CookRecoveryStep::Continue { .. });
     if !preflight && (continuation || report.step == CookRecoveryStep::Regate) {
+        if let Some(title) = continuation_title {
+            super::CookRecipeStore::from_current_data_root()?
+                .record_recovery_publication_title(&report.cook_id, title)?;
+        }
         if let Some(admission) = performer.admit_step(&report, &overrides)? {
             note_recovery_attempt(&report.cook_id, &report.run_id, &report.step);
             let mut report = report;
@@ -2674,17 +2659,16 @@ fn blocked_phase_failure(value: &Value) -> Option<Value> {
     }))
 }
 
-/// Publication inputs select the publish step when the decided step is a
-/// plain continuation, a regate or no step at all. Any step that must come
-/// first (a held claim, a fork, an artifact choice, a retry) refuses them, and
-/// they never combine with continuation inputs.
-fn validate_step_inputs(
+/// Publication inputs select publish, except a title supplied on its own
+/// for an ungated candidate that still needs continuation. Return that title
+/// for the recipe; its policy is only checked when the candidate publishes.
+fn validate_step_inputs<'a>(
     plan: &mut CookRecoveryPlan,
     overrides: &CookRecoveryOverrides,
-    publish: &CookPublishRequest,
-) -> Result<()> {
+    publish: &'a CookPublishRequest,
+) -> Result<Option<&'a str>> {
     if publish.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let refuse = |field: &str, message: String| {
         Err(Error::validation_invalid_argument(
@@ -2701,8 +2685,9 @@ fn validate_step_inputs(
         );
     }
     let (field, selected) = ("publish", CookRecoveryStep::Publish);
-    if agent_task_lifecycle::exact_record(&plan.run_id).is_ok_and(|record| {
-        !agent_task_lifecycle::CookRunState::of(&record)
+    let record = agent_task_lifecycle::exact_record(&plan.run_id).ok();
+    if record.as_ref().is_some_and(|record| {
+        !agent_task_lifecycle::CookRunState::of(record)
             .allows(homeboy_control_plane_contract::ControlPlaneAction::Recover)
     }) {
         return refuse(
@@ -2713,14 +2698,29 @@ fn validate_step_inputs(
             ),
         );
     }
+    if matches!(plan.step, CookRecoveryStep::Continue { .. })
+        && !publish.partial
+        && publish.evidence.is_none()
+        && publish.review_form.is_none()
+        && publish.review_overrides.is_empty()
+    {
+        if let (Some(title), Some(record)) = (publish.title.as_deref(), record.as_ref()) {
+            if record.candidate.is_some()
+                && super::cook_promotion::persisted_promotion_from_record(&plan.run_id, record)?
+                    .is_none()
+            {
+                return Ok(Some(title));
+            }
+        }
+    }
     match &plan.step {
-        step if *step == selected => Ok(()),
+        step if *step == selected => Ok(None),
         CookRecoveryStep::Continue { .. }
         | CookRecoveryStep::Regate
         | CookRecoveryStep::Blocked { .. }
         | CookRecoveryStep::None { .. } => {
             plan.step = selected;
-            Ok(())
+            Ok(None)
         }
         other => refuse(
             field,
@@ -3449,19 +3449,19 @@ mod tests {
     fn head_ahead_of_base_requires_a_strict_descendant() {
         let dir = tempfile::tempdir().expect("tempdir");
         let git = |args: &[&str]| {
-            let output = std::process::Command::new("git")
-                .args([
+            let output = homeboy_test_support::git::GitFixture::new(dir.path()).execute(
+                &[
                     "-c",
                     "user.name=t",
                     "-c",
                     "user.email=t@t",
                     "-c",
                     "commit.gpgsign=false",
-                ])
-                .args(args)
-                .current_dir(dir.path())
-                .output()
-                .expect("git");
+                ]
+                .into_iter()
+                .chain(args.iter().copied())
+                .collect::<Vec<_>>(),
+            );
             assert!(output.status.success(), "git {args:?}");
             String::from_utf8(output.stdout)
                 .expect("utf8")

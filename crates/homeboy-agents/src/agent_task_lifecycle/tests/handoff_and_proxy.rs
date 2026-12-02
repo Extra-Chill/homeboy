@@ -12,7 +12,6 @@ use crate::agent_task_scheduler::{
 };
 use homeboy_core::test_support::with_isolated_home;
 use sha2::Digest;
-use std::process::Command;
 use std::sync::Mutex;
 
 fn test_lifecycle_store() -> AgentTaskLifecycleStore {
@@ -806,11 +805,7 @@ fn retry_rebuilds_follow_up_candidate_from_durable_promotion() {
         let repo = temp.path().join("repo");
         std::fs::create_dir(&repo).expect("create repository");
         let git = |args: &[&str]| {
-            let output = Command::new("git")
-                .args(args)
-                .current_dir(&repo)
-                .output()
-                .expect("run git");
+            let output = homeboy_test_support::git::GitFixture::new(&repo).execute(args);
             assert!(
                 output.status.success(),
                 "git {} failed: {}",

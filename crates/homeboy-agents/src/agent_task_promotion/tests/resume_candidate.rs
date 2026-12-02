@@ -16,11 +16,8 @@ pub(super) fn bind_candidate(
         &mut source
     };
     let head = git_head(root, "HEAD");
-    let dirty = Command::new("git")
-        .args(["status", "--porcelain"])
-        .current_dir(root)
-        .output()
-        .unwrap();
+    let dirty =
+        homeboy_test_support::git::GitFixture::new(root).execute(&["status", "--porcelain"]);
     let base = if dirty.stdout.is_empty() {
         git_head(root, "HEAD^")
     } else {

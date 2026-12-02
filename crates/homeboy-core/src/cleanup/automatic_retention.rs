@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -153,7 +153,7 @@ impl AutomaticRetentionPass {
     /// Record the pass outcome and release the running lease.
     pub fn finish(mut self, status: &str, cursor: Option<String>) -> Result<()> {
         self.state.cursor = cursor;
-        self.state.last_finished_unix_ms = unix_ms(SystemTime::now());
+        self.state.last_finished_unix_ms = homeboy_engine_primitives::clock::now_ms();
         let state = self.state.clone();
         self.write(status, &state)
     }
@@ -223,7 +223,7 @@ pub fn begin_automatic_retention_pass(
         }
         None => ExpectedRevision::Absent,
     };
-    pass.state.last_started_unix_ms = unix_ms(now);
+    pass.state.last_started_unix_ms = homeboy_engine_primitives::clock::unix_ms(now);
     let state = pass.state.clone();
     pass.revision = write_state(&pass.store, kind, expected, STATE_RUNNING, &state)?;
     Ok(Some(pass))
@@ -378,12 +378,6 @@ fn output_base(
         cargo_targets: None,
         runtime_tmp: None,
     }
-}
-
-fn unix_ms(now: SystemTime) -> u64 {
-    now.duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
 }
 
 /// Compare-and-set the kind's record and return the written revision.

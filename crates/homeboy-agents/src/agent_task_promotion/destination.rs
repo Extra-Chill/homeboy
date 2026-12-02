@@ -1,4 +1,6 @@
 //! Per-worktree Cook authority and lossless reset admission.
+
+use homeboy_core::git::run_git_trimmed;
 use std::path::{Path, PathBuf};
 
 use homeboy_core::{Error, Result};
@@ -10,27 +12,9 @@ struct Owner {
     branch: String,
 }
 
-fn git(repo: &Path, args: &[&str]) -> Result<String> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .output()
-        .map_err(|e| Error::internal_io(e.to_string(), None))?;
-    if !output.status.success() {
-        return Err(Error::validation_invalid_argument(
-            "destination",
-            String::from_utf8_lossy(&output.stderr).trim(),
-            None,
-            None,
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
 fn marker(repo: &Path) -> Result<PathBuf> {
     Ok(
-        PathBuf::from(git(repo, &["rev-parse", "--absolute-git-dir"])?)
+        PathBuf::from(run_git_trimmed(repo, &["rev-parse", "--absolute-git-dir"])?)
             .join("homeboy-cook-owner.json"),
     )
 }
@@ -55,7 +39,7 @@ pub(crate) fn owner_mismatch(message: impl Into<String>) -> Error {
 pub(crate) fn record(repo: &Path, cook: &str) -> Result<()> {
     let owner = Owner {
         cook: cook.to_string(),
-        branch: git(repo, &["symbolic-ref", "--short", "HEAD"])?,
+        branch: run_git_trimmed(repo, &["symbolic-ref", "--short", "HEAD"])?,
     };
     let path = marker(repo)?;
     match std::fs::OpenOptions::new()
@@ -152,7 +136,7 @@ fn admit(repo: &Path, claimant: Option<&str>, succeed: bool) -> Result<()> {
     let Some(owner) = read_owner(repo)? else {
         return Ok(());
     };
-    let branch = git(repo, &["symbolic-ref", "--short", "HEAD"])?;
+    let branch = run_git_trimmed(repo, &["symbolic-ref", "--short", "HEAD"])?;
     let admitted = match claimant {
         _ if branch != owner.branch => None,
         Some(run) if acts_for(&owner.cook, run) => Some(false),
@@ -197,12 +181,12 @@ pub(crate) fn before_reset(repo: &Path, cook: &str) -> Result<()> {
 
 /// Keep a staged candidate reachable at `refs/homeboy/candidates/<cook>`.
 fn preserve_candidate(repo: &Path, cook: &str) -> Result<()> {
-    let tree = git(repo, &["write-tree"])?;
-    let head_tree = git(repo, &["rev-parse", "HEAD^{tree}"])?;
+    let tree = run_git_trimmed(repo, &["write-tree"])?;
+    let head_tree = run_git_trimmed(repo, &["rev-parse", "HEAD^{tree}"])?;
     if tree != head_tree {
         let reference = format!("refs/homeboy/candidates/{cook}");
-        git(repo, &["check-ref-format", &reference])?;
-        let head = git(repo, &["rev-parse", "HEAD"])?;
+        run_git_trimmed(repo, &["check-ref-format", &reference])?;
+        let head = run_git_trimmed(repo, &["rev-parse", "HEAD"])?;
         let recipe = crate::agent_task_service::load_recipe(cook).ok();
         // Before a publication title exists, keep the destination's own subject.
         // This ref only makes the staged tree reachable, even without a recipe.
@@ -212,11 +196,11 @@ fn preserve_candidate(repo: &Path, cook: &str) -> Result<()> {
             .filter(|title| !title.trim().is_empty())
         {
             Some(title) => title.to_owned(),
-            None => git(repo, &["log", "-1", "--format=%s", &head])?,
+            None => run_git_trimmed(repo, &["log", "-1", "--format=%s", &head])?,
         };
         homeboy_core::git::validate_publication_identity(&repo.to_string_lossy())?;
-        let commit = git(repo, &["commit-tree", &tree, "-p", &head, "-m", &title])?;
-        git(repo, &["update-ref", &reference, &commit])?;
+        let commit = run_git_trimmed(repo, &["commit-tree", &tree, "-p", &head, "-m", &title])?;
+        run_git_trimmed(repo, &["update-ref", &reference, &commit])?;
     }
     Ok(())
 }

@@ -175,15 +175,19 @@ pub(super) fn materialization_plan_controlled(
             "stage.lab.source_materialization.runner_inventory",
             || {
                 control.output(
-                    Command::new("git").args([
-                        "-C",
-                        &root.object_cache,
-                        "for-each-ref",
-                        "--sort=-committerdate",
-                        "--count=64",
-                        "--format=%(objectname)",
-                        "refs/homeboy/",
-                    ]),
+                    &mut homeboy_core::git::git_command(
+                        Path::new("."),
+                        &[
+                            "-C",
+                            &root.object_cache,
+                            "for-each-ref",
+                            "--sort=-committerdate",
+                            "--count=64",
+                            "--format=%(objectname)",
+                            "refs/homeboy/",
+                        ],
+                        &[],
+                    ),
                     "plan runner object-cache inventory",
                 )
             },
@@ -327,9 +331,9 @@ pub(super) fn materialization_commit_controlled(
             );
             control.shell(&command, "install synthetic Git baseline")?;
             synthetic.push(serde_json::json!({
-                "synthetic_commit": control.git(&source, &["rev-parse", "HEAD"])?,
-                "synthetic_ref": control.git(&source, &["symbolic-ref", "HEAD"])?,
-                "synthetic_tree": control.git(&source, &["rev-parse", "HEAD^{tree}"])?,
+                "synthetic_commit": control.read_git_evidence(&source, &["rev-parse", "HEAD"])?,
+                "synthetic_ref": control.read_git_evidence(&source, &["symbolic-ref", "HEAD"])?,
+                "synthetic_tree": control.read_git_evidence(&source, &["rev-parse", "HEAD^{tree}"])?,
             }));
         } else {
             synthetic.push(serde_json::Value::Null);
@@ -340,8 +344,8 @@ pub(super) fn materialization_commit_controlled(
                 source.join(".git"),
             )
             .materialization("rename Git metadata", &source.join(".git"), "runner")?;
-            control.git(&source, &["read-tree", "HEAD"])?;
-            let head = control.git(&source, &["rev-parse", "--verify", "HEAD"])?;
+            control.read_git_evidence(&source, &["read-tree", "HEAD"])?;
+            let head = control.read_git_evidence(&source, &["rev-parse", "--verify", "HEAD"])?;
             if !root.prepared_git && root.metadata.source_commit.as_deref() != Some(head.as_str()) {
                 return Err(io("materialization Git HEAD mismatch"));
             }
@@ -376,8 +380,8 @@ pub(super) fn materialization_commit_controlled(
                 }
             }
             if root.install_git.is_some() || root.prepared_git {
-                let expected = control.git(&source, &["rev-parse", "HEAD"])?;
-                if control.git(destination, &["rev-parse", "HEAD"])? != expected {
+                let expected = control.read_git_evidence(&source, &["rev-parse", "HEAD"])?;
+                if control.read_git_evidence(destination, &["rev-parse", "HEAD"])? != expected {
                     return Err(io("existing materialization has different Git HEAD"));
                 }
             }

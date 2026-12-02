@@ -52,8 +52,6 @@ use std::time::SystemTime;
 use homeboy_core::materialization_currency::{Currency, CurrencyEvidence};
 use serde::Serialize;
 
-use super::workspace::git_output;
-
 /// Directory names skipped by the mtime walk because they are written by
 /// something other than the build and would otherwise drag the apparent build
 /// time forward. Matched by exact name at any depth.
@@ -218,20 +216,18 @@ pub(super) fn assess_runtime_overlay_build_freshness(
 ) -> RuntimeOverlayBuildProvenance {
     // Resolve the containing git checkout. A non-git artifact dir has no source
     // provenance to compare, so freshness is unverifiable (not a failure).
-    let Ok(checkout) = git_output(artifact_dir, &["rev-parse", "--show-toplevel"]) else {
+    let Ok(checkout) =
+        homeboy_core::git::run_git_trimmed(artifact_dir, &["rev-parse", "--show-toplevel"])
+    else {
         return RuntimeOverlayBuildProvenance::unverifiable();
     };
     let checkout_path = Path::new(&checkout);
 
-    let source_sha = git_output(checkout_path, &["rev-parse", "HEAD"])
-        .ok()
-        .filter(|value| !value.is_empty());
-    let source_branch = git_output(checkout_path, &["rev-parse", "--abbrev-ref", "HEAD"])
-        .ok()
+    let source_sha = homeboy_core::git::head_sha(checkout_path).filter(|value| !value.is_empty());
+    let source_branch = homeboy_core::git::current_branch(checkout_path)
         .filter(|value| !value.is_empty() && value != "HEAD");
-    let source_dirty = git_output(checkout_path, &["status", "--porcelain=v1"])
-        .ok()
-        .map(|status| !status.trim().is_empty());
+    let source_dirty =
+        homeboy_core::git::status_porcelain(checkout_path).map(|status| !status.trim().is_empty());
 
     let newest_mtime = newest_artifact_mtime(artifact_dir);
     let Some(newest_mtime) = newest_mtime else {
@@ -254,7 +250,7 @@ pub(super) fn assess_runtime_overlay_build_freshness(
     // The most recent commit reachable from HEAD at or before the artifact's
     // build time approximates the source the dist was compiled from.
     let before_arg = format!("--before={built_at_rfc3339}");
-    let built_from_sha = git_output(
+    let built_from_sha = homeboy_core::git::run_git_trimmed(
         checkout_path,
         &["rev-list", "-1", before_arg.as_str(), "HEAD"],
     )
@@ -263,7 +259,7 @@ pub(super) fn assess_runtime_overlay_build_freshness(
 
     let commits_behind = match (built_from_sha.as_deref(), source_sha.as_deref()) {
         (Some(built), Some(head)) if built == head => Some(0),
-        (Some(built), Some(_)) => git_output(
+        (Some(built), Some(_)) => homeboy_core::git::run_git_trimmed(
             checkout_path,
             &["rev-list", "--count", &format!("{built}..HEAD")],
         )
@@ -378,7 +374,6 @@ fn newest_artifact_mtime(dir: &Path) -> Option<SystemTime> {
 mod tests {
     use std::fs;
     use std::path::Path;
-    use std::process::Command;
 
     use chrono::{Duration, Utc};
 
@@ -393,10 +388,8 @@ mod tests {
     use homeboy_core::test_support::run_git_command as git;
 
     fn git_out(path: &Path, args: &[&str]) -> String {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(path)
-            .output()
+        let output = homeboy_test_support::git::GitFixture::new(path.as_ref())
+            .try_execute(args)
             .expect("run git");
         String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
@@ -416,13 +409,16 @@ mod tests {
     fn commit_at(path: &Path, name: &str, contents: &str, iso_date: &str) {
         fs::write(path.join(name), contents).expect("write source");
         git(path, &["add", name]);
-        let output = Command::new("git")
-            .args(["commit", "-m", name])
-            .current_dir(path)
-            .env("GIT_AUTHOR_DATE", iso_date)
-            .env("GIT_COMMITTER_DATE", iso_date)
-            .output()
-            .expect("commit");
+        let output = homeboy_core::git::run_git_output_with_env(
+            path.as_ref(),
+            &["commit", "-m", name],
+            "git",
+            &[
+                ("GIT_AUTHOR_DATE".to_string(), iso_date.to_string()),
+                ("GIT_COMMITTER_DATE".to_string(), iso_date.to_string()),
+            ],
+        )
+        .expect("commit");
         assert!(
             output.status.success(),
             "git commit failed: {}",

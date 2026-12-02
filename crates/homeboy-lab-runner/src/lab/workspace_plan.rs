@@ -49,7 +49,7 @@ pub(super) fn lab_workspace_sync_mode_with_source_policy(
 ) -> Result<RunnerWorkspaceSyncMode> {
     let requested = requested_lab_workspace_sync_mode(policy, args);
     if requested == RunnerWorkspaceSyncMode::Snapshot
-        && super::super::workspace::git_output(source_path, &["rev-parse", "HEAD"]).is_ok()
+        && homeboy_core::git::run_git_trimmed(source_path, &["rev-parse", "HEAD"]).is_ok()
     {
         return Ok(RunnerWorkspaceSyncMode::SnapshotGit);
     }
@@ -84,14 +84,14 @@ pub(super) fn lab_workspace_sync_mode_with_source_policy(
 ///   fix hint.
 fn source_checkout_remote_origin_url(source_path: &Path) -> Result<String> {
     if let Ok(remote_url) =
-        super::super::workspace::git_output(source_path, &["config", "--get", "remote.origin.url"])
+        homeboy_core::git::run_git_trimmed(source_path, &["config", "--get", "remote.origin.url"])
     {
         return Ok(remote_url);
     }
 
     let path = source_path.display().to_string();
     let inside_work_tree =
-        super::super::workspace::git_output(source_path, &["rev-parse", "--is-inside-work-tree"])
+        homeboy_core::git::run_git_trimmed(source_path, &["rev-parse", "--is-inside-work-tree"])
             .map(|value| value == "true")
             .unwrap_or(false);
     if !inside_work_tree {
@@ -149,7 +149,7 @@ pub(super) fn preflight_patch_provider_git_checkout(source_path: &Path) -> Resul
     };
 
     let inside_work_tree =
-        super::super::workspace::git_output(source_path, &["rev-parse", "--is-inside-work-tree"])
+        homeboy_core::git::run_git_trimmed(source_path, &["rev-parse", "--is-inside-work-tree"])
             .map(|value| value == "true")
             .unwrap_or(false);
     if !inside_work_tree {
@@ -164,7 +164,7 @@ pub(super) fn preflight_patch_provider_git_checkout(source_path: &Path) -> Resul
     }
 
     let remote_url =
-        super::super::workspace::git_output(source_path, &["config", "--get", "remote.origin.url"])
+        homeboy_core::git::run_git_trimmed(source_path, &["config", "--get", "remote.origin.url"])
             .unwrap_or_default();
     if remote_url.trim().is_empty() {
         return Err(unsupported(
@@ -176,7 +176,7 @@ pub(super) fn preflight_patch_provider_git_checkout(source_path: &Path) -> Resul
         ));
     }
 
-    let status = super::super::workspace::git_output(source_path, &["status", "--porcelain=v1"])
+    let status = homeboy_core::git::run_git_trimmed(source_path, &["status", "--porcelain=v1"])
         .unwrap_or_default();
     if !status.trim().is_empty() {
         return Err(unsupported(

@@ -58,12 +58,7 @@ fn candidate_options(
         .as_ref()
         .or(options.source_worktree_path.as_ref())
         .unwrap();
-    if !Command::new("git")
-        .args(["rev-parse", "--verify", "HEAD"])
-        .current_dir(path)
-        .output()
-        .is_ok_and(|output| output.status.success())
-    {
+    if homeboy_core::git::head_sha(path).is_none() {
         std::fs::create_dir_all(path).unwrap();
         git(path, &["init", "-b", "main"]);
         git(path, &["config", "user.email", "fixture@example.test"]);
@@ -95,11 +90,7 @@ fn candidate_options(
     }
     git(path, &["add", "-A"]);
     let tree = git_head(path, "HEAD^{tree}");
-    let staged = Command::new("git")
-        .args(["write-tree"])
-        .current_dir(path)
-        .output()
-        .unwrap();
+    let staged = homeboy_test_support::git::GitFixture::new(path).execute(&["write-tree"]);
     let staged = String::from_utf8(staged.stdout).unwrap().trim().to_string();
     if tree != staged {
         git(path, &["commit", "-m", "fixture candidate"]);

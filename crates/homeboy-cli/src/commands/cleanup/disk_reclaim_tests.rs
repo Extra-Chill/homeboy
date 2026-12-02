@@ -2,7 +2,7 @@
 //! scratch discovered from disk, not only what the registry recorded (#19627).
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+
 use std::time::{Duration, SystemTime};
 
 use homeboy::core::test_support::{with_isolated_home, write_component_registration};
@@ -11,26 +11,12 @@ use serde_json::Value;
 use super::*;
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let output = Command::new("git")
-        .args([
-            "-c",
-            "user.name=Homeboy Test",
-            "-c",
-            "user.email=homeboy@example.test",
-            "-c",
-            "commit.gpgsign=false",
-        ])
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .expect("run git");
-    assert!(
-        output.status.success(),
-        "git {args:?} in {}: {}",
-        dir.display(),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout).to_string()
+    homeboy_test_support::git::GitFixture::with_identity(
+        dir,
+        "Homeboy Test",
+        "homeboy@example.test",
+    )
+    .output(args)
 }
 
 /// Age the files that record a worktree's `HEAD` movement, so the idle floor

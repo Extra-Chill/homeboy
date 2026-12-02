@@ -59,8 +59,9 @@ A component needs:
 - `tests/` directory with PHPUnit test files (default discovery:
   `*Test.php` suffix, recursive). A `test-*.php` file counts as a PHPUnit
   test only when the component declares a PHPUnit config or suite
-  (`phpunit.xml`, `phpunit.xml.dist`, `wp_codebox_phpunit_config`, or
-  `wp_codebox_phpunit_suites`), as in the classic plugin layout. Without one,
+  (`phpunit.xml`, `phpunit.xml.dist`, `phpunit.<N>.xml[.dist]`,
+  `wp_codebox_phpunit_config`, or `wp_codebox_phpunit_suites`), as in the
+  classic plugin layout. Without one,
   `test-*.php` is treated as a plain script, and a component with no other
   tests takes the `phpunit_no_tests` policy without starting WP Codebox.
   The test inventory applies the same rule, so an undeclared `test-*.php`
@@ -71,9 +72,14 @@ A component needs:
 - Plugin header (`Plugin Name:`) or theme `style.css` with `Theme Name:` —
   the runner detects which is which and loads accordingly.
 
-A component **must not** carry its own `tests/bootstrap.php` or
-`phpunit.xml` — the extension owns bootstrap. Local PHPUnit configs are
-rejected with a clear error.
+Explicit PHPUnit config and suite settings take precedence over discovery.
+The adapter looks for `phpunit.xml` and then `phpunit.xml.dist`. If neither
+exists, it selects the highest `phpunit.<N>.xml` or `phpunit.<N>.xml.dist`
+whose major is no newer than the available PHPUnit major. A config with a
+bootstrap resolves `auto` to project bootstrap. Project mode uses the
+component's Composer autoloader when it vendors PHPUnit; otherwise it keeps
+the extension's PHPUnit 9.6 harness, as does managed mode. The PHPUnit profile
+records the selected config, source, and major.
 
 ## Real-WordPress host smokes
 

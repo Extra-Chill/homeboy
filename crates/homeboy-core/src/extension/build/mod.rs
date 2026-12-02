@@ -1089,9 +1089,9 @@ mod tests {
     fn component_build_refuses_before_scripts_when_adaptive_reserve_is_unmet() {
         homeboy_core::test_support::with_isolated_home(|_| {
             let root = tempfile::tempdir().expect("component root");
-            let initialized = std::process::Command::new("git")
-                .args(["init", "--quiet", root.path().to_str().expect("utf8 root")])
-                .status()
+            let initialized = homeboy_test_support::git::GitFixture::new(std::path::Path::new("."))
+                .try_execute(&["init", "--quiet", root.path().to_str().expect("utf8 root")])
+                .map(|output| output.status)
                 .expect("start git");
             assert!(initialized.success(), "initialize component repository");
             homeboy_core::defaults::save_config(&homeboy_core::defaults::HomeboyConfig {

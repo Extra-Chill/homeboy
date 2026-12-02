@@ -44,9 +44,8 @@ use super::types::{
     RunnerWorkspaceUpdateOptions, RunnerWorkspaceUpdateOutput,
 };
 use super::util::{
-    deterministic_remote_path, git_output, hex_prefix, parent_remote_path,
-    run_shell_command_before, sanitize_path_segment, ssh_args, ssh_client_for_runner,
-    validate_absolute_path,
+    deterministic_remote_path, hex_prefix, parent_remote_path, run_shell_command_before,
+    sanitize_path_segment, ssh_args, ssh_client_for_runner, validate_absolute_path,
 };
 use homeboy_core::server::{
     execute_local_command_in_dir_with_timeout, is_transient_ssh_error, CommandOutput,
@@ -485,15 +484,16 @@ pub(crate) fn save_prepared_source_cache(
         });
     };
     let local_path = canonical_workspace_path(local_path)?;
-    let commit = git_output(&local_path, &["rev-parse", "HEAD"])?;
+    let commit = homeboy_core::git::run_git_trimmed(&local_path, &["rev-parse", "HEAD"])?;
     // Read the repository identity from Git config rather than accept it as a
     // parameter: every worktree of the same repository shares this config, so
     // the cache the hydrating child saves under is the same cache a sibling
     // worktree at the same commit looks up (#14684).
-    let Some(remote_url) = git_output(&local_path, &["config", "--get", "remote.origin.url"])
-        .ok()
-        .filter(|url| !url.trim().is_empty())
-    else {
+    let Some(remote_url) = homeboy_core::git::output_allow_empty(
+        &local_path,
+        &["config", "--get", "remote.origin.url"],
+    )
+    .filter(|url| !url.trim().is_empty()) else {
         // Snapshot materialization also supports local repositories with no
         // remote. They have no canonical repository key for this optional
         // cross-worktree cache; hydrated job execution must still proceed.
@@ -4473,16 +4473,15 @@ mod ownership_tests {
 }
 
 fn local_git_state(local_path: &Path) -> LocalGitState {
-    let commit = git_output(local_path, &["rev-parse", "HEAD"]).ok();
-    let ref_name = git_output(local_path, &["rev-parse", "--abbrev-ref", "HEAD"])
-        .ok()
-        .filter(|value| value != "HEAD");
-    let dirty = git_output(local_path, &["status", "--porcelain=v1"])
-        .ok()
-        .map(|status| !status.trim().is_empty());
-    let remote_url = git_output(local_path, &["config", "--get", "remote.origin.url"])
-        .ok()
-        .filter(|value| !value.trim().is_empty());
+    let commit = homeboy_core::git::head_sha(local_path);
+    let ref_name = homeboy_core::git::current_branch(local_path).filter(|value| value != "HEAD");
+    let dirty =
+        homeboy_core::git::status_porcelain(local_path).map(|status| !status.trim().is_empty());
+    let remote_url = homeboy_core::git::output_allow_empty(
+        local_path,
+        &["config", "--get", "remote.origin.url"],
+    )
+    .filter(|value| !value.trim().is_empty());
 
     LocalGitState {
         commit,

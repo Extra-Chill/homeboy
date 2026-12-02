@@ -2,7 +2,6 @@ use homeboy_engine_primitives::content_hash;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use homeboy_core::engine::run_dir::RunDir;
 use homeboy_core::error::{Error, ErrorCode, Result};
@@ -429,20 +428,19 @@ fn trace_overlay_dirty_files(
     touched_files: &[String],
     context_path: &str,
 ) -> Result<String> {
-    let mut command = Command::new("git");
-    command
-        .args(["status", "--porcelain=v1", "--"])
-        .args(touched_files)
-        .current_dir(component_path);
-    let output = command.output().map_err(|e| {
-        Error::internal_io(
-            format!(
-                "Failed to check trace overlay target status for {}: {}",
-                context_path, e
-            ),
-            Some("trace.overlay.status".to_string()),
-        )
-    })?;
+    let mut args = vec!["status", "--porcelain=v1", "--"];
+    args.extend(touched_files.iter().map(String::as_str));
+    let output =
+        crate::git::run_git_output(component_path, &args, "inspect trace overlay target status")
+            .map_err(|e| {
+                Error::internal_io(
+                    format!(
+                        "Failed to check trace overlay target status for {}: {}",
+                        context_path, e
+                    ),
+                    Some("trace.overlay.status".to_string()),
+                )
+            })?;
     if !output.status.success() {
         return Err(Error::validation_invalid_argument(
             "--overlay",

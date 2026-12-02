@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use homeboy_core::engine::run_dir::RunDir;
 use homeboy_core::error::{Error, Result};
@@ -193,21 +192,25 @@ pub(super) fn overlay_touched_files(
     component_path: &Path,
     patch_path: &Path,
 ) -> Result<Vec<String>> {
-    let output = Command::new("git")
-        .args(["apply", "--numstat"])
-        .arg(patch_path)
-        .current_dir(component_path)
-        .output()
-        .map_err(|e| {
-            Error::internal_io(
-                format!(
-                    "Failed to inspect trace overlay {}: {}",
-                    patch_path.display(),
-                    e
-                ),
-                Some("trace.overlay.inspect".to_string()),
-            )
-        })?;
+    let output = crate::git::run_git_output(
+        component_path.as_ref(),
+        &["apply", "--numstat"]
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .chain([patch_path].into_iter().map(std::ffi::OsString::from))
+            .collect::<Vec<_>>(),
+        "git",
+    )
+    .map_err(|e| {
+        Error::internal_io(
+            format!(
+                "Failed to inspect trace overlay {}: {}",
+                patch_path.display(),
+                e
+            ),
+            Some("trace.overlay.inspect".to_string()),
+        )
+    })?;
     if !output.status.success() {
         return Err(Error::validation_invalid_argument(
             "--overlay",
@@ -232,21 +235,20 @@ fn ensure_overlay_targets_clean(
     if touched_files.is_empty() {
         return Ok(());
     }
-    let mut command = Command::new("git");
-    command
-        .args(["status", "--porcelain=v1", "--"])
-        .args(touched_files)
-        .current_dir(component_path);
-    let output = command.output().map_err(|e| {
-        Error::internal_io(
-            format!(
-                "Failed to check trace overlay targets for {}: {}",
-                patch_path.display(),
-                e
-            ),
-            Some("trace.overlay.status".to_string()),
-        )
-    })?;
+    let mut args = vec!["status", "--porcelain=v1", "--"];
+    args.extend(touched_files.iter().map(String::as_str));
+    let output =
+        crate::git::run_git_output(component_path, &args, "inspect trace overlay target status")
+            .map_err(|e| {
+                Error::internal_io(
+                    format!(
+                        "Failed to check trace overlay targets for {}: {}",
+                        patch_path.display(),
+                        e
+                    ),
+                    Some("trace.overlay.status".to_string()),
+                )
+            })?;
     if !output.status.success() {
         return Err(Error::validation_invalid_argument(
             "--overlay",
@@ -274,16 +276,13 @@ fn ensure_overlay_targets_clean(
 }
 
 fn run_git_apply(component_path: &Path, patch_path: &Path, reverse: bool) -> Result<()> {
-    let mut command = Command::new("git");
-    command.arg("apply");
+    let mut args = vec![std::ffi::OsStr::new("apply")];
     if reverse {
-        command.arg("--reverse");
+        args.push(std::ffi::OsStr::new("--reverse"));
     }
-    let output = command
-        .arg(patch_path)
-        .current_dir(component_path)
-        .output()
-        .map_err(|e| {
+    args.push(patch_path.as_os_str());
+    let output =
+        crate::git::run_git_output(component_path, &args, "apply trace overlay").map_err(|e| {
             Error::internal_io(
                 format!(
                     "Failed to apply trace overlay {}: {}",

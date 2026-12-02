@@ -344,7 +344,6 @@ fn generic_snapshot_hash(identity: &str) -> String {
 mod tests {
     use super::*;
     use std::io::Write;
-    use std::process::Command;
 
     #[test]
     fn git_exclude_pathspecs_match_root_files_and_directory_trees() {
@@ -635,11 +634,8 @@ mod tests {
     }
 
     fn git_test_command(path: &Path, args: &[&str]) {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(path)
-            .stdin(std::process::Stdio::null())
-            .output()
+        let output = homeboy_test_support::git::GitFixture::new(path.as_ref())
+            .try_execute(args)
             .expect("runs git fixture command");
 
         if !output.status.success() {

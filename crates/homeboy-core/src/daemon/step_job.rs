@@ -711,8 +711,12 @@ pub fn recorded_step_log_path(job_id: &str) -> Option<PathBuf> {
 
 /// The cause a step's child reported in its log, if it failed with one.
 pub fn recorded_step_failure_cause(job_id: &str) -> Option<String> {
-    let log = std::fs::read_to_string(step_job_dir(job_id).ok()?.join(STEP_LOG_FILE)).ok()?;
-    child_failure_cause(&log)
+    step_failure_cause_from_log(&recorded_step_log_path(job_id)?)
+}
+
+/// Read the cause from the log named by a terminal delivery.
+pub fn step_failure_cause_from_log(path: &Path) -> Option<String> {
+    child_failure_cause(&std::fs::read_to_string(path).ok()?)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1221,8 +1225,7 @@ fn finish(job_id: &str, checkpoint: StepJobCheckpoint) -> Result<Value> {
         Some(code) => {
             let cause = step_job_dir(job_id)
                 .ok()
-                .and_then(|dir| std::fs::read_to_string(dir.join(STEP_LOG_FILE)).ok())
-                .and_then(|log| child_failure_cause(&log));
+                .and_then(|dir| step_failure_cause_from_log(&dir.join(STEP_LOG_FILE)));
             let mut error = Error::internal_unexpected(match &cause {
                 Some(cause) => format!("step child exited with status {code}: {cause}"),
                 None => format!("step child exited with status {code}"),

@@ -1425,11 +1425,9 @@ fn release_asset_name_matches(asset_name: &str, artifact_name: &str) -> bool {
 }
 
 fn github_auth_token(github: &GitHubRepo, github_config: &GithubConfig) -> Option<String> {
-    let gh_command = gh_auth_token_command(github, github_config);
-    let mut command = std::process::Command::new("gh");
-    command.args(&gh_command.args);
-    apply_command_env(&mut command, &gh_command.env);
-    let output = command.output().ok()?;
+    let output = super::GhClient::for_repo_with_config(github, github_config)
+        .output(&["auth", "token", "--hostname", &github.host])
+        .ok()?;
 
     if !output.status.success() {
         return None;
@@ -1443,6 +1441,7 @@ fn github_auth_token(github: &GitHubRepo, github_config: &GithubConfig) -> Optio
     }
 }
 
+#[cfg(test)]
 struct GitHubCommand {
     args: Vec<String>,
     env: Vec<(String, String)>,
@@ -1460,6 +1459,7 @@ struct CurlReleaseAssetApiCommand {
     env: Vec<(String, String)>,
 }
 
+#[cfg(test)]
 fn gh_auth_token_command(github: &GitHubRepo, github_config: &GithubConfig) -> GitHubCommand {
     GitHubCommand {
         args: vec![
@@ -1713,10 +1713,9 @@ mod tests {
     fn remote_detection_enriches_a_live_portable_checkout() {
         let repo = tempfile::tempdir().expect("repo directory");
         let git = |args: &[&str]| {
-            let status = std::process::Command::new("git")
-                .args(args)
-                .current_dir(repo.path())
-                .status()
+            let status = homeboy_test_support::git::GitFixture::new(repo.path())
+                .try_execute(args)
+                .map(|output| output.status)
                 .expect("run git");
             assert!(status.success(), "git {args:?} failed");
         };

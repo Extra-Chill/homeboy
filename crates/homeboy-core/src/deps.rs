@@ -3184,10 +3184,9 @@ esac
             let child = root.path().join("child");
             std::fs::create_dir_all(child.join("deps")).unwrap();
             std::fs::create_dir_all(root.path().join("deps")).unwrap();
-            assert!(std::process::Command::new("git")
-                .args(["init", "--quiet"])
-                .current_dir(root.path())
-                .status()
+            assert!(homeboy_test_support::git::GitFixture::new(root.path())
+                .try_execute(&["init", "--quiet"])
+                .map(|output| output.status)
                 .unwrap()
                 .success());
             std::fs::write(root.path().join("workspace.lock"), "").unwrap();

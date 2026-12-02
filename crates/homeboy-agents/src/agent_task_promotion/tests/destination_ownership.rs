@@ -48,12 +48,8 @@ fn cook_recovery_two_cooks_refuses_foreign_destination_and_preserves_staged_tree
         std::fs::write(a.join("file"), "unpublished candidate\n").unwrap();
         git(&a, &["add", "file"]);
         let tree = String::from_utf8(
-            Command::new("git")
-                .arg("-C")
-                .arg(&a)
-                .arg("write-tree")
-                .output()
-                .unwrap()
+            homeboy_test_support::git::GitFixture::new(&a)
+                .execute(&["write-tree"])
                 .stdout,
         )
         .unwrap()
@@ -64,12 +60,8 @@ fn cook_recovery_two_cooks_refuses_foreign_destination_and_preserves_staged_tree
         assert!(error.message.contains("destination belongs to Cook cook-a"));
         assert!(destination::check_run(&a, Some("cook-b")).is_err());
         let staged = String::from_utf8(
-            Command::new("git")
-                .arg("-C")
-                .arg(&a)
-                .arg("write-tree")
-                .output()
-                .unwrap()
+            homeboy_test_support::git::GitFixture::new(&a)
+                .execute(&["write-tree"])
                 .stdout,
         )
         .unwrap()
@@ -170,12 +162,8 @@ fn destination_passes_to_retries_and_to_successors_of_a_terminal_cook() {
             std::fs::write(repo.join("file"), "cook-a candidate\n").unwrap();
             git(&repo, &["add", "file"]);
             let staged_tree = || {
-                let output = Command::new("git")
-                    .arg("-C")
-                    .arg(&repo)
-                    .arg("write-tree")
-                    .output()
-                    .unwrap();
+                let output =
+                    homeboy_test_support::git::GitFixture::new(&repo).execute(&["write-tree"]);
                 assert!(output.status.success());
                 String::from_utf8(output.stdout).unwrap().trim().to_string()
             };
@@ -188,12 +176,12 @@ fn destination_passes_to_retries_and_to_successors_of_a_terminal_cook() {
             );
             assert_eq!(git_head(&repo, "HEAD"), head);
             assert_eq!(staged_tree(), tree);
-            let subject = Command::new("git")
-                .arg("-C")
-                .arg(&repo)
-                .args(["log", "-1", "--format=%s", "refs/homeboy/candidates/cook-a"])
-                .output()
-                .unwrap();
+            let subject = homeboy_test_support::git::GitFixture::new(&repo).execute(&[
+                "log",
+                "-1",
+                "--format=%s",
+                "refs/homeboy/candidates/cook-a",
+            ]);
             assert!(subject.status.success());
             assert_eq!(
                 String::from_utf8(subject.stdout).unwrap().trim(),

@@ -267,9 +267,8 @@ impl DaemonTrustRecovery {
 }
 
 fn recover_daemon_platform_trust() -> DaemonTrustRecovery {
-    let launcher_verifies = std::process::Command::new("gh")
-        .args(["api", "rate_limit", "--silent"])
-        .output()
+    let launcher_verifies = homeboy_core::git::GhClient::for_default_host()
+        .output(&["api", "rate_limit", "--silent"])
         .map(|output| {
             output.status.success() || !String::from_utf8_lossy(&output.stderr).contains("x509")
         })
