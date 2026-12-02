@@ -662,12 +662,37 @@ homeboy_wordpress_full_suite_phpunit_root() {
     printf '%s\n' "$resolved_root"
 }
 
+# Whether the component declares a PHPUnit config or suite: a component
+# phpunit.xml(.dist), wp_codebox_phpunit_config, or wp_codebox_phpunit_suites.
+# Only a declared config can opt `test-*.php` files into PHPUnit (the classic
+# WordPress plugin layout); without one, `test-*.php` is just a script name
+# (for example a plain-PHP test harness) and only `*Test.php` signals PHPUnit,
+# matching the managed-bootstrap default suite the WP Codebox adapter
+# synthesizes (<directory suffix="Test.php">tests</directory>).
+homeboy_wordpress_declares_phpunit_config() {
+    local candidate
+    local settings_json="${HOMEBOY_SETTINGS_JSON:-}"
+    [ -n "$settings_json" ] || settings_json="{}"
+
+    for candidate in phpunit.xml phpunit.xml.dist; do
+        [ -f "${PLUGIN_PATH}/${candidate}" ] && return 0
+    done
+    printf '%s' "$settings_json" | jq -e '
+        ((.wp_codebox_phpunit_config // "") | type == "string" and length > 0)
+        or ((.wp_codebox_phpunit_suites // []) | type == "array" and length > 0)
+    ' >/dev/null 2>&1
+}
+
 homeboy_wordpress_has_phpunit_tests() {
     local test_root="$1"
     local test_file
+    local name_filter=(-name '*Test.php')
 
     [ -d "$test_root" ] || return 1
-    if ! test_file="$(find "$test_root" -type f \( -name '*Test.php' -o -name 'test-*.php' \) -print -quit)"; then
+    if homeboy_wordpress_declares_phpunit_config; then
+        name_filter+=(-o -name 'test-*.php')
+    fi
+    if ! test_file="$(find "$test_root" -type f \( "${name_filter[@]}" \) -print -quit)"; then
         return 2
     fi
     [ -n "$test_file" ]
@@ -1197,10 +1222,16 @@ if [ -z "$TARGET_FILE" ] && [ "${HOMEBOY_TEST_SCOPE_KIND:-}" = "exclusive_env" ]
     fi
 fi
 
+# `test-*.php` is a PHPUnit file only when a declared PHPUnit config opts it in;
+# see homeboy_wordpress_declares_phpunit_config.
 homeboy_wordpress_is_phpunit_test_file() {
     case "$(basename "$1")" in
-        *Test.php|test-*.php)
+        *Test.php)
             return 0
+            ;;
+        test-*.php)
+            homeboy_wordpress_declares_phpunit_config
+            return $?
             ;;
         *)
             return 1
@@ -1648,17 +1679,13 @@ if [ -n "$TARGET_FILE" ]; then
         if [ -z "$configured_phpunit_root" ] || [ "$configured_phpunit_rel" = "$configured_phpunit_target" ]; then
             configured_phpunit_rel="$target_rel"
         fi
-        case "$target_base" in
-            *Test.php|test-*.php)
-                WORDPRESS_RUNTIME_RUNNER="$(homeboy_wordpress_runtime_runner)" || exit $?
-                HOMEBOY_WORDPRESS_PHPUNIT_TEST_FILE="$configured_phpunit_rel" exec bash "$WORDPRESS_RUNTIME_RUNNER" "${PASSTHROUGH_ARGS[@]}"
-                ;;
-            *)
-                echo "ERROR: cannot classify requested WordPress test file under configured PHPUnit test root: ${target_rel}" >&2
-                echo "  PHPUnit files must match *Test.php or test-*.php." >&2
-                exit 2
-                ;;
-        esac
+        if homeboy_wordpress_is_phpunit_test_file "$target_rel"; then
+            WORDPRESS_RUNTIME_RUNNER="$(homeboy_wordpress_runtime_runner)" || exit $?
+            HOMEBOY_WORDPRESS_PHPUNIT_TEST_FILE="$configured_phpunit_rel" exec bash "$WORDPRESS_RUNTIME_RUNNER" "${PASSTHROUGH_ARGS[@]}"
+        fi
+        echo "ERROR: cannot classify requested WordPress test file under configured PHPUnit test root: ${target_rel}" >&2
+        echo "  PHPUnit files must match *Test.php, or test-*.php when a PHPUnit config or suite declares them." >&2
+        exit 2
     fi
 
     case "$target_rel" in
@@ -1678,14 +1705,14 @@ if [ -n "$TARGET_FILE" ]; then
                         HOMEBOY_WORDPRESS_HOST_SMOKE_FILE="$target_rel" exec bash "$SMOKE_RUNNER" "${PASSTHROUGH_ARGS[@]}"
                     fi
                     ;;
-                *Test.php|test-*.php)
-                    WORDPRESS_RUNTIME_RUNNER="$(homeboy_wordpress_runtime_runner)" || exit $?
-                    HOMEBOY_WORDPRESS_PHPUNIT_TEST_FILE="$target_rel" exec bash "$WORDPRESS_RUNTIME_RUNNER" "${PASSTHROUGH_ARGS[@]}"
-                    ;;
                 *)
+                    if homeboy_wordpress_is_phpunit_test_file "$target_rel"; then
+                        WORDPRESS_RUNTIME_RUNNER="$(homeboy_wordpress_runtime_runner)" || exit $?
+                        HOMEBOY_WORDPRESS_PHPUNIT_TEST_FILE="$target_rel" exec bash "$WORDPRESS_RUNTIME_RUNNER" "${PASSTHROUGH_ARGS[@]}"
+                    fi
                     echo "ERROR: cannot classify requested WordPress test file: ${target_rel}" >&2
                     echo "  Standalone smoke files must match tests/**/*-smoke.php." >&2
-                    echo "  PHPUnit files must match tests/**/*Test.php or tests/**/test-*.php." >&2
+                    echo "  PHPUnit files must match tests/**/*Test.php, or tests/**/test-*.php when a PHPUnit config or suite declares them." >&2
                     exit 2
                     ;;
             esac

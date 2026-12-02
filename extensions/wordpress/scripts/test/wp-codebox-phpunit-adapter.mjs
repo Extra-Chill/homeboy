@@ -877,7 +877,8 @@ function phpunitChangedTestFiles() {
   const scoped = process.env.HOMEBOY_WORDPRESS_PHPUNIT_CHANGED_TEST_FILES;
   const raw = scoped === undefined || scoped === '' ? process.env.HOMEBOY_CHANGED_TEST_FILES || '' : scoped;
   const entries = raw.split('\n').map((entry) => entry.trim()).filter(Boolean);
-  const selected = entries.filter((entry) => /(?:Test\.php|\/test-[^/]*\.php)$/.test(`/${entry}`));
+  const phpunitFile = declaresPhpunitConfig() ? /(?:Test\.php|\/test-[^/]*\.php)$/ : /Test\.php$/;
+  const selected = entries.filter((entry) => phpunitFile.test(`/${entry}`));
   if (scoped !== undefined && scoped !== '') {
     const rejected = entries.filter((entry) => !selected.includes(entry));
     if (rejected.length > 0) {
@@ -885,6 +886,19 @@ function phpunitChangedTestFiles() {
     }
   }
   return [...new Set(selected)];
+}
+// Mirrors the router's homeboy_wordpress_declares_phpunit_config: only a
+// declared PHPUnit config or suite opts `test-*.php` files into PHPUnit.
+// Without one, `test-*.php` is a plain script name and only `*Test.php` counts,
+// matching the synthesized managed-bootstrap default suite.
+function declaresPhpunitConfig() {
+  if (['phpunit.xml', 'phpunit.xml.dist'].some((candidate) => {
+    try { return statSync(path.join(componentPath, candidate)).isFile(); } catch { return false; }
+  })) {
+    return true;
+  }
+  return (typeof settings.wp_codebox_phpunit_config === 'string' && settings.wp_codebox_phpunit_config !== '')
+    || (Array.isArray(settings.wp_codebox_phpunit_suites) && settings.wp_codebox_phpunit_suites.length > 0);
 }
 function canonicalMounts(value) {
   return Array.isArray(value) ? value : [];

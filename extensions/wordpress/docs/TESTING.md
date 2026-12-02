@@ -57,7 +57,12 @@ command result without Homeboy depending on product-specific behavior.
 A component needs:
 
 - `tests/` directory with PHPUnit test files (default discovery:
-  `*Test.php` suffix or `test-*` prefix, recursive).
+  `*Test.php` suffix, recursive). A `test-*.php` file counts as a PHPUnit
+  test only when the component declares a PHPUnit config or suite
+  (`phpunit.xml`, `phpunit.xml.dist`, `wp_codebox_phpunit_config`, or
+  `wp_codebox_phpunit_suites`), as in the classic plugin layout. Without one,
+  `test-*.php` is treated as a plain script, and a component with no other
+  tests takes the `phpunit_no_tests` policy without starting WP Codebox.
 - Plugin header (`Plugin Name:`) or theme `style.css` with `Theme Name:` —
   the runner detects which is which and loads accordingly.
 
