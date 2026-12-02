@@ -581,6 +581,93 @@ fn cook_readers_keep_the_substantive_candidate_after_a_no_change_retry() {
 }
 
 #[test]
+fn review_measures_the_published_immutable_candidate_without_a_patch() {
+    with_temp_home(|| {
+        let repo = tempfile::tempdir().unwrap();
+        let path = repo.path();
+        let git = |args: &[&str]| {
+            let output = homeboy_core::git::run_git_output(path, args, "review test").unwrap();
+            assert!(output.status.success(), "{args:?}: {:?}", output.stderr);
+            output.stdout
+        };
+        let sha = |rev| {
+            String::from_utf8(git(&["rev-parse", rev]))
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "fixture@example.test"]);
+        git(&["config", "user.name", "Fixture"]);
+        git(&["commit", "--allow-empty", "-qm", "base"]);
+        let base = sha("HEAD");
+        std::fs::write(path.join("a.txt"), "a\n").unwrap();
+        std::fs::write(path.join("b.txt"), "b\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "candidate"]);
+        let head = sha("HEAD");
+        let candidate =
+            json!({"base_sha": base, "candidate_sha": head, "tree_sha": sha("HEAD^{tree}")});
+        let bytes = git(&["diff", &base, &head]).len();
+        std::fs::write(path.join("a.txt"), "unrelated local edit\n").unwrap();
+
+        let run_id = "run-review-immutable";
+        agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).unwrap();
+        let mut promotion = json!({
+            "status": "verification_pending",
+            "candidate": candidate,
+            "target": {"worktree": "fixture@target", "path": path},
+            "provenance": {"post_apply": true, "candidate": {"kind": "git"}}
+        });
+        agent_task_lifecycle::record_promotion(run_id, promotion.clone()).unwrap();
+        promotion["status"] = json!("applied");
+        promotion["provenance"]
+            .as_object_mut()
+            .unwrap()
+            .remove("post_apply");
+        agent_task_lifecycle::record_promotion(run_id, promotion).unwrap();
+        agent_task_lifecycle::record_cook_finalization_in_store(
+            &test_lifecycle_store(),
+            run_id,
+            json!({"status": "review_ready", "pr_url": "https://example.test/pull/7"}),
+        )
+        .unwrap();
+
+        // Model a run persisted before the checkpoint projection was fixed.
+        agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
+            record.metadata["cook_delivery"]["delivery"]["candidate"]["target_applied"] =
+                json!(false);
+        })
+        .unwrap();
+        let review = || {
+            review::review(ReviewArgs {
+                run_id: run_id.to_string(),
+                full: false,
+                to_worktree: None,
+                provider_argv: Vec::new(),
+            })
+            .unwrap()
+            .0
+        };
+        let value = review();
+        assert_eq!(value["canonical_candidate"]["state"], "finalized");
+        assert_eq!(value["candidate_diff"]["candidate_sha"], head);
+        assert_eq!(value["candidate_diff"]["changed_files"], 2);
+        assert_eq!(value["candidate_diff"]["diff_bytes"], bytes);
+        let human = crate::commands::agent_task_summary::render_agent_task_summary(
+            crate::commands::agent_task_summary::AgentTaskSummaryKind::Review,
+            &value,
+        )
+        .unwrap();
+        assert!(human.contains("Changed files: 2"), "{human}");
+        assert!(human.contains(&format!("Diff bytes: {bytes}")), "{human}");
+        assert!(human.contains("Target application: applied"), "{human}");
+        drop(repo);
+        assert!(review()["candidate_diff"]["diff_bytes"].is_null());
+    });
+}
+
+#[test]
 fn review_json_returns_the_complete_persisted_review_form() {
     with_temp_home(|| {
         let run_id = "run-review-complete-form";

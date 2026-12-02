@@ -1565,7 +1565,8 @@ pub(crate) fn project_runner_evidence_refs(
             if !evidence.uri.starts_with("file://") {
                 continue;
             }
-            let reference_digest = content_hash::sha256_hex(evidence.uri.as_bytes());
+            let reference_digest =
+                crate::agent_task_service::runner_evidence_digest(&evidence.kind, &evidence.uri);
             let encoded_task_id =
                 homeboy_core::execution_contract::encode_uri_component(&outcome.task_id);
             evidence.uri = format!(
@@ -1586,15 +1587,18 @@ pub(crate) fn project_runner_evidence_refs(
             .as_object_mut()
             .expect("runner evidence projection is an object");
         for (reference_digest, kind) in projected {
+            let mut projection = projections
+                .remove(&reference_digest)
+                .filter(Value::is_object)
+                .unwrap_or_else(|| json!({}));
+            projection["kind"] = json!(kind);
+            projection["source_runner_id"] = json!(runner_id);
+            projection["source_runner_job_id"] = json!(runner_job_id);
+            projection["retention"] = json!("controller_aggregate");
+            projection["redaction"] = json!("producer_redacted");
             projections.insert(
                 reference_digest,
-                json!({
-                    "kind": kind,
-                    "source_runner_id": runner_id,
-                    "source_runner_job_id": runner_job_id,
-                    "retention": "controller_aggregate",
-                    "redaction": "producer_redacted",
-                }),
+                homeboy_core::redaction::redact_json(&projection),
             );
         }
     }

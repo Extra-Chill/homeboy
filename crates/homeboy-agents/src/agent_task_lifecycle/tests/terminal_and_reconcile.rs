@@ -2113,6 +2113,12 @@ fn terminal_transport_recovery_replaces_lossy_aggregate_from_persisted_authorita
         authoritative.outcomes[0].evidence_refs =
             serde_json::from_value(compact["tasks"][0]["evidence_refs"].clone())
                 .expect("authoritative evidence refs");
+        for reference in &authoritative.outcomes[0].evidence_refs.clone() {
+            let digest =
+                crate::agent_task_service::runner_evidence_digest(&reference.kind, &reference.uri);
+            authoritative.outcomes[0].metadata["runner_evidence_projection"][digest] =
+                json!({"content": {"fixture": reference.kind}});
+        }
         let mut snapshot = terminal_child_snapshot(&succeeded_aggregate(&test_plan()));
         snapshot.events[0].kind = JobEventKind::Result;
         snapshot.events[0].data = Some(json!({
@@ -2141,19 +2147,28 @@ fn terminal_transport_recovery_replaces_lossy_aggregate_from_persisted_authorita
 
         let aggregate = store::read_aggregate(run_id).expect("recovered aggregate persisted");
         assert_eq!(aggregate.outcomes.len(), 1);
+        let review =
+            crate::orchestration::review_from_current_environment(run_id, &Default::default())
+                .expect("review imported runner evidence");
+        let mut uris = std::collections::HashSet::new();
         for evidence in &aggregate.outcomes[0].evidence_refs {
-            assert!(
-                !evidence.uri.starts_with("file://"),
-                "runner-local evidence must not reach the controller as a file URI"
-            );
+            let reference = review
+                .resource
+                .artifacts
+                .iter()
+                .find(|artifact| artifact.uri == evidence.uri)
+                .expect("review retains the specific evidence selector");
+            assert!(reference.uri.starts_with("homeboy://"));
+            assert!(uris.insert(&reference.uri));
             let hydrated = crate::agent_task_service::hydrate_evidence_ref(
                 run_id,
                 evidence,
-                Some("task-a"),
+                None,
                 None,
                 Some(&aggregate),
             );
             assert_eq!(hydrated.status, "ok", "{}", evidence.uri);
+            assert_eq!(hydrated.content["fixture"], evidence.kind);
         }
         let projections = aggregate.outcomes[0].metadata["runner_evidence_projection"]
             .as_object()

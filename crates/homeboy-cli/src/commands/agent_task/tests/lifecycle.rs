@@ -8225,6 +8225,33 @@ fn status_full_projects_gate_failure_output_and_hydration_steps() {
             ..Default::default()
         })
         .unwrap();
+        for full in [false, true] {
+            let (review, _) = review::review(super::super::ReviewArgs {
+                run_id: run_id.into(),
+                full,
+                to_worktree: None,
+                provider_argv: Vec::new(),
+            })
+            .unwrap();
+            let fields = if full { &review["evidence"] } else { &review };
+            assert_eq!(fields["gate_failures"], value["gate_failures"]);
+            assert_eq!(
+                fields["dependency_hydration_steps"],
+                value["dependency_hydration_steps"]
+            );
+            if !full {
+                use crate::commands::agent_task_summary::{
+                    render_agent_task_summary, AgentTaskSummaryKind,
+                };
+                let summary =
+                    render_agent_task_summary(AgentTaskSummaryKind::Review, &review).unwrap();
+                assert!(
+                    summary.contains("baseline failed the same way"),
+                    "{summary}"
+                );
+                assert!(summary.contains("Dependency hydration: pnpm"), "{summary}");
+            }
+        }
         let gate = &value["gate_failures"][0];
         assert_eq!(gate["reason"], "accepted_inherited_failure");
         assert_eq!(gate["exit_code"], 1);
