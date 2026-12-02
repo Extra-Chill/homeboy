@@ -4,6 +4,19 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.518.1] - 2026-12-02
+
+### Changed
+- observe base gates concurrently with the provider instead of blocking dispatch
+- unify Cook publication and type gate proofs
+
+### Fixed
+- honor explicit issue closures and omit unfilled PR template sections
+- restore generated files after gates and exclude them from candidates
+- release finished Cook worktrees from registry-active state so cleanup reclaims their build output
+- per-component gate timeout, actionable timeout outcome, no identical re-gate
+- give the release catalog page a 30s budget
+
 ## [0.518.0] - 2026-12-02
 
 ### Added
