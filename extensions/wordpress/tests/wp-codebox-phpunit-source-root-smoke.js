@@ -9,13 +9,7 @@ const { spawnSync } = require('node:child_process');
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'homeboy-wp-codebox-phpunit-source-root-'));
 
 try {
-  const extensionSource = path.join(__dirname, '..');
-  const extensionPath = path.join(root, 'wordpress-extension');
-  fs.cpSync(extensionSource, extensionPath, {
-    recursive: true,
-    filter: (source) => !source.includes(`${path.sep}node_modules${path.sep}`),
-  });
-  fs.mkdirSync(path.join(extensionPath, 'vendor'), { recursive: true });
+  const extensionPath = path.join(__dirname, '..');
 
   const componentPath = path.join(root, 'isolated-snapshot', 'phpunit-source-root-fixture');
   const sourceRoot = path.join(root, 'monorepo');
@@ -41,31 +35,26 @@ file_put_contents($target, "<?php return ['prepared' => true];\n");
 `);
   fs.chmodSync(prepareScript, 0o755);
 
-  const fakeRecipeBuilder = path.join(root, 'fake-phpunit-recipe-builder.js');
-  fs.writeFileSync(fakeRecipeBuilder, `#!/usr/bin/env node
-const fs = require('node:fs');
-const options = JSON.parse(fs.readFileSync(0, 'utf8'));
-process.stdout.write(JSON.stringify({
-  schema: 'wp-codebox/workspace-recipe/v1',
-  inputs: {
-    extra_plugins: options.extra_plugins || [],
-    mounts: options.mounts || [],
-  },
-  workflow: { steps: [{ command: 'wordpress.phpunit', args: [] }] },
-}, null, 2) + '\\n');
-`);
-  fs.chmodSync(fakeRecipeBuilder, 0o755);
-
+  const calls = path.join(root, 'wp-codebox-calls.log');
   const fakeWpCodebox = path.join(root, 'fixture-wp-codebox.js');
   fs.writeFileSync(fakeWpCodebox, `#!/usr/bin/env node
 const fs = require('node:fs');
 const path = require('node:path');
+const args = process.argv.slice(2);
+fs.appendFileSync(process.env.WP_CODEBOX_CALLS, JSON.stringify(args) + '\\n');
+if (args[0] === '--version') {
+  console.log('0.21.0');
+  process.exit(0);
+}
+if (args.join(' ') === 'runtime descriptor --json') {
+  console.log(JSON.stringify({ schema: 'wp-codebox/runtime-descriptor/v1', contractManifest: { schemas: { runtimeBoundary: { browserContainedSiteOpen: 'wp-codebox/browser-contained-site-open/v1' } } } }));
+  process.exit(0);
+}
 if (process.argv[2] === 'recipe' && process.argv[3] === 'build') {
   const options = JSON.parse(fs.readFileSync(process.argv[process.argv.indexOf('--options') + 1], 'utf8'));
-  const plugins = (options.extra_plugins || []).map((plugin) => ({ ...plugin, sourceRoot: plugin.source }));
   fs.writeFileSync(process.argv[process.argv.indexOf('--output') + 1], JSON.stringify({
     schema: 'wp-codebox/workspace-recipe/v1',
-    inputs: { extra_plugins: plugins },
+    inputs: { extra_plugins: options.extra_plugins },
     workflow: { steps: [{ command: 'wordpress.phpunit', args: [] }] },
   }));
   process.exit(0);
@@ -89,7 +78,12 @@ if (!fs.existsSync(path.join(plugin.source, plugin.sourceSubpath, 'includes', 'r
   process.stderr.write('generated feature config missing before wp-codebox launch\\n');
   process.exit(12);
 }
-fs.writeFileSync(path.join(plugin.source, plugin.sourceSubpath, '.pg-test-result.txt'), 'STAGE_BEGIN:run_tests\\nSTAGE_OK:run_tests\\n');
+const artifacts = args[args.indexOf('--artifacts') + 1];
+fs.mkdirSync(path.join(artifacts, 'runtime-fixture', 'files'), { recursive: true });
+fs.writeFileSync(path.join(artifacts, 'latest-runtime.json'), JSON.stringify({ paths: { runtimeDirectory: 'runtime-fixture' } }));
+fs.writeFileSync(path.join(artifacts, 'runtime-fixture', 'files', 'test-results.json'), JSON.stringify({
+  schema: 'wp-codebox/test-results/v1', status: 'passed', summary: { total: 1, passed: 1, failed: 0, skipped: 0 },
+}));
 process.stdout.write(JSON.stringify({
   success: true,
   executions: [{ stdout: 'OK (1 test, 1 assertion)\\n' }],
@@ -107,7 +101,7 @@ homeboy_resolve_context() {
 `);
   fs.chmodSync(resolveContextHelper, 0o755);
 
-  const result = spawnSync('bash', [path.join(extensionPath, 'scripts', 'test', 'test-runner-wp-codebox.sh'), 'tests/ExampleTest.php'], {
+  const run = (settings) => spawnSync('bash', [path.join(extensionPath, 'scripts', 'test', 'test-runner-wp-codebox.sh'), 'tests/ExampleTest.php'], {
     cwd: componentPath,
     encoding: 'utf8',
     env: {
@@ -118,20 +112,39 @@ homeboy_resolve_context() {
       HOMEBOY_RUNTIME_RESOLVE_CONTEXT: resolveContextHelper,
       HOMEBOY_RUNTIME_RUNNER_STEPS: path.join(root, 'missing-runner-steps.sh'),
       HOMEBOY_WP_CODEBOX_BIN: fakeWpCodebox,
-      HOMEBOY_WP_CODEBOX_PHPUNIT_RECIPE_BUILDER: fakeRecipeBuilder,
-      HOMEBOY_SETTINGS_JSON: JSON.stringify({
-        wp_codebox_source_root: sourceRoot,
-        wp_codebox_source_subpath: sourceSubpath,
-        wp_codebox_prepare_steps: [
-          { command: 'php', args: ['bin/generate-feature-config.php'] },
-        ],
-      }),
+      HOMEBOY_WP_CODEBOX_ARTIFACTS_DIR: path.join(root, 'artifacts'),
+      HOMEBOY_SETTINGS_JSON: JSON.stringify(settings),
+      HOMEBOY_CORE_DIR: path.resolve(extensionPath, '../..'),
+      WP_CODEBOX_CALLS: calls,
     },
   });
 
+  const result = run({
+    wp_codebox_source_root: sourceRoot,
+    wp_codebox_source_subpath: sourceSubpath,
+    wp_codebox_prepare_steps: [
+      { command: 'php', args: ['bin/generate-feature-config.php'] },
+    ],
+  });
   assert.equal(result.status, 0, result.stderr || result.stdout);
   assert.equal(fs.existsSync(generatedPath), true);
   assert.match(result.stdout, /WP Codebox test run complete/);
+
+  const missingRoot = path.join(root, 'host-only-checkout');
+  const missingSubpath = 'plugins/not-staged';
+  for (const [settings, missingPath, setting] of [
+    [{ wp_codebox_source_root: missingRoot }, missingRoot, 'wp_codebox_source_root'],
+    [{ wp_codebox_source_root: sourceRoot, wp_codebox_source_subpath: missingSubpath }, path.join(sourceRoot, missingSubpath), 'wp_codebox_source_subpath'],
+  ]) {
+    fs.rmSync(calls, { force: true });
+    const invalid = run(settings);
+    assert.equal(invalid.status, 1, invalid.stderr || invalid.stdout);
+    const diagnostic = invalid.stderr.split('\n').find((line) => line.startsWith('Error: PHPUNIT_SOURCE_DIRECTORY_INVALID:'));
+    assert.ok(diagnostic, invalid.stderr);
+    assert.ok(diagnostic.includes(missingPath), diagnostic);
+    assert.ok(diagnostic.includes(setting), diagnostic);
+    assert.ok(!fs.existsSync(calls), 'WP Codebox must not be called for an invalid source directory, even for preflight');
+  }
 
   console.log('WP Codebox PHPUnit source root smoke passed');
 } finally {
