@@ -22,7 +22,7 @@ fn parse_cook(argv: &[&str]) -> super::AgentTaskCookArgs {
 }
 
 /// Infer a root component's Cook gates the way admission does: defaults
-/// before validation, lint after the base resolves.
+/// after validation, lint after the base resolves.
 fn cook_gates(
     argv: &[&str],
     defaults: &[&str],

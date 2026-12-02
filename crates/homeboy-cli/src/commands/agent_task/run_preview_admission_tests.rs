@@ -987,8 +987,10 @@ fn cook_derives_native_handle_from_repository_and_head() {
 
 #[test]
 fn unmaterialized_preview_admits_replay_and_cook_materializes_origin_base() {
-    let _lookup = issue_lookup_fixture();
     crate::test_support::with_isolated_home(|_| {
+        // Stub `gh` under the isolated-home lock so a parallel test restoring
+        // PATH cannot expose the real `gh` mid-test.
+        let _lookup = issue_lookup_fixture();
         let root = tempfile::tempdir().expect("repository root");
         let _capacity = declare_preview_fixture_capacity(root.path());
         let remote = tempfile::tempdir().expect("bare origin");
@@ -1431,6 +1433,66 @@ fn cook_admission_rejects_verify_file_with_parent_escaping_path() {
         assert!(
             error.message.contains("`../../scripts/check.sh`"),
             "{error:?}"
+        );
+    });
+}
+
+/// #19773: with no `--verify`, a component's default gates must not let
+/// `--preview` admit a finalizing Cook that the real run refuses. Both CLI
+/// routes reach the same admission verdict before any side effect.
+#[test]
+fn preview_and_real_cook_refuse_a_finalizing_cook_without_operator_gates_identically() {
+    crate::test_support::with_isolated_home(|_| {
+        let (repository, workspace) = linked_preview_workspace();
+        let _capacity = declare_preview_fixture_capacity(repository.path());
+        let checkout = repository.path().join("primary");
+        homeboy::core::component::write_standalone_component_config(
+            &homeboy::core::component::Component {
+                id: "fixture-defaults".into(),
+                local_path: checkout.display().to_string(),
+                default_verify_gates: vec!["cargo test".to_string()],
+                ..Default::default()
+            },
+        )
+        .expect("register component with default gates");
+        let run = |preview: bool| {
+            let mut argv = vec![
+                "homeboy",
+                "agent-task",
+                "cook",
+                "--backend",
+                "fixture",
+                "--repo",
+                "fixture-defaults",
+                "--base",
+                "main",
+                "--prompt",
+                "implement",
+                "--to-worktree",
+                workspace.to_str().expect("UTF-8 workspace"),
+            ];
+            if preview {
+                argv.push("--preview");
+            }
+            let Commands::AgentTask(agent_task) =
+                Cli::try_parse_from(argv).expect("parse Cook").command
+            else {
+                panic!("agent-task command");
+            };
+            crate::commands::agent_task::run_with_cook_progress_and_provenance(
+                agent_task, None, None,
+            )
+            .expect_err("a finalizing Cook without --verify is refused")
+        };
+        let (preview, real) = (run(true), run(false));
+        assert_eq!(preview.code, real.code);
+        assert_eq!(preview.message, real.message);
+        assert_eq!(preview.details, real.details);
+        assert_eq!(format!("{:?}", preview.hints), format!("{:?}", real.hints));
+        assert!(
+            real.message
+                .contains("requires at least one deterministic --verify"),
+            "{real:?}"
         );
     });
 }
