@@ -679,8 +679,9 @@ fn verified_clean_cook_baseline(
             return Ok(None);
         }
     }
-    // Without a derived Lab checkout, a clean destination can resume the
-    // recorded failed candidate only while HEAD is its exact base.
+    // A clean source only supplies Git objects. Resume from the verified
+    // immutable candidate in the detached attempt, even if source HEAD moved.
+    // Harvest uses the recorded base; promotion still fences destination drift.
     if request.metadata["cook_loop"]["kind"] != "deterministic-gate-feedback" {
         return Ok(None);
     }
@@ -695,11 +696,6 @@ fn verified_clean_cook_baseline(
             message: error.to_string(),
         })?;
     resolve_gate_feedback_candidate(root, request, &candidate)?;
-    if git_output(root, &["rev-parse", "HEAD"])? != candidate.base_sha {
-        return Err(HarvestError::CandidateTreeMismatch {
-            message: "clean gate feedback destination HEAD is not the candidate base".to_string(),
-        });
-    }
     Ok(Some(candidate))
 }
 

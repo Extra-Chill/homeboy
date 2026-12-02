@@ -1470,9 +1470,8 @@ mod committed_harvest_tests {
     }
 
     #[test]
-    fn gate_feedback_baseline_clean_at_base_preserves_candidate_and_harvests_remediation() {
-        // Clean destination at base, and the Cook-derived checkout at the candidate.
-        for derived in [false, true] {
+    fn gate_feedback_baseline_clean_source_preserves_candidate_and_harvests_remediation() {
+        for (derived, advanced) in [(false, false), (false, true), (true, false)] {
             let temp = tempfile::tempdir().unwrap();
             let (workspace, base) = candidate_attempt_repo(temp.path());
             std::fs::write(workspace.join("candidate.txt"), "candidate\n").unwrap();
@@ -1484,6 +1483,12 @@ mod committed_harvest_tests {
             if !derived {
                 git(&workspace, &["reset", "--hard", &base]);
             }
+            if advanced {
+                std::fs::write(workspace.join("upstream.txt"), "upstream only\n").unwrap();
+                git(&workspace, &["add", "upstream.txt"]);
+                git(&workspace, &["commit", "-m", "advance main"]);
+            }
+            let source_head = git(&workspace, &["rev-parse", "HEAD"]);
             assert!(git(&workspace, &["status", "--porcelain"]).is_empty());
             let mut request = gate_feedback_request(&workspace, diff);
             request.inputs["cook_loop"]["candidate_commit"] =
@@ -1546,6 +1551,8 @@ mod committed_harvest_tests {
                 "candidate.txt\nremediation.txt"
             );
             assert_candidate_patch(&outcome, attempt.root());
+            assert_eq!(git(&workspace, &["rev-parse", "HEAD"]), source_head);
+            assert!(git(&workspace, &["status", "--porcelain"]).is_empty());
         }
     }
 

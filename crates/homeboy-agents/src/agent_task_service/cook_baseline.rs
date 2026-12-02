@@ -527,6 +527,34 @@ fn replay_comparison_gate(
     result
 }
 
+/// Only retry verification for observed flakes, not failures that merely
+/// occurred alongside a flaky test or have no comparable failure identity.
+pub(crate) fn promotion_blocked_only_by_known_flakes(report: &AgentTaskPromotionReport) -> bool {
+    let mut blocking = report.finalization_blocking_gates().peekable();
+    blocking.peek().is_some() && blocking.all(gate_failed_only_on_known_flakes)
+}
+
+fn gate_failed_only_on_known_flakes(gate: &AgentTaskGateReport) -> bool {
+    if gate.status != AgentTaskGateStatus::Failed
+        || gate.termination != crate::agent_task_gate::AgentTaskGateTermination::Completed
+    {
+        return false;
+    }
+    let Some(attribution) = gate
+        .baseline_comparison
+        .as_ref()
+        .and_then(|comparison| comparison.failure_attribution.as_ref())
+        .filter(|attribution| !attribution.flaky_failures.is_empty())
+    else {
+        return false;
+    };
+    let observed = BaselineFacts::from_gate(gate).failure_records;
+    !observed.is_empty()
+        && observed.iter().all(|failure| {
+            failure.starts_with("test:") && attribution.flaky_failures.contains(failure)
+        })
+}
+
 fn refine_gate_comparison(
     baseline: &BaselineFacts,
     gate: &mut AgentTaskGateReport,
@@ -1704,7 +1732,7 @@ pub(crate) fn with_detached_base_checkout<T>(
 /// reaped (e.g. by tmp cleanup, disk-pressure cleanup, or `git worktree prune`).
 ///
 /// This reuses the same durable promotion data and worktree/patch logic as
-/// [`materialize_follow_up_baseline_in_root`] to admit the current target at the
+/// [`materialize_follow_up_baseline_in_root`] to admit the retry baseline at the
 /// original path. Historical identity is retained as drift evidence; the new
 /// capability binds provider preflight to the newly admitted immutable tree.
 pub(crate) fn re_materialize_follow_up_baseline(
@@ -1748,9 +1776,25 @@ fn materialize_follow_up_baseline_at(
         })?;
     let expected_head = promotion.target.head.as_deref();
     let parent_snapshot = parent_snapshot_from_current_process()?;
-    // Historical identity is evidence, not authority over today's target.
     let recorded_candidate = promotion.provenance.get("candidate_commit");
-    let immutable = crate::agent_task_candidate_tree::current_workspace_candidate(&source_root)?;
+    let immutable = match recorded_candidate.filter(|candidate| !candidate.is_null()) {
+        Some(candidate)
+            if git_output(
+                &source_root,
+                &["status", "--porcelain", "--untracked-files=all"],
+            )?
+            .is_empty() =>
+        {
+            // A clean destination may have moved independently. Use the failed
+            // candidate, not the unrelated clean tree, for provider remediation.
+            let candidate = serde_json::from_value(candidate.clone())
+                .map_err(|error| Error::internal_json(error.to_string(), None))?;
+            crate::agent_task_promotion::validate_candidate_commit(&source_root, &candidate)?;
+            candidate
+        }
+        // An adopted dirty target retains its existing admission policy.
+        _ => crate::agent_task_candidate_tree::current_workspace_candidate(&source_root)?,
+    };
     let drift = serde_json::json!({
         "recorded_target_head": expected_head,
         "recorded_candidate": recorded_candidate,
