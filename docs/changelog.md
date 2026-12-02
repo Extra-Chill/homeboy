@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.519.2] - 2026-12-02
+
+### Fixed
+- keep private upload temporary basenames short
+
 ## [0.519.1] - 2026-12-02
 
 ### Fixed
