@@ -5,7 +5,8 @@ use super::*;
 #[test]
 fn isolated_gate_resolves_monorepo_packages_by_id_and_cwd() {
     let _guard = env_mutex();
-    if !rerun_alone_to_replace_path(
+    // Component resolution reads the process cwd, so only the child changes it.
+    if !rerun_alone_for_process_isolation(
         module_path!(),
         "isolated_gate_resolves_monorepo_packages_by_id_and_cwd",
     ) {
@@ -108,7 +109,7 @@ fn isolated_gate_resolves_monorepo_packages_by_id_and_cwd() {
 #[test]
 fn isolated_gate_resolves_unregistered_monorepo_package_from_cook_cwd() {
     let _guard = env_mutex();
-    if !rerun_alone_to_replace_path(
+    if !rerun_alone_for_process_isolation(
         module_path!(),
         "isolated_gate_resolves_unregistered_monorepo_package_from_cook_cwd",
     ) {
@@ -209,7 +210,7 @@ fn isolated_gate_resolves_unregistered_monorepo_package_from_cook_cwd() {
 #[test]
 fn gate_probe_resolves_a_registry_only_component_under_isolated_home() {
     let _guard = env_mutex();
-    if !rerun_alone_to_replace_path(
+    if !rerun_alone_for_process_isolation(
         module_path!(),
         "gate_probe_resolves_a_registry_only_component_under_isolated_home",
     ) {
@@ -269,7 +270,7 @@ exit 2
 #[test]
 fn gate_probe_sees_the_components_linked_extensions_under_isolated_home() {
     let _guard = env_mutex();
-    if !rerun_alone_to_replace_path(
+    if !rerun_alone_for_process_isolation(
         module_path!(),
         "gate_probe_sees_the_components_linked_extensions_under_isolated_home",
     ) {
@@ -387,7 +388,7 @@ exit 2
 #[test]
 fn gate_env_provisions_declared_extension_so_review_test_preflight_is_ready() {
     let _guard = env_mutex();
-    if !rerun_alone_to_replace_path(
+    if !rerun_alone_for_process_isolation(
         module_path!(),
         "gate_env_provisions_declared_extension_so_review_test_preflight_is_ready",
     ) {

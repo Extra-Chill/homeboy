@@ -689,31 +689,28 @@ pub(super) fn env_mutex() -> std::sync::MutexGuard<'static, ()> {
     homeboy_core::test_support::env_lock()
 }
 
-/// Replacing `PATH` is process-wide: while it names a fixture bin, every
-/// parallel test that spawns `git` or `sh` by name fails with ENOENT, and
-/// the env lock cannot prevent it because those spawners never take it
-/// (#14832). A test that must replace `PATH` reruns itself alone in a child
-/// of this test binary and mutates the environment only there.
+/// Run tests that change cwd or replace `PATH` in a child process. An env
+/// lock cannot protect unrelated tests that resolve paths or spawn commands
+/// without taking the lock (#14832, #19618).
 ///
-/// Returns `true` inside that child, where the caller runs its body. Call it
-/// while holding [`env_mutex`], so the child inherits the real environment
-/// rather than another test's isolated home.
-#[cfg(unix)]
-pub(super) fn rerun_alone_to_replace_path(module: &str, test: &str) -> bool {
-    const CHILD_ENV: &str = "HOMEBOY_TEST_GATE_PATH_CHILD";
-    if std::env::var_os(CHILD_ENV).is_some() {
+/// Returns `true` only inside the child selected for this test, where the
+/// caller runs its body. Hold [`env_mutex`] when launching the child so it
+/// doesn't inherit another test's temporary environment.
+pub(super) fn rerun_alone_for_process_isolation(module: &str, test: &str) -> bool {
+    const CHILD_ENV: &str = "HOMEBOY_TEST_GATE_ISOLATED_CHILD";
+    let test_name = homeboy_core::test_support::harness_test_name(module, test);
+    if std::env::var(CHILD_ENV).as_deref() == Ok(test_name.as_str()) {
         return true;
     }
-    let test_name = homeboy_core::test_support::harness_test_name(module, test);
     let output = homeboy_core::test_support::run_child_test(
         std::process::Command::new(std::env::current_exe().expect("current test executable"))
             .args(["--exact", &test_name, "--nocapture"])
-            .env(CHILD_ENV, "1"),
+            .env(CHILD_ENV, &test_name),
         &test_name,
     );
     assert!(
         output.status.success(),
-        "{test_name} failed in its PATH-isolated child:\n{}{}",
+        "{test_name} failed in its isolated child:\n{}{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
