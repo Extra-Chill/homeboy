@@ -4399,7 +4399,7 @@ fn retry_task_managed_worktree(
         return Ok(None);
     };
 
-    if record.state() != &homeboy::core::worktree::TaskWorktreeState::Active {
+    if !record.state().holds_checkout() {
         return Err(Error::validation_invalid_argument(
             "workspace",
             format!(
