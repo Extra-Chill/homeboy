@@ -551,19 +551,15 @@ pub(crate) fn prepare_request(
     // A detached engine's store holds none of the Cook's feedback; the
     // controller handed it over in the request and owns its acknowledgment.
     let handed_off = projected(request)
-        .and_then(|facts| serde_json::from_value::<Vec<CookFeedback>>(facts.clone()).ok())
-        .filter(|handed_off| !handed_off.is_empty());
-    let prepared = match local {
-        Some((store, cook_id, pending)) if !pending.is_empty() || handed_off.is_none() => {
-            project(request, &pending);
-            Some((store, cook_id, pending))
-        }
-        _ => {
-            if let Some(handed_off) = handed_off {
-                project(request, &handed_off);
-            }
-            None
-        }
+        .and_then(|facts| serde_json::from_value::<Vec<CookFeedback>>(facts.clone()).ok());
+    let prepared = if let Some(handed_off) = handed_off {
+        project(request, &handed_off);
+        None
+    } else if let Some((store, cook_id, pending)) = local {
+        project(request, &pending);
+        Some((store, cook_id, pending))
+    } else {
+        None
     };
     // A rework admitted for operator feedback that reaches its provider
     // without that feedback would re-run the original prompt and report a
@@ -592,13 +588,11 @@ pub(crate) fn hand_off_for_detached_dispatch(
 ) -> Result<(CookFeedbackStore, Vec<CookFeedback>)> {
     let store = CookFeedbackStore::new(lifecycle.data_root());
     let pending = store.pending(cook_id)?;
-    if !pending.is_empty() {
-        for request in &mut plan.tasks {
-            crate::agent_task_prompt_template::merge_homeboy_facts(
-                request,
-                serde_json::json!({ "cook_feedback": pending }),
-            );
-        }
+    for request in &mut plan.tasks {
+        crate::agent_task_prompt_template::merge_homeboy_facts(
+            request,
+            serde_json::json!({ "cook_feedback": pending }),
+        );
     }
     Ok((store, pending))
 }
@@ -609,13 +603,25 @@ fn project(request: &mut crate::agent_task::AgentTaskRequest, pending: &[CookFee
         serde_json::json!({ "cook_feedback": pending }),
     );
     if !pending.is_empty() {
-        // Providers that see only instructions (Pi) receive the feedback
-        // through the operator's `feedback` template, rendered here because
-        // the facts exist only at dispatch.
+        // Some providers see only instructions. Keep the configured template,
+        // but do not require it to exist or to reference every finding.
+        let original_len = request.instructions.trim_end().len();
         crate::agent_task_prompt_template::append_prompt_template(
             request,
             crate::agent_task_prompt_template::PromptPurpose::Feedback,
         );
+        let rendered = &request.instructions[original_len..];
+        let missing = pending
+            .iter()
+            .filter(|item| !rendered.contains(&item.text))
+            .map(|item| item.text.as_str())
+            .collect::<Vec<_>>();
+        if !missing.is_empty() {
+            request
+                .instructions
+                .push_str("\n\nOperator feedback to address:\n\n");
+            request.instructions.push_str(&missing.join("\n\n"));
+        }
     }
 }
 

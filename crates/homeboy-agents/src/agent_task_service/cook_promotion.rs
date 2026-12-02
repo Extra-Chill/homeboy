@@ -5469,6 +5469,11 @@ pub(crate) fn cook_failure_context_with_probe_policy(
             // Whether recovery may act is the record's run state, whatever
             // label the caller rendered: `status` and `recover` therefore
             // project one classification (#17976, #17384).
+            let feedback_handoff = (pending_operator_feedback
+                && !retry_admitted
+                && delivered_candidate.verified_unpublished)
+                .then(|| super::cook_recovery::feedback_budget_handoff(lifecycle_store, &recipe))
+                .flatten();
             cook_recovery_actions_with_prefix(
                 status,
                 record.as_ref().map(agent_task_lifecycle::CookRunState::of),
@@ -5484,6 +5489,7 @@ pub(crate) fn cook_failure_context_with_probe_policy(
                 recovery_legal,
                 blocking_claim.is_some(),
                 pending_operator_feedback,
+                feedback_handoff.as_deref(),
                 if provider_outcome_missing || pending_operator_feedback {
                     retry_admitted
                 } else {
@@ -6270,6 +6276,7 @@ fn cook_recovery_actions(
         recovery_legal,
         blocking_claim,
         false,
+        None,
         retry_admitted,
         None,
         false,
@@ -6297,6 +6304,7 @@ fn cook_recovery_actions_with_prefix(
     recovery_legal: bool,
     blocking_claim: bool,
     pending_operator_feedback: bool,
+    feedback_handoff: Option<&str>,
     retry_admitted: bool,
     retry_refusal: Option<&str>,
     involuntary_cancellation_retry_admitted: bool,
@@ -6324,6 +6332,7 @@ fn cook_recovery_actions_with_prefix(
             live_driver,
             blocking_claim,
             pending_operator_feedback,
+            feedback_handoff,
             retry_admitted,
             retry_refusal,
             involuntary_cancellation_retry_admitted,
@@ -6692,6 +6701,7 @@ mod recovery_action_tests {
                 true,
                 false,
                 false,
+                None,
                 true,
                 None,
                 false,
