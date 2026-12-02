@@ -227,8 +227,10 @@ pub(crate) fn resolve_candidate_tree(workspace: &Path, candidate_sha: &str) -> O
 }
 
 /// Start a gate-guided attempt from the previous candidate (#18916): the
-/// workspace HEAD is the Cook `base` and its tree is `candidate_sha`'s tree,
-/// left as uncommitted changes so the attempt's candidate is still measured
+/// workspace HEAD is the Cook `base` and its tree is `candidate_sha`'s tree
+/// (or, when the candidate's history carries upstream commits above the base,
+/// the base plus only the candidate's own delta, #19697), left as uncommitted
+/// changes so the attempt's candidate is still measured
 /// against the Cook base. A workspace whose tree already is the candidate's
 /// (the candidate committed on the base, or applied uncommitted) is left alone
 /// and `None` is returned. Anything else in the workspace is snapshotted to
@@ -254,7 +256,31 @@ pub(crate) fn checkout_candidate_on_base(
             None,
         )
     })?;
-    if workspace_tree(workspace)? == candidate_tree {
+    let candidate_commit = git(
+        workspace,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("{candidate_sha}^{{commit}}"),
+        ],
+        None,
+    )?;
+    // A candidate whose history carries upstream commits above the base
+    // (#19697) contributes only its own delta, replayed onto the base.
+    let advance =
+        crate::agent_task_scheduler::upstream_advance(workspace, &base_sha, &candidate_commit)
+            .map_err(|error| candidate_base_advanced(workspace, error))?;
+    let target_tree = match advance.as_ref() {
+        Some(advance) => crate::agent_task_scheduler::replay_agent_delta(
+            workspace,
+            advance,
+            &base_sha,
+            &candidate_commit,
+        )
+        .map_err(|error| candidate_base_advanced(workspace, error))?,
+        None => candidate_tree.clone(),
+    };
+    if workspace_tree(workspace)? == target_tree {
         return Ok(None);
     }
     let (head, dirty_paths) = head_and_dirty_paths(workspace)?;
@@ -263,14 +289,14 @@ pub(crate) fn checkout_candidate_on_base(
     git(workspace, &["clean", "-fd"], None)?;
     git(
         workspace,
-        &["read-tree", "--reset", "-u", &candidate_tree],
+        &["read-tree", "--reset", "-u", &target_tree],
         None,
     )?;
     // Unstage: HEAD and the index stay at the base, the candidate is the
     // working tree's uncommitted change.
     git(workspace, &["reset", "-q"], None)?;
     let (head_after, _) = head_and_dirty_paths(workspace)?;
-    if head_after != base_sha || workspace_tree(workspace)? != candidate_tree {
+    if head_after != base_sha || workspace_tree(workspace)? != target_tree {
         return Err(Error::validation_invalid_argument(
             "attempt_workspace",
             format!(
@@ -286,12 +312,52 @@ pub(crate) fn checkout_candidate_on_base(
         "base": base_sha,
         "candidate": candidate_sha,
         "candidate_tree": candidate_tree,
+        "workspace_tree": target_tree,
+        "upstream_advance": advance.map(|advance| serde_json::json!({
+            "upstream_tip": advance.tip,
+            "upstream_commits": advance.commits,
+        })),
         "previous_head": head,
         "dirty_paths": dirty_paths,
         "snapshot_ref": reference,
         "snapshot": snapshot,
     })))
 }
+
+/// Typed refusal: the candidate's own delta cannot be isolated from upstream
+/// commits above the base, or does not apply onto it (#19697).
+fn candidate_base_advanced(
+    workspace: &Path,
+    error: crate::agent_task_scheduler::HarvestError,
+) -> Error {
+    let mut details = serde_json::json!({ "error": format!("{error:?}") });
+    if let crate::agent_task_scheduler::HarvestError::CandidateBaseAdvanced {
+        base,
+        head,
+        upstream_commits,
+        reason,
+    } = error
+    {
+        details = serde_json::json!({
+            "base": base,
+            "candidate": head,
+            "upstream_commits": upstream_commits,
+            "reason": reason,
+        });
+    }
+    let mut failure = Error::validation_invalid_argument(
+        "attempt_workspace",
+        format!("gate-guided attempt cannot isolate the candidate's own change from upstream commits above the Cook base: {details}"),
+        Some(workspace.display().to_string()),
+        None,
+    );
+    failure.details["failure"] = Value::String(CANDIDATE_BASE_ADVANCED.into());
+    failure.details["candidate_base_advanced"] = details;
+    failure.with_retryable(false)
+}
+
+/// Failure code for [`candidate_base_advanced`].
+pub(crate) const CANDIDATE_BASE_ADVANCED: &str = "candidate_base_advanced";
 
 /// The recorded Cook base: the destination's starting HEAD the Cook diffs
 /// against, else the first attempt's pinned workspace base.
@@ -663,6 +729,60 @@ mod tests {
             rebased_gate_base(dir.path(), &old_pr_head, &head, Some("missing-branch")),
             old_pr_head
         );
+    }
+
+    /// #19697: a candidate committed on a newer origin/main than the Cook base
+    /// seeds a gate-guided attempt with only its own change, not the upstream
+    /// commits between the base and its parent.
+    #[test]
+    fn gate_guided_attempt_over_a_candidate_on_a_moved_upstream_holds_only_its_own_change() {
+        let (dir, git) = repo();
+        let remote = tempfile::tempdir().expect("remote");
+        let remote_path = remote.path().to_str().unwrap();
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.path().join("lib.rs"), "fn buggy() {}\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "base"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        git(&["init", "-q", "--bare", remote_path]);
+        git(&["remote", "add", "origin", remote_path]);
+        // Upstream releases after the Cook base; the candidate sits on it.
+        std::fs::write(dir.path().join("CHANGELOG.md"), "v2\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "release: v2"]);
+        git(&["push", "-q", "origin", "main"]);
+        std::fs::write(dir.path().join("lib.rs"), "fn fixed() {}\n").unwrap();
+        git(&["commit", "-q", "-am", "fix: candidate"]);
+        let candidate = git(&["rev-parse", "HEAD"]);
+        git(&["reset", "-q", "--hard", &base]);
+
+        let evidence = checkout_candidate_on_base(dir.path(), &base, &candidate, "gate-1")
+            .unwrap()
+            .expect("the candidate is checked out");
+
+        assert_eq!(git(&["rev-parse", "HEAD"]), base);
+        git(&["add", "--all"]);
+        assert_eq!(git(&["diff", "--cached", "--name-only", &base]), "lib.rs");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("lib.rs")).unwrap(),
+            "fn fixed() {}\n"
+        );
+        assert!(!dir.path().join("CHANGELOG.md").exists());
+        assert_eq!(
+            evidence["upstream_advance"]["upstream_tip"],
+            git(&["rev-parse", "origin/main"])
+        );
+
+        // A candidate whose change cannot be separated from upstream is refused.
+        git(&["reset", "-q", "--hard", "origin/main"]);
+        std::fs::write(dir.path().join("CHANGELOG.md"), "v2 edited\n").unwrap();
+        git(&["commit", "-q", "-am", "docs: edit release notes"]);
+        let entangled = git(&["rev-parse", "HEAD"]);
+        git(&["reset", "-q", "--hard", &base]);
+        let error =
+            checkout_candidate_on_base(dir.path(), &base, &entangled, "gate-2").unwrap_err();
+        assert_eq!(error.details["failure"], CANDIDATE_BASE_ADVANCED);
+        assert_eq!(git(&["rev-parse", "HEAD"]), base);
     }
 
     #[test]

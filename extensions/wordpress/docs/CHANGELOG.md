@@ -2,6 +2,16 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [3.58.9] - 2026-12-02
+
+### Fixed
+- report skipped no-PHPUnit runs to core and keep undeclared test-*.php out of the inventory
+
+## [3.58.8] - 2026-12-02
+
+### Fixed
+- detect WP Codebox release artifacts from the release instead of a platform list
+
 ## [3.58.7] - 2026-12-02
 
 ### Fixed

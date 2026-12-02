@@ -122,6 +122,24 @@ A null value means no observation was possible (for example, the bounded scan
 ran out of budget); it is not a zero or evidence of cleanup. Host values are
 shared with other jobs, not attributed to this job alone.
 
+## Weighted gate admission
+
+Without a reserved gate lane, a Lab gate reserves CPU weight on its runner, not
+just one child slot. The controller declares the gate's demand in
+`HOMEBOY_LAB_GATE_CPU_WEIGHT` (logical CPUs; set it in the controller's
+environment to override). Undeclared gates reserve a conservative 8 CPUs, the
+cost of a multi-core test suite, clamped to the runner's CPU count. Direct jobs
+that declare no weight hold only their child slot.
+
+The daemon holds a new gate while gates already running would reserve more than
+the runner's CPUs with it (`pending_admission_reason: gate_cpu_weight`), or while
+the measured one-minute load exceeds the CPU count (`gate_load`). An idle gate
+lane always admits one gate. Held gates start in arrival order; a gate behind an
+earlier waiting gate reports `gate_queue`. The check runs again inside the child
+reservation transaction, so admitted weight never exceeds the CPU count. The
+daemon `/capacity` response reports `gate_reserve.cpu_weight` with `cpus`,
+`load_average_1m`, and the `reserved` weight.
+
 ## Reserved gate lane
 
 Set `HOMEBOY_LAB_GATE_RESERVE=<n>` in the executing daemon environment to reserve

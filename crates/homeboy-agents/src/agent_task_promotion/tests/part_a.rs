@@ -559,7 +559,7 @@ fn post_apply_checkpoint_resume_refuses_candidate_tree_mismatch_without_gating()
     assert_eq!(mismatch.candidate_tree, candidate_tree);
     assert_ne!(mismatch.destination_tree, candidate_tree);
     assert_eq!(refused.details["kind"], "candidate_tree_mismatch");
-    assert_eq!(refused.details["recovery"]["action"], "fork_replacement");
+    assert_eq!(refused.details["recovery"]["action"], "replace_checkpoint");
     assert_eq!(refused.retryable, Some(false));
     assert_eq!(gate_runs(), 1, "a refused resume must not run the gate");
     assert_eq!(

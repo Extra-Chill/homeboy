@@ -851,7 +851,12 @@ pub(super) fn cook_diagnose_recovery_actions(
     retry: &RetryReplayAction,
 ) -> Vec<CommandNextAction> {
     let mut actions = Vec::new();
-    if let Some(runner) = lab_runner.filter(|_| plan.step == CookRecoveryStep::Retry) {
+    if let Some(runner) = lab_runner.filter(|_| {
+        plan.step
+            == CookRecoveryStep::Retry {
+                replaces_checkpoint: false,
+            }
+    }) {
         if retry.owner["runner_id"].as_str() == Some(runner) {
             actions.extend(retry.action.clone());
         }
