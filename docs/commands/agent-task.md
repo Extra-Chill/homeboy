@@ -1506,7 +1506,9 @@ hydrates aggregate evidence and remains resource-managed.
 
 `agent-task status` assembles `ControlPlaneRun` from durable controller state and never contacts or reconciles a runner. This keeps inspection available while a Lab runner is unavailable. Use `agent-task reconcile` when the caller explicitly wants to refresh authoritative provider state.
 
-For a Cook, status also reports `attempts: [{attempt, queued_ms, agent_ms, gate_ms, slowest_gate_phase, finalize_ms, outcome}]`, and the human summary prints one line per attempt, for example `attempt 2: queued 0.4m · agent 3.6m · gate 4.8m (slowest: acceptance 3.6m) · finalize 1.1m → passed`. The values come from each attempt's recorded phase spans, classified by the same setup/agent/verify/finalize buckets `runs show` uses, and from its gate reports (`gate_ms` sums executed gate commands; reused verdicts cost nothing). A field without recorded data is absent, not zero.
+For a Cook, status reports an `attempts` timeline with admission, pre-dispatch gates, materialization, setup, agent, gate, and finalize timings. Each attempt's `phase_steps` groups recorded `{id, wall_ms}` entries by phase, longest first. Overlapping spans count once: more specific steps within a phase take precedence over enclosing spans. Older attempts may only have a phase-level span. The human summary names the largest recorded step for each timed phase, for example `finalize 2.1m (publish.finalization.push 1.8m)`.
+
+`gate_ms` still sums executed gate commands when gate reports are available; reused verdicts cost nothing. The separate `gate` entries in `phase_steps` describe elapsed wall time, which can include work outside the command, such as Lab capacity waits or baseline replay. A field without recorded data is absent, not zero.
 
 ## Deterministic Smoke Gate
 

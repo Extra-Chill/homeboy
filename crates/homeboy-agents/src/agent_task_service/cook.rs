@@ -666,13 +666,25 @@ impl<'a> CookSideEffects<'a> {
         run_id: &str,
         promotion: &AgentTaskPromotionReport,
     ) -> Result<Value> {
-        finalize_with_operation_claim_in_store(
-            lifecycle_store,
-            options,
-            run_id,
-            promotion,
-            &mut |options, run_id, promotion| {
-                (self.finalize)(lifecycle_store, options, run_id, promotion)
+        // Both normal and policy-accepted candidates use this path, including
+        // continuations that do not have an ambient attempt timer.
+        let observation = lifecycle_store.open_observation_initialized();
+        let _scope = observation
+            .as_ref()
+            .ok()
+            .map(|store| homeboy_core::observation::phase_context::for_run(store, run_id));
+        homeboy_engine_primitives::phase_timing::PhaseTimer::current().time(
+            "publish.finalization",
+            || {
+                finalize_with_operation_claim_in_store(
+                    lifecycle_store,
+                    options,
+                    run_id,
+                    promotion,
+                    &mut |options, run_id, promotion| {
+                        (self.finalize)(lifecycle_store, options, run_id, promotion)
+                    },
+                )
             },
         )
     }
