@@ -32,6 +32,20 @@ on install failure. Without isolation or without a declaration, behavior is
 unchanged. Only hydration subprocesses receive the automatic mapping; it does
 not modify the controller's process environment.
 
+Extension dependency scripts can return `download_cache` in their
+`install-command` response using the same `{ "env": "…" }` declaration. An isolated
+gate passes its runner-owned download-cache root separately from its isolated
+Homeboy data root, so changed-since lint baseline hydration can use that same
+cache if it needs to install. WordPress maps its declared directory to separate
+Composer and npm stores and respects explicit tool cache settings.
+
+An extension can also declare `cache_key_files` (paths relative to the install
+root) and `outputs` in that response. For example, WordPress declares
+`composer.json`, `composer.lock`, and `vendor/` for standalone locked Composer
+installs it can safely reuse. When the baseline and candidate plans match and
+the candidate has the declared outputs, hydration copies them before attempting
+an install.
+
 The separately maintained `homeboy-extensions` repository needs a follow-up:
 add `"download_cache": { "env": "COMPOSER_CACHE_DIR" }` to the composer
 `package_managers` entry, and `"download_cache": { "env": "npm_config_cache" }`

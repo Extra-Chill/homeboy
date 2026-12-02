@@ -50,6 +50,9 @@ cat >"$BIN_DIR/composer" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "$*" >>"${HOMEBOY_FAKE_COMPOSER_LOG:?}"
+if [ -n "${HOMEBOY_FAKE_EXPECT_CACHE:-}" ]; then
+    test "$COMPOSER_CACHE_DIR" = "$HOMEBOY_FAKE_EXPECT_CACHE"
+fi
 if [ ! -e composer.lock ]; then
     printf '%s\n' '{"packages":[]}' >composer.lock
 fi
@@ -59,6 +62,10 @@ exit "${HOMEBOY_FAKE_COMPOSER_EXIT:-0}"
 SH
 cat >"$BIN_DIR/npm" <<'SH'
 #!/usr/bin/env bash
+set -euo pipefail
+if [ -n "${HOMEBOY_FAKE_EXPECT_CACHE:-}" ]; then
+    test "$npm_config_cache" = "$HOMEBOY_WORDPRESS_DOWNLOAD_CACHE/npm"
+fi
 printf '%s\n' "$*" >>"${HOMEBOY_FAKE_NPM_LOG:?}"
 exit 0
 SH
@@ -120,6 +127,19 @@ const expected = ['bash', `${process.env.ROOT_DIR}/scripts/deps/deps-runner.sh`,
 if (JSON.stringify(plan.command) !== JSON.stringify(expected)) {
   throw new Error(`expected ${JSON.stringify(expected)}, got ${JSON.stringify(plan.command)}`);
 }
+if (plan.cache_key_files || plan.outputs) throw new Error('lockless/mixed install must not be keyed');
+if (plan.download_cache?.env !== 'HOMEBOY_WORDPRESS_DOWNLOAD_CACHE') throw new Error('missing download cache');
+NODE
+
+mkdir "$TMP_DIR/php-only"
+cp "$PROJECT_DIR/composer.json" "$TMP_DIR/php-only/"
+cp "$TMP_DIR/existing.lock" "$TMP_DIR/php-only/composer.lock"
+command_json="$(env -u COMPOSER -u COMPOSER_VENDOR_DIR HOMEBOY_COMPONENT_PATH="$TMP_DIR/php-only" \
+    "$ROOT_DIR/scripts/deps/deps-runner.sh" install-command)"
+COMMAND_JSON="$command_json" node <<'NODE'
+const plan = JSON.parse(process.env.COMMAND_JSON);
+if (JSON.stringify(plan.cache_key_files) !== '["composer.json","composer.lock"]') throw new Error('missing Composer cache keys');
+if (plan.outputs?.[0]?.path !== 'vendor' || plan.outputs[0].kind !== 'directory') throw new Error('missing vendor output');
 NODE
 
 assert_clean_worktree() {
@@ -155,9 +175,13 @@ test "$install_status" -eq 42
 assert_clean_worktree
 test ! -e "$PROJECT_DIR/composer.lock"
 
-# Existing lockfiles belong to the component, even when untracked.
+# Existing lockfiles belong to the component, even when untracked. Both tools
+# use the declared persistent download cache unless the operator overrides it.
 cp "$TMP_DIR/existing.lock" "$PROJECT_DIR/composer.lock"
-"$ROOT_DIR/scripts/deps/deps-runner.sh" install >/dev/null
+env -u COMPOSER_CACHE_DIR -u npm_config_cache -u NPM_CONFIG_CACHE \
+    HOMEBOY_WORDPRESS_DOWNLOAD_CACHE="$TMP_DIR/downloads" \
+    HOMEBOY_FAKE_EXPECT_CACHE="$TMP_DIR/downloads/composer" \
+    "$ROOT_DIR/scripts/deps/deps-runner.sh" install >/dev/null
 cmp "$TMP_DIR/existing.lock" "$PROJECT_DIR/composer.lock"
 git -C "$PROJECT_DIR" add composer.lock
 git -C "$PROJECT_DIR" -c user.name=Fixture -c user.email=fixture@example.com commit -qm 'Track Composer lockfile'

@@ -1285,6 +1285,10 @@ fn isolated_gate_setup_shares_declared_download_cache_and_honors_override() {
             }
             let selected = selected_gate_environment(&gate_policy, None).unwrap();
             let home = selected.values.get("HOME").unwrap();
+            assert_eq!(
+                Path::new(&selected.values[homeboy_core::deps::DEPENDENCY_DOWNLOAD_CACHE_ROOT_ENV]),
+                expected.parent().unwrap(),
+            );
             let policy = homeboy_core::deps::DependencyHydrationPolicy {
                 environment: selected.hydration_environment(),
                 ..Default::default()

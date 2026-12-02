@@ -251,6 +251,16 @@ pub(super) fn selected_gate_environment(
             set_isolated_environment_variable(&mut report, &mut values, name, path);
         }
     }
+    if policy.isolate_home || policy.isolate_xdg {
+        // Nested dependency hydration (such as a lint baseline) runs after
+        // HOMEBOY_DATA_DIR has been redirected into the gate's scratch space.
+        values.insert(
+            homeboy_core::deps::DEPENDENCY_DOWNLOAD_CACHE_ROOT_ENV.to_string(),
+            homeboy_core::deps::dependency_download_cache_root()?
+                .display()
+                .to_string(),
+        );
+    }
     let input_store = if policy.data_inputs.is_empty() {
         None
     } else {
