@@ -183,6 +183,12 @@ Runs the test workflow. Common flags: `--skip-lint`, `--coverage`,
 `--coverage-min`, `--analyze`, `--changed-since`, `--ci-job`, `--differential`, `--json-summary`, and trailing
 test-runner args after `--`.
 
+With `--path` pointing to a package inside a repository, dependency setup
+hydrates that package rather than installing dependencies at ancestor workspace
+roots. Lab still stages the whole repository so package-relative references to
+sibling directories work. Use `--skip-deps-hydration` to skip dependency setup
+locally and on Lab; it does not disable the test runner's own runtime setup.
+
 `--differential` classifies a failed candidate against a SHA-keyed local
 measurement of `--differential-base` (default `origin/main`). A cache miss is a
 blocking `no_baseline` verdict unless `--populate-differential-baseline` is

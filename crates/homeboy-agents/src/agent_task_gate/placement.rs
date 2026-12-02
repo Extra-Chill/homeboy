@@ -1909,6 +1909,7 @@ fn hydrate_lab_gate_workspace(
         is_cancelled: Arc::new(|| false),
         on_progress: Arc::new(|_| {}),
         environment: hydration.environment(),
+        ..Default::default()
     };
     let setup = hydrate_gate_dependencies(
         cwd,
