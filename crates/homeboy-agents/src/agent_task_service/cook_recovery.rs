@@ -696,6 +696,8 @@ impl CookRegateInputs {
         }
         if let Some(seconds) = self.gate_timeout_seconds {
             recorded.gate_timeout_seconds = seconds;
+            recorded.gate_environment.timeout_source =
+                Some(crate::agent_task_gate::GateTimeoutSource::Flag);
         }
         if let Some(seconds) = self.gate_no_progress_timeout_seconds {
             recorded.gate_no_progress_timeout_seconds = seconds;
@@ -868,6 +870,11 @@ pub trait CookRecoveryPerformer {
             }
             return self.publish(run_id, &CookPublishRequest::default(), false);
         }
+        if inputs.external_proof.is_none() {
+            if let Some(promotion) = &persisted {
+                validate_regate_timeout(run_id, promotion, inputs)?;
+            }
+        }
         let recipe = super::load_recipe_for_attempt(run_id)?.ok_or_else(|| {
             Error::validation_invalid_argument(
                 "regate",
@@ -934,7 +941,9 @@ pub trait CookRecoveryPerformer {
                         ),
                         // A regate that deferred or timed out again never judged the
                         // candidate; operator-supplied gates are its way forward (#19572).
-                        "next_command": if report.status.gate_deferred() {
+                        "next_command": if let Some(timeout) = promotion_timeout(&report) {
+                            timeout_recovery_command(run_id, &report, &timeout)
+                        } else if report.status.gate_deferred() {
                             regate_recovery_command(run_id)
                         } else {
                             format!("homeboy agent-task status {run_id}")
@@ -993,6 +1002,70 @@ pub trait CookRecoveryPerformer {
             });
         Ok((value, i32::from(!success)))
     }
+}
+
+/// Refuse before admission (and recheck on the daemon before execution): a
+/// replay of the recipe can have a lower budget than the last actual run.
+fn validate_regate_timeout(
+    run_id: &str,
+    promotion: &crate::agent_task_promotion::AgentTaskPromotionReport,
+    inputs: &CookRegateInputs,
+) -> Result<()> {
+    let Some(timeout) = promotion_timeout(promotion) else {
+        return Ok(());
+    };
+    if inputs
+        .gate_timeout_seconds
+        .is_some_and(|seconds| seconds.max(1) > timeout.limit_seconds)
+        && (inputs.gates.is_some() || !timed_out_test_plan(promotion))
+    {
+        return Ok(());
+    }
+    Err(Error::validation_invalid_argument(
+        "gate-timeout-seconds",
+        format!(
+            "Recovery would repeat a timed-out gate without a higher limit. {}",
+            timeout.diagnosis()
+        ),
+        Some(run_id.to_string()),
+        Some(vec![timeout_recovery_command(run_id, promotion, &timeout)]),
+    ))
+}
+
+pub(super) fn promotion_timeout(
+    promotion: &crate::agent_task_promotion::AgentTaskPromotionReport,
+) -> Option<crate::agent_task_gate::GateTimeoutEvidence> {
+    promotion
+        .finalization_blocking_gates()
+        .filter_map(crate::agent_task_gate::AgentTaskGateReport::timeout_evidence)
+        .max_by_key(|timeout| timeout.limit_seconds)
+}
+
+fn timed_out_test_plan(promotion: &crate::agent_task_promotion::AgentTaskPromotionReport) -> bool {
+    promotion.finalization_blocking_gates().any(|gate| {
+        gate.termination == crate::agent_task_gate::AgentTaskGateTermination::TimedOut
+            && matches!(
+                gate.invocation(),
+                Ok(crate::agent_task_gate::AgentTaskGateInvocation::DeclaredTest { .. })
+            )
+    })
+}
+
+pub(super) fn timeout_recovery_command(
+    id: &str,
+    promotion: &crate::agent_task_promotion::AgentTaskPromotionReport,
+    timeout: &crate::agent_task_gate::GateTimeoutEvidence,
+) -> String {
+    let id = homeboy_core::error::posix_quote_arg(id);
+    let replacement = if timed_out_test_plan(promotion) {
+        " --verify '<COMMAND>'"
+    } else {
+        ""
+    };
+    format!(
+        "homeboy agent-task recover {id} --regate{replacement} --gate-timeout-seconds {}",
+        timeout.suggested_seconds
+    )
 }
 
 /// `agent-task recover` output.
@@ -2311,6 +2384,11 @@ fn plan_recovery_step(
                 result["gate_job_adoption"] = adoption;
             }
             report.result = Some(result);
+        }
+    }
+    if report.step == CookRecoveryStep::Regate && regate_inputs.external_proof.is_none() {
+        if let Some(promotion) = super::cook_promotion::persisted_promotion_for_attempt(run_id)? {
+            validate_regate_timeout(run_id, &promotion, &regate_inputs)?;
         }
     }
     let continuation = !overrides.is_empty()

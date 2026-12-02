@@ -272,10 +272,72 @@ pub enum AgentTaskGateEnvironmentMode {
     Replace,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GateTimeoutSource {
+    #[default]
+    Default,
+    Flag,
+    Component,
+    TestPlan,
+    ContentionRetry,
+    Recorded,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GateTimeoutEvidence {
+    pub limit_seconds: u64,
+    pub source: GateTimeoutSource,
+    pub suggested_seconds: u64,
+}
+
+impl GateTimeoutEvidence {
+    pub(crate) fn new(limit: Duration, source: GateTimeoutSource, elapsed: Duration) -> Self {
+        let ceil_seconds = |duration: Duration| {
+            duration
+                .as_secs()
+                .saturating_add(u64::from(duration.subsec_nanos() != 0))
+        };
+        let limit_seconds = ceil_seconds(limit);
+        Self {
+            limit_seconds,
+            source,
+            suggested_seconds: ceil_seconds(elapsed.saturating_mul(2))
+                .max(limit_seconds.saturating_add(1)),
+        }
+    }
+
+    pub(crate) fn diagnosis(&self) -> String {
+        let source = match self.source {
+            GateTimeoutSource::Default => "built-in default",
+            GateTimeoutSource::Flag => "flag --gate-timeout-seconds",
+            GateTimeoutSource::Component => "component agent_task.gate_timeout_seconds",
+            GateTimeoutSource::TestPlan => "declared test plan",
+            GateTimeoutSource::ContentionRetry => "contention retry",
+            GateTimeoutSource::Recorded => "recorded promotion; original source unavailable",
+        };
+        let remedy = if self.source == GateTimeoutSource::TestPlan {
+            "Raise the declared test plan's suite timeout before rerunning it".to_string()
+        } else {
+            format!(
+                "Rerun Cook with `--gate-timeout-seconds {0}`, recover with `--regate --gate-timeout-seconds {0}`, or set `agent_task.gate_timeout_seconds` to {0} in the component config for future Cooks",
+                self.suggested_seconds
+            )
+        };
+        format!(
+            "Wall-clock limit: {}s ({source}). {remedy}.",
+            self.limit_seconds
+        )
+    }
+}
+
 /// A portable gate environment contract. `variables` are deliberate non-secret
 /// inputs; secrets remain outside reports and this policy.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentTaskGateEnvironmentPolicy {
+    /// Provenance of the wall-clock budget passed alongside this policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_source: Option<GateTimeoutSource>,
     /// Explicit controller-owned Lab placement. Omission preserves local gates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lab_runner: Option<String>,
@@ -438,6 +500,7 @@ fn default_toolchain_probe_arguments() -> Vec<String> {
 impl Default for AgentTaskGateEnvironmentPolicy {
     fn default() -> Self {
         Self {
+            timeout_source: None,
             lab_runner: None,
             mode: AgentTaskGateEnvironmentMode::Inherit,
             variables: BTreeMap::new(),
@@ -797,6 +860,8 @@ pub struct AgentTaskGateReport {
     /// controller wall-clock or progress-deadline termination.
     #[serde(default)]
     pub termination: AgentTaskGateTermination,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<GateTimeoutEvidence>,
     /// Signal that terminated the gate process, when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal: Option<i32>,
@@ -1176,6 +1241,7 @@ impl AgentTaskGateEnvironment {
             .map(|variable| (variable.name.clone(), variable.value.clone()))
             .collect();
         AgentTaskGateEnvironmentPolicy {
+            timeout_source: None,
             lab_runner: self.lab_runner.clone(),
             requirements: AgentTaskGateRequirements {
                 host_tools: Vec::new(),
@@ -1621,6 +1687,7 @@ impl AgentTaskGateReport {
             invocation,
             exit_code,
             termination: AgentTaskGateTermination::Completed,
+            timeout: None,
             signal: None,
             test_execution_outcome: None,
             test_artifacts: Vec::new(),
@@ -1690,6 +1757,7 @@ impl AgentTaskGateReport {
             invocation,
             exit_code: 0,
             termination: AgentTaskGateTermination::Completed,
+            timeout: None,
             signal: None,
             test_execution_outcome: None,
             stdout: String::new(),

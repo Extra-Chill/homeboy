@@ -1082,6 +1082,7 @@ pub(super) fn dispatch(
         }
         error.details["artifact_ref"] = serde_json::json!(receipt.artifact_ref);
         let mut report = non_execution_report(request, &error);
+        report.timeout = receipt.report.timeout;
         report.setup = setup_attempts;
         return Ok(report);
     }
@@ -1635,7 +1636,16 @@ fn execute_with_context_and_resources(
             "outcome": failed,
         }));
         run_dir.finish(false);
+        let timed_out =
+            failed.termination == homeboy_core::deps::DependencyHydrationTermination::TimedOut;
         return failed_lab_gate_setup_receipt(&request, context, setup, None).map(|mut receipt| {
+            if timed_out {
+                receipt.report.timeout = Some(GateTimeoutEvidence::new(
+                    budget.limit,
+                    request.environment.timeout_source.unwrap_or_default(),
+                    budget.elapsed(),
+                ));
+            }
             receipt
                 .report
                 .lab_receipt
@@ -1789,10 +1799,10 @@ impl LabGateBudget {
     fn limit_note(
         &self,
         termination: AgentTaskGateTermination,
+        limit: u64,
         gate_elapsed: Duration,
         setup_elapsed: Duration,
     ) -> Option<String> {
-        let limit = self.limit.as_secs();
         let setup = setup_elapsed.as_secs();
         let elapsed = gate_elapsed.as_secs();
         match termination {
@@ -1813,7 +1823,12 @@ impl LabGateBudget {
         gate_elapsed: Duration,
         setup_elapsed: Duration,
     ) {
-        let Some(note) = self.limit_note(report.termination, gate_elapsed, setup_elapsed) else {
+        let limit = report
+            .timeout
+            .as_ref()
+            .map_or(self.limit.as_secs(), |timeout| timeout.limit_seconds);
+        let Some(note) = self.limit_note(report.termination, limit, gate_elapsed, setup_elapsed)
+        else {
             return;
         };
         report.stderr = if report.stderr.is_empty() {
@@ -3135,6 +3150,7 @@ mod tests {
                 );
                 let mut request = request(temp.path());
                 request.timeout_seconds = 3;
+                request.environment.timeout_source = Some(GateTimeoutSource::Component);
                 request.argv = vec!["sh".to_string(), "-c".to_string(), command.to_string()];
 
                 let receipt = execute_with_context(request, temp.path(), &lab_context()).unwrap();
@@ -3175,6 +3191,17 @@ mod tests {
                     evidence.summary
                 );
                 assert_eq!(evidence.stdout_tail, "started");
+                let timeout = report.timeout.as_ref().unwrap();
+                assert_eq!(timeout.source, GateTimeoutSource::Component);
+                assert_eq!(timeout.limit_seconds, 3);
+                assert!(timeout.suggested_seconds >= 6);
+                assert!(evidence
+                    .summary
+                    .contains("component agent_task.gate_timeout_seconds"));
+                assert!(evidence.summary.contains(&format!(
+                    "--gate-timeout-seconds {}",
+                    timeout.suggested_seconds
+                )));
             }
         });
     }

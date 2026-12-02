@@ -335,6 +335,14 @@ pub(crate) fn resolve_cook_repository(
     let Some((component, root)) = selected else {
         return Ok(None);
     };
+    if args.gates.gate_timeout_seconds.is_none() {
+        args.gates.component_gate_timeout_seconds =
+            homeboy::core::component::portable::discover_from_portable(Path::new(
+                &component.local_path,
+            ))
+            .and_then(|portable| portable.agent_task.gate_timeout_seconds)
+            .or(component.agent_task.gate_timeout_seconds);
+    }
     Ok(root.map(|root| {
         let remote = homeboy::core::git::resolve_default_remote(&root);
         let origin_url = if remote == "origin" {

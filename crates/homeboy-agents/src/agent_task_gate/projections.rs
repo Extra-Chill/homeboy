@@ -85,6 +85,30 @@ impl AgentTaskGateReport {
     pub fn non_execution_cause(&self) -> Option<String> {
         self.lab_receipt.as_ref().and_then(lab_non_execution_cause)
     }
+
+    pub(crate) fn timeout_evidence(&self) -> Option<GateTimeoutEvidence> {
+        if let Some(timeout) = self.timeout {
+            return Some(timeout);
+        }
+        // Older persisted promotions recorded the effective limit in the
+        // supervisor summary. Use that limit instead of replaying the recipe's
+        // potentially smaller budget after a contention retry or regate.
+        if self.termination != AgentTaskGateTermination::TimedOut {
+            return None;
+        }
+        let (_, summary) = self
+            .failure_evidence
+            .as_ref()?
+            .summary
+            .split_once("wall-clock limit of ")?;
+        let (millis, _) = summary.split_once(" ms exceeded")?;
+        let limit = Duration::from_millis(millis.parse().ok()?);
+        Some(GateTimeoutEvidence::new(
+            limit,
+            GateTimeoutSource::Recorded,
+            limit,
+        ))
+    }
 }
 
 pub(super) fn gate_result_summary(report: &AgentTaskGateReport, command: &str) -> String {
@@ -101,6 +125,13 @@ pub(super) fn gate_result_summary(report: &AgentTaskGateReport, command: &str) -
         report.status,
         AgentTaskGateStatus::Deferred | AgentTaskGateStatus::Unavailable
     ) {
+        if let Some(timeout) = report.timeout_evidence() {
+            return format!(
+                "deterministic gate {} timed out without reaching a verdict; {}",
+                report.id,
+                timeout.diagnosis()
+            );
+        }
         // A supervision stop ran but reached no verdict: name the limit, not
         // the (possibly private) command.
         let limit = match report.termination {

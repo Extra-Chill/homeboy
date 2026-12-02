@@ -811,6 +811,7 @@ fn isolated_gate_shared_closure_resolves_installed_metadata_and_rejects_unsafe_p
 fn replacing_gate_environment_preserves_declared_variables_and_reports_policy() {
     let temp = tempfile::tempdir().expect("tempdir");
     let policy = AgentTaskGateEnvironmentPolicy {
+        timeout_source: None,
         lab_runner: None,
         mode: AgentTaskGateEnvironmentMode::Replace,
         variables: BTreeMap::from([("DECLARED_INPUT".to_string(), "kept".to_string())]),
