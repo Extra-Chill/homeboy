@@ -460,7 +460,7 @@ fn test_review_form() -> crate::agent_task_review_dossier::AiFilledReviewForm {
 fn supplied_test_review_form() -> AgentTaskSuppliedReviewForm {
     AgentTaskSuppliedReviewForm {
         form: test_review_form(),
-        tool: "review-form-tool".to_string(),
+        tool: "review-fixture-tool".to_string(),
         model: "openai/gpt-5.6-sol".to_string(),
         operator: "fixture-operator".to_string(),
     }
@@ -4272,7 +4272,8 @@ fn detached_dispatch_carries_pending_operator_feedback_to_the_executing_engine()
         );
         assert!(request
             .instructions
-            .ends_with("Address the operator feedback."));
+            .contains("Address the operator feedback."));
+        assert!(request.instructions.contains("rebase onto main"));
         assert_eq!(
             request.inputs["homeboy"]["cook_feedback"][0]["text"],
             "rebase onto main"
@@ -6512,7 +6513,7 @@ fn cook_recovery_operator_feedback_reaches_dispatch_and_survives_pre_execution_f
                 .unwrap();
             assert_eq!(items.len(), 2);
             assert_eq!(items[0]["text"], "operator guidance");
-            assert!(!request.instructions.contains("operator guidance"));
+            assert!(request.instructions.contains("operator guidance"));
             let store =
                 CookFeedbackStore::new(context.lifecycle_store.as_ref().unwrap().data_root());
             let feedback = store.list(items[0]["cook_id"].as_str().unwrap()).unwrap();
@@ -11727,7 +11728,7 @@ fn recover_selects_regate_only_for_unjudged_complete_candidates() {
 /// #19788: a recovery step that reproduces the identical deterministic gate
 /// blocker on the identical candidate is not offered or admitted again.
 /// `recover` names the blocker, the attempts that repeated it and the operator
-/// action; status stops advertising `recover`; `--unblock` admits it once more.
+/// action; status stops advertising `recover`; `--replace --reason` admits it once more.
 #[test]
 fn recover_stops_when_recovery_reproduces_the_same_deterministic_blocker() {
     use crate::agent_task_service::{CookRecoveryRequest, CookRecoveryStep};
@@ -11800,7 +11801,7 @@ fn recover_stops_when_recovery_reproduces_the_same_deterministic_blocker() {
         assert!(failure["details"]["operator_action"]
             .as_str()
             .unwrap()
-            .contains("--unblock"));
+            .contains("--replace --reason"));
 
         let context =
             crate::agent_task_service::cook_failure_context(cook, Some(run), &second.status)
@@ -12258,11 +12259,9 @@ fn regate_local_placement_overrides_the_recorded_lab_runner() {
 }
 
 /// #18042 / #18075: an interrupted regate leaves a start fence whose owner is
-/// gone. The next `recover --regate` is admitted without interrupted-rerun or
-/// external-proof authorization, re-runs the recorded gates once, and records
-/// why the fence was superseded.
+/// gone. Require a reason before rerunning gates and keep it with the proof.
 #[test]
-fn regate_after_interrupted_regate_fence_runs_without_extra_authorization() {
+fn regate_after_interrupted_regate_fence_requires_reason() {
     with_corrected_gate_failure(false, |mut options, _| {
         let run_id = options.identity.initial_run_id.clone();
         persist_deferred_fixture(&run_id);
@@ -12291,15 +12290,16 @@ fn regate_after_interrupted_regate_fence_runs_without_extra_authorization() {
         })
         .unwrap();
 
-        let (report, exit) = crate::agent_task_service::recover_cook(
-            &run_id,
-            crate::agent_task_service::CookRecoveryRequest {
-                regate: true,
-                ..Default::default()
-            },
-            &ReplacementOnlyRecoveryPerformer,
-        )
-        .unwrap();
+        let (refused, exit) = recover_regate_with_reason(&run_id, false, None);
+        assert_ne!(exit, 0, "{refused:#?}");
+        assert!(refused.failure.unwrap()["message"]
+            .as_str()
+            .unwrap()
+            .contains("requires --reason"));
+        assert!(!ledger.exists());
+        assert!(!replacement_gate_fence(&run_id).is_null());
+        let (report, exit) =
+            recover_regate_with_reason(&run_id, false, Some("rerun interrupted gate"));
         assert_eq!(exit, 0, "{report:#?}");
         assert_eq!(
             report.step,
@@ -12316,6 +12316,10 @@ fn regate_after_interrupted_regate_fence_runs_without_extra_authorization() {
         assert_eq!(
             promotion.provenance["replacement_gate_execution_recovery"]["superseded_by"],
             "regate"
+        );
+        assert_eq!(
+            promotion.provenance["replacement_gate_execution_recovery"]["operator_authorization"],
+            "rerun interrupted gate"
         );
     });
 }
@@ -12389,7 +12393,12 @@ impl crate::agent_task_gate::placement::LabGateTransport for FakeLabRunner {
         let Some(finished) = self.finished_gate.lock().unwrap().clone() else {
             return Ok(None);
         };
-        let mut receipt = self.run_gate(cwd, request, None, Some(&finished.ledger))?;
+        // This local stand-in represents a receipt produced by the old daemon job,
+        // not a fresh dispatch by the recovering controller.
+        let mut receipt =
+            crate::agent_task_gate::execution_start::without_candidate_tracking(|| {
+                self.run_gate(cwd, request, None, Some(&finished.ledger))
+            })?;
         if finished.foreign_candidate {
             if let crate::agent_task_promotion::AgentTaskPromotionCandidate::Git { fingerprint } =
                 &mut receipt.candidate
@@ -12617,11 +12626,23 @@ fn recover_regate(
     run_id: &str,
     preflight: bool,
 ) -> (crate::agent_task_service::CookRecoveryReport, i32) {
+    recover_regate_with_reason(run_id, preflight, None)
+}
+
+fn recover_regate_with_reason(
+    run_id: &str,
+    preflight: bool,
+    reason: Option<&str>,
+) -> (crate::agent_task_service::CookRecoveryReport, i32) {
     crate::agent_task_service::recover_cook(
         run_id,
         crate::agent_task_service::CookRecoveryRequest {
             regate: true,
             preflight,
+            regate_inputs: crate::agent_task_service::CookRegateInputs {
+                interrupted_rerun_authorization: reason.map(str::to_owned),
+                ..Default::default()
+            },
             ..Default::default()
         },
         &ReplacementOnlyRecoveryPerformer,
@@ -12674,7 +12695,8 @@ fn regate_reports_a_gate_the_daemon_admitted_after_its_controller_died() {
         assert_eq!(job["status"], "succeeded");
         assert_eq!(job["running"], false);
 
-        let (report, exit) = recover_regate(&run_id, false);
+        let (report, exit) =
+            recover_regate_with_reason(&run_id, false, Some("receipt unavailable"));
         assert_eq!(exit, 0, "{report:#?}");
         assert_eq!(std::fs::read_to_string(&ledger).unwrap().lines().count(), 1);
         let record = test_lifecycle_store().read_record(&run_id).unwrap();
@@ -12735,7 +12757,11 @@ fn regate_reuses_a_finished_gate_job_only_for_the_same_candidate() {
                 assert!(!daemon_ledger.exists(), "preflight reads no receipt");
             }
 
-            let (report, exit) = recover_regate(&run_id, false);
+            let (report, exit) = recover_regate_with_reason(
+                &run_id,
+                false,
+                foreign_candidate.then_some("run against the recorded candidate"),
+            );
             assert_eq!(exit, 0, "{report:#?}");
             if foreign_candidate {
                 assert_eq!(std::fs::read_to_string(&ledger).unwrap().lines().count(), 1);
@@ -18728,4 +18754,126 @@ fn gated_policy_failure_candidate_publishes_instead_of_retrying() {
         );
         assert!(performer.created.get(), "recover opens the pull request");
     });
+}
+
+#[test]
+fn gated_candidate_feedback_recovery_reserves_a_revision_or_names_the_handoff() {
+    use crate::agent_task_feedback::{CookFeedbackStore, FeedbackState};
+    use crate::agent_task_service::CookRecoveryStep;
+    use homeboy_control_plane_contract::{ControlPlaneAction, ControlPlaneActionAvailability};
+    const PR: &str = "https://github.com/example/project/pull/42";
+
+    for max_attempts in [1, 2] {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let cook_id = "cook-green-feedback";
+            let target = tempfile::tempdir().unwrap();
+            let mut options =
+                batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
+            options.retry_policy.max_attempts = max_attempts;
+            options.identity.initial_plan.tasks[0].workspace.task_url = Some(PR.into());
+            let run_id = options.identity.initial_run_id.as_str();
+            persist_initial_recipe(&options).unwrap();
+            super::super::materialize_initial_cook_attempt(&options).unwrap();
+            let store = test_lifecycle_store();
+            let feedback = CookFeedbackStore::new(store.data_root());
+            let submit = |key, text| {
+                feedback
+                    .submit(cook_id, "reviewed", "operator", "review", text, key)
+                    .unwrap()
+            };
+            submit("early", "Include an example");
+            let mut dispatch_plan = options.identity.initial_plan.clone();
+            let (_, snapshot) = crate::agent_task_feedback::hand_off_for_detached_dispatch(
+                &mut dispatch_plan,
+                &store,
+                cook_id,
+            )
+            .unwrap();
+            feedback
+                .acknowledge_attempt(cook_id, &snapshot, Some(run_id))
+                .unwrap();
+            assert_eq!(
+                feedback.list(cook_id).unwrap()[0]
+                    .consumed_by_attempt_id
+                    .as_deref(),
+                Some(run_id)
+            );
+            assert!(feedback.list(cook_id).unwrap()[0].consumed_at.is_some());
+
+            seed_substantive_candidate_aggregate(
+                run_id,
+                &options.identity.initial_plan,
+                &target.path().join("candidate.patch"),
+                "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n",
+            );
+            let applied = promotion_with_existing_path(run_id, target.path());
+            agent_task_lifecycle::record_promotion(run_id, serde_json::to_value(applied).unwrap())
+                .unwrap();
+            agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
+                record.set_state_for_test(
+                    homeboy_lifecycle_contract::RunExecutionState::CandidateRecoverable,
+                );
+            })
+            .unwrap();
+            assert_eq!(
+                super::super::plan_cook_recovery(cook_id).unwrap().step,
+                CookRecoveryStep::Publish
+            );
+
+            submit("late", "Cover the other case too");
+            let late = &feedback.list(cook_id).unwrap()[1];
+            assert_eq!(late.state, FeedbackState::Pending);
+            assert!(late.consumed_at.is_none() && late.consumed_by_attempt_id.is_none());
+            let plan = super::super::plan_cook_recovery(cook_id).unwrap();
+            let context = super::super::cook_promotion::cook_failure_context_with_probe_policy(
+                &CookRecipeStore::for_lifecycle_store(&store),
+                &store,
+                cook_id,
+                Some(run_id),
+                &plan.status,
+                false,
+            )
+            .unwrap();
+            assert_eq!(context.recovery_step.as_ref(), Some(&plan.step));
+            if max_attempts == 1 {
+                let CookRecoveryStep::FeedbackHandoff { command } = plan.step else {
+                    panic!("{:?}", plan.step)
+                };
+                assert!(command.contains(&format!("cook --task-url {PR}")));
+                assert!(context
+                    .legal_actions
+                    .iter()
+                    .any(|action| action.command == command));
+                return;
+            }
+
+            assert!(matches!(plan.step, CookRecoveryStep::Retry { .. }));
+            assert!(context
+                .legal_actions
+                .iter()
+                .any(|action| action.command.contains("agent-task recover ")));
+            let status = super::super::control_plane_run(run_id).unwrap();
+            assert!(status
+                .action_eligibility
+                .unwrap()
+                .actions
+                .iter()
+                .any(|action| action.action == ControlPlaneAction::Recover
+                    && action.availability == ControlPlaneActionAvailability::Available));
+            let (report, code) = super::super::recover_cook(
+                cook_id,
+                Default::default(),
+                &crate::recovery_action::ControlPlaneRecoveryPerformer,
+            )
+            .unwrap();
+            assert_eq!(code, 0, "{:?}", report.failure);
+            let recipe = super::super::load_recipe(cook_id).unwrap();
+            assert_eq!(recipe.attempts.len(), 2);
+            assert_ne!(recipe.attempts[1].run_id, run_id);
+            assert_eq!(
+                recipe.attempts[1].plan.tasks[0].inputs["cook_loop"]["operator_feedback"],
+                true
+            );
+        });
+    }
 }

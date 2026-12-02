@@ -2155,17 +2155,20 @@ fn record_health_reports_unsupported_and_malformed_records_as_malformed() {
         // The validated writer refuses a malformed typed handoff, so both
         // corruptions are planted through the raw injector (#11446).
         let validation_error = rewrite_record_for_test("malformed-typed-pending", |record| {
-            record.lab_handoff = Some(AgentTaskLabHandoff {
-                state: AgentTaskLabHandoffState::Pending,
-                runner_id: "homeboy-lab".to_string(),
-                submission_key: None,
-                payload_fingerprint: None,
-                runner_job_id: None,
-                submitted_at: Some("invalid".to_string()),
-                acceptance_deadline_at: None,
-                accepted_at: None,
-                expired_at: None,
-            });
+            record.set_lab_handoff(
+                &crate::agent_task_lifecycle::SealedWrite::for_test(),
+                Some(AgentTaskLabHandoff {
+                    state: AgentTaskLabHandoffState::Pending,
+                    runner_id: "homeboy-lab".to_string(),
+                    submission_key: None,
+                    payload_fingerprint: None,
+                    runner_job_id: None,
+                    submitted_at: Some("invalid".to_string()),
+                    acceptance_deadline_at: None,
+                    accepted_at: None,
+                    expired_at: None,
+                }),
+            );
         })
         .expect_err("validated test rewrite rejects malformed typed handoff");
         assert_eq!(validation_error.code, ErrorCode::InternalJsonError);

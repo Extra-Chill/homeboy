@@ -337,6 +337,72 @@ fn libtest_environment_names_are_not_diagnostics() {
     );
 }
 
+/// Nextest status lines are test metadata: a passing test named after an
+/// environment signature is not a diagnostic, and FAIL/TIMEOUT/signal lines
+/// are failed tests, while a real diagnostic line still reads as environment.
+#[test]
+fn nextest_status_lines_classify_as_test_metadata() {
+    const PASS_ENV_NAME: &str = "        PASS [   0.169s] (1701/4416) homeboy-agents cook_delivery::tests::stored_gates_deferred_reads_as_gate_environment_unavailable";
+    const TIMEOUT: &str = "     TIMEOUT [ 120.238s] (2075/4416) homeboy-agents agent_task_service::cook::tests::unavailable_gates_regate_the_same_candidate_before_settling";
+    const FAIL: &str =
+        "        FAIL [   0.004s] (12/4416) homeboy-cli commands::cook::tests::renders_summary";
+    const SIGKILL: &str = "     SIGKILL [   3.100s] homeboy::cli_binary daemon_chaos::enospc_kill";
+    const SLOW: &str =
+        "        SLOW [>  60.000s] (───────) homeboy-agents workspace::staging_enospc_is_retryable";
+    const SUMMARY: &str = "     Summary [ 121.004s] 2082 tests run: 2081 passed, 1 timed out, 0 skipped; gate_environment_unavailable";
+    const ENOSPC: &str = "error: failed to write /tmp/out: No space left on device (os error 28)";
+    let cases: [(&[&str], AgentTaskGateFailureClassification, &[&str]); 5] = [
+        (
+            &[PASS_ENV_NAME, SLOW, TIMEOUT, SUMMARY],
+            AgentTaskGateFailureClassification::CandidateCode,
+            &["agent_task_service::cook::tests::unavailable_gates_regate_the_same_candidate_before_settling"],
+        ),
+        (
+            &[PASS_ENV_NAME, FAIL, SIGKILL, FAIL, SUMMARY],
+            AgentTaskGateFailureClassification::CandidateCode,
+            &[
+                "commands::cook::tests::renders_summary",
+                "daemon_chaos::enospc_kill",
+            ],
+        ),
+        (
+            &[PASS_ENV_NAME, SLOW, SUMMARY],
+            AgentTaskGateFailureClassification::CandidateCode,
+            &[],
+        ),
+        (
+            &[PASS_ENV_NAME, ENOSPC],
+            AgentTaskGateFailureClassification::Environment,
+            &[],
+        ),
+        (
+            &[PASS_ENV_NAME, TIMEOUT, ENOSPC],
+            AgentTaskGateFailureClassification::Environment,
+            &["agent_task_service::cook::tests::unavailable_gates_regate_the_same_candidate_before_settling"],
+        ),
+    ];
+    for (lines, classification, failed) in cases {
+        let stderr = lines.join("\n");
+        let evidence = gate_failure_evidence("cargo nextest run --lib", 100, "", &stderr, None);
+        assert_eq!(evidence.classification, classification, "{stderr}");
+        let ids: Vec<&str> = evidence
+            .failed_tests
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(ids, failed, "{stderr}");
+        assert!(!evidence.summary.contains("PASS"), "{}", evidence.summary);
+        for id in failed {
+            if classification == AgentTaskGateFailureClassification::CandidateCode {
+                assert!(evidence.summary.contains(id), "{}", evidence.summary);
+            }
+        }
+        if classification == AgentTaskGateFailureClassification::Environment {
+            assert!(evidence.summary.contains(ENOSPC), "{}", evidence.summary);
+        }
+    }
+}
+
 #[test]
 fn libtest_failed_tests_outrank_environment_signature_mentions() {
     let stdout = "test workspace::staging_enospc_is_retryable ... ok\ntest refresh_with_active_jobs ... FAILED\ntest result: FAILED. 1 passed; 1 failed\n";

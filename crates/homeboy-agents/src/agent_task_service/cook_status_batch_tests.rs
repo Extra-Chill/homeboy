@@ -59,17 +59,20 @@ fn lab_attempt(
         chrono::Utc::now().to_rfc3339(),
     );
     record.lifecycle = RunLifecycleRecord::with_execution_state(state);
-    record.lab_handoff = Some(AgentTaskLabHandoff {
-        state: AgentTaskLabHandoffState::Accepted,
-        runner_id: "homeboy-lab".to_string(),
-        submission_key: None,
-        payload_fingerprint: None,
-        runner_job_id: Some(format!("{run_id}-job")),
-        submitted_at: None,
-        acceptance_deadline_at: None,
-        accepted_at: Some(chrono::Utc::now().to_rfc3339()),
-        expired_at: None,
-    });
+    record.set_lab_handoff(
+        &crate::agent_task_lifecycle::SealedWrite::for_test(),
+        Some(AgentTaskLabHandoff {
+            state: AgentTaskLabHandoffState::Accepted,
+            runner_id: "homeboy-lab".to_string(),
+            submission_key: None,
+            payload_fingerprint: None,
+            runner_job_id: Some(format!("{run_id}-job")),
+            submitted_at: None,
+            acceptance_deadline_at: None,
+            accepted_at: Some(chrono::Utc::now().to_rfc3339()),
+            expired_at: None,
+        }),
+    );
     record.metadata = json!({ "cook_id": cook_id, "cook_attempt": attempt });
     record.set_state_for_test(state);
     store.write_record(&record).expect("write attempt");

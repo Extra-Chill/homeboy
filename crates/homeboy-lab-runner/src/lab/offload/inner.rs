@@ -326,6 +326,7 @@ pub(crate) struct LabDispatchExecutionContext<'a> {
     pub(crate) runner_status: &'a RunnerStatusReport,
     pub(crate) source_path: std::path::PathBuf,
     pub(crate) remote_cwd: String,
+    pub(crate) review_subdirectory: Option<std::path::PathBuf>,
     pub(crate) command: Vec<String>,
     pub(crate) remote_command: Vec<String>,
     pub(crate) accepted_extension_settings: Vec<String>,
@@ -387,7 +388,10 @@ fn lab_runner_exec_options(
     RunnerExecOptions {
         execution_context:
             homeboy_core::runner_job_execution_context::RunnerJobExecutionContext::local(executable),
-        cwd: Some(context.remote_cwd.clone()),
+        cwd: Some(workspace_command_cwd(
+            &context.remote_cwd,
+            context.review_subdirectory.as_deref(),
+        )),
         project_id: None,
         allow_diagnostic_ssh: false,
         diagnostic_ssh_timeout: None,
@@ -1989,6 +1993,7 @@ pub(crate) fn run_lab_offload_inner(
         changed_since_preflight,
         synced,
         remote_cwd,
+        review_subdirectory,
         workspace_mapping,
         path_materialization_plan,
         source_snapshot,
@@ -2007,6 +2012,11 @@ pub(crate) fn run_lab_offload_inner(
         runtime_overlay_env,
         runtime_overlay_metadata,
     } = workspace_stage;
+    let source_path = if review_subdirectory.is_some() {
+        Path::new(&synced.local_path).to_path_buf()
+    } else {
+        source_path
+    };
     plan = next_plan;
     if agent_task_run_id != pre_acceptance_run_id {
         return Err(Error::internal_unexpected(
@@ -2092,6 +2102,7 @@ pub(crate) fn run_lab_offload_inner(
             plan,
             agent_task_run_id.as_deref(),
             component_id.as_deref(),
+            review_subdirectory.as_deref(),
         )?;
     drop(dependency_hydration_timer);
     let dependency_hydration = recorded_dependency_hydration.hydration;
@@ -2403,6 +2414,7 @@ pub(crate) fn run_lab_offload_inner(
         runner_status: &runner_status,
         source_path,
         remote_cwd,
+        review_subdirectory,
         command,
         remote_command,
         accepted_extension_settings,
@@ -2894,6 +2906,7 @@ mod tests {
             runner_status: &runner_status,
             source_path: std::path::PathBuf::from("/controller/app"),
             remote_cwd: "/runner/app".to_string(),
+            review_subdirectory: None,
             command: vec!["/runner/admitted-homeboy".to_string(), "bench".to_string()],
             remote_command: Vec::new(),
             accepted_extension_settings: Vec::new(),
@@ -3281,7 +3294,7 @@ mod tests {
 
             let record = homeboy_agents::agent_task_lifecycle::reconcile_status(run_id)
                 .expect("persisted local fallback");
-            assert!(record.lab_handoff.is_none());
+            assert!(record.lab_handoff().is_none());
             assert!(record.runner_id().is_none());
             assert!(record.runner_job_id().is_none());
             assert_eq!(

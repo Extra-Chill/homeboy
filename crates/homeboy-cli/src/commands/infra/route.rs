@@ -11,6 +11,7 @@ use homeboy::core::lab_routing::{
 use homeboy::core::parsed_command_preflight::controller_execution_denied_error as lab_policy_unavailable;
 use homeboy::core::redaction::RedactionPolicy;
 use homeboy::core::Error;
+use homeboy::runner::lab_staging_controller::{LabStagingSource, GENERIC_LAB_REPLAY_SCHEMA};
 use homeboy::runner::runners::{self, RunnerExecOptions};
 use homeboy_lab_contract::lab::transport_failure::{
     preacceptance_transport_error, LabJobAcceptanceDisposition, LabTransportOperation,
@@ -102,7 +103,7 @@ pub(crate) fn route_after_parse_with_provenance(
             if let Some(exit_code) = crate::commands::review::detach_changed_only_summary(
                 review,
                 normalized_args,
-                !cli.detach_after_handoff,
+                !cli.detach_after_handoff(),
             )? {
                 return Ok(Some(exit_code));
             }
@@ -383,7 +384,7 @@ fn dispatch_materialized_lab_command(
         .portability_contract()
         .lab_command()
         .is_some_and(|contract| contract.routing_policy.read_only_polling);
-    let detach_after_handoff = cli.detach_after_handoff && !read_only_polling;
+    let detach_after_handoff = cli.detach_after_handoff() && !read_only_polling;
     let needs_generic_detached_handoff = lab_command.is_some()
         && route_runner_id.is_some()
         && detach_after_handoff
@@ -1168,7 +1169,7 @@ fn report_unmaterialized_cook_admission(
 ) -> homeboy::core::Result<i32> {
     let cook_id = &record.run_id;
     let blocker = homeboy::agents::agent_task_service::ensure_scheduling_daemon();
-    if !cli.detach_after_handoff && blocker.is_none() {
+    if !cli.detach_after_handoff() && blocker.is_none() {
         let (output, exit_code) =
             crate::commands::agent_task::status::wait_for_terminal_status(cook_id)?;
         let stdout = serde_json::to_string_pretty(&output).map_err(|error| {
@@ -2812,7 +2813,7 @@ fn reject_deferred_terminal_wait(
     cli: &Cli,
     preflight: &homeboy::core::parsed_command_preflight::ParsedCommandPreflightResult,
 ) -> homeboy::core::Result<()> {
-    if cli.detach_after_handoff
+    if cli.detach_after_handoff()
         || preflight.deferred_workload
             != homeboy::core::parsed_command_preflight::DeferredWorkloadDecision::Defer
     {
@@ -3058,7 +3059,7 @@ fn run_split_placement_cook_with_runtime(
         return Ok(None);
     }
     let Some(runner_id) = runner_id else {
-        if cli.detach_after_handoff {
+        if cli.detach_after_handoff() {
             return Err(Error::validation_invalid_argument(
                 "runner",
                 "a detached Cook requires an eligible Lab runner; controller-local execution was not authorized",
@@ -3097,7 +3098,7 @@ fn run_split_placement_cook_with_runtime(
             allow_local_fallback: cli.runner.is_none() && cli.placement.allows_local_fallback(),
             allow_dirty_lab_workspace: cli.allow_dirty_lab_workspace,
             skip_deps_hydration: cli.skip_deps_hydration,
-            detach_after_handoff: cli.detach_after_handoff,
+            detach_after_handoff: cli.detach_after_handoff(),
             source_path,
             job_overrides: lab_job_overrides(cli)?,
             progress_reporter: progress_reporter.clone(),
@@ -3882,8 +3883,6 @@ struct GenericDetachedLabHandoff {
     plan: homeboy::agents::agent_task_schedule::AgentTaskPlan,
 }
 
-const GENERIC_LAB_COMMAND_REPLAY_SCHEMA: &str = "homeboy/generic-lab-command-replay/v1";
-
 #[derive(Debug, serde::Deserialize)]
 struct GenericLabCommandReplay {
     schema: String,
@@ -3952,7 +3951,8 @@ fn materialize_generic_detached_lab_handoff(
 ) -> homeboy::core::Result<GenericDetachedLabHandoff> {
     let run_id =
         explicit_run_id(args).unwrap_or_else(|| format!("lab-offload-{}", uuid::Uuid::new_v4()));
-    let canonical_root = source_path.canonicalize().map_err(|error| {
+    let source = LabStagingSource::resolve(command, args, source_path)?;
+    let canonical_root = source.canonical_root.canonicalize().map_err(|error| {
         Error::validation_invalid_argument(
             "workspace",
             "detached Lab handoff could not canonicalize its source workspace",
@@ -3985,8 +3985,8 @@ fn materialize_generic_detached_lab_handoff(
         homeboy::core::git::release_download::detect_remote_url(&canonical_root);
     let revision = homeboy::core::git::head_sha(&canonical_root);
     let portable_args = portable_route_args(args);
-    let replay = serde_json::json!({
-        "schema": GENERIC_LAB_COMMAND_REPLAY_SCHEMA,
+    let mut replay = serde_json::json!({
+        "schema": GENERIC_LAB_REPLAY_SCHEMA,
         "normalized_args": portable_args,
         "inputs": structured_command_inputs(args),
         "lab_command": command,
@@ -3997,6 +3997,9 @@ fn materialize_generic_detached_lab_handoff(
             "revision": revision,
         },
     });
+    if let Some(subdirectory) = source.review_subdirectory {
+        replay["materialization"]["review_subdirectory"] = serde_json::json!(subdirectory);
+    }
     let mut plan = homeboy::agents::agent_task_schedule::AgentTaskPlan::new(
         format!("lab-offload-{run_id}"),
         Vec::new(),
@@ -4121,7 +4124,7 @@ fn generic_lab_command_replay(
                 None,
             )
         })?;
-    if replay.schema != GENERIC_LAB_COMMAND_REPLAY_SCHEMA
+    if replay.schema != GENERIC_LAB_REPLAY_SCHEMA
         || replay.normalized_args.is_empty()
         || replay.materialization.canonical_root.trim().is_empty()
         || replay.materialization.content_identity.trim().is_empty()

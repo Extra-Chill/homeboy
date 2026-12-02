@@ -141,7 +141,7 @@ fn own_process_identity(
 
 /// Whether this is a Cook requesting detached supervision.
 fn is_unsupervised_local_cook(cli: &Cli) -> bool {
-    cli.detach_after_handoff
+    cli.detach_after_handoff()
         && matches!(
             &cli.command,
             Commands::AgentTask(crate::commands::agent_task::AgentTaskArgs {
@@ -325,7 +325,7 @@ fn intercept_local_detached_cook_once(
         return Ok(None);
     }
     if !local_cook_supervision_supported() {
-        return if cli.detach_after_handoff || durable_local_ownership {
+        return if cli.detach_after_handoff() || durable_local_ownership {
             Err(Error::validation_invalid_argument(
                 "placement",
                 "local Cook detachment requires a platform with session detachment and exact process start identity support",
@@ -345,7 +345,7 @@ fn intercept_local_detached_cook_once(
     // read, daemon connection, or output path can delay this launcher.
     let mut admission = DetachedCookAdmission::establish(&cook_id)?;
     let mut child_args =
-        detached_cook_child_args(normalized_args, &cook_id, cli.detach_after_handoff);
+        detached_cook_child_args(normalized_args, &cook_id, cli.detach_after_handoff());
     // A step child cannot answer a `--prompt -`: its stdin is closed and the
     // bytes live only in the launcher's pipe. Capture them here so the exact
     // prompt survives the handoff instead of the cook stalling on an empty read.
@@ -362,7 +362,7 @@ fn intercept_local_detached_cook_once(
     // When authoritative daemon status authorizes a confirmation-free idle
     // restart, recover under the exact lease and continue this same request
     // instead of making the operator reconstruct it (#13513).
-    let controller_client = if cli.detach_after_handoff {
+    let controller_client = if cli.detach_after_handoff() {
         admission.record(
             homeboy::core::daemon::LocalControllerJobClient::connect_current_build_recovering_idle(
             ),
@@ -455,7 +455,7 @@ fn intercept_local_detached_cook_once(
     // The step child owns the handoff now. Later client-side observation
     // failures must not rewrite the authoritative parent.
     admission.release();
-    if cli.detach_after_handoff {
+    if cli.detach_after_handoff() {
         let handoff =
             await_durable_linked_handoff(&controller_client, &cook_id, &job_id, handoff_timeout())?;
         if let Some(reason) = detached_handoff_rejection_reason(handoff.state) {

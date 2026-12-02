@@ -1512,7 +1512,9 @@ mod tests {
         submit_plan(&AgentTaskPlan::new(id, Vec::new()), Some(id)).unwrap();
         let mut record = store.read_record(id).unwrap();
         record.metadata["execution_scheduling"] = json!({"current_intent_id": "intent"});
-        record.execution_custody_mut().step = Some(ExecutionStepProcess {
+        record
+            .execution_custody_mut(&crate::agent_task_lifecycle::SealedWrite::for_test())
+            .step = Some(ExecutionStepProcess {
             pid,
             process_start_identity: Some(identity),
             job_id: Some("step-job".into()),
@@ -1555,7 +1557,14 @@ mod tests {
                 let id = format!("unverified-step-owner-{invalid}");
                 queued_step_owner(&store, &id, child.0.id());
                 super::rewrite_record_for_test(&id, |record| {
-                    let owner = record.execution_custody_mut().step.as_mut().unwrap();
+                    let owner =
+                        record
+                            .execution_custody_mut(
+                                &crate::agent_task_lifecycle::SealedWrite::for_test(),
+                            )
+                            .step
+                            .as_mut()
+                            .unwrap();
                     match invalid {
                         "intent" => owner.intent_id = "other-intent".into(),
                         "identity" => {

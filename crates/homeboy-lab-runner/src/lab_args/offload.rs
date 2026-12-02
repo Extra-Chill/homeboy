@@ -112,6 +112,19 @@ fn looks_like_remote_source(source: &str) -> bool {
     source.contains("://") || source.starts_with("git@")
 }
 
+pub(crate) fn bind_review_test_path(args: &[String], scope: &Path) -> Vec<String> {
+    super::path_remap::rewrite_flag_value_args(args, |arg, iter, out| {
+        if arg == "--path" {
+            let _ = iter.next();
+            out.extend([arg.to_string(), scope.display().to_string()]);
+        } else if arg.starts_with("--path=") {
+            out.push(format!("--path={}", scope.display()));
+        } else {
+            out.push(arg.to_string());
+        }
+    })
+}
+
 pub(crate) fn rewrite_lab_offload_args(
     args: &[String],
     remote_path: &str,

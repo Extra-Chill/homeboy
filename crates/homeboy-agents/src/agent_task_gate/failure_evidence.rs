@@ -211,30 +211,29 @@ pub(super) fn gate_failed_tests(stdout: &str, stderr: &str) -> Vec<AgentTaskGate
     if !digest.is_empty() {
         return digest;
     }
-    let mut libtest_failures = Vec::new();
+    let mut runner_failures = Vec::new();
     for line in stdout.lines().chain(stderr.lines()) {
-        let Some((id, outcome)) = libtest_result(line) else {
+        let Some(id) = test_status_line(line).and_then(|status| status.failed_test) else {
             continue;
         };
-        if outcome != "FAILED"
-            || libtest_failures
-                .iter()
-                .any(|test: &AgentTaskGateFailedTest| test.id == id)
+        if runner_failures
+            .iter()
+            .any(|test: &AgentTaskGateFailedTest| test.id == id)
         {
             continue;
         }
-        libtest_failures.push(AgentTaskGateFailedTest {
+        runner_failures.push(AgentTaskGateFailedTest {
             id: id.to_string(),
             file: String::new(),
             message: String::new(),
             output: String::new(),
         });
-        if libtest_failures.len() == TEST_FAILURE_DIGEST_MAX_TESTS {
+        if runner_failures.len() == TEST_FAILURE_DIGEST_MAX_TESTS {
             break;
         }
     }
-    if !libtest_failures.is_empty() {
-        return libtest_failures;
+    if !runner_failures.is_empty() {
+        return runner_failures;
     }
     let Ok(value) = serde_json::from_str::<serde_json::Value>(stdout.trim()) else {
         return Vec::new();
@@ -308,7 +307,9 @@ fn environment_error_line<'a>(
     require_diagnostic: bool,
 ) -> Option<&'a str> {
     stderr.lines().chain(stdout.lines()).find(|line| {
-        if libtest_status(line) || (require_diagnostic && !explicit_environment_diagnostic(line)) {
+        if test_status_line(line).is_some()
+            || (require_diagnostic && !explicit_environment_diagnostic(line))
+        {
             return false;
         }
         let text = line.to_ascii_lowercase();
@@ -332,26 +333,62 @@ fn environment_error_line<'a>(
     })
 }
 
-/// A libtest status line (outcome, slow-test warning or summary), after any
-/// quiet-mode progress marks. Its test names are metadata, never environment
-/// diagnostics.
-fn libtest_line(line: &str) -> Option<&str> {
-    line.trim()
+/// One test-runner status line: a libtest outcome (`test x ... ok`), slow-test
+/// warning or `test result:` summary, after any quiet-mode progress marks, or
+/// a nextest status (`PASS [ 0.169s] (1/9) crate x`) or `Summary [` line. Its
+/// test names are metadata, never environment diagnostics. `failed_test`
+/// names the test when the line reports that test failing.
+struct TestStatusLine<'a> {
+    failed_test: Option<&'a str>,
+}
+
+fn test_status_line(line: &str) -> Option<TestStatusLine<'_>> {
+    libtest_status_line(line).or_else(|| nextest_status_line(line))
+}
+
+fn libtest_status_line(line: &str) -> Option<TestStatusLine<'_>> {
+    let rest = line
+        .trim()
         .trim_start_matches(['.', 'i', 'F'])
-        .strip_prefix("test ")
-}
-
-fn libtest_status(line: &str) -> bool {
-    libtest_result(line).is_some()
-        || libtest_line(line).is_some_and(|rest| {
-            rest.starts_with("result:") || rest.contains(" has been running for over ")
-        })
-}
-
-fn libtest_result(line: &str) -> Option<(&str, &str)> {
-    let (id, outcome) = libtest_line(line)?.split_once(" ... ")?;
+        .strip_prefix("test ")?;
+    if rest.starts_with("result:") || rest.contains(" has been running for over ") {
+        return Some(TestStatusLine { failed_test: None });
+    }
+    let (id, outcome) = rest.split_once(" ... ")?;
     let status = outcome.split_whitespace().next()?.trim_end_matches(',');
-    (!id.is_empty() && matches!(status, "ok" | "ignored" | "FAILED")).then_some((id, status))
+    (!id.is_empty() && matches!(status, "ok" | "ignored" | "FAILED")).then_some(TestStatusLine {
+        failed_test: (status == "FAILED").then_some(id),
+    })
+}
+
+fn nextest_status_line(line: &str) -> Option<TestStatusLine<'_>> {
+    let (status, rest) = line.trim().split_once(' ')?;
+    let failed = match status {
+        "FAIL" | "TIMEOUT" | "ABORT" | "LEAK-FAIL" => true,
+        _ if status.len() > 3
+            && status.starts_with("SIG")
+            && status[3..].bytes().all(|byte| byte.is_ascii_uppercase()) =>
+        {
+            true
+        }
+        "PASS" | "LEAK" | "SLOW" | "Summary" => false,
+        _ => return None,
+    };
+    let (_, rest) = rest.trim_start().strip_prefix('[')?.split_once(']')?;
+    if status == "Summary" {
+        return Some(TestStatusLine { failed_test: None });
+    }
+    let rest = rest.trim_start();
+    let rest = match rest.strip_prefix('(') {
+        Some(counted) => counted.split_once(')')?.1,
+        None => rest,
+    };
+    // `<binary-id> <test-name>`: the test name is the last field.
+    let mut fields = rest.split_whitespace();
+    let (_binary, name) = (fields.next()?, fields.next_back()?);
+    Some(TestStatusLine {
+        failed_test: failed.then_some(name),
+    })
 }
 
 fn explicit_environment_diagnostic(line: &str) -> bool {

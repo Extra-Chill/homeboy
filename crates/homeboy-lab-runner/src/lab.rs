@@ -23,7 +23,7 @@
 //! everything else is internal to the runner module.
 
 mod agent_task_bridge;
-mod args_util;
+pub(crate) mod args_util;
 mod evidence;
 mod fallback;
 pub(crate) mod offload;

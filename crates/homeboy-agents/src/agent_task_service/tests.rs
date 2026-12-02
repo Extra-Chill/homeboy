@@ -875,7 +875,11 @@ fn orphan_claimed_admission(store: &agent_task_lifecycle::AgentTaskLifecycleStor
     child.wait().unwrap();
     let identity = homeboy_core::process::process_start_identity(std::process::id()).unwrap();
     let mut record = store.read_record(subject).unwrap();
-    let step = record.execution_custody_mut().step.as_mut().unwrap();
+    let step = record
+        .execution_custody_mut(&crate::agent_task_lifecycle::SealedWrite::for_test())
+        .step
+        .as_mut()
+        .unwrap();
     step.pid = dead_pid;
     step.process_start_identity = identity.clone();
     record.set_run_owner_for_test(agent_task_lifecycle::StoredRunOwner::for_test(
@@ -2028,7 +2032,7 @@ fn lab_handoff_run_plan_executes_with_runner_provenance_after_transport_is_consu
             lifecycle_status("lab-handoff-run-plan").expect("completed runner-local record");
         assert_eq!(record.runner_job_id(), Some("foreground-daemon-job"));
         assert_eq!(
-            record.lab_handoff.expect("accepted daemon handoff").state,
+            record.lab_handoff().expect("accepted daemon handoff").state,
             agent_task_lifecycle::AgentTaskLabHandoffState::Accepted
         );
     });
@@ -3636,7 +3640,10 @@ fn upgrade_admission_repairs_ownerless_queued_runner_record_after_zero_live_reco
             record.metadata["cook_id"] = serde_json::json!(cook_id);
             record.metadata["runner_id"] = serde_json::json!("homeboy-lab");
             record.metadata["runner_job_id"] = serde_json::json!("stale-zero-live-job");
-            record.release_run_owner(crate::agent_task_lifecycle::RunOwnerRole::Runner);
+            record.release_run_owner(
+                &crate::agent_task_lifecycle::SealedWrite::for_test(),
+                crate::agent_task_lifecycle::RunOwnerRole::Runner,
+            );
         })
         .expect("record ownerless queued runner child");
 
@@ -3712,7 +3719,10 @@ fn control_plane_reconciliation_completes_its_effect_across_runner_terminal_proj
             record.metadata["runner_execution_context"] = execution_context
                 .evidence_record()
                 .expect("execution context evidence");
-            record.release_run_owner(crate::agent_task_lifecycle::RunOwnerRole::Runner);
+            record.release_run_owner(
+                &crate::agent_task_lifecycle::SealedWrite::for_test(),
+                crate::agent_task_lifecycle::RunOwnerRole::Runner,
+            );
         })
         .expect("ownerless runner record");
         let request = homeboy_control_plane_contract::ControlPlaneActionRequest {
@@ -4012,7 +4022,10 @@ fn upgrade_admission_keeps_ownerless_queued_runner_record_on_runner_plane_withou
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
             record.metadata["runner_id"] = serde_json::json!("homeboy-lab");
             record.metadata["runner_job_id"] = serde_json::json!("unverified-job");
-            record.release_run_owner(crate::agent_task_lifecycle::RunOwnerRole::Runner);
+            record.release_run_owner(
+                &crate::agent_task_lifecycle::SealedWrite::for_test(),
+                crate::agent_task_lifecycle::RunOwnerRole::Runner,
+            );
         })
         .expect("record ownerless queued runner child");
 

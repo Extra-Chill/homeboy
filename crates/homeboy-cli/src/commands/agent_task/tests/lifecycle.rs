@@ -34,31 +34,16 @@ struct RecoverCli {
 }
 
 #[test]
-fn recover_parses_supplied_review_form_spec_and_authorship() {
-    for spec in ["{}", "@/tmp/review-form.json", "-"] {
-        let cli = RecoverCli::try_parse_from([
-            "homeboy",
-            "cook-9866-attempt-1",
-            "--review-form",
-            spec,
-            "--review-form-tool",
-            "Pi",
-            "--review-form-model",
-            "openai/gpt-5.6-terra",
-            "--review-form-author",
-            "operator@example.test",
-        ])
-        .expect("parse supplied review form");
+fn recover_parses_supplied_review_form_spec() {
+    for spec in [
+        r#"{"tool":"Pi","model":"openai/gpt-5.6-terra","author":"operator@example.test"}"#,
+        "@/tmp/review-form.json",
+        "-",
+    ] {
+        let cli =
+            RecoverCli::try_parse_from(["homeboy", "cook-9866-attempt-1", "--review-form", spec])
+                .expect("parse supplied review form");
         assert_eq!(cli.args.review_form.as_deref(), Some(spec));
-        assert_eq!(cli.args.review_form_tool.as_deref(), Some("Pi"));
-        assert_eq!(
-            cli.args.review_form_model.as_deref(),
-            Some("openai/gpt-5.6-terra")
-        );
-        assert_eq!(
-            cli.args.review_form_author.as_deref(),
-            Some("operator@example.test")
-        );
     }
 }
 
@@ -1005,7 +990,7 @@ fn lab_preacceptance_io_is_structured_in_diagnose_and_durable_evidence() {
         let aggregate = test_lifecycle_store()
             .read_aggregate(run_id)
             .expect("durable aggregate");
-        assert!(record.lab_handoff.is_none());
+        assert!(record.lab_handoff().is_none());
         assert!(record.runner_job_id().is_none());
         assert_eq!(record.runner_id(), Some("homeboy-lab"));
         assert!(record.provider_handles.is_empty());
@@ -3590,25 +3575,24 @@ fn persist_candidateless_cook(cook_id: &str, run_id: &str, runtime_generation: O
         },
     )
     .expect("persist terminal legacy candidate");
+    let identity = homeboy_lab_contract::ExecutionPlacementIdentity {
+        repository: "fixture".to_string(),
+        workspace: "fixture".to_string(),
+        task: "provider".to_string(),
+        candidate: None,
+        base: None,
+    };
     test_lifecycle_store()
-        .mutate_record(run_id, |record| {
-            let identity = homeboy_lab_contract::ExecutionPlacementIdentity {
-                repository: "fixture".to_string(),
-                workspace: "fixture".to_string(),
-                task: "provider".to_string(),
-                candidate: None,
-                base: None,
-            };
-            record.adopt_execution_placement(
-                homeboy_lab_contract::ExecutionPlacementDecision::controller_local(
-                    "fixture",
-                    "v1",
-                    identity,
-                    homeboy_lab_contract::Placement::Local,
-                ),
-                homeboy::agents::agent_task_lifecycle::ExecutionPlacementSource::Route,
-            )
-        })
+        .adopt_execution_placement(
+            run_id,
+            &homeboy_lab_contract::ExecutionPlacementDecision::controller_local(
+                "fixture",
+                "v1",
+                identity,
+                homeboy_lab_contract::Placement::Local,
+            ),
+            homeboy::agents::agent_task_lifecycle::ExecutionPlacementSource::Route,
+        )
         .expect("persist local continuation placement");
     if let Some(runtime_generation) = runtime_generation {
         let recipe_path = homeboy::core::paths::homeboy_data()
@@ -7223,17 +7207,9 @@ fn recover_external_proof_requires_regate_and_authorization() {
         Cli::try_parse_from(argv)
     };
     assert!(parse(&["--regate", "--promotion", "{}"]).is_err());
-    assert!(parse(&["--promotion", "{}", "--authorize-external-proof", "x"]).is_err());
-    assert!(parse(&["--regate", "--authorize-external-proof", "x"]).is_err());
-    assert!(parse(&["--authorize-interrupted-rerun", "x", "--verify", "true"]).is_err());
-    assert!(parse(&[
-        "--regate",
-        "--promotion",
-        "{}",
-        "--authorize-external-proof",
-        "x"
-    ])
-    .is_ok());
+    assert!(parse(&["--promotion", "{}", "--reason", "x"]).is_err());
+    assert!(parse(&["--regate", "--promotion", "{}", "--reason", " "]).is_err());
+    assert!(parse(&["--regate", "--promotion", "{}", "--reason", "x"]).is_ok());
 }
 
 /// Regression for #15672: Cook admission and preview apply the spine's
