@@ -272,7 +272,23 @@ pub fn resolve_merge_base(path: &str, git_ref: &str) -> Result<String> {
     Ok(merge_base)
 }
 
+/// Error detail key naming a comparison ref (`--changed-since`, a lint base)
+/// that this checkout could not resolve against HEAD. The failure describes
+/// the checkout's refs and remote, not the code under review, so gate
+/// classification reads it as an environment failure (#19797).
+pub const CHANGED_SINCE_REF_UNRESOLVED: &str = "changed_since_ref_unresolved";
+
 fn ensure_ancestry_for_ref(path: &str, git_ref: &str, head: &str) -> Result<()> {
+    fetch_ancestry_for_ref(path, git_ref, head).map_err(|mut error| {
+        if !error.details.is_object() {
+            error.details = serde_json::Value::Object(serde_json::Map::new());
+        }
+        error.details[CHANGED_SINCE_REF_UNRESOLVED] = serde_json::json!({ "ref": git_ref });
+        error
+    })
+}
+
+fn fetch_ancestry_for_ref(path: &str, git_ref: &str, head: &str) -> Result<()> {
     if has_merge_base(path, git_ref, head) {
         return Ok(());
     }
@@ -967,6 +983,10 @@ mod tests {
                 .to_string()
                 .contains("ref is not reachable and repository is not shallow"),
             "unexpected error: {error}"
+        );
+        assert_eq!(
+            error.details[CHANGED_SINCE_REF_UNRESOLVED]["ref"], "origin/main",
+            "an unresolvable comparison ref is typed for gate classification"
         );
     }
 
