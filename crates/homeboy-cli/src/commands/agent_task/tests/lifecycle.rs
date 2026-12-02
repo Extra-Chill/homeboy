@@ -820,6 +820,79 @@ fn status_projects_detached_staging_phase_and_failure_cause() {
     });
 }
 
+/// #19774: a failed Lab dependency install is a runner environment fault, and
+/// status and diagnose show the provider's output tail, not only its exit.
+#[test]
+fn status_and_diagnose_project_lab_dependency_hydration_failure_output() {
+    with_temp_home(|| {
+        let run_id = "run-cli-lab-dependency-hydration-failure";
+        let plan = test_plan();
+        agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("submit plan");
+        let workspace = format!(
+            "/runner/_lab_workspaces/jetpack-repo-fix-issue-{}",
+            "x".repeat(60)
+        );
+        let error = homeboy::runner::hydration_failure_error(
+            &workspace,
+            &homeboy::runner::LabWorkspaceHydrationStep {
+                provider_id: "pnpm".to_string(),
+                command: vec![
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    "pnpm install --frozen-lockfile".to_string(),
+                ],
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: format!(
+                    "{}ERR_PNPM_OUTDATED_LOCKFILE Cannot install with frozen-lockfile\n",
+                    "Progress: resolved 4200, reused 4100\n".repeat(80)
+                ),
+                job_id: None,
+                event_count: 0,
+            },
+        );
+        agent_task_lifecycle::record_pre_execution_failure(
+            run_id,
+            &plan,
+            "lab_workspace_dependency_hydration",
+            &error,
+        )
+        .expect("record hydration failure");
+
+        let (status_value, _) = status(StatusArgs {
+            run_id: run_id.to_string(),
+            interval: "5s".to_string(),
+            timeout: "30m".to_string(),
+            ..Default::default()
+        })
+        .expect("status projects hydration failure");
+        let (diagnosis, _) = diagnose(DiagnoseArgs {
+            run_id: run_id.to_string(),
+            full: false,
+        })
+        .expect("diagnose hydration failure");
+
+        let cause = "ERR_PNPM_OUTDATED_LOCKFILE Cannot install with frozen-lockfile";
+        assert_eq!(status_value["blocker"]["code"], "dependency_step_failed");
+        assert!(
+            status_value["blocker"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(cause)),
+            "{status_value}"
+        );
+        assert_eq!(
+            diagnosis["root_cause"]["details"]["error_code"],
+            "dependency_step_failed"
+        );
+        assert!(
+            diagnosis["root_cause"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(cause)),
+            "{diagnosis}"
+        );
+    });
+}
+
 #[test]
 fn diagnose_preserves_controller_admission_hash_io_without_provider_replay() {
     with_temp_home(|| {

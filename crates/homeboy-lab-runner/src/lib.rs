@@ -530,7 +530,10 @@ pub use homeboy_refresh::{
     RunnerDevSyncOptions, RunnerDevSyncOutput, RunnerDevSyncPlan,
 };
 pub use job_preparation::register as register_runner_job_preparation_provider;
-pub use lab::offload::{hydrate_runner_workspace_dependencies, preaccept_cook_runner};
+pub use lab::offload::{
+    hydrate_runner_workspace_dependencies, hydration_failure_error, preaccept_cook_runner,
+    LabWorkspaceHydrationStep,
+};
 pub use lab::secrets::{
     agent_task_runner_provider_secret_env_names,
     preflight_agent_task_runner_provider_secret_env_plan,

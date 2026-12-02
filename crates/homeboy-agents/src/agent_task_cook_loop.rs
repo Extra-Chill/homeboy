@@ -1726,6 +1726,10 @@ mod tests {
             ("No space left on device", true),
             ("inode exhaustion on /tmp", true),
             ("lab_workspace_dependency_hydration failed", true),
+            (
+                "Lab workspace dependency hydration failed: provider `pnpm` exited 1 (stderr: ERR_PNPM_OUTDATED_LOCKFILE) in `/runner/workspace`",
+                true,
+            ),
             ("runner.lab_transport_failure: connection reset", true),
             ("workspace staging failed: connection closed", true),
             ("assertion failed: left == right", false),

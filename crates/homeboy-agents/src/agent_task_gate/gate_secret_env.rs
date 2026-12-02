@@ -8,6 +8,9 @@
 //!
 //! Only names some relevant component's test extension declares are produced;
 //! values are never read here.
+//!
+//! The same command scan also reports the directories the gates operate in,
+//! so Lab dependency hydration installs only what the gates need (#19774).
 
 use std::collections::BTreeSet;
 use std::path::{Component as PathPart, Path, PathBuf};
@@ -94,11 +97,97 @@ fn resolve_at(dir: &Path) -> Option<Component> {
 /// The `homeboy test` targets one gate argv names.
 pub(crate) fn gate_test_targets(cwd: &Path, argv: &[String]) -> Vec<GateTestTarget> {
     let mut targets = Vec::new();
-    match shell_script(argv) {
-        Some(script) => scan_script(cwd, script, &mut targets),
-        None => command_targets(cwd, cwd, argv, &mut targets),
-    }
+    visit_gate_commands(cwd, argv, &mut |dir, words| {
+        command_targets(cwd, dir, words, &mut targets)
+    });
     targets
+}
+
+/// Flags whose value is the directory a command operates in
+/// (`composer --working-dir=<dir>`, `pnpm --dir <dir>`, `make -C <dir>`).
+const DIRECTORY_FLAGS: [&str; 6] = [
+    "--working-dir",
+    "--dir",
+    "--cwd",
+    "--prefix",
+    "--path",
+    "-C",
+];
+
+/// The directories the gate commands operate in, relative to the
+/// `workspace_root` they run from, with the programs each runs there.
+/// `cd <dir>` and directory flags move a command below the root. A directory
+/// this cannot resolve (an expansion, `cd` with no operand, a path outside the
+/// workspace) is the workspace root, which scopes nothing out.
+///
+/// `None` when no command leaves the root: the gates give no path signal, so
+/// the caller keeps its unscoped behavior.
+pub fn gate_dependency_scopes<'a>(
+    workspace_root: &Path,
+    gate_argvs: impl IntoIterator<Item = &'a [String]>,
+) -> Option<Vec<homeboy_core::deps::DependencyScope>> {
+    let workspace_root = normalize(workspace_root);
+    let mut scopes = std::collections::BTreeMap::<PathBuf, BTreeSet<String>>::new();
+    let mut path_signal = false;
+    for argv in gate_argvs {
+        visit_gate_commands(&workspace_root, argv, &mut |dir, words| {
+            let Some(program) = words.first() else {
+                return;
+            };
+            let dir = directory_flag(words)
+                .map(|flag| normalize(&dir.join(flag)))
+                .unwrap_or_else(|| dir.to_path_buf());
+            path_signal |= dir != workspace_root;
+            let resolved =
+                !dir.to_string_lossy().contains(['$', '`']) && contained(&workspace_root, &dir);
+            let relative = dir
+                .strip_prefix(&workspace_root)
+                .ok()
+                .filter(|_| resolved)
+                .map(Path::to_path_buf)
+                .unwrap_or_default();
+            scopes
+                .entry(relative)
+                .or_default()
+                .insert(program_name(program).to_string());
+        });
+    }
+    path_signal.then(|| {
+        scopes
+            .into_iter()
+            .map(
+                |(relative_dir, programs)| homeboy_core::deps::DependencyScope {
+                    relative_dir,
+                    programs,
+                },
+            )
+            .collect()
+    })
+}
+
+fn directory_flag(words: &[String]) -> Option<&str> {
+    words.iter().enumerate().skip(1).find_map(|(index, word)| {
+        DIRECTORY_FLAGS.iter().find_map(|flag| {
+            word.strip_prefix(flag)
+                .and_then(|rest| rest.strip_prefix('='))
+                .or_else(|| {
+                    (word == flag)
+                        .then(|| words.get(index + 1).map(String::as_str))
+                        .flatten()
+                })
+        })
+    })
+}
+
+/// Visit each simple command a gate argv runs with the directory it runs in.
+/// Shell programs (`sh -c '<script>'`) are split into simple commands,
+/// honouring `cd <dir>` scoped to `( ... )` subshells; any other argv is one
+/// command run from `cwd`.
+fn visit_gate_commands(cwd: &Path, argv: &[String], visit: &mut dyn FnMut(&Path, &[String])) {
+    match shell_script(argv) {
+        Some(script) => scan_script(cwd, script, visit),
+        None => visit(cwd, argv),
+    }
 }
 
 fn shell_script(argv: &[String]) -> Option<&str> {
@@ -207,7 +296,7 @@ fn tokenize(script: &str) -> Vec<Token> {
     tokens
 }
 
-fn scan_script(cwd: &Path, script: &str, targets: &mut Vec<GateTestTarget>) {
+fn scan_script(cwd: &Path, script: &str, visit: &mut dyn FnMut(&Path, &[String])) {
     let mut dir = cwd.to_path_buf();
     let mut subshells = Vec::new();
     let mut words = Vec::new();
@@ -215,7 +304,7 @@ fn scan_script(cwd: &Path, script: &str, targets: &mut Vec<GateTestTarget>) {
         match token {
             Token::Word(word) => words.push(word),
             Token::Op(op) => {
-                simple_command(cwd, &mut dir, &std::mem::take(&mut words), targets);
+                simple_command(&mut dir, &std::mem::take(&mut words), visit);
                 match op {
                     "(" => subshells.push(dir.clone()),
                     ")" => {
@@ -228,15 +317,10 @@ fn scan_script(cwd: &Path, script: &str, targets: &mut Vec<GateTestTarget>) {
             }
         }
     }
-    simple_command(cwd, &mut dir, &words, targets);
+    simple_command(&mut dir, &words, visit);
 }
 
-fn simple_command(
-    cwd: &Path,
-    dir: &mut PathBuf,
-    words: &[String],
-    targets: &mut Vec<GateTestTarget>,
-) {
+fn simple_command(dir: &mut PathBuf, words: &[String], visit: &mut dyn FnMut(&Path, &[String])) {
     let words: Vec<String> = words
         .iter()
         .skip_while(|word| {
@@ -257,7 +341,7 @@ fn simple_command(
         }
         return;
     }
-    command_targets(cwd, dir, &words, targets);
+    visit(dir, &words);
 }
 
 /// Targets of one `homeboy [global flags] [review] test [<id>] [--path <dir>]`
