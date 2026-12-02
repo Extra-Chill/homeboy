@@ -216,14 +216,37 @@ fn lab_route_free_slots_follow_the_effective_admission_budget() {
     };
     let route = lab_route_value("homeboy-lab", Some(32), Some(1), Some(&pressured));
     assert_eq!(route["effective_budget"], 32);
-    assert_eq!(route["free_slots"], 21);
+    assert_eq!(
+        route["free_slots"], 0,
+        "a pressure hold publishes no free slots"
+    );
+    assert_eq!(route["admissible"], false);
     assert_eq!(route["next_admission"]["refused"], true);
+    assert_eq!(route["next_admission"]["hold"]["constraint"], "pressure");
     assert_eq!(
         route["next_admission"]["readiness_state"],
         "capacity_blocked"
     );
     assert_eq!(route["next_admission"]["reasons"], json!(["pressure"]));
     assert_eq!(route["next_admission"]["pressure"]["cpu"], 1118);
+
+    // #19790: with paired thresholds the hold names value against threshold.
+    let measured = LabAdmissionFacts {
+        active_slots: Some(4),
+        accepts_jobs: false,
+        readiness_state: Some("capacity_blocked".into()),
+        reasons: vec!["pressure".into()],
+        pressure: json!({"io": 2500, "pressure_thresholds": {"cpu": 10, "io": 20, "memory": 5, "load_per_cpu": 100}}),
+    };
+    let route = lab_route_value("homeboy-lab", Some(20), None, Some(&measured));
+    assert_eq!(route["free_slots"], 0);
+    let hold = &route["next_admission"]["hold"];
+    assert_eq!(hold["detail"], "io pressure 25.00% > 20%");
+    assert_eq!(
+        hold["clear_condition"],
+        "every pressure signal drops back under its threshold"
+    );
+    assert_eq!(hold["recheck_seconds"], 30);
 
     let idle = LabAdmissionFacts {
         active_slots: Some(10),
@@ -236,7 +259,9 @@ fn lab_route_free_slots_follow_the_effective_admission_budget() {
     let route = lab_route_value("homeboy-lab", Some(24), Some(1), Some(&idle));
     assert_eq!(route["effective_budget"], 24);
     assert_eq!(route["free_slots"], 14);
+    assert_eq!(route["admissible"], true);
     assert_eq!(route["next_admission"]["refused"], false);
+    assert!(route["next_admission"]["hold"].is_null());
 
     // Without a host observation the configured limit is the budget.
     let route = lab_route_value("homeboy-lab", Some(4), None, Some(&idle));

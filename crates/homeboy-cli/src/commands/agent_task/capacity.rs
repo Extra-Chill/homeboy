@@ -240,17 +240,21 @@ fn lab_route_value(
 ) -> Value {
     let active = admission.and_then(|facts| facts.active_slots);
     let budget = concurrency_limit.or(effective_budget);
-    let free = budget
+    let slot_free = budget
         .zip(active)
         .map(|(budget, active)| budget.saturating_sub(active));
+    let refused = admission.is_some_and(|facts| !facts.accepts_jobs || slot_free == Some(0));
+    // Effective: a slot that admission would refuse is not free (#19790).
+    let free = slot_free.map(|free| if refused { 0 } else { free });
     let next_admission = admission.map(|facts| {
         let mut reasons = facts.reasons.clone();
-        if free == Some(0) && !reasons.iter().any(|reason| reason == "capacity_reached") {
+        if slot_free == Some(0) && !reasons.iter().any(|reason| reason == "capacity_reached") {
             reasons.push("capacity_reached".to_string());
         }
         json!({
-            "refused": !facts.accepts_jobs || free == Some(0),
+            "refused": refused,
             "readiness_state": facts.readiness_state,
+            "hold": refused.then(|| lab_admission_hold(facts, &reasons, budget, active)),
             "reasons": reasons,
             "pressure": facts.pressure,
         })
@@ -261,7 +265,51 @@ fn lab_route_value(
         "concurrency_limit": concurrency_limit,
         "effective_budget": budget,
         "free_slots": free,
+        "admissible": admission.map(|_| !refused),
         "next_admission": next_admission,
+    })
+}
+
+/// The constraint that refuses the next Lab admission. Pressure wins over
+/// slots because it keeps refusing after a slot frees; the detail carries the
+/// measured value against its threshold.
+fn lab_admission_hold(
+    facts: &LabAdmissionFacts,
+    reasons: &[String],
+    budget: Option<usize>,
+    active: Option<usize>,
+) -> Value {
+    let recheck = homeboy::core::runner_pressure::CAPACITY_RETRY_AFTER_SECONDS;
+    if reasons.iter().any(|reason| reason == "pressure") {
+        let detail = homeboy::core::runner_pressure::RunnerPressure::refusal_from_wait_context(
+            &json!({ "pressure": facts.pressure }),
+        )
+        .unwrap_or_else(|| "host pressure above its admission threshold".to_string());
+        return json!({
+            "constraint": "pressure",
+            "detail": detail,
+            "clear_condition": "every pressure signal drops back under its threshold",
+            "recheck_seconds": recheck,
+        });
+    }
+    if reasons.iter().any(|reason| reason == "capacity_reached") {
+        return json!({
+            "constraint": "slots",
+            "detail": format!(
+                "{} of {} slots held",
+                active.map_or("unknown".to_string(), |n| n.to_string()),
+                budget.map_or("unknown".to_string(), |n| n.to_string())
+            ),
+            "clear_condition": "a running Lab job finishes",
+            "recheck_seconds": recheck,
+        });
+    }
+    let state = facts.readiness_state.as_deref().unwrap_or("not_accepting");
+    json!({
+        "constraint": "readiness",
+        "detail": reasons.first().map_or(state.to_string(), |reason| format!("{state}: {reason}")),
+        "clear_condition": "the runner reports connected_ready",
+        "recheck_seconds": recheck,
     })
 }
 
