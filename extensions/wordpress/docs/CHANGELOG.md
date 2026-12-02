@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [3.58.11] - 2026-12-02
+
+### Fixed
+- mount git-subdirectory plugins with the repository root as WP Codebox sourceRoot
+
 ## [3.58.10] - 2026-12-02
 
 ### Fixed
