@@ -2307,11 +2307,13 @@ pub(crate) fn run_terminal_cook_worker(
             None,
         )
     })?)?;
-    let (outcome, exit_code) = match run_terminal_cook_continuation(
-        &request,
-        serde_json::Value::Null,
-        serde_json::Value::Null,
-    ) {
+    // SIGTERM cancels the in-flight gate job, launches no further gate and
+    // lets the pass settle and exit instead of being ignored (#19844).
+    let pass = homeboy::core::foreground_wait::with_foreground_wait(Default::default(), || {
+        homeboy::core::foreground_wait::observe_signals();
+        run_terminal_cook_continuation(&request, serde_json::Value::Null, serde_json::Value::Null)
+    });
+    let (outcome, exit_code) = match pass {
         Ok(WorkJobStep::Complete(result)) => (TerminalCookWorkerOutcome::Complete { result }, 0),
         Ok(WorkJobStep::Continue { wait, .. }) => (
             TerminalCookWorkerOutcome::Continue {

@@ -632,11 +632,21 @@ fn cook_gate_supervision(
                     .read_cook_index(&cook_id)
                     .is_ok_and(|index| index.cancellation_fence.is_some())
             };
-            // A fence written while this gate runs cancels it. A fence that
-            // already closed the mission does not: regating a preserved
-            // candidate is the path that mission cancellation keeps open.
+            // A fence written while these gates run cancels the running gate
+            // and every later one. A fence that already closed the mission
+            // does not: regating a preserved candidate is the path that
+            // mission cancellation keeps open.
             let fenced_at_start = fenced();
-            move || !fenced_at_start && fenced()
+            // A signalled terminal continuation worker stops its gates too
+            // (#19844). The scope is captured because gate supervision may be
+            // polled off this thread.
+            let scope = homeboy_core::foreground_wait::current();
+            move || {
+                scope
+                    .as_ref()
+                    .is_some_and(|scope| scope.stop_requested().is_some())
+                    || (!fenced_at_start && fenced())
+            }
         }),
     }
 }

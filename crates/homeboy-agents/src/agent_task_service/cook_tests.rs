@@ -1875,8 +1875,10 @@ fn normal_cook_promotion_uses_admitted_policy_evidence_after_policy_mutation() {
     normal_cook_promotion_fixture(false);
 }
 
+/// #19844: a Cook cancel fences a running terminal continuation: its live
+/// gate is cancelled and its remaining gate never launches.
 #[test]
-fn cook_promotion_cancel_terminates_live_gate() {
+fn cook_continuation_cancellation_stops_its_live_gate_and_launches_no_next_gate() {
     normal_cook_promotion_fixture(true);
 }
 
