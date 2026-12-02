@@ -11,9 +11,9 @@ pub(crate) fn handoff_event(
     record: &AgentTaskRunRecord,
     stored: Option<&AgentTaskRunRecord>,
 ) -> Option<CookRunEvent> {
-    let handoff = record.lab_handoff.as_ref()?;
+    let handoff = record.lab_handoff()?;
     if stored.is_some_and(|stored| {
-        stored.lab_handoff.as_ref() == Some(handoff) && stored.state() == record.state()
+        stored.lab_handoff() == Some(handoff) && stored.state() == record.state()
     }) {
         return None;
     }
@@ -295,7 +295,6 @@ pub fn record_local_lab_identity_fallback(
     }
 
     record.updated_at = Some(now_timestamp());
-    record.lab_handoff = None;
     let metadata = record.ensure_metadata_object();
     for key in [
         "runner_id",
@@ -329,7 +328,14 @@ pub fn record_local_lab_identity_fallback(
             "transport_retry_attempts": 0,
         }),
     );
-    lifecycle_store.advance_record(&mut record, AgentTaskAdvance::ReleaseLabHandoff)?;
+    lifecycle_store.advance_record(
+        &mut record,
+        AgentTaskAdvance::ReleaseLabHandoff,
+        |record, write| {
+            record.set_lab_handoff(write, None);
+            Ok(())
+        },
+    )?;
     Ok(record)
 }
 
@@ -652,8 +658,7 @@ pub(crate) fn record_detached_lab_run_with_submission_locked_in_store(
     // store's own roots rather than the process environment's (#7505).
     require_record_workspace_owner_in_store(&lifecycle_store.workspace_claim_store(), &record)?;
     if let Some(accepted) = record
-        .lab_handoff
-        .as_ref()
+        .lab_handoff()
         .filter(|_| CookRunState::accepted_lab_handoff(&record))
     {
         // Idempotent re-acceptance: the incoming acceptance names the same
@@ -687,7 +692,8 @@ pub(crate) fn record_detached_lab_run_with_submission_locked_in_store(
             None,
         ));
     }
-    if record.lab_handoff.is_none() && record.runner_id().is_some_and(|id| id != input.runner_id) {
+    if record.lab_handoff().is_none() && record.runner_id().is_some_and(|id| id != input.runner_id)
+    {
         return Err(Error::validation_invalid_argument(
             "runner_id",
             format!(
@@ -701,8 +707,7 @@ pub(crate) fn record_detached_lab_run_with_submission_locked_in_store(
         ));
     }
     if let Some(pending) = record
-        .lab_handoff
-        .as_ref()
+        .lab_handoff()
         .filter(|handoff| handoff.state == AgentTaskLabHandoffState::Pending)
     {
         if pending.runner_id != input.runner_id {
@@ -718,7 +723,7 @@ pub(crate) fn record_detached_lab_run_with_submission_locked_in_store(
         }
     }
     let expired_unaccepted_handoff = record.state() == RunExecutionState::Cancelled
-        && record.lab_handoff.as_ref().is_some_and(|handoff| {
+        && record.lab_handoff().is_some_and(|handoff| {
             handoff.state == AgentTaskLabHandoffState::Expired
                 && handoff.runner_id == input.runner_id
         });
@@ -757,14 +762,13 @@ pub(crate) fn record_detached_lab_run_with_submission_locked_in_store(
     start_run(&mut record);
     let accepted_at = record.updated_at.clone();
     let accepted_at = accepted_at.unwrap_or_else(now_timestamp);
-    let pending_handoff = record.lab_handoff.clone().unwrap_or_else(|| {
+    let pending_handoff = record.lab_handoff().cloned().unwrap_or_else(|| {
         AgentTaskLabHandoff::pending(
             input.runner_id,
             record.submitted_at.clone(),
             accepted_at.clone(),
         )
     });
-    record.lab_handoff = Some(pending_handoff.accepted(input.runner_job_id, accepted_at.clone()));
     let metadata = record.ensure_metadata_object();
     metadata.insert("kind".to_string(), json!("lab_offload_detached_handoff"));
     if let Some(intent) = metadata.get_mut("runner_submission_intent") {
@@ -811,7 +815,15 @@ pub(crate) fn record_detached_lab_run_with_submission_locked_in_store(
     // Fenced at the revision the acceptance was validated against: a write
     // committed since (a cancellation request, progress, a competing
     // acceptance) fails this commit instead of being overwritten (#15718).
-    lifecycle_store.advance_record(&mut record, AgentTaskAdvance::BindLabHandoff)?;
+    let accepted = pending_handoff.accepted(input.runner_job_id, accepted_at);
+    lifecycle_store.advance_record(
+        &mut record,
+        AgentTaskAdvance::BindLabHandoff,
+        |record, write| {
+            record.set_lab_handoff(write, Some(accepted));
+            Ok(())
+        },
+    )?;
     Ok(record)
 }
 
@@ -916,8 +928,7 @@ fn record_lab_offload_proxy_in_store(
         ));
     }
     if let Some(accepted) = record
-        .lab_handoff
-        .as_ref()
+        .lab_handoff()
         .filter(|_| CookRunState::accepted_lab_handoff(&record))
     {
         if accepted.runner_id == runner_id {
@@ -1070,7 +1081,7 @@ mod admission_tests {
             .expect("record fallback");
 
             let record = store::read_record(run_id).expect("fallback record");
-            assert!(record.lab_handoff.is_none());
+            assert!(record.lab_handoff().is_none());
             assert!(record.metadata.get("runner_id").is_none());
             assert!(record.metadata.get("runner_job_id").is_none());
             assert!(record.metadata.get("runner_execution_record").is_none());

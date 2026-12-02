@@ -161,7 +161,7 @@ fn lifecycle_store_rejects_metadata_only_lab_acceptance() {
             .read_record(&untyped.run_id)
             .expect("original record survives");
         assert_eq!(persisted.metadata["store_marker"], "unsupported");
-        assert!(persisted.lab_handoff.is_none());
+        assert!(persisted.lab_handoff().is_none());
         assert!(persisted.metadata.get("handoff_acceptance").is_none());
     }
 }
@@ -416,17 +416,20 @@ fn terminal_record_publishes_workspace_authority() {
     let mut terminal = record(&left, run_id, "terminal");
     terminal.set_state_for_test(RunExecutionState::Succeeded);
     terminal.lifecycle = RunLifecycleRecord::with_execution_state(RunExecutionState::Succeeded);
-    terminal.lab_handoff = Some(AgentTaskLabHandoff {
-        state: AgentTaskLabHandoffState::Accepted,
-        runner_id: "runner-a".to_string(),
-        submission_key: None,
-        payload_fingerprint: None,
-        runner_job_id: Some("job-a".to_string()),
-        submitted_at: None,
-        acceptance_deadline_at: None,
-        accepted_at: Some("2026-08-13T00:00:01Z".to_string()),
-        expired_at: None,
-    });
+    terminal.set_lab_handoff(
+        &crate::agent_task_lifecycle::SealedWrite::for_test(),
+        Some(AgentTaskLabHandoff {
+            state: AgentTaskLabHandoffState::Accepted,
+            runner_id: "runner-a".to_string(),
+            submission_key: None,
+            payload_fingerprint: None,
+            runner_job_id: Some("job-a".to_string()),
+            submitted_at: None,
+            acceptance_deadline_at: None,
+            accepted_at: Some("2026-08-13T00:00:01Z".to_string()),
+            expired_at: None,
+        }),
+    );
     terminal.metadata["remote_workspace"] = json!("/runner/workspace");
 
     left.write_record(&terminal).expect("terminal record");

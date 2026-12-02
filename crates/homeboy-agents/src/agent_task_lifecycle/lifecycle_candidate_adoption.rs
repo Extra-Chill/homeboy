@@ -502,7 +502,7 @@ pub fn candidate_adoption_recovery_outcome(
     record: &AgentTaskRunRecord,
     task: &AgentTaskRequest,
 ) -> Option<AgentTaskOutcome> {
-    let expired_handoff = record.lab_handoff.as_ref().is_some_and(|handoff| {
+    let expired_handoff = record.lab_handoff().is_some_and(|handoff| {
         record.state() == RunExecutionState::Cancelled
             && record.totals.is_none()
             && record.artifact_refs.is_empty()

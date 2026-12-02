@@ -123,7 +123,7 @@ fn stale_proxy_recovery_cannot_unbind_a_concurrent_lab_handoff_acceptance() {
     );
     assert_eq!(stored.runner_job_id(), Some(RUNNER_JOB_ID));
     assert_eq!(
-        stored.lab_handoff.as_ref().map(|handoff| handoff.state),
+        stored.lab_handoff().map(|handoff| handoff.state),
         Some(AgentTaskLabHandoffState::Accepted)
     );
     // The recovery decided from a record that no longer exists, so it commits
@@ -238,13 +238,16 @@ fn a_stale_handoff_binding_preserves_concurrent_progress() {
     planned_proxy(&store);
     let mut snapshot = store.read_record(RUN_ID).expect("snapshot");
     snapshot.metadata["controller_annotation"] = serde_json::json!("kept");
-    snapshot.lab_handoff = Some(
-        crate::agent_task_lifecycle::AgentTaskLabHandoff::pending(
-            RUNNER_ID,
-            "2026-11-11T00:00:00Z".to_string(),
-            "2999-01-01T00:00:00Z".to_string(),
-        )
-        .accepted(RUNNER_JOB_ID, "2026-11-11T00:05:00Z".to_string()),
+    snapshot.set_lab_handoff(
+        &crate::agent_task_lifecycle::SealedWrite::for_test(),
+        Some(
+            crate::agent_task_lifecycle::AgentTaskLabHandoff::pending(
+                RUNNER_ID,
+                "2026-11-11T00:00:00Z".to_string(),
+                "2999-01-01T00:00:00Z".to_string(),
+            )
+            .accepted(RUNNER_JOB_ID, "2026-11-11T00:05:00Z".to_string()),
+        ),
     );
     set_run_state(&mut snapshot, RunExecutionState::Running);
     store
@@ -254,7 +257,9 @@ fn a_stale_handoff_binding_preserves_concurrent_progress() {
         })
         .expect("concurrent annotate");
     store
-        .advance_record(&mut snapshot, AgentTaskAdvance::BindLabHandoff)
+        .advance_record(&mut snapshot, AgentTaskAdvance::BindLabHandoff, |_, _| {
+            Ok(())
+        })
         .expect("stale transition rebases");
     let stored = store.read_record(RUN_ID).expect("committed");
     assert_eq!(stored.metadata["heartbeat"], "concurrent");
@@ -281,7 +286,7 @@ fn a_stale_annotation_rebases_over_a_concurrent_state_advance() {
     let mut advanced = store.read_record(RUN_ID).expect("retry reads the run");
     start_run(&mut advanced);
     store
-        .advance_record(&mut advanced, AgentTaskAdvance::Start)
+        .advance_record(&mut advanced, AgentTaskAdvance::Start, |_, _| Ok(()))
         .expect("the retry starts the run");
     assert!(advanced.revision > stale.revision);
 
@@ -295,11 +300,10 @@ fn a_stale_annotation_rebases_over_a_concurrent_state_advance() {
     assert_eq!(stale, stored, "the caller's copy is the committed record");
 }
 
-/// State and ownership move only through typed transitions: an annotation
-/// that changes the state or the Lab handoff is refused, and the typed
-/// transition validates the state it leaves.
+/// State changes still require a typed transition, and binding requires a
+/// running record with an accepted job.
 #[test]
-fn annotations_cannot_change_state_or_ownership() {
+fn annotations_cannot_start_a_run_and_binding_requires_acceptance() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let store = AgentTaskLifecycleStore::new(context.path_roots());
     planned_proxy(&store);
@@ -311,32 +315,12 @@ fn annotations_cannot_change_state_or_ownership() {
         .expect_err("an annotation cannot start the run");
     assert!(error.message.contains("the run state"), "{}", error.message);
 
-    let mut handoff = store.read_record(RUN_ID).expect("queued proxy");
-    handoff.lab_handoff = Some(crate::agent_task_lifecycle::AgentTaskLabHandoff::pending(
-        RUNNER_ID,
-        "2026-10-12T00:00:00Z".to_string(),
-        "2999-01-01T00:00:00Z".to_string(),
-    ));
-    let error = store
-        .commit_record(&mut handoff.clone())
-        .expect_err("an annotation cannot publish a handoff");
-    assert!(
-        error.message.contains("the Lab handoff"),
-        "{}",
-        error.message
-    );
-    store
-        .advance_record(
-            &mut handoff,
-            crate::agent_task_lifecycle::AgentTaskAdvance::PendLabHandoff,
-        )
-        .expect("the typed transition publishes it");
-
-    let mut requeued = store.read_record(RUN_ID).expect("pending handoff");
+    let mut requeued = store.read_record(RUN_ID).expect("queued proxy");
     let error = store
         .advance_record(
             &mut requeued,
             crate::agent_task_lifecycle::AgentTaskAdvance::BindLabHandoff,
+            |_, _| Ok(()),
         )
         .expect_err("binding requires a running, accepted runner job");
     assert!(
@@ -347,10 +331,7 @@ fn annotations_cannot_change_state_or_ownership() {
 
     let stored = store.read_record(RUN_ID).expect("stored");
     assert_eq!(stored.state(), RunExecutionState::Queued);
-    assert_eq!(
-        stored.lab_handoff.as_ref().map(|handoff| handoff.state),
-        Some(AgentTaskLabHandoffState::Pending)
-    );
+    assert!(stored.lab_handoff().is_none());
 }
 
 /// The sealed Cook fields (#19768) change only through their own typed
@@ -407,10 +388,10 @@ fn sealed_cook_fields_change_only_through_their_own_transition() {
             .expect_err("an annotation cannot change a sealed field");
         assert!(error.message.contains(field), "{field}: {}", error.message);
         store
-            .advance_record(&mut prepared.clone(), other)
+            .advance_record(&mut prepared.clone(), other, |_, _| Ok(()))
             .expect_err("another transition cannot change a sealed field");
         store
-            .advance_record(&mut prepared, owner)
+            .advance_record(&mut prepared, owner, |_, _| Ok(()))
             .unwrap_or_else(|error| panic!("{field}: {}", error.message));
         let stored = store.read_record(RUN_ID).expect("stored");
         assert_eq!(
@@ -421,6 +402,126 @@ fn sealed_cook_fields_change_only_through_their_own_transition() {
         assert_eq!(
             stored.cook_continuation(),
             prepared.cook_continuation(),
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn sealed_attempt_fields_survive_later_annotations() {
+    use crate::agent_task_lifecycle::{
+        AgentTaskAdvance::*, AgentTaskLabHandoff, AgentTaskRunRecord, ExecutionPlacementSource,
+        ExecutionSupervisor, LabPreacceptanceReceipt, LabPreacceptanceState, RunOwnerRole,
+        SealedWrite,
+    };
+    use homeboy_lab_contract::{ExecutionPlacementDecision, ExecutionPlacementIdentity, Placement};
+
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    planned_proxy(&store);
+    let decision = ExecutionPlacementDecision::controller_local(
+        "fixture",
+        "v1",
+        ExecutionPlacementIdentity {
+            repository: "fixture/repo".into(),
+            workspace: "fixture".into(),
+            task: "task".into(),
+            candidate: None,
+            base: None,
+        },
+        Placement::Local,
+    );
+    type Change<'a> = Box<dyn Fn(&mut AgentTaskRunRecord, &SealedWrite) + 'a>;
+    let cases: [(_, _, Change<'_>); 5] = [
+        (
+            "execution_custody",
+            InheritExecutionSupervisor,
+            Box::new(|record, write| {
+                record.execution_custody_mut(write).supervisor =
+                    Some(ExecutionSupervisor::Inherited {
+                        job_id: RUNNER_JOB_ID.into(),
+                    });
+            }),
+        ),
+        (
+            "lab_handoff",
+            PendLabHandoff,
+            Box::new(|record, write| {
+                record.set_lab_handoff(
+                    write,
+                    Some(AgentTaskLabHandoff::pending(
+                        RUNNER_ID,
+                        "2026-10-12T00:00:00Z".into(),
+                        "2999-01-01T00:00:00Z".into(),
+                    )),
+                );
+            }),
+        ),
+        (
+            "execution_placement_decision",
+            ExecutionPlacement,
+            Box::new(|record, write| {
+                assert!(record.adopt_execution_placement(
+                    write,
+                    decision.clone(),
+                    ExecutionPlacementSource::Submission
+                ));
+            }),
+        ),
+        (
+            "lab_preacceptance",
+            ExecutionPlacement,
+            Box::new(|record, write| {
+                record.set_lab_preacceptance(
+                    write,
+                    Some(LabPreacceptanceReceipt {
+                        state: LabPreacceptanceState::Ready,
+                        decision: decision.clone(),
+                        runner_id: RUNNER_ID.into(),
+                        run_id: RUN_ID.into(),
+                        error_code: None,
+                        fallback: None,
+                    }),
+                );
+            }),
+        ),
+        (
+            "run_owners",
+            PromotionProgress,
+            Box::new(|record, write| {
+                record.hand_run_owner_to_current_process(write, RunOwnerRole::Promotion);
+            }),
+        ),
+    ];
+    for (field, kind, change) in cases {
+        let read_field =
+            |record: &AgentTaskRunRecord| serde_json::to_value(record).unwrap()[field].clone();
+        let mut annotation = store.read_record(RUN_ID).unwrap();
+        let before = read_field(&annotation);
+        annotation.metadata["test_annotation"] = serde_json::json!(field);
+        store
+            .advance_when(RUN_ID, kind, |record, write| {
+                change(record, write);
+                true
+            })
+            .unwrap()
+            .expect(field);
+        let after = read_field(&store.read_record(RUN_ID).unwrap());
+        assert_ne!(before, after, "{field}");
+        if field == "lab_handoff" {
+            // A handoff change invalidates the caller's read base rather than rebasing it.
+            store
+                .commit_record(&mut annotation)
+                .expect_err("handoff changed");
+            annotation = store.read_record(RUN_ID).unwrap();
+            annotation.metadata["test_annotation"] = serde_json::json!(field);
+        }
+        store
+            .commit_record(&mut annotation)
+            .expect("commit annotation");
+        assert_eq!(
+            read_field(&store.read_record(RUN_ID).unwrap()),
+            after,
             "{field}"
         );
     }
@@ -439,15 +540,19 @@ fn a_late_lab_acceptance_after_expiry_keeps_the_receipt_and_every_view_agreeing(
     planned_proxy(&store);
     drop_stub_runtime_pin(&store);
     let mut pending = store.read_record(RUN_ID).expect("queued proxy");
-    pending.lab_handoff = Some(crate::agent_task_lifecycle::AgentTaskLabHandoff::pending(
-        RUNNER_ID,
-        "1999-12-31T23:00:00Z".to_string(),
-        "2000-01-01T00:00:00Z".to_string(),
-    ));
+    pending.set_lab_handoff(
+        &crate::agent_task_lifecycle::SealedWrite::for_test(),
+        Some(crate::agent_task_lifecycle::AgentTaskLabHandoff::pending(
+            RUNNER_ID,
+            "1999-12-31T23:00:00Z".to_string(),
+            "2000-01-01T00:00:00Z".to_string(),
+        )),
+    );
     store
         .advance_record(
             &mut pending,
             crate::agent_task_lifecycle::AgentTaskAdvance::PendLabHandoff,
+            |_, _| Ok(()),
         )
         .expect("publish a handoff whose acceptance deadline has passed");
     assert!(

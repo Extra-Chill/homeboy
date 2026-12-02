@@ -346,8 +346,7 @@ fn detached_handoff_persists_redacted_submission_intent_before_broker_ack() {
             .get("replay_envelope_request")
             .is_none());
         assert!(pending
-            .lab_handoff
-            .as_ref()
+            .lab_handoff()
             .and_then(|handoff| handoff.payload_fingerprint.as_deref())
             .is_none());
         assert_eq!(pending.metadata["phase"], "waiting_for_runner_capacity");
@@ -897,7 +896,7 @@ fn long_pre_submission_setup_survives_reconciliation_and_terminal_phase_writes_a
 
     // A setup phase may run longer than the handoff lease because no complete
     // request has crossed the durable submission boundary yet.
-    assert!(materializing.lab_handoff.is_none());
+    assert!(materializing.lab_handoff().is_none());
     assert!(materializing.metadata.get("handoff_acceptance").is_none());
     let hydrating = record_lab_offload_phase_with_submission_in_store(
         &lifecycle_store,
@@ -937,7 +936,7 @@ fn long_pre_submission_setup_survives_reconciliation_and_terminal_phase_writes_a
     )
     .expect("terminal phase write is a no-op");
     assert_eq!(after_terminal_phase, cancelled);
-    assert!(after_terminal_phase.lab_handoff.is_none());
+    assert!(after_terminal_phase.lab_handoff().is_none());
     assert!(after_terminal_phase
         .metadata
         .get("handoff_acceptance")
@@ -3311,7 +3310,7 @@ fn running_run(store: &AgentTaskLifecycleStore, run_id: &str) -> AgentTaskRunRec
     set_run_state(&mut record, RunExecutionState::Running);
     record.tasks[0].set_state_for_test(ControlPlaneState::Running);
     store
-        .advance_record(&mut record, AgentTaskAdvance::Start)
+        .advance_record(&mut record, AgentTaskAdvance::Start, |_, _| Ok(()))
         .expect("start the run");
     let record = store.read_record(run_id).expect("running record");
     assert_eq!(record.state(), RunExecutionState::Running);
@@ -3900,7 +3899,10 @@ fn interrupted_owner_without_provider_execution_reports_before_provider_start() 
         submit_plan(&plan, Some(run_id)).expect("submitted");
         mark_running(run_id).expect("running");
         rewrite_record_for_test(run_id, |record| {
-            record.release_run_owner(crate::agent_task_lifecycle::RunOwnerRole::Runner);
+            record.release_run_owner(
+                &crate::agent_task_lifecycle::SealedWrite::for_test(),
+                crate::agent_task_lifecycle::RunOwnerRole::Runner,
+            );
         })
         .expect("unverifiable observer");
 
@@ -4006,7 +4008,10 @@ fn observer_interruption_is_retryable_but_operator_cancellation_stays_terminal()
             reserve_provider_execution_in_store(&store, run_id, &plan.tasks[0], 1)
                 .expect("reserved");
             rewrite_record_for_test(run_id, |record| {
-                record.release_run_owner(crate::agent_task_lifecycle::RunOwnerRole::Runner);
+                record.release_run_owner(
+                    &crate::agent_task_lifecycle::SealedWrite::for_test(),
+                    crate::agent_task_lifecycle::RunOwnerRole::Runner,
+                );
                 let execution = record.metadata["provider_executions"][0]
                     .as_object_mut()
                     .expect("provider execution");
@@ -4310,7 +4315,10 @@ fn provider_terminalization_observes_cancellation_that_won_the_race() {
             execution.remove("owner_pid");
             execution.remove("owner_linux_starttime_ticks");
             execution.remove("owner_identity");
-            record.release_run_owner(crate::agent_task_lifecycle::RunOwnerRole::Runner);
+            record.release_run_owner(
+                &crate::agent_task_lifecycle::SealedWrite::for_test(),
+                crate::agent_task_lifecycle::RunOwnerRole::Runner,
+            );
         })
         .expect("remove ambient test-harness owner");
         cancel_run("provider-terminal-cancel-race", Some("stale owner"))

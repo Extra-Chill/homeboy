@@ -3281,7 +3281,7 @@ mod tests {
 
             let record = homeboy_agents::agent_task_lifecycle::reconcile_status(run_id)
                 .expect("persisted local fallback");
-            assert!(record.lab_handoff.is_none());
+            assert!(record.lab_handoff().is_none());
             assert!(record.runner_id().is_none());
             assert!(record.runner_job_id().is_none());
             assert_eq!(

@@ -165,7 +165,7 @@ fn controller_terminal_run(
     lifecycle_store: &AgentTaskLifecycleStore,
     controller: &AgentTaskRunRecord,
 ) -> std::result::Result<TerminalRun, WorktreeAuthorityRefusal> {
-    if controller.lab_handoff.is_some()
+    if controller.lab_handoff().is_some()
         || controller.is_runner_backed()
         || controller
             .metadata
@@ -1645,9 +1645,12 @@ mod tests {
             controller_run(&store, "local-run", succeeded, serde_json::json!({}));
             let mut handed_off =
                 controller_run(&store, "handed-off-run", succeeded, serde_json::json!({}));
-            handed_off.lab_handoff = Some(
-                AgentTaskLabHandoff::pending("runner-a", now_timestamp(), now_timestamp())
-                    .accepted("job-a", now_timestamp()),
+            handed_off.set_lab_handoff(
+                &crate::agent_task_lifecycle::SealedWrite::for_test(),
+                Some(
+                    AgentTaskLabHandoff::pending("runner-a", now_timestamp(), now_timestamp())
+                        .accepted("job-a", now_timestamp()),
+                ),
             );
             store.write_record(&handed_off).expect("handed-off run");
             controller_run(

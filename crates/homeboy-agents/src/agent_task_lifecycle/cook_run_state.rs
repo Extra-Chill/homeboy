@@ -539,7 +539,7 @@ pub struct CookRunState {
 
 impl CookRunState {
     pub(crate) fn accepted_lab_handoff(record: &AgentTaskRunRecord) -> bool {
-        record.lab_handoff.as_ref().is_some_and(|handoff| {
+        record.lab_handoff().is_some_and(|handoff| {
             handoff.is_valid() && handoff.state == super::AgentTaskLabHandoffState::Accepted
         })
     }
@@ -1257,16 +1257,21 @@ mod tests {
             let stored = record(RunExecutionState::Running, serde_json::json!({}));
             let mut next = stored.clone();
             next.set_state_for_test(execution);
-            next.lab_handoff = Some(AgentTaskLabHandoff {
-                state: wire_state,
-                runner_id: "lab".into(),
-                runner_job_id: (wire_state == AgentTaskLabHandoffState::Accepted)
-                    .then(|| "job".into()),
-                ..serde_json::from_value(serde_json::json!({"state":"pending","runner_id":"lab"}))
+            next.set_lab_handoff(
+                &crate::agent_task_lifecycle::SealedWrite::for_test(),
+                Some(AgentTaskLabHandoff {
+                    state: wire_state,
+                    runner_id: "lab".into(),
+                    runner_job_id: (wire_state == AgentTaskLabHandoffState::Accepted)
+                        .then(|| "job".into()),
+                    // Use the wire fixture's real validity rules, including acceptance timestamps.
+                    accepted_at: Some("2026-06-01T00:00:00Z".into()),
+                    ..serde_json::from_value(
+                        serde_json::json!({"state":"pending","runner_id":"lab"}),
+                    )
                     .unwrap()
-            });
-            // Use the wire fixture's real validity rules, including acceptance timestamps.
-            next.lab_handoff.as_mut().unwrap().accepted_at = Some("2026-06-01T00:00:00Z".into());
+                }),
+            );
             assert_eq!(
                 super::super::lab_offload::handoff_event(&next, Some(&stored)),
                 Some(expected)

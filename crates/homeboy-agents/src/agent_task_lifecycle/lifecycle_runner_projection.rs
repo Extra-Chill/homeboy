@@ -457,7 +457,7 @@ fn commit_projected_runner_snapshot(
     started: bool,
 ) -> Result<()> {
     if started {
-        lifecycle_store.advance_record(reconciled, AgentTaskAdvance::Start)
+        lifecycle_store.advance_record(reconciled, AgentTaskAdvance::Start, |_, _| Ok(()))
     } else {
         lifecycle_store.commit_record(reconciled)
     }
