@@ -920,7 +920,7 @@ mod tests {
                          cat > /dev/null 2>&1\n\
                          for arg in \"$@\"; do last=\"$arg\"; done\n\
                          case \"$last\" in\n\
-                         *releases?per_page=*) printf '[]\\n{status}' ;;\n\
+                         *git/matching-refs/tags/fixture-v*) printf '[]\\n{status}' ;;\n\
                          *releases/latest*) printf '\\n404' ;;\n\
                          *) exit 1 ;;\n\
                          esac\n"
@@ -1010,7 +1010,7 @@ mod tests {
                          cat > /dev/null 2>&1\n\
                          for arg in \"$@\"; do last=\"$arg\"; done\n\
                          case \"$last\" in\n\
-                         \x20\x20*releases?per_page=*) printf '[{{\"tag_name\":\"v1.2.3\"}}]\\n200' ;;\n\
+                         \x20\x20*git/matching-refs/tags/fixture-v*) printf '[]\\n200' ;;\n\
                          \x20\x20*releases/latest*) printf '%s' '{{\"tag_name\":\"v1.2.3\"}}'; printf '\\n200' ;;\n\
                          \x20\x20*homeboy.json*) printf '%s' '{manifest}'; printf '\\n200' ;;\n\
                          \x20\x20*) printf '\\n404' ;;\n\

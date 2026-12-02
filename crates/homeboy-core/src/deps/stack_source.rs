@@ -193,8 +193,7 @@ pub(super) fn resolve_stack_source(
                 }
             }
             // GitHub serves only the first 1000 listed releases and answers
-            // page 11 with 422. The list is newest first, so that window
-            // always holds the newest release; stop at its end.
+            // page 11 with 422. Compare versions within the available window.
             if releases.len() < 100 || page >= GITHUB_RELEASE_LIST_MAX_PAGES {
                 break;
             }
