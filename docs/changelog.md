@@ -4,6 +4,16 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.518.4] - 2026-12-02
+
+### Changed
+- seal typed attempt fields behind lifecycle transitions (#19768, slice 2)
+
+### Fixed
+- read nextest status lines as test results in gate failure evidence
+- recover gate-green Cooks according to pending feedback
+- registry repair keeps other-schema records and restores readable quarantines
+
 ## [0.518.3] - 2026-12-02
 
 ### Fixed
