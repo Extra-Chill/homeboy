@@ -213,8 +213,12 @@ def enumerate_tests(project, package, discovery_file, standalone_paths):
         fail("WP Codebox discovery result has an unsupported schema")
     plugin_slug = discovery.get("plugin_slug")
     files = discovery.get("files")
-    if not isinstance(plugin_slug, str) or not plugin_slug or not isinstance(files, list):
-        fail("WP Codebox discovery result has no plugin identity or files")
+    if not isinstance(files, list):
+        fail("WP Codebox discovery result has no files list")
+    # Plugin identity maps sandbox paths back to the host; an empty discovery
+    # (a component that declares no PHPUnit suite) has nothing to map.
+    if files and (not isinstance(plugin_slug, str) or not plugin_slug):
+        fail("WP Codebox discovery result has no plugin identity")
     if any(not isinstance(path, str) or not path.startswith("/") for path in files):
         fail("WP Codebox discovery files must be unique sandbox-absolute paths")
     if len(files) != len(set(files)):

@@ -146,10 +146,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     if let Some(diagnostic) = build_skew.clone() {
         nested_reasons.insert(0, diagnostic);
     }
-    let gate_failure = agent_task_service::recorded_promotion_report(&record.metadata)
-        .ok()
-        .flatten()
-        .and_then(|report| agent_task_service::gate_failure_projection(&report));
+    let gate_failure = recorded_gate_failure(&record);
     nested_reasons.extend(gate_failure.as_ref().map(gate_failure_diagnostic));
     let mut ranked_reasons = ranked_diagnostics(nested_reasons);
     let recovery_attempt = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
@@ -702,11 +699,18 @@ fn diagnose_controller_resources() -> Value {
 
 /// Status and diagnose use the same retained-report projection and action table.
 pub(super) fn attach_gate_failure(value: &mut Value, record: &AgentTaskRunRecord) {
-    let failure = agent_task_service::recorded_promotion_report(&record.metadata)
+    project_gate_failure(value, recorded_gate_failure(record), &record.run_id);
+}
+
+/// The retained gate failure, read under the Cook's mission cancellation fence.
+fn recorded_gate_failure(record: &AgentTaskRunRecord) -> Option<Value> {
+    let report = agent_task_service::recorded_promotion_report(&record.metadata)
         .ok()
-        .flatten()
-        .and_then(|report| agent_task_service::gate_failure_projection(&report));
-    project_gate_failure(value, failure, &record.run_id);
+        .flatten()?;
+    let fence = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
+        .ok()
+        .and_then(|store| agent_task_lifecycle::cook_cancellation_fence(&store, record));
+    agent_task_service::gate_failure_projection(&report, fence.as_ref())
 }
 
 pub(super) fn project_gate_failure(value: &mut Value, failure: Option<Value>, run: &str) {
@@ -759,11 +763,21 @@ pub(super) fn project_gate_failure(value: &mut Value, failure: Option<Value>, ru
                     "{code}: {}",
                     failure["message"].as_str().unwrap_or("runner unavailable")
                 ))
-                .unwrap_or_else(|| format!(
-                    "{} (exit {})",
-                    failure["termination"].as_str().unwrap_or("unavailable"),
-                    failure["exit_code"]
-                )),
+                .unwrap_or_else(|| {
+                    let termination = failure["termination"].as_str().unwrap_or("unavailable");
+                    match failure["message"].as_str() {
+                        Some(message) => format!(
+                            "{}: {message} (exit {})",
+                            if termination == "completed" {
+                                "failed"
+                            } else {
+                                termination
+                            },
+                            failure["exit_code"]
+                        ),
+                        None => format!("{termination} (exit {})", failure["exit_code"]),
+                    }
+                }),
             failure["artifact"].as_str().unwrap_or("unavailable")
         ));
     }
@@ -776,7 +790,12 @@ pub(super) fn cook_diagnose_recovery_actions(
     retry: &RetryReplayAction,
 ) -> Vec<CommandNextAction> {
     let mut actions = Vec::new();
-    if let Some(runner) = lab_runner.filter(|_| plan.step == CookRecoveryStep::Retry) {
+    if let Some(runner) = lab_runner.filter(|_| {
+        plan.step
+            == CookRecoveryStep::Retry {
+                replaces_checkpoint: false,
+            }
+    }) {
         if retry.owner["runner_id"].as_str() == Some(runner) {
             actions.extend(retry.action.clone());
         }

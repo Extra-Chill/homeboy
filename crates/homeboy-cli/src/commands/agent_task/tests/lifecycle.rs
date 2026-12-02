@@ -226,6 +226,8 @@ fn admission_failure_is_visible_in_status_and_diagnose_without_provider_evidence
         );
         let (report, exit) = status(StatusArgs {
             run_id: run_id.to_string(),
+            more_run_ids: Vec::new(),
+            all: false,
             full: false,
             exact: true,
             strict_subject_exit: false,
@@ -393,6 +395,8 @@ fn cancelled_lab_json_failure_is_compactly_visible_in_status_and_diagnose() {
 
         let (status_value, status_exit) = status(StatusArgs {
             run_id: run_id.to_string(),
+            more_run_ids: Vec::new(),
+            all: false,
             full: false,
             exact: true,
             strict_subject_exit: false,
@@ -1528,6 +1532,8 @@ fn status_returns_control_plane_run_for_a_cancelled_retry() {
 
         let status_args = || StatusArgs {
             run_id: retry_run_id.to_string(),
+            more_run_ids: Vec::new(),
+            all: false,
             full: false,
             exact: true,
             strict_subject_exit: false,
@@ -2429,7 +2435,10 @@ fn assert_cook_rearm_queue_ownership(block_capacity: bool) {
         // validates no continuation.
         assert_eq!(probe_exit_code, 0, "{probe:#}");
         assert_eq!(probe["status"], "pre_execution_failure");
-        assert_eq!(probe["step"], json!({ "kind": "retry" }));
+        assert_eq!(
+            probe["step"],
+            json!({ "kind": "retry", "replaces_checkpoint": false })
+        );
         assert!(probe["admission"].is_null(), "{probe:#}");
         let gate_file = root.path().join("corrected-gate.sh");
         std::fs::write(&gate_file, "true").expect("corrected gate file");
@@ -2794,11 +2803,14 @@ fn resume_delegates_recovery_while_retry_resolves_the_cook_id() {
         assert_eq!(plan.run_id, run_id);
         assert_eq!(
             plan.step,
-            homeboy::agents::agent_task_service::CookRecoveryStep::Continue
+            homeboy::agents::agent_task_service::CookRecoveryStep::Continue { rearm: false }
         );
         // The step `recover --preflight` reports is the one delegation hands over.
         let (preflight, _) = recover_preflight_probe(cook_id);
-        assert_eq!(preflight["step"], json!({ "kind": "continue" }));
+        assert_eq!(
+            preflight["step"],
+            json!({ "kind": "continue", "rearm": false })
+        );
         assert!(
             homeboy::agents::agent_task_service::cook_recovery_delegation(run_id).is_none(),
             "an exact attempt ID keeps the verb's own behavior"
@@ -3188,7 +3200,10 @@ fn recover_preflight_is_read_only_and_the_admitted_step_reaches_the_continuation
         assert_eq!(preflight["cook_id"], cook_id);
         assert_eq!(preflight["run_id"], run_id);
         assert_eq!(preflight["status"], "recipe_only_recovery_required");
-        assert_eq!(preflight["step"], json!({ "kind": "continue" }));
+        assert_eq!(
+            preflight["step"],
+            json!({ "kind": "continue", "rearm": false })
+        );
         assert_eq!(preflight["preflight"], true);
         assert!(preflight["result"].is_null());
         assert_eq!(
@@ -3215,7 +3230,10 @@ fn recover_preflight_is_read_only_and_the_admitted_step_reaches_the_continuation
         assert_eq!(recovered_exit_code, 0, "{recovered:#}");
         assert_eq!(recovered["cook_id"], cook_id);
         assert_eq!(recovered["run_id"], run_id);
-        assert_eq!(recovered["step"], json!({ "kind": "continue" }));
+        assert_eq!(
+            recovered["step"],
+            json!({ "kind": "continue", "rearm": false })
+        );
         assert_eq!(recovered["preflight"], false);
         assert_eq!(recovered["status"], "admitted", "{recovered:#}");
         let (continued, continued_exit_code) = performer
@@ -7703,6 +7721,8 @@ fn every_cook_read_surface_reports_the_same_canonical_verdict() {
             // agent-task status: the canonical control-plane projection.
             let (status_value, _) = status(StatusArgs {
                 run_id: run_id.to_string(),
+                more_run_ids: Vec::new(),
+                all: false,
                 full: false,
                 exact: true,
                 strict_subject_exit: false,
@@ -7908,7 +7928,13 @@ fn diagnose_names_cancel_after_recovery_makes_no_progress() {
         )
         .unwrap();
         let (first, _) = service::recover_cook(cook, Default::default(), &NoProgress).unwrap();
-        assert_eq!(first.step, service::CookRecoveryStep::Retry, "{first:#?}");
+        assert_eq!(
+            first.step,
+            service::CookRecoveryStep::Retry {
+                replaces_checkpoint: false
+            },
+            "{first:#?}"
+        );
         let blocked = service::plan_cook_recovery(cook).unwrap();
         assert!(matches!(
             blocked.step,

@@ -36,24 +36,7 @@ pub(crate) fn publish_operator_verified_cook_with<B: AgentTaskPrFinalizationBack
     let recipe = super::super::load_recipe_for_attempt(&id)?
         .ok_or_else(|| invalid("a durable Cook recipe is required"))?;
     let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
-    let persisted = persisted_promotion_for_attempt(&id)?;
-    let promotion = persisted
-        .clone()
-        .filter(|promotion| {
-            promotion.applied_with_passing_verdict()
-                && !promotion.deterministic_gates.is_empty()
-                && promotion.deterministic_gates.iter().all(|gate| {
-                    gate.status == crate::agent_task_gate::AgentTaskGateStatus::Succeeded
-                })
-        })
-        .ok_or_else(|| {
-            unproven_gates_refusal(
-                "evidence",
-                &id,
-                persisted.as_ref(),
-                "operator acceptance requires passing candidate gates",
-            )
-        })?;
+    let proof = super::super::candidate_proof(&id)?;
     let aggregate = store.read_aggregate(&id)?;
     let form = super::super::cook::review_form_from_aggregate(&aggregate)?
         .ok_or_else(|| invalid("a recorded review form is required"))?;
@@ -61,12 +44,12 @@ pub(crate) fn publish_operator_verified_cook_with<B: AgentTaskPrFinalizationBack
     let reason = form
         .incomplete_reason()
         .ok_or_else(|| invalid("the agent must have declared incomplete acceptance"))?;
-    let record = store.read_record(&id)?;
-    if record.metadata.get("partial_delivery").is_some() {
+    if proof.scope == super::super::CandidateScope::Partial {
         return Err(invalid(
             "an already partially published candidate cannot be attested as complete",
         ));
     }
+    let record = store.read_record(&id)?;
     let receipt = RecoveryPublicationReceipt {
         run_id: id.clone(),
         key: "operator_acceptance",
@@ -74,7 +57,7 @@ pub(crate) fn publish_operator_verified_cook_with<B: AgentTaskPrFinalizationBack
         value: json!({
             "evidence": evidence,
             "remaining_scope": reason,
-            "promotion": promotion,
+            "promotion": proof.promotion,
         }),
     };
     if record
@@ -147,22 +130,7 @@ pub(crate) fn publish_partial_cook_with<B: AgentTaskPrFinalizationBackend>(
             None,
         )
     })?;
-    let promotion = persisted_promotion_for_attempt(id)?.ok_or_else(|| {
-        Error::validation_invalid_argument(
-            "publish-partial",
-            "an applied candidate is required",
-            None,
-            None,
-        )
-    })?;
-    if !promotion.applied_with_passing_verdict() {
-        return Err(unproven_gates_refusal(
-            "publish-partial",
-            id,
-            Some(&promotion),
-            "partial publication requires passing candidate gates",
-        ));
-    }
+    let proof = super::super::candidate_proof(id)?;
     let aggregate = store.read_aggregate(id)?;
     let form = super::super::cook::review_form_from_aggregate(&aggregate)?.ok_or_else(|| {
         Error::validation_invalid_argument(
@@ -196,7 +164,10 @@ pub(crate) fn publish_partial_cook_with<B: AgentTaskPrFinalizationBackend>(
     let issue = crate::agent_task_notify::tracker::github_issue_ref(source).unwrap();
     let repo = format!("{}/{}", issue.owner, issue.repo);
     let record = store.read_record(id)?;
-    if record.metadata.get("operator_acceptance").is_some() {
+    if matches!(
+        proof.scope,
+        super::super::CandidateScope::OperatorAccepted { .. }
+    ) {
         return Err(Error::validation_invalid_argument(
             "publish-partial",
             "candidate already has an operator acceptance receipt",
@@ -322,30 +293,6 @@ pub(crate) fn publish_partial_cook_with<B: AgentTaskPrFinalizationBackend>(
         Some("succeeded_partial" | "review_ready" | "draft_published")
     ));
     Ok((value, code))
-}
-
-/// Refuse publication of a candidate without passing gates. A gate that only
-/// deferred or timed out never judged the candidate, so the refusal names the
-/// path that can still prove it: a regate with operator-supplied gates, whose
-/// replacement is recorded as the operator's authorization (#19572).
-fn unproven_gates_refusal(
-    field: &str,
-    run_id: &str,
-    promotion: Option<&crate::agent_task_promotion::AgentTaskPromotionReport>,
-    refusal: &str,
-) -> Error {
-    if !promotion.is_some_and(|promotion| promotion.status.gate_deferred()) {
-        return Error::validation_invalid_argument(field, refusal, None, None);
-    }
-    let command = super::super::regate_recovery_command(run_id);
-    Error::validation_invalid_argument(
-        field,
-        format!(
-            "{refusal}; the candidate's gates did not fail, they deferred or timed out before judging it. Re-verify it with operator-supplied gates: `{command}`"
-        ),
-        Some(run_id.to_string()),
-        Some(vec![command]),
-    )
 }
 
 fn partial_backlink(marker: &str, source: &str, pr: &str, follow_up: &str, reason: &str) -> String {

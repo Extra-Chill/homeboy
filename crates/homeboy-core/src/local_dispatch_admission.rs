@@ -13,8 +13,10 @@
 //! lease in the observation store (namespace [`NAMESPACE`], #15947) tracks how
 //! many local Cook provider dispatches are active on this machine right now,
 //! and [`admit_local_dispatch`] admits while host load is ok or warm and
-//! queues while it is hot. Active dispatch counts are tracked for
-//! observability, not used as a fixed ceiling.
+//! queues while it is hot and another local dispatch is running. The active
+//! count is not a ceiling; it is the floor that guarantees progress: with no
+//! local dispatch running, the load is work this gate does not own (runner
+//! jobs, gates, builds), and waiting for it to cool could last forever.
 //!
 //! The module also owns the host load reading ([`host_load_averages`]), its
 //! classification ([`classify_load_severity`]) and the evidence a queued
@@ -75,9 +77,10 @@ enum LocalDispatchAttempt {
 /// Decision produced by [`evaluate_local_dispatch_admission`].
 #[derive(Debug, Clone, PartialEq)]
 enum LocalDispatchAdmission {
-    /// Pressure is not hot: dispatch now, regardless of active count.
+    /// Pressure is not hot, or no local dispatch is running: dispatch now.
     Admit,
-    /// Pressure is hot: wait for it to drop without taking a lease.
+    /// Pressure is hot and a local dispatch is running: wait for either to
+    /// change without taking a lease.
     Queue { reason: String },
 }
 
@@ -179,13 +182,15 @@ pub fn sample_local_dispatch_pressure() -> Option<LocalDispatchPressure> {
 }
 
 /// Decide whether another local Cook provider dispatch may start: admit while
-/// pressure is ok or warm, queue while it is hot. The active count is not a
-/// ceiling.
+/// pressure is ok or warm, and while no local dispatch is running; queue only
+/// a dispatch that would add to a hot host's own local dispatches. Every wait
+/// is therefore bounded by a running holder, which has its own provider
+/// deadline.
 fn evaluate_local_dispatch_admission(
-    _active_count: usize,
+    active_count: usize,
     pressure: &LocalDispatchPressure,
 ) -> LocalDispatchAdmission {
-    if pressure.severity == "hot" {
+    if pressure.severity == "hot" && active_count > 0 {
         let cpu_count = pressure.cpu_count;
         let load = pressure
             .load_one
@@ -193,7 +198,7 @@ fn evaluate_local_dispatch_admission(
             .unwrap_or_else(|| format!("elevated load across {cpu_count} CPU(s)"));
         return LocalDispatchAdmission::Queue {
             reason: format!(
-                "machine is hot ({load}); waiting for pressure to drop before local Cook dispatch"
+                "machine is hot ({load}) with {active_count} local Cook dispatch(es) running; waiting for pressure to drop or a dispatch to finish"
             ),
         };
     }
@@ -369,7 +374,7 @@ pub fn local_dispatch_wait_evidence(
             "next_attempt_at": (chrono::Utc::now() + retry_after).to_rfc3339(),
             "queue_position": null,
             "eta_seconds": null,
-            "queue_policy": "pressure polling; no ordered queue or admission ETA"
+            "queue_policy": "pressure polling behind running local dispatches; admits when pressure drops or none is running; no ordered queue or admission ETA"
         }
     })
 }
@@ -458,8 +463,11 @@ mod tests {
         }
     }
 
+    /// Hot pressure queues only behind a running local dispatch: with none
+    /// running, the load belongs to work this gate does not own, and waiting
+    /// for it starved a Cook for hours on a Lab held hot by runner jobs.
     #[test]
-    fn admission_depends_on_pressure_not_active_count() {
+    fn hot_pressure_queues_only_behind_a_running_local_dispatch() {
         for active in [0, 1, 8, 100, usize::MAX] {
             for severity in ["ok", "warm"] {
                 assert_eq!(
@@ -469,8 +477,12 @@ mod tests {
             }
             let admission =
                 evaluate_local_dispatch_admission(active, &reading("hot", Some(30.4), 18));
+            if active == 0 {
+                assert_eq!(admission, LocalDispatchAdmission::Admit);
+                continue;
+            }
             let LocalDispatchAdmission::Queue { reason } = admission else {
-                panic!("hot pressure must queue: {admission:?}");
+                panic!("hot pressure behind a running dispatch must queue: {admission:?}");
             };
             assert!(reason.contains("hot"), "{reason}");
             assert!(reason.contains("30.4"), "{reason}");
@@ -512,12 +524,13 @@ mod tests {
         assert_eq!(active_local_dispatch_count(data_root).unwrap(), 5);
     }
 
-    /// Hot pressure queues without a slot, past the old 1800s timeout, and
-    /// admits once a refreshed reading drops.
+    /// Hot pressure behind a running dispatch queues without a slot, past the
+    /// old 1800s timeout, and admits once a refreshed reading drops.
     #[test]
     fn hot_pressure_queues_without_a_slot_until_pressure_drops() {
         let temp = tempfile::tempdir().expect("temp dir");
         let data_root = temp.path();
+        let _running = acquire_local_dispatch_lease(data_root, "running").expect("holder");
         let elapsed = Cell::new(Duration::ZERO);
         let mut reasons = Vec::new();
 
@@ -533,7 +546,7 @@ mod tests {
             },
             Duration::from_secs(15),
             |interval| {
-                assert_eq!(active_local_dispatch_count(data_root).unwrap(), 0);
+                assert_eq!(active_local_dispatch_count(data_root).unwrap(), 1);
                 elapsed.set(elapsed.get() + interval);
             },
             |reason, pressure| {
@@ -548,9 +561,9 @@ mod tests {
             "must keep queueing past the old timeout"
         );
         assert!(reasons[0].contains("30.4") && reasons[0].contains("18 CPU"));
-        assert_eq!(active_local_dispatch_count(data_root).unwrap(), 1);
+        assert_eq!(active_local_dispatch_count(data_root).unwrap(), 2);
         drop(lease);
-        assert_eq!(active_local_dispatch_count(data_root).unwrap(), 0);
+        assert_eq!(active_local_dispatch_count(data_root).unwrap(), 1);
     }
 
     #[test]

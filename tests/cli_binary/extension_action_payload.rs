@@ -1,58 +1,63 @@
+use homeboy_core::test_support::{HermeticTestContext, TestBinary};
 use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::path::Path;
+use std::process::{ExitStatus, Stdio};
 
 #[test]
 fn extension_action_cli_passes_payload_and_selected_rows_from_all_json_specs() {
-    homeboy_core::test_support::with_isolated_home(|home| {
-        install_fixture_extension(home.path());
-        let payload_file = home.path().join("payload.json");
-        std::fs::write(
-            &payload_file,
-            r#"{"nested":{"value":"from-file"},"secret":"do-not-echo"}"#,
-        )
-        .expect("payload fixture");
+    // Subprocess isolation only: an in-process home guard would repoint the
+    // whole test binary's environment, including concurrent tests' daemons.
+    let context = &HermeticTestContext::new();
+    install_fixture_extension(context.home());
+    let payload_file = context.home().join("payload.json");
+    std::fs::write(
+        &payload_file,
+        r#"{"nested":{"value":"from-file"},"secret":"do-not-echo"}"#,
+    )
+    .expect("payload fixture");
 
-        let inline = run_action(
-            &[
-                "--payload",
-                r#"{"nested":{"value":"inline"}}"#,
-                "--data",
-                r#"[{"id":7}]"#,
-            ],
-            None,
-        );
-        assert!(inline.0.success(), "{inline:?}");
-        assert!(
-            inline.1.contains("inline"),
-            "captured output: {:?}",
-            inline.1
-        );
-        assert!(inline.1.contains(r#"\"id\":7"#));
+    let inline = run_action(
+        context,
+        &[
+            "--payload",
+            r#"{"nested":{"value":"inline"}}"#,
+            "--data",
+            r#"[{"id":7}]"#,
+        ],
+        None,
+    );
+    assert!(inline.0.success(), "{inline:?}");
+    assert!(
+        inline.1.contains("inline"),
+        "captured output: {:?}",
+        inline.1
+    );
+    assert!(inline.1.contains(r#"\"id\":7"#));
 
-        let file = run_action(
-            &["--payload", &format!("@{}", payload_file.display())],
-            None,
-        );
-        assert!(file.0.success(), "{file:?}");
-        assert!(file.1.contains("from-file"));
-        assert!(!file.1.contains("do-not-echo"));
+    let file = run_action(
+        context,
+        &["--payload", &format!("@{}", payload_file.display())],
+        None,
+    );
+    assert!(file.0.success(), "{file:?}");
+    assert!(file.1.contains("from-file"));
+    assert!(!file.1.contains("do-not-echo"));
 
-        let stdin = run_action(
-            &["--payload", "-"],
-            Some(r#"{"nested":{"value":"from-stdin"}}"#),
-        );
-        assert!(stdin.0.success(), "{stdin:?}");
-        assert!(stdin.1.contains("from-stdin"));
+    let stdin = run_action(
+        context,
+        &["--payload", "-"],
+        Some(r#"{"nested":{"value":"from-stdin"}}"#),
+    );
+    assert!(stdin.0.success(), "{stdin:?}");
+    assert!(stdin.1.contains("from-stdin"));
 
-        let invalid = run_action(&["--payload", "{"], None);
-        assert!(!invalid.0.success(), "{invalid:?}");
-        assert!(invalid.1.contains("action payload"));
-        assert!(!invalid.1.contains("secret"));
+    let invalid = run_action(context, &["--payload", "{"], None);
+    assert!(!invalid.0.success(), "{invalid:?}");
+    assert!(invalid.1.contains("action payload"));
+    assert!(!invalid.1.contains("secret"));
 
-        let failing = run_action(&["--payload", r#"{"exit":3}"#], None);
-        assert_eq!(failing.0.code(), Some(3), "{failing:?}");
-    });
+    let failing = run_action(context, &["--payload", r#"{"exit":3}"#], None);
+    assert_eq!(failing.0.code(), Some(3), "{failing:?}");
 }
 
 fn install_fixture_extension(home: &Path) {
@@ -73,17 +78,17 @@ fn install_fixture_extension(home: &Path) {
     .expect("extension manifest");
 }
 
-fn run_action(args: &[&str], stdin: Option<&str>) -> (ExitStatus, String) {
-    let output_path = std::env::temp_dir().join(format!(
-        "homeboy-action-payload-test-{}.json",
-        std::process::id()
-    ));
-    let mut command = Command::new(homeboy_bin());
+fn run_action(
+    context: &HermeticTestContext,
+    args: &[&str],
+    stdin: Option<&str>,
+) -> (ExitStatus, String) {
+    let output_path = context.home().join("action-output.json");
+    let mut command = context.command(TestBinary::HomeboyFixture);
     command
         .args(["--output", output_path.to_str().expect("output path")])
         .args(["extension", "action", "action-payload-fixture", "capture"])
-        .args(args)
-        .env("HOMEBOY_NO_UPDATE_CHECK", "1");
+        .args(args);
     if stdin.is_some() {
         command.stdin(Stdio::piped());
     }
@@ -105,8 +110,4 @@ fn run_action(args: &[&str], stdin: Option<&str>) -> (ExitStatus, String) {
     });
     let _ = std::fs::remove_file(output_path);
     (output.status, report)
-}
-
-fn homeboy_bin() -> PathBuf {
-    PathBuf::from(std::env::var_os("CARGO_BIN_EXE_homeboy").expect("CARGO_BIN_EXE_homeboy"))
 }

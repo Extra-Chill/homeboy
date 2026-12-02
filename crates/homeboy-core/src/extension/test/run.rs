@@ -1327,10 +1327,20 @@ fn test_run_status_with_inventory(
 ///
 /// Only a successful runner may be promoted by delayed evidence. A nonzero
 /// runner exit remains the primary failure even if its eventual counts pass.
+/// A `skipped` result is only reachable through verified no-tests-applicable
+/// evidence; it stays skipped while hydrated counts still show nothing ran.
 pub fn finalize_test_result_after_artifact_hydration(workflow: &mut TestRunWorkflowResult) {
     if workflow.test_inventory.is_some()
         || workflow.runner_exit_code != Some(0)
         || workflow.test_counts.is_none()
+    {
+        return;
+    }
+    if workflow.status == "skipped"
+        && workflow
+            .test_counts
+            .as_ref()
+            .is_some_and(|counts| counts.passed + counts.failed == 0)
     {
         return;
     }
@@ -4039,6 +4049,46 @@ mod tests {
             inventory_fingerprint: "c".repeat(64),
             fallback_reason: None,
         });
+
+        finalize_test_result_after_artifact_hydration(&mut workflow);
+
+        assert_eq!(workflow.status, "passed");
+        assert_eq!(workflow.exit_code, 0);
+    }
+
+    fn skipped_hydrated_workflow(counts: TestCounts) -> TestRunWorkflowResult {
+        let mut workflow = failed_test_workflow(
+            "fixture".to_string(),
+            false,
+            &Error::internal_unexpected("fixture"),
+        );
+        workflow.status = "skipped".to_string();
+        workflow.exit_code = 0;
+        workflow.runner_exit_code = Some(0);
+        workflow.test_counts = Some(counts);
+        workflow
+    }
+
+    #[test]
+    fn finalize_test_result_keeps_skipped_zero_counts_not_re_finalized() {
+        let mut workflow = skipped_hydrated_workflow(TestCounts::new(0, 0, 0, 0));
+
+        finalize_test_result_after_artifact_hydration(&mut workflow);
+
+        assert_eq!(workflow.status, "skipped");
+        assert_eq!(workflow.exit_code, 0);
+    }
+
+    #[test]
+    fn finalize_test_result_skipped_with_executed_tests_is_re_finalized() {
+        let mut workflow = skipped_hydrated_workflow(TestCounts::new(2, 1, 1, 0));
+
+        finalize_test_result_after_artifact_hydration(&mut workflow);
+
+        assert_eq!(workflow.status, "failed");
+        assert_eq!(workflow.exit_code, 1);
+
+        let mut workflow = skipped_hydrated_workflow(TestCounts::new(2, 2, 0, 0));
 
         finalize_test_result_after_artifact_hydration(&mut workflow);
 

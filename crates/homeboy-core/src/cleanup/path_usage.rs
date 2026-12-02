@@ -80,8 +80,12 @@ pub(super) fn walk_paths(
             continue;
         }
         result.visited = result.visited.saturating_add(1);
+        // Entries discovered from a parent listing may vanish before they are
+        // read; only a missing first root is an error.
+        let is_root = result.visited == 1;
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
+            Err(error) if !is_root && vanished(&error) => continue,
             Err(_) if options.ignore_errors => {
                 result.errors += 1;
                 continue;
@@ -126,6 +130,7 @@ pub(super) fn walk_paths(
         }
         let entries = match fs::read_dir(&path) {
             Ok(entries) => entries,
+            Err(error) if !is_root && vanished(&error) => continue,
             Err(_) if options.ignore_errors => {
                 result.errors += 1;
                 continue;
@@ -149,6 +154,10 @@ pub(super) fn walk_paths(
     }
     result.pending = pending;
     Ok(result)
+}
+
+fn vanished(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound
 }
 
 fn io_error(path: &Path, error: std::io::Error) -> Error {
@@ -213,6 +222,46 @@ mod tests {
         .unwrap();
         assert_eq!(expired.visited, 0);
         assert_eq!(expired.pending.len(), 1);
+    }
+
+    #[test]
+    fn child_entry_vanishing_mid_walk_is_skipped() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("kept"), b"abc").unwrap();
+        let vanishing_file = root.path().join("vanishing");
+        fs::write(&vanishing_file, b"gone soon").unwrap();
+        let vanishing_dir = root.path().join("vanishing-dir");
+        fs::create_dir(&vanishing_dir).unwrap();
+        fs::write(vanishing_dir.join("inner"), b"gone too").unwrap();
+        // Delete each vanishing entry after its parent listed it but before
+        // the walk stats it.
+        let remove = |path: &Path| {
+            if path == vanishing_file {
+                fs::remove_file(path).unwrap();
+            } else if path == vanishing_dir {
+                fs::remove_dir_all(path).unwrap();
+            }
+            true
+        };
+        let measured = measure_path(
+            root.path(),
+            PathUsageOptions {
+                entry_filter: Some(&remove),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(measured.usage.logical_bytes, 3);
+        assert_eq!(measured.errors, 0);
+        assert_eq!(measured.visited, 4);
+        assert!(measured.pending.is_empty());
+    }
+
+    #[test]
+    fn missing_root_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("missing");
+        assert!(measure_path(&missing, Default::default()).is_err());
     }
 
     #[cfg(unix)]

@@ -7,7 +7,10 @@
 //! never sees them either. One host accumulated ~54 GiB of them in a day.
 //!
 //! A directory is a caller-created target when it holds a Cargo `CACHEDIR.TAG`
-//! plus a Cargo layout (`debug/`, `release/` or `.rustc_info.json`). Discovery
+//! plus a Cargo layout (`debug/`, `release/` or `.rustc_info.json`). The
+//! user's home and XDG cache roots are scanned shallower and require the
+//! stricter `CACHEDIR.TAG` + `.rustc_info.json` pair, because agents also park
+//! targets there (`~/.cache/hb-verify-target`, `~/cal/target`). Discovery
 //! is bounded in depth below each root and never descends into a Git worktree
 //! (those targets belong to `repo-artifacts`) or a Homeboy-managed store
 //! (owned by `shared-cargo-targets`). A target is reclaimable once it is idle
@@ -29,8 +32,13 @@ use serde::Serialize;
 
 use crate::Result;
 
-/// Directory levels below a root that discovery inspects.
-const DISCOVERY_MAX_DEPTH: usize = 4;
+/// Directory levels below a scratch root that discovery inspects.
+const SCRATCH_MAX_DEPTH: usize = 4;
+/// Directory levels below a user home or cache root that discovery inspects:
+/// `~/hb-target`, `~/cal/target`, `~/.cache/hb-verify-target`.
+const USER_MAX_DEPTH: usize = 2;
+/// Marker every Cargo target dir carries, required under user roots.
+const RUSTC_INFO_ENTRY: &str = ".rustc_info.json";
 /// The standard cache-directory tag signature Cargo writes.
 const CACHEDIR_TAG_SIGNATURE: &str = "Signature: 8a477f597d28d172789f06886806bc55";
 /// Entries whose presence marks a Cargo target layout.
@@ -42,11 +50,51 @@ const RETAINED_ACTIVE_BUILD: &str = "Cargo build lock held";
 const RETAINED_IDLE_FLOOR: &str = "within idle floor";
 const RETAINED_REGISTERED: &str = "registered caller-owned explicit target";
 
+/// How deep discovery searches below a root and which markers identify a
+/// target there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallerCargoTargetRootScope {
+    /// Temp and scratch roots: deep search, any Cargo layout.
+    Scratch,
+    /// The user's home and XDG cache dirs: shallow search that skips hidden
+    /// entries, and only dirs with `CACHEDIR.TAG` plus `.rustc_info.json`.
+    User,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallerCargoTargetRoot {
+    pub path: PathBuf,
+    pub scope: CallerCargoTargetRootScope,
+}
+
+impl CallerCargoTargetRoot {
+    pub fn scratch(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            scope: CallerCargoTargetRootScope::Scratch,
+        }
+    }
+
+    pub fn user(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            scope: CallerCargoTargetRootScope::User,
+        }
+    }
+
+    fn max_depth(&self) -> usize {
+        match self.scope {
+            CallerCargoTargetRootScope::Scratch => SCRATCH_MAX_DEPTH,
+            CallerCargoTargetRootScope::User => USER_MAX_DEPTH,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CallerCargoTargetCleanupOptions {
     /// Roots searched for caller-created targets. Roots themselves are never
     /// candidates.
-    pub roots: Vec<PathBuf>,
+    pub roots: Vec<CallerCargoTargetRoot>,
     pub apply: bool,
     pub min_idle: Duration,
     /// Maximum targets inspected by one pass.
@@ -93,23 +141,40 @@ pub struct CallerCargoTargetCleanupOutput {
 
 /// The roots the sweep searches: the OS temp dir, Homeboy's runtime temp and
 /// controller scratch roots, and the directories holding registered component
-/// checkouts.
-pub fn caller_cargo_target_roots() -> Vec<PathBuf> {
-    let mut roots = vec![std::env::temp_dir()];
+/// checkouts; plus, shallowly, the XDG cache dir and the user's home.
+pub fn caller_cargo_target_roots() -> Vec<CallerCargoTargetRoot> {
+    let mut roots = vec![CallerCargoTargetRoot::scratch(std::env::temp_dir())];
     if let Ok(runtime) = crate::engine::temp::runtime_tmp_root() {
-        roots.push(runtime);
+        roots.push(CallerCargoTargetRoot::scratch(runtime));
     }
     if let Ok(data) = crate::paths::homeboy_data() {
-        roots.push(data.join("controller-scratch"));
+        roots.push(CallerCargoTargetRoot::scratch(
+            data.join("controller-scratch"),
+        ));
     }
     if let Ok(components) = crate::component::registered_base() {
         roots.extend(components.into_iter().filter_map(|component| {
             Path::new(&component.local_path)
                 .parent()
-                .map(Path::to_path_buf)
+                .map(CallerCargoTargetRoot::scratch)
         }));
     }
+    let home = non_empty_env_path("HOME");
+    if let Some(cache) = non_empty_env_path("XDG_CACHE_HOME")
+        .or_else(|| home.as_ref().map(|home| home.join(".cache")))
+    {
+        roots.push(CallerCargoTargetRoot::user(cache));
+    }
+    if let Some(home) = home {
+        roots.push(CallerCargoTargetRoot::user(home));
+    }
     roots
+}
+
+fn non_empty_env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
 }
 
 pub fn cleanup_caller_cargo_targets(
@@ -250,7 +315,7 @@ pub fn cleanup_caller_cargo_targets(
         mode: if options.apply { "apply" } else { "dry_run" },
         roots: roots
             .iter()
-            .map(|root| root.display().to_string())
+            .map(|root| root.path.display().to_string())
             .collect(),
         min_idle_hours: options.min_idle.as_secs() / 3600,
         inventory_count: discovery.targets.len(),
@@ -275,13 +340,18 @@ struct Discovery {
 }
 
 /// Find caller-created Cargo targets below `roots`, bounded in depth.
-fn discover(roots: &[PathBuf], shared_root: Option<&Path>, deadline: Option<Instant>) -> Discovery {
+fn discover(
+    roots: &[CallerCargoTargetRoot],
+    shared_root: Option<&Path>,
+    deadline: Option<Instant>,
+) -> Discovery {
     let mut targets = BTreeSet::new();
     for root in roots {
-        if inside_git_worktree(root) {
+        if inside_git_worktree(&root.path) {
             continue;
         }
-        let mut pending = vec![(root.clone(), 0usize)];
+        let user = root.scope == CallerCargoTargetRootScope::User;
+        let mut pending = vec![(root.path.clone(), 0usize)];
         while let Some((dir, depth)) = pending.pop() {
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Discovery {
@@ -293,7 +363,7 @@ fn discover(roots: &[PathBuf], shared_root: Option<&Path>, deadline: Option<Inst
                 continue;
             }
             if depth > 0 {
-                if is_caller_cargo_target(&dir) {
+                if is_caller_cargo_target(&dir, root.scope) {
                     targets.insert(dir);
                     continue;
                 }
@@ -301,13 +371,18 @@ fn discover(roots: &[PathBuf], shared_root: Option<&Path>, deadline: Option<Inst
                     continue;
                 }
             }
-            if depth == DISCOVERY_MAX_DEPTH {
+            if depth == root.max_depth() {
                 continue;
             }
             let Ok(entries) = fs::read_dir(&dir) else {
                 continue;
             };
             for entry in entries.flatten() {
+                if user && entry.file_name().to_string_lossy().starts_with('.') {
+                    // Tool state (`~/.cargo`, `~/.rustup`, ...); the XDG
+                    // cache dir is its own root.
+                    continue;
+                }
                 if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                     pending.push((entry.path(), depth + 1));
                 }
@@ -320,15 +395,19 @@ fn discover(roots: &[PathBuf], shared_root: Option<&Path>, deadline: Option<Inst
     }
 }
 
-/// A Cargo `CACHEDIR.TAG` plus a Cargo layout, and no Homeboy lifecycle
-/// sidecar.
-fn is_caller_cargo_target(dir: &Path) -> bool {
+/// A Cargo `CACHEDIR.TAG` plus a Cargo layout (under user roots, strictly
+/// `.rustc_info.json`), and no Homeboy lifecycle sidecar.
+fn is_caller_cargo_target(dir: &Path, scope: CallerCargoTargetRootScope) -> bool {
     let tagged = fs::read_to_string(dir.join("CACHEDIR.TAG")).is_ok_and(|tag| {
         tag.lines()
             .any(|line| line.trim() == CACHEDIR_TAG_SIGNATURE)
     });
+    let layout = match scope {
+        CallerCargoTargetRootScope::Scratch => CARGO_LAYOUT_ENTRIES,
+        CallerCargoTargetRootScope::User => &[RUSTC_INFO_ENTRY],
+    };
     tagged
-        && CARGO_LAYOUT_ENTRIES
+        && layout
             .iter()
             .any(|entry| fs::symlink_metadata(dir.join(entry)).is_ok())
         && !super::cargo_targets::is_homeboy_cargo_store(dir)
@@ -360,15 +439,16 @@ fn used_by_process(target: &Path, in_use: &[PathBuf]) -> bool {
     in_use.iter().any(|path| path.starts_with(target))
 }
 
-fn unique_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
-    let mut unique: Vec<PathBuf> = Vec::new();
-    for root in roots
-        .iter()
-        .filter(|root| root.is_dir())
-        .map(|root| canonical(root))
-    {
-        if !unique.contains(&root) {
-            unique.push(root);
+/// Existing roots, canonicalized; a path listed twice keeps its first scope.
+fn unique_roots(roots: &[CallerCargoTargetRoot]) -> Vec<CallerCargoTargetRoot> {
+    let mut unique: Vec<CallerCargoTargetRoot> = Vec::new();
+    for root in roots.iter().filter(|root| root.path.is_dir()) {
+        let path = canonical(&root.path);
+        if !unique.iter().any(|seen| seen.path == path) {
+            unique.push(CallerCargoTargetRoot {
+                path,
+                scope: root.scope,
+            });
         }
     }
     unique
@@ -403,7 +483,7 @@ mod tests {
 
     fn options(root: &Path, apply: bool) -> CallerCargoTargetCleanupOptions {
         CallerCargoTargetCleanupOptions {
-            roots: vec![root.to_path_buf()],
+            roots: vec![CallerCargoTargetRoot::scratch(root)],
             apply,
             min_idle: Duration::from_secs(3600),
             limit: usize::MAX,
@@ -458,6 +538,83 @@ mod tests {
         assert!(reclaimed >= 3 * 4096);
         for name in ["a", "b", "c"] {
             assert!(!root.path().join(name).exists());
+        }
+    }
+
+    fn user_target(path: &Path) {
+        target(path);
+        fs::write(path.join(RUSTC_INFO_ENTRY), "{}").unwrap();
+    }
+
+    /// The default roots include the XDG cache dir and the user's home, so
+    /// targets agents park there (#19736 follow-up) are found.
+    #[test]
+    fn default_roots_include_the_xdg_cache_and_home() {
+        crate::test_support::with_isolated_home(|home| {
+            let roots = caller_cargo_target_roots();
+            let cache = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
+            for expected in [Some(home.path().to_path_buf()), cache] {
+                let expected = expected.expect("isolated cache home");
+                assert!(
+                    roots.contains(&CallerCargoTargetRoot::user(&expected)),
+                    "{} missing from {roots:#?}",
+                    expected.display()
+                );
+            }
+        });
+    }
+
+    /// Under user roots discovery is shallow, skips hidden tool dirs, and
+    /// requires `CACHEDIR.TAG` plus `.rustc_info.json`; idle targets are
+    /// removed and fresh ones keep the idle floor.
+    #[test]
+    fn user_roots_reclaim_idle_cache_and_home_scratch_targets() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join(".cache");
+        let cached = cache.join("hb-verify-target");
+        let scratch = home.path().join("cal/target");
+        let top_level = home.path().join("hb-rss-target");
+        let hidden = home.path().join(".cargo/target");
+        let too_deep = home.path().join("a/b/target");
+        let no_rustc_info = home.path().join("profiling/target");
+        for dir in [&cached, &scratch, &top_level, &hidden, &too_deep] {
+            user_target(dir);
+        }
+        target(&no_rustc_info);
+
+        let roots = vec![
+            CallerCargoTargetRoot::user(&cache),
+            CallerCargoTargetRoot::user(home.path()),
+        ];
+        let fresh = cleanup_caller_cargo_targets(CallerCargoTargetCleanupOptions {
+            roots: roots.clone(),
+            now: SystemTime::now(),
+            ..options(home.path(), true)
+        })
+        .unwrap();
+        assert_eq!(fresh.candidate_count, 0, "{fresh:#?}");
+        assert_eq!(fresh.retained_by_reason.get(RETAINED_IDLE_FLOOR), Some(&3));
+
+        let output = cleanup_caller_cargo_targets(CallerCargoTargetCleanupOptions {
+            roots,
+            ..options(home.path(), true)
+        })
+        .unwrap();
+        let mut removed: Vec<PathBuf> = output
+            .candidates
+            .iter()
+            .filter(|candidate| candidate.removed)
+            .map(|candidate| PathBuf::from(&candidate.path))
+            .collect();
+        removed.sort();
+        let mut expected: Vec<PathBuf> = [&cached, &scratch, &top_level]
+            .iter()
+            .map(|path| canonical(path))
+            .collect();
+        expected.sort();
+        assert_eq!(removed, expected, "{output:#?}");
+        for kept in [&hidden, &too_deep, &no_rustc_info] {
+            assert!(kept.exists(), "{} should be kept", kept.display());
         }
     }
 }

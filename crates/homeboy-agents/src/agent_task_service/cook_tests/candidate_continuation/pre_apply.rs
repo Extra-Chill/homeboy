@@ -26,7 +26,7 @@ impl crate::agent_task_service::CookRecoveryPerformer for RearmCandidate {
     ) -> Result<Option<Value>> {
         assert_eq!(
             report.step,
-            crate::agent_task_service::CookRecoveryStep::Rearm
+            crate::agent_task_service::CookRecoveryStep::Continue { rearm: true }
         );
         Ok(Some(json!({"status": "admitted"})))
     }
@@ -98,7 +98,7 @@ fn recover_rearms_gate_feedback_promotion_refused_before_apply() {
             crate::agent_task_service::plan_cook_recovery(&options.identity.cook_id).unwrap();
         assert_eq!(
             plan.step,
-            crate::agent_task_service::CookRecoveryStep::Rearm
+            crate::agent_task_service::CookRecoveryStep::Continue { rearm: true }
         );
         let projected =
             crate::orchestration::project_record(&store.read_record(&run).unwrap(), None, None)
