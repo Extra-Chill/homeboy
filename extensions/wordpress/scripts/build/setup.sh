@@ -639,38 +639,55 @@ if [ -f "composer.json" ]; then
     fi
 fi
 
-# Install npm dependencies (Blueprint validation helpers, ESLint). npm ci is
-# lockfile-preserving by contract, but a version-skewed lockfile can still be
-# normalised in place. Snapshot the tracked lockfile before the install and
-# restore it if the install rewrote it, so setup never dirties a linked
-# extension source checkout. Only a modification this script itself just caused
-# is reverted — a deliberate pre-existing user edit is captured by the snapshot
-# and restored verbatim.
-if [ -f "package.json" ]; then
-    lockfile_snapshot=""
-    if [ -f "package-lock.json" ]; then
-        lockfile_snapshot="$(mktemp)"
-        cp "${EXTENSION_PATH}/package-lock.json" "${lockfile_snapshot}"
+# Install npm dependencies (Blueprint validation helpers, ESLint).
+install_npm_dependencies() {
+    local stamp="node_modules/.homeboy-npm-ci"
+    local fingerprint="" lockfile_snapshot installed=0
+
+    if [[ -f package-lock.json ]]; then
+        fingerprint="$(node -e '
+const hash = require("node:crypto").createHash("sha256").update(require("node:fs").readFileSync("package-lock.json")).digest("hex");
+process.stdout.write(hash + " " + process.versions.node.split(".")[0]);
+')" || fingerprint=""
+        if [[ -n "${fingerprint}" && -d node_modules && -f "${stamp}" && "$(<"${stamp}")" == "${fingerprint}" ]]; then
+            echo "npm dependencies already current (lock ${fingerprint:0:8})"
+            return 0
+        fi
     fi
 
+    # Invalidate any previous stamp before touching the tree, even when npm
+    # fails early or falls back to install without a lockfile.
+    rm -f "${stamp}"
     echo "Installing npm dependencies..."
-    if [ -f "package-lock.json" ]; then
-        npm ci --quiet --no-fund --no-audit 2>&1 || {
-            echo "Warning: npm ci failed — extension Node tooling may not be available"
-        }
-    else
+    if [[ ! -f package-lock.json ]]; then
         npm install --quiet --no-fund --no-audit 2>&1 || {
             echo "Warning: npm install failed — extension Node tooling may not be available"
         }
+        return 0
     fi
 
-    if [ -n "${lockfile_snapshot}" ]; then
-        if ! cmp -s "${lockfile_snapshot}" "${EXTENSION_PATH}/package-lock.json"; then
-            echo "Restoring package-lock.json rewritten by npm; setup must not dirty the extension source checkout" >&2
-            cp "${lockfile_snapshot}" "${EXTENSION_PATH}/package-lock.json"
-        fi
-        rm -f "${lockfile_snapshot}"
+    # Keep a linked checkout clean if npm rewrites the lockfile, preserving
+    # any user edits that were already present when setup started.
+    lockfile_snapshot="$(mktemp)"
+    cp package-lock.json "${lockfile_snapshot}"
+    if npm ci --quiet --no-fund --no-audit 2>&1; then
+        installed=1
+    else
+        echo "Warning: npm ci failed — extension Node tooling may not be available"
     fi
+    if ! cmp -s "${lockfile_snapshot}" package-lock.json; then
+        echo "Restoring package-lock.json rewritten by npm; setup must not dirty the extension source checkout" >&2
+        cp "${lockfile_snapshot}" package-lock.json
+    fi
+    rm -f "${lockfile_snapshot}"
+
+    if [[ "${installed}" == 1 && -n "${fingerprint}" && -d node_modules ]]; then
+        printf '%s\n' "${fingerprint}" > "${stamp}"
+    fi
+}
+
+if [[ -f package.json ]]; then
+    install_npm_dependencies
 fi
 
 # Verify the in-extension helpers before any test shard is planned.
