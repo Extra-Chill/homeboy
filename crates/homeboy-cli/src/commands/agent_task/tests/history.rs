@@ -446,8 +446,10 @@ fn cook_refuses_a_second_cook_while_one_is_in_flight_for_the_task_url() {
             json!({}),
             None,
         );
-        let refuse = crate::commands::agent_task::run_execution::refuse_concurrent_task_cook;
-        let error = refuse(&cook_args(&[])).unwrap_err();
+        let refuse = |extra: &[&str]| {
+            crate::commands::agent_task::run_execution::admit_task_cook_slice(&mut cook_args(extra))
+        };
+        let error = refuse(&[]).unwrap_err();
         let detail = &error.details["concurrent_task_cook"];
         assert_eq!(detail["cook_id"], "inflight-cook", "{error:?}");
         assert_eq!(detail["phase"], "queued", "{error:?}");
@@ -462,20 +464,66 @@ fn cook_refuses_a_second_cook_while_one_is_in_flight_for_the_task_url() {
         assert!(error.message.contains("--allow-concurrent-task"));
         // A trailing slash or fragment names the same task.
         let alias = format!("{ISSUE_URL}/#top");
+        let admit = |task_url: &str| {
+            homeboy::agents::agent_task_service::admit_task_cook(
+                homeboy::agents::agent_task_service::TaskCookAdmission {
+                    task_url,
+                    ..Default::default()
+                },
+            )
+        };
+        assert!(admit(&alias).is_err());
+
+        refuse(&["--allow-concurrent-task"]).expect("override admits");
+        refuse(&["--workflow-instance", "workflow-1"]).expect("workflow step admits");
+        refuse(&["--run-id", "inflight-cook"]).expect("own Cook re-enters");
+        admit("https://github.com/Extra-Chill/blocks-engine/issues/6001")
+            .expect("another task admits");
+    });
+}
+
+/// Two submits on one task URL while the first is still pending resource
+/// admission: a different prompt is admitted on its own derived head, and an
+/// identical prompt is refused at submit, naming the pending Cook (#19799).
+#[test]
+fn second_submit_beside_a_pending_admission_gets_a_distinct_head_or_is_refused() {
+    with_isolated_home(|_| {
+        let admit = |prompt: &str| {
+            let mut args = cook_args(&["--prompt", prompt]);
+            crate::commands::agent_task::run_execution::admit_task_cook_slice(&mut args)
+                .map(|derived| (derived, args.head))
+        };
+        let (first, _) = admit("slice the lint gate").expect("first Cook admits");
+        assert_eq!(first, None, "an uncontested Cook keeps its default head");
+        agent_task_lifecycle::prepare_unmaterialized_cook_admission(
+            "pending-cook",
+            json!({
+                "source": { "task_refs": [ISSUE_URL] },
+                "head": "fix/issue-6000-blocks-engine",
+                "task": {
+                    "prompt_ref": crate::commands::agent_task::run_execution::cook_prompt_ref(
+                        &cook_args(&["--prompt", "slice the lint gate"]),
+                    ),
+                },
+            }),
+            "queued",
+            "waiting for runner",
+        )
+        .expect("first Cook pending admission");
+
+        let (derived, head) = admit("slice the test gate").expect("a different prompt admits");
+        let derived = derived.expect("derived slice head");
+        assert_eq!(head.as_deref(), Some(derived.as_str()));
         assert!(
-            homeboy::agents::agent_task_service::refuse_concurrent_task_cook(&alias, None, None)
-                .is_err()
+            derived.starts_with("fix/issue-6000-blocks-engine-"),
+            "{derived}"
         );
 
-        refuse(&cook_args(&["--allow-concurrent-task"])).expect("override admits");
-        refuse(&cook_args(&["--workflow-instance", "workflow-1"])).expect("workflow step admits");
-        refuse(&cook_args(&["--run-id", "inflight-cook"])).expect("own Cook re-enters");
-        homeboy::agents::agent_task_service::refuse_concurrent_task_cook(
-            "https://github.com/Extra-Chill/blocks-engine/issues/6001",
-            None,
-            None,
-        )
-        .expect("another task admits");
+        let error = admit("slice the lint gate").expect_err("the same prompt is refused");
+        assert_eq!(
+            error.details["concurrent_task_cook"]["cook_id"],
+            "pending-cook"
+        );
     });
 }
 
@@ -498,7 +546,7 @@ fn cook_admits_a_fresh_cook_when_the_prior_task_cook_is_terminal() {
                 None,
             );
         }
-        crate::commands::agent_task::run_execution::refuse_concurrent_task_cook(&cook_args(&[]))
+        crate::commands::agent_task::run_execution::admit_task_cook_slice(&mut cook_args(&[]))
             .expect("terminal Cooks do not block");
     });
 }
