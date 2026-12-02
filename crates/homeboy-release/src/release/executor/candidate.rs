@@ -1,10 +1,10 @@
 use super::artifacts::source_authority_artifacts;
-use super::github_release::{gh_command, github_release_upload_timeout, run_gh_command};
+use super::github_release::{github_release_upload_timeout, run_gh_command};
 use homeboy_core::component::Component;
 use homeboy_core::error::{Error, Result};
+use homeboy_core::git::GhClient;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::process::Command;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CandidatePublication {
@@ -71,11 +71,8 @@ pub fn publish_candidate(
     if apply {
         verify_tag_is_absent(&github, &component.github, &repo, &tag)?;
         let lookup = run_gh_command(
-            gh_command(
-                &github,
-                &component.github,
-                &["api", &format!("repos/{repo}/releases/tags/{tag}")],
-            ),
+            GhClient::for_repo_with_config(&github, &component.github)
+                .command(&["api", &format!("repos/{repo}/releases/tags/{tag}")]),
             github_release_upload_timeout(),
         );
         if lookup.exit_code == Some(0) {
@@ -111,7 +108,7 @@ pub fn publish_candidate(
         args.extend(artifacts.iter().map(|artifact| artifact.path.clone()));
         let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
         let created = run_gh_command(
-            gh_command(&github, &component.github, &refs),
+            GhClient::for_repo_with_config(&github, &component.github).command(&refs),
             github_release_upload_timeout(),
         );
         if created.timed_out || created.exit_code != Some(0) {
@@ -127,11 +124,8 @@ pub fn publish_candidate(
         }
         verify_tag_matches(&github, &component.github, &repo, &tag, &sha)?;
         let readback = run_gh_command(
-            gh_command(
-                &github,
-                &component.github,
-                &["api", &format!("repos/{repo}/releases/tags/{tag}")],
-            ),
+            GhClient::for_repo_with_config(&github, &component.github)
+                .command(&["api", &format!("repos/{repo}/releases/tags/{tag}")]),
             github_release_upload_timeout(),
         );
         if readback.timed_out || readback.exit_code != Some(0) {
@@ -163,13 +157,11 @@ fn resolve_sha(path: &str, sha: &str) -> Result<String> {
             None,
         ));
     }
-    let output = Command::new("git")
-        .args(["rev-parse", "--verify", &format!("{sha}^{{commit}}")])
-        .current_dir(path)
-        .output()
-        .map_err(|error| {
-            Error::internal_io(error.to_string(), Some("resolve candidate SHA".to_string()))
-        })?;
+    let output = homeboy_core::git::run_git_output(
+        Path::new(path),
+        &["rev-parse", "--verify", &format!("{sha}^{{commit}}")],
+        "resolve candidate SHA",
+    )?;
     let resolved = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if !output.status.success() || !resolved.eq_ignore_ascii_case(sha) {
         return Err(Error::validation_invalid_argument(
@@ -189,11 +181,8 @@ fn ref_lookup(
     tag: &str,
 ) -> Result<Option<String>> {
     let output = run_gh_command(
-        gh_command(
-            github,
-            config,
-            &["api", &format!("repos/{repo}/git/ref/tags/{tag}")],
-        ),
+        GhClient::for_repo_with_config(github, config)
+            .command(&["api", &format!("repos/{repo}/git/ref/tags/{tag}")]),
         github_release_upload_timeout(),
     );
     if output.exit_code == Some(0) {

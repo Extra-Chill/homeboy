@@ -283,19 +283,4 @@ fn release_installer_writes_only_the_stage_and_never_the_live_binary() {
     );
 }
 
-pub(super) fn git_stdout(path: &Path, args: &[&str]) -> String {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(path)
-        .args(args)
-        .output()
-        .expect("run git");
-    assert!(
-        output.status.success(),
-        "git {} failed: {}{}",
-        args.join(" "),
-        String::from_utf8_lossy(&output.stderr),
-        String::from_utf8_lossy(&output.stdout)
-    );
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
-}
+use homeboy_test_support::git::output as git_stdout;

@@ -61,10 +61,11 @@ pub(super) fn validate_release_worktree(
             .collect();
         for file in all_files {
             let full_path = std::path::Path::new(&component.local_path).join(file);
-            let _ = std::process::Command::new("git")
-                .args(["add", &full_path.to_string_lossy()])
-                .current_dir(&component.local_path)
-                .output();
+            let _ = homeboy_core::git::run_git(
+                Path::new(&component.local_path),
+                &["add", &full_path.to_string_lossy()],
+                "stage allowed release change",
+            );
         }
     }
 
@@ -481,7 +482,7 @@ mod tests {
     use homeboy_core::component::Component;
     use homeboy_core::git::UncommittedChanges;
 
-    use homeboy_core::test_support::run_git_command as run_git;
+    use homeboy_test_support::git::run as run_git;
 
     use homeboy_test_support::git::repo as git_repo;
 

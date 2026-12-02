@@ -1669,7 +1669,7 @@ mod tests {
             }
             run_git(repo.path(), &["add", "."]);
             run_git(repo.path(), &["commit", "-qm", "requested packages"]);
-            let sha = git_stdout(repo.path(), &["rev-parse", "HEAD"]);
+            let sha = homeboy_test_support::git::output(repo.path(), &["rev-parse", "HEAD"]);
             run_git(
                 repo.path(),
                 &["commit", "--allow-empty", "-qm", "advance checkout"],
@@ -1802,60 +1802,23 @@ mod tests {
     }
 
     fn init_repo_with_tag_gap(path: &Path) {
-        let run = |args: &[&str]| {
-            std::process::Command::new("git")
-                .args(args)
-                .current_dir(path)
-                .output()
-                .expect("git command")
-        };
-        assert!(run(&["init", "-q"]).status.success());
-        assert!(run(&["config", "user.email", "test@example.com"])
-            .status
-            .success());
-        assert!(run(&["config", "user.name", "Test"]).status.success());
-        assert!(run(&["commit", "--allow-empty", "-q", "-m", "release"])
-            .status
-            .success());
-        assert!(run(&["tag", "v1.0.0"]).status.success());
-        assert!(run(&["commit", "--allow-empty", "-q", "-m", "fix: next"])
-            .status
-            .success());
+        let run = |args: &[&str]| homeboy_test_support::git::run(path, args);
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test"]);
+        run(&["commit", "--allow-empty", "-q", "-m", "release"]);
+        run(&["tag", "v1.0.0"]);
+        run(&["commit", "--allow-empty", "-q", "-m", "fix: next"]);
     }
 
-    use homeboy_core::test_support::run_git_command as run_git;
-
-    fn git_stdout(path: &Path, args: &[&str]) -> String {
-        let output = std::process::Command::new("git")
-            .args(args)
-            .current_dir(path)
-            .output()
-            .expect("git command");
-        assert!(
-            output.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
-    }
+    use homeboy_test_support::git::run as run_git;
 
     fn init_clean_repo(path: &Path) {
-        let run = |args: &[&str]| {
-            std::process::Command::new("git")
-                .args(args)
-                .current_dir(path)
-                .output()
-                .expect("git command")
-        };
-        assert!(run(&["init", "-q"]).status.success());
-        assert!(run(&["config", "user.email", "test@example.com"])
-            .status
-            .success());
-        assert!(run(&["config", "user.name", "Test"]).status.success());
-        assert!(run(&["commit", "--allow-empty", "-q", "-m", "init"])
-            .status
-            .success());
+        let run = |args: &[&str]| homeboy_test_support::git::run(path, args);
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test"]);
+        run(&["commit", "--allow-empty", "-q", "-m", "init"]);
     }
 
     // Reproduces #9164: after `homeboy release` cleans the local build/ dir, a
@@ -2456,19 +2419,14 @@ mod tests {
 
             let install_root = TempDir::new().expect("install root");
             let install_dir = install_root.path().join("deployable-install");
-            let clone = std::process::Command::new("git")
-                .args([
+            run_git(
+                install_root.path(),
+                &[
                     "clone",
                     "-q",
                     &source.path().to_string_lossy(),
                     &install_dir.to_string_lossy(),
-                ])
-                .output()
-                .expect("git clone");
-            assert!(
-                clone.status.success(),
-                "git clone failed: {}",
-                String::from_utf8_lossy(&clone.stderr)
+                ],
             );
 
             // The install target is now pinned at 1.0.0. Advance the source
@@ -2894,21 +2852,11 @@ mod tests {
         let path = dir.path();
 
         // Initialize an empty git repo with one commit so the working dir is clean.
-        let run = |args: &[&str]| {
-            std::process::Command::new("git")
-                .args(args)
-                .current_dir(path)
-                .output()
-                .expect("git command")
-        };
-        assert!(run(&["init", "-q"]).status.success());
-        assert!(run(&["config", "user.email", "test@example.com"])
-            .status
-            .success());
-        assert!(run(&["config", "user.name", "Test"]).status.success());
-        assert!(run(&["commit", "--allow-empty", "-q", "-m", "init"])
-            .status
-            .success());
+        let run = |args: &[&str]| homeboy_test_support::git::run(path, args);
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test"]);
+        run(&["commit", "--allow-empty", "-q", "-m", "init"]);
 
         let component = make_component("test", &path.to_string_lossy());
         check_uncommitted_changes(&[component]).expect("clean git repo should pass");
@@ -2955,21 +2903,11 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let path = dir.path();
 
-        let run = |args: &[&str]| {
-            std::process::Command::new("git")
-                .args(args)
-                .current_dir(path)
-                .output()
-                .expect("git command")
-        };
-        assert!(run(&["init", "-q"]).status.success());
-        assert!(run(&["config", "user.email", "test@example.com"])
-            .status
-            .success());
-        assert!(run(&["config", "user.name", "Test"]).status.success());
-        assert!(run(&["commit", "--allow-empty", "-q", "-m", "init"])
-            .status
-            .success());
+        let run = |args: &[&str]| homeboy_test_support::git::run(path, args);
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test"]);
+        run(&["commit", "--allow-empty", "-q", "-m", "init"]);
         std::fs::create_dir_all(path.join(".homeboy-build")).expect("build dir");
         std::fs::write(path.join(".homeboy-build/plugin.zip"), "artifact").expect("artifact");
         std::fs::write(path.join("src.rs"), "source\n").expect("source");
@@ -3244,12 +3182,7 @@ mod tests {
     fn default_dry_run_plans_latest_tag_not_feature_branch_head() {
         let dir = TempDir::new().expect("temp dir");
         init_repo_with_tag_gap(dir.path());
-        assert!(std::process::Command::new("git")
-            .args(["checkout", "-q", "-b", "feature/deploy"])
-            .current_dir(dir.path())
-            .status()
-            .expect("git checkout")
-            .success());
+        run_git(dir.path(), &["checkout", "-q", "-b", "feature/deploy"]);
 
         let component = make_component("demo", &dir.path().to_string_lossy());
         let mut config = base_deploy_config();
@@ -3283,12 +3216,7 @@ mod tests {
     fn head_dry_run_explicitly_plans_current_branch_head() {
         let dir = TempDir::new().expect("temp dir");
         init_repo_with_tag_gap(dir.path());
-        assert!(std::process::Command::new("git")
-            .args(["checkout", "-q", "-b", "feature/deploy"])
-            .current_dir(dir.path())
-            .status()
-            .expect("git checkout")
-            .success());
+        homeboy_test_support::git::run(dir.path(), &["checkout", "-q", "-b", "feature/deploy"]);
 
         let component = make_component("demo", &dir.path().to_string_lossy());
         let mut config = base_deploy_config();
@@ -3364,7 +3292,7 @@ mod tests {
             std::collections::BTreeMap::from([("fixture".to_string(), "v1.0.0".to_string())]);
         config.resolved_refs = std::collections::BTreeMap::from([(
             "fixture".to_string(),
-            git_stdout(source.path(), &["rev-parse", "v1.0.0"]),
+            homeboy_test_support::git::output(source.path(), &["rev-parse", "v1.0.0"]),
         )]);
         config.preflighted_source_paths = std::collections::BTreeMap::from([(
             "fixture".to_string(),
@@ -3636,8 +3564,9 @@ mod tests {
         init_repo_with_tag_gap(first.path());
         init_clean_repo(second.path());
 
-        let starting_ref = git_stdout(first.path(), &["symbolic-ref", "--short", "HEAD"]);
-        let starting_head = git_stdout(first.path(), &["rev-parse", "HEAD"]);
+        let starting_ref =
+            homeboy_test_support::git::output(first.path(), &["symbolic-ref", "--short", "HEAD"]);
+        let starting_head = homeboy_test_support::git::output(first.path(), &["rev-parse", "HEAD"]);
         let components = vec![
             make_component("first", &first.path().to_string_lossy()),
             make_component("second", &second.path().to_string_lossy()),
@@ -3655,12 +3584,12 @@ mod tests {
             err.message
         );
         assert_eq!(
-            git_stdout(first.path(), &["symbolic-ref", "--short", "HEAD"]),
+            homeboy_test_support::git::output(first.path(), &["symbolic-ref", "--short", "HEAD"]),
             starting_ref,
             "first component should be restored to its starting branch"
         );
         assert_eq!(
-            git_stdout(first.path(), &["rev-parse", "HEAD"]),
+            homeboy_test_support::git::output(first.path(), &["rev-parse", "HEAD"]),
             starting_head,
             "first component should be restored to its starting commit"
         );
@@ -3855,7 +3784,8 @@ mod tests {
                 .expect("requested payload");
             run_git(repo.path(), &["commit", "-am", "requested", "-q"]);
             run_git(repo.path(), &["branch", "requested"]);
-            let requested_sha = git_stdout(repo.path(), &["rev-parse", "requested"]);
+            let requested_sha =
+                homeboy_test_support::git::output(repo.path(), &["rev-parse", "requested"]);
             std::fs::write(repo.path().join("payload.txt"), "configured\n")
                 .expect("configured payload");
             run_git(repo.path(), &["commit", "-am", "configured", "-q"]);
@@ -3953,7 +3883,7 @@ mod tests {
             write_config(false);
             run_git(repo.path(), &["add", "."]);
             run_git(repo.path(), &["commit", "-q", "-m", "configured"]);
-            let configured = git_stdout(repo.path(), &["rev-parse", "HEAD"]);
+            let configured = homeboy_test_support::git::output(repo.path(), &["rev-parse", "HEAD"]);
             write_config(true);
             run_git(repo.path(), &["commit", "-am", "requested", "-q"]);
             run_git(repo.path(), &["branch", "requested"]);

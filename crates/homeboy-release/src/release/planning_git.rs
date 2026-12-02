@@ -283,7 +283,7 @@ mod tests {
     use homeboy_core::component::Component;
     use std::path::{Path, PathBuf};
 
-    use homeboy_core::test_support::run_git_command as run_git;
+    use homeboy_test_support::git::run as run_git;
 
     fn git_component(dir: &Path) -> Component {
         Component {
@@ -326,11 +326,8 @@ mod tests {
     }
 
     fn git_revision(dir: &Path, reference: &str) -> String {
-        let output = std::process::Command::new("git")
-            .args(["rev-parse", reference])
-            .current_dir(dir)
-            .output()
-            .expect("read revision");
+        let output =
+            homeboy_test_support::git::GitFixture::new(dir).execute(&["rev-parse", reference]);
         assert!(output.status.success());
         String::from_utf8(output.stdout)
             .expect("revision is UTF-8")

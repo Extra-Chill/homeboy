@@ -1557,7 +1557,7 @@ mod tests {
     fn package_preflight_runs_guards_without_building_an_artifact() {
         homeboy_core::test_support::with_isolated_home(|_| {
             let component = tempfile::tempdir().expect("component tempdir");
-            run_in(component.path(), &["git", "init"]);
+            homeboy_test_support::git::run(component.path(), &["init"]);
             std::fs::write(component.path().join("fixture.php"), "<?php\n")
                 .expect("component file");
             let payload_out = component.path().join("package-payload.json");
@@ -1601,15 +1601,10 @@ mod tests {
             let component = repo.path().join("packages").join("plugin");
             std::fs::create_dir_all(&component).expect("component dir");
             std::fs::write(component.join("fixture.php"), "<?php\n").expect("component file");
-            run_in(repo.path(), &["git", "init", "-q"]);
-            run_in(
+            homeboy_test_support::git::run(repo.path(), &["init", "-q"]);
+            homeboy_test_support::git::run(
                 repo.path(),
-                &[
-                    "git",
-                    "add",
-                    "build-input.txt",
-                    "packages/plugin/fixture.php",
-                ],
+                &["add", "build-input.txt", "packages/plugin/fixture.php"],
             );
 
             let package = release_package_extension(
@@ -1784,39 +1779,23 @@ mod tests {
     use super::{run_git_tag, run_tag_availability_preflight};
     use homeboy_core::component::VersionTarget;
 
-    fn run_in(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
-        let output = std::process::Command::new(args[0])
-            .args(&args[1..])
-            .current_dir(dir)
-            .output()
-            .expect("spawn command");
-        assert!(
-            output.status.success(),
-            "command {:?} failed: stdout={:?} stderr={:?}",
-            args,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        output
-    }
-
     /// Fixture: a git repo with one committed plugin header file at version
     /// `committed_version`. The working tree is clean. Returns (temp, component).
     fn plugin_repo_at(committed_version: &str) -> (tempfile::TempDir, Component) {
         let temp = tempfile::tempdir().expect("tempdir");
         let dir = temp.path();
-        run_in(dir, &["git", "init", "-q"]);
-        run_in(dir, &["git", "config", "user.email", "test@example.com"]);
-        run_in(dir, &["git", "config", "user.name", "Test"]);
-        run_in(dir, &["git", "config", "commit.gpgsign", "false"]);
+        homeboy_test_support::git::run(dir, &["init", "-q"]);
+        homeboy_test_support::git::run(dir, &["config", "user.email", "test@example.com"]);
+        homeboy_test_support::git::run(dir, &["config", "user.name", "Test"]);
+        homeboy_test_support::git::run(dir, &["config", "commit.gpgsign", "false"]);
 
         let plugin = format!(
             "<?php\n/*\nPlugin Name: Fixture\nVersion: {}\n*/\n",
             committed_version
         );
         std::fs::write(dir.join("plugin.php"), plugin).expect("write plugin");
-        run_in(dir, &["git", "add", "."]);
-        run_in(dir, &["git", "commit", "-q", "-m", "Initial commit"]);
+        homeboy_test_support::git::run(dir, &["add", "."]);
+        homeboy_test_support::git::run(dir, &["commit", "-q", "-m", "Initial commit"]);
 
         let component = Component {
             id: "fixture".to_string(),
@@ -1861,13 +1840,10 @@ mod tests {
     ) -> (tempfile::TempDir, Component) {
         let temp = tempfile::tempdir().expect("tempdir");
         let toplevel = temp.path();
-        run_in(toplevel, &["git", "init", "-q"]);
-        run_in(
-            toplevel,
-            &["git", "config", "user.email", "test@example.com"],
-        );
-        run_in(toplevel, &["git", "config", "user.name", "Test"]);
-        run_in(toplevel, &["git", "config", "commit.gpgsign", "false"]);
+        homeboy_test_support::git::run(toplevel, &["init", "-q"]);
+        homeboy_test_support::git::run(toplevel, &["config", "user.email", "test@example.com"]);
+        homeboy_test_support::git::run(toplevel, &["config", "user.name", "Test"]);
+        homeboy_test_support::git::run(toplevel, &["config", "commit.gpgsign", "false"]);
 
         let sub = toplevel.join(subdir);
         std::fs::create_dir_all(&sub).expect("create subdir");
@@ -1877,8 +1853,8 @@ mod tests {
             committed_version
         );
         std::fs::write(sub.join("plugin.php"), plugin).expect("write plugin");
-        run_in(toplevel, &["git", "add", "."]);
-        run_in(toplevel, &["git", "commit", "-q", "-m", "Initial commit"]);
+        homeboy_test_support::git::run(toplevel, &["add", "."]);
+        homeboy_test_support::git::run(toplevel, &["commit", "-q", "-m", "Initial commit"]);
 
         let component = Component {
             id: "fixture".to_string(),
@@ -1961,18 +1937,15 @@ mod tests {
 
         let (_temp, component) = plugin_repo_at("0.6.12");
         let component_path = std::path::Path::new(&component.local_path);
-        run_in(component_path, &["git", "tag", "v0.6.13"]);
+        homeboy_test_support::git::run(component_path, &["tag", "v0.6.13"]);
 
         std::fs::write(
             component_path.join("plugin.php"),
             "<?php\n/*\nPlugin Name: Fixture\nVersion: 0.6.13\n*/\n",
         )
         .expect("write bumped plugin");
-        run_in(component_path, &["git", "add", "plugin.php"]);
-        run_in(
-            component_path,
-            &["git", "commit", "-q", "-m", "release: v0.6.13"],
-        );
+        homeboy_test_support::git::run(component_path, &["add", "plugin.php"]);
+        homeboy_test_support::git::run(component_path, &["commit", "-q", "-m", "release: v0.6.13"]);
 
         let mut state = ReleaseState {
             version: Some("0.6.13".to_string()),
@@ -2012,31 +1985,27 @@ mod tests {
         let (_temp, component) = plugin_repo_at("0.6.12");
         let component_path = std::path::Path::new(&component.local_path);
         let remote = tempfile::tempdir().expect("remote tempdir");
-        run_in(remote.path(), &["git", "init", "--bare", "-q"]);
-        run_in(
+        homeboy_test_support::git::run(remote.path(), &["init", "--bare", "-q"]);
+        homeboy_test_support::git::run(
             component_path,
             &[
-                "git",
                 "remote",
                 "add",
                 "origin",
                 remote.path().to_str().expect("remote path"),
             ],
         );
-        run_in(component_path, &["git", "tag", "v0.6.13"]);
-        run_in(component_path, &["git", "push", "origin", "v0.6.13"]);
-        run_in(component_path, &["git", "tag", "-d", "v0.6.13"]);
+        homeboy_test_support::git::run(component_path, &["tag", "v0.6.13"]);
+        homeboy_test_support::git::run(component_path, &["push", "origin", "v0.6.13"]);
+        homeboy_test_support::git::run(component_path, &["tag", "-d", "v0.6.13"]);
 
         std::fs::write(
             component_path.join("plugin.php"),
             "<?php\n/*\nPlugin Name: Fixture\nVersion: 0.6.13\n*/\n",
         )
         .expect("write bumped plugin");
-        run_in(component_path, &["git", "add", "plugin.php"]);
-        run_in(
-            component_path,
-            &["git", "commit", "-q", "-m", "release: v0.6.13"],
-        );
+        homeboy_test_support::git::run(component_path, &["add", "plugin.php"]);
+        homeboy_test_support::git::run(component_path, &["commit", "-q", "-m", "release: v0.6.13"]);
 
         let mut state = ReleaseState {
             version: Some("0.6.13".to_string()),
@@ -2074,7 +2043,7 @@ mod tests {
     fn tag_availability_preflight_refuses_existing_release_tags_before_mutation() {
         let (_temp, component) = plugin_repo_at("0.6.12");
         let component_path = std::path::Path::new(&component.local_path);
-        run_in(component_path, &["git", "tag", "v0.6.13"]);
+        homeboy_test_support::git::run(component_path, &["tag", "v0.6.13"]);
 
         let result = run_tag_availability_preflight(&component, "fixture", "v0.6.13")
             .expect("preflight should return a result, not propagate Err");
@@ -2099,20 +2068,19 @@ mod tests {
         let (_temp, component) = plugin_repo_at("0.6.12");
         let component_path = std::path::Path::new(&component.local_path);
         let remote = tempfile::tempdir().expect("remote tempdir");
-        run_in(remote.path(), &["git", "init", "--bare", "-q"]);
-        run_in(
+        homeboy_test_support::git::run(remote.path(), &["init", "--bare", "-q"]);
+        homeboy_test_support::git::run(
             component_path,
             &[
-                "git",
                 "remote",
                 "add",
                 "origin",
                 remote.path().to_str().expect("remote path"),
             ],
         );
-        run_in(component_path, &["git", "tag", "v0.6.13"]);
-        run_in(component_path, &["git", "push", "origin", "v0.6.13"]);
-        run_in(component_path, &["git", "tag", "-d", "v0.6.13"]);
+        homeboy_test_support::git::run(component_path, &["tag", "v0.6.13"]);
+        homeboy_test_support::git::run(component_path, &["push", "origin", "v0.6.13"]);
+        homeboy_test_support::git::run(component_path, &["tag", "-d", "v0.6.13"]);
 
         let result = run_tag_availability_preflight(&component, "fixture", "v0.6.13")
             .expect("remote-only existing tag should return a failed step");
@@ -2171,8 +2139,8 @@ mod tests {
             "# Changelog\n\n## Unreleased\n\n- Atomic identity fixture\n",
         )
         .expect("write changelog");
-        run_in(&dir, &["git", "add", "CHANGELOG.md"]);
-        run_in(&dir, &["git", "commit", "-q", "-m", "docs: changelog"]);
+        homeboy_test_support::git::run(&dir, &["add", "CHANGELOG.md"]);
+        homeboy_test_support::git::run(&dir, &["commit", "-q", "-m", "docs: changelog"]);
         component.changelog_target = Some("CHANGELOG.md".to_string());
         (temp, component)
     }

@@ -431,12 +431,8 @@ fn source_upgrade_preparation_preserves_local_only_worktree_branch() {
 
     push_source_change(seed.path());
 
-    let switch_main = std::process::Command::new("git")
-        .arg("-C")
-        .arg(&source_worktree)
-        .args(["switch", "main"])
-        .output()
-        .expect("run git switch main");
+    let switch_main =
+        homeboy_test_support::git::GitFixture::new(&source_worktree).execute(&["switch", "main"]);
     assert!(
         !switch_main.status.success(),
         "test setup should reproduce branch ownership failure"

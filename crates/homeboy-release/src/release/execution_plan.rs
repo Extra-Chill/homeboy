@@ -383,7 +383,6 @@ mod tests {
     use homeboy_core::plan::PlanStepStatus;
     use std::collections::HashSet;
     use std::path::Path;
-    use std::process::Command;
 
     /// Release-tag resolution must see prerelease and build-metadata tags
     /// (#10321) and reject malformed tags outright: the old hand-rolled parser
@@ -620,7 +619,7 @@ mod tests {
     #[test]
     fn head_release_rejects_a_different_release_tag_at_head() {
         let (_remote, checkout) = release_repo_with_remote_tag("0.11.10", "v0.11.11");
-        run_in(checkout.path(), &["git", "tag", "v0.11.11"]);
+        homeboy_test_support::git::run(checkout.path(), &["tag", "v0.11.11"]);
 
         let error = resolve_head_release(
             checkout.path().to_str().expect("checkout path"),
@@ -637,9 +636,9 @@ mod tests {
     #[test]
     fn head_release_uses_package_tag_namespace() {
         let (_remote, checkout) = release_repo_with_remote_tag("3.22.1", "wordpress-v3.22.1");
-        run_in(checkout.path(), &["git", "tag", "v2.10.0"]);
-        run_in(checkout.path(), &["git", "tag", "nodejs-v2.2.0"]);
-        run_in(checkout.path(), &["git", "tag", "wordpress-v3.22.1"]);
+        homeboy_test_support::git::run(checkout.path(), &["tag", "v2.10.0"]);
+        homeboy_test_support::git::run(checkout.path(), &["tag", "nodejs-v2.2.0"]);
+        homeboy_test_support::git::run(checkout.path(), &["tag", "wordpress-v3.22.1"]);
 
         let (tag, version) = resolve_head_release(
             checkout.path().to_str().expect("checkout path"),
@@ -698,14 +697,16 @@ mod tests {
             };
             let (_remote, checkout) = release_repo_with_remote_tag("0.11.10", remote_tag);
             match case {
-                "wrong version tag at head" => run_in(checkout.path(), &["git", "tag", "v0.11.11"]),
+                "wrong version tag at head" => {
+                    homeboy_test_support::git::run(checkout.path(), &["tag", "v0.11.11"])
+                }
                 "expected tag away from head" => {
                     std::fs::write(checkout.path().join("README.md"), "later commit\n")
                         .expect("write commit");
-                    run_in(checkout.path(), &["git", "add", "README.md"]);
-                    run_in(
+                    homeboy_test_support::git::run(checkout.path(), &["add", "README.md"]);
+                    homeboy_test_support::git::run(
                         checkout.path(),
-                        &["git", "commit", "-q", "-m", "fix: later change"],
+                        &["commit", "-q", "-m", "fix: later change"],
                     );
                 }
                 _ => {}
@@ -718,7 +719,7 @@ mod tests {
     #[test]
     fn invalid_recovery_manifest_never_invokes_project_scripts_or_creates_source_outputs() {
         let (_remote, checkout) = release_repo_with_remote_tag("0.11.10", "v0.11.10");
-        run_in(checkout.path(), &["git", "tag", "v0.11.10"]);
+        homeboy_test_support::git::run(checkout.path(), &["tag", "v0.11.10"]);
         let artifacts = tempfile::tempdir().expect("artifact tempdir");
         std::fs::write(
             artifacts.path().join("manifest.json"),
@@ -764,7 +765,7 @@ mod tests {
         for (tag_kind, detach) in [("annotated", false), ("lightweight", true)] {
             let repo = tagged_release_repo(tag_kind);
             if detach {
-                run_in(repo.path(), &["git", "switch", "--detach", "v1.2.3"]);
+                homeboy_test_support::git::run(repo.path(), &["switch", "--detach", "v1.2.3"]);
             }
             let path = repo.path().to_str().expect("checkout path");
 
@@ -783,14 +784,14 @@ mod tests {
     fn head_release_rejects_tag_on_another_commit_from_attached_and_detached_checkouts() {
         let repo = tagged_release_repo("annotated");
         let path = repo.path().to_str().expect("checkout path");
-        run_in(
+        homeboy_test_support::git::run(
             repo.path(),
-            &["git", "commit", "--allow-empty", "-m", "after release"],
+            &["commit", "--allow-empty", "-m", "after release"],
         );
 
         for checkout in ["attached", "detached"] {
             if checkout == "detached" {
-                run_in(repo.path(), &["git", "switch", "--detach", "HEAD"]);
+                homeboy_test_support::git::run(repo.path(), &["switch", "--detach", "HEAD"]);
             }
 
             let err = resolve_head_release(path, "v1.2.3", None, "fixture")
@@ -826,31 +827,25 @@ mod tests {
             for merge_method in ["--no-ff", "--squash"] {
                 let (remote, checkout) = release_repo_with_remote_tag("1.2.2", "v1.2.2");
                 let dir = checkout.path();
-                run_in(dir, &["git", "switch", "-c", "release/v1.2.3"]);
+                homeboy_test_support::git::run(dir, &["switch", "-c", "release/v1.2.3"]);
                 std::fs::write(dir.join("plugin.php"), "<?php\n/*\nVersion: 1.2.3\n*/\n")
                     .expect("write bumped version");
-                run_in(dir, &["git", "commit", "-am", "release: v1.2.3"]);
-                run_in(dir, &["git", "switch", "main"]);
-                run_in(
+                homeboy_test_support::git::run(dir, &["commit", "-am", "release: v1.2.3"]);
+                homeboy_test_support::git::run(dir, &["switch", "main"]);
+                homeboy_test_support::git::run(
                     dir,
-                    &[
-                        "git",
-                        "merge",
-                        merge_method,
-                        "--no-commit",
-                        "release/v1.2.3",
-                    ],
+                    &["merge", merge_method, "--no-commit", "release/v1.2.3"],
                 );
-                run_in(dir, &["git", "commit", "-m", "Merge release PR"]);
+                homeboy_test_support::git::run(dir, &["commit", "-m", "Merge release PR"]);
                 let path = dir.to_str().expect("checkout path");
                 let merged = homeboy_core::git::get_head_commit(path).expect("merge commit");
-                run_in(
+                homeboy_test_support::git::run(
                     dir,
-                    &["git", "commit", "--allow-empty", "-m", "main advanced"],
+                    &["commit", "--allow-empty", "-m", "main advanced"],
                 );
-                run_in(dir, &["git", "push", "origin", "main"]);
+                homeboy_test_support::git::run(dir, &["push", "origin", "main"]);
                 let advanced = homeboy_core::git::get_head_commit(path).expect("advanced commit");
-                run_in(dir, &["git", "branch", "-D", "release/v1.2.3"]);
+                homeboy_test_support::git::run(dir, &["branch", "-D", "release/v1.2.3"]);
                 std::fs::write(
                     dir.join(".git/release-pr.json"),
                     serde_json::json!([{
@@ -883,7 +878,7 @@ mod tests {
 
                 // Keep the checkout attached and behind origin/main: finalization
                 // must not fast-forward away from the verified merge commit.
-                run_in(dir, &["git", "reset", "--hard", &merged]);
+                homeboy_test_support::git::run(dir, &["reset", "--hard", &merged]);
                 let (preview, exit) = crate::release::workflow::run_command(ReleaseCommandInput {
                     dry_run: true,
                     ..input.clone()
@@ -930,29 +925,19 @@ mod tests {
     ) -> (tempfile::TempDir, tempfile::TempDir) {
         let remote = tempfile::tempdir().expect("remote tempdir");
         let checkout = tempfile::tempdir().expect("checkout tempdir");
-        run_in(
-            remote.path(),
-            &["git", "init", "--bare", "-b", "main", "-q"],
-        );
-        run_in(
+        homeboy_test_support::git::run(remote.path(), &["init", "--bare", "-b", "main", "-q"]);
+        homeboy_test_support::git::run(
             checkout.path(),
             &[
-                "git",
                 "clone",
                 "-q",
                 remote.path().to_str().expect("remote path"),
                 ".",
             ],
         );
-        run_in(
-            checkout.path(),
-            &["git", "config", "user.email", "t@example.com"],
-        );
-        run_in(checkout.path(), &["git", "config", "user.name", "T"]);
-        run_in(
-            checkout.path(),
-            &["git", "config", "commit.gpgsign", "false"],
-        );
+        homeboy_test_support::git::run(checkout.path(), &["config", "user.email", "t@example.com"]);
+        homeboy_test_support::git::run(checkout.path(), &["config", "user.name", "T"]);
+        homeboy_test_support::git::run(checkout.path(), &["config", "commit.gpgsign", "false"]);
 
         std::fs::write(
             checkout.path().join("plugin.php"),
@@ -980,15 +965,12 @@ mod tests {
             format!("## [{version}]\n\n- Fixture release\n"),
         )
         .expect("write changelog");
-        run_in(checkout.path(), &["git", "add", "."]);
-        run_in(
-            checkout.path(),
-            &["git", "commit", "-q", "-m", "feat: fixture"],
-        );
-        run_in(checkout.path(), &["git", "push", "-q", "origin", "main"]);
-        run_in(checkout.path(), &["git", "tag", tag]);
-        run_in(checkout.path(), &["git", "push", "-q", "origin", tag]);
-        run_in(checkout.path(), &["git", "tag", "-d", tag]);
+        homeboy_test_support::git::run(checkout.path(), &["add", "."]);
+        homeboy_test_support::git::run(checkout.path(), &["commit", "-q", "-m", "feat: fixture"]);
+        homeboy_test_support::git::run(checkout.path(), &["push", "-q", "origin", "main"]);
+        homeboy_test_support::git::run(checkout.path(), &["tag", tag]);
+        homeboy_test_support::git::run(checkout.path(), &["push", "-q", "origin", tag]);
+        homeboy_test_support::git::run(checkout.path(), &["tag", "-d", tag]);
 
         (remote, checkout)
     }
@@ -1037,48 +1019,31 @@ mod tests {
         assert_project_scripts_were_not_invoked(checkout);
     }
 
-    fn run_in(dir: &Path, args: &[&str]) {
-        let output = Command::new(args[0])
-            .args(&args[1..])
-            .current_dir(dir)
-            .output()
-            .expect("spawn command");
-        assert!(
-            output.status.success(),
-            "command {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
     fn tagged_release_repo(tag_kind: &str) -> tempfile::TempDir {
         let repo = tempfile::tempdir().expect("repo");
-        run_in(repo.path(), &["git", "init", "-b", "main", "-q"]);
-        run_in(
+        homeboy_test_support::git::run(repo.path(), &["init", "-b", "main", "-q"]);
+        homeboy_test_support::git::run(repo.path(), &["config", "user.email", "test@example.com"]);
+        homeboy_test_support::git::run(repo.path(), &["config", "user.name", "Homeboy Test"]);
+        homeboy_test_support::git::run(repo.path(), &["commit", "--allow-empty", "-m", "base"]);
+        homeboy_test_support::git::run(repo.path(), &["switch", "-c", "release/1.2.3"]);
+        homeboy_test_support::git::run(
             repo.path(),
-            &["git", "config", "user.email", "test@example.com"],
-        );
-        run_in(repo.path(), &["git", "config", "user.name", "Homeboy Test"]);
-        run_in(
-            repo.path(),
-            &["git", "commit", "--allow-empty", "-m", "base"],
-        );
-        run_in(repo.path(), &["git", "switch", "-c", "release/1.2.3"]);
-        run_in(
-            repo.path(),
-            &["git", "commit", "--allow-empty", "-m", "release: v1.2.3"],
+            &["commit", "--allow-empty", "-m", "release: v1.2.3"],
         );
         match tag_kind {
-            "annotated" => run_in(repo.path(), &["git", "tag", "-a", "v1.2.3", "-m", "v1.2.3"]),
-            "lightweight" => run_in(repo.path(), &["git", "tag", "v1.2.3"]),
+            "annotated" => homeboy_test_support::git::run(
+                repo.path(),
+                &["tag", "-a", "v1.2.3", "-m", "v1.2.3"],
+            ),
+            "lightweight" => homeboy_test_support::git::run(repo.path(), &["tag", "v1.2.3"]),
             other => panic!("unknown tag kind {other}"),
         }
-        run_in(repo.path(), &["git", "switch", "main"]);
-        run_in(
+        homeboy_test_support::git::run(repo.path(), &["switch", "main"]);
+        homeboy_test_support::git::run(
             repo.path(),
-            &["git", "commit", "--allow-empty", "-m", "main advanced"],
+            &["commit", "--allow-empty", "-m", "main advanced"],
         );
-        run_in(repo.path(), &["git", "switch", "release/1.2.3"]);
+        homeboy_test_support::git::run(repo.path(), &["switch", "release/1.2.3"]);
         repo
     }
 }

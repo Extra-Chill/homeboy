@@ -1331,42 +1331,27 @@ pub(super) fn diagnose_orphan_tag(local_path: &str, tag: &str) -> Option<String>
 mod tests {
     use super::*;
 
-    fn git_in(dir: &std::path::Path, args: &[&str]) -> String {
-        let output = std::process::Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .output()
-            .expect("run git");
-        assert!(
-            output.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
-    }
-
     #[test]
     fn unpushed_sibling_tag_requires_local_only_cleanup() {
         let repo = tempfile::tempdir().expect("repo");
-        git_in(repo.path(), &["init", "-b", "main"]);
-        git_in(repo.path(), &["config", "user.name", "Homeboy Test"]);
-        git_in(
+        homeboy_test_support::git::output(repo.path(), &["init", "-b", "main"]);
+        homeboy_test_support::git::output(repo.path(), &["config", "user.name", "Homeboy Test"]);
+        homeboy_test_support::git::output(
             repo.path(),
             &["config", "user.email", "homeboy@example.test"],
         );
         std::fs::write(repo.path().join("version.txt"), "base").expect("write base");
-        git_in(repo.path(), &["add", "."]);
-        git_in(repo.path(), &["commit", "-m", "base"]);
-        git_in(repo.path(), &["switch", "-c", "abandoned-release"]);
+        homeboy_test_support::git::output(repo.path(), &["add", "."]);
+        homeboy_test_support::git::output(repo.path(), &["commit", "-m", "base"]);
+        homeboy_test_support::git::output(repo.path(), &["switch", "-c", "abandoned-release"]);
         std::fs::write(repo.path().join("version.txt"), "abandoned").expect("write sibling");
-        git_in(repo.path(), &["commit", "-am", "release: v1.2.3"]);
-        let tagged_commit = git_in(repo.path(), &["rev-parse", "HEAD"]);
-        git_in(repo.path(), &["tag", "v1.2.3"]);
-        git_in(repo.path(), &["switch", "main"]);
+        homeboy_test_support::git::output(repo.path(), &["commit", "-am", "release: v1.2.3"]);
+        let tagged_commit = homeboy_test_support::git::output(repo.path(), &["rev-parse", "HEAD"]);
+        homeboy_test_support::git::output(repo.path(), &["tag", "v1.2.3"]);
+        homeboy_test_support::git::output(repo.path(), &["switch", "main"]);
         std::fs::write(repo.path().join("version.txt"), "recreated").expect("write head");
-        git_in(repo.path(), &["commit", "-am", "release: v1.2.3"]);
-        let head_commit = git_in(repo.path(), &["rev-parse", "HEAD"]);
+        homeboy_test_support::git::output(repo.path(), &["commit", "-am", "release: v1.2.3"]);
+        let head_commit = homeboy_test_support::git::output(repo.path(), &["rev-parse", "HEAD"]);
         let repo_path = repo.path().to_str().expect("utf-8 repo path");
 
         assert!(
@@ -1416,28 +1401,28 @@ mod tests {
     #[test]
     fn divergent_retag_refuses_unrelated_tag_lineage() {
         let repo = tempfile::tempdir().expect("repo");
-        git_in(repo.path(), &["init", "-b", "main"]);
-        git_in(repo.path(), &["config", "user.name", "Homeboy Test"]);
-        git_in(
+        homeboy_test_support::git::output(repo.path(), &["init", "-b", "main"]);
+        homeboy_test_support::git::output(repo.path(), &["config", "user.name", "Homeboy Test"]);
+        homeboy_test_support::git::output(
             repo.path(),
             &["config", "user.email", "homeboy@example.test"],
         );
         std::fs::write(repo.path().join("file.txt"), "base\n").expect("write base");
-        git_in(repo.path(), &["add", "."]);
-        git_in(repo.path(), &["commit", "-m", "base"]);
-        git_in(repo.path(), &["switch", "-c", "unrelated"]);
+        homeboy_test_support::git::output(repo.path(), &["add", "."]);
+        homeboy_test_support::git::output(repo.path(), &["commit", "-m", "base"]);
+        homeboy_test_support::git::output(repo.path(), &["switch", "-c", "unrelated"]);
         std::fs::write(repo.path().join("file.txt"), "unrelated\n").expect("write unrelated");
-        git_in(
+        homeboy_test_support::git::output(
             repo.path(),
             &["commit", "-am", "feature: unrelated release candidate"],
         );
-        let tag_commit = git_in(repo.path(), &["rev-parse", "HEAD"]);
-        git_in(repo.path(), &["tag", "v1.2.3"]);
-        git_in(repo.path(), &["switch", "main"]);
+        let tag_commit = homeboy_test_support::git::output(repo.path(), &["rev-parse", "HEAD"]);
+        homeboy_test_support::git::output(repo.path(), &["tag", "v1.2.3"]);
+        homeboy_test_support::git::output(repo.path(), &["switch", "main"]);
         std::fs::write(repo.path().join("main.txt"), "main\n").expect("write main");
-        git_in(repo.path(), &["add", "."]);
-        git_in(repo.path(), &["commit", "-m", "main advance"]);
-        let head_commit = git_in(repo.path(), &["rev-parse", "HEAD"]);
+        homeboy_test_support::git::output(repo.path(), &["add", "."]);
+        homeboy_test_support::git::output(repo.path(), &["commit", "-m", "main advance"]);
+        let head_commit = homeboy_test_support::git::output(repo.path(), &["rev-parse", "HEAD"]);
 
         let error = require_interrupted_release_lineage(
             &repo.path().to_string_lossy(),
@@ -1459,14 +1444,17 @@ mod tests {
         homeboy_core::test_support::with_isolated_home(|_| {
             let remote = tempfile::tempdir().expect("remote");
             let repo = tempfile::tempdir().expect("repo");
-            git_in(remote.path(), &["init", "--bare", "-b", "main"]);
-            git_in(repo.path(), &["init", "-b", "main"]);
-            git_in(repo.path(), &["config", "user.name", "Homeboy Test"]);
-            git_in(
+            homeboy_test_support::git::output(remote.path(), &["init", "--bare", "-b", "main"]);
+            homeboy_test_support::git::output(repo.path(), &["init", "-b", "main"]);
+            homeboy_test_support::git::output(
+                repo.path(),
+                &["config", "user.name", "Homeboy Test"],
+            );
+            homeboy_test_support::git::output(
                 repo.path(),
                 &["config", "user.email", "homeboy@example.test"],
             );
-            git_in(
+            homeboy_test_support::git::output(
                 repo.path(),
                 &[
                     "remote",
@@ -1481,20 +1469,21 @@ mod tests {
                 "# Changelog\n\n## [0.1.0] - 2026-09-01\n\n- Previous release\n",
             )
             .expect("write changelog");
-            git_in(repo.path(), &["add", "."]);
-            git_in(repo.path(), &["commit", "-m", "base"]);
-            git_in(repo.path(), &["push", "-u", "origin", "main"]);
-            let main_before = git_in(repo.path(), &["rev-parse", "HEAD"]);
+            homeboy_test_support::git::output(repo.path(), &["add", "."]);
+            homeboy_test_support::git::output(repo.path(), &["commit", "-m", "base"]);
+            homeboy_test_support::git::output(repo.path(), &["push", "-u", "origin", "main"]);
+            let main_before =
+                homeboy_test_support::git::output(repo.path(), &["rev-parse", "HEAD"]);
 
-            git_in(repo.path(), &["switch", "-c", "orphaned-release"]);
+            homeboy_test_support::git::output(repo.path(), &["switch", "-c", "orphaned-release"]);
             std::fs::write(repo.path().join("VERSION"), "0.1.1\n").expect("write orphan version");
-            git_in(repo.path(), &["commit", "-am", "release: v0.1.1"]);
-            git_in(
+            homeboy_test_support::git::output(repo.path(), &["commit", "-am", "release: v0.1.1"]);
+            homeboy_test_support::git::output(
                 repo.path(),
                 &["tag", "-a", "v0.1.1", "-m", "Release v0.1.1"],
             );
-            git_in(repo.path(), &["push", "origin", "refs/tags/v0.1.1"]);
-            git_in(repo.path(), &["switch", "main"]);
+            homeboy_test_support::git::output(repo.path(), &["push", "origin", "refs/tags/v0.1.1"]);
+            homeboy_test_support::git::output(repo.path(), &["switch", "main"]);
 
             let component = Component {
                 id: "fixture".to_string(),
@@ -1542,12 +1531,17 @@ mod tests {
             assert!(std::fs::read_to_string(repo.path().join("CHANGELOG.md"))
                 .expect("read changelog")
                 .contains("## [0.1.1]"));
-            git_in(repo.path(), &["fetch", "origin"]);
-            let remote_main = git_in(repo.path(), &["rev-parse", "origin/main"]);
-            let remote_tag = git_in(repo.path(), &["rev-parse", "v0.1.1^{commit}"]);
+            homeboy_test_support::git::output(repo.path(), &["fetch", "origin"]);
+            let remote_main =
+                homeboy_test_support::git::output(repo.path(), &["rev-parse", "origin/main"]);
+            let remote_tag =
+                homeboy_test_support::git::output(repo.path(), &["rev-parse", "v0.1.1^{commit}"]);
             assert_eq!(remote_tag, remote_main);
             assert_eq!(
-                git_in(repo.path(), &["log", "-1", "--format=%s", "origin/main"]),
+                homeboy_test_support::git::output(
+                    repo.path(),
+                    &["log", "-1", "--format=%s", "origin/main"]
+                ),
                 "release: v0.1.1"
             );
         });
@@ -1561,14 +1555,17 @@ mod tests {
             let remote = tempfile::tempdir().expect("remote");
             let repo = tempfile::tempdir().expect("repo");
             let other = tempfile::tempdir().expect("other clone");
-            git_in(remote.path(), &["init", "--bare", "-b", "main"]);
-            git_in(repo.path(), &["init", "-b", "main"]);
-            git_in(repo.path(), &["config", "user.name", "Homeboy Test"]);
-            git_in(
+            homeboy_test_support::git::output(remote.path(), &["init", "--bare", "-b", "main"]);
+            homeboy_test_support::git::output(repo.path(), &["init", "-b", "main"]);
+            homeboy_test_support::git::output(
+                repo.path(),
+                &["config", "user.name", "Homeboy Test"],
+            );
+            homeboy_test_support::git::output(
                 repo.path(),
                 &["config", "user.email", "homeboy@example.test"],
             );
-            git_in(
+            homeboy_test_support::git::output(
                 repo.path(),
                 &[
                     "remote",
@@ -1580,45 +1577,54 @@ mod tests {
             std::fs::write(repo.path().join("VERSION"), "0.1.0\n").expect("write version");
             std::fs::write(repo.path().join("CHANGELOG.md"), "# Changelog\n")
                 .expect("write changelog");
-            git_in(repo.path(), &["add", "."]);
-            git_in(repo.path(), &["commit", "-m", "base"]);
-            git_in(repo.path(), &["push", "-u", "origin", "main"]);
-            git_in(
+            homeboy_test_support::git::output(repo.path(), &["add", "."]);
+            homeboy_test_support::git::output(repo.path(), &["commit", "-m", "base"]);
+            homeboy_test_support::git::output(repo.path(), &["push", "-u", "origin", "main"]);
+            homeboy_test_support::git::output(
                 other.path(),
                 &["clone", remote.path().to_str().expect("remote path"), "."],
             );
-            git_in(other.path(), &["config", "user.name", "Homeboy Test"]);
-            git_in(
+            homeboy_test_support::git::output(
+                other.path(),
+                &["config", "user.name", "Homeboy Test"],
+            );
+            homeboy_test_support::git::output(
                 other.path(),
                 &["config", "user.email", "homeboy@example.test"],
             );
 
-            git_in(repo.path(), &["switch", "-c", "orphaned-release"]);
+            homeboy_test_support::git::output(repo.path(), &["switch", "-c", "orphaned-release"]);
             std::fs::write(repo.path().join("VERSION"), "0.1.1\n").expect("write orphan version");
-            git_in(repo.path(), &["commit", "-am", "release: v0.1.1"]);
-            git_in(
+            homeboy_test_support::git::output(repo.path(), &["commit", "-am", "release: v0.1.1"]);
+            homeboy_test_support::git::output(
                 repo.path(),
                 &["tag", "-a", "v0.1.1", "-m", "Release v0.1.1"],
             );
-            git_in(repo.path(), &["push", "origin", "refs/tags/v0.1.1"]);
+            homeboy_test_support::git::output(repo.path(), &["push", "origin", "refs/tags/v0.1.1"]);
 
-            git_in(repo.path(), &["switch", "main"]);
+            homeboy_test_support::git::output(repo.path(), &["switch", "main"]);
             std::fs::write(other.path().join("first.txt"), "first\n")
                 .expect("write first concurrent change");
-            git_in(other.path(), &["add", "."]);
-            git_in(other.path(), &["commit", "-m", "first concurrent advance"]);
-            git_in(other.path(), &["push", "origin", "main"]);
-            git_in(repo.path(), &["pull", "--rebase", "origin", "main"]);
+            homeboy_test_support::git::output(other.path(), &["add", "."]);
+            homeboy_test_support::git::output(
+                other.path(),
+                &["commit", "-m", "first concurrent advance"],
+            );
+            homeboy_test_support::git::output(other.path(), &["push", "origin", "main"]);
+            homeboy_test_support::git::output(repo.path(), &["pull", "--rebase", "origin", "main"]);
 
             std::fs::write(repo.path().join("VERSION"), "0.1.1\n").expect("write retry version");
-            git_in(repo.path(), &["commit", "-am", "release: v0.1.1"]);
-            let retry_head = git_in(repo.path(), &["rev-parse", "HEAD"]);
+            homeboy_test_support::git::output(repo.path(), &["commit", "-am", "release: v0.1.1"]);
+            let retry_head = homeboy_test_support::git::output(repo.path(), &["rev-parse", "HEAD"]);
 
             std::fs::write(other.path().join("second.txt"), "second\n")
                 .expect("write second concurrent change");
-            git_in(other.path(), &["add", "."]);
-            git_in(other.path(), &["commit", "-m", "second concurrent advance"]);
-            git_in(other.path(), &["push", "origin", "main"]);
+            homeboy_test_support::git::output(other.path(), &["add", "."]);
+            homeboy_test_support::git::output(
+                other.path(),
+                &["commit", "-m", "second concurrent advance"],
+            );
+            homeboy_test_support::git::output(other.path(), &["push", "origin", "main"]);
 
             let component = Component {
                 id: "fixture".to_string(),
@@ -1655,16 +1661,18 @@ mod tests {
             .expect("equal-version divergent release detected");
 
             assert_eq!(result.status, "git_recovered");
-            git_in(repo.path(), &["fetch", "origin"]);
-            let remote_main = git_in(repo.path(), &["rev-parse", "origin/main"]);
-            let remote_tag = git_in(repo.path(), &["rev-parse", "v0.1.1^{commit}"]);
+            homeboy_test_support::git::output(repo.path(), &["fetch", "origin"]);
+            let remote_main =
+                homeboy_test_support::git::output(repo.path(), &["rev-parse", "origin/main"]);
+            let remote_tag =
+                homeboy_test_support::git::output(repo.path(), &["rev-parse", "v0.1.1^{commit}"]);
             assert_eq!(remote_tag, remote_main);
             assert_eq!(
-                git_in(repo.path(), &["show", "origin/main:second.txt"]),
+                homeboy_test_support::git::output(repo.path(), &["show", "origin/main:second.txt"]),
                 "second"
             );
             assert_eq!(
-                git_in(repo.path(), &["show", "origin/main:VERSION"]),
+                homeboy_test_support::git::output(repo.path(), &["show", "origin/main:VERSION"]),
                 "0.1.1"
             );
         });

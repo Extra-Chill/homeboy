@@ -5,6 +5,7 @@ use homeboy_core::component::GithubConfig;
 use homeboy_core::error::posix_quote_arg;
 use homeboy_core::error::CommandEvidence;
 use homeboy_core::git::release_download::GitHubRepo;
+use homeboy_core::git::GhClient;
 use homeboy_core::redaction::RedactionPolicy;
 use homeboy_engine_primitives::command::{
     wait_with_bounded_output_supervised_owned, ExecutionOwner, SupervisedCommandTermination,
@@ -223,16 +224,17 @@ impl ReleaseAssetPublication {
     }
 }
 
-pub(crate) fn gh_is_available() -> bool {
-    homeboy_core::git::gh_probe_succeeds(&["--version"])
+pub(crate) fn gh_is_available(github: &GitHubRepo, config: &GithubConfig) -> bool {
+    GhClient::for_repo_with_config(github, config).probe(&["--version"])
 }
 
 pub(crate) fn gh_is_authenticated(github: &GitHubRepo, config: &GithubConfig) -> bool {
-    gh_probe_succeeds(
-        github,
-        config,
-        &["auth", "status", "--hostname", &github.host],
-    )
+    GhClient::for_repo_with_config(github, config).probe(&[
+        "auth",
+        "status",
+        "--hostname",
+        &github.host,
+    ])
 }
 
 pub(crate) fn gh_release_exists(
@@ -241,7 +243,7 @@ pub(crate) fn gh_release_exists(
     tag: &str,
     repo_flag: &str,
 ) -> bool {
-    gh_probe_succeeds(github, config, &["release", "view", tag, "-R", repo_flag])
+    GhClient::for_repo_with_config(github, config).probe(&["release", "view", tag, "-R", repo_flag])
 }
 
 /// Outcome of asking GitHub whether a published Release exists for a tag.
@@ -313,7 +315,7 @@ pub(crate) fn gh_release_lookup(
     tag: &str,
     repo_flag: &str,
 ) -> GhReleaseLookup {
-    if !gh_is_available() {
+    if !gh_is_available(github, config) {
         return GhReleaseLookup::Indeterminate(GhLookupBlocker::GhMissing);
     }
     if !gh_is_authenticated(github, config) {
@@ -322,7 +324,9 @@ pub(crate) fn gh_release_lookup(
         });
     }
 
-    let output = gh_command(github, config, &["release", "view", tag, "-R", repo_flag]).output();
+    let output = GhClient::for_repo_with_config(github, config)
+        .command(&["release", "view", tag, "-R", repo_flag])
+        .output();
 
     let output = match output {
         Ok(output) => output,
@@ -727,7 +731,7 @@ pub(crate) fn gh_release_metadata(
         None
     } else {
         let output = run_gh_command(
-            gh_command(github, config, &["api", &endpoint]),
+            GhClient::for_repo_with_config(github, config).command(&["api", &endpoint]),
             github_release_upload_timeout(),
         );
         if !output.timed_out && output.exit_code == Some(0) {
@@ -821,13 +825,9 @@ fn gh_release_metadata_by_id(
     repo_flag: &str,
 ) -> Result<GitHubReleaseMetadata, GitHubReleaseMetadataError> {
     let view = run_gh_command(
-        gh_command(
-            github,
-            config,
-            &[
-                "release", "view", tag, "--repo", repo_flag, "--json", "apiUrl", "--jq", ".apiUrl",
-            ],
-        ),
+        GhClient::for_repo_with_config(github, config).command(&[
+            "release", "view", tag, "--repo", repo_flag, "--json", "apiUrl", "--jq", ".apiUrl",
+        ]),
         github_release_upload_timeout(),
     );
     if view.timed_out || view.exit_code != Some(0) {
@@ -850,7 +850,7 @@ fn gh_release_metadata_by_id(
     }
 
     let output = run_gh_command(
-        gh_command(github, config, &["api", &endpoint]),
+        GhClient::for_repo_with_config(github, config).command(&["api", &endpoint]),
         github_release_upload_timeout(),
     );
     if output.timed_out || output.exit_code != Some(0) {
@@ -937,11 +937,13 @@ fn gh_draft_release_metadata(
     let endpoint = format!("repos/{repo_flag}/releases");
     let filter = format!(".[] | select(.tag_name == \"{tag}\")");
     let output = run_gh_command(
-        gh_command(
-            github,
-            config,
-            &["api", "--paginate", &endpoint, "--jq", &filter],
-        ),
+        GhClient::for_repo_with_config(github, config).command(&[
+            "api",
+            "--paginate",
+            &endpoint,
+            "--jq",
+            &filter,
+        ]),
         github_release_upload_timeout(),
     );
     if output.timed_out || output.exit_code != Some(0) {
@@ -1068,11 +1070,12 @@ pub(crate) fn download_release_asset_identity(
         )));
     }
     let endpoint = format!("repos/{repo_flag}/releases/assets/{asset_id}");
-    let mut command = gh_command(
-        github,
-        config,
-        &["api", &endpoint, "-H", "Accept: application/octet-stream"],
-    );
+    let mut command = GhClient::for_repo_with_config(github, config).command(&[
+        "api",
+        &endpoint,
+        "-H",
+        "Accept: application/octet-stream",
+    ]);
     run_bounded_asset_download(
         &mut command,
         &asset.name,
@@ -1104,11 +1107,12 @@ pub(crate) fn download_small_release_asset(
     })?;
     let endpoint = format!("repos/{repo_flag}/releases/assets/{id}");
     let output = run_gh_command(
-        gh_command(
-            github,
-            config,
-            &["api", &endpoint, "-H", "Accept: application/octet-stream"],
-        ),
+        GhClient::for_repo_with_config(github, config).command(&[
+            "api",
+            &endpoint,
+            "-H",
+            "Accept: application/octet-stream",
+        ]),
         github_release_upload_timeout(),
     );
     if output.timed_out || output.exit_code != Some(0) {
@@ -1870,35 +1874,6 @@ pub(super) fn safe_filename(value: &str) -> String {
             }
         })
         .collect()
-}
-
-fn gh_probe_succeeds(github: &GitHubRepo, config: &GithubConfig, args: &[&str]) -> bool {
-    command_probe_succeeds(gh_command(github, config, args))
-}
-
-/// Run a prepared command swallowing stdout/stderr and report whether it exited
-/// successfully. Centralizes the probe-style `null stdio + status + success`
-/// pattern so probe call sites do not each reimplement it.
-fn command_probe_succeeds(mut command: std::process::Command) -> bool {
-    command
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
-pub(crate) fn gh_command(
-    github: &GitHubRepo,
-    config: &GithubConfig,
-    args: &[&str],
-) -> std::process::Command {
-    let mut command = std::process::Command::new("gh");
-    command.args(args);
-    for (key, value) in github_cli_env(github, config) {
-        command.env(key, value);
-    }
-    command
 }
 
 pub(crate) fn github_cli_env(github: &GitHubRepo, config: &GithubConfig) -> Vec<(String, String)> {

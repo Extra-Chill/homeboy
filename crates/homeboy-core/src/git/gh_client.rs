@@ -191,11 +191,14 @@ impl GhClient {
     }
 
     pub fn output(&self, args: &[&str]) -> Result<Output> {
-        retry_transient_github_failures(|| {
-            self.command(args).output().map_err(|e| {
-                Error::internal_io(format!("Failed to invoke gh: {e}"), Some("gh".into()))
-            })
-        })
+        retry_transient_github_failures(|| gh_output(self.command(args)))
+    }
+
+    /// Capture one invocation in a checkout without retrying a failed command.
+    pub fn output_in(&self, cwd: &std::path::Path, args: &[&str]) -> Result<Output> {
+        let mut command = self.command(args);
+        command.current_dir(cwd);
+        gh_output(command)
     }
 
     pub fn api_json<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
@@ -230,7 +233,7 @@ impl GhClient {
         Ok(output.stdout)
     }
 
-    pub(crate) fn output_until(&self, args: &[&str], deadline: Instant) -> Result<Output> {
+    pub fn output_until(&self, args: &[&str], deadline: Instant) -> Result<Output> {
         if Instant::now() >= deadline {
             return Err(Error::internal_io(
                 "GitHub API deadline exhausted before invocation",
@@ -336,7 +339,8 @@ impl GhClient {
         })
     }
 
-    fn command(&self, args: &[&str]) -> Command {
+    /// Prepare a host-configured invocation for callers with custom process capture or stdio.
+    pub fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new("gh");
         command.args(args);
         for (key, value) in &self.env {
@@ -356,6 +360,12 @@ impl GhClient {
         }
         Error::git_command_failed(format!("{action} failed: {combined}"))
     }
+}
+
+fn gh_output(mut command: Command) -> Result<Output> {
+    command
+        .output()
+        .map_err(|e| Error::internal_io(format!("Failed to invoke gh: {e}"), Some("gh".into())))
 }
 
 /// Runs a gh invocation, retrying GitHub server faults with backoff. A retried

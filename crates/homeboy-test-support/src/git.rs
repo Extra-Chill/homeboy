@@ -25,6 +25,10 @@ impl<'a> GitFixture<'a> {
     }
 
     pub fn execute(&self, args: &[&str]) -> Output {
+        self.execute_with_env(args, &[])
+    }
+
+    pub fn execute_with_env(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
         let mut command = Command::new("git");
         command.args(args).current_dir(self.repo);
         if let Some((name, email)) = self.identity {
@@ -34,7 +38,10 @@ impl<'a> GitFixture<'a> {
                 .env("GIT_COMMITTER_NAME", name)
                 .env("GIT_COMMITTER_EMAIL", email);
         }
-        command.output().expect("git fixture command")
+        command
+            .envs(env.iter().copied())
+            .output()
+            .expect("git fixture command")
     }
 }
 
