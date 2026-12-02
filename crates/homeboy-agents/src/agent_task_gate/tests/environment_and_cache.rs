@@ -1258,7 +1258,7 @@ fn gate_toolchain_requirements_are_explicit() {
 #[test]
 fn toolchain_preflight_preserves_only_declared_homes_for_cargo_on_path() {
     let _guard = env_mutex();
-    if !rerun_alone_to_replace_path(
+    if !rerun_alone_for_process_isolation(
         module_path!(),
         "toolchain_preflight_preserves_only_declared_homes_for_cargo_on_path",
     ) {
@@ -1312,7 +1312,7 @@ fn toolchain_preflight_preserves_only_declared_homes_for_cargo_on_path() {
 #[test]
 fn rust_gate_cache_hydration_resolves_rustc_from_toolchain_bin() {
     let _guard = env_mutex();
-    if !rerun_alone_to_replace_path(
+    if !rerun_alone_for_process_isolation(
         module_path!(),
         "rust_gate_cache_hydration_resolves_rustc_from_toolchain_bin",
     ) {
@@ -1365,7 +1365,7 @@ fn rust_gate_cache_hydration_resolves_rustc_from_toolchain_bin() {
 #[test]
 fn rust_gate_cache_hydrates_once_coordinates_waiters_and_separates_identities() {
     let _guard = env_mutex();
-    if !rerun_alone_to_replace_path(
+    if !rerun_alone_for_process_isolation(
         module_path!(),
         "rust_gate_cache_hydrates_once_coordinates_waiters_and_separates_identities",
     ) {
@@ -1670,7 +1670,10 @@ fn rust_gate_cache_preserves_safe_symlinks_and_rejects_unsafe_content() {
 #[test]
 fn rust_gate_cache_bounds_stalled_hydration() {
     let _guard = env_mutex();
-    if !rerun_alone_to_replace_path(module_path!(), "rust_gate_cache_bounds_stalled_hydration") {
+    if !rerun_alone_for_process_isolation(
+        module_path!(),
+        "rust_gate_cache_bounds_stalled_hydration",
+    ) {
         return;
     }
     let bin = tempfile::tempdir().expect("tool bin");
@@ -1697,7 +1700,7 @@ fn rust_gate_cache_bounds_stalled_hydration() {
 #[test]
 fn toolchain_preflight_reports_generic_initialization_failures_without_code_feedback() {
     let _guard = env_mutex();
-    if !rerun_alone_to_replace_path(
+    if !rerun_alone_for_process_isolation(
         module_path!(),
         "toolchain_preflight_reports_generic_initialization_failures_without_code_feedback",
     ) {
@@ -1774,7 +1777,7 @@ fn homeboy_review_test_gates_derive_a_preflight_only_probe() {
 #[test]
 fn gate_preflight_rejects_an_unresolvable_homeboy_gate_as_a_declaration() {
     let _guard = env_mutex();
-    if !rerun_alone_to_replace_path(
+    if !rerun_alone_for_process_isolation(
         module_path!(),
         "gate_preflight_rejects_an_unresolvable_homeboy_gate_as_a_declaration",
     ) {

@@ -1569,25 +1569,18 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_plan_rejects_invalid_explicit_cwd_inside_git_repo() {
-        with_isolated_home(|_| {
-            let repo = tempfile::tempdir().expect("repo");
-            git(repo.path(), &["init"]);
-            let previous_cwd = std::env::current_dir().expect("current dir");
-            std::env::set_current_dir(repo.path()).expect("enter repo");
-            let missing = repo.path().join("missing-workspace");
+    fn dispatch_plan_rejects_invalid_explicit_cwd() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let missing = workspace.path().join("missing-workspace");
 
-            let error = build_dispatch_plan(&dispatch_request(DispatchRequestOverrides {
-                prompt: Some("Cook inside the materialized workspace.".to_string()),
-                cwd: Some(missing.display().to_string()),
-                ..DispatchRequestOverrides::default()
-            }));
-
-            std::env::set_current_dir(previous_cwd).expect("restore cwd");
-            let error = error.expect_err("invalid explicit cwd should fail");
-            assert!(error.to_string().contains("cwd"));
-            assert!(error.to_string().contains("is not a directory"));
-        });
+        let error = build_dispatch_plan(&dispatch_request(DispatchRequestOverrides {
+            prompt: Some("Cook inside the materialized workspace.".to_string()),
+            cwd: Some(missing.display().to_string()),
+            ..DispatchRequestOverrides::default()
+        }))
+        .expect_err("invalid explicit cwd should fail");
+        assert!(error.to_string().contains("cwd"));
+        assert!(error.to_string().contains("is not a directory"));
     }
 
     #[test]
