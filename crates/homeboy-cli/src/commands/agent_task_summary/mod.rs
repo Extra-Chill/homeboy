@@ -317,17 +317,35 @@ fn render_local_capacity(lines: &mut Vec<String>, local: &Value) {
         .as_f64()
         .map(|load| format!("load {load:.2} of {}", pressure["max_load"]))
         .unwrap_or_else(|| "load unknown".to_string());
-    let held = if pressure["blocked"].as_bool() == Some(true) {
-        ", holding new gates"
-    } else {
-        ""
-    };
     lines.push(format!(
-        "Local: {} active slots, {} free slots (limit {}); pressure: {load}{held}",
+        "Local: {} active slots, {} free slots (limit {}); pressure: {load}",
         local["active_slots"], local["free_slots"], local["slot_limit"]
     ));
+    render_admission_hold(lines, &local["hold"]);
     render_local_holders(lines, local);
     render_queue_waiters(lines, "Local", local);
+}
+
+/// Why the next admission waits (#19790): the winning constraint with its
+/// measured value against the threshold, what clears it, and when it is
+/// re-checked. Shared by the Local and Lab capacity lines and Cook status.
+fn render_admission_hold(lines: &mut Vec<String>, hold: &Value) {
+    let Some(constraint) = hold["constraint"].as_str() else {
+        return;
+    };
+    let eta = hold["eta_seconds"]
+        .as_u64()
+        .map(|seconds| format!(", ETA <= {seconds}s"))
+        .unwrap_or_default();
+    let recheck = hold["recheck_seconds"]
+        .as_f64()
+        .map(|seconds| format!("; re-checked every {seconds}s"))
+        .unwrap_or_default();
+    lines.push(format!(
+        "  held by {constraint}: {}; clears when {}{eta}{recheck}",
+        hold["detail"].as_str().unwrap_or("unknown"),
+        hold["clear_condition"].as_str().unwrap_or("unknown"),
+    ));
 }
 
 /// `agent-task capacity` summary (#15024): one block per route group, one
@@ -388,6 +406,7 @@ fn render_capacity_summary(payload: &Value) -> Option<String> {
             line.push(')');
         }
         lines.push(line);
+        render_admission_hold(&mut lines, &next["hold"]);
     }
     render_lab_step_queue(&mut lines, payload);
     if routes.is_empty() {
@@ -985,6 +1004,34 @@ fn local_capacity_admission_summary_exposes_queue_and_holders() {
     assert!(summary.contains("holder: cook-a gate-1"), "{summary}");
 }
 
+/// #19790: a pressure hold names its constraint, value, threshold, and clear
+/// condition on both the capacity line and the queued Cook's status.
+#[test]
+fn local_pressure_hold_summary_names_the_winning_constraint() {
+    let hold = serde_json::json!({"constraint": "pressure", "measured": 26.77, "threshold": 18.0,
+        "detail": "load 26.77 >= 18.00",
+        "clear_condition": "1-minute load average drops below 18.00, or all 1 running local gates finish",
+        "eta_seconds": 90, "recheck_seconds": 0.25});
+    let local = serde_json::json!({
+        "available": true, "active_slots": 1, "free_slots": 0, "slot_limit": 10,
+        "admissible": false, "hold": hold,
+        "pressure": {"load_average_1m": 26.77, "max_load": 18.0, "blocked": true},
+        "holders": [], "waiting": []
+    });
+    let capacity = serde_json::json!({"schema": "homeboy/agent-task-capacity/v1", "routes": [], "local_capacity": local});
+    let summary = render_capacity_summary(&capacity).unwrap();
+    let expected = "held by pressure: load 26.77 >= 18.00; clears when 1-minute load average drops below 18.00, or all 1 running local gates finish, ETA <= 90s; re-checked every 0.25s";
+    assert!(
+        summary.contains("Local: 1 active slots, 0 free slots (limit 10)"),
+        "{summary}"
+    );
+    assert!(summary.contains(expected), "{summary}");
+    let status = serde_json::json!({"schema": "homeboy/control-plane-run/v1", "run": "cook-b", "state": "running",
+        "local_admission": {"queue_position": 1, "priority": "normal", "hold": local["hold"], "holders": []}});
+    let summary = render_status_summary(&status).unwrap();
+    assert!(summary.contains(expected), "{summary}");
+}
+
 #[test]
 fn agent_task_status_names_missing_arguments() {
     let payload = serde_json::json!({"schema": "homeboy/control-plane-run/v1", "run": "run", "state": "failed",
@@ -1208,6 +1255,7 @@ fn render_status_summary(payload: &Value) -> Option<String> {
             waiting["priority"].as_str().unwrap_or("normal"),
             position.saturating_sub(1),
         ));
+        render_admission_hold(&mut lines, &waiting["hold"]);
         render_local_holders(&mut lines, waiting);
     }
     if let Some(mission) = string_value(payload, &["mission"]) {

@@ -9,6 +9,9 @@
 //! load per logical CPU, its only available signal.
 use serde::{ser::SerializeStruct, Deserialize, Serialize, Serializer};
 
+/// How long a pressure-refused admission waits before it is re-checked.
+pub const CAPACITY_RETRY_AFTER_SECONDS: i64 = 30;
+
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct PressureThresholds {
     pub cpu: u32,
@@ -146,7 +149,9 @@ impl RunnerPressure {
     }
 
     pub fn capacity_refusal(&self, runner_id: Option<&str>) -> crate::Error {
-        let retry_at = (chrono::Utc::now() + chrono::Duration::seconds(30)).to_rfc3339();
+        let retry_at = (chrono::Utc::now()
+            + chrono::Duration::seconds(CAPACITY_RETRY_AFTER_SECONDS))
+        .to_rfc3339();
         let host = runner_id.unwrap_or("host");
         let load = match (self.observed_load_per_cpu, self.logical_cpus) {
             (Some(load), Some(cpus)) => format!(
@@ -161,7 +166,7 @@ impl RunnerPressure {
             serde_json::json!({
                 "runner_id": runner_id,
                 "retry_at": retry_at,
-                "retry_after_seconds": 30,
+                "retry_after_seconds": CAPACITY_RETRY_AFTER_SECONDS,
             }),
         )
         .with_retryable(true);
