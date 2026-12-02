@@ -98,20 +98,6 @@ pub(super) fn snapshot_directory_prefix(local_path: &Path) -> String {
     )
 }
 
-pub(crate) fn git_output(local_path: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(local_path)
-        .output()
-        .map_err(|err| Error::internal_io(err.to_string(), Some("run git".to_string())))?;
-    if !output.status.success() {
-        return Err(Error::internal_unexpected(git_failure_evidence(
-            local_path, args, &output,
-        )));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
 /// Render a failed Git evidence read with the directory it ran in, its exit
 /// status, and its stderr. `git config --get` exits 1 with *empty* stderr when
 /// a key is unset, so the previous `git … failed: ` message carried no usable
@@ -204,7 +190,12 @@ pub(crate) fn verify_valid_git_representation(workspace: &Path) -> Result<()> {
             None,
         ));
     }
-    if git_output(workspace, &["rev-parse", "--is-inside-work-tree"])? != "true" {
+    if homeboy_core::git::run_git_trimmed(
+        workspace,
+        &["rev-parse", "--is-inside-work-tree"],
+        "inspect workspace",
+    )? != "true"
+    {
         return Err(Error::validation_invalid_argument(
             "workspace",
             "workspace .git representation is not a Git work tree",
@@ -212,7 +203,12 @@ pub(crate) fn verify_valid_git_representation(workspace: &Path) -> Result<()> {
             None,
         ));
     }
-    git_output(workspace, &["rev-parse", "--verify", "-q", "HEAD"]).map(|_| ())
+    homeboy_core::git::run_git_trimmed(
+        workspace,
+        &["rev-parse", "--verify", "-q", "HEAD"],
+        "inspect workspace",
+    )
+    .map(|_| ())
 }
 
 pub(super) fn owner_capture_shell(reference: &str) -> String {

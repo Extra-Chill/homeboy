@@ -206,33 +206,22 @@ fn invalid(message: impl Into<String>) -> Error {
     Error::validation_invalid_argument("ai-review", message, None, None)
 }
 
-fn git(checkout: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(checkout)
-        .args(args)
-        .output()
-        .map_err(|e| invalid(format!("git execution failed: {e}")))?;
-    if !output.status.success() {
-        return Err(invalid("cannot resolve committed review scope"));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
 /// Bind surrounding-code reads to the same committed candidate as the diff.
 /// Working-tree changes are deliberately unsupported by this v1 contract.
 pub fn candidate(checkout: &Path, base: &str) -> Result<(String, String)> {
-    if !git(
+    if !homeboy_core::git::run_git_trimmed(
         checkout,
         &["status", "--porcelain", "--untracked-files=normal"],
-    )?
+        "read committed review scope",
+    )
+    .map_err(|_| invalid("cannot resolve committed review scope"))?
     .is_empty()
     {
         return Err(invalid(
             "AI review requires a clean committed checkout; working-tree review is unsupported",
         ));
     }
-    let base = git(
+    let base = homeboy_core::git::run_git_trimmed(
         checkout,
         &[
             "rev-parse",
@@ -240,17 +229,34 @@ pub fn candidate(checkout: &Path, base: &str) -> Result<(String, String)> {
             "--end-of-options",
             &format!("{base}^{{commit}}"),
         ],
-    )?;
-    let head = git(checkout, &["rev-parse", "--verify", "HEAD^{commit}"])?;
-    let base = git(checkout, &["merge-base", &base, &head])?;
+        "read committed review scope",
+    )
+    .map_err(|_| invalid("cannot resolve committed review scope"))?;
+    let head = homeboy_core::git::run_git_trimmed(
+        checkout,
+        &["rev-parse", "--verify", "HEAD^{commit}"],
+        "read committed review scope",
+    )
+    .map_err(|_| invalid("cannot resolve committed review scope"))?;
+    let base = homeboy_core::git::run_git_trimmed(
+        checkout,
+        &["merge-base", &base, &head],
+        "read committed review scope",
+    )
+    .map_err(|_| invalid("cannot resolve committed review scope"))?;
     Ok((base, head))
 }
 
 /// The candidate's root `AGENTS.md` at the reviewed head, when present.
 fn repository_rules(checkout: &Path, head_sha: &str) -> Option<String> {
-    git(checkout, &["show", &format!("{head_sha}:AGENTS.md")])
-        .ok()
-        .filter(|rules| !rules.is_empty())
+    homeboy_core::git::run_git_trimmed(
+        checkout,
+        &["show", &format!("{head_sha}:AGENTS.md")],
+        "read committed review scope",
+    )
+    .map_err(|_| invalid("cannot resolve committed review scope"))
+    .ok()
+    .filter(|rules| !rules.is_empty())
 }
 
 /// The one linked producer a review invokes, resolved from the context.

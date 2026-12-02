@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 
 use serde::Deserialize;
 
@@ -531,12 +530,9 @@ fn collect_git_authored_files(
     } else {
         relative_root.to_string_lossy().to_string()
     };
-    let output = Command::new("git")
-        .args(["ls-files", "-z", "--", &pathspec])
-        .current_dir(&git_root)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|error| Error::internal_io(error.to_string(), Some("git ls-files".into())))?;
+    let output =
+        homeboy_core::git::run_git_output(&git_root, &["ls-files", "-z", "--", &pathspec], "git")
+            .map_err(|error| Error::internal_io(error.to_string(), Some("git ls-files".into())))?;
     if !output.status.success() {
         return Ok(None);
     }
@@ -1716,23 +1712,6 @@ fn display_relative(root: &Path, file: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
-
-    fn git(path: &Path, args: &[&str]) {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(path)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .expect("run git fixture command");
-
-        assert!(
-            output.status.success(),
-            "git {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
 
     fn portability_step(outcome: &PipelineOutcome) -> &PipelineStepOutcome {
         outcome
@@ -2532,7 +2511,7 @@ mod tests {
     #[test]
     fn package_lint_ignores_gitignored_untracked_generated_files() {
         let temp = tempfile::TempDir::new().expect("temp package");
-        git(temp.path(), &["init", "--quiet"]);
+        homeboy_test_support::git::run(temp.path(), &["init", "--quiet"]);
         let rig_dir = temp.path().join("rigs").join("portable");
         let artifact_dir = temp.path().join("artifacts");
         fs::create_dir_all(&rig_dir).expect("rig dir");
@@ -2544,7 +2523,7 @@ mod tests {
             r#"{ "path": "/Users/chubes/Developer/static-site-importer" }"#,
         )
         .expect("write generated artifact");
-        git(
+        homeboy_test_support::git::run(
             temp.path(),
             &["add", ".gitignore", "rigs/portable/rig.json"],
         );
@@ -2557,7 +2536,7 @@ mod tests {
     #[test]
     fn package_lint_reports_tracked_authored_portability_failures() {
         let temp = tempfile::TempDir::new().expect("temp package");
-        git(temp.path(), &["init", "--quiet"]);
+        homeboy_test_support::git::run(temp.path(), &["init", "--quiet"]);
         let rig_dir = temp.path().join("rigs").join("portable");
         fs::create_dir_all(&rig_dir).expect("rig dir");
         fs::write(
@@ -2565,7 +2544,7 @@ mod tests {
             r#"{ "id": "portable", "pipeline": { "check": [{ "command": "ls /Users/chubes/project" }] } }"#,
         )
         .expect("write rig");
-        git(temp.path(), &["add", "rigs/portable/rig.json"]);
+        homeboy_test_support::git::run(temp.path(), &["add", "rigs/portable/rig.json"]);
 
         let outcome = run_package_lint_at(temp.path()).expect("lint package");
         let portability_step = portability_step(&outcome);
@@ -2581,7 +2560,7 @@ mod tests {
     #[test]
     fn package_lint_scopes_explicit_rig_file_to_its_package() {
         let temp = tempfile::TempDir::new().expect("temp package");
-        git(temp.path(), &["init", "--quiet"]);
+        homeboy_test_support::git::run(temp.path(), &["init", "--quiet"]);
         let rig_dir = temp.path().join("rigs").join("isolated");
         fs::create_dir_all(&rig_dir).expect("rig dir");
         let rig_path = rig_dir.join("rig.json");
@@ -2598,7 +2577,7 @@ mod tests {
             "const checkout = '/Users/example/project';\n",
         )
         .expect("unrelated source");
-        git(temp.path(), &["add", "."]);
+        homeboy_test_support::git::run(temp.path(), &["add", "."]);
 
         let rig = super::super::load_local_source(rig_path.to_str().expect("UTF-8 path"), None)
             .expect("load local rig");

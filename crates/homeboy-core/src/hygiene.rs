@@ -1,6 +1,5 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -716,13 +715,8 @@ fn hygiene_failure_message(snapshot: &CheckoutHygieneSnapshot) -> String {
 }
 
 fn git_status(path: &Path, args: &[&str]) -> bool {
-    Command::new("git")
-        .args(args)
-        .current_dir(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
+    crate::git::run_git_output(path.as_ref(), args, "git")
+        .map(|output| output.status)
         .is_ok_and(|status| status.success())
 }
 

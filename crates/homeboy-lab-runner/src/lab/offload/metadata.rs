@@ -653,30 +653,21 @@ fn source_checkout_for_binary(binary: &Path) -> Option<PathBuf> {
 }
 
 pub(crate) fn lab_source_checkout_metadata(source_path: &Path) -> serde_json::Value {
-    let git_branch =
-        super::super::super::workspace::git_output(source_path, &["branch", "--show-current"])
-            .ok()
-            .filter(|value| !value.is_empty())
-            .or_else(|| {
-                super::super::super::workspace::git_output(
-                    source_path,
-                    &["rev-parse", "--abbrev-ref", "HEAD"],
-                )
-                .ok()
-            });
-    let git_sha = super::super::super::workspace::git_output(source_path, &["rev-parse", "HEAD"])
-        .ok()
-        .filter(|value| !value.is_empty());
-    let git_remote = super::super::super::workspace::git_output(
+    let git_branch = homeboy_core::git::run_git_trimmed(
+        source_path,
+        &["branch", "--show-current"],
+        "inspect workspace",
+    )
+    .ok()
+    .filter(|value| !value.is_empty())
+    .or_else(|| homeboy_core::git::current_branch(source_path));
+    let git_sha = homeboy_core::git::head_sha(source_path).filter(|value| !value.is_empty());
+    let git_remote = homeboy_core::git::output_allow_empty(
         source_path,
         &["config", "--get", "remote.origin.url"],
     )
-    .ok()
     .filter(|value| !value.is_empty());
-    let dirty =
-        super::super::super::workspace::git_output(source_path, &["status", "--porcelain=v1"])
-            .ok()
-            .map(|status| !status.is_empty());
+    let dirty = homeboy_core::git::status_porcelain(source_path).map(|status| !status.is_empty());
 
     serde_json::json!({
         "schema": "homeboy/lab-source-checkout/v1",

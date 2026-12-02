@@ -333,7 +333,6 @@ mod tests {
     use homeboy_extension_contract::manifest_capabilities::DeployCapability;
     use homeboy_extension_contract::{ExtensionManifest, RemotePathRootRule};
     use std::collections::HashMap;
-    use std::process::Command;
 
     use crate::test_support::run_git_command as git;
 
@@ -454,10 +453,8 @@ mod tests {
             )
             .expect("apply");
             assert!(applied.results[0].committed);
-            let log = Command::new("git")
-                .args(["log", "-1", "--format=%an%n%ae%n%B"])
-                .current_dir(&local)
-                .output()
+            let log = homeboy_test_support::git::GitFixture::new(&local)
+                .try_execute(&["log", "-1", "--format=%an%n%ae%n%B"])
                 .expect("log");
             let log = String::from_utf8(log.stdout).expect("utf8 log");
             assert!(log.contains("Remote agent\nremote@example.invalid"));

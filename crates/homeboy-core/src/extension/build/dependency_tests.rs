@@ -1,21 +1,5 @@
 use super::*;
 use std::fs;
-use std::process::Command;
-
-fn git(root: &Path, args: &[&str]) {
-    let output = Command::new("git")
-        .args([
-            "-c",
-            "user.name=Fixture",
-            "-c",
-            "user.email=fixture@example.com",
-        ])
-        .args(args)
-        .current_dir(root)
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-}
 
 #[test]
 fn bundled_package_builders_declare_workspace_dependency_edges() {
@@ -120,9 +104,9 @@ fn disposable_overlapping_dependencies_build_once_and_reuse_content_cache() {
                 "scripts":{"build":["test ! -e build/count && mkdir -p build && echo run > build/count && echo artifact > build/package.txt"]}
             }).to_string()).unwrap();
         }
-        git(root.path(), &["init", "-q"]);
-        git(root.path(), &["add", "."]);
-        git(root.path(), &["commit", "-qm", "fixture"]);
+        homeboy_test_support::git::run(root.path(), &["init", "-q"]);
+        homeboy_test_support::git::run(root.path(), &["add", "."]);
+        homeboy_test_support::git::run(root.path(), &["commit", "-qm", "fixture"]);
         let mut community = component::try_discover_from_portable(&root.path().join("community"))
             .unwrap()
             .unwrap();

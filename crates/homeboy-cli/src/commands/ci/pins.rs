@@ -431,9 +431,8 @@ impl PinsReport {
 }
 
 fn gh_json(args: &[&str]) -> std::result::Result<serde_json::Value, String> {
-    let output = std::process::Command::new("gh")
-        .args(args)
-        .output()
+    let output = homeboy_core::git::GhClient::for_host("github.com")
+        .output(args)
         .map_err(|error| format!("failed to invoke gh: {error}"))?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());

@@ -40,16 +40,12 @@ pub(super) fn append_reaping_audit_in_root(
                 .and_then(serde_json::Value::as_str)
             {
                 let reference = format!("refs/homeboy/candidates/{cook_id}");
-                let output = std::process::Command::new("git")
-                    .args([
-                        "-C",
-                        &record.source_checkout,
-                        "update-ref",
-                        "-d",
-                        &reference,
-                    ])
-                    .output()
-                    .map_err(|error| Error::internal_io(error.to_string(), None))?;
+                let output = crate::git::run_git_output(
+                    std::path::Path::new(&record.source_checkout),
+                    &["update-ref", "-d", &reference],
+                    "git",
+                )
+                .map_err(|error| Error::internal_io(error.to_string(), None))?;
                 if !output.status.success() {
                     return Err(Error::git_command_failed(
                         String::from_utf8_lossy(&output.stderr).to_string(),

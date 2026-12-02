@@ -8,7 +8,7 @@ use crate::output::BulkResult;
 
 use super::operation_output::{run_bulk_ids, GitOutput};
 use super::push_transport::{non_interactive_push_env_for, DEFAULT_NON_INTERACTIVE_PUSH_TIMEOUT};
-use super::{execute_git, resolve_target};
+use super::{resolve_target, run_git_output};
 
 #[derive(Debug, Deserialize)]
 struct PushBulkInput {
@@ -150,8 +150,7 @@ fn push_at_inner(id: String, path: String, options: PushOptions) -> Result<GitOu
     if options.non_interactive {
         return non_interactive_bounded_push(&id, &path, &arg_refs, options.timeout);
     }
-    let output =
-        execute_git(&path, &arg_refs).map_err(|e| Error::git_command_failed(e.to_string()))?;
+    let output = run_git_output(std::path::Path::new(&path), &arg_refs, "git operation")?;
     Ok(GitOutput::from_output(id, path, "push", output))
 }
 

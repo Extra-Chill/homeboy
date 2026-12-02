@@ -160,13 +160,13 @@ fn dependency_scoped_excludes(dependency_path: &Path, inherited: &[String]) -> V
 
 /// Whether `relative` is tracked by the Git checkout at `root`.
 fn is_tracked(root: &Path, relative: &str) -> bool {
-    std::process::Command::new("git")
-        .args(["ls-files", "--error-unmatch", "--", relative])
-        .current_dir(root)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+    homeboy_core::git::run_git_output(
+        root.as_ref(),
+        &["ls-files", "--error-unmatch", "--", relative],
+        "git",
+    )
+    .map(|output| output.status)
+    .is_ok_and(|status| status.success())
 }
 
 /// Drop repeated dependency ids, keeping first-declared order, so one sync
@@ -562,7 +562,6 @@ mod tests {
     }
 
     use std::path::Path;
-    use std::process::Command;
 
     use super::*;
     use crate::workspace::{
@@ -1240,10 +1239,8 @@ mod tests {
                 Some("shared-runtime")
             );
             assert!(!dependency.join(".homeboy-build").exists());
-            let output = Command::new("git")
-                .args(["status", "--porcelain=v1"])
-                .current_dir(&dependency)
-                .output()
+            let output = homeboy_test_support::git::GitFixture::new(&dependency)
+                .try_execute(&["status", "--porcelain=v1"])
                 .expect("git status");
             assert!(output.status.success());
             assert_eq!(String::from_utf8_lossy(&output.stdout), "");

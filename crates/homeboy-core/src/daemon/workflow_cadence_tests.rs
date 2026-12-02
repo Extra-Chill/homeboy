@@ -466,23 +466,6 @@ fn a_skipped_slot_never_reads_the_job_store_while_holding_the_writer() {
     });
 }
 
-fn git(repo: &Path, args: &[&str]) {
-    let status = std::process::Command::new("git")
-        .args([
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@t",
-            "-c",
-            "init.defaultBranch=main",
-        ])
-        .args(args)
-        .current_dir(repo)
-        .status()
-        .unwrap();
-    assert!(status.success(), "git {args:?}");
-}
-
 /// A watch registered through `POST /workflows/cadences` starts nothing while
 /// its branch is unchanged, and exactly one instance once a new commit has
 /// waited out the debounce (#18452).
@@ -492,8 +475,8 @@ fn a_branch_change_starts_exactly_one_instance_after_the_debounce() {
         register_workflow_job_driver();
         let repo = home.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
-        git(&repo, &["init", "-q"]);
-        git(&repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        homeboy_test_support::git::run(&repo, &["init", "-q"]);
+        homeboy_test_support::git::run(&repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
         let runs = home.path().join("runs.log");
         let mut request = template(
             Value::Null,
@@ -518,7 +501,7 @@ fn a_branch_change_starts_exactly_one_instance_after_the_debounce() {
             assert!(admit_due(&store, tick).is_empty(), "unchanged ref fired");
         }
 
-        git(&repo, &["commit", "-q", "--allow-empty", "-m", "two"]);
+        homeboy_test_support::git::run(&repo, &["commit", "-q", "--allow-empty", "-m", "two"]);
         // Refs are polled at most once a minute, not on every tick.
         assert!(
             admit_due(&store, base + 24 * HOUR + 1_000).is_empty(),

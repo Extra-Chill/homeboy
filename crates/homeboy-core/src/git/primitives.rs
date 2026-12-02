@@ -212,6 +212,11 @@ pub fn run_git(git_root: &Path, args: &[&str], context: &str) -> Result<String> 
     run_git_with_env(git_root, args, context, &[])
 }
 
+/// Run Git and trim stdout, preserving successful empty output.
+pub fn run_git_trimmed(git_root: &Path, args: &[&str], context: &str) -> Result<String> {
+    run_git(git_root, args, context).map(|text| text.trim().to_owned())
+}
+
 /// Run Git with an explicit transport environment.
 ///
 /// Configured host proxy/env is applied first for remote-capable commands, then
@@ -286,14 +291,11 @@ pub fn run_git_output_with_env_timeout(
     env: &[(String, String)],
     timeout: Duration,
 ) -> Result<std::process::Output> {
-    let mut command = Command::new("git");
+    let mut command = git_command(git_root, args, env);
     command
-        .args(args)
-        .current_dir(git_root)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    super::transport::apply_configured_transport(&mut command, git_root, args, env);
     command::isolate_process_tree(&mut command);
     let mut child = command.spawn().map_err(|error| {
         Error::git_command_failed_with_details(
@@ -425,31 +427,50 @@ pub fn run_git_remote_tracking_operation_until(
 /// non-zero exit status as an error.
 pub fn run_git_output(
     git_root: &Path,
-    args: &[&str],
+    args: &[impl AsRef<std::ffi::OsStr>],
     context: &str,
 ) -> Result<std::process::Output> {
     run_git_output_with_env(git_root, args, context, &[])
+}
+
+/// Prepare Git for caller-owned supervision or streaming I/O. The caller
+/// owns process isolation, cancellation, and the stdio configuration.
+pub fn git_command(
+    git_root: &Path,
+    args: &[impl AsRef<std::ffi::OsStr>],
+    env: &[(String, String)],
+) -> Command {
+    let mut command = Command::new("git");
+    command.args(args).current_dir(git_root);
+    let transport_args: Vec<_> = args
+        .iter()
+        .map(|arg| arg.as_ref().to_str().unwrap_or(""))
+        .collect();
+    super::transport::apply_configured_transport(&mut command, git_root, &transport_args, env);
+    command
 }
 
 /// Execute Git with component-scoped transport settings without including
 /// environment values in the resulting command diagnostics.
 pub fn run_git_output_with_env(
     git_root: &Path,
-    args: &[&str],
+    args: &[impl AsRef<std::ffi::OsStr>],
     context: &str,
     env: &[(String, String)],
 ) -> Result<std::process::Output> {
-    let mut command = Command::new("git");
-    command
-        .args(args)
-        .current_dir(git_root)
-        .stdin(std::process::Stdio::null());
-    super::transport::apply_configured_transport(&mut command, git_root, args, env);
+    let mut command = git_command(git_root, args, env);
+    command.stdin(std::process::Stdio::null());
+    command::isolate_process_tree(&mut command);
     command.output().map_err(|e| {
+        let args = args
+            .iter()
+            .map(|arg| arg.as_ref().to_string_lossy())
+            .collect::<Vec<_>>();
+        let args = args.iter().map(|arg| arg.as_ref()).collect::<Vec<_>>();
         Error::git_command_failed_with_details(
             git_failure_message(context, &e.to_string()),
             GitCommandFailedDetails {
-                command: git_command_display(args),
+                command: git_command_display(&args),
                 cwd: git_cwd_display(git_root),
                 exit_code: None,
                 stdout: String::new(),

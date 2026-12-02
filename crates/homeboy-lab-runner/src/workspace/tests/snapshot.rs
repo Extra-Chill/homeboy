@@ -150,7 +150,6 @@ use crate::workspace::sync::{list_workspaces, sync_workspace};
 use crate::workspace::types::{
     RunnerWorkspaceOutputPaths, RunnerWorkspaceSyncMode, RunnerWorkspaceSyncOptions,
 };
-use crate::workspace::util::git_output;
 
 static PATH_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static SOURCE_SYNC_EXCLUDES_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -207,7 +206,7 @@ fn snapshot_git_reports_checkout_provenance_for_committed_harvest() {
             .status()
             .expect("commit source");
         let source_revision =
-            git_output(source.path(), &["rev-parse", "HEAD"]).expect("source SHA");
+            homeboy_test_support::git::output(source.path(), &["rev-parse", "HEAD"]);
         rooted_local_runner(&roots, "lab-snapshot-harvest", runner_root.path());
 
         let (synced, _) = crate::workspace::sync::sync_workspace(
@@ -249,8 +248,10 @@ fn snapshot_git_reports_checkout_provenance_for_committed_harvest() {
             Some(RunnerWorkspaceSyncMode::SnapshotGit.as_str())
         );
         assert_eq!(
-            git_output(Path::new(&synced.remote_path), &["rev-parse", "HEAD"])
-                .expect("materialized SHA"),
+            homeboy_test_support::git::output(
+                Path::new(&synced.remote_path),
+                &["rev-parse", "HEAD"]
+            ),
             source_revision
         );
         let mut snapshot = homeboy_core::source_snapshot::collect_local(
@@ -332,12 +333,10 @@ fn snapshot_git_carries_a_pinned_base_absent_from_destination_history() {
         fs::write(source.path().join("file.txt"), "destination\n").expect("destination file");
         git(source.path(), &["add", "file.txt"]);
         git(source.path(), &["commit", "--quiet", "-m", "destination"]);
-        let destination =
-            git_output(source.path(), &["rev-parse", "HEAD"]).expect("destination revision");
+        let destination = homeboy_test_support::git::output(source.path(), &["rev-parse", "HEAD"]);
         fs::write(source.path().join("file.txt"), "pinned base\n").expect("base file");
         git(source.path(), &["commit", "-am", "pinned base", "--quiet"]);
-        let pinned_base =
-            git_output(source.path(), &["rev-parse", "HEAD"]).expect("pinned base revision");
+        let pinned_base = homeboy_test_support::git::output(source.path(), &["rev-parse", "HEAD"]);
         git(source.path(), &["checkout", "--quiet", &destination]);
 
         rooted_local_runner(&roots, "lab-pinned-cook-base", runner_root.path());
@@ -361,19 +360,18 @@ fn snapshot_git_carries_a_pinned_base_absent_from_destination_history() {
 
         let remote = Path::new(&synced.remote_path);
         assert_eq!(
-            git_output(remote, &["rev-parse", "HEAD"]).expect("runner HEAD"),
+            homeboy_test_support::git::output(remote, &["rev-parse", "HEAD"]),
             destination
         );
         assert_eq!(
-            git_output(
+            homeboy_test_support::git::output(
                 remote,
                 &[
                     "rev-parse",
                     "--verify",
                     &format!("{pinned_base}^{{commit}}")
                 ]
-            )
-            .expect("runner pinned base"),
+            ),
             pinned_base
         );
     });
@@ -416,7 +414,7 @@ fn snapshot_git_materializes_linked_worktree_with_valid_git_before_handoff() {
             linked.join(".git").is_file(),
             "provider-managed linked task worktree uses a gitdir pointer file"
         );
-        let source_revision = git_output(&linked, &["rev-parse", "HEAD"]).expect("linked HEAD");
+        let source_revision = homeboy_test_support::git::output(&linked, &["rev-parse", "HEAD"]);
         rooted_local_runner(&roots, "lab-linked-snapshot-git", runner_root.path());
 
         let (synced, exit_code) = crate::workspace::sync::sync_workspace(
@@ -444,11 +442,11 @@ fn snapshot_git_materializes_linked_worktree_with_valid_git_before_handoff() {
             "handoff workspace must own a Git directory rather than a copied gitdir pointer"
         );
         assert_eq!(
-            git_output(remote, &["rev-parse", "--is-inside-work-tree"]).expect("work tree"),
+            homeboy_test_support::git::output(remote, &["rev-parse", "--is-inside-work-tree"]),
             "true"
         );
         assert_eq!(
-            git_output(remote, &["rev-parse", "--verify", "-q", "HEAD"]).expect("HEAD"),
+            homeboy_test_support::git::output(remote, &["rev-parse", "--verify", "-q", "HEAD"]),
             source_revision
         );
         assert_eq!(
@@ -1331,7 +1329,12 @@ fn workspace_list_omits_partial_git_checkouts_without_a_valid_head() {
         git(&valid, &["add", "-A"]);
         git(&valid, &["commit", "-qm", "init"]);
         assert!(
-            git_output(&valid, &["rev-parse", "--verify", "HEAD"]).is_ok(),
+            homeboy_core::git::run_git_trimmed(
+                &valid,
+                &["rev-parse", "--verify", "HEAD"],
+                "inspect workspace"
+            )
+            .is_ok(),
             "valid checkout must have a resolvable HEAD",
         );
 
@@ -1341,7 +1344,12 @@ fn workspace_list_omits_partial_git_checkouts_without_a_valid_head() {
         fs::create_dir_all(&partial).expect("partial dir");
         git(&partial, &["init", "-q"]);
         assert!(
-            git_output(&partial, &["rev-parse", "--verify", "HEAD"]).is_err(),
+            homeboy_core::git::run_git_trimmed(
+                &partial,
+                &["rev-parse", "--verify", "HEAD"],
+                "inspect workspace"
+            )
+            .is_err(),
             "partial checkout must have no resolvable HEAD",
         );
 
@@ -1383,7 +1391,7 @@ fn snapshot_git_sync_falls_back_for_unpublished_commit_and_preserves_dirty_overl
             let roots = homeboy_core::paths::PathRoots::from_environment().expect("roots");
             let source = super::dirty_git_repo();
             let runner_root = tempfile::tempdir().expect("runner root tempdir");
-            let head = git_output(source.path(), &["rev-parse", "HEAD"]).expect("source head");
+            let head = homeboy_test_support::git::output(source.path(), &["rev-parse", "HEAD"]);
             fs::write(source.path().join("untracked.txt"), "untracked\n").expect("untracked file");
             git(
                 source.path(),
@@ -1431,15 +1439,21 @@ fn snapshot_git_sync_falls_back_for_unpublished_commit_and_preserves_dirty_overl
                 "dirty\n"
             );
             assert_eq!(
-                git_output(remote, &["rev-parse", "--is-inside-work-tree"]).unwrap(),
+                homeboy_test_support::git::output(remote, &["rev-parse", "--is-inside-work-tree"]),
                 "true"
             );
-            assert_eq!(git_output(remote, &["rev-parse", "HEAD"]).unwrap(), head);
             assert_eq!(
-                git_output(remote, &["config", "--get", "remote.origin.url"]).unwrap(),
+                homeboy_test_support::git::output(remote, &["rev-parse", "HEAD"]),
+                head
+            );
+            assert_eq!(
+                homeboy_test_support::git::output(
+                    remote,
+                    &["config", "--get", "remote.origin.url"]
+                ),
                 "file:///does-not-exist/unpublished-fixture.git"
             );
-            let status = git_output(remote, &["status", "--porcelain=v1"]).unwrap();
+            let status = homeboy_test_support::git::output(remote, &["status", "--porcelain=v1"]);
             assert!(status.contains("file.txt"));
             assert!(status.contains("?? untracked.txt"));
             assert!(
@@ -1465,7 +1479,10 @@ fn snapshot_git_sync_falls_back_for_unpublished_commit_and_preserves_dirty_overl
             // Lifecycle scripts can clean the checkout before dependency install.
             git(remote, &["reset", "--hard", "HEAD"]);
             git(remote, &["clean", "-ffdqx"]);
-            assert_eq!(git_output(remote, &["rev-parse", "HEAD"]).unwrap(), head);
+            assert_eq!(
+                homeboy_test_support::git::output(remote, &["rev-parse", "HEAD"]),
+                head
+            );
             assert_eq!(
                 fs::read_to_string(remote.join("file.txt")).unwrap(),
                 "base\n",
@@ -1503,12 +1520,12 @@ fn snapshot_git_hydrates_partial_clone_on_controller_without_lab_remote_access()
         git(author.path(), &["add", "."]);
         git(author.path(), &["commit", "-m", "base"]);
         let base_blob =
-            git_output(author.path(), &["rev-parse", "HEAD:removed.txt"]).expect("base blob");
+            homeboy_test_support::git::output(author.path(), &["rev-parse", "HEAD:removed.txt"]);
         fs::remove_file(author.path().join("removed.txt")).expect("remove base file");
         fs::write(author.path().join("file.txt"), "head\n").expect("head file");
         git(author.path(), &["add", "."]);
         git(author.path(), &["commit", "-m", "head"]);
-        let head = git_output(author.path(), &["rev-parse", "HEAD"]).expect("head");
+        let head = homeboy_test_support::git::output(author.path(), &["rev-parse", "HEAD"]);
         git(
             author.path(),
             &[
@@ -1535,11 +1552,10 @@ fn snapshot_git_hydrates_partial_clone_on_controller_without_lab_remote_access()
             ],
         );
         assert!(
-            git_output(
+            homeboy_test_support::git::output(
                 source.path(),
                 &["rev-list", "--objects", "--missing=print", "HEAD"]
             )
-            .expect("inspect partial clone")
             .contains(&format!("?{base_blob}")),
             "fixture must retain a missing historical promisor blob"
         );
@@ -1619,11 +1635,10 @@ fn snapshot_git_hydrates_partial_clone_on_controller_without_lab_remote_access()
             format!("file://{}", origin.path().display())
         );
         assert!(
-            !git_output(
+            !homeboy_test_support::git::output(
                 source.path(),
                 &["rev-list", "--objects", "--missing=print", "HEAD"]
             )
-            .expect("inspect hydrated controller")
             .contains(&format!("?{base_blob}")),
             "controller must hydrate every promised snapshot object before handoff"
         );
@@ -1632,9 +1647,10 @@ fn snapshot_git_hydrates_partial_clone_on_controller_without_lab_remote_access()
             "Lab materializer must not contact the promisor remote"
         );
         assert!(
-            git_output(
+            homeboy_core::git::run_git_trimmed(
                 remote,
-                &["config", "--get-regexp", r"^remote\..*\.promisor$"]
+                &["config", "--get-regexp", r"^remote\..*\.promisor$"],
+                "inspect workspace"
             )
             .is_err(),
             "Lab checkout must not inherit promisor remote configuration"
@@ -1960,9 +1976,7 @@ fn git_backed_snapshot_preserves_tracked_internal_file_and_directory_links() {
                 Path::new("../shared")
             );
             assert!(
-                git_output(remote, &["status", "--porcelain=v1"])
-                    .expect("remote status")
-                    .is_empty(),
+                homeboy_test_support::git::output(remote, &["status", "--porcelain=v1"]).is_empty(),
                 "tracked internal links must not change the exact Git checkout"
             );
         }

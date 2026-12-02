@@ -14,37 +14,15 @@ pub enum CandidateCommand {
     },
 }
 
-fn git(path: &Path, args: &[&str]) -> Result<String> {
-    git_operation(path, args, "candidate", args[0])
-}
-
 fn git_operation(path: &Path, args: &[&str], field: &str, operation: &str) -> Result<String> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(path)
-        .args(args)
-        .output()
-        .map_err(|e| {
-            Error::validation_invalid_argument(
-                field,
-                format!("{operation} at {}: {e}", path.display()),
-                None,
-                None,
-            )
-        })?;
-    if !output.status.success() {
-        return Err(Error::validation_invalid_argument(
+    homeboy_core::git::run_git_trimmed(path, args, operation).map_err(|error| {
+        Error::validation_invalid_argument(
             field,
-            format!(
-                "{operation} at {}: {}",
-                path.display(),
-                String::from_utf8_lossy(&output.stderr).trim()
-            ),
+            error.message,
+            Some(path.display().to_string()),
             None,
-            None,
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        )
+    })
 }
 
 pub(super) fn run(command: CandidateCommand) -> crate::commands::CmdResult<Value> {
@@ -125,7 +103,14 @@ pub(super) fn run(command: CandidateCommand) -> crate::commands::CmdResult<Value
         .unwrap_or(&cook_or_attempt);
     let reference = format!("refs/homeboy/candidates/{cook}");
     if let Some(source) = promotion.pointer("/target/path").and_then(Value::as_str) {
-        if git(Path::new(source), &["show-ref", "--verify", &reference]).is_ok() {
+        if git_operation(
+            Path::new(source),
+            &["show-ref", "--verify", &reference],
+            "candidate",
+            "candidate Git operation",
+        )
+        .is_ok()
+        {
             return checkout_from(&into, source, &reference, branch, &title, gated_sha);
         }
     }
@@ -202,7 +187,14 @@ fn resolve_source_checkout(
     let mut tried = Vec::new();
     let mut usable = |path: &Path| {
         tried.push(path.display().to_string());
-        path.is_dir() && git(path, &["rev-parse", "--show-toplevel"]).is_ok()
+        path.is_dir()
+            && git_operation(
+                path,
+                &["rev-parse", "--show-toplevel"],
+                "candidate",
+                "candidate Git operation",
+            )
+            .is_ok()
     };
     for source in [
         metadata
@@ -224,9 +216,11 @@ fn resolve_source_checkout(
     {
         let path = Path::new(source);
         if usable(path) {
-            if let Ok(common) = git(
+            if let Ok(common) = git_operation(
                 path,
                 &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                "candidate",
+                "candidate Git operation",
             ) {
                 if let Some(main) = Path::new(&common).parent() {
                     if usable(main) {
@@ -324,11 +318,18 @@ fn checkout_from(
         "candidate",
         "fetch candidate",
     )?;
-    let fetched = git(into, &["rev-parse", "FETCH_HEAD"])?;
+    let fetched = git_operation(
+        into,
+        &["rev-parse", "FETCH_HEAD"],
+        "candidate",
+        "candidate Git operation",
+    )?;
     let gated_sha = gated_sha.unwrap_or(&fetched);
-    if git(
+    if git_operation(
         into,
         &["cat-file", "-e", &format!("{gated_sha}^{{commit}}")],
+        "candidate",
+        "candidate Git operation",
     )
     .is_err()
     {
@@ -339,9 +340,19 @@ fn checkout_from(
             "fetch gated candidate",
         )?;
     }
-    let tree = git(into, &["rev-parse", &format!("{gated_sha}^{{tree}}")])?;
+    let tree = git_operation(
+        into,
+        &["rev-parse", &format!("{gated_sha}^{{tree}}")],
+        "candidate",
+        "candidate Git operation",
+    )?;
     let sha = homeboy::core::git::publication_candidate(&into.to_string_lossy(), &fetched, title)?;
-    let publication_tree = git(into, &["rev-parse", &format!("{sha}^{{tree}}")])?;
+    let publication_tree = git_operation(
+        into,
+        &["rev-parse", &format!("{sha}^{{tree}}")],
+        "candidate",
+        "candidate Git operation",
+    )?;
     if publication_tree != tree {
         return Err(Error::validation_invalid_argument(
             "candidate",
@@ -378,7 +389,12 @@ fn checkout_from(
 }
 
 fn other_worktree_on_branch(into: &Path, own: &Path, branch: &str) -> Result<Option<String>> {
-    let listing = git(into, &["worktree", "list", "--porcelain"])?;
+    let listing = git_operation(
+        into,
+        &["worktree", "list", "--porcelain"],
+        "candidate",
+        "candidate Git operation",
+    )?;
     let wanted = format!("branch refs/heads/{branch}");
     Ok(listing.split("\n\n").find_map(|entry| {
         let path = entry
@@ -605,27 +621,28 @@ mod tests {
             let source = home.path().join("source");
             let destination = home.path().join("destination");
             std::fs::create_dir(&source).unwrap();
-            git(&source, &["init", "-b", "main"]).unwrap();
-            git(
+            homeboy_test_support::git::output(&source, &["init", "-b", "main"]);
+            homeboy_test_support::git::output(
                 &source,
                 &["remote", "add", "origin", "https://example.test/repo.git"],
-            )
-            .unwrap();
-            git(&source, &["config", "user.name", "Test"]).unwrap();
-            git(&source, &["config", "user.email", "test@example.test"]).unwrap();
+            );
+            homeboy_test_support::git::output(&source, &["config", "user.name", "Test"]);
+            homeboy_test_support::git::output(
+                &source,
+                &["config", "user.email", "test@example.test"],
+            );
             std::fs::write(source.join("file"), "base").unwrap();
-            git(&source, &["add", "."]).unwrap();
-            git(&source, &["commit", "-m", "base"]).unwrap();
-            git(
+            homeboy_test_support::git::output(&source, &["add", "."]);
+            homeboy_test_support::git::output(&source, &["commit", "-m", "base"]);
+            homeboy_test_support::git::output(
                 home.path(),
                 &[
                     "clone",
                     source.to_str().unwrap(),
                     destination.to_str().unwrap(),
                 ],
-            )
-            .unwrap();
-            git(
+            );
+            homeboy_test_support::git::output(
                 &destination,
                 &[
                     "remote",
@@ -633,16 +650,14 @@ mod tests {
                     "origin",
                     "https://example.test/repo.git",
                 ],
-            )
-            .unwrap();
-            git(&destination, &["config", "user.name", "Operator"]).unwrap();
-            git(
+            );
+            homeboy_test_support::git::output(&destination, &["config", "user.name", "Operator"]);
+            homeboy_test_support::git::output(
                 &destination,
                 &["config", "user.email", "operator@example.test"],
-            )
-            .unwrap();
+            );
             std::fs::write(source.join("file"), "candidate").unwrap();
-            git(
+            homeboy_test_support::git::output(
                 &source,
                 &[
                     "-c",
@@ -653,9 +668,8 @@ mod tests {
                     "-am",
                     "homeboy: cook candidate",
                 ],
-            )
-            .unwrap();
-            let sha = git(&source, &["rev-parse", "HEAD"]).unwrap();
+            );
+            let sha = homeboy_test_support::git::output(&source, &["rev-parse", "HEAD"]);
             let run_id = "checkout-attempt";
             let lifecycle =
                 homeboy::agents::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
@@ -679,7 +693,7 @@ mod tests {
                 record.set_state_for_test(homeboy_lifecycle_contract::RunExecutionState::Succeeded);
                 record.metadata = json!({"cook_id": "checkout-cook", "cook_delivery": {"artifacts": {"promotion": {
                     "target": {"path": source, "branch": "cook/head"}
-                }, "candidate": {"candidate_sha": sha, "tree_sha": git(&source, &["rev-parse", "HEAD^{tree}"]).unwrap()}}}});
+                }, "candidate": {"candidate_sha": sha, "tree_sha": homeboy_test_support::git::output(&source, &["rev-parse", "HEAD^{tree}"])}}}});
             }).unwrap();
             homeboy::agents::agent_task_lifecycle::record_cook_attempt_in_store(
                 &lifecycle,
@@ -690,11 +704,10 @@ mod tests {
             .unwrap();
             if bundle {
                 let path = home.path().join("candidate.bundle");
-                git(
+                homeboy_test_support::git::output(
                     &source,
                     &["bundle", "create", path.to_str().unwrap(), "HEAD"],
-                )
-                .unwrap();
+                );
                 let store =
                     homeboy::core::observation::ObservationStore::open_initialized().unwrap();
                 let artifact = store.record_artifact(run_id, "git_bundle", &path).unwrap();
@@ -702,20 +715,21 @@ mod tests {
                     .update_artifact_metadata(&artifact.id, json!({"candidate_sha": sha}))
                     .unwrap();
             } else {
-                git(
+                homeboy_test_support::git::output(
                     &source,
                     &["update-ref", "refs/homeboy/candidates/checkout-cook", &sha],
-                )
-                .unwrap();
+                );
             }
             if let Some(case) = fallback {
                 let removed = home.path().join("removed-worktree");
-                git(
+                homeboy_test_support::git::output(
                     &source,
                     &["worktree", "add", "--detach", removed.to_str().unwrap()],
-                )
-                .unwrap();
-                git(&source, &["worktree", "remove", removed.to_str().unwrap()]).unwrap();
+                );
+                homeboy_test_support::git::output(
+                    &source,
+                    &["worktree", "remove", removed.to_str().unwrap()],
+                );
                 let invalid = home.path().join("not-a-checkout");
                 std::fs::create_dir(&invalid).unwrap();
                 let registered = if case == "unavailable" {
@@ -777,8 +791,8 @@ mod tests {
                         "candidate"
                     );
                     assert_eq!(
-                        git(&into, &["rev-parse", "HEAD^{tree}"]).unwrap(),
-                        git(&source, &["rev-parse", "HEAD^{tree}"]).unwrap()
+                        homeboy_test_support::git::output(&into, &["rev-parse", "HEAD^{tree}"]),
+                        homeboy_test_support::git::output(&source, &["rev-parse", "HEAD^{tree}"])
                     );
                 }
                 return;
@@ -787,11 +801,10 @@ mod tests {
                 for case in ["missing", "dirty", "non-git"] {
                     let into = home.path().join(case);
                     if case == "dirty" {
-                        git(
+                        homeboy_test_support::git::output(
                             home.path(),
                             &["clone", source.to_str().unwrap(), into.to_str().unwrap()],
-                        )
-                        .unwrap();
+                        );
                         std::fs::write(into.join("untracked"), "dirty").unwrap();
                     } else if case == "non-git" {
                         std::fs::create_dir(&into).unwrap();
@@ -805,15 +818,18 @@ mod tests {
                         assert_eq!(value["gated_sha"], sha);
                         assert_eq!(
                             value["publication_sha"],
-                            git(&into, &["rev-parse", "HEAD"]).unwrap()
+                            homeboy_test_support::git::output(&into, &["rev-parse", "HEAD"])
                         );
                         assert_eq!(
                             value["tree"],
-                            git(&source, &["rev-parse", "HEAD^{tree}"]).unwrap()
+                            homeboy_test_support::git::output(
+                                &source,
+                                &["rev-parse", "HEAD^{tree}"]
+                            )
                         );
                         assert_eq!(
                             value["tree"],
-                            git(&into, &["rev-parse", "HEAD^{tree}"]).unwrap()
+                            homeboy_test_support::git::output(&into, &["rev-parse", "HEAD^{tree}"])
                         );
                     } else {
                         let error = result.unwrap_err().to_string();
@@ -825,7 +841,7 @@ mod tests {
             // A stale worktree may still hold the Cook head branch (bundle case).
             let stale = home.path().join("stale-head");
             if bundle {
-                git(
+                homeboy_test_support::git::output(
                     &destination,
                     &[
                         "worktree",
@@ -834,8 +850,7 @@ mod tests {
                         "cook/head",
                         stale.to_str().unwrap(),
                     ],
-                )
-                .unwrap();
+                );
             }
             let (value, _) = run(CandidateCommand::Checkout {
                 cook_or_attempt: if bundle { run_id } else { "checkout-cook" }.into(),
@@ -843,28 +858,30 @@ mod tests {
             })
             .unwrap();
             assert_eq!(value["detached"], bundle);
-            let published_sha = git(&destination, &["rev-parse", "HEAD"]).unwrap();
+            let published_sha =
+                homeboy_test_support::git::output(&destination, &["rev-parse", "HEAD"]);
             assert_eq!(value["candidate_sha"], published_sha);
-            assert_eq!(git(&destination, &["show", "-s", "--format=%an <%ae>|%cn <%ce>|%s", "HEAD"]).unwrap(), "Operator <operator@example.test>|Operator <operator@example.test>|fix: publish useful candidates");
+            assert_eq!(homeboy_test_support::git::output(&destination, &["show", "-s", "--format=%an <%ae>|%cn <%ce>|%s", "HEAD"]), "Operator <operator@example.test>|Operator <operator@example.test>|fix: publish useful candidates");
             assert_eq!(
-                git(&destination, &["rev-parse", "HEAD^{tree}"]).unwrap(),
-                git(&source, &["rev-parse", "HEAD^{tree}"]).unwrap()
+                homeboy_test_support::git::output(&destination, &["rev-parse", "HEAD^{tree}"]),
+                homeboy_test_support::git::output(&source, &["rev-parse", "HEAD^{tree}"])
             );
             assert_eq!(
-                git(&destination, &["rev-parse", "HEAD^"]).unwrap(),
-                git(&source, &["rev-parse", "HEAD^"]).unwrap()
+                homeboy_test_support::git::output(&destination, &["rev-parse", "HEAD^"]),
+                homeboy_test_support::git::output(&source, &["rev-parse", "HEAD^"])
             );
             assert_eq!(
-                git(&destination, &["branch", "--show-current"]).unwrap(),
+                homeboy_test_support::git::output(&destination, &["branch", "--show-current"]),
                 if bundle { "" } else { "cook/head" }
             );
             assert_eq!(
                 std::fs::read_to_string(destination.join("file")).unwrap(),
                 "candidate"
             );
-            assert!(git(&destination, &["status", "--porcelain"])
-                .unwrap()
-                .is_empty());
+            assert!(
+                homeboy_test_support::git::output(&destination, &["status", "--porcelain"])
+                    .is_empty()
+            );
             std::fs::write(destination.join("untracked"), "dirty").unwrap();
             assert!(run(CandidateCommand::Checkout {
                 cook_or_attempt: run_id.into(),
@@ -874,7 +891,7 @@ mod tests {
             .to_string()
             .contains("uncommitted changes"));
             assert_eq!(
-                git(&destination, &["rev-parse", "HEAD"]).unwrap(),
+                homeboy_test_support::git::output(&destination, &["rev-parse", "HEAD"]),
                 published_sha
             );
         });

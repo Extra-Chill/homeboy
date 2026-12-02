@@ -21,7 +21,6 @@ use homeboy_core::finding::HomeboyFinding;
 use homeboy_core::validation_progress::{write_command_artifact, ValidationProgressRecorder};
 use homeboy_extension_contract::ExtensionCapability;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 struct LintRunEvidence {
     findings: Option<Vec<HomeboyFinding>>,
@@ -839,13 +838,21 @@ pub(super) fn process_changed_since_baseline(
         )
     })?;
     let checkout = checkout_root.path().join("base");
-    let add = Command::new("git")
-        .current_dir(&repo_root)
-        .args(["worktree", "add", "--detach", "--quiet"])
-        .arg(&checkout)
-        .arg(&base_ref)
-        .output()
-        .map_err(|error| homeboy_core::Error::git_command_failed(error.to_string()))?;
+    let add = crate::git::run_git_output(
+        &repo_root,
+        &["worktree", "add", "--detach", "--quiet"]
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .chain(
+                [&checkout]
+                    .into_iter()
+                    .map(std::ffi::OsString::from)
+                    .chain([&base_ref].into_iter().map(std::ffi::OsString::from)),
+            )
+            .collect::<Vec<_>>(),
+        "git",
+    )
+    .map_err(|error| homeboy_core::Error::git_command_failed(error.to_string()))?;
     if !add.status.success() {
         return Err(homeboy_core::Error::git_command_failed(format!(
             "git worktree add baseline {}: {}",
@@ -961,11 +968,15 @@ pub(super) fn process_changed_since_baseline(
         inherited.extend(result.findings.unwrap_or_default());
         Ok(Some(inherited))
     })();
-    let remove = Command::new("git")
-        .current_dir(&repo_root)
-        .args(["worktree", "remove", "--force"])
-        .arg(&checkout)
-        .output();
+    let remove = crate::git::run_git_output(
+        &repo_root,
+        &["worktree", "remove", "--force"]
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .chain([&checkout].into_iter().map(std::ffi::OsString::from))
+            .collect::<Vec<_>>(),
+        "git",
+    );
     if let Ok(remove) = remove {
         if !remove.status.success() {
             eprintln!(

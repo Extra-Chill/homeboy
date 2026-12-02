@@ -1665,10 +1665,8 @@ mod tests {
     }
 
     fn differential_git(path: &std::path::Path, args: &[&str]) -> String {
-        let output = std::process::Command::new("git")
-            .args(args)
-            .current_dir(path)
-            .output()
+        let output = homeboy_test_support::git::GitFixture::new(path.as_ref())
+            .try_execute(args)
             .unwrap_or_else(|err| panic!("git {:?} failed to start: {}", args, err));
         assert!(
             output.status.success(),

@@ -14,7 +14,6 @@ use homeboy_core::{Error, Result};
 
 use super::lab_workspaces::{ExtraLabWorkspace, LAB_EXTRA_WORKSPACES_JSON_ENV};
 use super::preflight_remote_argv_path_translation;
-use super::workspace::git_output;
 
 pub(super) fn provider_config_candidate_paths(value: &serde_json::Value) -> Vec<String> {
     let mut paths = Vec::new();
@@ -187,14 +186,22 @@ pub(super) fn is_node_cli_file(path: &Path) -> bool {
 
 pub(super) fn containing_checkout_or_parent(path: &Path) -> Result<PathBuf> {
     let dir = path.parent().unwrap_or(path);
-    if let Ok(root) = git_output(dir, &["rev-parse", "--show-toplevel"]) {
+    if let Ok(root) = homeboy_core::git::run_git_trimmed(
+        dir,
+        &["rev-parse", "--show-toplevel"],
+        "inspect workspace",
+    ) {
         return Ok(PathBuf::from(root));
     }
     canonical_existing_dir(&dir.display().to_string(), "provider_config")
 }
 
 fn containing_checkout_or_dir(path: &Path) -> Result<PathBuf> {
-    if let Ok(root) = git_output(path, &["rev-parse", "--show-toplevel"]) {
+    if let Ok(root) = homeboy_core::git::run_git_trimmed(
+        path,
+        &["rev-parse", "--show-toplevel"],
+        "inspect workspace",
+    ) {
         return Ok(PathBuf::from(root));
     }
     canonical_existing_dir(&path.display().to_string(), "provider_config")

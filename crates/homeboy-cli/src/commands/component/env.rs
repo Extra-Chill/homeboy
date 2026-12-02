@@ -235,10 +235,8 @@ mod tests {
     fn write_component(homeboy_json: &str) -> tempfile::TempDir {
         let temp = tempfile::tempdir().expect("tempdir");
         fs::write(temp.path().join("homeboy.json"), homeboy_json).expect("homeboy.json");
-        let git_init = std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(temp.path())
-            .output()
+        let git_init = homeboy_test_support::git::GitFixture::new(temp.path())
+            .try_execute(&["init", "-q"])
             .expect("git init");
         assert!(git_init.status.success());
         temp
@@ -258,10 +256,8 @@ mod tests {
         let subdir = repo.join("packages").join("plugin");
         fs::create_dir_all(&subdir).expect("subdir");
         fs::write(repo.join("homeboy.json"), r#"{"id":"portable-env"}"#).expect("homeboy.json");
-        let git_init = std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&repo)
-            .output()
+        let git_init = homeboy_test_support::git::GitFixture::new(&repo)
+            .try_execute(&["init", "-q"])
             .expect("git init");
         assert!(git_init.status.success());
 

@@ -8,7 +8,6 @@ use std::{
     io::Read,
     os::fd::{AsRawFd, FromRawFd},
     os::unix::{fs::OpenOptionsExt, process::CommandExt},
-    process::Command,
 };
 
 use homeboy_core::error::{Error, Result};
@@ -802,8 +801,11 @@ fn verify_controller_workspace(
         ));
     }
     let fd = directory.as_raw_fd();
-    let mut command = Command::new("git");
-    command.args(["status", "--porcelain=v1"]);
+    let mut command = homeboy_core::git::git_command(
+        std::path::Path::new("."),
+        &["status", "--porcelain=v1"],
+        &[],
+    );
     unsafe {
         command.pre_exec(move || {
             if libc::fchdir(fd) == 0 {
@@ -828,8 +830,8 @@ fn verify_controller_workspace(
         ));
     }
     let fd = directory.as_raw_fd();
-    let mut command = Command::new("git");
-    command.args(["rev-parse", "HEAD"]);
+    let mut command =
+        homeboy_core::git::git_command(std::path::Path::new("."), &["rev-parse", "HEAD"], &[]);
     unsafe {
         command.pre_exec(move || {
             if libc::fchdir(fd) == 0 {

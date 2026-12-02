@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::process::Command;
+
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -9,7 +9,7 @@ use homeboy_core::error::{Error, Result};
 
 use super::{
     workspace::{
-        canonical_workspace_path, effective_snapshot_excludes, git_output, local_snapshot_stats,
+        canonical_workspace_path, effective_snapshot_excludes, local_snapshot_stats,
         materialize_snapshot, materialize_snapshot_git, snapshot_identity, ByteFileCounts,
         DEFAULT_EXCLUDES,
     },
@@ -83,7 +83,12 @@ pub(crate) fn materialize_git_dependency(
 
     let remote_url = match options.remote_url {
         Some(remote_url) if !remote_url.trim().is_empty() => remote_url,
-        _ => git_output(&local_path, &["config", "--get", "remote.origin.url"]).unwrap_or_default(),
+        _ => homeboy_core::git::run_git_trimmed(
+            &local_path,
+            &["config", "--get", "remote.origin.url"],
+            "inspect workspace",
+        )
+        .unwrap_or_default(),
     };
     crate::source_materialization::validate_sanitized_git_remote(&remote_url)?;
     let freshness = ensure_git_dependency_fresh(
@@ -244,8 +249,12 @@ fn ensure_git_dependency_fresh(
         });
     }
 
-    let before = git_output(local_path, &["rev-parse", "HEAD"])?;
-    let branch = git_output(local_path, &["rev-parse", "--abbrev-ref", "HEAD"]).ok();
+    let before = homeboy_core::git::run_git_trimmed(
+        local_path,
+        &["rev-parse", "HEAD"],
+        "inspect workspace",
+    )?;
+    let branch = homeboy_core::git::current_branch(local_path);
     if branch.as_deref() == Some("HEAD") && pinned_ref.is_none() {
         let freshness = DependencyFreshness::at_head(
             DependencyUpdateStatus::DetachedUnpinned,
@@ -270,9 +279,10 @@ fn ensure_git_dependency_fresh(
         });
     }
 
-    let upstream = match git_output(
+    let upstream = match homeboy_core::git::run_git_trimmed(
         local_path,
         &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+        "inspect workspace",
     ) {
         Ok(value) if !value.trim().is_empty() => value,
         _ => {
@@ -306,8 +316,14 @@ fn ensure_git_dependency_fresh(
         Instant::now() + Duration::from_secs(30),
     )
     .err();
-    let upstream_head = git_output(local_path, &["rev-parse", "@{u}"]).ok();
-    let status = git_output(local_path, &["status", "--porcelain=v1"])?;
+    let upstream_head =
+        homeboy_core::git::run_git_trimmed(local_path, &["rev-parse", "@{u}"], "inspect workspace")
+            .ok();
+    let status = homeboy_core::git::run_git_trimmed(
+        local_path,
+        &["status", "--porcelain=v1"],
+        "inspect workspace",
+    )?;
     if !status.trim().is_empty() {
         // A dirty working tree (tracked changes and/or untracked files) is
         // refused by default so bench results are reproducible from clean git.
@@ -363,10 +379,16 @@ fn ensure_git_dependency_fresh(
     }
 
     if upstream_head.as_deref().is_some_and(|head| head != before) {
-        run_git(local_path, &["merge", "--ff-only", "@{u}"])?;
+        update_dependency_checkout(local_path, &["merge", "--ff-only", "@{u}"])?;
     }
-    let after = git_output(local_path, &["rev-parse", "HEAD"])?;
-    let upstream_head = git_output(local_path, &["rev-parse", "@{u}"]).ok();
+    let after = homeboy_core::git::run_git_trimmed(
+        local_path,
+        &["rev-parse", "HEAD"],
+        "inspect workspace",
+    )?;
+    let upstream_head =
+        homeboy_core::git::run_git_trimmed(local_path, &["rev-parse", "@{u}"], "inspect workspace")
+            .ok();
     let status = if upstream_head.as_deref().is_some_and(|head| head != after) {
         DependencyUpdateStatus::BehindAfterFetch
     } else if before == after {
@@ -458,11 +480,8 @@ fn terminal_dependency_error(
     )
 }
 
-fn run_git(local_path: &Path, args: &[&str]) -> Result<()> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(local_path)
-        .output()
+fn update_dependency_checkout(local_path: &Path, args: &[&str]) -> Result<()> {
+    let output = homeboy_core::git::run_git_output(local_path.as_ref(), args, "git")
         .map_err(|err| Error::internal_io(err.to_string(), Some("run git".to_string())))?;
     if output.status.success() {
         return Ok(());
@@ -487,8 +506,6 @@ fn run_git(local_path: &Path, args: &[&str]) -> Result<()> {
 mod tests {
     use std::fs;
     use std::path::Path;
-
-    use homeboy_core::test_support::GitFixture as GitRepository;
 
     use super::{
         ensure_git_dependency_fresh, materialize_git_dependency, DependencyUpdateStatus,
@@ -544,12 +561,14 @@ mod tests {
             // work tree with a resolvable HEAD, so trace preflight no longer
             // rejects it as `not-git`.
             assert_eq!(
-                git_output(remote, &["rev-parse", "--is-inside-work-tree"]),
+                homeboy_test_support::git::output(remote, &["rev-parse", "--is-inside-work-tree"]),
                 "true"
             );
-            assert!(!git_output(remote, &["rev-parse", "HEAD"]).is_empty());
+            assert!(!homeboy_test_support::git::output(remote, &["rev-parse", "HEAD"]).is_empty());
             // Working tree is a clean committed snapshot, not a dirty checkout.
-            assert!(git_output(remote, &["status", "--porcelain=v1"]).is_empty());
+            assert!(
+                homeboy_test_support::git::output(remote, &["status", "--porcelain=v1"]).is_empty()
+            );
         });
     }
 
@@ -560,7 +579,7 @@ mod tests {
         fixture.push();
 
         let checkout = fixture.clone_checkout();
-        let before = git_output(checkout.path(), &["rev-parse", "HEAD"]);
+        let before = homeboy_test_support::git::output(checkout.path(), &["rev-parse", "HEAD"]);
         fixture.commit_file("next.txt", "next");
         fixture.push();
         let expected = fixture.head();
@@ -573,7 +592,7 @@ mod tests {
         assert_eq!(freshness.after_sha.as_deref(), Some(expected.as_str()));
         assert_eq!(freshness.upstream_sha.as_deref(), Some(expected.as_str()));
         assert_eq!(
-            git_output(checkout.path(), &["rev-parse", "HEAD"]),
+            homeboy_test_support::git::output(checkout.path(), &["rev-parse", "HEAD"]),
             expected
         );
     }
@@ -585,7 +604,7 @@ mod tests {
         fixture.push();
 
         let checkout = fixture.clone_checkout();
-        let before = git_output(checkout.path(), &["rev-parse", "HEAD"]);
+        let before = homeboy_test_support::git::output(checkout.path(), &["rev-parse", "HEAD"]);
         fs::write(checkout.path().join("dirty.txt"), "dirty").expect("write dirty file");
         fixture.commit_file("next.txt", "next");
         fixture.push();
@@ -594,7 +613,10 @@ mod tests {
             ensure_git_dependency_fresh(checkout.path(), None, false).expect_err("dirty fails");
 
         assert!(err.message.contains("dirty_not_updated"));
-        assert_eq!(git_output(checkout.path(), &["rev-parse", "HEAD"]), before);
+        assert_eq!(
+            homeboy_test_support::git::output(checkout.path(), &["rev-parse", "HEAD"]),
+            before
+        );
     }
 
     #[test]
@@ -604,8 +626,8 @@ mod tests {
         fixture.push();
 
         let checkout = fixture.clone_checkout();
-        let head = git_output(checkout.path(), &["rev-parse", "HEAD"]);
-        run_git(checkout.path(), &["checkout", "--detach", &head]);
+        let head = homeboy_test_support::git::output(checkout.path(), &["rev-parse", "HEAD"]);
+        homeboy_test_support::git::run(checkout.path(), &["checkout", "--detach", &head]);
 
         let err =
             ensure_git_dependency_fresh(checkout.path(), None, false).expect_err("detached fails");
@@ -621,7 +643,10 @@ mod tests {
         assert!(hints.contains("git -C"));
         assert!(hints.contains("switch <branch>"));
         assert!(hints.contains("--path <component-path>"));
-        assert_eq!(git_output(checkout.path(), &["rev-parse", "HEAD"]), head);
+        assert_eq!(
+            homeboy_test_support::git::output(checkout.path(), &["rev-parse", "HEAD"]),
+            head
+        );
 
         let freshness =
             ensure_git_dependency_fresh(checkout.path(), Some(&head), false).expect("pinned");
@@ -634,15 +659,15 @@ mod tests {
     #[test]
     fn dependency_without_upstream_fails_before_snapshotting() {
         let repo = tempfile::tempdir().expect("repo");
-        run_git(repo.path(), &["init", "-b", "main"]);
-        run_git(
+        homeboy_test_support::git::run(repo.path(), &["init", "-b", "main"]);
+        homeboy_test_support::git::run(
             repo.path(),
             &["config", "user.email", "homeboy@example.test"],
         );
-        run_git(repo.path(), &["config", "user.name", "Homeboy Test"]);
+        homeboy_test_support::git::run(repo.path(), &["config", "user.name", "Homeboy Test"]);
         fs::write(repo.path().join("initial.txt"), "initial").expect("write file");
-        run_git(repo.path(), &["add", "initial.txt"]);
-        run_git(repo.path(), &["commit", "-m", "initial"]);
+        homeboy_test_support::git::run(repo.path(), &["add", "initial.txt"]);
+        homeboy_test_support::git::run(repo.path(), &["commit", "-m", "initial"]);
 
         let err =
             ensure_git_dependency_fresh(repo.path(), None, false).expect_err("no upstream fails");
@@ -657,9 +682,9 @@ mod tests {
         fixture.push();
 
         let checkout = fixture.clone_checkout();
-        let before = git_output(checkout.path(), &["rev-parse", "HEAD"]);
+        let before = homeboy_test_support::git::output(checkout.path(), &["rev-parse", "HEAD"]);
         let missing_remote = checkout.path().join("missing-remote.git");
-        run_git(
+        homeboy_test_support::git::run(
             checkout.path(),
             &[
                 "remote",
@@ -679,7 +704,10 @@ mod tests {
         assert_eq!(freshness.before_sha.as_deref(), Some(before.as_str()));
         assert_eq!(freshness.after_sha.as_deref(), Some(before.as_str()));
         assert_eq!(freshness.upstream_sha.as_deref(), Some(before.as_str()));
-        assert_eq!(git_output(checkout.path(), &["rev-parse", "HEAD"]), before);
+        assert_eq!(
+            homeboy_test_support::git::output(checkout.path(), &["rev-parse", "HEAD"]),
+            before
+        );
     }
 
     #[test]
@@ -691,11 +719,11 @@ mod tests {
         fixture.push();
 
         let checkout = fixture.clone_checkout();
-        let upstream = git_output(checkout.path(), &["rev-parse", "@{u}"]);
-        run_git(checkout.path(), &["reset", "--hard", "HEAD~1"]);
-        let before = git_output(checkout.path(), &["rev-parse", "HEAD"]);
+        let upstream = homeboy_test_support::git::output(checkout.path(), &["rev-parse", "@{u}"]);
+        homeboy_test_support::git::run(checkout.path(), &["reset", "--hard", "HEAD~1"]);
+        let before = homeboy_test_support::git::output(checkout.path(), &["rev-parse", "HEAD"]);
         let missing_remote = checkout.path().join("missing-remote.git");
-        run_git(
+        homeboy_test_support::git::run(
             checkout.path(),
             &[
                 "remote",
@@ -710,7 +738,10 @@ mod tests {
 
         assert_ne!(before, upstream);
         assert!(err.message.contains("fetch_failed_cached"));
-        assert_eq!(git_output(checkout.path(), &["rev-parse", "HEAD"]), before);
+        assert_eq!(
+            homeboy_test_support::git::output(checkout.path(), &["rev-parse", "HEAD"]),
+            before
+        );
     }
 
     struct GitDependencyFixture {
@@ -721,16 +752,16 @@ mod tests {
     impl GitDependencyFixture {
         fn new() -> Self {
             let remote = tempfile::tempdir().expect("remote");
-            run_git(remote.path(), &["init", "--bare"]);
+            homeboy_test_support::git::run(remote.path(), &["init", "--bare"]);
 
             let work = tempfile::tempdir().expect("work");
-            run_git(work.path(), &["init"]);
-            run_git(
+            homeboy_test_support::git::run(work.path(), &["init"]);
+            homeboy_test_support::git::run(
                 work.path(),
                 &["config", "user.email", "homeboy@example.test"],
             );
-            run_git(work.path(), &["config", "user.name", "Homeboy Test"]);
-            run_git(
+            homeboy_test_support::git::run(work.path(), &["config", "user.name", "Homeboy Test"]);
+            homeboy_test_support::git::run(
                 work.path(),
                 &[
                     "remote",
@@ -745,21 +776,24 @@ mod tests {
 
         fn commit_file(&self, name: &str, contents: &str) {
             fs::write(self.work.path().join(name), contents).expect("write file");
-            run_git(self.work.path(), &["add", name]);
-            run_git(self.work.path(), &["commit", "-m", name]);
+            homeboy_test_support::git::run(self.work.path(), &["add", name]);
+            homeboy_test_support::git::run(self.work.path(), &["commit", "-m", name]);
         }
 
         fn push(&self) {
-            run_git(self.work.path(), &["push", "-u", "origin", "HEAD:main"]);
+            homeboy_test_support::git::run(
+                self.work.path(),
+                &["push", "-u", "origin", "HEAD:main"],
+            );
         }
 
         fn head(&self) -> String {
-            git_output(self.work.path(), &["rev-parse", "HEAD"])
+            homeboy_test_support::git::output(self.work.path(), &["rev-parse", "HEAD"])
         }
 
         fn clone_checkout(&self) -> tempfile::TempDir {
             let checkout = tempfile::tempdir().expect("checkout");
-            run_git(
+            homeboy_test_support::git::run(
                 Path::new("/"),
                 &[
                     "clone",
@@ -767,21 +801,8 @@ mod tests {
                     checkout.path().to_str().expect("checkout path"),
                 ],
             );
-            run_git(checkout.path(), &["checkout", "main"]);
+            homeboy_test_support::git::run(checkout.path(), &["checkout", "main"]);
             checkout
         }
-    }
-
-    use homeboy_test_support::git::run as run_git;
-
-    fn git_output(path: &Path, args: &[&str]) -> String {
-        let output = GitRepository::new(path).execute(args);
-        assert!(
-            output.status.success(),
-            "git {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
 }

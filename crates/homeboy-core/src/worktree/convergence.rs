@@ -27,8 +27,11 @@ pub fn pr_history(path: &Path, branch: &str, repository: Option<&str>) -> Result
             return Ok(PrHistory::None);
         }
     }
-    let mut command = std::process::Command::new("gh");
-    command.args([
+    let client = match repository {
+        Some(repo) => git::GhClient::from_repo_arg(repo)?,
+        None => git::GhClient::for_checkout(path),
+    };
+    let mut args = vec![
         "pr",
         "list",
         "--state",
@@ -37,13 +40,12 @@ pub fn pr_history(path: &Path, branch: &str, repository: Option<&str>) -> Result
         branch,
         "--json",
         "state,url",
-    ]);
+    ];
     if let Some(repository) = repository {
-        command.args(["--repo", repository]);
+        args.extend(["--repo", repository]);
     }
-    let output = command
-        .current_dir(path)
-        .output()
+    let output = client
+        .output_in(&args, Some(path))
         .map_err(|error| infrastructure(error.to_string()))?;
     if !output.status.success() {
         return Err(infrastructure(
@@ -96,12 +98,24 @@ pub fn branch_generations(path: &Path, base: &str) -> Result<BranchGenerations> 
         .filter(|repo| repo.host == "github.com")
         .map(|repo| format!("{}/{}", repo.owner, repo.repo));
     if let Some(repository) = &github_repository {
-        let output = std::process::Command::new("gh")
-            .args(["pr", "list", "--state", "all", "--limit", "1000"])
-            .args(["--repo", repository])
-            .args(["--search", &format!("head:{base}"), "--json", "headRefName"])
-            .current_dir(path)
-            .output()
+        let output = git::GhClient::for_host("github.com")
+            .output_in(
+                &[
+                    "pr",
+                    "list",
+                    "--state",
+                    "all",
+                    "--limit",
+                    "1000",
+                    "--repo",
+                    repository,
+                    "--search",
+                    &format!("head:{base}"),
+                    "--json",
+                    "headRefName",
+                ],
+                Some(path),
+            )
             .map_err(|error| infrastructure(error.to_string()))?;
         if !output.status.success() {
             return Err(infrastructure(

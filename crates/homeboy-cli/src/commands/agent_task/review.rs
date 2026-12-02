@@ -649,11 +649,11 @@ fn execute_manual_verification(
             None,
         ));
     }
-    let status = Command::new("git")
-        .args(["status", "--porcelain", "--untracked-files=all"])
-        .current_dir(path)
-        .output()
-        .map_err(|error| homeboy::core::Error::git_command_failed(error.to_string()))?;
+    let status = homeboy_core::git::run_git_output(
+        path.as_ref(),
+        &["status", "--porcelain", "--untracked-files=all"],
+        "git",
+    )?;
     if !status.status.success() {
         return Err(homeboy::core::Error::git_command_failed(
             String::from_utf8_lossy(&status.stderr).trim().to_string(),
@@ -667,21 +667,25 @@ fn execute_manual_verification(
             None,
         ));
     }
-    let candidate_sha = git_output(path, &["rev-parse", "HEAD"])?;
+    let candidate_sha = homeboy_core::git::run_git_trimmed(
+        std::path::Path::new(path),
+        &["rev-parse", "HEAD"],
+        "inspect review checkout",
+    )?;
     let checkout = tempfile::tempdir()
         .map_err(|error| homeboy::core::Error::internal_io(error.to_string(), None))?;
     let checkout_path = checkout.path().to_string_lossy().to_string();
-    let add = Command::new("git")
-        .args([
+    let add = homeboy_core::git::run_git_output(
+        path.as_ref(),
+        &[
             "worktree",
             "add",
             "--detach",
             &checkout_path,
             &candidate_sha,
-        ])
-        .current_dir(path)
-        .output()
-        .map_err(|error| homeboy::core::Error::git_command_failed(error.to_string()))?;
+        ],
+        "git",
+    )?;
     if !add.status.success() {
         return Err(homeboy::core::Error::git_command_failed(
             String::from_utf8_lossy(&add.stderr).trim().to_string(),
@@ -741,11 +745,11 @@ fn execute_manual_verification(
         }
         Ok::<_, homeboy::core::Error>((setup, evidence))
     })();
-    let remove = Command::new("git")
-        .args(["worktree", "remove", "--force", &checkout_path])
-        .current_dir(path)
-        .output()
-        .map_err(|error| homeboy::core::Error::git_command_failed(error.to_string()))?;
+    let remove = homeboy_core::git::run_git_output(
+        path.as_ref(),
+        &["worktree", "remove", "--force", &checkout_path],
+        "git",
+    )?;
     if !remove.status.success() {
         return Err(homeboy::core::Error::git_command_failed(
             String::from_utf8_lossy(&remove.stderr).trim().to_string(),
@@ -776,7 +780,11 @@ fn execute_manual_verification(
             .iter()
             .map(|command| command.trim().to_string())
             .collect(),
-        candidate_tree: git_output(path, &["rev-parse", &format!("{candidate_sha}^{{tree}}")])?,
+        candidate_tree: homeboy_core::git::run_git_trimmed(
+            std::path::Path::new(path),
+            &["rev-parse", &format!("{candidate_sha}^{{tree}}")],
+            "inspect review checkout",
+        )?,
         dependency_hydration: setup,
     })
 }
@@ -792,31 +800,17 @@ fn bounded_manual_gate_output(bytes: &[u8]) -> String {
 }
 
 fn manual_checkout_has_tracked_changes(path: &str) -> homeboy::core::Result<bool> {
-    let output = Command::new("git")
-        .args(["status", "--porcelain", "--untracked-files=no"])
-        .current_dir(path)
-        .output()
-        .map_err(|error| homeboy::core::Error::git_command_failed(error.to_string()))?;
+    let output = homeboy_core::git::run_git_output(
+        path.as_ref(),
+        &["status", "--porcelain", "--untracked-files=no"],
+        "git",
+    )?;
     if !output.status.success() {
         return Err(homeboy::core::Error::git_command_failed(
             String::from_utf8_lossy(&output.stderr).trim().to_string(),
         ));
     }
     Ok(!output.stdout.is_empty())
-}
-
-fn git_output(path: &str, args: &[&str]) -> homeboy::core::Result<String> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(path)
-        .output()
-        .map_err(|error| homeboy::core::Error::git_command_failed(error.to_string()))?;
-    if !output.status.success() {
-        return Err(homeboy::core::Error::git_command_failed(
-            String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 fn validate_finalization_base(
@@ -871,19 +865,19 @@ fn git_ref_exists(path: Option<&str>, reference: &str) -> bool {
     let Some(path) = path else {
         return false;
     };
-    Command::new("git")
-        .args([
+    homeboy_core::git::run_git_output(
+        path.as_ref(),
+        &[
             "rev-parse",
             "--verify",
             "--quiet",
             "--end-of-options",
             reference,
-        ])
-        .current_dir(path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+        ],
+        "git",
+    )
+    .map(|output| output.status)
+    .is_ok_and(|status| status.success())
 }
 
 fn is_branch_name(value: &str) -> bool {
@@ -2281,7 +2275,6 @@ mod tests {
     use crate::commands::agent_task_summary::{render_agent_task_summary, AgentTaskSummaryKind};
     use clap::Parser;
     use homeboy::agents::agent_task_lifecycle;
-    use std::process::Command;
 
     #[test]
     fn manual_preflight_progress_identifies_executing_gates_and_replay_commands() {
@@ -2987,7 +2980,7 @@ mod tests {
                 ],
             );
             run_git(&checkout, &["push", "-u", "origin", "main"]);
-            let base_sha = git_output(&checkout, &["rev-parse", "HEAD"]);
+            let base_sha = homeboy_test_support::git::output(&checkout, &["rev-parse", "HEAD"]);
             run_git(&checkout, &["checkout", "-b", "feature"]);
             std::fs::write(checkout.join("feature.txt"), "feature\n").expect("write feature");
             run_git(
@@ -3389,19 +3382,6 @@ esac
     }
 
     use homeboy_test_support::git::run as run_git;
-
-    fn git_output(path: &std::path::Path, args: &[&str]) -> String {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(path)
-            .output()
-            .expect("run git");
-        assert!(output.status.success(), "git {args:?} failed");
-        String::from_utf8(output.stdout)
-            .expect("Git output is UTF-8")
-            .trim()
-            .to_string()
-    }
 
     #[test]
     fn finalization_base_validation_rejects_immutable_and_revision_bases() {

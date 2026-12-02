@@ -1409,14 +1409,7 @@ pub(crate) fn expand_path(path: &str) -> PathBuf {
 }
 
 pub(crate) fn git_revision(path: &Path) -> Option<String> {
-    let output = Command::new("git")
-        .args(["-C", &path.display().to_string(), "rev-parse", "HEAD"])
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+    homeboy_core::git::head_sha(path)
 }
 
 fn sanitize_ref(value: &str) -> String {

@@ -6,7 +6,6 @@
 //! what was merged (#17346).
 
 use std::path::Path;
-use std::process::Command;
 
 use crate::error::{Error, Result};
 
@@ -15,7 +14,11 @@ use crate::error::{Error, Result};
 /// newest of each line of history, in first-seen order.
 pub fn merged_parents(repo: &Path, base: &str, head: &str) -> Result<Vec<String>> {
     let range = format!("{base}..{head}");
-    let merges = git(repo, &["rev-list", "--merges", "--parents", &range])?;
+    let merges = crate::git::run_git_trimmed(
+        repo,
+        &["rev-list", "--merges", "--parents", &range],
+        "inspect pending merge",
+    )?;
     let mut merged: Vec<String> = Vec::new();
     for parent in merges
         .lines()
@@ -50,9 +53,10 @@ pub fn record_pending_merge(repo: &Path, parents: &[String]) -> Result<()> {
         ("MERGE_HEAD", format!("{}\n", parents.join("\n"))),
         ("MERGE_MODE", "no-ff".to_string()),
     ] {
-        let path = git(
+        let path = crate::git::run_git_trimmed(
             repo,
             &["rev-parse", "--path-format=absolute", "--git-path", name],
+            "inspect pending merge",
         )?;
         let path = Path::new(&path);
         let result = if parents.is_empty() {
@@ -77,7 +81,7 @@ pub fn record_pending_merge(repo: &Path, parents: &[String]) -> Result<()> {
 /// The parents of the checkout's pending merge, as [`record_pending_merge`]
 /// (or `git merge`) left them in `MERGE_HEAD`; empty when none is pending.
 pub fn pending_merge(repo: &Path) -> Result<Vec<String>> {
-    let path = git(
+    let path = crate::git::run_git_trimmed(
         repo,
         &[
             "rev-parse",
@@ -85,6 +89,7 @@ pub fn pending_merge(repo: &Path) -> Result<Vec<String>> {
             "--git-path",
             "MERGE_HEAD",
         ],
+        "inspect pending merge",
     )?;
     match std::fs::read_to_string(&path) {
         Ok(contents) => Ok(contents.split_whitespace().map(str::to_string).collect()),
@@ -97,11 +102,11 @@ pub fn pending_merge(repo: &Path) -> Result<Vec<String>> {
 }
 
 fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
-    let output = Command::new("git")
-        .args(["merge-base", "--is-ancestor", ancestor, descendant])
-        .current_dir(repo)
-        .output()
-        .map_err(|error| Error::git_command_failed(error.to_string()))?;
+    let output = crate::git::run_git_output(
+        repo.as_ref(),
+        &["merge-base", "--is-ancestor", ancestor, descendant],
+        "git",
+    )?;
     match output.status.code() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
@@ -112,28 +117,12 @@ fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
     }
 }
 
-fn git(repo: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(repo)
-        .output()
-        .map_err(|error| Error::git_command_failed(error.to_string()))?;
-    if !output.status.success() {
-        return Err(Error::git_command_failed(format!(
-            "git {}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn run(repo: &Path, args: &[&str]) -> String {
-        git(repo, args).unwrap()
+        homeboy_test_support::git::output(repo, args)
     }
 
     /// A branch that merged trunk, then merged a newer trunk, carries only
@@ -174,7 +163,9 @@ mod tests {
         assert_eq!(run(repo, &["rev-parse", "MERGE_HEAD"]), trunk2);
         // Committing there keeps both parents even where Git could fast-forward.
         record_pending_merge(repo, &[]).unwrap();
-        assert!(git(repo, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_err());
+        assert!(homeboy_test_support::git::GitFixture::new(repo)
+            .optional_output(&["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+            .is_none());
         run(repo, &["reset", "-q", "--soft", &base]);
         record_pending_merge(repo, &[trunk2.clone()]).unwrap();
         run(repo, &["commit", "-qm", "staged merge"]);

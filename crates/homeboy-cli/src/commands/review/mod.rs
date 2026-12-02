@@ -1767,11 +1767,8 @@ fn version_mutation_at(
 
 fn git_file_at(source_path: &str, revision: &str, file: &str) -> Option<String> {
     let spec = format!("{revision}:{file}");
-    let output = std::process::Command::new("git")
-        .args(["show", &spec])
-        .current_dir(source_path)
-        .output()
-        .ok()?;
+    let output =
+        homeboy_core::git::run_git_output(source_path.as_ref(), &["show", &spec], "git").ok()?;
     output
         .status
         .success()
@@ -2064,10 +2061,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let git = |args: &[&str]| {
-            let output = std::process::Command::new("git")
-                .args(args)
-                .current_dir(root)
-                .output()
+            let output = homeboy_test_support::git::GitFixture::new(root.as_ref())
+                .try_execute(&args)
                 .unwrap();
             assert!(output.status.success(), "{output:?}");
         };
@@ -2078,10 +2073,8 @@ mod tests {
         git(&["add", "."]);
         git(&["commit", "-m", "base"]);
         let base = String::from_utf8(
-            std::process::Command::new("git")
-                .args(["rev-parse", "HEAD"])
-                .current_dir(root)
-                .output()
+            homeboy_test_support::git::GitFixture::new(root.as_ref())
+                .try_execute(&["rev-parse", "HEAD"])
                 .unwrap()
                 .stdout,
         )
@@ -2095,10 +2088,8 @@ mod tests {
             git(&["add", "."]);
             git(&["commit", "-m", prefix]);
             String::from_utf8(
-                std::process::Command::new("git")
-                    .args(["rev-parse", "HEAD"])
-                    .current_dir(root)
-                    .output()
+                homeboy_test_support::git::GitFixture::new(root.as_ref())
+                    .try_execute(&["rev-parse", "HEAD"])
                     .unwrap()
                     .stdout,
             )
@@ -2744,10 +2735,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let git = |args: &[&str]| {
-            let output = std::process::Command::new("git")
-                .args(args)
-                .current_dir(root)
-                .output()
+            let output = homeboy_test_support::git::GitFixture::new(root.as_ref())
+                .try_execute(&args)
                 .unwrap();
             assert!(output.status.success(), "{output:?}");
         };
@@ -2802,10 +2791,8 @@ mod tests {
         component.release.manual_version_targets.clear();
         // Compare the lockfile-only candidate with the original fixture, not the
         // version-bumped commit (which would also report a manifest rollback).
-        let baseline = std::process::Command::new("git")
-            .args(["rev-parse", "HEAD~1"])
-            .current_dir(root)
-            .output()
+        let baseline = homeboy_test_support::git::GitFixture::new(root.as_ref())
+            .try_execute(&["rev-parse", "HEAD~1"])
             .unwrap();
         assert!(baseline.status.success());
         args.changed.lab.since.changed_since = Some(
@@ -2851,20 +2838,16 @@ mod tests {
                 vec!["config", "user.email", "test@example.com"],
                 vec!["config", "user.name", "Test"],
             ] {
-                assert!(std::process::Command::new("git")
-                    .args(args)
-                    .current_dir(root)
-                    .output()
+                assert!(homeboy_test_support::git::GitFixture::new(root.as_ref())
+                    .try_execute(&args)
                     .unwrap()
                     .status
                     .success());
             }
             std::fs::write(root.join(file), before).unwrap();
             for args in [vec!["add", "."], vec!["commit", "-m", "fixture"]] {
-                assert!(std::process::Command::new("git")
-                    .args(args)
-                    .current_dir(root)
-                    .output()
+                assert!(homeboy_test_support::git::GitFixture::new(root.as_ref())
+                    .try_execute(&args)
                     .unwrap()
                     .status
                     .success());

@@ -49,7 +49,12 @@ pub(super) fn lab_workspace_sync_mode_with_source_policy(
 ) -> Result<RunnerWorkspaceSyncMode> {
     let requested = requested_lab_workspace_sync_mode(policy, args);
     if requested == RunnerWorkspaceSyncMode::Snapshot
-        && super::super::workspace::git_output(source_path, &["rev-parse", "HEAD"]).is_ok()
+        && homeboy_core::git::run_git_trimmed(
+            source_path,
+            &["rev-parse", "HEAD"],
+            "inspect workspace",
+        )
+        .is_ok()
     {
         return Ok(RunnerWorkspaceSyncMode::SnapshotGit);
     }
@@ -83,17 +88,22 @@ pub(super) fn lab_workspace_sync_mode_with_source_policy(
 /// - a work tree without `remote.origin.url`: actionable caller input with a
 ///   fix hint.
 fn source_checkout_remote_origin_url(source_path: &Path) -> Result<String> {
-    if let Ok(remote_url) =
-        super::super::workspace::git_output(source_path, &["config", "--get", "remote.origin.url"])
-    {
+    if let Ok(remote_url) = homeboy_core::git::run_git_trimmed(
+        source_path,
+        &["config", "--get", "remote.origin.url"],
+        "inspect workspace",
+    ) {
         return Ok(remote_url);
     }
 
     let path = source_path.display().to_string();
-    let inside_work_tree =
-        super::super::workspace::git_output(source_path, &["rev-parse", "--is-inside-work-tree"])
-            .map(|value| value == "true")
-            .unwrap_or(false);
+    let inside_work_tree = homeboy_core::git::run_git_trimmed(
+        source_path,
+        &["rev-parse", "--is-inside-work-tree"],
+        "inspect workspace",
+    )
+    .map(|value| value == "true")
+    .unwrap_or(false);
     if !inside_work_tree {
         // `internal_io` classifies as controller infrastructure (a staging
         // failure), not caller input. Build it directly so the message itself
@@ -148,10 +158,13 @@ pub(super) fn preflight_patch_provider_git_checkout(source_path: &Path) -> Resul
         )
     };
 
-    let inside_work_tree =
-        super::super::workspace::git_output(source_path, &["rev-parse", "--is-inside-work-tree"])
-            .map(|value| value == "true")
-            .unwrap_or(false);
+    let inside_work_tree = homeboy_core::git::run_git_trimmed(
+        source_path,
+        &["rev-parse", "--is-inside-work-tree"],
+        "inspect workspace",
+    )
+    .map(|value| value == "true")
+    .unwrap_or(false);
     if !inside_work_tree {
         return Err(unsupported(
             "Lab offload for patch-producing agent-task providers requires --cwd to be a git checkout so generated files can be returned as a patch artifact",
@@ -163,9 +176,12 @@ pub(super) fn preflight_patch_provider_git_checkout(source_path: &Path) -> Resul
         ));
     }
 
-    let remote_url =
-        super::super::workspace::git_output(source_path, &["config", "--get", "remote.origin.url"])
-            .unwrap_or_default();
+    let remote_url = homeboy_core::git::run_git_trimmed(
+        source_path,
+        &["config", "--get", "remote.origin.url"],
+        "inspect workspace",
+    )
+    .unwrap_or_default();
     if remote_url.trim().is_empty() {
         return Err(unsupported(
             "Lab offload for patch-producing agent-task providers requires --cwd to have remote.origin.url so the runner can materialize a real git checkout",
@@ -176,8 +192,12 @@ pub(super) fn preflight_patch_provider_git_checkout(source_path: &Path) -> Resul
         ));
     }
 
-    let status = super::super::workspace::git_output(source_path, &["status", "--porcelain=v1"])
-        .unwrap_or_default();
+    let status = homeboy_core::git::run_git_trimmed(
+        source_path,
+        &["status", "--porcelain=v1"],
+        "inspect workspace",
+    )
+    .unwrap_or_default();
     if !status.trim().is_empty() {
         return Err(unsupported(
             "Lab offload for patch-producing agent-task providers requires --cwd to be a clean git checkout before runner-side patch capture",

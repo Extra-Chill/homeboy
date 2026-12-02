@@ -12,7 +12,6 @@ use super::super::{
     sync_lab_workspace_roots_controlled, workspace_mapping_entries_for_git_dependency,
     workspace_mapping_entry, workspace_ref_extra_workspaces, LAB_EXTRA_WORKSPACES_JSON_ENV,
 };
-use crate::workspace::git_output;
 use crate::{
     sync_workspace, ByteFileCounts, RunnerGitDependencyMaterializationOutput,
     RunnerWorkspaceSyncMode, RunnerWorkspaceSyncOptions,
@@ -481,11 +480,10 @@ fn agent_task_plan_config_linked_worktree_remains_git_backed_for_provider_start(
         assert_eq!(workspace_mapping.len(), 2);
         for entry in &workspace_mapping {
             assert_eq!(
-                git_output(
+                homeboy_test_support::git::output(
                     Path::new(entry.remote_path()),
                     &["rev-parse", "--is-inside-work-tree"]
-                )
-                .expect("materialized Git worktree"),
+                ),
                 "true",
                 "planned source path with role {} lost its Git representation",
                 entry.role()
@@ -560,9 +558,7 @@ fn agent_task_plan_stages_declared_inputs_without_historical_checkout_paths() {
     assert_eq!(extras[0].path, provider.canonicalize().unwrap());
     assert_eq!(extras[0].role, "agent_task_plan_config");
     assert!(!selected.join("unrelated").exists());
-    assert!(git_output(&selected, &["status", "--porcelain"])
-        .unwrap()
-        .is_empty());
+    assert!(homeboy_test_support::git::output(&selected, &["status", "--porcelain"]).is_empty());
 }
 
 #[test]

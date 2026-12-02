@@ -1,7 +1,7 @@
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use homeboy_engine_primitives::content_hash;
 use serde::{Deserialize, Serialize};
@@ -78,7 +78,7 @@ pub fn preserve_worktree_patch(
     }
     fs::create_dir_all(&operation_dir).map_err(io("create patch preservation directory"))?;
 
-    let staged = git_output(
+    let staged = super::run_git_bytes_with_env(
         worktree,
         &[
             "diff",
@@ -88,11 +88,13 @@ pub fn preserve_worktree_patch(
             "--no-ext-diff",
         ],
         "capture staged patch",
+        &[],
     )?;
-    let unstaged = git_output(
+    let unstaged = super::run_git_bytes_with_env(
         worktree,
         &["diff", "--binary", "--full-index", "--no-ext-diff"],
         "capture unstaged patch",
+        &[],
     )?;
     let untracked_paths = untracked_paths(worktree)?;
     let untracked = untracked_patch(worktree, &untracked_paths)?;
@@ -101,7 +103,11 @@ pub fn preserve_worktree_patch(
         schema: EVIDENCE_SCHEMA.to_string(),
         operation_id: operation_id.to_string(),
         worktree_git_dir: git_dir.display().to_string(),
-        captured_head: git_text(worktree, &["rev-parse", "HEAD"], "resolve patch base")?,
+        captured_head: crate::git::run_git_trimmed(
+            worktree,
+            &["rev-parse", "HEAD"],
+            "resolve patch base",
+        )?,
         state: PatchPreservationState::Captured,
         staged_patch: write_patch(&operation_dir, "staged.patch", &staged)?,
         unstaged_patch: write_patch(&operation_dir, "unstaged.patch", &unstaged)?,
@@ -201,7 +207,7 @@ fn validate_operation_id(operation_id: &str) -> Result<()> {
 // Capture, cleanup, and restore all use repository-relative paths, even when
 // the caller points at a directory inside the worktree.
 fn worktree_root(worktree: &Path) -> Result<PathBuf> {
-    git_text(
+    crate::git::run_git_trimmed(
         worktree,
         &["rev-parse", "--show-toplevel"],
         "resolve worktree root",
@@ -210,19 +216,22 @@ fn worktree_root(worktree: &Path) -> Result<PathBuf> {
 }
 
 fn worktree_git_dir(worktree: &Path) -> Result<PathBuf> {
-    let path = git_text(
+    let path = super::run_git(
         worktree,
         &["rev-parse", "--absolute-git-dir"],
         "resolve worktree Git directory",
-    )?;
+    )?
+    .trim()
+    .to_owned();
     fs::canonicalize(&path).map_err(io("canonicalize worktree Git directory"))
 }
 
 fn untracked_paths(worktree: &Path) -> Result<Vec<String>> {
-    let bytes = git_output(
+    let bytes = super::run_git_bytes_with_env(
         worktree,
         &["ls-files", "--others", "--exclude-standard", "-z"],
         "enumerate untracked paths",
+        &[],
     )?;
     bytes
         .split(|byte| *byte == 0)
@@ -245,8 +254,9 @@ fn untracked_paths(worktree: &Path) -> Result<Vec<String>> {
 fn untracked_patch(worktree: &Path, paths: &[String]) -> Result<Vec<u8>> {
     let mut patch = Vec::new();
     for path in paths {
-        let output = Command::new("git")
-            .args([
+        let output = crate::git::run_git_output(
+            worktree.as_ref(),
+            &[
                 "diff",
                 "--no-index",
                 "--binary",
@@ -255,10 +265,9 @@ fn untracked_patch(worktree: &Path, paths: &[String]) -> Result<Vec<u8>> {
                 "--",
                 "/dev/null",
                 path,
-            ])
-            .current_dir(worktree)
-            .output()
-            .map_err(|error| Error::git_command_failed(error.to_string()))?;
+            ],
+            "git",
+        )?;
         if !matches!(output.status.code(), Some(0 | 1)) {
             return Err(git_failure("capture untracked patch", &output.stderr));
         }
@@ -268,10 +277,11 @@ fn untracked_patch(worktree: &Path, paths: &[String]) -> Result<Vec<u8>> {
 }
 
 fn clean_worktree(worktree: &Path, untracked_paths: &[String]) -> Result<()> {
-    git_output(
+    super::run_git_bytes_with_env(
         worktree,
         &["reset", "--hard", "HEAD"],
         "clean tracked patch",
+        &[],
     )?;
     for relative in untracked_paths {
         let path = worktree.join(relative);
@@ -366,51 +376,28 @@ fn apply_patch(worktree: &Path, patch: &[u8], index: bool, context: &str) -> Res
     if patch.is_empty() {
         return Ok(());
     }
-    let mut command = Command::new("git");
-    command.args(["apply", "--binary"]);
+    let mut args = vec!["apply", "--binary"];
     if index {
-        command.arg("--index");
+        args.push("--index");
     }
-    let mut child = command
-        .arg("-")
-        .current_dir(worktree)
+    args.push("-");
+    let mut child = super::git_command(worktree, &args, &[])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| Error::git_command_failed(error.to_string()))?;
+        .spawn()?;
     child
         .stdin
         .take()
         .expect("piped stdin")
         .write_all(patch)
         .map_err(io("write patch to git apply"))?;
-    let output = child
-        .wait_with_output()
-        .map_err(|error| Error::git_command_failed(error.to_string()))?;
+    let output = child.wait_with_output()?;
     if output.status.success() {
         Ok(())
     } else {
         Err(git_failure(context, &output.stderr))
     }
-}
-
-fn git_output(worktree: &Path, args: &[&str], context: &str) -> Result<Vec<u8>> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(worktree)
-        .output()
-        .map_err(|error| Error::git_command_failed(error.to_string()))?;
-    if output.status.success() {
-        Ok(output.stdout)
-    } else {
-        Err(git_failure(context, &output.stderr))
-    }
-}
-
-fn git_text(worktree: &Path, args: &[&str], context: &str) -> Result<String> {
-    let bytes = git_output(worktree, args, context)?;
-    Ok(String::from_utf8_lossy(&bytes).trim().to_string())
 }
 
 fn git_failure(context: &str, stderr: &[u8]) -> Error {
@@ -469,14 +456,17 @@ mod tests {
 
         let evidence = preserve_worktree_patch(&nested, "nested").unwrap();
         assert_eq!(evidence.untracked_paths, ["sub/new.bin"]);
-        assert_eq!(git(root, &["status", "--porcelain=v1"]).unwrap(), "");
+        assert_eq!(
+            fixture_git_result(root, &["status", "--porcelain=v1"]).unwrap(),
+            ""
+        );
 
         let evidence = restore_worktree_patch(&nested, "nested").unwrap();
         assert_eq!(evidence.state, PatchPreservationState::Restored);
         assert_eq!(fs::read(nested.join("new.bin")).unwrap(), [0, 1, 255]);
         assert_eq!(fs::read(nested.join("tracked.txt")).unwrap(), b"modified\n");
         assert_eq!(
-            git(root, &["diff", "--cached", "--name-only"]).unwrap(),
+            fixture_git_result(root, &["diff", "--cached", "--name-only"]).unwrap(),
             "outside.txt\n"
         );
     }
@@ -572,10 +562,10 @@ mod tests {
         assert_eq!(fs::read(beta.join("beta.bin")).unwrap(), [255, 2, 1, 0]);
         assert_eq!(fs::read(alpha.join("beta.txt")).unwrap(), b"beta base\n");
         assert_eq!(fs::read(beta.join("alpha.txt")).unwrap(), b"alpha base\n");
-        assert!(git(&primary, &["rev-parse", "--verify", "refs/stash"]).is_err());
+        assert!(fixture_git_result(&primary, &["rev-parse", "--verify", "refs/stash"]).is_err());
 
-        let alpha_status = git(&alpha, &["status", "--porcelain=v1"]).unwrap();
-        let beta_status = git(&beta, &["status", "--porcelain=v1"]).unwrap();
+        let alpha_status = fixture_git_result(&alpha, &["status", "--porcelain=v1"]).unwrap();
+        let beta_status = fixture_git_result(&beta, &["status", "--porcelain=v1"]).unwrap();
         assert!(alpha_status.contains("alpha.txt"));
         assert!(alpha_status.contains("alpha.bin"));
         assert!(!alpha_status.contains("beta.txt"));
@@ -595,12 +585,8 @@ mod tests {
     }
 
     fn run(worktree: Option<&Path>, args: &[&str]) {
-        let mut command = Command::new("git");
-        command.args(args);
-        if let Some(worktree) = worktree {
-            command.current_dir(worktree);
-        }
-        let output = command.output().unwrap();
+        let output = homeboy_test_support::git::GitFixture::new(worktree.unwrap_or(Path::new(".")))
+            .execute(args);
         assert!(
             output.status.success(),
             "git {args:?}: {}",
@@ -608,11 +594,9 @@ mod tests {
         );
     }
 
-    fn git(worktree: &Path, args: &[&str]) -> std::result::Result<String, String> {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(worktree)
-            .output()
+    fn fixture_git_result(worktree: &Path, args: &[&str]) -> std::result::Result<String, String> {
+        let output = homeboy_test_support::git::GitFixture::new(worktree.as_ref())
+            .try_execute(args)
             .unwrap();
         if output.status.success() {
             Ok(String::from_utf8_lossy(&output.stdout).to_string())

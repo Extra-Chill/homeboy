@@ -896,26 +896,28 @@ fn cargo_compatibility_environment_name(name: &str) -> bool {
 /// checkout path or current HEAD, allowing divergent worktrees to reuse it.
 fn cargo_target_repository_identity(source_path: &Path) -> String {
     let remote = crate::git::resolve_default_remote(source_path);
-    let remote_url = std::process::Command::new("git")
-        .args(["config", "--get", &format!("remote.{remote}.url")])
-        .current_dir(source_path)
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
-        .filter(|value| !value.is_empty());
+    let remote_url = crate::git::run_git_output(
+        source_path.as_ref(),
+        &["config", "--get", &format!("remote.{remote}.url")],
+        "git",
+    )
+    .ok()
+    .filter(|output| output.status.success())
+    .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+    .filter(|value| !value.is_empty());
     if let Some(remote_url) = remote_url {
         return remote_url;
     }
 
-    let common_dir = std::process::Command::new("git")
-        .args(["rev-parse", "--git-common-dir"])
-        .current_dir(source_path)
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
-        .filter(|value| !value.is_empty());
+    let common_dir = crate::git::run_git_output(
+        source_path.as_ref(),
+        &["rev-parse", "--git-common-dir"],
+        "git",
+    )
+    .ok()
+    .filter(|output| output.status.success())
+    .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+    .filter(|value| !value.is_empty());
     common_dir
         .map(PathBuf::from)
         .map(|path| {

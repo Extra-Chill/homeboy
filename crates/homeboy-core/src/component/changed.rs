@@ -2,7 +2,7 @@
 use super::scope::ScopeCommand;
 use crate::{Error, Result};
 use serde::Serialize;
-use std::{collections::BTreeSet, path::Path, process::Command};
+use std::{collections::BTreeSet, path::Path};
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -26,21 +26,6 @@ pub struct ChangedComponents {
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::validation_invalid_argument("changed", message.into(), None, None)
-}
-
-fn git(repo: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .output()
-        .map_err(|e| invalid(e.to_string()))?;
-    if !output.status.success() {
-        return Err(invalid(
-            String::from_utf8_lossy(&output.stderr).into_owned(),
-        ));
-    }
-    Ok(output.stdout)
 }
 
 fn paths(bytes: &[u8]) -> Result<Vec<String>> {
@@ -70,7 +55,13 @@ pub fn changed(
     shared: &[String],
     direct_only: bool,
 ) -> Result<ChangedComponents> {
-    let root = git(repo, &["rev-parse", "--show-toplevel"])?;
+    let root = crate::git::run_git_bytes_with_env(
+        repo,
+        &["rev-parse", "--show-toplevel"],
+        "inspect component changes",
+        &[],
+    )
+    .map_err(|error| invalid(error.to_string()))?;
     let root = std::path::PathBuf::from(
         String::from_utf8(root)
             .map_err(|_| invalid("Non-UTF-8 repository root"))?
@@ -79,7 +70,7 @@ pub fn changed(
     // Resolve refs before passing them to diff so option-like input cannot be
     // interpreted as flags. Invalid/missing revisions are errors, never empty sets.
     let resolve = |reference: &str| -> Result<String> {
-        let bytes = git(
+        let bytes = crate::git::run_git_bytes_with_env(
             &root,
             &[
                 "rev-parse",
@@ -87,21 +78,29 @@ pub fn changed(
                 "--end-of-options",
                 &format!("{reference}^{{commit}}"),
             ],
-        )?;
+            "inspect component changes",
+            &[],
+        )
+        .map_err(|error| invalid(error.to_string()))?;
         Ok(String::from_utf8_lossy(&bytes).trim().to_string())
     };
     let base = resolve(base)?;
     let head = resolve(head)?;
-    let files = paths(&git(
-        &root,
-        &[
-            "ls-files",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "-z",
-        ],
-    )?)?;
+    let files = paths(
+        &crate::git::run_git_bytes_with_env(
+            &root,
+            &[
+                "ls-files",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "-z",
+            ],
+            "inspect component changes",
+            &[],
+        )
+        .map_err(|error| invalid(error.to_string()))?,
+    )?;
     let mut components = Vec::new();
     let mut ids = BTreeSet::new();
     let mut manifests = BTreeSet::new();
@@ -142,18 +141,23 @@ pub fn changed(
         ));
     }
     components.sort_by(|a, b| a.0.component.cmp(&b.0.component));
-    let changed_paths = paths(&git(
-        &root,
-        &[
-            "diff",
-            "--name-only",
-            "--no-renames",
-            "-z",
-            &base,
-            &head,
-            "--",
-        ],
-    )?)?;
+    let changed_paths = paths(
+        &crate::git::run_git_bytes_with_env(
+            &root,
+            &[
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "-z",
+                &base,
+                &head,
+                "--",
+            ],
+            "inspect component changes",
+            &[],
+        )
+        .map_err(|error| invalid(error.to_string()))?,
+    )?;
     let mut selected = BTreeSet::new();
     for path in changed_paths {
         if shared.iter().any(|p| matches(p, &path)) {
@@ -227,8 +231,8 @@ mod tests {
     use std::fs;
 
     fn commit(root: &Path) -> String {
-        git(root, &["add", "."]).unwrap();
-        git(
+        homeboy_test_support::git::output(root, &["add", "."]);
+        homeboy_test_support::git::output(
             root,
             &[
                 "-c",
@@ -239,19 +243,15 @@ mod tests {
                 "-qm",
                 "test",
             ],
-        )
-        .unwrap();
-        String::from_utf8(git(root, &["rev-parse", "HEAD"]).unwrap())
-            .unwrap()
-            .trim()
-            .into()
+        );
+        homeboy_test_support::git::head(root)
     }
 
     #[test]
     fn changed_short_nested_root_and_unclaimed_paths() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        git(root, &["init", "-q"]).unwrap();
+        homeboy_test_support::git::output(root, &["init", "-q"]);
         fs::write(root.join("homeboy.json"), r#"{"id":"root"}"#).unwrap();
         fs::create_dir(root.join("a")).unwrap();
         fs::write(root.join("a/homeboy.json"), r#"{"id":"child"}"#).unwrap();
@@ -287,7 +287,7 @@ mod tests {
     fn changed_monorepo_ownership_dependencies_shared_and_matrix() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        git(root, &["init", "-q"]).unwrap();
+        homeboy_test_support::git::output(root, &["init", "-q"]);
         for (dir, config) in [
             (
                 ".",

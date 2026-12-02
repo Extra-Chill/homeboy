@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// Positive slot limit for local gates on this host.
 pub const LOCAL_GATE_SLOTS_ENV: &str = "HOMEBOY_LOCAL_GATE_SLOTS";
@@ -105,13 +105,6 @@ impl Entry {
         let elapsed = Duration::from_millis(now.saturating_sub(self.started_at_ms.unwrap_or(now)));
         Some(budget.saturating_sub(elapsed))
     }
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
 }
 
 fn io(error: std::io::Error) -> Error {
@@ -303,7 +296,7 @@ impl Registry {
                 priority: claim.priority,
                 budget_seconds: claim.budget.map(|budget| budget.as_secs().max(1)),
                 daemon_job: claim.daemon_job,
-                queued_at_ms: now_ms(),
+                queued_at_ms: homeboy_engine_primitives::clock::now_ms(),
                 started_at_ms: None,
                 slot: None,
             })
@@ -371,7 +364,8 @@ impl LocalGatePermit {
                                 })
                             })
                             .unwrap_or(active);
-                        entries[index].started_at_ms = Some(now_ms());
+                        entries[index].started_at_ms =
+                            Some(homeboy_engine_primitives::clock::now_ms());
                         entries[index].slot = Some(slot);
                         Some(slot)
                     }
@@ -446,7 +440,7 @@ fn snapshot_for(registry: &Registry, load: Option<f64>) -> Result<serde_json::Va
     let limit = registry.limit;
     let pressure = registry.pressure(load);
     let entries = &live_entries(&registry.root);
-    let now = now_ms();
+    let now = homeboy_engine_primitives::clock::now_ms();
     let (order, cap) = ranked_waiters(entries, limit);
     let holders = entries
         .iter()

@@ -221,9 +221,9 @@ impl WorkspaceControl {
         self.wait_output(process, action)
     }
 
-    pub(crate) fn git(&self, path: &Path, args: &[&str]) -> Result<String> {
+    pub(crate) fn read_git_evidence(&self, path: &Path, args: &[&str]) -> Result<String> {
         let output = self.output_exact(
-            Command::new("git").args(args).current_dir(path),
+            &mut homeboy_core::git::git_command(path.as_ref(), args, &[]),
             "read workspace Git evidence",
         )?;
         if !output.status.success() {

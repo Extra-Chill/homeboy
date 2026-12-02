@@ -25,6 +25,37 @@ impl<'a> GitFixture<'a> {
     }
 
     pub fn execute(&self, args: &[&str]) -> Output {
+        self.try_execute(args).expect("git fixture command")
+    }
+
+    pub fn succeeds(&self, args: &[&str]) -> bool {
+        self.try_execute(args)
+            .is_ok_and(|output| output.status.success())
+    }
+
+    pub fn optional_output(&self, args: &[&str]) -> Option<String> {
+        let output = self.try_execute(args).ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+
+    pub fn output(&self, args: &[&str]) -> String {
+        let output = self.execute(args);
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    pub fn run(&self, args: &[&str]) {
+        self.output(args);
+    }
+
+    pub fn try_execute(&self, args: &[&str]) -> std::io::Result<Output> {
         let mut command = Command::new("git");
         command.args(args).current_dir(self.repo);
         if let Some((name, email)) = self.identity {
@@ -34,7 +65,7 @@ impl<'a> GitFixture<'a> {
                 .env("GIT_COMMITTER_NAME", name)
                 .env("GIT_COMMITTER_EMAIL", email);
         }
-        command.output().expect("git fixture command")
+        command.output()
     }
 }
 

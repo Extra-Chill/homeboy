@@ -65,9 +65,10 @@ fn advertised_origin_ref_for_local_target(
     source_path: &Path,
     target: &str,
 ) -> Result<Option<String>> {
-    let commit = match super::super::workspace::git_output(
+    let commit = match homeboy_core::git::run_git_trimmed(
         source_path,
         &["rev-parse", "--verify", &format!("{target}^{{commit}}")],
+        "inspect workspace",
     ) {
         Ok(commit) => commit,
         Err(_) => return Ok(None),

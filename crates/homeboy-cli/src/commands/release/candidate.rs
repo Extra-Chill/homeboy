@@ -1,7 +1,6 @@
 use clap::Args;
 use serde::Serialize;
 use std::path::Path;
-use std::process::Command;
 
 use homeboy::core::component;
 use homeboy::core::error::{Error, Result};
@@ -99,9 +98,11 @@ pub(super) fn run(args: CandidateArgs) -> CmdResult<CandidatePublication> {
     let assets = candidate_assets(&repo, &tag, &authority)?;
 
     if args.apply {
-        ensure_release_is_new(&repo.slug, &tag)?;
-        let mut command = Command::new("gh");
-        command.args([
+        let client = homeboy_core::git::GhClient::for_host(&repo.host);
+        ensure_release_is_new(&client, &repo.slug, &tag)?;
+        let title = format!("Candidate {sha}");
+        let notes = format!("Immutable candidate publication for source commit `{sha}`.");
+        let mut release_args = vec![
             "release",
             "create",
             &tag,
@@ -112,12 +113,12 @@ pub(super) fn run(args: CandidateArgs) -> CmdResult<CandidatePublication> {
             "--prerelease",
             "--latest=false",
             "--title",
-            &format!("Candidate {sha}"),
+            &title,
             "--notes",
-            &format!("Immutable candidate publication for source commit `{sha}`."),
-        ]);
-        command.args(authority.iter().map(|asset| asset.path.as_str()));
-        let output = command.output().map_err(|error| {
+            &notes,
+        ];
+        release_args.extend(authority.iter().map(|asset| asset.path.as_str()));
+        let output = client.output(&release_args).map_err(|error| {
             Error::validation_invalid_argument(
                 "candidate",
                 format!("failed to run gh release create: {error}"),
@@ -163,13 +164,14 @@ fn resolve_sha(path: &Path, sha: &str) -> Result<String> {
             None,
         ));
     }
-    let output = Command::new("git")
-        .args(["rev-parse", "--verify", &format!("{sha}^{{commit}}")])
-        .current_dir(path)
-        .output()
-        .map_err(|error| {
-            Error::internal_io(error.to_string(), Some("resolve candidate SHA".to_string()))
-        })?;
+    let output = homeboy_core::git::run_git_output(
+        path.as_ref(),
+        &["rev-parse", "--verify", &format!("{sha}^{{commit}}")],
+        "git",
+    )
+    .map_err(|error| {
+        Error::internal_io(error.to_string(), Some("resolve candidate SHA".to_string()))
+    })?;
     let resolved = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if !output.status.success() || !resolved.eq_ignore_ascii_case(sha) {
         return Err(Error::validation_invalid_argument(
@@ -249,10 +251,13 @@ fn candidate_assets(
         .collect()
 }
 
-fn ensure_release_is_new(repo: &str, tag: &str) -> Result<()> {
-    let output = Command::new("gh")
-        .args(["release", "view", tag, "--repo", repo])
-        .output()
+fn ensure_release_is_new(
+    client: &homeboy_core::git::GhClient,
+    repo: &str,
+    tag: &str,
+) -> Result<()> {
+    let output = client
+        .output(&["release", "view", tag, "--repo", repo])
         .map_err(|error| {
             Error::internal_io(
                 error.to_string(),

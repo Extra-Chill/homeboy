@@ -109,11 +109,7 @@ pub fn hydrate_git_submodules(
 
 /// Read the submodules declared in `checkout/.gitmodules`.
 pub(crate) fn declared_submodules(checkout: &Path) -> Result<Vec<DeclaredSubmodule>, String> {
-    let output = std::process::Command::new("git")
-        .args(list_command().iter().skip(1))
-        .current_dir(checkout)
-        .stdin(std::process::Stdio::null())
-        .output()
+    let output = crate::git::run_git_output(checkout.as_ref(), &list_command()[1..], "git")
         .map_err(|error| error.to_string())?;
     // `git config --get-regexp` exits 1 when nothing matches.
     if !output.status.success() && output.status.code() != Some(1) {
@@ -133,8 +129,8 @@ pub(crate) fn declared_submodules(checkout: &Path) -> Result<Vec<DeclaredSubmodu
         // `git submodule update` fetches from the URL in repository config
         // when one is already registered there, so the rewrite must match it.
         let key = format!("submodule.{name}.url");
-        let url = config_value(checkout, &["config", "--get", &key]).or_else(|| {
-            config_value(
+        let url = crate::git::output_optional(checkout, &["config", "--get", &key]).or_else(|| {
+            crate::git::output_optional(
                 checkout,
                 &["config", "--file", ".gitmodules", "--get", &key],
             )
@@ -146,18 +142,6 @@ pub(crate) fn declared_submodules(checkout: &Path) -> Result<Vec<DeclaredSubmodu
         });
     }
     Ok(submodules)
-}
-
-fn config_value(checkout: &Path, args: &[&str]) -> Option<String> {
-    std::process::Command::new("git")
-        .args(args)
-        .current_dir(checkout)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
-        .filter(|value| !value.is_empty())
 }
 
 /// `url.<local>.insteadOf=<remote>` rewrites for submodules that one of the
@@ -187,7 +171,7 @@ pub(crate) fn local_source_overrides(
 /// it is a normal working tree. Linked worktrees, including detached Cook
 /// checkouts, share its object store and usually its initialized submodules.
 fn primary_checkout(checkout: &Path) -> Option<PathBuf> {
-    let common_dir = config_value(
+    let common_dir = crate::git::output_optional(
         checkout,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )?;
@@ -365,76 +349,122 @@ fn outcome(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
-
-    fn git(cwd: &Path, args: &[&str]) {
-        let output = Command::new("git")
-            .args([
-                "-c",
-                "user.name=Homeboy Test",
-                "-c",
-                "user.email=test@example.invalid",
-                "-c",
-                "protocol.file.allow=always",
-            ])
-            .args(args)
-            .current_dir(cwd)
-            .output()
-            .expect("run git");
-        assert!(
-            output.status.success(),
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
 
     /// A superproject with one submodule whose remote URL is unreachable, so
     /// only the local source checkout can satisfy it.
     fn fixture(root: &Path) -> PathBuf {
         let library = root.join("library");
         std::fs::create_dir_all(&library).unwrap();
-        git(&library, &["init", "-q"]);
+        homeboy_test_support::git::GitFixture::with_identity(
+            &library,
+            "Homeboy Test",
+            "test@example.invalid",
+        )
+        .run(&["-c", "protocol.file.allow=always", "init", "-q"]);
         std::fs::write(library.join("lib.txt"), "library\n").unwrap();
-        git(&library, &["add", "."]);
-        git(&library, &["commit", "-q", "-m", "library"]);
+        homeboy_test_support::git::GitFixture::with_identity(
+            &library,
+            "Homeboy Test",
+            "test@example.invalid",
+        )
+        .run(&["-c", "protocol.file.allow=always", "add", "."]);
+        homeboy_test_support::git::GitFixture::with_identity(
+            &library,
+            "Homeboy Test",
+            "test@example.invalid",
+        )
+        .run(&[
+            "-c",
+            "protocol.file.allow=always",
+            "commit",
+            "-q",
+            "-m",
+            "library",
+        ]);
 
         let source = root.join("source");
         std::fs::create_dir_all(&source).unwrap();
-        git(&source, &["init", "-q"]);
-        git(
+        homeboy_test_support::git::GitFixture::with_identity(
             &source,
-            &[
-                "submodule",
-                "add",
-                "-q",
-                &library.display().to_string(),
-                "vendor/library",
-            ],
-        );
+            "Homeboy Test",
+            "test@example.invalid",
+        )
+        .run(&["-c", "protocol.file.allow=always", "init", "-q"]);
+        homeboy_test_support::git::GitFixture::with_identity(
+            &source,
+            "Homeboy Test",
+            "test@example.invalid",
+        )
+        .run(&[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            &library.display().to_string(),
+            "vendor/library",
+        ]);
         // Point the declared URL somewhere that cannot be fetched.
         let unreachable = "https://example.invalid/library.git";
-        git(
+        homeboy_test_support::git::GitFixture::with_identity(
             &source,
-            &[
-                "config",
-                "--file",
-                ".gitmodules",
-                "submodule.vendor/library.url",
-                unreachable,
-            ],
-        );
+            "Homeboy Test",
+            "test@example.invalid",
+        )
+        .run(&[
+            "-c",
+            "protocol.file.allow=always",
+            "config",
+            "--file",
+            ".gitmodules",
+            "submodule.vendor/library.url",
+            unreachable,
+        ]);
         // Register the unreachable URL in repository config too, as a real
         // clone of the superproject would have it.
-        git(&source, &["submodule", "sync", "-q"]);
-        git(&source, &["add", "."]);
-        git(&source, &["commit", "-q", "-m", "superproject"]);
+        homeboy_test_support::git::GitFixture::with_identity(
+            &source,
+            "Homeboy Test",
+            "test@example.invalid",
+        )
+        .run(&[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "sync",
+            "-q",
+        ]);
+        homeboy_test_support::git::GitFixture::with_identity(
+            &source,
+            "Homeboy Test",
+            "test@example.invalid",
+        )
+        .run(&["-c", "protocol.file.allow=always", "add", "."]);
+        homeboy_test_support::git::GitFixture::with_identity(
+            &source,
+            "Homeboy Test",
+            "test@example.invalid",
+        )
+        .run(&[
+            "-c",
+            "protocol.file.allow=always",
+            "commit",
+            "-q",
+            "-m",
+            "superproject",
+        ]);
         source
     }
 
     #[test]
     fn checkout_without_gitmodules_has_nothing_to_hydrate() {
         let root = tempfile::tempdir().unwrap();
-        git(root.path(), &["init", "-q"]);
+        homeboy_test_support::git::GitFixture::with_identity(
+            root.path(),
+            "Homeboy Test",
+            "test@example.invalid",
+        )
+        .run(&["-c", "protocol.file.allow=always", "init", "-q"]);
         assert!(
             hydrate_git_submodules(root.path(), None, "test", SUBMODULE_HYDRATION_TIMEOUT)
                 .is_none()
@@ -458,17 +488,21 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let source = fixture(root.path());
         let checkout = root.path().join("attempt");
-        git(
+        homeboy_test_support::git::GitFixture::with_identity(
             &source,
-            &[
-                "worktree",
-                "add",
-                "-q",
-                "--detach",
-                &checkout.display().to_string(),
-                "HEAD",
-            ],
-        );
+            "Homeboy Test",
+            "test@example.invalid",
+        )
+        .run(&[
+            "-c",
+            "protocol.file.allow=always",
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            &checkout.display().to_string(),
+            "HEAD",
+        ]);
         assert!(!checkout.join("vendor/library/lib.txt").exists());
 
         let outcome = hydrate_git_submodules(
@@ -494,17 +528,21 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let source = fixture(root.path());
         let checkout = root.path().join("attempt");
-        git(
+        homeboy_test_support::git::GitFixture::with_identity(
             &source,
-            &[
-                "worktree",
-                "add",
-                "-q",
-                "--detach",
-                &checkout.display().to_string(),
-                "HEAD",
-            ],
-        );
+            "Homeboy Test",
+            "test@example.invalid",
+        )
+        .run(&[
+            "-c",
+            "protocol.file.allow=always",
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            &checkout.display().to_string(),
+            "HEAD",
+        ]);
 
         let outcome = hydrate_git_submodules(&checkout, None, "test", SUBMODULE_HYDRATION_TIMEOUT)
             .expect("submodules declared");
@@ -524,15 +562,19 @@ mod tests {
         // A plain clone shares nothing with the source, so the submodule can
         // only come from its unreachable remote.
         let checkout = root.path().join("clone");
-        git(
+        homeboy_test_support::git::GitFixture::with_identity(
             root.path(),
-            &[
-                "clone",
-                "-q",
-                &source.display().to_string(),
-                &checkout.display().to_string(),
-            ],
-        );
+            "Homeboy Test",
+            "test@example.invalid",
+        )
+        .run(&[
+            "-c",
+            "protocol.file.allow=always",
+            "clone",
+            "-q",
+            &source.display().to_string(),
+            &checkout.display().to_string(),
+        ]);
 
         let outcome = hydrate_git_submodules(&checkout, None, "test", SUBMODULE_HYDRATION_TIMEOUT)
             .expect("submodules declared");

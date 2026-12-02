@@ -1339,7 +1339,7 @@ pub fn register_runner_staging_provider() {
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};
-    use std::process::Command;
+
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Barrier, Mutex,
@@ -1841,10 +1841,9 @@ mod tests {
         symlink("nested/file", source_root.join("file-link")).expect("file link");
         symlink("missing", source_root.join("missing-link")).expect("missing link");
         for args in [["init"].as_slice(), ["add", "."].as_slice()] {
-            assert!(Command::new("git")
-                .args(args)
-                .current_dir(&source_root)
-                .status()
+            assert!(homeboy_test_support::git::GitFixture::new(&source_root)
+                .try_execute(args)
+                .map(|output| output.status)
                 .expect("git")
                 .success());
         }

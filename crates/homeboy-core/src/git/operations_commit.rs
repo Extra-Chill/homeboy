@@ -5,7 +5,7 @@ use crate::error::{Error, Result};
 use crate::output::{BulkResult, BulkResultBuilder};
 
 use super::operation_output::GitOutput;
-use super::{execute_git, resolve_target};
+use super::{resolve_target, run_git_output};
 
 #[derive(Debug, Deserialize)]
 struct BulkCommitInput {
@@ -67,8 +67,11 @@ pub fn commit_at(
     let (id, path) = resolve_target(component_id, path_override)?;
 
     // Check for changes - behavior differs based on staged_only
-    let status_output = execute_git(&path, &["status", "--porcelain=v1"])
-        .map_err(|e| Error::git_command_failed(e.to_string()))?;
+    let status_output = run_git_output(
+        std::path::Path::new(&path),
+        &["status", "--porcelain=v1"],
+        "git operation",
+    )?;
     let status_str = String::from_utf8_lossy(&status_output.stdout);
 
     if options.staged_only {
@@ -116,16 +119,16 @@ pub fn commit_at(
             (Some(files), None) => {
                 let mut args = vec!["add", "--"];
                 args.extend(files.iter().map(|s| s.as_str()));
-                let add_output = execute_git(&path, &args)
-                    .map_err(|e| Error::git_command_failed(e.to_string()))?;
+                let add_output =
+                    run_git_output(std::path::Path::new(&path), &args, "git operation")?;
                 if !add_output.status.success() {
                     return Ok(GitOutput::from_output(id, path, "add", add_output));
                 }
             }
             // Exclude specific files: stage all, then unstage excluded
             (None, Some(excluded)) => {
-                let add_output = execute_git(&path, &["add", "."])
-                    .map_err(|e| Error::git_command_failed(e.to_string()))?;
+                let add_output =
+                    run_git_output(std::path::Path::new(&path), &["add", "."], "git operation")?;
                 if !add_output.status.success() {
                     return Ok(GitOutput::from_output(id, path, "add", add_output));
                 }
@@ -133,16 +136,16 @@ pub fn commit_at(
                 // Note: git reset without --hard only unstages, does not discard changes
                 let mut reset_args = vec!["reset", "--"];
                 reset_args.extend(excluded.iter().map(|s| s.as_str()));
-                let reset_output = execute_git(&path, &reset_args)
-                    .map_err(|e| Error::git_command_failed(e.to_string()))?;
+                let reset_output =
+                    run_git_output(std::path::Path::new(&path), &reset_args, "git operation")?;
                 if !reset_output.status.success() {
                     return Ok(GitOutput::from_output(id, path, "reset", reset_output));
                 }
             }
             // Default: stage all
             (None, None) => {
-                let add_output = execute_git(&path, &["add", "."])
-                    .map_err(|e| Error::git_command_failed(e.to_string()))?;
+                let add_output =
+                    run_git_output(std::path::Path::new(&path), &["add", "."], "git operation")?;
                 if !add_output.status.success() {
                     return Ok(GitOutput::from_output(id, path, "add", add_output));
                 }
@@ -155,7 +158,7 @@ pub fn commit_at(
     } else {
         vec!["commit", "-m", msg]
     };
-    let output = execute_git(&path, &args).map_err(|e| Error::git_command_failed(e.to_string()))?;
+    let output = run_git_output(std::path::Path::new(&path), &args, "git operation")?;
     Ok(GitOutput::from_output(id, path, "commit", output))
 }
 

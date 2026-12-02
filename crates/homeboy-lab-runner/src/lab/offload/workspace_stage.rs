@@ -1631,7 +1631,6 @@ fn command_accepts_extension_override(arg: &str) -> bool {
 mod tests {
     use super::*;
     use std::cell::Cell;
-    use std::process::Command;
 
     /// A test is the entry point for its own unit of work, so resolving once
     /// here is a boundary resolution (#7505).
@@ -2138,7 +2137,10 @@ mod tests {
             );
             git(component_checkout.path(), &["add", "."]);
             git(component_checkout.path(), &["commit", "-m", "component"]);
-            let component_ref = git_output(component_checkout.path(), &["rev-parse", "HEAD"]);
+            let component_ref = homeboy_test_support::git::output(
+                component_checkout.path(),
+                &["rev-parse", "HEAD"],
+            );
             let rig_dir = homeboy_core::paths::rigs_in_root(&test_config_root());
             std::fs::create_dir_all(&rig_dir).expect("create rig dir");
             std::fs::write(
@@ -2329,15 +2331,11 @@ mod tests {
                     &["rev-parse", "HEAD"][..],
                     &["status", "--porcelain=v1", "-z"][..],
                 ] {
-                    let expected = std::process::Command::new("git")
-                        .args(args)
-                        .current_dir(local)
-                        .output()
+                    let expected = homeboy_test_support::git::GitFixture::new(local.as_ref())
+                        .try_execute(args)
                         .unwrap();
-                    let actual = std::process::Command::new("git")
-                        .args(args)
-                        .current_dir(remote)
-                        .output()
+                    let actual = homeboy_test_support::git::GitFixture::new(remote.as_ref())
+                        .try_execute(args)
                         .unwrap();
                     assert!(actual.status.success());
                     assert_eq!(actual.stdout, expected.stdout);
@@ -3009,7 +3007,7 @@ mod tests {
             git(&dependency, &["config", "user.name", "Test User"]);
             git(&dependency, &["add", "."]);
             git(&dependency, &["commit", "-m", "fixture source"]);
-            let reference = git_output(&dependency, &["rev-parse", "HEAD"]);
+            let reference = homeboy_test_support::git::output(&dependency, &["rev-parse", "HEAD"]);
             let runner_root = runner_root.to_str().unwrap();
             let runner_id = "lab-bench-path-inputs";
             crate::create(
@@ -3288,7 +3286,7 @@ mod tests {
             std::fs::write(source.path().join("file.txt"), "base\n").expect("write base");
             git(source.path(), &["add", "."]);
             git(source.path(), &["commit", "-m", "base"]);
-            let base = git_output(source.path(), &["rev-parse", "HEAD"]);
+            let base = homeboy_test_support::git::output(source.path(), &["rev-parse", "HEAD"]);
             git(source.path(), &["branch", "base"]);
             std::fs::write(source.path().join("file.txt"), "head\n").expect("write head");
             git(source.path(), &["commit", "-am", "head"]);
@@ -3394,12 +3392,18 @@ mod tests {
                 .expect("retry stage must emit controller bundle provenance");
             assert_eq!(provenance.provenance, "controller_git_bundle");
             assert_eq!(
-                git_output(Path::new(&stage.remote_cwd), &["rev-parse", &base]),
+                homeboy_test_support::git::output(
+                    Path::new(&stage.remote_cwd),
+                    &["rev-parse", &base]
+                ),
                 base
             );
             assert_eq!(
-                git_output(Path::new(&stage.remote_cwd), &["rev-parse", "HEAD"]),
-                git_output(source.path(), &["rev-parse", "HEAD"])
+                homeboy_test_support::git::output(
+                    Path::new(&stage.remote_cwd),
+                    &["rev-parse", "HEAD"]
+                ),
+                homeboy_test_support::git::output(source.path(), &["rev-parse", "HEAD"])
             );
         });
     }
@@ -3418,7 +3422,7 @@ mod tests {
             std::fs::write(source.path().join("file.txt"), "base\n").expect("write base");
             git(source.path(), &["add", "."]);
             git(source.path(), &["commit", "-m", "base"]);
-            let base = git_output(source.path(), &["rev-parse", "HEAD"]);
+            let base = homeboy_test_support::git::output(source.path(), &["rev-parse", "HEAD"]);
             git(source.path(), &["branch", "base"]);
             std::fs::write(source.path().join("file.txt"), "head\n").expect("write head");
             git(source.path(), &["commit", "-am", "head"]);
@@ -3694,7 +3698,7 @@ mod tests {
                 "a .git-excluded snapshot cannot claim git materialization"
             );
             assert_eq!(
-                git_output(
+                homeboy_test_support::git::output(
                     Path::new(&stage.remote_cwd),
                     &["rev-parse", "--is-inside-work-tree"]
                 ),
@@ -3703,10 +3707,11 @@ mod tests {
             std::fs::write(Path::new(&stage.remote_cwd).join("captured.txt"), "patch\n")
                 .expect("write remote mutation");
             git(Path::new(&stage.remote_cwd), &["add", "-N", "captured.txt"]);
-            assert!(
-                git_output(Path::new(&stage.remote_cwd), &["diff", "--binary"])
-                    .contains("captured.txt")
-            );
+            assert!(homeboy_test_support::git::output(
+                Path::new(&stage.remote_cwd),
+                &["diff", "--binary"]
+            )
+            .contains("captured.txt"));
 
             homeboy_agents::agent_task_lifecycle::record_lab_offload_phase(
                 &canonical_attempt_id,
@@ -3735,16 +3740,6 @@ mod tests {
 
     use homeboy_core::test_support::run_git_command as git;
 
-    fn git_output(path: &Path, args: &[&str]) -> String {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(path)
-            .output()
-            .expect("run git");
-        assert!(output.status.success());
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
-    }
-
     #[test]
     fn primary_pin_ahead_of_destination_survives_bundle_and_replay() {
         let controller = tempfile::tempdir().unwrap();
@@ -3767,7 +3762,7 @@ mod tests {
                 &["commit", "--allow-empty", "-m", message],
             );
         }
-        let pin = git_output(controller.path(), &["rev-parse", "HEAD"]);
+        let pin = homeboy_test_support::git::output(controller.path(), &["rev-parse", "HEAD"]);
         let plan = serde_json::json!({"tasks": [{
             "workspace": {"root": destination},
             "metadata": {"cook_workspace_base_snapshot": {
@@ -3800,10 +3795,8 @@ mod tests {
         git(replay.path(), &bundle_args);
         let runner = tempfile::tempdir().unwrap();
         git(runner.path(), &["init"]);
-        assert!(!Command::new("git")
-            .args(["rev-parse", "--verify", &format!("{pin}^{{commit}}")])
-            .current_dir(runner.path())
-            .output()
+        assert!(!homeboy_test_support::git::GitFixture::new(runner.path())
+            .try_execute(&["rev-parse", "--verify", &format!("{pin}^{{commit}}")])
             .unwrap()
             .status
             .success());
@@ -3812,7 +3805,7 @@ mod tests {
             &["bundle", "unbundle", bundle.to_str().unwrap()],
         );
         assert_eq!(
-            git_output(
+            homeboy_test_support::git::output(
                 runner.path(),
                 &["rev-parse", "--verify", &format!("{pin}^{{commit}}")]
             ),
@@ -3907,22 +3900,22 @@ fn materialize_replay_base_pins(
             Error::internal_io(error.to_string(), Some("remove replay git pointer".into()))
         })?;
     }
-    control.git(transfer, &["init"])?;
+    control.read_git_evidence(transfer, &["init"])?;
     let source = source.display().to_string();
     let mut args = vec!["fetch", "--no-tags", &source, "HEAD"];
     args.extend(pins.iter().map(String::as_str));
-    control.git(transfer, &args)?;
-    let head = control.git(Path::new(&source), &["rev-parse", "HEAD"])?;
-    control.git(transfer, &["update-ref", "HEAD", head.trim()])?;
+    control.read_git_evidence(transfer, &args)?;
+    let head = control.read_git_evidence(Path::new(&source), &["rev-parse", "HEAD"])?;
+    control.read_git_evidence(transfer, &["update-ref", "HEAD", head.trim()])?;
     for pin in pins {
-        let commit = control.git(
+        let commit = control.read_git_evidence(
             Path::new(&source),
             &["rev-parse", "--verify", &format!("{pin}^{{commit}}")],
         )?;
         if pin.starts_with("refs/") {
-            control.git(transfer, &["update-ref", pin, commit.trim()])?;
+            control.read_git_evidence(transfer, &["update-ref", pin, commit.trim()])?;
         }
-        control.git(transfer, &["cat-file", "-e", commit.trim()])?;
+        control.read_git_evidence(transfer, &["cat-file", "-e", commit.trim()])?;
     }
     Ok(())
 }

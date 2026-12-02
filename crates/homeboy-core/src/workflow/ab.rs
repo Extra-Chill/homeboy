@@ -95,9 +95,10 @@ pub struct AbSide<'a> {
 /// and hash every declared output file.
 pub fn run_side(side: &AbSide<'_>) -> Result<Value> {
     validate_patterns(side.compare)?;
-    let sha = git(
+    let sha = crate::git::run_git_trimmed(
         side.repo,
         &["rev-parse", "--verify", &format!("{}^{{commit}}", side.sha)],
+        "prepare workflow comparison",
     )?;
     std::fs::create_dir_all(side.checkout_root).map_err(|error| io(error, side.checkout_root))?;
     let checkout = if side.isolated {
@@ -106,13 +107,18 @@ pub fn run_side(side: &AbSide<'_>) -> Result<Value> {
         let checkout = side.checkout_root.join(side.side);
         remove_worktree(side.repo, &checkout);
         let target = checkout.display().to_string();
-        git(
+        crate::git::run_git_trimmed(
             side.repo,
             &["worktree", "add", "--detach", "--quiet", &target, &sha],
+            "prepare workflow comparison",
         )?;
         checkout
     };
-    let head = git(&checkout, &["rev-parse", "HEAD"])?;
+    let head = crate::git::run_git_trimmed(
+        &checkout,
+        &["rev-parse", "HEAD"],
+        "prepare workflow comparison",
+    )?;
     if head != sha {
         return Err(Error::validation_invalid_argument(
             "sha",
@@ -383,11 +389,15 @@ fn bounded_diff(base: &Value, candidate: &Value, differing: &[Value]) -> (String
         };
         let left = side_path(base_root, !entry["base_sha256"].is_null());
         let right = side_path(candidate_root, !entry["candidate_sha256"].is_null());
-        let Ok(output) = Command::new("git")
-            .args(["diff", "--no-index", "--no-color", "--no-prefix", "--"])
-            .args([&left, &right])
-            .output()
-        else {
+        let Ok(output) = crate::git::run_git_output(
+            std::path::Path::new("."),
+            &["diff", "--no-index", "--no-color", "--no-prefix", "--"]
+                .into_iter()
+                .map(std::ffi::OsString::from)
+                .chain([&left, &right].into_iter().map(std::ffi::OsString::from))
+                .collect::<Vec<_>>(),
+            "git",
+        ) else {
             continue;
         };
         let text = String::from_utf8_lossy(&output.stdout)
@@ -492,28 +502,14 @@ fn log_tail(path: &Path) -> String {
 
 fn remove_worktree(repo: &Path, checkout: &Path) {
     let target = checkout.display().to_string();
-    let _ = git(repo, &["worktree", "remove", "--force", &target]);
+    let _ = crate::git::run_git_trimmed(
+        repo,
+        &["worktree", "remove", "--force", &target],
+        "prepare workflow comparison",
+    );
     let _ = std::fs::remove_dir_all(checkout);
-    let _ = git(repo, &["worktree", "prune"]);
-}
-
-fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| Error::internal_io(error.to_string(), Some("run git".into())))?;
-    if !output.status.success() {
-        return Err(Error::internal_unexpected(format!(
-            "git {} failed in {}: {}",
-            args.join(" "),
-            dir.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    let _ =
+        crate::git::run_git_trimmed(repo, &["worktree", "prune"], "prepare workflow comparison");
 }
 
 fn io(error: std::io::Error, path: &Path) -> Error {
@@ -529,11 +525,8 @@ mod tests {
     use super::*;
 
     fn git_in(dir: &Path, args: &[&str]) -> String {
-        let output = Command::new("git")
-            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
-            .args(args)
-            .current_dir(dir)
-            .output()
+        let output = homeboy_test_support::git::GitFixture::new(dir.as_ref())
+            .try_execute(&[&["-c", "user.name=t", "-c", "user.email=t@t"][..], args].concat())
             .unwrap();
         assert!(output.status.success(), "git {args:?}");
         String::from_utf8_lossy(&output.stdout).trim().to_string()

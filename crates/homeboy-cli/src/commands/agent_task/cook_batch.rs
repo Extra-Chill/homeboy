@@ -20,7 +20,6 @@
 use homeboy_engine_primitives::identifier::{slugify, SlugStyle};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use homeboy::core::workflow::definition::Join;
 use homeboy::core::workflow::{WorkflowDefinition, WORKFLOW_SCHEMA};
@@ -463,10 +462,15 @@ pub(super) fn batch_prepare(args: AgentTaskBatchPrepareArgs) -> CmdResult<Value>
         None,
     )?;
     // Resolve the base once: every child is cut from this exact commit.
-    let _ = git(&path, &["fetch", "--quiet", "origin", &resolution.base]);
-    let base_sha = git(
+    let _ = homeboy_core::git::run_git_trimmed(
+        &path,
+        &["fetch", "--quiet", "origin", &resolution.base],
+        "inspect Cook checkout",
+    );
+    let base_sha = homeboy_core::git::run_git_trimmed(
         &path,
         &["rev-parse", &format!("{}^{{commit}}", resolution.from)],
+        "inspect Cook checkout",
     )?;
 
     let children = issues
@@ -532,7 +536,7 @@ fn prepare_workspace_bundle(runner: &str, repository: &Path, base_sha: &str) -> 
     };
     let checkout: PathBuf = staging.path().join(format!("base-{}", &base_sha[..12]));
     let checkout_arg = checkout.display().to_string();
-    if let Err(error) = git(
+    if let Err(error) = homeboy_core::git::run_git_trimmed(
         repository,
         &[
             "worktree",
@@ -542,6 +546,7 @@ fn prepare_workspace_bundle(runner: &str, repository: &Path, base_sha: &str) -> 
             &checkout_arg,
             base_sha,
         ],
+        "inspect Cook checkout",
     ) {
         return bundle_failure(runner, base_sha, error.message);
     }
@@ -560,9 +565,10 @@ fn prepare_workspace_bundle(runner: &str, repository: &Path, base_sha: &str) -> 
         },
         &homeboy::runner::runners::WorkspaceControl::default(),
     );
-    let _ = git(
+    let _ = homeboy_core::git::run_git_trimmed(
         repository,
         &["worktree", "remove", "--force", &checkout_arg],
+        "inspect Cook checkout",
     );
     match synced {
         Ok((output, _)) => json!({
@@ -583,23 +589,6 @@ fn bundle_failure(runner: &str, base_sha: &str, error: String) -> Value {
         "source_sha": base_sha,
         "error": homeboy::core::redaction::redact_string(&error),
     })
-}
-
-fn git(path: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(path)
-        .args(args)
-        .output()
-        .map_err(|error| Error::internal_io(error.to_string(), Some("run git".into())))?;
-    if !output.status.success() {
-        return Err(Error::internal_unexpected(format!(
-            "git {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 /// Whether an `agent-task status`/`diagnose` or `runs show` id names a
@@ -952,11 +941,11 @@ mod tests {
             let origin = home.path().join("origin.git");
             let checkout = home.path().join("extrachill-events");
             let run = |dir: &Path, args: &[&str]| {
-                let status = std::process::Command::new("git")
-                    .args(["-c", "user.name=t", "-c", "user.email=t@t"])
-                    .args(args)
-                    .current_dir(dir)
-                    .status()
+                let status = homeboy_test_support::git::GitFixture::new(dir.as_ref())
+                    .try_execute(
+                        &[&["-c", "user.name=t", "-c", "user.email=t@t"][..], args].concat(),
+                    )
+                    .map(|output| output.status)
                     .unwrap();
                 assert!(status.success(), "git {args:?}");
             };
