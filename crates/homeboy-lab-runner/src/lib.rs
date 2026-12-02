@@ -531,8 +531,8 @@ pub use homeboy_refresh::{
 };
 pub use job_preparation::register as register_runner_job_preparation_provider;
 pub use lab::offload::{
-    hydrate_runner_workspace_dependencies, hydration_failure_error, lab_offload_materialization_root,
-    preaccept_cook_runner, LabWorkspaceHydrationStep,
+    hydrate_runner_workspace_dependencies, hydration_failure_error, preaccept_cook_runner,
+    LabWorkspaceHydrationStep,
 };
 pub use lab::secrets::{
     agent_task_runner_provider_secret_env_names,

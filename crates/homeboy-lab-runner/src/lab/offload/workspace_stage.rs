@@ -207,16 +207,6 @@ pub(crate) fn workspace_command_cwd(workspace: &str, review_subdirectory: Option
     }
 }
 
-/// Keep durable replay's content identity on the same tree that staging transfers.
-pub fn lab_offload_materialization_root(
-    contract: &LabOffloadCommand,
-    args: &[String],
-    source_path: &Path,
-) -> PathBuf {
-    review_test_workspace_scope(contract, args, source_path)
-        .map_or_else(|| source_path.to_path_buf(), |(root, _)| root)
-}
-
 fn review_test_workspace_scope(
     contract: &LabOffloadCommand,
     args: &[String],
