@@ -13,23 +13,38 @@
 //! different values, the merge refuses, except for `*_at` timestamps, which
 //! take the later value.
 //!
-//! Only progress is rebased over. When the concurrent writer changed the run
-//! state, the Lab handoff, execution custody, or workspace ownership, the caller decided from a
-//! run that no longer exists and its commit keeps the conflict.
+//! A concurrent change to the run state, the Lab handoff, execution custody,
+//! or workspace ownership is rebased over like any other progress: the merged
+//! record keeps the stored values the caller did not change, and the typed
+//! transition then re-validates against the fresh record, so a transition that
+//! is no longer valid still refuses. A run that became terminal, or whose Lab
+//! handoff was accepted, released or expired, after the caller read it keeps
+//! the conflict: the caller decided from a run that no longer exists.
 
 use serde_json::{Map, Value};
 
 use super::AgentTaskRunRecord;
 
 /// `prepared` rebased onto `stored`, or `None` when `prepared` carries no
-/// read base, the concurrent writer moved state or ownership, or both writers
-/// changed the same field differently.
+/// read base, the concurrent writer terminalized the run or moved its Lab
+/// handoff, or both writers changed the same field differently.
 pub(crate) fn rebase_onto(
     prepared: &AgentTaskRunRecord,
     stored: &AgentTaskRunRecord,
 ) -> Option<AgentTaskRunRecord> {
     let base = prepared.read_base.0.as_deref()?;
-    if super::terminal_transition::ownership_change(base, stored).is_some() {
+    let handoff = |record: &AgentTaskRunRecord| {
+        record.lab_handoff.as_ref().map(|handoff| {
+            (
+                handoff.state,
+                handoff.runner_id.clone(),
+                handoff.runner_job_id.clone(),
+            )
+        })
+    };
+    if (stored.state().is_terminal() && !base.state().is_terminal())
+        || handoff(stored) != handoff(base)
+    {
         return None;
     }
     let value = |record: &AgentTaskRunRecord| {
