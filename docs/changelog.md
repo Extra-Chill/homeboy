@@ -4,6 +4,18 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.517.3] - 2026-12-02
+
+### Changed
+- store runner and promotion custody as typed run owners
+- seal detached handoff and Cook continuation behind typed transitions
+
+### Fixed
+- scope Cook dependency hydration to verify gates and classify install failures as runner faults
+- make --preview refuse a Cook without operator gates exactly like the real run
+- stop recording Cook notifications as delivered when the transport never confirmed them
+- skip candidate-added files in --changed-since baseline measurement
+
 ## [0.517.2] - 2026-12-01
 
 ### Fixed
