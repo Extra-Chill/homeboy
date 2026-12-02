@@ -360,6 +360,19 @@ fn candidate_from_workspace_with_parent(
             })?,
         );
     }
+    // A merge the provider staged but did not commit (`git merge --no-commit`,
+    // or a resolved conflict) is still a merge: keep its merged-in parents
+    // instead of flattening the target's content onto HEAD (#16527).
+    let pending = homeboy_core::git::pending_merge(root).map_err(|error| HarvestError::Git {
+        command: "read MERGE_HEAD".to_string(),
+        cwd: root.to_path_buf(),
+        message: error.to_string(),
+    })?;
+    for merged in &pending {
+        if !parents.contains(merged) && !git_is_ancestor(root, merged, &parents[0])? {
+            parents.push(merged.clone());
+        }
+    }
     let index = homeboy_core::git::private_index(root).map_err(|error| HarvestError::Git {
         command: "create candidate harvest Git index".to_string(),
         cwd: root.to_path_buf(),
@@ -375,7 +388,10 @@ fn candidate_from_workspace_with_parent(
     }
     // A clean committed destination is already an immutable candidate; do not
     // manufacture an empty child commit merely because the provider was a no-op.
-    if parent.is_none() && tree == git_output(root, &["rev-parse", "HEAD^{tree}"])? {
+    if parent.is_none()
+        && pending.is_empty()
+        && tree == git_output(root, &["rev-parse", "HEAD^{tree}"])?
+    {
         return candidate_from_committed_head(root, base, run_id, commit);
     }
     let candidate_sha = write_candidate_commit(root, &tree, &parents, &head, commit)?;
@@ -2279,6 +2295,104 @@ mod committed_harvest_tests {
                 "rebased_head_merged"
             );
             assert_eq!(outcome.metadata["candidate_rebased_head_sha"], head);
+        }
+    }
+
+    /// #16527: a PR rework that merged the moved target branch (with its
+    /// release changelog commit) is a merge-shaped candidate, and its gates
+    /// diff only the PR's own changes, even when this checkout's target ref is
+    /// older than the target the provider merged.
+    #[test]
+    fn pr_rework_merging_the_moved_target_keeps_both_parents_and_gates_only_pr_changes() {
+        for case in ["merge_commit", "dirty_merge_commit", "staged_merge"] {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let (workspace, _) = candidate_attempt_repo(temp.path());
+            std::fs::create_dir_all(workspace.join("docs")).unwrap();
+            std::fs::write(workspace.join("docs/CHANGELOG.md"), "# v1\n").unwrap();
+            std::fs::write(workspace.join("tests.txt"), "base test\n").unwrap();
+            git(&workspace, &["add", "."]);
+            git(&workspace, &["commit", "-m", "release: v1"]);
+            // The checkout's target ref was fetched before the target moved.
+            let stale_target = git(&workspace, &["rev-parse", "HEAD"]);
+            git(
+                &workspace,
+                &["update-ref", "refs/remotes/origin/main", &stale_target],
+            );
+            git(&workspace, &["checkout", "-b", "pr"]);
+            std::fs::write(workspace.join("feature.txt"), "pr feature\n").unwrap();
+            std::fs::write(workspace.join("tests.txt"), "base test\npr test\n").unwrap();
+            git(&workspace, &["add", "."]);
+            git(&workspace, &["commit", "-m", "feat: pr"]);
+            let pr_head = git(&workspace, &["rev-parse", "HEAD"]);
+            git(&workspace, &["checkout", "main"]);
+            std::fs::write(workspace.join("docs/CHANGELOG.md"), "# v2\n# v1\n").unwrap();
+            std::fs::write(workspace.join("trunk.txt"), "trunk\n").unwrap();
+            std::fs::write(workspace.join("tests.txt"), "base test\ntrunk test\n").unwrap();
+            git(&workspace, &["add", "."]);
+            git(&workspace, &["commit", "-m", "release: v2"]);
+            let target = git(&workspace, &["rev-parse", "HEAD"]);
+
+            // The provider merges the target into the PR head and resolves
+            // the conflict both sides made in the same file.
+            git(&workspace, &["checkout", "--detach", &pr_head]);
+            let merge = Command::new("git")
+                .args(["merge", "--no-ff", "--no-edit", "main"])
+                .current_dir(&workspace)
+                .output()
+                .unwrap();
+            assert!(!merge.status.success(), "the fixture merge conflicts");
+            std::fs::write(
+                workspace.join("tests.txt"),
+                "base test\npr test\ntrunk test\n",
+            )
+            .unwrap();
+            git(&workspace, &["add", "tests.txt"]);
+            if case != "staged_merge" {
+                git(&workspace, &["commit", "--no-edit"]);
+            }
+            if case == "dirty_merge_commit" {
+                std::fs::write(workspace.join("feature.txt"), "reworked\n").unwrap();
+            }
+
+            let mut running =
+                committed_harvest_running_task(temp.path(), &workspace, None, pr_head.clone());
+            running.request.workspace.task_url =
+                Some("https://github.com/example/repo/pull/42".into());
+            let candidate = harvested_candidate(&running).expect(case);
+            let sha = candidate.candidate_sha.as_str();
+            assert_eq!(candidate.base_sha, pr_head);
+            assert_eq!(candidate.tree_sha, final_worktree_tree(&workspace));
+            let merge_commit = if case == "dirty_merge_commit" {
+                git(&workspace, &["rev-parse", &format!("{sha}^")])
+            } else {
+                sha.to_string()
+            };
+            assert_eq!(
+                git(&workspace, &["show", "-s", "--format=%P", &merge_commit]),
+                format!("{pr_head} {target}"),
+                "{case}: the merge keeps the PR head and the target as parents"
+            );
+            assert_eq!(
+                homeboy_core::git::merged_parents(&workspace, &pr_head, sha).unwrap(),
+                vec![target.clone()],
+                "{case}"
+            );
+
+            let gate_base = crate::agent_task_service::rebased_gate_base(
+                &workspace,
+                &pr_head,
+                sha,
+                Some("main"),
+            );
+            assert_eq!(gate_base, target, "{case}");
+            assert_eq!(
+                git(
+                    &workspace,
+                    &["diff", "--name-only", &format!("{gate_base}...{sha}")]
+                ),
+                "feature.txt\ntests.txt",
+                "{case}: the target's changelog and files are not candidate edits"
+            );
         }
     }
 
