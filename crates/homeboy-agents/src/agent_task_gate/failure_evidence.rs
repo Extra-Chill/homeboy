@@ -1,5 +1,18 @@
 use super::*;
 
+/// When and where a supervised gate ran: its execution time since spawn, the
+/// time it waited before spawn (queue, admission, locks, setup), and the host
+/// pressure sampled when supervision stopped it.
+pub(super) struct GateBudgetTiming<'a> {
+    pub executed: Duration,
+    pub queued: Duration,
+    pub host_pressure: &'a serde_json::Value,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "supervision evidence names the command, its output, and its timing"
+)]
 pub(super) fn gate_budget_failure_evidence(
     command: &str,
     exit_code: i32,
@@ -8,11 +21,20 @@ pub(super) fn gate_budget_failure_evidence(
     termination: AgentTaskGateTermination,
     progress_instrumented: bool,
     budget: Option<Duration>,
+    timing: &GateBudgetTiming<'_>,
 ) -> Option<AgentTaskGateFailureEvidence> {
     let cause = match termination {
         AgentTaskGateTermination::TimedOut => format!(
-            "wall-clock limit of {} ms exceeded; killed (timed_out)",
-            budget.unwrap_or_default().as_millis()
+            "wall-clock limit of {} ms exceeded; killed (timed_out); executed {} ms after {} ms queued before spawn (not charged to the budget); host at kill: {}{}",
+            budget.unwrap_or_default().as_millis(),
+            timing.executed.as_millis(),
+            timing.queued.as_millis(),
+            telemetry::host_pressure_summary(timing.host_pressure),
+            if telemetry::host_contended(timing.host_pressure) {
+                "; infrastructure contention, not a hang"
+            } else {
+                ""
+            }
         ),
         AgentTaskGateTermination::NoProgress => format!(
             "{} for {} ms; killed (no_progress)",
@@ -66,6 +88,7 @@ pub(crate) fn gate_failure_evidence(
         None
     } else {
         homeboy_gate_setup_failure(exit_code, stdout, stderr)
+            .or_else(|| homeboy_gate_comparison_ref_unresolved(stdout, stderr))
     };
     // Concrete failures outrank bare signature mentions, but not diagnostics.
     let environment_error = environment_error_line(stdout, stderr, !failed_tests.is_empty());
@@ -517,6 +540,31 @@ pub(crate) fn homeboy_gate_setup_failure(
                 .or_else(|| text(result.get("summary")))
                 .or_else(|| text(error.pointer("/failure_digest/summary")))
                 .unwrap_or_else(|| code.to_string()),
+        )
+    })
+}
+
+/// A nested Homeboy gate whose comparison ref (`--changed-since origin/main`)
+/// does not resolve in the gate checkout failed on the checkout's refs and
+/// remote, before it judged any changed file. The same candidate passes where
+/// the ref exists, so this is the gate environment, never candidate feedback
+/// (#19797). Returns the Homeboy error message.
+fn homeboy_gate_comparison_ref_unresolved(stdout: &str, stderr: &str) -> Option<String> {
+    [stdout, stderr].into_iter().find_map(|stream| {
+        let result = serde_json::from_str::<serde_json::Value>(stream.trim()).ok()?;
+        if result.get("success") != Some(&serde_json::Value::Bool(false)) {
+            return None;
+        }
+        let error = result.get("diagnostics").or_else(|| result.get("error"))?;
+        error
+            .get("details")?
+            .get(homeboy_core::git::CHANGED_SINCE_REF_UNRESOLVED)?;
+        Some(
+            error
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("Homeboy could not resolve the gate's comparison ref")
+                .to_string(),
         )
     })
 }

@@ -732,24 +732,38 @@ pub(super) fn resolve_cook_pull_request(args: &mut AgentTaskCookArgs) -> homeboy
     if args.dispatch.workspace.is_none() && args.dispatch.cwd.is_none() {
         if let Some(repo) = cook_provision_repository(args) {
             let handle = homeboy::core::worktree_provider::native_handle_for_branch(&repo, &head)?;
-            if args
-                .to_worktree
-                .as_deref()
-                .is_some_and(|value| value != handle)
-            {
-                return Err(homeboy::core::Error::validation_invalid_argument(
-                    "to_worktree",
-                    "explicit Cook --to-worktree must match the existing pull request head",
-                    args.to_worktree.clone(),
-                    None,
-                ));
-            }
-            args.to_worktree = Some(handle);
+            args.to_worktree = match args.to_worktree.take() {
+                Some(supplied) if supplied == handle || checkout_on_branch(&supplied, &head)? => {
+                    Some(supplied)
+                }
+                Some(supplied) => {
+                    eprintln!(
+                        "cook: --to-worktree {supplied} does not name pull request head {head}; using {handle}"
+                    );
+                    Some(handle)
+                }
+                None => Some(handle),
+            };
         }
     }
     args.base = Some(base);
     args.head = Some(head);
     Ok(())
+}
+
+/// Whether a supplied worktree (path or workspace handle) is an existing
+/// checkout of `branch`, so a PR-URL Cook can adopt it as the destination.
+fn checkout_on_branch(worktree: &str, branch: &str) -> homeboy::core::Result<bool> {
+    let path = if Path::new(worktree).is_dir() {
+        PathBuf::from(worktree)
+    } else if let Some(record) =
+        homeboy::core::worktree::resolve_workspace_ref_if_present(worktree)?
+    {
+        PathBuf::from(record.path())
+    } else {
+        return Ok(false);
+    };
+    Ok(path.is_dir() && homeboy::core::git::current_branch(&path).as_deref() == Some(branch))
 }
 
 pub(super) fn cook_pull_request_refs(

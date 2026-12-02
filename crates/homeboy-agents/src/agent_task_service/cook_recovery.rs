@@ -60,8 +60,15 @@ pub enum CookRecoveryStep {
     Relaunch,
     /// The previous `recover` already performed `repeated` from this exact
     /// durable state and left it unchanged. Performing it again would loop, so
-    /// recovery names the `blocker` instead (#17650).
-    Blocked { repeated: String, blocker: String },
+    /// recovery names the `blocker` instead (#17650). `attempts` names the
+    /// attempts whose recovery reproduced the identical deterministic blocker
+    /// on the identical candidate (#19788).
+    Blocked {
+        repeated: String,
+        blocker: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attempts: Vec<String>,
+    },
     /// Nothing `recover` can perform; `reason` names what is required.
     None { reason: String },
 }
@@ -242,10 +249,19 @@ pub(crate) fn regate_recovery_command(id: &str) -> String {
 pub(crate) fn cook_recovery_step(inputs: &CookRecoveryInputs<'_>) -> CookRecoveryStep {
     let step = decide_cook_recovery_step(inputs);
     match (inputs.no_progress, step.action_name()) {
-        (Some(previous), Some(action)) if previous.step == action => CookRecoveryStep::Blocked {
-            repeated: action.to_string(),
-            blocker: previous.blocker.clone(),
-        },
+        // A reproduced deterministic blocker blocks every step that would act
+        // on the same candidate again; only reconciling a held claim is not a
+        // repeat of the recovery (#19788).
+        (Some(previous), Some(action))
+            if previous.step == action
+                || (previous.fingerprint.is_some() && action != "reconcile") =>
+        {
+            CookRecoveryStep::Blocked {
+                repeated: previous.step.clone(),
+                blocker: previous.blocker.clone(),
+                attempts: previous.attempts.clone(),
+            }
+        }
         _ => step,
     }
 }
@@ -1010,7 +1026,35 @@ pub struct CookRecoveryReport {
 /// Exit code for a report whose step is [`CookRecoveryStep::None`], declaring
 /// the step's reason as the failure cause when the exit is nonzero.
 fn finish_without_step(mut report: CookRecoveryReport) -> (CookRecoveryReport, i32) {
-    if let CookRecoveryStep::Blocked { repeated, blocker } = &report.step {
+    if let CookRecoveryStep::Blocked {
+        repeated,
+        blocker,
+        attempts,
+    } = &report.step
+    {
+        if !attempts.is_empty() {
+            let operator_action = format!(
+                "fix the blocker (or the gate that reports it), then run `homeboy agent-task recover {cook} --unblock`; re-gate with corrected gates via `homeboy agent-task recover {cook} --regate --verify '<COMMAND>'`; or cancel the Cook with `homeboy agent-task cancel {cook}`",
+                cook = report.cook_id,
+            );
+            report.failure = Some(serde_json::json!({
+                "code": RECOVERY_NO_PROGRESS_CODE,
+                "message": format!(
+                    "recovery made no progress: `{repeated}` from attempt(s) {attempts} reproduced the identical deterministic blocker on the identical candidate: {blocker}. Recovering again would repeat it; {operator_action}.",
+                    attempts = attempts.join(", "),
+                    blocker = blocker.trim_end_matches('.'),
+                ),
+                "details": {
+                    "status": report.status,
+                    "run_id": report.run_id,
+                    "repeated_step": repeated,
+                    "blocker": blocker,
+                    "attempts": attempts,
+                    "operator_action": operator_action,
+                },
+            }));
+            return (report, 1);
+        }
         report.failure = Some(serde_json::json!({
             "code": "agent_task.recover_blocked",
             "message": format!(
@@ -1848,6 +1892,7 @@ fn recover_cook_once(
         report.status.clone(),
         report.step.clone(),
     );
+    note_recovery_attempt(&report.cook_id, run_id, &report.step);
     let result = (|| {
         Ok(match &report.step {
             CookRecoveryStep::Regate => performer.regate(run_id, &regate_inputs)?,
@@ -2275,6 +2320,7 @@ fn plan_recovery_step(
         );
     if !preflight && (continuation || report.step == CookRecoveryStep::Regate) {
         if let Some(admission) = performer.admit_step(&report, &overrides)? {
+            note_recovery_attempt(&report.cook_id, &report.run_id, &report.step);
             let mut report = report;
             report.status = admission["status"].as_str().unwrap_or("admitted").into();
             report.admission = Some(admission);
@@ -2531,6 +2577,189 @@ pub(crate) struct CookRecoveryNoProgress {
     /// The environment the step ran in, from [`recovery_environment`].
     #[serde(default)]
     pub environment: String,
+    /// Set when recovery reproduced the identical deterministic blocker on
+    /// the identical candidate, whatever step it took (#19788).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    /// The attempts whose recovery reproduced that blocker.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<String>,
+}
+
+/// Failure code of a `recover` refused because recovery reproduced the
+/// identical deterministic blocker on the identical candidate (#19788).
+pub const RECOVERY_NO_PROGRESS_CODE: &str = "agent_task.recovery_no_progress";
+
+const BLOCKER_LEDGER: &str = "recover-blocker-ledger.json";
+
+/// The deterministic blocker an attempt stopped on: its first failed gate's
+/// code, gate and normalized message, bound to the candidate and base it
+/// judged. `evidence` identifies the gate run that reported it, so a fresh
+/// gate run reporting the same blocker is told apart from the same report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecoveryBlocker {
+    fingerprint: String,
+    message: String,
+    evidence: String,
+}
+
+fn recovery_blocker(record: &agent_task_lifecycle::AgentTaskRunRecord) -> Option<RecoveryBlocker> {
+    use sha2::{Digest, Sha256};
+    let promotion = super::recorded_promotion_report(&record.metadata)
+        .ok()
+        .flatten()?;
+    let diagnostic = super::cook_promotion::gate_failure_diagnostic(&promotion, &record.run_id)?;
+    let candidate = promotion
+        .pointer("/candidate/candidate_sha")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            record
+                .candidate
+                .as_ref()
+                .map(|candidate| candidate.candidate_sha.clone())
+        })?;
+    let base = promotion
+        .pointer("/candidate/base_sha")
+        .or_else(|| promotion.pointer("/verified_base/sha"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let message = diagnostic["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let gate = diagnostic
+        .pointer("/details/gate")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let code = diagnostic["class"].as_str().unwrap_or_default();
+    let digest = |text: &str| format!("{:x}", Sha256::digest(text.as_bytes()));
+    Some(RecoveryBlocker {
+        fingerprint: digest(&format!(
+            "{code}\n{gate}\n{}\n{candidate}\n{base}",
+            normalize_blocker_message(&message)
+        )),
+        message,
+        evidence: digest(&format!("{}\n{promotion}", record.run_id)),
+    })
+}
+
+/// Blocker text without the run-specific numbers (durations, line counts,
+/// timestamps) and whitespace that differ between identical failures.
+fn normalize_blocker_message(message: &str) -> String {
+    let mut normalized = String::with_capacity(message.len());
+    let mut in_digits = false;
+    for ch in message.chars() {
+        if ch.is_ascii_digit() {
+            if !in_digits {
+                normalized.push('#');
+            }
+            in_digits = true;
+            continue;
+        }
+        in_digits = false;
+        normalized.push(ch);
+    }
+    normalized
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// The blocker each recovery step started from (#19788).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RecoveryBlockerLedger {
+    fingerprint: String,
+    /// The gate run the latest step started from.
+    evidence: String,
+    /// Controller build; an upgraded controller tries again.
+    controller: String,
+    steps: Vec<String>,
+    attempts: Vec<String>,
+}
+
+fn controller_build() -> String {
+    homeboy_core::build_identity::current().display.to_string()
+}
+
+/// Record the blocker a recovery step is about to act on. A step from the
+/// same blocker extends the ledger; any other state replaces or clears it.
+fn note_recovery_attempt(cook_id: &str, run_id: &str, step: &CookRecoveryStep) {
+    let Ok(store) = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment() else {
+        return;
+    };
+    let path = store.cook_dir(cook_id).join(BLOCKER_LEDGER);
+    let Some(blocker) = agent_task_lifecycle::exact_record(run_id)
+        .ok()
+        .as_ref()
+        .and_then(recovery_blocker)
+    else {
+        let _ = std::fs::remove_file(path);
+        return;
+    };
+    let controller = controller_build();
+    let step = step.action_name().unwrap_or("recover").to_string();
+    let ledger = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<RecoveryBlockerLedger>(&bytes).ok())
+        .filter(|ledger| {
+            ledger.fingerprint == blocker.fingerprint && ledger.controller == controller
+        })
+        .map(|mut ledger| {
+            ledger.evidence = blocker.evidence.clone();
+            ledger.steps.push(step.clone());
+            if !ledger.attempts.iter().any(|attempt| attempt == run_id) {
+                ledger.attempts.push(run_id.to_string());
+            }
+            ledger
+        })
+        .unwrap_or_else(|| RecoveryBlockerLedger {
+            fingerprint: blocker.fingerprint.clone(),
+            evidence: blocker.evidence.clone(),
+            controller,
+            steps: vec![step],
+            attempts: vec![run_id.to_string()],
+        });
+    if let (Some(parent), Ok(bytes)) = (path.parent(), serde_json::to_vec_pretty(&ledger)) {
+        let staged = path.with_extension("json.tmp");
+        let _ = std::fs::create_dir_all(parent)
+            .and_then(|()| std::fs::write(&staged, bytes))
+            .and_then(|()| std::fs::rename(&staged, &path));
+    }
+}
+
+/// The previous recovery started from the blocker `record` reports now, and a
+/// fresh gate run on the same candidate reproduced it (#19788).
+fn reproduced_blocker(
+    lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    cook_id: &str,
+    record: &agent_task_lifecycle::AgentTaskRunRecord,
+) -> Option<CookRecoveryNoProgress> {
+    let path = lifecycle_store.cook_dir(cook_id).join(BLOCKER_LEDGER);
+    let ledger: RecoveryBlockerLedger = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    let blocker = recovery_blocker(record)?;
+    if ledger.fingerprint != blocker.fingerprint
+        || ledger.evidence == blocker.evidence
+        || ledger.controller != controller_build()
+    {
+        return None;
+    }
+    let mut attempts = ledger.attempts;
+    if !attempts.iter().any(|attempt| *attempt == record.run_id) {
+        attempts.push(record.run_id.clone());
+    }
+    Some(CookRecoveryNoProgress {
+        run_id: record.run_id.clone(),
+        status: agent_task_lifecycle::CookRunState::of(record)
+            .status
+            .to_string(),
+        step: ledger.steps.last().cloned().unwrap_or_default(),
+        blocker: blocker.message,
+        environment: String::new(),
+        fingerprint: Some(blocker.fingerprint),
+        attempts,
+    })
 }
 
 /// The execution environment a recovery step depends on beyond the Cook's own
@@ -2586,14 +2815,19 @@ pub(crate) fn matching_no_progress(
 ) -> Option<CookRecoveryNoProgress> {
     let record = record?;
     let path = lifecycle_store.cook_dir(cook_id).join(NO_PROGRESS_MARKER);
-    let marker: CookRecoveryNoProgress = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    (marker.run_id == record.run_id
-        && agent_task_lifecycle::CookRunState::of(record)
-            .status
-            .to_string()
-            == marker.status
-        && marker.environment == recovery_environment())
-    .then_some(marker)
+    let marker = std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<CookRecoveryNoProgress>(&bytes).ok());
+    marker
+        .filter(|marker| {
+            marker.run_id == record.run_id
+                && agent_task_lifecycle::CookRunState::of(record)
+                    .status
+                    .to_string()
+                    == marker.status
+                && marker.environment == recovery_environment()
+        })
+        .or_else(|| reproduced_blocker(lifecycle_store, cook_id, record))
 }
 
 fn no_progress_path(id: &str) -> Option<std::path::PathBuf> {
@@ -2607,6 +2841,7 @@ fn no_progress_path(id: &str) -> Option<std::path::PathBuf> {
 
 fn clear_no_progress_for(id: &str) {
     if let Some(path) = no_progress_path(id) {
+        let _ = std::fs::remove_file(path.with_file_name(BLOCKER_LEDGER));
         let _ = std::fs::remove_file(path);
     }
 }
@@ -2663,6 +2898,8 @@ fn record_recovery_progress(
         step: action.to_string(),
         blocker,
         environment: recovery_environment(),
+        fingerprint: None,
+        attempts: Vec::new(),
     };
     if let (Some(parent), Ok(bytes)) = (path.parent(), serde_json::to_vec_pretty(&marker)) {
         let staged = path.with_extension("json.tmp");

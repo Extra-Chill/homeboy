@@ -90,10 +90,10 @@ struct GateExecution<'a> {
     timeout: Option<Duration>,
     supervision: Option<&'a GateSupervision>,
     baseline_timeout_diagnostic: bool,
-    /// Absolute end of the whole gate. A Lab gate's dependency setup and its
-    /// command share one budget, so the command's wall-clock limit (even a
-    /// declared plan's own suite timeout) never runs past it (#16938).
-    deadline: Option<Instant>,
+    /// Time the gate waited before its process spawned (queue, admission,
+    /// locks, Lab dependency setup). Evidence only: the wall-clock budget
+    /// starts at spawn, so this never consumes it (#19792).
+    queued: Duration,
     /// Host-slot CPU share the gate process tree is pinned to, so `nproc`
     /// inside the gate reports the share rather than every host CPU (#18833).
     cpus: Option<&'a [usize]>,
@@ -1724,6 +1724,19 @@ impl AgentTaskGateReport {
                 self.termination,
                 AgentTaskGateTermination::TimedOut | AgentTaskGateTermination::NoProgress
             )
+    }
+
+    /// Whether supervision stopped this gate at its wall-clock limit while the
+    /// host was contended at kill time ([`telemetry::host_contended`]). Such a
+    /// timeout is infrastructure contention: a re-gate under identical
+    /// conditions would only repeat it (#19792).
+    pub fn timed_out_under_contention(&self) -> bool {
+        self.termination == AgentTaskGateTermination::TimedOut
+            && self
+                .environment
+                .host_pressure_end
+                .as_ref()
+                .is_some_and(telemetry::host_contended)
     }
 
     /// Whether the gate environment failed before the command reached a

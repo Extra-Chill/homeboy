@@ -4264,46 +4264,48 @@ mod tests {
 
     #[test]
     fn local_execution_persists_terminal_state_cleanup_and_candidate_artifacts() {
-        let context = homeboy_core::test_support::HermeticTestContext::new();
-        let store = agent_task_lifecycle::AgentTaskLifecycleStore::new(context.path_roots());
-        let workspace = tempfile::tempdir().expect("workspace");
-        initialize_workspace(workspace.path());
-        let run_id = "same-local-follow-up-run";
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let context = homeboy_core::test_support::HermeticTestContext::new();
+            let store = agent_task_lifecycle::AgentTaskLifecycleStore::new(context.path_roots());
+            let workspace = tempfile::tempdir().expect("workspace");
+            initialize_workspace(workspace.path());
+            let run_id = "same-local-follow-up-run";
 
-        let result = run_loaded_plan_with_derived_cook_baseline_in_store(
-            &store,
-            one_task_plan("first-local-follow-up", workspace.path()),
-            Some(run_id),
-            Arc::new(SuccessfulExecutor),
-            None,
-            Some(HarvestExecutionContext::default()),
-        )
-        .expect("execute through the explicit lifecycle store");
-        assert_eq!(result.exit_code, 0);
+            let result = run_loaded_plan_with_derived_cook_baseline_in_store(
+                &store,
+                one_task_plan("first-local-follow-up", workspace.path()),
+                Some(run_id),
+                Arc::new(SuccessfulExecutor),
+                None,
+                Some(HarvestExecutionContext::default()),
+            )
+            .expect("execute through the explicit lifecycle store");
+            assert_eq!(result.exit_code, 0);
 
-        let record = store.read_record(run_id).expect("rooted terminal record");
-        assert_eq!(
-            record.state(),
-            homeboy_lifecycle_contract::RunExecutionState::Succeeded
-        );
-        assert_eq!(
-            record.metadata["provider_executions"][0]["state"],
-            "succeeded"
-        );
-        assert!(
-            record.metadata["provider_executions"][0]["post_provider_cleanup_finished_at"]
-                .is_string()
-        );
-        let aggregate = store.read_aggregate(run_id).expect("rooted aggregate");
-        assert!(aggregate.outcomes[0].candidate.is_some());
-        assert!(aggregate.outcomes[0]
-            .artifacts
-            .iter()
-            .filter_map(|artifact| artifact.path.as_deref())
-            .all(|path| Path::new(path).starts_with(store.artifact_root())));
-        let scratch_index = store.data_root().join("controller-scratch/resources.json");
-        let scratch = std::fs::read_to_string(scratch_index).expect("rooted scratch index");
-        assert!(scratch.contains(run_id));
+            let record = store.read_record(run_id).expect("rooted terminal record");
+            assert_eq!(
+                record.state(),
+                homeboy_lifecycle_contract::RunExecutionState::Succeeded
+            );
+            assert_eq!(
+                record.metadata["provider_executions"][0]["state"],
+                "succeeded"
+            );
+            assert!(
+                record.metadata["provider_executions"][0]["post_provider_cleanup_finished_at"]
+                    .is_string()
+            );
+            let aggregate = store.read_aggregate(run_id).expect("rooted aggregate");
+            assert!(aggregate.outcomes[0].candidate.is_some());
+            assert!(aggregate.outcomes[0]
+                .artifacts
+                .iter()
+                .filter_map(|artifact| artifact.path.as_deref())
+                .all(|path| Path::new(path).starts_with(store.artifact_root())));
+            let scratch_index = store.data_root().join("controller-scratch/resources.json");
+            let scratch = std::fs::read_to_string(scratch_index).expect("rooted scratch index");
+            assert!(scratch.contains(run_id));
+        });
     }
 
     #[test]

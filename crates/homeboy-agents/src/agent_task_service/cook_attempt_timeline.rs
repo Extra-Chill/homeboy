@@ -157,7 +157,14 @@ fn record_state(record: &crate::agent_task_lifecycle::AgentTaskRunRecord) -> Str
 /// Wall time of the attempt's provider executions still running. Their
 /// `agent` span is recorded only when they finish, so without this a Cook
 /// whose provider has worked for half an hour reports `agent 0.0m`.
+///
+/// A finished attempt runs no provider: an execution it still lists as
+/// `running` was interrupted, and counting it up to now would bill the wait
+/// between recoveries (or in a queue) as agent time (#19788).
 fn running_provider_ms(record: &crate::agent_task_lifecycle::AgentTaskRunRecord) -> u64 {
+    if record.state().is_terminal() {
+        return 0;
+    }
     let now = chrono::Utc::now();
     record.metadata["provider_executions"]
         .as_array()
@@ -477,6 +484,39 @@ mod tests {
             let agent_ms = timeline[0].agent_ms.expect("running provider time");
             assert!((25 * 60_000..26 * 60_000).contains(&agent_ms), "{agent_ms}");
             assert!(timeline[0].summary_line().contains("agent 25.0m"));
+        });
+    }
+
+    /// #19788: an attempt that stopped (here awaiting recovery) runs no
+    /// provider, so an interrupted execution it still lists as running is not
+    /// billed as agent time up to now; only its recorded provider span counts.
+    #[test]
+    fn cook_attempt_timeline_does_not_bill_waits_after_a_stopped_attempt_as_agent_time() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let store = AgentTaskLifecycleStore::from_environment().expect("store");
+            let cook = "stopped-agent-cook";
+            record_attempt(
+                &store,
+                cook,
+                1,
+                &[("provider.command", 0, 180_000)],
+                json!([]),
+            );
+            let run_id = format!("{cook}-attempt-1");
+            let started = chrono::Utc::now() - chrono::Duration::hours(147);
+            store
+                .mutate_record(&run_id, |record| {
+                    record.metadata["provider_executions"] = json!([
+                        {"key": "task:1", "state": "running", "started_at": started.to_rfc3339()},
+                    ]);
+                    record.set_state_for_test(RunExecutionState::CandidateRecoverable);
+                    true
+                })
+                .expect("stop attempt");
+
+            let timeline = cook_attempt_timeline_in_store(&store, cook).expect("timeline");
+
+            assert_eq!(timeline[0].agent_ms, Some(180_000));
         });
     }
 

@@ -1382,7 +1382,17 @@ pub(super) fn run_materialized_provider_command_once(
                     next_workspace_progress_check_ms =
                         elapsed_ms.saturating_add(workspace_progress_check_interval_ms);
                     let current_activity = child.descendant_activity();
-                    if current_activity.advanced_since(&descendant_activity) {
+                    // Descendant CPU/I-O is the provider's work only while it
+                    // waits on a tool call: a long `npm test` writing a log is
+                    // progress. With no tool call in flight, an idle agent tree's
+                    // timer wakeups and keepalive reads must not hold the
+                    // liveness window open (#19753).
+                    if current_activity.advanced_since(&descendant_activity)
+                        && super::pi_response::tool_call_may_be_in_flight(
+                            &request.artifacts_path,
+                            &request.task_id,
+                        )
+                    {
                         progressed = true;
                         progress_source = "descendant_activity";
                         descendant_activity_events = descendant_activity_events.saturating_add(1);
@@ -2586,7 +2596,7 @@ fn classify_stall_or_rate_limit(
         AgentTaskOutcomeStatus::ProviderError,
         AgentTaskFailureClassification::Stalled,
         format!(
-                "provider '{provider_id}' produced no process output, structured runtime progress, workspace file activity, or owned descendant activity before liveness_timeout_ms={liveness_timeout_ms}"
+                "provider '{provider_id}' produced no process output, structured runtime progress, workspace file activity, or owned descendant activity during an in-flight tool call before liveness_timeout_ms={liveness_timeout_ms}"
         ),
     )
 }

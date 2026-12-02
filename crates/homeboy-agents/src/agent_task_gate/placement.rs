@@ -1586,9 +1586,10 @@ fn execute_with_context_and_resources(
             "Lab gates require private HOME and XDG directories",
         ));
     }
-    // One deadline per Lab gate (#16938): dependency setup gets at most the
-    // whole budget and the gate command only what setup left, so one
-    // gate-execute ends within the controller's single wait for its receipt.
+    // Dependency setup and the gate command each get the Lab gate limit
+    // (#19792): setup is bounded by it, and the command's wall-clock budget
+    // starts when its process spawns, so setup, materialization, and lock
+    // waits never consume it. The controller waits for both (#16938).
     let budget = LabGateBudget::start(&request);
     let supervision = GateSupervision {
         timeout: budget.limit,
@@ -1608,13 +1609,7 @@ fn execute_with_context_and_resources(
     let setup = if request.preflight_only || !environment.hydrate_dependencies {
         Vec::new()
     } else {
-        match hydrate_lab_gate_workspace(
-            cwd,
-            &environment,
-            &supervision,
-            budget.remaining(),
-            &request,
-        ) {
+        match hydrate_lab_gate_workspace(cwd, &environment, &supervision, budget.limit, &request) {
             Ok(mut setup) => {
                 budget.name_spent_setup(&mut setup);
                 setup
@@ -1669,10 +1664,6 @@ fn execute_with_context_and_resources(
                 "readiness-only",
             )
         })
-    } else if budget.remaining() < LAB_GATE_MIN_COMMAND_BUDGET {
-        // Setup finished but left no usable time: the command never started,
-        // so this is unavailable environment, not a candidate verdict.
-        Err(budget.exhausted_before_command_error())
     } else {
         let started = Instant::now();
         let writes_before = telemetry::write_bytes();
@@ -1685,11 +1676,11 @@ fn execute_with_context_and_resources(
             request.reveal_policy,
             GateExecution {
                 runtime_tmpdir: Some(&invocation.context().tmp_dir),
-                timeout: Some(budget.remaining()),
+                timeout: Some(budget.limit),
                 supervision: Some(&supervision),
                 baseline_timeout_diagnostic: false,
                 cpus: None,
-                deadline: Some(budget.deadline),
+                queued: setup_elapsed,
             },
             &environment,
             &request.package_artifacts,
@@ -1755,27 +1746,20 @@ fn execute_with_context_and_resources(
     })
 }
 
-/// Smallest remainder worth starting the gate command with. Less than this
-/// after dependency setup is reported as a timed-out gate that never ran.
-const LAB_GATE_MIN_COMMAND_BUDGET: Duration = Duration::from_secs(1);
-
-/// The single wall-clock budget of one runner-side Lab gate: dependency setup
-/// and the gate command both draw from `request.timeout_seconds`.
+/// The wall-clock limit of one runner-side Lab gate, `request.timeout_seconds`.
+/// Dependency setup is bounded by it, and the gate command gets all of it
+/// from spawn (#19792).
 struct LabGateBudget {
     started: Instant,
-    deadline: Instant,
     limit: Duration,
     no_progress_limit: Duration,
 }
 
 impl LabGateBudget {
     fn start(request: &LabGateRequest) -> Self {
-        let started = Instant::now();
-        let limit = Duration::from_secs(request.timeout_seconds.max(1));
         Self {
-            started,
-            deadline: started + limit,
-            limit,
+            started: Instant::now(),
+            limit: Duration::from_secs(request.timeout_seconds.max(1)),
             // Zero disables the no-progress deadline; the gate limit still holds.
             no_progress_limit: Duration::from_secs(request.no_progress_timeout_seconds),
         }
@@ -1783,10 +1767,6 @@ impl LabGateBudget {
 
     fn elapsed(&self) -> Duration {
         self.started.elapsed()
-    }
-
-    fn remaining(&self) -> Duration {
-        self.deadline.saturating_duration_since(Instant::now())
     }
 
     /// A setup step that hit the deadline spent the gate's limit: say so, with
@@ -1817,7 +1797,7 @@ impl LabGateBudget {
         let elapsed = gate_elapsed.as_secs();
         match termination {
             AgentTaskGateTermination::TimedOut => Some(format!(
-                "gate timed out after {elapsed}s (Lab gate limit {limit}s, {setup}s of it spent in dependency setup)"
+                "gate timed out after {elapsed}s (Lab gate limit {limit}s from spawn; {setup}s of dependency setup before spawn not charged)"
             )),
             AgentTaskGateTermination::NoProgress => Some(format!(
                 "gate stopped after {elapsed}s without progress (no-progress limit {}s, Lab gate limit {limit}s)",
@@ -1844,25 +1824,6 @@ impl LabGateBudget {
         if let Some(evidence) = report.failure_evidence.as_mut() {
             evidence.summary = format!("{}; {note}", evidence.summary);
         }
-    }
-
-    /// Setup left less than [`LAB_GATE_MIN_COMMAND_BUDGET`]: the command never
-    /// started, so the gate is unavailable with the spent budget as its cause.
-    fn exhausted_before_command_error(&self) -> Error {
-        let note = self
-            .limit_note(
-                AgentTaskGateTermination::TimedOut,
-                Duration::ZERO,
-                self.elapsed(),
-            )
-            .expect("timed-out note");
-        let mut error = Error::new(
-            homeboy_core::ErrorCode::DependencyStepFailed,
-            format!("dependency setup left no time to run the gate; {note}"),
-            serde_json::json!({"stage":"dependency_setup"}),
-        );
-        error.retryable = Some(true);
-        error
     }
 }
 
@@ -3152,60 +3113,69 @@ mod tests {
         });
     }
 
-    /// #16938: setup and the gate command share one deadline. Slow setup
-    /// leaves the gate only the remainder, and the gate that runs out of it
-    /// comes back as a TimedOut report with its tails and the Lab limit,
-    /// within about one budget rather than two.
+    /// #19792: the gate's wall-clock budget starts when its process spawns.
+    /// Dependency setup (and every other pre-spawn wait) never consumes it,
+    /// so a healthy gate that needs most of its budget still passes after a
+    /// slow setup, and a gate that does run out names its execution and
+    /// pre-spawn durations and the host load at kill time.
     #[test]
-    fn lab_gate_command_gets_only_the_budget_dependency_setup_left() {
+    fn lab_gate_budget_starts_at_spawn_not_before_dependency_setup() {
         homeboy_core::test_support::with_isolated_home(|_| {
-            let temp = tempfile::tempdir().unwrap();
-            repository_with_dependency_install(
-                temp.path(),
-                "sleep 1.5; printf hydrated >> hydration-count",
-            );
-            let mut request = request(temp.path());
-            request.timeout_seconds = 3;
-            request.argv = vec![
-                "sh".to_string(),
-                "-c".to_string(),
-                "printf started; printf 'gate log' >&2; exec sleep 10".to_string(),
-            ];
+            for (command, passes) in [
+                ("sleep 1.5; printf done", true),
+                (
+                    "printf started; printf 'gate log' >&2; exec sleep 10",
+                    false,
+                ),
+            ] {
+                let temp = tempfile::tempdir().unwrap();
+                repository_with_dependency_install(
+                    temp.path(),
+                    "sleep 2; printf hydrated >> hydration-count",
+                );
+                let mut request = request(temp.path());
+                request.timeout_seconds = 3;
+                request.argv = vec!["sh".to_string(), "-c".to_string(), command.to_string()];
 
-            let started = Instant::now();
-            let receipt = execute_with_context(request, temp.path(), &lab_context()).unwrap();
-            let elapsed = started.elapsed();
+                let receipt = execute_with_context(request, temp.path(), &lab_context()).unwrap();
 
-            assert!(
-                elapsed < Duration::from_millis(4500),
-                "one gate-execute stays within one budget, took {elapsed:?}"
-            );
-            assert_eq!(
-                receipt.setup[0].status,
-                homeboy_core::deps::DependencyHydrationStatus::Succeeded
-            );
-            let report = &receipt.report;
-            assert_eq!(report.status, AgentTaskGateStatus::Failed);
-            assert_eq!(report.termination, AgentTaskGateTermination::TimedOut);
-            assert_eq!(report.stdout, "started");
-            assert!(report.stderr.contains("gate log"), "{}", report.stderr);
-            assert!(
-                report.stderr.contains("(Lab gate limit 3s, ")
-                    && report.stderr.contains("s of it spent in dependency setup)"),
-                "{}",
-                report.stderr
-            );
-            let evidence = report.failure_evidence.as_ref().unwrap();
-            assert_eq!(
-                evidence.classification,
-                AgentTaskGateFailureClassification::ExecutionBudget
-            );
-            assert!(
-                evidence.summary.contains("Lab gate limit 3s"),
-                "{}",
-                evidence.summary
-            );
-            assert_eq!(evidence.stdout_tail, "started");
+                assert_eq!(
+                    receipt.setup[0].status,
+                    homeboy_core::deps::DependencyHydrationStatus::Succeeded
+                );
+                let report = &receipt.report;
+                if passes {
+                    assert_eq!(
+                        report.status,
+                        AgentTaskGateStatus::Succeeded,
+                        "setup time must not shorten the gate budget: {}",
+                        report.stderr
+                    );
+                    assert_eq!(report.stdout, "done");
+                    continue;
+                }
+                assert_eq!(report.termination, AgentTaskGateTermination::TimedOut);
+                assert_eq!(report.stdout, "started");
+                assert!(report.stderr.contains("gate log"), "{}", report.stderr);
+                assert!(
+                    report.stderr.contains("(Lab gate limit 3s from spawn; "),
+                    "{}",
+                    report.stderr
+                );
+                let evidence = report.failure_evidence.as_ref().unwrap();
+                assert_eq!(
+                    evidence.classification,
+                    AgentTaskGateFailureClassification::ExecutionBudget
+                );
+                assert!(
+                    evidence.summary.contains("wall-clock limit of 3000 ms")
+                        && evidence.summary.contains(" ms queued before spawn")
+                        && evidence.summary.contains("host at kill: load"),
+                    "{}",
+                    evidence.summary
+                );
+                assert_eq!(evidence.stdout_tail, "started");
+            }
         });
     }
 
@@ -3291,36 +3261,6 @@ mod tests {
                 .unwrap()
                 .contains("the Lab gate time limit of 1s was spent in dependency setup"));
         });
-    }
-
-    /// #16938/#17649: setup that leaves less than the minimum command budget
-    /// never started the command, so the gate is unavailable, not failed.
-    #[test]
-    fn exhausted_budget_before_the_command_is_unavailable() {
-        let temp = tempfile::tempdir().unwrap();
-        let request = request(temp.path());
-        let budget = LabGateBudget {
-            started: Instant::now() - Duration::from_secs(30),
-            deadline: Instant::now(),
-            limit: Duration::from_secs(30),
-            no_progress_limit: Duration::from_secs(30),
-        };
-
-        let report = non_execution_report(&request, &budget.exhausted_before_command_error());
-
-        assert_eq!(report.status, AgentTaskGateStatus::Unavailable);
-        assert_eq!(report.exit_code, 0);
-        assert!(report.failure_evidence.is_none());
-        let receipt = report.lab_receipt.as_ref().unwrap();
-        assert_eq!(receipt["stage"], "dependency_setup");
-        assert_eq!(receipt["retryable"], true);
-        assert!(
-            report.stderr.contains(
-                "gate timed out after 0s (Lab gate limit 30s, 30s of it spent in dependency setup)"
-            ),
-            "{}",
-            report.stderr
-        );
     }
 
     #[test]

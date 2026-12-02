@@ -28,12 +28,58 @@ pub(super) fn write_bytes() -> Option<u64> {
 pub fn host_pressure() -> serde_json::Value {
     serde_json::json!({
         "load": homeboy_engine_primitives::host_telemetry::load_average(),
+        "cpus": std::thread::available_parallelism().ok().map(std::num::NonZeroUsize::get),
         "psi": {
             "cpu": std::fs::read_to_string("/proc/pressure/cpu").ok(),
             "memory": std::fs::read_to_string("/proc/pressure/memory").ok(),
             "io": std::fs::read_to_string("/proc/pressure/io").ok(),
         }
     })
+}
+
+/// CPU PSI `some avg10` (percent of the last 10s with runnable tasks stalled)
+/// above which the host counts as contended.
+const CONTENDED_CPU_PSI_AVG10: f64 = 40.0;
+
+fn cpu_psi_some_avg10(pressure: &serde_json::Value) -> Option<f64> {
+    pressure["psi"]["cpu"]
+        .as_str()?
+        .lines()
+        .find(|line| line.starts_with("some "))?
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("avg10="))?
+        .parse()
+        .ok()
+}
+
+/// Whether a [`host_pressure`] sample shows a contended host: one-minute load
+/// above the CPU count, or CPU PSI over [`CONTENDED_CPU_PSI_AVG10`]. A gate
+/// that ran out of time on such a host says nothing about the gate itself.
+pub fn host_contended(pressure: &serde_json::Value) -> bool {
+    let overloaded = match (pressure["load"]["one"].as_f64(), pressure["cpus"].as_u64()) {
+        (Some(load), Some(cpus)) if cpus > 0 => load > cpus as f64,
+        _ => false,
+    };
+    overloaded || cpu_psi_some_avg10(pressure).is_some_and(|avg| avg > CONTENDED_CPU_PSI_AVG10)
+}
+
+/// One line describing a [`host_pressure`] sample for failure evidence.
+pub fn host_pressure_summary(pressure: &serde_json::Value) -> String {
+    let mut summary = match pressure["load"]["one"].as_f64() {
+        Some(load) => format!("load {load:.2}"),
+        None => "load unknown".to_string(),
+    };
+    match pressure["cpus"].as_u64() {
+        Some(cpus) => summary.push_str(&format!(" on {cpus} CPUs")),
+        None => summary.push_str(" on unknown CPUs"),
+    }
+    if let Some(avg) = cpu_psi_some_avg10(pressure) {
+        summary.push_str(&format!(", cpu PSI some avg10={avg:.2}"));
+    }
+    if host_contended(pressure) {
+        summary.push_str(" (contended)");
+    }
+    summary
 }
 
 /// gate-execute is a dedicated process. RUSAGE_CHILDREN includes waited-for

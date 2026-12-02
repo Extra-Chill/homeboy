@@ -222,7 +222,7 @@ pub(super) fn run_gate_argv_with_supervision(
                             supervision,
                             baseline_timeout_diagnostic: false,
                             cpus: None,
-                            deadline: None,
+                            queued: Duration::ZERO,
                         },
                         gate_environment,
                         package_artifacts,
@@ -535,12 +535,11 @@ pub(super) fn run_gate_argv(
     // The admitted host slot owns a disjoint CPU share; the gate tree is
     // pinned to it so tooling that sizes itself by `nproc` fits the slot.
     let cpus = permit.as_ref().and_then(|permit| permit.cpus());
-    // Queue wait never spends the gate's execution budget.
+    // Queue wait never spends the gate's execution budget: the budget starts
+    // when the gate process spawns.
     let execution = GateExecution {
         cpus: cpus.as_deref().or(execution.cpus),
-        deadline: execution
-            .deadline
-            .and_then(|deadline| deadline.checked_add(wait)),
+        queued: execution.queued + wait,
         ..execution
     };
     let mut report = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
@@ -709,16 +708,12 @@ pub(super) fn run_gate_argv_local(
         .owner_mut()
         .expect("attached gate owner")
         .identity();
+    // The wall-clock budget starts here, at spawn. Queue, admission, lock,
+    // and setup waits before this point never consume it (#19792).
+    let spawned = Instant::now();
     let timeout = declared_plan
         .map(|plan| plan.suite_timeout())
         .or(execution.timeout);
-    let timeout = match execution.deadline {
-        Some(deadline) => {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            Some(timeout.map_or(remaining, |timeout| timeout.min(remaining)))
-        }
-        None => timeout,
-    };
     // Phase markers are read from the whole stdout stream, not the bounded
     // tail the report retains (#17893).
     let phase_collector = Arc::new(std::sync::Mutex::new(
@@ -811,6 +806,8 @@ pub(super) fn run_gate_argv_local(
     // return path (including the ones below that can still error out before
     // the report is built).
     let _ = containment.reap_after_exit();
+    let executed = spawned.elapsed();
+    let host_pressure_end = telemetry::host_pressure();
     if execution.baseline_timeout_diagnostic
         && termination == homeboy_core::engine::command::SupervisedCommandTermination::TimedOut
     {
@@ -877,6 +874,11 @@ pub(super) fn run_gate_argv_local(
             } else {
                 timeout
             },
+            &GateBudgetTiming {
+                executed,
+                queued: execution.queued,
+                host_pressure: &host_pressure_end,
+            },
         )
         .unwrap_or_else(|| {
             gate_failure_evidence(
@@ -891,7 +893,7 @@ pub(super) fn run_gate_argv_local(
 
     selected_environment.report.resources =
         telemetry::delta(resources_before, telemetry::children());
-    selected_environment.report.host_pressure_end = Some(telemetry::host_pressure());
+    selected_environment.report.host_pressure_end = Some(host_pressure_end);
     selected_environment.finish_cargo_target(exit_code == 0)?;
     let bench_compare = homeboy_core::bench_compare::is_cook_gate_command(command)
         .then(|| {
@@ -1010,7 +1012,7 @@ pub(crate) fn run_gate_command_with_timeout(
             supervision: None,
             baseline_timeout_diagnostic: true,
             cpus: None,
-            deadline: None,
+            queued: Duration::ZERO,
         },
         gate_environment,
         package_artifacts,
@@ -1053,7 +1055,7 @@ pub(crate) fn run_declared_test_with_timeout(
             supervision: None,
             baseline_timeout_diagnostic: true,
             cpus: None,
-            deadline: None,
+            queued: Duration::ZERO,
         },
         gate_environment,
         package_artifacts,

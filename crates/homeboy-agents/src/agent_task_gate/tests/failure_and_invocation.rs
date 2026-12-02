@@ -1903,3 +1903,34 @@ fn parsed_test_counts_outrank_skip_text_heuristics() {
         Some(TestExecutionOutcome::Skipped)
     );
 }
+
+/// A nested Homeboy gate whose `--changed-since` ref does not resolve in the
+/// gate checkout is the gate environment, not candidate code (#19797); the
+/// same envelope without the typed detail stays candidate feedback.
+#[test]
+fn unresolvable_comparison_ref_is_an_environment_failure() {
+    let message = "Cannot resolve merge base for origin/main: ref is not reachable and repository is not shallow (is the ref valid?)";
+    let stdout = serde_json::json!({
+        "success": false,
+        "diagnostics": {
+            "code": "git.command_failed",
+            "message": message,
+            "details": {homeboy_core::git::CHANGED_SINCE_REF_UNRESOLVED: {"ref": "origin/main"}},
+        },
+    })
+    .to_string();
+    let command =
+        "homeboy --placement local review lint homeboy --path . --changed-since origin/main";
+    let evidence = gate_failure_evidence(command, 20, &stdout, "", None);
+    assert_eq!(
+        evidence.classification,
+        AgentTaskGateFailureClassification::Environment
+    );
+    assert!(evidence.summary.contains(message), "{}", evidence.summary);
+
+    let untyped = stdout.replace(homeboy_core::git::CHANGED_SINCE_REF_UNRESOLVED, "other");
+    assert_eq!(
+        gate_failure_evidence(command, 20, &untyped, "", None).classification,
+        AgentTaskGateFailureClassification::CandidateCode
+    );
+}

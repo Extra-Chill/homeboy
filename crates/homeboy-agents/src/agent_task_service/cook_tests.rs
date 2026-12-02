@@ -5564,6 +5564,159 @@ fn lab_preacceptance_failure_falls_back_before_ensuring_one_worktree() {
     }
 }
 
+/// A Lab runner briefly full of short-lived gate jobs refuses preacceptance
+/// with `capacity_reached`. The Cook waits through it instead of failing as
+/// `invalid_input`; a hard refusal still fails on the first probe (#19733).
+#[test]
+fn lab_preacceptance_waits_through_transient_capacity_but_not_hard_refusals() {
+    use homeboy_lab_contract::{
+        EffectiveExecutionPlacement, ExecutionPlacementDecision, ExecutionPlacementRequirement,
+        Placement, RunnerSelectionSource,
+    };
+
+    #[derive(Debug)]
+    struct BusyLab {
+        decision: ExecutionPlacementDecision,
+        refusals: usize,
+        reason: &'static str,
+        probes: Arc<AtomicUsize>,
+    }
+    impl AgentTaskCookAttemptDispatcher for BusyLab {
+        fn durable_recipe(&self) -> Result<Value> {
+            Ok(serde_json::json!({
+                "kind":"lab", "runner_id":"fixture-lab",
+                "execution_placement_decision":self.decision,
+            }))
+        }
+        fn placement_decision(&self) -> Option<&ExecutionPlacementDecision> {
+            Some(&self.decision)
+        }
+        fn prepare_for_cook(&self) -> Result<()> {
+            if self.probes.fetch_add(1, Ordering::SeqCst) >= self.refusals {
+                return Ok(());
+            }
+            // The shape `lab_runner_availability_error` produces.
+            Err(Error::new(
+                homeboy_core::ErrorCode::ValidationInvalidArgument,
+                "Invalid argument 'runner': Lab offload selected runner `fixture-lab` for `agent-task cook`, but that runner cannot accept jobs",
+                serde_json::json!({
+                    "field": "runner",
+                    "runner_availability": { "reasons": [self.reason] },
+                }),
+            ))
+        }
+        fn pre_execution_failure_phase(&self) -> &'static str {
+            "transport_dispatcher_prepare"
+        }
+        fn dispatch_attempt(
+            &self,
+            _: AgentTaskPlan,
+            _: &str,
+            _: Option<&DerivedCookBaselineCapability>,
+        ) -> Result<()> {
+            panic!("preacceptance must not dispatch")
+        }
+    }
+
+    for (reason, refusals, ready, expected_probes) in [
+        ("capacity_reached", 2, true, 3),
+        ("stale_daemon", usize::MAX, false, 1),
+    ] {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let (_repo, source) =
+                homeboy_core::test_support::shared_committed_git_repo_fixture("fixture");
+            let cook_id = "lab-preacceptance-wait";
+            let handle = "fixture@lab-preacceptance-wait";
+            let run_id = format!("{cook_id}-run");
+            let decision = ExecutionPlacementDecision::new(
+                "fixture-policy",
+                "v1",
+                homeboy_lab_contract::ExecutionPlacementIdentity {
+                    repository: "fixture".into(),
+                    workspace: handle.into(),
+                    task: "provider".into(),
+                    candidate: None,
+                    base: None,
+                },
+                Placement::Lab,
+                ExecutionPlacementRequirement::Lab,
+                EffectiveExecutionPlacement::Lab,
+                Some(homeboy_lab_contract::ExecutionPlacementRunnerSelection {
+                    runner_id: "fixture-lab".into(),
+                    source: RunnerSelectionSource::Explicit,
+                }),
+                homeboy_lab_contract::ExecutionPlacementFallback {
+                    local_allowed: false,
+                    reason: None,
+                },
+                homeboy_lab_contract::ExecutionPlacementOverrideAuthorization {
+                    authorized: false,
+                    authority: None,
+                },
+            );
+            let probes = Arc::new(AtomicUsize::new(0));
+            let mut options = batch_cook_options(
+                cook_id,
+                Arc::new(BusyLab {
+                    decision,
+                    refusals,
+                    reason,
+                    probes: probes.clone(),
+                }),
+            );
+            options.identity.initial_plan.metadata["cook_provision"] = serde_json::json!({
+                "action":"lookup_pending", "kind":"native", "handle":handle,
+                "provision_intent":{"repo":source, "base":"main", "head":"lab-preacceptance-wait"},
+                "lifecycle_intent":{"purpose":"agent_task_cook", "cleanup_policy":"remove_on_success"},
+            });
+            let store = CookRecipeStore::from_current_data_root().unwrap();
+            let lifecycle = AgentTaskLifecycleStore::from_environment().unwrap();
+            let materialized = store.persist_initial_recipe_with_outcome(&options).unwrap();
+            super::super::cook_pre_execution::materialize_initial_cook_attempt_with_stores_outcome(
+                &store,
+                &lifecycle,
+                &options,
+                materialized.created,
+            )
+            .unwrap();
+            let mut recipe = materialized.recipe;
+            let result = super::super::cook_preacceptance::resolve_before_provisioning(
+                &store,
+                &lifecycle,
+                &mut recipe,
+                &mut options,
+                None,
+            );
+
+            assert_eq!(probes.load(Ordering::SeqCst), expected_probes, "{reason}");
+            let record = agent_task_lifecycle::exact_record(&run_id).expect("durable attempt");
+            let receipt = record.lab_preacceptance().expect("preacceptance receipt");
+            if ready {
+                result.expect("transient capacity is waited through");
+                assert_eq!(
+                    receipt.state,
+                    agent_task_lifecycle::LabPreacceptanceState::Ready
+                );
+                assert!(
+                    record.metadata["pre_execution_failure"].is_null(),
+                    "{:?}",
+                    record.metadata["pre_execution_failure"]
+                );
+            } else {
+                result.expect_err("hard refusal fails immediately");
+                assert_eq!(
+                    receipt.state,
+                    agent_task_lifecycle::LabPreacceptanceState::Failed
+                );
+                assert_eq!(
+                    record.metadata["pre_execution_failure"]["phase"],
+                    "transport_dispatcher_prepare"
+                );
+            }
+        });
+    }
+}
+
 /// Two Cooks on one issue derive the same native destination. The one that
 /// starts second must follow the live owner, not fail its claim.
 #[test]
@@ -11296,6 +11449,103 @@ fn recover_selects_regate_only_for_unjudged_complete_candidates() {
     }
 }
 
+/// #19788: a recovery step that reproduces the identical deterministic gate
+/// blocker on the identical candidate is not offered or admitted again.
+/// `recover` names the blocker, the attempts that repeated it and the operator
+/// action; status stops advertising `recover`; `--unblock` admits it once more.
+#[test]
+fn recover_stops_when_recovery_reproduces_the_same_deterministic_blocker() {
+    use crate::agent_task_service::{CookRecoveryRequest, CookRecoveryStep};
+    struct AdmittingPerformer(std::sync::atomic::AtomicUsize);
+    impl crate::agent_task_service::CookRecoveryPerformer for AdmittingPerformer {
+        fn admit_step(
+            &self,
+            _: &crate::agent_task_service::CookRecoveryReport,
+            _: &crate::agent_task_service::CookRecoveryOverrides,
+        ) -> Result<Option<Value>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Some(serde_json::json!({"status": "admitted"})))
+        }
+        fn preflight_continue_cook(&self, _: &str, _: bool) -> Result<(Value, i32)> {
+            unreachable!()
+        }
+        fn retry(&self, _: &str) -> Result<(Value, i32)> {
+            unreachable!()
+        }
+        fn reconcile(&self, _: &str) -> Result<(Value, i32)> {
+            unreachable!()
+        }
+        fn adopt(&self, _: &str, _: &str) -> Result<(Value, i32)> {
+            unreachable!()
+        }
+    }
+    with_corrected_gate_failure(false, |options, _| {
+        let cook = &options.identity.cook_id;
+        let run = &options.identity.initial_run_id;
+        let store = test_lifecycle_store();
+        let performer = AdmittingPerformer(Default::default());
+        let admitted = || performer.0.load(std::sync::atomic::Ordering::SeqCst);
+        let recover = |request| crate::agent_task_service::recover_cook(cook, request, &performer);
+
+        let (first, exit) = recover(CookRecoveryRequest::default()).unwrap();
+        assert_eq!(exit, 0, "{first:#?}");
+        assert_eq!(first.step, CookRecoveryStep::Continue);
+        assert_eq!(admitted(), 1);
+        // Until the admitted step re-runs the gates, nothing was reproduced.
+        let plan = crate::agent_task_service::plan_cook_recovery(cook).unwrap();
+        assert_eq!(plan.step, CookRecoveryStep::Continue, "{plan:?}");
+
+        // The continuation gates the same candidate and fails the same gate.
+        let mut promotion =
+            serde_json::to_value(persisted_promotion_for_attempt(run).unwrap().unwrap()).unwrap();
+        promotion["deterministic_gates"][0]["elapsed_ms"] = serde_json::json!(4321);
+        store.record_promotion(run, promotion).unwrap();
+
+        let (second, exit) = recover(CookRecoveryRequest::default()).unwrap();
+        assert_eq!(exit, 1, "{second:#?}");
+        assert_eq!(
+            admitted(),
+            1,
+            "the reproduced blocker is not recovered again"
+        );
+        let CookRecoveryStep::Blocked { attempts, .. } = &second.step else {
+            panic!("a reproduced deterministic blocker must stop recovery: {second:#?}");
+        };
+        assert_eq!(attempts, &vec![run.clone()]);
+        let failure = second.failure.as_ref().unwrap();
+        assert_eq!(failure["code"], "agent_task.recovery_no_progress");
+        assert_eq!(failure["details"]["attempts"], serde_json::json!([run]));
+        assert!(failure["details"]["blocker"]
+            .as_str()
+            .is_some_and(|blocker| !blocker.is_empty()));
+        assert!(failure["details"]["operator_action"]
+            .as_str()
+            .unwrap()
+            .contains("--unblock"));
+
+        let context =
+            crate::agent_task_service::cook_failure_context(cook, Some(run), &second.status)
+                .unwrap();
+        assert_eq!(context.recovery_step, Some(second.step.clone()));
+        for actions in [&context.legal_actions, &context.next_actions] {
+            assert!(
+                !actions
+                    .iter()
+                    .any(|action| action.command.contains(" recover ")),
+                "{actions:?}"
+            );
+        }
+
+        let (unblocked, exit) = recover(CookRecoveryRequest {
+            unblock: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(exit, 0, "{unblocked:#?}");
+        assert_eq!(admitted(), 2);
+    });
+}
+
 #[test]
 fn post_agent_failure_recovers_existing_candidate_through_gates_and_publication() {
     use crate::agent_task_service::{CookRecoveryRequest, CookRecoveryStep};
@@ -15016,6 +15266,86 @@ fn promotion_setup_retry_policy() {
     }
 }
 
+/// #19792: a wall-clock timeout on a contended host is infrastructure
+/// contention, so its re-gate runs with a scaled budget instead of identical
+/// conditions; the same timeout repeating on a quiet host under the same
+/// budget stops re-gating with a diagnosis instead of looping.
+#[test]
+fn timed_out_gate_regate_changes_conditions_and_stops_on_identical_repeat() {
+    fn timed_out(run_id: &str, contended: bool) -> AgentTaskPromotionReport {
+        let mut report = promotion(run_id);
+        report.status = AgentTaskPromotionStatus::Gate(GateVerdict::GateEnvironmentUnavailable);
+        let gate = &mut report.deterministic_gates[0];
+        gate.status = crate::agent_task_gate::AgentTaskGateStatus::Unavailable;
+        gate.termination = crate::agent_task_gate::AgentTaskGateTermination::TimedOut;
+        gate.environment.host_pressure_end = Some(serde_json::json!({
+            "load": {"one": if contended { 40.0 } else { 0.5 }, "five": 1.0, "fifteen": 1.0},
+            "cpus": 8,
+        }));
+        gate.failure_evidence = Some(crate::agent_task_gate::AgentTaskGateFailureEvidence {
+            classification:
+                crate::agent_task_gate::AgentTaskGateFailureClassification::ExecutionBudget,
+            summary: "deterministic gate supervision: wall-clock limit exceeded".to_string(),
+            command: "composer test".to_string(),
+            exit_code: 124,
+            stdout_tail: String::new(),
+            stderr_tail: String::new(),
+            failed_tests: Vec::new(),
+            agent_feedback: "Inspect the gate runtime.".to_string(),
+            diagnostics: Vec::new(),
+        });
+        report
+    }
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    let mut options = compile_options("timeout-regate");
+    options.gates.gate_timeout_seconds = 1800;
+    for (case, contended, budgets) in [
+        // Contended: every re-gate doubles the budget.
+        ("contended", true, vec![1800, 3600, 7200]),
+        // Quiet host: one re-gate, then the identical repeat stops.
+        ("identical repeat", false, vec![1800, 1800]),
+    ] {
+        let seen = std::cell::RefCell::new(Vec::new());
+        let mut effects = CookSideEffects::for_test(
+            |_, options, run_id| {
+                seen.borrow_mut().push(options.gates.gate_timeout_seconds);
+                Ok(timed_out(run_id, contended))
+            },
+            |_, _, _, _| Ok(Value::Null),
+        );
+        let causes = std::cell::RefCell::new(Vec::new());
+        let report = super::promote_with_gate_setup_retries(
+            &mut effects,
+            &store,
+            &options,
+            "timeout-regate-run",
+            |cause, _, _, _| causes.borrow_mut().push(cause.to_string()),
+        )
+        .unwrap();
+        assert_eq!(*seen.borrow(), budgets, "{case}");
+        let summary = &report.deterministic_gates[0]
+            .failure_evidence
+            .as_ref()
+            .unwrap()
+            .summary;
+        if contended {
+            assert!(
+                causes.borrow()[0].contains("scaled from 1800s to 3600s"),
+                "{:?}",
+                causes.borrow()
+            );
+            assert!(!summary.contains("repeated identical timeout"), "{summary}");
+        } else {
+            assert!(
+                summary.contains("repeated identical timeout")
+                    && summary.contains("same 1800s wall-clock budget"),
+                "{summary}"
+            );
+        }
+    }
+}
+
 /// #15364: detached Lab dispatch returns before the runner daemon accepts the
 /// handoff; the acceptance receipt is written minutes later by staging. The
 /// controller waits for it instead of failing on the first read, and a
@@ -17740,4 +18070,118 @@ esac
                 .all(|item| item.state != crate::agent_task_feedback::FeedbackState::Pending));
         });
     }
+}
+
+/// #19592: a gated, passed candidate parked at `candidate_recoverable` after
+/// its terminal continuation stopped on a Cook policy failure takes the
+/// `publish` step. Status's recovery projection, the legal set and `recover`
+/// agree; recovery never replays provider work with `retry`.
+#[test]
+fn gated_policy_failure_candidate_publishes_instead_of_retrying() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let cook_id = "cook-19592";
+        let run_id = "cook-19592-attempt-1";
+        let target = tempfile::tempdir().expect("fixture target");
+        let mut options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
+        options.identity.initial_run_id = run_id.to_string();
+        options.identity.initial_plan.tasks[0].executor.model = Some("fixture-model".to_string());
+        persist_initial_recipe(&options).expect("persist recipe");
+        agent_task_lifecycle::submit_plan(&options.identity.initial_plan, Some(run_id))
+            .expect("submit run");
+        agent_task_lifecycle::record_cook_attempt_in_store(
+            &test_lifecycle_store(),
+            cook_id,
+            1,
+            run_id,
+        )
+        .expect("link recipe attempt");
+        seed_substantive_candidate_aggregate(
+            run_id,
+            &options.identity.initial_plan,
+            &target.path().join("candidate.patch"),
+            "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n",
+        );
+        let applied = promotion_with_existing_path(run_id, target.path());
+        agent_task_lifecycle::record_promotion(run_id, serde_json::to_value(&applied).unwrap())
+            .expect("record verified promotion");
+        agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
+            crate::agent_task_service::CookOutcome::write(
+                &mut record.metadata,
+                Some(crate::agent_task_service::CookOutcome {
+                    status: Some(CookStatus::PolicyFailure),
+                    exit_code: 1,
+                }),
+            );
+            record.metadata["cook_controller_failure"] = serde_json::json!({
+                "code": "internal.unexpected",
+                "message": "terminal Cook continuation exited with status 1: Cook policy_failure: candidaterecoverable",
+                "phase": "terminal_continuation",
+            });
+            record.set_state_for_test(
+                homeboy_lifecycle_contract::RunExecutionState::CandidateRecoverable,
+            );
+        })
+        .expect("park the gated candidate");
+
+        let plan = crate::agent_task_service::plan_cook_recovery(cook_id).expect("plan");
+        assert_eq!(plan.status, "policy_failure");
+        assert_eq!(
+            plan.step,
+            crate::agent_task_service::CookRecoveryStep::Publish
+        );
+
+        // The status projection reads the same planner: its step and legal set
+        // name `recover`, never only `status, diagnose`.
+        let store = test_lifecycle_store();
+        let context = super::super::cook_promotion::cook_failure_context_with_probe_policy(
+            &CookRecipeStore::for_lifecycle_store(&store),
+            &store,
+            cook_id,
+            Some(run_id),
+            &plan.status,
+            false,
+        )
+        .expect("failure context");
+        assert_eq!(context.recovery_step, Some(plan.step.clone()));
+        let legal = context
+            .legal_actions
+            .iter()
+            .map(|action| action.action.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(legal, ["status", "diagnose", "publish"]);
+        assert!(
+            context.legal_actions[2]
+                .command
+                .ends_with(&format!(" agent-task recover {cook_id}"))
+                || context.legal_actions[2]
+                    .command
+                    .ends_with(&format!(" agent-task recover {run_id}")),
+            "{}",
+            context.legal_actions[2].command
+        );
+        assert_eq!(
+            context.recovery_reason,
+            "Legal recovery actions for this Cook state: status, diagnose, publish."
+        );
+
+        // `recover` pushes the candidate's destination branch and opens its
+        // pull request; the performer panics on `retry`.
+        let performer = CapturePublishRecoveryPerformer::new(applied);
+        let (published, exit_code) = crate::agent_task_service::recover_cook(
+            cook_id,
+            crate::agent_task_service::CookRecoveryRequest::default(),
+            &performer,
+        )
+        .expect("recover publishes the gated candidate");
+        assert_eq!(exit_code, 0, "{:?}", published.failure);
+        assert_eq!(
+            published.step,
+            crate::agent_task_service::CookRecoveryStep::Publish
+        );
+        assert!(
+            performer.pushed.get(),
+            "recover pushes the destination branch"
+        );
+        assert!(performer.created.get(), "recover opens the pull request");
+    });
 }

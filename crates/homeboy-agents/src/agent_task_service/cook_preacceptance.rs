@@ -61,13 +61,40 @@ pub(super) fn resolve_before_provisioning(
     let runner = decision.runner.as_ref().ok_or_else(|| {
         Error::internal_unexpected("Lab preacceptance requires a durable runner selection")
     })?;
+    let cook_id = &options.identity.cook_id;
     let result = run_cook_startup_phase(
         lifecycle,
         observer,
-        &options.identity.cook_id,
+        cook_id,
         run_id,
         "lab_preacceptance",
-        || Ok(dispatcher.prepare_for_cook()),
+        || {
+            // A runner momentarily full of short-lived gate jobs is busy, not
+            // broken: wait through transient refusals the way the Lab handoff
+            // does instead of terminalizing the Cook (#19733). Hard refusals
+            // still fail on the first attempt.
+            Ok(homeboy_core::substrate_wait::wait_through(
+                "Cook Lab preacceptance",
+                homeboy_core::substrate_wait::SUBSTRATE_WAIT_DEADLINE,
+                || super::cook_spine::provider_lookup_cancelled(lifecycle, cook_id, run_id),
+                |error, waited| {
+                    let _ = report_cook_progress(
+                        lifecycle,
+                        observer,
+                        cook_id,
+                        run_id,
+                        "lab_preacceptance",
+                        1,
+                        Some(&format!(
+                            "waiting through retryable runner condition (waited {}s): {}",
+                            waited.as_secs(),
+                            error.message
+                        )),
+                    );
+                },
+                || dispatcher.prepare_for_cook(),
+            ))
+        },
     )?;
     let mut receipt = LabPreacceptanceReceipt {
         state: LabPreacceptanceState::Ready,

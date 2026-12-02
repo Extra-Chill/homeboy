@@ -249,11 +249,27 @@ fn cook_pr_refs_resolve_for_linked_worktree_and_repo_preview_with_fake_gh() {
             "#!/bin/sh\nprintf '{\"baseRefName\":\"release\",\"headRefName\":\"feature\"}'\n",
         )
         .unwrap();
-        for extra in [
-            vec!["--head", "other"],
-            vec!["--base", "other"],
-            vec!["--to-worktree", "repo@other"],
-        ] {
+        // Issue #19791: a PR-URL Cook given a --to-worktree that does not
+        // name the PR head uses the PR head instead of failing, and adopts a
+        // supplied existing checkout of the PR head branch at another path.
+        for (supplied, expected) in [("repo@other", "repository@feature")] {
+            let resolved = {
+                let mut input = parse(&["--to-worktree", supplied]);
+                let repository =
+                    crate::commands::agent_task::run::resolve_cook_repository(&mut input)
+                        .expect("repository");
+                resolve_cook_destination(input, repository.as_ref())
+            }
+            .expect("mismatched --to-worktree resolves to the PR head");
+            assert_eq!(resolved.to_worktree.as_deref(), Some(expected));
+            assert_eq!(resolved.head.as_deref(), Some("feature"));
+            assert_eq!(resolved.base.as_deref(), Some("release"));
+        }
+        let mut adopted = parse(&["--to-worktree", "repository@existing"]);
+        super::resolve_cook_pull_request(&mut adopted).expect("existing PR head checkout");
+        assert_eq!(adopted.to_worktree.as_deref(), Some("repository@existing"));
+        assert_eq!(adopted.head.as_deref(), Some("feature"));
+        for extra in [vec!["--head", "other"], vec!["--base", "other"]] {
             let error = {
                 let mut input = parse(&extra);
                 match crate::commands::agent_task::run::resolve_cook_repository(&mut input) {

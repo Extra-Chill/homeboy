@@ -1739,7 +1739,7 @@ os._exit({code})
                 supervision: None,
                 baseline_timeout_diagnostic: false,
                 cpus: None,
-                deadline: None,
+                queued: Duration::ZERO,
             },
             &AgentTaskGateEnvironmentPolicy::default(),
             &[],
