@@ -63,6 +63,11 @@ A component needs:
   `wp_codebox_phpunit_suites`), as in the classic plugin layout. Without one,
   `test-*.php` is treated as a plain script, and a component with no other
   tests takes the `phpunit_no_tests` policy without starting WP Codebox.
+  The test inventory applies the same rule, so an undeclared `test-*.php`
+  never becomes a PHPUnit inventory member. Under the default `skipped`
+  policy the runner writes Homeboy's `homeboy/no-tests-applicable/v1`
+  evidence, so the run reports `skipped` instead of a zero-test failure;
+  `phpunit_no_tests: fail` writes no evidence.
 - Plugin header (`Plugin Name:`) or theme `style.css` with `Theme Name:` —
   the runner detects which is which and loads accordingly.
 
