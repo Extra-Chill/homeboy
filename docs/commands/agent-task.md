@@ -595,8 +595,13 @@ the same task URL is in flight. The validation error's
 fragment, trailing slash and case. Terminal Cooks (succeeded, failed, cancelled,
 or `candidate_recoverable` with no live owner) do not block a fresh Cook. Cooks
 that both name an explicit `--head` and push different heads are separate slices
-of one task and run in parallel; a Cook without `--head` still conflicts with
-every in-flight Cook for the URL. Pass `--allow-concurrent-task` to admit an intentional second Cook. Fanout workflow
+of one task and run in parallel. A Cook still pending resource admission counts
+as in flight, and the check runs at submit, so a refusal exits non-zero before
+anything is admitted; a replayed admission is never refused later. A Cook
+without `--head` whose prompt differs from every in-flight Cook for an issue URL
+runs as its own slice on a derived head, `fix/issue-<n>-<repo>-<prompt hash>`.
+The same prompt, or an explicit `--head` matching an in-flight Cook's, is
+refused. Pass `--allow-concurrent-task` to admit an intentional second Cook. Fanout workflow
 Cook steps own their per-item identity and are not checked.
 
 #### Independent Acceptance

@@ -861,7 +861,9 @@ pub(crate) use super::run_disclosure::detached_cook_route_less_warning;
 pub(crate) use super::run_disclosure::durable_cook_identity_lines;
 #[cfg(test)]
 pub(super) use super::run_disclosure::format_resolved_execution_placement_line;
+pub(crate) use super::run_execution::admit_task_cook_slice;
 pub(crate) use super::run_execution::compile_cook_plan;
+pub(crate) use super::run_execution::cook_prompt_ref;
 pub(super) use super::run_execution::default_cook_prompt_from_task_url;
 #[allow(unused_imports)] // Preserve the existing run module path.
 pub(super) use super::run_execution::dispatch_args_for_cook;

@@ -1000,6 +1000,9 @@ fn admit_unmaterialized_cook(
     }
     let mut args = *cook.clone();
     let repository = crate::commands::agent_task::run::prepare_cook_request(&mut args, provenance)?;
+    // A sibling Cook pending admission counts as in flight here, at submit, so
+    // the replay never has to refuse this Cook later (#19799).
+    let slice_head = crate::commands::agent_task::run::admit_task_cook_slice(&mut args)?;
     let resolved =
         crate::commands::agent_task::run::resolve_cook_destination(args, repository.as_ref())?;
     // Run every check the replay worker will run, including model-override
@@ -1019,6 +1022,11 @@ fn admit_unmaterialized_cook(
         &mut replay_args,
         &resolved,
     );
+    if let Some(head) = slice_head {
+        // The replay runs on the slice head this submission was admitted for.
+        let owned = crate::command_capability::homeboy_owned_args(&replay_args).len();
+        replay_args.splice(owned..owned, ["--head".to_string(), head]);
+    }
     let cook_id = resolved
         .dispatch
         .run_id
@@ -1074,7 +1082,7 @@ fn admit_unmaterialized_cook(
         "worktree_ref": resolved.to_worktree,
         "task": {
             "goal_ref": resolved.goal.as_ref().map(|value| admission_digest(value)),
-            "prompt_ref": resolved.dispatch.prompt.as_ref().map(|value| admission_digest(value)),
+            "prompt_ref": crate::commands::agent_task::run::cook_prompt_ref(&resolved),
             "task_count": resolved.dispatch.tasks.len().max(1),
         },
         "gates": {
