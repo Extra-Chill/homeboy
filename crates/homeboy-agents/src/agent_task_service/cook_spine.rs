@@ -3346,9 +3346,9 @@ fn requeue_unpublished_feedback(
         .map(|_| ())
 }
 
-/// Whether the operator cancelled the Cook while its provider workspace lookup
-/// was waiting.
-fn provider_lookup_cancelled(
+/// Whether the operator cancelled the Cook while a pre-provider substrate wait
+/// (Lab preacceptance, provider workspace lookup) was running.
+pub(super) fn provider_lookup_cancelled(
     lifecycle_store: &AgentTaskLifecycleStore,
     cook_id: &str,
     run_id: &str,

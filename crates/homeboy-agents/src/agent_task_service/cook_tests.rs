@@ -5564,6 +5564,159 @@ fn lab_preacceptance_failure_falls_back_before_ensuring_one_worktree() {
     }
 }
 
+/// A Lab runner briefly full of short-lived gate jobs refuses preacceptance
+/// with `capacity_reached`. The Cook waits through it instead of failing as
+/// `invalid_input`; a hard refusal still fails on the first probe (#19733).
+#[test]
+fn lab_preacceptance_waits_through_transient_capacity_but_not_hard_refusals() {
+    use homeboy_lab_contract::{
+        EffectiveExecutionPlacement, ExecutionPlacementDecision, ExecutionPlacementRequirement,
+        Placement, RunnerSelectionSource,
+    };
+
+    #[derive(Debug)]
+    struct BusyLab {
+        decision: ExecutionPlacementDecision,
+        refusals: usize,
+        reason: &'static str,
+        probes: Arc<AtomicUsize>,
+    }
+    impl AgentTaskCookAttemptDispatcher for BusyLab {
+        fn durable_recipe(&self) -> Result<Value> {
+            Ok(serde_json::json!({
+                "kind":"lab", "runner_id":"fixture-lab",
+                "execution_placement_decision":self.decision,
+            }))
+        }
+        fn placement_decision(&self) -> Option<&ExecutionPlacementDecision> {
+            Some(&self.decision)
+        }
+        fn prepare_for_cook(&self) -> Result<()> {
+            if self.probes.fetch_add(1, Ordering::SeqCst) >= self.refusals {
+                return Ok(());
+            }
+            // The shape `lab_runner_availability_error` produces.
+            Err(Error::new(
+                homeboy_core::ErrorCode::ValidationInvalidArgument,
+                "Invalid argument 'runner': Lab offload selected runner `fixture-lab` for `agent-task cook`, but that runner cannot accept jobs",
+                serde_json::json!({
+                    "field": "runner",
+                    "runner_availability": { "reasons": [self.reason] },
+                }),
+            ))
+        }
+        fn pre_execution_failure_phase(&self) -> &'static str {
+            "transport_dispatcher_prepare"
+        }
+        fn dispatch_attempt(
+            &self,
+            _: AgentTaskPlan,
+            _: &str,
+            _: Option<&DerivedCookBaselineCapability>,
+        ) -> Result<()> {
+            panic!("preacceptance must not dispatch")
+        }
+    }
+
+    for (reason, refusals, ready, expected_probes) in [
+        ("capacity_reached", 2, true, 3),
+        ("stale_daemon", usize::MAX, false, 1),
+    ] {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let (_repo, source) =
+                homeboy_core::test_support::shared_committed_git_repo_fixture("fixture");
+            let cook_id = "lab-preacceptance-wait";
+            let handle = "fixture@lab-preacceptance-wait";
+            let run_id = format!("{cook_id}-run");
+            let decision = ExecutionPlacementDecision::new(
+                "fixture-policy",
+                "v1",
+                homeboy_lab_contract::ExecutionPlacementIdentity {
+                    repository: "fixture".into(),
+                    workspace: handle.into(),
+                    task: "provider".into(),
+                    candidate: None,
+                    base: None,
+                },
+                Placement::Lab,
+                ExecutionPlacementRequirement::Lab,
+                EffectiveExecutionPlacement::Lab,
+                Some(homeboy_lab_contract::ExecutionPlacementRunnerSelection {
+                    runner_id: "fixture-lab".into(),
+                    source: RunnerSelectionSource::Explicit,
+                }),
+                homeboy_lab_contract::ExecutionPlacementFallback {
+                    local_allowed: false,
+                    reason: None,
+                },
+                homeboy_lab_contract::ExecutionPlacementOverrideAuthorization {
+                    authorized: false,
+                    authority: None,
+                },
+            );
+            let probes = Arc::new(AtomicUsize::new(0));
+            let mut options = batch_cook_options(
+                cook_id,
+                Arc::new(BusyLab {
+                    decision,
+                    refusals,
+                    reason,
+                    probes: probes.clone(),
+                }),
+            );
+            options.identity.initial_plan.metadata["cook_provision"] = serde_json::json!({
+                "action":"lookup_pending", "kind":"native", "handle":handle,
+                "provision_intent":{"repo":source, "base":"main", "head":"lab-preacceptance-wait"},
+                "lifecycle_intent":{"purpose":"agent_task_cook", "cleanup_policy":"remove_on_success"},
+            });
+            let store = CookRecipeStore::from_current_data_root().unwrap();
+            let lifecycle = AgentTaskLifecycleStore::from_environment().unwrap();
+            let materialized = store.persist_initial_recipe_with_outcome(&options).unwrap();
+            super::super::cook_pre_execution::materialize_initial_cook_attempt_with_stores_outcome(
+                &store,
+                &lifecycle,
+                &options,
+                materialized.created,
+            )
+            .unwrap();
+            let mut recipe = materialized.recipe;
+            let result = super::super::cook_preacceptance::resolve_before_provisioning(
+                &store,
+                &lifecycle,
+                &mut recipe,
+                &mut options,
+                None,
+            );
+
+            assert_eq!(probes.load(Ordering::SeqCst), expected_probes, "{reason}");
+            let record = agent_task_lifecycle::exact_record(&run_id).expect("durable attempt");
+            let receipt = record.lab_preacceptance().expect("preacceptance receipt");
+            if ready {
+                result.expect("transient capacity is waited through");
+                assert_eq!(
+                    receipt.state,
+                    agent_task_lifecycle::LabPreacceptanceState::Ready
+                );
+                assert!(
+                    record.metadata["pre_execution_failure"].is_null(),
+                    "{:?}",
+                    record.metadata["pre_execution_failure"]
+                );
+            } else {
+                result.expect_err("hard refusal fails immediately");
+                assert_eq!(
+                    receipt.state,
+                    agent_task_lifecycle::LabPreacceptanceState::Failed
+                );
+                assert_eq!(
+                    record.metadata["pre_execution_failure"]["phase"],
+                    "transport_dispatcher_prepare"
+                );
+            }
+        });
+    }
+}
+
 /// Two Cooks on one issue derive the same native destination. The one that
 /// starts second must follow the live owner, not fail its claim.
 #[test]

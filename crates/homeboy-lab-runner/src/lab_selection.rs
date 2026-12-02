@@ -1169,7 +1169,12 @@ pub(super) fn lab_runner_availability_error(
         );
     }
 
-    Error::new(
+    // A refusal that only waiting can clear (capacity, unobserved jobs) is
+    // retryable, so a wait that outlives its deadline records `Transient`
+    // instead of `invalid_input` (#19733).
+    let transient =
+        homeboy_core::substrate_wait::reasons_are_transient(reasons.iter().map(String::as_str));
+    let mut error = Error::new(
         ErrorCode::ValidationInvalidArgument,
         format!("Invalid argument 'runner': {message}"),
         serde_json::json!({
@@ -1186,7 +1191,11 @@ pub(super) fn lab_runner_availability_error(
             "stale_daemon_recovery_command": stale_daemon_recovery,
             "tried": tried,
         }),
-    )
+    );
+    if transient {
+        error.retryable = Some(true);
+    }
+    error
 }
 
 fn sanitized_status_for_output(status: &RunnerStatusReport) -> RunnerStatusReport {
@@ -1744,6 +1753,42 @@ mod daemon_repair_step_tests {
         assert_eq!(recorded["selected"]["capacity"], 2);
         assert_eq!(recorded["selected"]["active_job_count"], 2);
         assert_eq!(error.details["pressure"]["cpu"], 10_900);
+    }
+
+    #[test]
+    fn availability_refusal_is_retryable_only_when_every_reason_is_transient() {
+        let refusal = |connected: bool, stale: bool, active: usize| {
+            let availability = RunnerAvailability::from_status_parts(
+                "homeboy-lab",
+                connected,
+                stale,
+                active,
+                &RunnerActiveJobState::Available,
+                Some(2),
+            );
+            lab_runner_availability_error(
+                "agent-task cook",
+                Some(&availability),
+                None,
+                vec![availability.clone()],
+            )
+        };
+
+        let capacity = refusal(true, false, 2);
+        assert_eq!(
+            capacity.details["runner_availability"]["reasons"],
+            serde_json::json!(["capacity_reached"])
+        );
+        assert_eq!(capacity.retryable, Some(true));
+        assert!(homeboy_core::substrate_wait::is_transient_error(&capacity));
+
+        for hard in [refusal(false, false, 0), refusal(true, true, 0)] {
+            assert_eq!(hard.code, ErrorCode::ValidationInvalidArgument);
+            assert_ne!(hard.retryable, Some(true), "{:?}", hard.details);
+            assert!(!homeboy_core::substrate_wait::is_transient_error(&hard));
+        }
+        // A hard reason alongside capacity is still a hard refusal.
+        assert_ne!(refusal(false, false, 2).retryable, Some(true));
     }
 
     #[test]
