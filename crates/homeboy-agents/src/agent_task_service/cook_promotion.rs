@@ -6357,7 +6357,7 @@ fn recipe_only_recovery(
     }
     let prefix = super::cook_recovery_command_prefix(run_id);
     let command = |args: &[&str]| super::cook_recovery_command_with_prefix(&prefix, args);
-    let step = super::CookRecoveryStep::Continue;
+    let step = super::CookRecoveryStep::Continue { rearm: false };
     let mut legal_actions = vec![super::AgentTaskCookRecoveryAction {
         action: "status".to_string(),
         command: command(&["status", run_id]),
@@ -6382,7 +6382,7 @@ fn exact_checkpoint_candidate_mismatch(diagnostic: &Option<Value>) -> bool {
         .as_ref()
         .and_then(|diagnostic| diagnostic.pointer("/details/recovery/action"))
         .and_then(Value::as_str)
-        == Some("fork_replacement")
+        == Some("replace_checkpoint")
 }
 
 #[cfg(test)]
@@ -6567,7 +6567,7 @@ mod recovery_action_tests {
                     "homeboy agent-task diagnose checkpoint-mismatch-attempt-1".to_string()
                 ),
                 (
-                    "fork_replacement".to_string(),
+                    "retry".to_string(),
                     "homeboy agent-task recover checkpoint-mismatch-attempt-1".to_string()
                 ),
             ]
@@ -6577,10 +6577,10 @@ mod recovery_action_tests {
             actions(&recovery.legal_actions)
         );
 
-        // Only the typed `fork_replacement` recovery names a mismatch.
+        // Only the typed `replace_checkpoint` recovery names a mismatch.
         assert!(exact_checkpoint_candidate_mismatch(&Some(
             serde_json::json!({
-                "details": { "recovery": { "action": "fork_replacement" } },
+                "details": { "recovery": { "action": "replace_checkpoint" } },
             })
         )));
         assert!(!exact_checkpoint_candidate_mismatch(&Some(

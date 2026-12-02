@@ -2794,7 +2794,7 @@ fn resume_delegates_recovery_while_retry_resolves_the_cook_id() {
         assert_eq!(plan.run_id, run_id);
         assert_eq!(
             plan.step,
-            homeboy::agents::agent_task_service::CookRecoveryStep::Continue
+            homeboy::agents::agent_task_service::CookRecoveryStep::Continue { rearm: false }
         );
         // The step `recover --preflight` reports is the one delegation hands over.
         let (preflight, _) = recover_preflight_probe(cook_id);
@@ -7908,7 +7908,13 @@ fn diagnose_names_cancel_after_recovery_makes_no_progress() {
         )
         .unwrap();
         let (first, _) = service::recover_cook(cook, Default::default(), &NoProgress).unwrap();
-        assert_eq!(first.step, service::CookRecoveryStep::Retry, "{first:#?}");
+        assert_eq!(
+            first.step,
+            service::CookRecoveryStep::Retry {
+                replaces_checkpoint: false
+            },
+            "{first:#?}"
+        );
         let blocked = service::plan_cook_recovery(cook).unwrap();
         assert!(matches!(
             blocked.step,
