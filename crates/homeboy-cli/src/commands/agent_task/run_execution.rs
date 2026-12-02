@@ -308,7 +308,7 @@ pub(crate) fn run_cook(
     let retained_gate_contract = args.gates.has_retained_contract();
     snapshot_cook_prompt(&mut args)?;
     let repository = prepare_cook_request(&mut args, provenance)?;
-    refuse_concurrent_task_cook(&args)?;
+    admit_task_cook_slice(&mut args)?;
     confirm_model_override(&mut args)?;
     if !args.no_progress {
         if let Some(progress) = progress {
@@ -394,24 +394,58 @@ pub(crate) fn preflight_cook_execution_request(
     args.gates.snapshot_file_inputs()?;
     args.repro.snapshot_file_inputs()?;
     validate_cook_request_with_provenance(args, provenance)?;
-    refuse_concurrent_task_cook(args)?;
+    admit_task_cook_slice(args)?;
     confirm_model_override(args)?;
     Ok(())
 }
 
-/// Refuse a second Cook for a `--task-url` that already has a Cook in flight
-/// on the same head (#19372, #19715). `--allow-concurrent-task` admits it intentionally, and a workflow
-/// Cook step (fanout) owns its per-item identity. The Cook's own identity never
-/// blocks itself, so a detached or replayed admission re-entering here passes.
-pub(crate) fn refuse_concurrent_task_cook(args: &AgentTaskCookArgs) -> homeboy::core::Result<()> {
+/// Admit a Cook for a `--task-url` beside the Cooks already in flight for it
+/// (#19372, #19715, #19799). A Cook without `--head` whose prompt differs from
+/// theirs runs on its own derived slice head, which this sets and returns; the
+/// same prompt or head is refused. `--allow-concurrent-task` admits a second
+/// Cook intentionally, and a workflow Cook step (fanout) owns its per-item
+/// identity. The Cook's own identity never blocks itself, and a replayed
+/// pending admission is not re-judged.
+pub(crate) fn admit_task_cook_slice(
+    args: &mut AgentTaskCookArgs,
+) -> homeboy::core::Result<Option<String>> {
     if args.allow_concurrent_task || args.workflow_instance.is_some() {
-        return Ok(());
+        return Ok(None);
     }
-    let Some(task_url) = args.dispatch.task_url.as_deref() else {
-        return Ok(());
+    let Some(task_url) = args.dispatch.task_url.clone() else {
+        return Ok(None);
     };
-    let own_cook_id = args.dispatch.run_id.as_deref().or(args.cook_id.as_deref());
-    agent_task_service::refuse_concurrent_task_cook(task_url, args.head.as_deref(), own_cook_id)
+    let prompt_ref = args.head.is_none().then(|| cook_prompt_ref(args)).flatten();
+    let slice_base = super::run::derived_cook_branch(&task_url).ok();
+    let derived = agent_task_service::admit_task_cook(agent_task_service::TaskCookAdmission {
+        task_url: &task_url,
+        head: args.head.as_deref(),
+        prompt_ref: prompt_ref.as_deref(),
+        slice_base: slice_base.as_deref(),
+        own_cook_id: args.dispatch.run_id.as_deref().or(args.cook_id.as_deref()),
+    })?;
+    if let Some(head) = &derived {
+        args.head = Some(head.clone());
+    }
+    Ok(derived)
+}
+
+/// The identity of the prompt a Cook dispatches, or `None` when it cannot be
+/// read without consuming an unsnapshotted stdin stream.
+pub(crate) fn cook_prompt_ref(args: &AgentTaskCookArgs) -> Option<String> {
+    let mut args = args.clone();
+    default_cook_prompt_from_task_url(&mut args);
+    if args.prompt_snapshot.is_none()
+        && args
+            .dispatch
+            .prompt
+            .as_deref()
+            .is_some_and(|spec| spec.trim() == "-")
+    {
+        return None;
+    }
+    let prompt = resolved_dispatch_args_for_cook(&args).ok()?.prompt?;
+    Some(agent_task_service::task_prompt_ref(&prompt))
 }
 
 /// Non-interactive form of the model-override check every Cook admission path

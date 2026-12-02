@@ -35,6 +35,9 @@ mod controller_completion;
 mod daemon_scope_tests;
 #[cfg(test)]
 mod gate_reserve_tests;
+mod gate_weight;
+#[cfg(test)]
+mod gate_weight_tests;
 pub(super) mod queued_observers;
 mod reconciliation;
 pub(super) mod terminal_delivery;
@@ -3394,7 +3397,9 @@ impl JobStore {
     /// maintenance pass. Accepted work has no admission deadline.
     pub(crate) fn reconcile_direct_admission(&self, job_id: Uuid) -> Result<bool> {
         let reserve = crate::lab_capacity::gate_reserve(&crate::lab_capacity::allowed_cpus());
-        let (thresholds, convergence, previous, gate, active) = {
+        let gate_host = crate::lab_capacity::GateHost::observe();
+        let live_waiters = self.live_admission_waiters();
+        let (thresholds, convergence, previous, gate, active, weighted_wait) = {
             let inner = self.inner.lock().expect("job store mutex poisoned");
             let stored = self.read_stored_job(&inner, job_id, false)?;
             if stored.job.status != JobStatus::Queued {
@@ -3429,6 +3434,7 @@ impl JobStore {
                             && candidate.job.id != job_id
                     })
                     .count(),
+                Self::weighted_gate_wait(&inner, job_id, &gate_host, &live_waiters),
             )
         };
         let mut pressure = crate::runner_pressure::sample(&thresholds);
@@ -3458,6 +3464,9 @@ impl JobStore {
                 active,
                 crate::lab_capacity::gate_slots(&reserve),
             );
+        } else if pressure.admission_reason.is_none() {
+            // Shared-lane gates reserve their CPU demand, not one slot (#19800).
+            pressure.admission_reason = weighted_wait.map(str::to_string);
         }
         let admitted = pressure.admission_reason.is_none();
         // The wait is recorded once when it starts, not on every probe.
@@ -3524,6 +3533,7 @@ impl JobStore {
             })
             .collect::<Vec<_>>();
         let reserve = crate::lab_capacity::gate_reserve(&crate::lab_capacity::allowed_cpus());
+        let host = crate::lab_capacity::GateHost::observe();
         let mut active = gates
             .iter()
             .filter_map(|stored| {
@@ -3541,6 +3551,11 @@ impl JobStore {
             "reserved_cpus": reserve,
             "active": active,
             "queued_slots": gates.iter().filter(|stored| stored.local_child.is_none()).count(),
+            "cpu_weight": {
+                "cpus": host.cpus,
+                "load_average_1m": host.load_average_1m,
+                "reserved": Self::reserved_gate_weight(&inner, &host),
+            },
         })
     }
 
@@ -3570,10 +3585,13 @@ impl JobStore {
                 .filter(|stored| {
                     self.owns(stored)
                         && stored.job.status == JobStatus::Queued
-                        && matches!(
-                            stored.pending_admission_reason.as_deref(),
-                            Some("pressure" | "gate_slot")
-                        )
+                        && stored
+                            .pending_admission_reason
+                            .as_deref()
+                            .is_some_and(|reason| {
+                                matches!(reason, "pressure" | "gate_slot")
+                                    || crate::lab_capacity::is_weighted_gate_reason(reason)
+                            })
                 })
                 .map(|stored| stored.job.id)
                 .collect::<Vec<_>>()
@@ -3924,6 +3942,8 @@ impl JobStore {
         let local_gate_holders = runner_capacity
             .map(|_| crate::local_gate_admission::counted_holders())
             .unwrap_or(0);
+        let gate_host = crate::lab_capacity::GateHost::observe();
+        let live_waiters = self.live_admission_waiters();
         self.durable_transaction(|inner| {
             let job = inner
                 .jobs
@@ -3987,6 +4007,11 @@ impl JobStore {
                     .saturating_sub(local_gate_holders)
                     .max(capacity.min(1));
                 if active.count() >= ceiling {
+                    return Ok(false);
+                }
+                // Count and reserve CPU weight under the same transaction, so
+                // concurrent gates never admit past the runner's CPUs.
+                if Self::weighted_gate_wait(inner, job_id, &gate_host, &live_waiters).is_some() {
                     return Ok(false);
                 }
             }

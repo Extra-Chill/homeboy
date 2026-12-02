@@ -46,7 +46,22 @@ pub struct PlacementUpdateArgs {
 #[derive(Args, Debug, Clone)]
 pub struct StatusArgs {
     /// Durable run ID, Cook ID, or published GitHub pull request URL.
+    #[arg(default_value = "", required_unless_present = "all")]
     pub run_id: String,
+    /// More Cook or run IDs. With more than one ID, status prints one compact
+    /// row per Cook from a single durable store read, with no runner probes.
+    #[arg(
+        value_name = "RUN_ID",
+        conflicts_with_all = ["full", "exact", "watch", "strict_subject_exit"]
+    )]
+    pub more_run_ids: Vec<String>,
+    /// One compact row per active or recently updated Cook, from a single
+    /// durable store read with no runner probes.
+    #[arg(
+        long,
+        conflicts_with_all = ["run_id", "full", "exact", "watch", "strict_subject_exit"]
+    )]
+    pub all: bool,
     /// Include the complete lifecycle and eligibility report.
     #[arg(long)]
     pub full: bool,
@@ -114,6 +129,43 @@ mod tests {
         assert!(
             Cli::try_parse_from(["homeboy", "runs", "artifacts", "run-a", "--tail", "12"]).is_err()
         );
+    }
+
+    fn parse_status(args: &[&str]) -> Result<super::StatusArgs, clap::Error> {
+        let cli = Cli::try_parse_from(
+            ["homeboy", "agent-task", "status"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )?;
+        let Commands::AgentTask(agent_task) = cli.command else {
+            panic!("expected agent-task command");
+        };
+        let AgentTaskCommand::Status(args) = agent_task.command else {
+            panic!("expected status command");
+        };
+        Ok(args)
+    }
+
+    /// #19789: batch status takes `--all` or several IDs.
+    #[test]
+    fn status_accepts_all_or_multiple_ids_for_batch_rows() {
+        let all = parse_status(&["--all"]).expect("--all parses");
+        assert!(all.all);
+        assert!(all.run_id.is_empty());
+
+        let many = parse_status(&["cook-a", "cook-b", "cook-c"]).expect("ids parse");
+        assert!(!many.all);
+        assert_eq!(many.run_id, "cook-a");
+        assert_eq!(many.more_run_ids, ["cook-b", "cook-c"]);
+
+        let one = parse_status(&["cook-a"]).expect("one id parses");
+        assert_eq!(one.run_id, "cook-a");
+        assert!(one.more_run_ids.is_empty());
+
+        assert!(parse_status(&[]).is_err(), "an id or --all is required");
+        assert!(parse_status(&["--all", "cook-a"]).is_err());
+        assert!(parse_status(&["--all", "--watch"]).is_err());
+        assert!(parse_status(&["cook-a", "cook-b", "--full"]).is_err());
     }
 
     #[test]

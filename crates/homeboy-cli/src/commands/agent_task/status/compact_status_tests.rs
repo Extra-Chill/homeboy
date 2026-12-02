@@ -128,6 +128,8 @@ fn terminal_cook_status_exposes_record_outcome_by_cook_and_run_id() {
             for full in [false, true] {
                 let (data, _) = super::status(super::StatusArgs {
                     run_id: id.to_string(),
+                    more_run_ids: Vec::new(),
+                    all: false,
                     full,
                     exact: false,
                     strict_subject_exit: false,
@@ -156,6 +158,8 @@ fn cook_outcome_is_the_selected_attempts_gate_verdict() {
         let status = |run_id: &str, exact| {
             super::status(super::StatusArgs {
                 run_id: run_id.to_string(),
+                more_run_ids: Vec::new(),
+                all: false,
                 full: false,
                 exact,
                 strict_subject_exit: false,

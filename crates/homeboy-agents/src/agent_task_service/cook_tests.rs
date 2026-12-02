@@ -1875,8 +1875,10 @@ fn normal_cook_promotion_uses_admitted_policy_evidence_after_policy_mutation() {
     normal_cook_promotion_fixture(false);
 }
 
+/// #19844: a Cook cancel fences a running terminal continuation: its live
+/// gate is cancelled and its remaining gate never launches.
 #[test]
-fn cook_promotion_cancel_terminates_live_gate() {
+fn cook_continuation_cancellation_stops_its_live_gate_and_launches_no_next_gate() {
     normal_cook_promotion_fixture(true);
 }
 
@@ -3896,7 +3898,9 @@ fn cleared_reserve_pressure_cook_context_offers_retry() {
         let context = report.failure_context.unwrap();
         assert_eq!(
             context.recovery_step,
-            Some(super::super::CookRecoveryStep::Retry)
+            Some(super::super::CookRecoveryStep::Retry {
+                replaces_checkpoint: false
+            })
         );
     });
 }
@@ -6354,7 +6358,7 @@ fn cook_recovery_operator_feedback_reaches_dispatch_and_survives_pre_execution_f
         ) -> Result<Option<Value>> {
             assert_eq!(
                 report.step,
-                crate::agent_task_service::CookRecoveryStep::Continue
+                crate::agent_task_service::CookRecoveryStep::Continue { rearm: false }
             );
             Ok(Some(serde_json::json!({"status": "admitted"})))
         }
@@ -6439,9 +6443,11 @@ fn cook_recovery_operator_feedback_reaches_dispatch_and_survives_pre_execution_f
             assert_eq!(
                 report.step,
                 if continue_attempt {
-                    crate::agent_task_service::CookRecoveryStep::Continue
+                    crate::agent_task_service::CookRecoveryStep::Continue { rearm: false }
                 } else {
-                    crate::agent_task_service::CookRecoveryStep::Retry
+                    crate::agent_task_service::CookRecoveryStep::Retry {
+                        replaces_checkpoint: false,
+                    }
                 }
             );
             if continue_attempt {
@@ -6545,10 +6551,7 @@ fn recover_finalizes_the_candidate_of_a_child_whose_handoff_parent_was_cancelled
                 .unwrap();
         assert_eq!(exit, 0, "{report:?}");
         assert!(
-            matches!(
-                report.step,
-                CookRecoveryStep::Continue | CookRecoveryStep::Rearm
-            ),
+            matches!(report.step, CookRecoveryStep::Continue { .. }),
             "{report:?}"
         );
         assert_eq!(report.run_id, attempt);
@@ -6653,7 +6656,12 @@ fn recover_removed_runner_settles_and_dispatches_in_one_call() {
         let (report, exit) =
             crate::agent_task_service::recover_cook(cook, Default::default(), &Recovery).unwrap();
         assert_eq!(exit, 0, "{report:?}");
-        assert_eq!(report.step, CookRecoveryStep::Retry);
+        assert_eq!(
+            report.step,
+            CookRecoveryStep::Retry {
+                replaces_checkpoint: false
+            }
+        );
         assert_ne!(report.run_id, *run);
         assert_eq!(
             agent_task_lifecycle::exact_record(&report.run_id)
@@ -6754,7 +6762,9 @@ esac
         assert_eq!(plan.status, "pre_execution_failure");
         assert_eq!(
             plan.step,
-            crate::agent_task_service::CookRecoveryStep::Retry
+            crate::agent_task_service::CookRecoveryStep::Retry {
+                replaces_checkpoint: false
+            }
         );
         let request = ControlPlaneActionRequest {
             schema: CONTROL_PLANE_ACTION_REQUEST_SCHEMA.into(),
@@ -7315,7 +7325,7 @@ fn recover_takes_over_abandoned_continuation_claims() {
             assert_eq!(exit, 0);
             assert_eq!(
                 report.step,
-                crate::agent_task_service::CookRecoveryStep::Continue
+                crate::agent_task_service::CookRecoveryStep::Continue { rearm: false }
             );
             assert!(
                 recipes
@@ -7336,12 +7346,16 @@ fn zero_execution_pre_execution_failure_recovers_by_retrying_its_recipe() {
         (
             "retryable substrate failure",
             true,
-            crate::agent_task_service::CookRecoveryStep::Retry,
+            crate::agent_task_service::CookRecoveryStep::Retry {
+                replaces_checkpoint: false,
+            },
         ),
         (
             "non-retryable materialization failure",
             false,
-            crate::agent_task_service::CookRecoveryStep::Retry,
+            crate::agent_task_service::CookRecoveryStep::Retry {
+                replaces_checkpoint: false,
+            },
         ),
     ] {
         homeboy_core::test_support::with_isolated_home(|_| {
@@ -7424,7 +7438,9 @@ fn lab_pre_execution_retry_preserves_admitted_placement_and_accepts_projected_st
 
         assert_eq!(
             recover_preflight_step(&options.identity.cook_id),
-            super::super::CookRecoveryStep::Retry
+            super::super::CookRecoveryStep::Retry {
+                replaces_checkpoint: false
+            }
         );
         crate::agent_task_service::retry_admission(&options.identity.initial_run_id).unwrap();
         let source = agent_task_lifecycle::exact_record(&options.identity.initial_run_id).unwrap();
@@ -11463,7 +11479,7 @@ fn recover_selects_regate_only_for_unjudged_complete_candidates() {
         (Gate::Unavailable, CookRecoveryStep::Regate),
         (Gate::Deferred, CookRecoveryStep::Regate),
         (Gate::Skipped, CookRecoveryStep::Regate),
-        (Gate::Failed, CookRecoveryStep::Continue),
+        (Gate::Failed, CookRecoveryStep::Continue { rearm: false }),
     ] {
         with_corrected_gate_failure(false, |options, _| {
             let run = &options.identity.initial_run_id;
@@ -11546,11 +11562,15 @@ fn recover_stops_when_recovery_reproduces_the_same_deterministic_blocker() {
 
         let (first, exit) = recover(CookRecoveryRequest::default()).unwrap();
         assert_eq!(exit, 0, "{first:#?}");
-        assert_eq!(first.step, CookRecoveryStep::Continue);
+        assert_eq!(first.step, CookRecoveryStep::Continue { rearm: false });
         assert_eq!(admitted(), 1);
         // Until the admitted step re-runs the gates, nothing was reproduced.
         let plan = crate::agent_task_service::plan_cook_recovery(cook).unwrap();
-        assert_eq!(plan.step, CookRecoveryStep::Continue, "{plan:?}");
+        assert_eq!(
+            plan.step,
+            CookRecoveryStep::Continue { rearm: false },
+            "{plan:?}"
+        );
 
         // The continuation gates the same candidate and fails the same gate.
         let mut promotion =
@@ -14520,6 +14540,166 @@ fn green_incomplete_cook_publishes_partial_and_tracks_remaining_scope() {
     });
 }
 
+/// #19807: every publish entry asks the one derived candidate proof, so a
+/// baseline-red candidate passes all four and a failed candidate is refused
+/// by all four with the same regate refusal.
+#[test]
+fn every_publish_entry_makes_the_same_candidate_proof_decision() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let cook_id = "cook-candidate-proof-19807";
+        let run_id = "cook-candidate-proof-19807-attempt-1";
+        let target = tempfile::tempdir().unwrap();
+        let mut options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
+        options.identity.initial_run_id = run_id.into();
+        options.identity.initial_plan.tasks[0].executor.model = Some("fixture-model".into());
+        options.workspace.source_refs = vec!["https://github.com/o/tracker/issues/1".into()];
+        persist_initial_recipe(&options).unwrap();
+        agent_task_lifecycle::submit_plan(&options.identity.initial_plan, Some(run_id)).unwrap();
+        agent_task_lifecycle::record_cook_attempt_in_store(
+            &test_lifecycle_store(),
+            cook_id,
+            1,
+            run_id,
+        )
+        .unwrap();
+        let mut aggregate = review_form_aggregate(&options.identity.initial_plan);
+        aggregate.outcomes[0].outputs["review_form"]["completion"] =
+            serde_json::json!("incomplete");
+        aggregate.outcomes[0].outputs["review_form"]["incomplete_reason"] =
+            serde_json::json!("Live acceptance unavailable in sandbox.");
+        test_lifecycle_store()
+            .record_run_aggregate(run_id, &options.identity.initial_plan, &aggregate)
+            .unwrap();
+
+        let green = promotion_with_existing_path(run_id, target.path());
+        let mut inherited = green.clone();
+        inherited.status = AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed);
+        let gate = &mut inherited.deterministic_gates[0];
+        gate.status = crate::agent_task_gate::AgentTaskGateStatus::AcceptedInheritedFailure;
+        gate.exit_code = 1;
+        gate.failure_evidence = Some(crate::agent_task_gate::AgentTaskGateFailureEvidence {
+            classification:
+                crate::agent_task_gate::AgentTaskGateFailureClassification::CandidateCode,
+            summary: "inherited candidate failure".to_string(),
+            command: "cargo test".to_string(),
+            exit_code: 1,
+            stdout_tail: String::new(),
+            stderr_tail: String::new(),
+            failed_tests: Vec::new(),
+            agent_feedback: String::new(),
+            diagnostics: Vec::new(),
+        });
+        gate.baseline_comparison = Some(crate::agent_task_gate::AgentTaskGateBaselineComparison {
+            base_ref: "main".to_string(),
+            exit_code: 1,
+            failure_fingerprint: "inherited".to_string(),
+            matches_candidate_failure: true,
+            result: crate::agent_task_gate::AgentTaskGateDifferentialResult::BaselineRed,
+            diagnostic: None,
+            failure_attribution: None,
+        });
+        inherited.normalize_gate_outcome();
+        assert!(inherited.finalization_eligible());
+        let mut failed = green.clone();
+        failed.status = AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed);
+        failed.deterministic_gates[0].status = crate::agent_task_gate::AgentTaskGateStatus::Failed;
+        failed.deterministic_gates[0].exit_code = 1;
+
+        const REFUSAL: &str = "candidate gates are not finalization-eligible";
+        // A decision is either publication or the candidate-proof refusal.
+        let refusal = |result: Result<()>| match result {
+            Ok(()) => None,
+            Err(error) if error.message.contains(REFUSAL) => Some(error.message),
+            Err(error) => panic!("unexpected non-proof refusal: {error:?}"),
+        };
+        // The refused candidate runs first: the passing one publishes.
+        for (name, candidate) in [("failed", &failed), ("inherited", &inherited)] {
+            agent_task_lifecycle::record_promotion(
+                run_id,
+                serde_json::to_value(candidate).unwrap(),
+            )
+            .unwrap();
+            let backend = || CaptureBackend {
+                synthetic_gate_proof: Some(candidate.clone()),
+                ..Default::default()
+            };
+            let decisions = [
+                (
+                    "cook finalize",
+                    refusal(
+                        finalize_or_load_cook_pr_with_backend(
+                            &options,
+                            run_id,
+                            candidate,
+                            &mut backend(),
+                        )
+                        .map(drop),
+                    ),
+                ),
+                (
+                    "recover publish",
+                    refusal(
+                        recover_cook_pr_with_backend_and_review_form(
+                            run_id,
+                            &Default::default(),
+                            true,
+                            &mut backend(),
+                        )
+                        .map(drop),
+                    ),
+                ),
+                (
+                    "publish evidence",
+                    refusal(
+                        super::super::cook_promotion::publish_operator_verified_cook_with(
+                            run_id,
+                            &crate::agent_task_service::CookPublishRequest {
+                                evidence: Some("Live acceptance passed.".into()),
+                                ..Default::default()
+                            },
+                            true,
+                            &mut backend(),
+                        )
+                        .map(drop),
+                    ),
+                ),
+                (
+                    "publish partial",
+                    refusal(
+                        super::super::cook_promotion::publish_partial_cook_with(
+                            run_id,
+                            &crate::agent_task_service::CookPublishRequest {
+                                partial: true,
+                                ..Default::default()
+                            },
+                            true,
+                            &mut backend(),
+                            &mut |args: &[&str]| panic!("unexpected tracker call {args:?}"),
+                        )
+                        .map(drop),
+                    ),
+                ),
+            ];
+            for (entry, decision) in &decisions {
+                assert_eq!(
+                    decision, &decisions[0].1,
+                    "{name}: {entry} disagrees with cook finalize"
+                );
+            }
+            match name {
+                "inherited" => assert_eq!(decisions[0].1, None, "{decisions:?}"),
+                _ => assert!(
+                    decisions[0]
+                        .1
+                        .as_deref()
+                        .is_some_and(|message| message.contains("--regate [--verify '<COMMAND>']")),
+                    "{decisions:?}"
+                ),
+            }
+        }
+    });
+}
+
 #[test]
 fn malformed_agent_review_form_recovers_by_publishing_a_supplied_form() {
     homeboy_core::test_support::with_isolated_home(|_| {
@@ -14941,7 +15121,7 @@ fn replay_failing_before_materialization_surfaces_its_cause_and_stays_recoverabl
         assert!(context.recovery_legal, "{context:#?}");
         assert_eq!(
             context.recovery_step,
-            Some(crate::agent_task_service::CookRecoveryStep::Continue)
+            Some(crate::agent_task_service::CookRecoveryStep::Continue { rearm: false })
         );
         assert!(
             !context.recovery_reason.contains("Start a fresh Cook"),
@@ -14967,7 +15147,7 @@ fn replay_failing_before_materialization_surfaces_its_cause_and_stays_recoverabl
         assert_eq!(plan.run_id, options.identity.initial_run_id);
         assert_eq!(
             plan.step,
-            crate::agent_task_service::CookRecoveryStep::Continue
+            crate::agent_task_service::CookRecoveryStep::Continue { rearm: false }
         );
 
         // The exact attempt materializes from the recipe alone.
@@ -14981,7 +15161,7 @@ fn replay_failing_before_materialization_surfaces_its_cause_and_stays_recoverabl
 }
 
 #[test]
-fn exact_checkpoint_destination_mismatch_projects_a_fork_replacement_response() {
+fn exact_checkpoint_destination_mismatch_projects_a_replace_checkpoint_response() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let cook_id = "cook-checkpoint-destination-mismatch";
         let options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
@@ -15027,7 +15207,7 @@ fn exact_checkpoint_destination_mismatch_projects_a_fork_replacement_response() 
                 "code": "ValidationInvalidArgument",
                 "details": {
                     "field": "promotion",
-                    "recovery": { "action": "fork_replacement" },
+                    "recovery": { "action": "replace_checkpoint" },
                 },
                 "deepest_cause": {
                     "code": "validation.invalid_argument",
@@ -15054,7 +15234,7 @@ fn exact_checkpoint_destination_mismatch_projects_a_fork_replacement_response() 
 
         assert_eq!(context.phase, "promotion");
         assert!(context.legal_actions.iter().any(|action| {
-            action.action == "fork_replacement"
+            action.action == "retry"
                 && action.command
                     == format!(
                         "homeboy agent-task recover {}",
@@ -16082,7 +16262,9 @@ fn recover_retries_a_runner_cancelled_cook_but_not_an_operator_cancelled_one() {
                 "cause": "runner_job_cancelled",
                 "reason": "runner job was cancelled",
             })),
-            Some(crate::agent_task_service::CookRecoveryStep::Retry),
+            Some(crate::agent_task_service::CookRecoveryStep::Retry {
+                replaces_checkpoint: false,
+            }),
         ),
         ("cook-operator-cancelled", None, None),
     ] {
@@ -17453,7 +17635,9 @@ fn cook_lab_workspace_stage_failure_advertises_runtime_refresh_and_retry() {
         // No provider ran, so the recipe replays the attempt once repaired.
         assert_eq!(
             context.recovery_step,
-            Some(crate::agent_task_service::CookRecoveryStep::Retry)
+            Some(crate::agent_task_service::CookRecoveryStep::Retry {
+                replaces_checkpoint: false
+            })
         );
         assert!(context
             .next_actions

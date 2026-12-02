@@ -180,7 +180,7 @@ pub enum AgentTaskCommand {
     ///
     /// Accepts a Cook ID, attempt ID or batch-child run ID and performs the
     /// step its durable state names: continue, continue with the canonical
-    /// patch artifact, rearm a failed continuation, retry, fork a replacement,
+    /// patch artifact, rearm a failed continuation, retry (replacing a stale checkpoint),
     /// or reconcile a held claim. `--preflight` reports the step without
     /// effects. `agent-task status` "Next:" lines name this command.
     Recover(RecoverArgs),
