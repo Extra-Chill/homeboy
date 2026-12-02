@@ -166,7 +166,10 @@ fn admit_continuation(cook_id: &str) -> Result<(String, Value)> {
     use super::CookRecoveryStep;
     let plan = super::plan_cook_recovery(cook_id)?;
     match &plan.step {
-        CookRecoveryStep::Retry | CookRecoveryStep::Continue | CookRecoveryStep::Rearm => {}
+        CookRecoveryStep::Retry {
+            replaces_checkpoint: false,
+        }
+        | CookRecoveryStep::Continue { .. } => {}
         CookRecoveryStep::None { reason } => {
             return Err(refusal(cook_id, reason.clone(), Value::Null))
         }
@@ -191,7 +194,7 @@ fn admit_continuation(cook_id: &str) -> Result<(String, Value)> {
     // Only a step that dispatched a continuation consumes the feedback.
     let dispatched = matches!(
         recovery["step"]["kind"].as_str(),
-        Some("retry" | "continue" | "rearm")
+        Some("retry" | "continue")
     );
     let run_id = recovery["run_id"].as_str().map(str::to_string);
     match run_id {

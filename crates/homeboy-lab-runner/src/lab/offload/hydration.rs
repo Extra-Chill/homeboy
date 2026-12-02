@@ -16,7 +16,7 @@
 //! or framework-specific logic is introduced here; detection stays in `deps.rs`.
 
 use homeboy_core::error::posix_quote_arg;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use homeboy_core::deps;
 use homeboy_core::{Error, Result};
@@ -43,10 +43,14 @@ pub(crate) const RECORDED_HYDRATION_STATUSES: [&str; 5] = [
 /// Per-provider result of hydrating a materialized runner workspace. Mirrors the
 /// shape operators read from `homeboy runner job logs`: the provider that ran,
 /// the install command, how long it took, and its exit status.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LabWorkspaceHydrationStep {
     pub provider_id: String,
     pub command: Vec<String>,
+    /// The package root the install ran in, below the workspace root.
+    /// Absent on steps recorded before it was captured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_root: Option<String>,
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
@@ -373,6 +377,7 @@ fn hydrate_workspace(
         let step = LabWorkspaceHydrationStep {
             provider_id: plan_step.provider_id.clone(),
             command,
+            package_root: Some(component_root),
             exit_code,
             stdout: output.stdout,
             stderr: output.stderr,
@@ -1266,6 +1271,7 @@ mod tests {
             let step = LabWorkspaceHydrationStep {
                 provider_id: "npm".to_string(),
                 command: vec!["npm".to_string(), "ci".to_string()],
+                package_root: None,
                 exit_code: 1,
                 stdout: stdout.to_string(),
                 stderr: stderr.to_string(),

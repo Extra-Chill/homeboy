@@ -82,13 +82,27 @@ pub struct HistoryArgs {
     /// Task URL (issue or pull request) whose Cooks and attempts are listed.
     /// A PR URL also returns the Cook that published that PR.
     #[arg(long)]
-    pub task_url: String,
+    pub task_url: Option<String>,
     /// Maximum entries per page (capped at 100).
     #[arg(long, default_value_t = 20)]
     pub limit: usize,
     /// Opaque continuation from a previous page's `next_cursor`.
     #[arg(long)]
     pub cursor: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct ListArgs {
+    /// List in-flight Cooks (queued or running). Required: history is read
+    /// per task with `agent-task history --task-url`.
+    #[arg(long, required = true)]
+    pub active: bool,
+    /// Only Cooks for this repo (component or repository identity).
+    #[arg(long)]
+    pub repo: Option<String>,
+    /// Only Cooks for this task URL.
+    #[arg(long)]
+    pub task_url: Option<String>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -152,6 +166,9 @@ pub enum AgentTaskCommand {
     /// List every Cook and attempt for a task URL from the durable run store,
     /// newest first, with outcome, failure class, candidate head and PR URL.
     History(HistoryArgs),
+    /// List in-flight Cooks across repos, one row per Cook with its phase,
+    /// wait reason and age. Attempts fold into their Cook.
+    List(ListArgs),
     /// Reconcile one durable agent-task run or explicit Cook group, or the whole
     /// active fleet with `--all`. This is a preview by default; use `--apply`
     /// only after reviewing the authoritative provider state. Success leaves
@@ -180,7 +197,7 @@ pub enum AgentTaskCommand {
     ///
     /// Accepts a Cook ID, attempt ID or batch-child run ID and performs the
     /// step its durable state names: continue, continue with the canonical
-    /// patch artifact, rearm a failed continuation, retry, fork a replacement,
+    /// patch artifact, rearm a failed continuation, retry (replacing a stale checkpoint),
     /// or reconcile a held claim. `--preflight` reports the step without
     /// effects. `agent-task status` "Next:" lines name this command.
     Recover(RecoverArgs),

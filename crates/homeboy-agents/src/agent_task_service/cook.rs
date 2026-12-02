@@ -1725,7 +1725,7 @@ pub(super) fn gate_environment_unavailable_stop_reason(
 ) -> String {
     if let Some(failure) = serde_json::to_value(promotion)
         .ok()
-        .and_then(|report| super::gate_failure::gate_failure_projection(&report))
+        .and_then(|report| super::gate_failure::gate_failure_projection(&report, None))
         .filter(|failure| failure["error_code"] == "runner.lab_transport_failure")
     {
         if let Some(connect) = failure["next_action"].as_str() {

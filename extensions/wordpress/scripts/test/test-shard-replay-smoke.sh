@@ -37,6 +37,9 @@ jq -e '
     | all(["HOMEBOY_TEST_INVENTORY_ONLY", "HOMEBOY_TEST_INVENTORY_FILE", "HOMEBOY_TEST_SHARD_MANIFEST"][]; . as $key | $keys | index($key) != null)
 ' "${EXTENSION_PATH}/wordpress.json" >/dev/null || fail 'wordpress.json does not preserve the shard selection environment'
 
+# The discovery stub reports this component's phpunit.xml.dist; a declared
+# config is what lets a non-*Test.php file such as behavior-spec.php be PHPUnit.
+printf '<?xml version="1.0"?>\n<phpunit/>\n' > "${component}/phpunit.xml.dist"
 printf '<?php\nclass AlphaTest extends PHPUnit\\Framework\\TestCase {}\n' > "${component}/tests/Unit/AlphaTest.php"
 printf '<?php\nclass BetaTest extends PHPUnit\\Framework\\TestCase {}\n' > "${component}/tests/Unit/BetaTest.php"
 printf '<?php\nclass BehaviorSpec extends PHPUnit\\Framework\\TestCase {}\n' > "${component}/tests/Unit/behavior-spec.php"

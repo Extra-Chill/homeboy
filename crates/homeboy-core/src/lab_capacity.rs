@@ -105,6 +105,117 @@ pub fn gate_admission_reason(
     }
 }
 
+/// Environment a Lab gate job declares its CPU demand in, as a count of
+/// logical CPUs. The controller sets it on every Lab gate submission; direct
+/// runner jobs without it reserve no CPU weight (they hold only a child slot).
+pub const LAB_GATE_CPU_WEIGHT_ENV: &str = "HOMEBOY_LAB_GATE_CPU_WEIGHT";
+
+/// CPUs a Lab gate reserves when nothing declares its demand: a conservative
+/// multi-core test suite, so a 32-CPU runner runs four undeclared gates at once.
+pub const DEFAULT_GATE_CPU_WEIGHT: usize = 8;
+
+/// The CPU demand a controller declares for the Lab gates it submits: the
+/// operator's [`LAB_GATE_CPU_WEIGHT_ENV`], else [`DEFAULT_GATE_CPU_WEIGHT`].
+pub fn declared_gate_cpu_weight() -> usize {
+    parse_gate_cpu_weight(std::env::var(LAB_GATE_CPU_WEIGHT_ENV).ok().as_deref())
+        .unwrap_or(DEFAULT_GATE_CPU_WEIGHT)
+}
+
+fn parse_gate_cpu_weight(value: Option<&str>) -> Option<usize> {
+    value?
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|weight| *weight > 0)
+}
+
+/// CPUs a direct runner job reserves on a `cpus`-CPU runner. `None` when the
+/// job declares no gate demand; an unreadable declaration takes the default.
+/// A gate never reserves more than the whole runner, so one always fits.
+pub fn gate_cpu_weight(declared: Option<&str>, cpus: usize) -> usize {
+    declared.map_or(0, |value| {
+        parse_gate_cpu_weight(Some(value))
+            .unwrap_or(DEFAULT_GATE_CPU_WEIGHT)
+            .clamp(1, cpus.max(1))
+    })
+}
+
+/// The runner's CPU capacity and measured one-minute load, as weighted gate
+/// admission judges them.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct GateHost {
+    pub cpus: usize,
+    #[serde(default)]
+    pub load_average_1m: Option<f64>,
+}
+
+/// Optional fixed JSON [`GateHost`] for controlled daemon environments, like
+/// [`crate::runner_pressure::SAMPLE_ENV`]. Unset or malformed samples the host.
+pub const GATE_HOST_SAMPLE_ENV: &str = "HOMEBOY_LAB_GATE_HOST_SAMPLE";
+
+impl GateHost {
+    pub fn observe() -> Self {
+        if let Some(host) = std::env::var(GATE_HOST_SAMPLE_ENV)
+            .ok()
+            .and_then(|value| serde_json::from_str::<Self>(&value).ok())
+        {
+            return host;
+        }
+        Self {
+            cpus: allowed_cpus().len().max(1),
+            // Unit tests own their host observation, as for runner pressure.
+            load_average_1m: if cfg!(test) {
+                None
+            } else {
+                homeboy_engine_primitives::host_telemetry::load_average().map(|load| load.one)
+            },
+        }
+    }
+}
+
+/// Why a gate reserving `weight` CPUs must wait, or `None` to admit it.
+/// `admitted_weight` is what gates already running on the runner reserve;
+/// `earlier_waiter` is whether a gate queued before this one still waits, so
+/// held gates start in arrival order. Admission holds while the reservations
+/// would exceed the runner's CPUs or its measured load already does, except
+/// that an idle gate lane always admits one gate so work makes progress.
+pub fn weighted_gate_admission_reason(
+    host: &GateHost,
+    admitted_weight: usize,
+    weight: usize,
+    earlier_waiter: bool,
+) -> Option<&'static str> {
+    if earlier_waiter {
+        Some(GATE_QUEUE_REASON)
+    } else if admitted_weight == 0 {
+        None
+    } else if admitted_weight + weight > host.cpus {
+        Some(GATE_CPU_WEIGHT_REASON)
+    } else if host
+        .load_average_1m
+        .is_some_and(|load| load > host.cpus as f64)
+    {
+        Some(GATE_LOAD_REASON)
+    } else {
+        None
+    }
+}
+
+/// A gate waits behind an earlier queued gate (FIFO).
+pub const GATE_QUEUE_REASON: &str = "gate_queue";
+/// Admitting the gate would reserve more CPU weight than the runner has.
+pub const GATE_CPU_WEIGHT_REASON: &str = "gate_cpu_weight";
+/// The runner's measured one-minute load already exceeds its CPUs.
+pub const GATE_LOAD_REASON: &str = "gate_load";
+
+/// Whether `reason` is a weighted gate admission wait.
+pub fn is_weighted_gate_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        GATE_QUEUE_REASON | GATE_CPU_WEIGHT_REASON | GATE_LOAD_REASON
+    )
+}
+
 /// Admission lane a step declares through [`LAB_PRIORITY_ENV`]. Ordered so
 /// `High` sorts before `Normal`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

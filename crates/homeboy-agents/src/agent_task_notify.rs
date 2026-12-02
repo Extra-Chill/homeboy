@@ -507,7 +507,7 @@ fn terminal_payload(
         payload = payload.with_fact("Gates", gate_summary(&gates));
         if let Some(failure) = serde_json::to_value(promotion)
             .ok()
-            .and_then(|report| crate::agent_task_service::gate_failure_projection(&report))
+            .and_then(|report| crate::agent_task_service::gate_failure_projection(&report, None))
             .filter(|failure| failure["error_code"] == "runner.lab_transport_failure")
         {
             payload = payload.with_fact(

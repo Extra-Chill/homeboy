@@ -1166,54 +1166,56 @@ mod tests {
 
     #[test]
     fn resolved_rotation_can_define_the_initial_provider_attempt() {
-        let plan = build_dispatch_plan(&dispatch_request(DispatchRequestOverrides {
-            prompt: Some("Cook with the resolved rotation.".to_string()),
-            core: DispatchCoreInputs {
-                timeout_ms: Some(2_700_000),
-                resolved_provider_policy: Some(
-                    crate::agent_task_dispatch_service::ResolvedAgentTaskProviderPolicy {
-                        backend: "pi".to_string(),
-                        selector: None,
-                        model: None,
-                        rotation: Some(
-                            crate::agent_task_scheduler::AgentTaskProviderRotationPolicy {
-                                entries: ["model-one", "model-two", "model-three"]
-                                    .into_iter()
-                                    .map(|model| crate::agent_task_scheduler::AgentTaskProviderRotationEntry {
-                                        model: Some(model.to_string()),
-                                        ..Default::default()
-                                    })
-                                    .collect(),
+        with_isolated_home(|_| {
+            let plan = build_dispatch_plan(&dispatch_request(DispatchRequestOverrides {
+                prompt: Some("Cook with the resolved rotation.".to_string()),
+                core: DispatchCoreInputs {
+                    timeout_ms: Some(2_700_000),
+                    resolved_provider_policy: Some(
+                        crate::agent_task_dispatch_service::ResolvedAgentTaskProviderPolicy {
+                            backend: "pi".to_string(),
+                            selector: None,
+                            model: None,
+                            rotation: Some(
+                                crate::agent_task_scheduler::AgentTaskProviderRotationPolicy {
+                                    entries: ["model-one", "model-two", "model-three"]
+                                        .into_iter()
+                                        .map(|model| crate::agent_task_scheduler::AgentTaskProviderRotationEntry {
+                                            model: Some(model.to_string()),
+                                            ..Default::default()
+                                        })
+                                        .collect(),
+                                    ..Default::default()
+                                },
+                            ),
+                            rotation_starts_with_first_entry: true,
+                            retry: AgentTaskRetryPolicy {
+                                max_attempts: 3,
                                 ..Default::default()
                             },
-                        ),
-                        rotation_starts_with_first_entry: true,
-                        retry: AgentTaskRetryPolicy {
-                            max_attempts: 3,
-                            ..Default::default()
+                            liveness_timeout_ms: None,
                         },
-                        liveness_timeout_ms: None,
-                    },
-                ),
-                ..DispatchCoreInputs::default()
-            },
-            ..DispatchRequestOverrides::default()
-        }))
-        .expect("dispatch plan");
+                    ),
+                    ..DispatchCoreInputs::default()
+                },
+                ..DispatchRequestOverrides::default()
+            }))
+            .expect("dispatch plan");
 
-        assert_eq!(plan.options.timeout_ms, Some(2_700_000));
-        assert_eq!(plan.tasks[0].executor.model.as_deref(), Some("model-one"));
-        assert_eq!(
-            plan.options
-                .rotation
-                .as_ref()
-                .expect("remaining rotation")
-                .entries
-                .iter()
-                .filter_map(|entry| entry.model.as_deref())
-                .collect::<Vec<_>>(),
-            ["model-two", "model-three"]
-        );
+            assert_eq!(plan.options.timeout_ms, Some(2_700_000));
+            assert_eq!(plan.tasks[0].executor.model.as_deref(), Some("model-one"));
+            assert_eq!(
+                plan.options
+                    .rotation
+                    .as_ref()
+                    .expect("remaining rotation")
+                    .entries
+                    .iter()
+                    .filter_map(|entry| entry.model.as_deref())
+                    .collect::<Vec<_>>(),
+                ["model-two", "model-three"]
+            );
+        });
     }
 
     fn rotation_policy_with(entries: usize) -> AgentTaskProviderRotationPolicy {
@@ -1568,22 +1570,24 @@ mod tests {
 
     #[test]
     fn dispatch_plan_rejects_invalid_explicit_cwd_inside_git_repo() {
-        let repo = tempfile::tempdir().expect("repo");
-        git(repo.path(), &["init"]);
-        let previous_cwd = std::env::current_dir().expect("current dir");
-        std::env::set_current_dir(repo.path()).expect("enter repo");
-        let missing = repo.path().join("missing-workspace");
+        with_isolated_home(|_| {
+            let repo = tempfile::tempdir().expect("repo");
+            git(repo.path(), &["init"]);
+            let previous_cwd = std::env::current_dir().expect("current dir");
+            std::env::set_current_dir(repo.path()).expect("enter repo");
+            let missing = repo.path().join("missing-workspace");
 
-        let error = build_dispatch_plan(&dispatch_request(DispatchRequestOverrides {
-            prompt: Some("Cook inside the materialized workspace.".to_string()),
-            cwd: Some(missing.display().to_string()),
-            ..DispatchRequestOverrides::default()
-        }));
+            let error = build_dispatch_plan(&dispatch_request(DispatchRequestOverrides {
+                prompt: Some("Cook inside the materialized workspace.".to_string()),
+                cwd: Some(missing.display().to_string()),
+                ..DispatchRequestOverrides::default()
+            }));
 
-        std::env::set_current_dir(previous_cwd).expect("restore cwd");
-        let error = error.expect_err("invalid explicit cwd should fail");
-        assert!(error.to_string().contains("cwd"));
-        assert!(error.to_string().contains("is not a directory"));
+            std::env::set_current_dir(previous_cwd).expect("restore cwd");
+            let error = error.expect_err("invalid explicit cwd should fail");
+            assert!(error.to_string().contains("cwd"));
+            assert!(error.to_string().contains("is not a directory"));
+        });
     }
 
     #[test]
@@ -1895,27 +1899,29 @@ mod tests {
 
     #[test]
     fn resolves_workspace_path_without_specialized_coupling() {
-        let worktree = tempfile::tempdir().expect("workspace");
+        with_isolated_home(|_| {
+            let worktree = tempfile::tempdir().expect("workspace");
 
-        let plan = build_dispatch_plan(&dispatch_request(DispatchRequestOverrides {
-            prompt: Some("Cook generic workspace.".to_string()),
-            workspace: Some(worktree.path().display().to_string()),
-            ..DispatchRequestOverrides::default()
-        }))
-        .expect("dispatch workspace plan");
+            let plan = build_dispatch_plan(&dispatch_request(DispatchRequestOverrides {
+                prompt: Some("Cook generic workspace.".to_string()),
+                workspace: Some(worktree.path().display().to_string()),
+                ..DispatchRequestOverrides::default()
+            }))
+            .expect("dispatch workspace plan");
 
-        assert_eq!(
-            plan.tasks[0].workspace.root.as_deref(),
-            Some(worktree.path().to_str().expect("worktree utf8"))
-        );
-        assert_eq!(
-            plan.tasks[0].workspace.kind.as_deref(),
-            Some("workspace-path")
-        );
-        assert_eq!(
-            plan.tasks[0].metadata["workspace"]["kind"],
-            "workspace-path"
-        );
+            assert_eq!(
+                plan.tasks[0].workspace.root.as_deref(),
+                Some(worktree.path().to_str().expect("worktree utf8"))
+            );
+            assert_eq!(
+                plan.tasks[0].workspace.kind.as_deref(),
+                Some("workspace-path")
+            );
+            assert_eq!(
+                plan.tasks[0].metadata["workspace"]["kind"],
+                "workspace-path"
+            );
+        });
     }
 
     #[test]

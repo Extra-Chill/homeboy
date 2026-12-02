@@ -124,6 +124,9 @@ pub(super) fn resolve_cook_reader_target(
 }
 
 pub(super) fn status(mut args: StatusArgs) -> CmdResult<Value> {
+    if args.all || !args.more_run_ids.is_empty() {
+        return batch_status(&args);
+    }
     if !args.exact && agent_task_service::is_github_pull_request_url(&args.run_id) {
         let cook_id =
             agent_task_service::resolve_published_cook_id(&args.run_id)?.ok_or_else(|| {
@@ -140,6 +143,22 @@ pub(super) fn status(mut args: StatusArgs) -> CmdResult<Value> {
         return Ok((value, code));
     }
     status_by_id(args)
+}
+
+/// `status --all` and `status <id> <id> ...`: one compact row per Cook from a
+/// single durable store read, with no runner or network probe (#19789).
+fn batch_status(args: &StatusArgs) -> CmdResult<Value> {
+    let selection = if args.all {
+        agent_task_service::CookStatusBatchSelection::ActiveAndRecent
+    } else {
+        agent_task_service::CookStatusBatchSelection::Ids(
+            std::iter::once(args.run_id.clone())
+                .chain(args.more_run_ids.iter().cloned())
+                .collect(),
+        )
+    };
+    let report = agent_task_service::cook_status_batch(&selection)?;
+    Ok((serde_json::to_value(report).unwrap_or(Value::Null), 0))
 }
 
 fn status_by_id(args: StatusArgs) -> CmdResult<Value> {
@@ -375,6 +394,8 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
             value["lab_staging_diagnostic"] = collected_diagnostic_value(diagnostic);
         }
         attach_gate_failure(&mut value, &record);
+        // The decisive attempt's evidence, as `diagnose` reads it (#19838).
+        attach_recorded_gate_and_hydration_evidence(&mut value, outcome);
         attach_recovery_step(&mut value, &record);
         attach_local_dispatch_wait(&mut value, &record);
         attach_pre_provider_wait(&mut value, &record);
@@ -1366,7 +1387,7 @@ mod gate_failure_projection_tests {
             "command": command, "exit_code": 1, "termination": "completed",
             "stdout": serde_json::to_string_pretty(&envelope).unwrap(),
         }]});
-        let failure = agent_task_service::gate_failure_projection(&report);
+        let failure = agent_task_service::gate_failure_projection(&report, None);
         let mut status_value = json!({"run": "run"});
         let mut diagnose_value = json!({"summary": "deterministic gates rejected the candidate"});
         project_gate_failure(&mut status_value, failure.clone(), "run");
@@ -1386,6 +1407,63 @@ mod gate_failure_projection_tests {
         }
         let summary = diagnose_value["summary"].as_str().unwrap();
         assert!(summary.contains(failing), "{summary}");
+    }
+
+    /// A failed gate names its failure evidence summary, and a gate stopped
+    /// under a Cook mission cancellation fence reads as cancelled with the
+    /// cancel's actor and time instead of an unavailable environment (#19793).
+    #[test]
+    fn failure_reason_and_cancellation_fence_table() {
+        let fence = json!({"state": "cancelled", "cancelled_at": "2026-01-02T00:33:32Z",
+            "reason": "cancel requested"});
+        let drift = "the gate modified tracked files: dist/capture-engine.bundle.mjs";
+        for (gate, fence, reason, termination, summary) in [
+            (
+                json!({"id": "gate-2", "label": "npm run build", "status": "failed",
+                    "exit_code": 0, "termination": "completed",
+                    "failure_evidence": {"classification": "candidate_code",
+                        "summary": drift, "command": "npm run build", "exit_code": 0,
+                        "agent_feedback": ""}}),
+                Some(&fence),
+                "gate_failed",
+                "completed",
+                format!("gate npm run build#1: failed: {drift} (exit 0)"),
+            ),
+            (
+                json!({"id": "gate-3", "label": "npm test", "status": "unavailable",
+                    "exit_code": 0, "lab_receipt": {"diagnostic": {
+                        "code": "internal.unexpected",
+                        "message": "stage terminal_wait: read /proc/3789578/stat: No such process"}}}),
+                Some(&fence),
+                "cancelled",
+                "cancelled",
+                "gate npm test#1: cancelled: cancelled by operator at 2026-01-02T00:33:32Z (exit 0)"
+                    .to_string(),
+            ),
+            (
+                json!({"id": "gate-3", "label": "npm test", "status": "unavailable",
+                    "exit_code": 0}),
+                None,
+                "gate_environment_unavailable",
+                "unavailable",
+                "gate npm test#1: unavailable (exit 0)".to_string(),
+            ),
+        ] {
+            let report = json!({"deterministic_gates": [gate]});
+            let failure = agent_task_service::gate_failure_projection(&report, fence);
+            let mut value = json!({"summary": "deterministic gates rejected the candidate"});
+            project_gate_failure(&mut value, failure, "run");
+            let failure = &value["failure"];
+            assert_eq!(failure["reason"], reason);
+            assert_eq!(failure["termination"], termination);
+            let rendered = value["summary"].as_str().unwrap();
+            assert!(rendered.starts_with(&summary), "{rendered}");
+            assert!(!rendered.contains("/proc"), "{rendered}");
+            if reason == "cancelled" {
+                assert_eq!(failure["cancellation"]["actor"], "operator");
+                assert_eq!(failure["cancellation"]["at"], "2026-01-02T00:33:32Z");
+            }
+        }
     }
 
     #[test]
@@ -1422,7 +1500,7 @@ mod gate_failure_projection_tests {
                 "exit_code": 1, "termination": termination, "stdout": stdout,
                 "lab_receipt": {"artifact_ref": "homeboy://run/run/artifact/output"}
             }]});
-            let failure = agent_task_service::gate_failure_projection(&report);
+            let failure = agent_task_service::gate_failure_projection(&report, None);
             let mut status_value = json!({"run": "run"});
             let mut diagnose_value =
                 json!({"summary": "deterministic gates rejected the candidate"});

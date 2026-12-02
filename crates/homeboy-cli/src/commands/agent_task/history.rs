@@ -8,8 +8,16 @@ use crate::commands::CmdResult;
 use homeboy::agents::agent_task_service::{task_history, AgentTaskHistoryOptions};
 
 pub(crate) fn history(args: HistoryArgs) -> CmdResult<Value> {
+    let Some(task_url) = args.task_url else {
+        return Err(homeboy::core::Error::validation_invalid_argument(
+            "task-url",
+            "history is read per task; pass --task-url <url>, or list in-flight Cooks across repos with `homeboy agent-task list --active`",
+            None,
+            Some(vec!["homeboy agent-task list --active".to_string()]),
+        ));
+    };
     let page = task_history(AgentTaskHistoryOptions {
-        task_url: args.task_url,
+        task_url,
         limit: args.limit,
         cursor: args.cursor,
     })?;
@@ -51,7 +59,7 @@ impl homeboy::core::control_plane::ControlPlaneReadResourceProvider for TaskHist
             .map_err(|error| invalid(format!("limit: {error}")))?
             .unwrap_or(20);
         history(HistoryArgs {
-            task_url: query.task_url,
+            task_url: Some(query.task_url),
             limit,
             cursor: query.cursor,
         })

@@ -1138,12 +1138,23 @@ fn parent_visible_progress_keeps_provider_alive_until_wall_deadline() {
     assert_eq!(outcome.diagnostics[0].data["timeout_ms"], json!(500));
 }
 
+/// A fake Pi that spawns one quiet descendant running `work` and answers when
+/// it exits. With `tool_call_in_flight`, it first records an unanswered tool
+/// call in its session, as Pi does while a bash tool runs.
 #[cfg(target_os = "linux")]
-fn quiet_descendant_command(work: &str) -> String {
+fn quiet_descendant_command(work: &str, tool_call_in_flight: bool) -> String {
+    let tool_call = if tool_call_in_flight {
+        "let session=process.argv[process.argv.indexOf('--session')+1]; \
+         fs.appendFileSync(session, JSON.stringify({type:'message',timestamp:new Date().toISOString(),message:{role:'assistant',content:[{type:'toolCall',id:'call-1',name:'bash',arguments:{command:'npm test > /tmp/npmtest.log'}}]}})+'\\n'); "
+    } else {
+        // An idle Pi session: the last assistant turn requested no tool.
+        "let session=process.argv[process.argv.indexOf('--session')+1]; \
+         fs.appendFileSync(session, JSON.stringify({type:'message',timestamp:new Date().toISOString(),message:{role:'assistant',content:[{type:'text',text:'thinking'}]}})+'\\n'); "
+    };
     format!(
         "node {}",
         script(&format!(
-            "let fs=require('fs'); let cp=require('child_process'); \
+            "let fs=require('fs'); let cp=require('child_process'); {tool_call}\
              let child=cp.spawn(process.execPath,['-e',{}],{{stdio:'ignore'}}); \
              child.on('exit',()=>process.stdout.write(JSON.stringify({{type:'message_end',message:{{role:'assistant',stopReason:'stop',content:[{{type:'text',text:'quiet tool completed'}}]}}}})));",
             serde_json::to_string(work).expect("child script JSON")
@@ -1154,7 +1165,8 @@ fn quiet_descendant_command(work: &str) -> String {
 #[cfg(target_os = "linux")]
 #[test]
 fn quiet_cpu_descendant_survives_provider_liveness_window() {
-    let command = quiet_descendant_command("let end=Date.now()+3000; while(Date.now()<end){}");
+    let command =
+        quiet_descendant_command("let end=Date.now()+3000; while(Date.now()<end){}", true);
     let (mut request, provider) = request("task-liveness-descendant-cpu", command);
     request.limits.timeout_ms = Some(10_000);
     request.limits.liveness_timeout_ms = Some(1_000);
@@ -1169,15 +1181,21 @@ fn quiet_cpu_descendant_survives_provider_liveness_window() {
     assert_eq!(outcome.summary.as_deref(), Some("quiet tool completed"));
 }
 
+/// A provider waiting on a tool call whose child is busy writing a log (e.g.
+/// `npm test > /tmp/npmtest.log`) is working, and must survive the liveness
+/// window. Regression for the #19761 revert.
 #[cfg(target_os = "linux")]
 #[test]
-fn quiet_io_descendant_outside_workspace_survives_provider_liveness_window() {
+fn in_flight_tool_call_with_log_writing_descendant_survives_provider_liveness_window() {
     let temp = tempfile::tempdir().expect("external evidence directory");
     let evidence = temp.path().join("tool.log");
-    let command = quiet_descendant_command(&format!(
-        "let fs=require('fs'); let log={}; let timer=setInterval(()=>fs.appendFileSync(log,'working\\n'),100); setTimeout(()=>{{clearInterval(timer);}},3000);",
-        serde_json::to_string(&evidence).expect("external path JSON")
-    ));
+    let command = quiet_descendant_command(
+        &format!(
+            "let fs=require('fs'); let log={}; let timer=setInterval(()=>fs.appendFileSync(log,'working\\n'),100); setTimeout(()=>{{clearInterval(timer);}},3000);",
+            serde_json::to_string(&evidence).expect("external path JSON")
+        ),
+        true,
+    );
     let (mut request, provider) = request("task-liveness-descendant-io", command);
     request.limits.timeout_ms = Some(10_000);
     request.limits.liveness_timeout_ms = Some(1_000);
@@ -1192,10 +1210,50 @@ fn quiet_io_descendant_outside_workspace_survives_provider_liveness_window() {
     assert!(fs::metadata(evidence).expect("tool evidence").len() >= 100);
 }
 
+/// An idle provider with no tool call in flight is not kept alive by a
+/// descendant's trickle of timer wakeups and log writes (#19753).
+#[cfg(target_os = "linux")]
+#[test]
+fn idle_provider_with_trickling_descendant_hits_provider_liveness_deadline() {
+    let temp = tempfile::tempdir().expect("external evidence directory");
+    let evidence = temp.path().join("keepalive.log");
+    let command = quiet_descendant_command(
+        &format!(
+            "let fs=require('fs'); let log={}; setInterval(()=>fs.appendFileSync(log,'tick\\n'),100); setTimeout(()=>process.exit(0),10000);",
+            serde_json::to_string(&evidence).expect("external path JSON")
+        ),
+        false,
+    );
+    let (mut request, provider) = request("task-liveness-descendant-trickle", command);
+    request.limits.timeout_ms = Some(20_000);
+    request.limits.liveness_timeout_ms = Some(1_000);
+
+    let started = std::time::Instant::now();
+    let outcome = run_provider_command_once(&request, &provider);
+
+    assert_eq!(
+        outcome.failure_classification,
+        Some(AgentTaskFailureClassification::Stalled),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        outcome.diagnostics[0].class,
+        "agent_task.provider_liveness_timeout"
+    );
+    assert!(
+        fs::metadata(&evidence).is_ok_and(|metadata| metadata.len() > 0),
+        "the descendant must have been trickling"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "an idle provider must not survive on descendant trickle"
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn quiet_idle_descendant_still_hits_provider_liveness_deadline() {
-    let command = quiet_descendant_command("setTimeout(()=>{},10000);");
+    let command = quiet_descendant_command("setTimeout(()=>{},10000);", false);
     let (mut request, provider) = request("task-liveness-descendant-idle", command);
     request.limits.timeout_ms = Some(20_000);
     request.limits.liveness_timeout_ms = Some(1_000);
@@ -1220,7 +1278,7 @@ fn quiet_idle_descendant_still_hits_provider_liveness_deadline() {
 #[cfg(target_os = "linux")]
 #[test]
 fn quiet_active_descendant_still_hits_absolute_execution_deadline() {
-    let command = quiet_descendant_command("while(true){}");
+    let command = quiet_descendant_command("while(true){}", true);
     let (mut request, provider) = request("task-liveness-descendant-wall", command);
     request.limits.timeout_ms = Some(10_000);
     request.limits.liveness_timeout_ms = Some(1_000);

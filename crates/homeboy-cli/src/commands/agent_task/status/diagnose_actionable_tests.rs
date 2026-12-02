@@ -296,7 +296,9 @@ fn cook_retry_uses_the_recorded_lab_runner_or_offers_runner_repair() {
         cook_id: "cook-1".into(),
         run_id: "cook-1-transport-retry".into(),
         status: "cancelled".into(),
-        step: CookRecoveryStep::Retry,
+        step: CookRecoveryStep::Retry {
+            replaces_checkpoint: false,
+        },
     };
     let owner = json!({ "placement": "runner", "runner_id": "homeboy-lab" });
     let mut retry = RetryReplayAction::unavailable(owner.clone(), "runner disconnected");
