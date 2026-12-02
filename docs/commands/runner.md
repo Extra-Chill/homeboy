@@ -1257,7 +1257,9 @@ homeboy runner workspace prune <runner-id> --apply --min-age-hours 24 --limit 5 
 homeboy runner workspace prune <runner-id> --cursor <opaque-cursor>
 ```
 
-`workspace prune` only removes metadata-backed, inactive Lab workspaces that are old enough, have no pending patch or diff artifact, and are orphaned or have an expired lifecycle TTL. It never removes outside `_lab_workspaces`.
+`workspace prune` checks Lab workspaces under `_lab_workspaces` for age, ownership, and liveness before removing them. Pending patches, live owners, and unexpired lifecycle TTLs protect workspaces from deletion.
+
+The same sweep previews or, with `--apply`, removes abandoned source-transfer stages under `.homeboy-tmp`. New SSH stages record the transfer attempt and wrapper PID; on runners with `flock`, a directory lock protects the transfer and its children even if the wrapper dies. Prune must acquire that lock before deleting a stage that meets `--min-age-hours`. Legacy or unlocked stages must also be at least seven days old and pass process and open-file checks; unavailable checks leave them in place. The page limit and continuation cursor cover both stages and workspaces.
 
 `--min-age-hours` defaults to the shared runner age floor (24 hours) that
 `homeboy cleanup --include remote-lab-workspaces` and `homeboy runner
