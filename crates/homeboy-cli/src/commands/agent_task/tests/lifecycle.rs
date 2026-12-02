@@ -226,6 +226,8 @@ fn admission_failure_is_visible_in_status_and_diagnose_without_provider_evidence
         );
         let (report, exit) = status(StatusArgs {
             run_id: run_id.to_string(),
+            more_run_ids: Vec::new(),
+            all: false,
             full: false,
             exact: true,
             strict_subject_exit: false,
@@ -393,6 +395,8 @@ fn cancelled_lab_json_failure_is_compactly_visible_in_status_and_diagnose() {
 
         let (status_value, status_exit) = status(StatusArgs {
             run_id: run_id.to_string(),
+            more_run_ids: Vec::new(),
+            all: false,
             full: false,
             exact: true,
             strict_subject_exit: false,
@@ -1528,6 +1532,8 @@ fn status_returns_control_plane_run_for_a_cancelled_retry() {
 
         let status_args = || StatusArgs {
             run_id: retry_run_id.to_string(),
+            more_run_ids: Vec::new(),
+            all: false,
             full: false,
             exact: true,
             strict_subject_exit: false,
@@ -7715,6 +7721,8 @@ fn every_cook_read_surface_reports_the_same_canonical_verdict() {
             // agent-task status: the canonical control-plane projection.
             let (status_value, _) = status(StatusArgs {
                 run_id: run_id.to_string(),
+                more_run_ids: Vec::new(),
+                all: false,
                 full: false,
                 exact: true,
                 strict_subject_exit: false,

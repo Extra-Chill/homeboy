@@ -204,6 +204,7 @@ impl AgentTaskLifecycleStore {
     }
 
     pub fn open_observation_initialized(&self) -> Result<ObservationStore> {
+        count_observation_open();
         ObservationStore::open_initialized_for_lifecycle_in_roots(&self.roots)
     }
 
@@ -214,6 +215,7 @@ impl AgentTaskLifecycleStore {
     /// artifacts against a different root than the database it read them from
     /// (#7505).
     pub fn open_observation_readonly(&self) -> Result<ObservationStore> {
+        count_observation_open();
         ObservationStore::open_readonly_in_roots(&self.roots)
     }
 
@@ -239,6 +241,7 @@ impl AgentTaskLifecycleStore {
     /// `ObservationStore::open_initialized()`; a caller that never ran startup
     /// artifact maintenance wants [`Self::open_observation_initialized`].
     pub fn open_observation_maintained(&self) -> Result<ObservationStore> {
+        count_observation_open();
         ObservationStore::open_initialized_in_roots(&self.roots)
     }
 
@@ -1935,6 +1938,25 @@ pub(crate) struct AgentTaskRecordPageRecord {
 
 fn default_store() -> Result<AgentTaskLifecycleStore> {
     AgentTaskLifecycleStore::from_environment()
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Observation-store opens on this thread, so a test can prove how many
+    /// durable store reads a surface performs (#19789).
+    static OBSERVATION_OPENS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn count_observation_open() {
+    #[cfg(any(test, feature = "test-support"))]
+    OBSERVATION_OPENS.with(|opens| opens.set(opens.get() + 1));
+}
+
+/// Observation-store opens this thread has performed through any
+/// [`AgentTaskLifecycleStore`].
+#[cfg(any(test, feature = "test-support"))]
+pub fn observation_opens_for_test() -> usize {
+    OBSERVATION_OPENS.with(Cell::get)
 }
 
 #[cfg(any(test, feature = "test-support"))]
