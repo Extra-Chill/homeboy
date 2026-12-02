@@ -19,6 +19,9 @@
 //! own candidate, an owner that is still running, or an owner without a
 //! durable record) keeps its existing admission behavior.
 
+use homeboy_core::git::run_git_trimmed;
+use homeboy_core::git::run_git_trimmed_with_env;
+
 use homeboy_lifecycle_contract::RunExecutionState;
 use std::path::{Path, PathBuf};
 
@@ -27,7 +30,6 @@ use serde_json::Value;
 use crate::agent_task_lifecycle::AgentTaskLifecycleStore;
 use homeboy_core::{Error, Result};
 
-use super::cook_baseline::{git_output, git_output_with_env};
 use super::CookRequest;
 
 pub(crate) const PRIOR_ATTEMPT_CANDIDATE_SCHEMA: &str =
@@ -214,16 +216,16 @@ pub(crate) fn preserve_prior_attempt_candidate(
     if paths.is_empty() {
         return Ok(None);
     }
-    let head = git_output(&owner.path, &["rev-parse", "--verify", "HEAD^{commit}"])?;
-    let head_tree = git_output(&owner.path, &["rev-parse", "--verify", "HEAD^{tree}"])?;
+    let head = run_git_trimmed(&owner.path, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    let head_tree = run_git_trimmed(&owner.path, &["rev-parse", "--verify", "HEAD^{tree}"])?;
     // A private index keeps the snapshot independent of the user-visible
     // index and of any concurrent stash in the shared repository.
     let index = homeboy_core::git::private_index(&owner.path)?;
     let index_path = index.path().display().to_string();
-    let index_env: &[(&str, &str)] = &[("GIT_INDEX_FILE", index_path.as_str())];
-    git_output_with_env(&owner.path, &["read-tree", &head], index_env)?;
-    git_output_with_env(&owner.path, &["add", "--all"], index_env)?;
-    let tree = git_output_with_env(&owner.path, &["write-tree"], index_env)?;
+    let index_env = &[("GIT_INDEX_FILE".into(), index_path)];
+    run_git_trimmed_with_env(&owner.path, &["read-tree", &head], index_env)?;
+    run_git_trimmed_with_env(&owner.path, &["add", "--all"], index_env)?;
+    let tree = run_git_trimmed_with_env(&owner.path, &["write-tree"], index_env)?;
     if tree == head_tree {
         // Nothing content-bearing to preserve; leave existing admission alone.
         return Ok(None);
@@ -232,7 +234,7 @@ pub(crate) fn preserve_prior_attempt_candidate(
         "homeboy: preserve prior Cook candidate from {} before {}",
         owner.run_id, options.identity.initial_run_id
     );
-    let commit = git_output(
+    let commit = run_git_trimmed(
         &owner.path,
         &[
             "-c",
@@ -248,14 +250,14 @@ pub(crate) fn preserve_prior_attempt_candidate(
         ],
     )?;
     let reference = preserved_candidate_ref(&owner.run_id, &commit);
-    git_output(
+    run_git_trimmed(
         &owner.path,
         &["update-ref", "-m", &message, &reference, &commit],
     )?;
     // The candidate is now reachable from a durable ref, so resetting the
     // worktree discards nothing that cannot be restored.
-    git_output(&owner.path, &["reset", "--hard", "--quiet", &head])?;
-    git_output(&owner.path, &["clean", "-fd", "--quiet"])?;
+    run_git_trimmed(&owner.path, &["reset", "--hard", "--quiet", &head])?;
+    run_git_trimmed(&owner.path, &["clean", "-fd", "--quiet"])?;
     let remaining = dirty_paths(&owner.path)?;
     let recovery_command = format!(
         "git -C {} cherry-pick --no-commit {}",

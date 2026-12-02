@@ -21,7 +21,6 @@ use homeboy_core::cook_status::GateVerdict;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::process::Command;
 
 #[test]
 fn bridge_reconciliation_recovers_mixed_runner_artifacts_for_local_promotion_idempotently() {
@@ -844,11 +843,10 @@ fn promote_exports_all_agent_commits_after_the_recorded_task_base() {
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-m", "base"]);
     let remote = temp.path().join("origin.git");
-    assert!(Command::new("git")
-        .args(["init", "--bare", remote.to_str().expect("remote path")])
-        .status()
-        .expect("create remote")
-        .success());
+    homeboy_test_support::git::run(
+        &std::env::current_dir().unwrap(),
+        &["init", "--bare", remote.to_str().expect("remote path")],
+    );
     git(
         &repo,
         &[
@@ -980,8 +978,7 @@ fn resume_promoted_patch_rebuilds_green_proof_from_pending_post_apply_checkpoint
     // Infrastructure deferral must resume the
     // same candidate, just like an interrupted post-apply checkpoint. This API
     // has no provider execution path and authenticates the candidate before gates.
-    let candidate_before =
-        super::super::promote::git_output(&target, &["rev-parse", "HEAD"]).unwrap();
+    let candidate_before = homeboy_test_support::git::output(&target, &["rev-parse", "HEAD"]);
     let mut options = options;
     let gate_log = temp.path().join("gate-executions");
     options.gates.verify = vec![format!("printf ran >> '{}'", gate_log.display())];
@@ -1005,7 +1002,7 @@ fn resume_promoted_patch_rebuilds_green_proof_from_pending_post_apply_checkpoint
         .iter()
         .all(|gate| gate.status == homeboy_core::gate::HomeboyGateStatus::Passed));
     assert_eq!(
-        super::super::promote::git_output(&target, &["rev-parse", "HEAD"]).unwrap(),
+        homeboy_test_support::git::output(&target, &["rev-parse", "HEAD"]),
         candidate_before
     );
     assert!(resumed.command_evidence.is_empty());
@@ -1618,11 +1615,8 @@ fn promotion_runs_gates_in_the_destination_workspace() {
     assert_eq!(report.status, AgentTaskPromotionStatus::Applied);
     assert_eq!(provider.verify_worktrees_clean, vec![false]);
     assert_eq!(provider.verify_calls[0].0, workspace);
-    assert!(Command::new("git")
-        .args(["status", "--porcelain"])
-        .current_dir(&workspace)
-        .output()
-        .expect("inspect promotion destination")
+    assert!(homeboy_test_support::git::GitFixture::new(&workspace)
+        .execute(&["status", "--porcelain"])
         .stdout
         .starts_with(b"M  src/lib.rs"));
     let checkout = report.deterministic_gates[0]
@@ -2053,11 +2047,8 @@ fn resumed_verification_runs_destination_gate_for_exact_dirty_candidate() {
     assert_eq!(report.deterministic_gates.len(), 1);
     assert_eq!(report.provenance["resumed_post_apply_promotion"], true);
     assert!(report.deterministic_gates[0].candidate_checkout.is_some());
-    assert!(Command::new("git")
-        .args(["status", "--porcelain"])
-        .current_dir(&target)
-        .output()
-        .expect("inspect promotion destination")
+    assert!(homeboy_test_support::git::GitFixture::new(&target)
+        .execute(&["status", "--porcelain"])
         .stdout
         .starts_with(b"M  src/lib.rs"));
     std::fs::write(target.join("unrelated.txt"), "drift\n").expect("diverge target");

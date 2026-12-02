@@ -3236,7 +3236,6 @@ fn schema() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
 
     fn allocate_at(
         data_root: &Path,
@@ -3745,11 +3744,8 @@ mod tests {
             1,
         );
         mark_attempt_ephemeral(&allocation).expect("mark ephemeral");
-        let output = Command::new("git")
-            .args(["init"])
-            .current_dir(&allocation.path)
-            .output()
-            .expect("initialize candidate checkout");
+        let output =
+            homeboy_test_support::git::GitFixture::new(&allocation.path).execute(&["init"]);
         assert!(output.status.success());
         fs::write(allocation.path.join("candidate.txt"), "candidate\n")
             .expect("write candidate state");
@@ -4135,13 +4131,6 @@ mod tests {
         assert!(workspace.exists(), "preview must not mutate the workspace");
     }
 
-    fn git_output(path: &Path, args: &[&str]) -> String {
-        git::run_git(path, args, "test git")
-            .expect("git output")
-            .trim()
-            .to_string()
-    }
-
     #[test]
     fn a_vanished_path_measures_zero_bytes() {
         // Concurrent removal is normal for this store: a vanished path is zero
@@ -4179,7 +4168,7 @@ mod tests {
                 "main",
             ],
         );
-        let base = git_output(&workspace, &["rev-parse", "HEAD"]);
+        let base = homeboy_test_support::git::output(&workspace, &["rev-parse", "HEAD"]);
         record_attempt_workspace(&allocation, &workspace, &base).expect("record attempt");
         (allocation, workspace, base)
     }
@@ -4476,7 +4465,7 @@ mod tests {
         run_git(&workspace, &["add", "."]);
         run_git(&workspace, &["commit", "-m", "attempt"]);
         fs::write(workspace.join("history.txt"), "uncommitted\n").expect("tracked change");
-        let head = git_output(&workspace, &["rev-parse", "HEAD"]);
+        let head = homeboy_test_support::git::output(&workspace, &["rev-parse", "HEAD"]);
 
         let resource = finalize_and_read(data_root.path(), &allocation, "range-run");
         assert_eq!(resource.base_sha.as_deref(), Some(base.as_str()));
@@ -4513,9 +4502,12 @@ mod tests {
             &restore,
             &["fetch", bundle.to_str().expect("bundle"), "HEAD"],
         );
-        assert_eq!(git_output(&restore, &["rev-parse", "FETCH_HEAD"]), head);
         assert_eq!(
-            git_output(
+            homeboy_test_support::git::output(&restore, &["rev-parse", "FETCH_HEAD"]),
+            head
+        );
+        assert_eq!(
+            homeboy_test_support::git::output(
                 &restore,
                 &["rev-list", "--count", &format!("{base}..FETCH_HEAD")]
             ),
@@ -4583,7 +4575,7 @@ mod tests {
                 "base",
             ],
         );
-        let base = git_output(&workspace, &["rev-parse", "HEAD"]);
+        let base = homeboy_test_support::git::output(&workspace, &["rev-parse", "HEAD"]);
         record_attempt_workspace(&allocation, &workspace, &base).expect("record attempt");
         fs::write(workspace.join("tracked.txt"), "candidate\n").expect("tracked change");
 
@@ -4716,10 +4708,11 @@ mod tests {
         fs::write(workspace.join("history.txt"), "unstaged\n").expect("unstaged change");
         fs::remove_file(workspace.join("generated.txt")).expect("delete tracked file");
         fs::write(workspace.join("untracked.bin"), b"new\0bytes\n").expect("untracked file");
-        let status = git_output(&workspace, &["status", "--porcelain=v1"]);
-        let staged = git_output(&workspace, &["diff", "--cached", "--binary"]);
-        let unstaged = git_output(&workspace, &["diff", "--binary"]);
-        let index_path = workspace.join(git_output(
+        let status = homeboy_test_support::git::output(&workspace, &["status", "--porcelain=v1"]);
+        let staged =
+            homeboy_test_support::git::output(&workspace, &["diff", "--cached", "--binary"]);
+        let unstaged = homeboy_test_support::git::output(&workspace, &["diff", "--binary"]);
+        let index_path = workspace.join(homeboy_test_support::git::output(
             &workspace,
             &["rev-parse", "--git-path", "index"],
         ));
@@ -4730,15 +4723,21 @@ mod tests {
         assert_eq!(recovery["state"], "recovered");
         assert_eq!(fs::read(&index_path).unwrap(), original_index);
         assert_eq!(
-            git_output(&workspace, &["status", "--porcelain=v1"]),
+            homeboy_test_support::git::output(&workspace, &["status", "--porcelain=v1"]),
             status
         );
         assert_eq!(
-            git_output(&workspace, &["diff", "--cached", "--binary"]),
+            homeboy_test_support::git::output(&workspace, &["diff", "--cached", "--binary"]),
             staged
         );
-        assert_eq!(git_output(&workspace, &["diff", "--binary"]), unstaged);
-        assert_eq!(git_output(&workspace, &["show", ":history.txt"]), "staged");
+        assert_eq!(
+            homeboy_test_support::git::output(&workspace, &["diff", "--binary"]),
+            unstaged
+        );
+        assert_eq!(
+            homeboy_test_support::git::output(&workspace, &["show", ":history.txt"]),
+            "staged"
+        );
 
         let restored = root.path().join("restored");
         run_git(
@@ -4755,7 +4754,7 @@ mod tests {
             &["apply", recovery["patch"]["path"].as_str().unwrap()],
         );
         // The tracked file list plus the untracked file covers the whole fixture.
-        for file in git_output(
+        for file in homeboy_test_support::git::output(
             &workspace,
             &["ls-files", "--cached", "--others", "--exclude-standard"],
         )
@@ -4768,7 +4767,7 @@ mod tests {
             );
         }
         assert_eq!(
-            git_output(&restored, &["status", "--porcelain=v1"]),
+            homeboy_test_support::git::output(&restored, &["status", "--porcelain=v1"]),
             "D generated.txt\n M history.txt\n?? untracked.bin"
         );
         assert_eq!(fs::read(&index_path).unwrap(), original_index);
@@ -5605,7 +5604,7 @@ mod tests {
         scratch
     }
 
-    use homeboy_core::test_support::run_git_command as run_git;
+    use homeboy_test_support::git::run as run_git;
 
     /// Build a source repository with one pushed commit on `main` plus a
     /// linked attempt worktree detached at that commit, exactly the shape
@@ -5698,11 +5697,8 @@ mod tests {
 
         // A linked worktree shares its source repository's object store, so a
         // branch created there anchors the same commit and the proof flips back.
-        let head = Command::new("git")
-            .args(["rev-parse", "HEAD"])
-            .current_dir(&worktree)
-            .output()
-            .expect("attempt HEAD");
+        let head =
+            homeboy_test_support::git::GitFixture::new(&worktree).execute(&["rev-parse", "HEAD"]);
         let head = String::from_utf8_lossy(&head.stdout).trim().to_string();
         run_git(&source, &["branch", "adopted", &head]);
         assert!(
@@ -5868,11 +5864,11 @@ mod tests {
             !Path::new(&registration).exists(),
             "the Git registration must not outlive the worktree"
         );
-        let listed = Command::new("git")
-            .args(["worktree", "list", "--porcelain"])
-            .current_dir(&source)
-            .output()
-            .expect("git worktree list");
+        let listed = homeboy_test_support::git::GitFixture::new(&source).execute(&[
+            "worktree",
+            "list",
+            "--porcelain",
+        ]);
         assert!(
             !String::from_utf8_lossy(&listed.stdout).contains(worktree.to_str().expect("worktree")),
             "the source repository must no longer list the attempt worktree"

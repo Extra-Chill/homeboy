@@ -1,6 +1,8 @@
 //! An aggregate's status and totals are one function of its outcomes, whichever
 //! path wrote it (#15718).
 
+use homeboy_core::git::run_git_trimmed;
+
 use super::*;
 use crate::agent_task::{AgentTaskCandidate, AgentTaskOutcomeStatus};
 use crate::agent_task_scheduler::{
@@ -45,19 +47,18 @@ fn mixed_plan(candidate_root: &std::path::Path) -> AgentTaskPlan {
 }
 
 fn committed_candidate(root: &std::path::Path, run_id: &str) -> AgentTaskCandidate {
-    use crate::agent_task_scheduler::git_output;
     fs::create_dir_all(root).expect("candidate repo");
     for args in [
         vec!["init", "-q"],
         vec!["config", "user.name", "Test"],
         vec!["config", "user.email", "test@example.test"],
     ] {
-        git_output(root, &args).expect("git setup");
+        run_git_trimmed(root, &args).expect("git setup");
     }
     fs::write(root.join("candidate.txt"), "old\n").expect("base file");
-    git_output(root, &["add", "."]).expect("git add");
-    git_output(root, &["commit", "-qm", "base"]).expect("git commit");
-    let base = git_output(root, &["rev-parse", "HEAD"]).expect("base sha");
+    run_git_trimmed(root, &["add", "."]).expect("git add");
+    run_git_trimmed(root, &["commit", "-qm", "base"]).expect("git commit");
+    let base = run_git_trimmed(root, &["rev-parse", "HEAD"]).expect("base sha");
     fs::write(root.join("candidate.txt"), "new\n").expect("candidate file");
     crate::agent_task_scheduler::candidate_from_workspace(root, &base, run_id, None)
         .expect("harvest candidate")

@@ -1,4 +1,5 @@
 use homeboy_core::cook_status::GateVerdict;
+use homeboy_core::git::run_git_trimmed;
 #[cfg(test)]
 use homeboy_engine_primitives::content_hash;
 use std::cell::RefCell;
@@ -441,7 +442,7 @@ pub(crate) fn validate_candidate_commit(
             None,
         ));
     }
-    let tree = git_output(
+    let tree = run_git_trimmed(
         path,
         &[
             "rev-parse",
@@ -457,7 +458,7 @@ pub(crate) fn validate_candidate_commit(
         }
         .into());
     }
-    git_output(
+    run_git_trimmed(
         path,
         &[
             "merge-base",
@@ -556,7 +557,7 @@ fn resume_promoted_patch_admission(
     }
     let run_id = options.source_run_id.as_deref().unwrap_or(&outcome.task_id);
     let reference = format!("refs/homeboy/candidates/{run_id}");
-    if git_output(target_path, &["rev-parse", "--verify", &reference])
+    if run_git_trimmed(target_path, &["rev-parse", "--verify", &reference])
         .ok()
         .as_deref()
         != Some(commit.candidate_sha.as_str())
@@ -580,7 +581,7 @@ fn resume_promoted_patch_admission(
         }
         .into_resume_error());
     }
-    let changed_files = git_output(
+    let changed_files = run_git_trimmed(
         target_path,
         &[
             "diff",
@@ -906,8 +907,9 @@ fn promote_candidate(
         super::candidate_bundle::validate_destination(&path, commit, feedback).map_err(
             |mut error| {
                 error.details["promotion_pre_apply_refusal"] = json!(true);
-                let paths = git_output(&path, &["status", "--porcelain", "--untracked-files=all"])
-                    .unwrap_or_default();
+                let paths =
+                    run_git_trimmed(&path, &["status", "--porcelain", "--untracked-files=all"])
+                        .unwrap_or_default();
                 if !paths.is_empty() {
                     error.message = format!("{}; destination paths: {paths}", error.message);
                 }
@@ -915,11 +917,11 @@ fn promote_candidate(
             },
         )?;
     }
-    let base_tree = git_output(
+    let base_tree = run_git_trimmed(
         &path,
         &["rev-parse", &format!("{}^{{tree}}", commit.base_sha)],
     )?;
-    let changed_files: Vec<String> = git_output(
+    let changed_files: Vec<String> = run_git_trimmed(
         &path,
         &[
             "diff",
@@ -1066,7 +1068,7 @@ fn align_superseded_head(
     candidate: &crate::agent_task::AgentTaskCandidate,
     feedback: Option<&Value>,
 ) -> Result<Option<Value>> {
-    let head = git_output(path, &["rev-parse", "HEAD"])?;
+    let head = run_git_trimmed(path, &["rev-parse", "HEAD"])?;
     if head == candidate.base_sha || head == candidate.candidate_sha {
         return Ok(None);
     }
@@ -1086,9 +1088,9 @@ fn align_superseded_head(
             alignment["dry_run"] = json!(true);
             return Ok(Some(alignment));
         }
-        git_output(path, &["update-ref", &reference, &head, ""])?;
+        run_git_trimmed(path, &["update-ref", &reference, &head, ""])?;
         // Ref-only: the index and working tree already hold the base.
-        git_output(
+        run_git_trimmed(
             path,
             &[
                 "update-ref",
@@ -1117,7 +1119,7 @@ fn align_superseded_head(
         return Ok(Some(alignment));
     }
     // Create-only: never overwrite an earlier saved head.
-    git_output(path, &["update-ref", &reference, &head, ""])?;
+    run_git_trimmed(path, &["update-ref", &reference, &head, ""])?;
     let feedback_baseline = feedback
         .and_then(|baseline| baseline.pointer("/candidate_commit/candidate_sha"))
         .and_then(Value::as_str)
@@ -1127,7 +1129,7 @@ fn align_superseded_head(
     } else {
         "--keep"
     };
-    git_output(path, &["reset", mode, &candidate.base_sha])?;
+    run_git_trimmed(path, &["reset", mode, &candidate.base_sha])?;
     let mut alignment = json!({"from": head, "to": candidate.base_sha, "ref": reference});
     if let Some(residue) = residue {
         alignment["residue"] = residue;
@@ -1145,8 +1147,8 @@ fn release_base_residue(
     outcome: &AgentTaskOutcome,
     candidate: &crate::agent_task::AgentTaskCandidate,
 ) -> Result<Option<Value>> {
-    if git_output(path, &["rev-parse", "HEAD"])? != candidate.base_sha
-        || git_output(path, &["status", "--porcelain", "--untracked-files=all"])?.is_empty()
+    if run_git_trimmed(path, &["rev-parse", "HEAD"])? != candidate.base_sha
+        || run_git_trimmed(path, &["status", "--porcelain", "--untracked-files=all"])?.is_empty()
     {
         return Ok(None);
     }
@@ -1176,12 +1178,12 @@ fn candidate_advanced_destination_ref(
     head: &str,
     candidate: &crate::agent_task::AgentTaskCandidate,
 ) -> Result<bool> {
-    let on_candidate_history = git_output(
+    let on_candidate_history = run_git_trimmed(
         path,
         &["merge-base", "--is-ancestor", &candidate.base_sha, head],
     )
     .is_ok()
-        && git_output(
+        && run_git_trimmed(
             path,
             &[
                 "merge-base",
@@ -1192,19 +1194,19 @@ fn candidate_advanced_destination_ref(
         )
         .is_ok();
     Ok(on_candidate_history
-        && git_output(path, &["write-tree"])?
-            == git_output(
+        && run_git_trimmed(path, &["write-tree"])?
+            == run_git_trimmed(
                 path,
                 &["rev-parse", &format!("{}^{{tree}}", candidate.base_sha)],
             )?
-        && git_output(path, &["diff", "--name-only"])?.is_empty()
-        && git_output(path, &["ls-files", "--others", "--exclude-standard"])?.is_empty())
+        && run_git_trimmed(path, &["diff", "--name-only"])?.is_empty()
+        && run_git_trimmed(path, &["ls-files", "--others", "--exclude-standard"])?.is_empty())
 }
 
 /// An earlier Homeboy candidate on `base`: a recorded candidate ref points at
 /// `head`, and `head` descends from `base`.
 fn is_superseded_candidate(path: &Path, head: &str, base: &str) -> Result<bool> {
-    let recorded = git_output(
+    let recorded = run_git_trimmed(
         path,
         &[
             "for-each-ref",
@@ -1215,7 +1217,7 @@ fn is_superseded_candidate(path: &Path, head: &str, base: &str) -> Result<bool> 
         ],
     )?;
     Ok(!recorded.is_empty()
-        && git_output(path, &["merge-base", "--is-ancestor", base, head]).is_ok())
+        && run_git_trimmed(path, &["merge-base", "--is-ancestor", base, head]).is_ok())
 }
 
 fn valid_git_object_id(value: &str) -> bool {
@@ -1256,17 +1258,7 @@ mod declared_base_tests {
         std::env::remove_var("HOMEBOY_RUNTIME_TMPDIR");
     }
 
-    use homeboy_core::test_support::run_git_command as git;
-
-    fn git_output(path: &Path, args: &[&str]) -> String {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(path)
-            .output()
-            .expect("git runs");
-        assert!(output.status.success());
-        String::from_utf8(output.stdout).unwrap().trim().to_string()
-    }
+    use homeboy_test_support::git::run as git;
 
     #[test]
     fn declared_base_capture_is_immune_to_unrelated_fetch_head_activity() {
@@ -1284,7 +1276,7 @@ mod declared_base_tests {
             &["remote", "add", "origin", remote.path().to_str().unwrap()],
         );
         git(repo.path(), &["push", "-u", "origin", "main"]);
-        let main_sha = git_output(repo.path(), &["rev-parse", "HEAD"]);
+        let main_sha = homeboy_test_support::git::head(repo.path());
         git(repo.path(), &["checkout", "-b", "other"]);
         std::fs::write(repo.path().join("other"), "other").unwrap();
         git(repo.path(), &["add", "."]);
@@ -1299,13 +1291,13 @@ mod declared_base_tests {
 
         assert_eq!(captured.base, "main");
         assert_eq!(captured.sha, main_sha);
-        assert!(git_output(
+        assert!(homeboy_test_support::git::output(
             repo.path(),
             &[
                 "for-each-ref",
                 "--format=%(refname)",
                 "refs/homeboy/promotion/base"
-            ],
+            ]
         )
         .is_empty());
     }
@@ -1321,7 +1313,7 @@ mod declared_base_tests {
         std::fs::write(repo.path().join("shared"), "base").unwrap();
         git(repo.path(), &["add", "."]);
         git(repo.path(), &["commit", "-m", "main"]);
-        let fork = git_output(repo.path(), &["rev-parse", "HEAD"]);
+        let fork = homeboy_test_support::git::output(repo.path(), &["rev-parse", "HEAD"]);
         let remote = tempfile::tempdir().unwrap();
         git(remote.path(), &["init", "--bare"]);
         git(
@@ -1466,7 +1458,10 @@ if [ \"$1\" = ls-remote ] && [ $(wc -c < {failures} 2>/dev/null || echo 0) -lt 3
         .expect("declared base");
 
         assert_eq!(std::fs::read_to_string(&failures).unwrap(), "xxx");
-        assert_eq!(base.sha, git_output(origin.path(), &["rev-parse", "HEAD"]));
+        assert_eq!(
+            base.sha,
+            homeboy_test_support::git::output(origin.path(), &["rev-parse", "HEAD"])
+        );
     }
 
     /// A single `ls-remote` that exceeds its deadline is retried in place, so
@@ -1497,7 +1492,10 @@ if [ \"$1\" = ls-remote ] && [ $(wc -c < {failures} 2>/dev/null || echo 0) -lt 3
         .expect("declared base");
 
         assert!(stalled.exists(), "the first ls-remote must have stalled");
-        assert_eq!(base.sha, git_output(origin.path(), &["rev-parse", "HEAD"]));
+        assert_eq!(
+            base.sha,
+            homeboy_test_support::git::output(origin.path(), &["rev-parse", "HEAD"])
+        );
     }
 
     #[cfg(unix)]
@@ -1735,7 +1733,7 @@ fn promote_committed_changes(
         tree_sha: committed_patch.tree_sha.clone(),
     });
     let _ = artifact;
-    let changed_files: Vec<String> = git_output(
+    let changed_files: Vec<String> = run_git_trimmed(
         options
             .source_worktree_path
             .as_deref()
@@ -1817,9 +1815,9 @@ fn promote_committed_changes(
         outcome.candidate.as_ref().expect("adopted candidate"),
     )?;
     if !options.dry_run {
-        git_output(&path, &["reset", "--hard", &committed_patch.candidate])?;
+        run_git_trimmed(&path, &["reset", "--hard", &committed_patch.candidate])?;
         if let Some(run_id) = options.source_run_id.as_deref() {
-            git_output(
+            run_git_trimmed(
                 &path,
                 &[
                     "update-ref",
@@ -2179,15 +2177,15 @@ mod failed_gate_workspace_tests {
     fn gate_feedback_restore_preserves_preexisting_untracked_bytes_and_index() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        git_output(root, &["init", "-b", "main"]).unwrap();
-        git_output(root, &["config", "user.name", "Test"]).unwrap();
-        git_output(root, &["config", "user.email", "test@example.test"]).unwrap();
+        run_git_trimmed(root, &["init", "-b", "main"]).unwrap();
+        run_git_trimmed(root, &["config", "user.name", "Test"]).unwrap();
+        run_git_trimmed(root, &["config", "user.email", "test@example.test"]).unwrap();
         std::fs::write(root.join("tracked"), "base\n").unwrap();
-        git_output(root, &["add", "."]).unwrap();
-        git_output(root, &["commit", "-m", "base"]).unwrap();
+        run_git_trimmed(root, &["add", "."]).unwrap();
+        run_git_trimmed(root, &["commit", "-m", "base"]).unwrap();
         std::fs::write(root.join("tracked"), "staged candidate\n").unwrap();
-        git_output(root, &["add", "."]).unwrap();
-        let index = git_output(root, &["write-tree"]).unwrap();
+        run_git_trimmed(root, &["add", "."]).unwrap();
+        let index = run_git_trimmed(root, &["write-tree"]).unwrap();
         std::fs::write(root.join("user-file"), "user bytes\n").unwrap();
         let snapshot = crate::agent_task_candidate_tree::workspace_tree(root).unwrap();
         std::fs::write(root.join("user-file"), "gate output\n").unwrap();
@@ -2203,7 +2201,7 @@ mod failed_gate_workspace_tests {
             "staged candidate\n"
         );
         assert!(!root.join("generated").exists());
-        assert_eq!(git_output(root, &["write-tree"]).unwrap(), index);
+        assert_eq!(run_git_trimmed(root, &["write-tree"]).unwrap(), index);
     }
 }
 
@@ -2868,9 +2866,9 @@ mod lab_gate_binding_tests {
         with_git_candidate(|repo, store| {
             symlink("../../../.github/build.sh", repo.join("build.sh")).unwrap();
             symlink("/legacy", repo.join("legacy-link")).unwrap();
-            git_output(repo, &["add", "."]).unwrap();
-            git_output(repo, &["commit", "-qm", "base with nonportable links"]).unwrap();
-            let base = git_output(repo, &["rev-parse", "HEAD"]).unwrap();
+            run_git_trimmed(repo, &["add", "."]).unwrap();
+            run_git_trimmed(repo, &["commit", "-qm", "base with nonportable links"]).unwrap();
+            let base = run_git_trimmed(repo, &["rev-parse", "HEAD"]).unwrap();
             let options: AgentTaskPromotionRequest = serde_json::from_value(json!({
                 "source": "{}", "to_worktree": "fixture"
             }))
@@ -2918,7 +2916,7 @@ mod lab_gate_binding_tests {
                 Some(
                     &crate::agent_task_promotion::tests::candidate_snapshot::snapshot(
                         repo,
-                        &git_output(repo, &["rev-parse", "HEAD"]).unwrap(),
+                        &run_git_trimmed(repo, &["rev-parse", "HEAD"]).unwrap(),
                         "gate-test",
                     ),
                 ),
@@ -3004,7 +3002,7 @@ mod lab_gate_binding_tests {
                 Some(
                     &crate::agent_task_promotion::tests::candidate_snapshot::snapshot(
                         repo,
-                        &git_output(repo, &["rev-parse", "HEAD"]).unwrap(),
+                        &run_git_trimmed(repo, &["rev-parse", "HEAD"]).unwrap(),
                         "gate-test",
                     ),
                 ),
@@ -3071,7 +3069,7 @@ mod lab_gate_binding_tests {
                 Some(
                     &crate::agent_task_promotion::tests::candidate_snapshot::snapshot(
                         repo,
-                        &git_output(repo, &["rev-parse", "HEAD"]).unwrap(),
+                        &run_git_trimmed(repo, &["rev-parse", "HEAD"]).unwrap(),
                         "gate-test",
                     ),
                 ),
@@ -3104,25 +3102,29 @@ mod lab_gate_binding_tests {
     fn harvested_candidate(repo: &Path) -> crate::agent_task::AgentTaskCandidate {
         let index = tempfile::NamedTempFile::new().unwrap();
         let git_with_index = |args: &[&str]| {
-            let output = Command::new("git")
-                .args(args)
-                .env("GIT_INDEX_FILE", index.path())
-                .current_dir(repo)
-                .output()
-                .unwrap();
+            let output = homeboy_core::git::run_git_output_with_env(
+                repo,
+                args,
+                "inspect promotion worktree",
+                &[(
+                    "GIT_INDEX_FILE".into(),
+                    index.path().to_string_lossy().into_owned(),
+                )],
+            )
+            .unwrap();
             assert!(output.status.success(), "{args:?}");
             String::from_utf8_lossy(&output.stdout).trim().to_string()
         };
         git_with_index(&["read-tree", "HEAD"]);
         git_with_index(&["add", "--all"]);
         let tree_sha = git_with_index(&["write-tree"]);
-        let base_sha = git_output(repo, &["rev-parse", "HEAD"]).unwrap();
-        let candidate_sha = git_output(
+        let base_sha = run_git_trimmed(repo, &["rev-parse", "HEAD"]).unwrap();
+        let candidate_sha = run_git_trimmed(
             repo,
             &["commit-tree", &tree_sha, "-p", &base_sha, "-m", "harvested"],
         )
         .unwrap();
-        git_output(
+        run_git_trimmed(
             repo,
             &[
                 "update-ref",
@@ -3139,7 +3141,7 @@ mod lab_gate_binding_tests {
     }
 
     fn commit_objects(repo: &Path) -> std::collections::BTreeSet<String> {
-        git_output(
+        run_git_trimmed(
             repo,
             &[
                 "cat-file",
@@ -3172,7 +3174,7 @@ mod lab_gate_binding_tests {
             .expect("Git destination materializes a gate checkout");
 
             assert_eq!(
-                git_output(&checkout.path, &["rev-parse", "HEAD"]).unwrap(),
+                run_git_trimmed(&checkout.path, &["rev-parse", "HEAD"]).unwrap(),
                 candidate.candidate_sha
             );
             assert_eq!(checkout.identity().commit, candidate.candidate_sha);
@@ -3189,7 +3191,7 @@ mod lab_gate_binding_tests {
         let candidate = harvested_candidate(repo);
         homeboy_core::test_support::run_git_fixture_command(repo, &["commit", "-qm", "hand"]);
         assert_ne!(
-            git_output(repo, &["rev-parse", "HEAD"]).unwrap(),
+            run_git_trimmed(repo, &["rev-parse", "HEAD"]).unwrap(),
             candidate.base_sha
         );
         candidate
@@ -3299,7 +3301,7 @@ mod lab_gate_binding_tests {
                 Some(
                     &crate::agent_task_promotion::tests::candidate_snapshot::snapshot(
                         repo,
-                        &git_output(repo, &["rev-parse", "HEAD"]).unwrap(),
+                        &run_git_trimmed(repo, &["rev-parse", "HEAD"]).unwrap(),
                         "gate-test",
                     ),
                 ),
@@ -3465,7 +3467,7 @@ mod lab_gate_binding_tests {
                     .unwrap();
             let snapshot = crate::agent_task_promotion::tests::candidate_snapshot::snapshot(
                 repo,
-                &git_output(repo, &["rev-parse", "HEAD"]).unwrap(),
+                &run_git_trimmed(repo, &["rev-parse", "HEAD"]).unwrap(),
                 "gate-test",
             );
             for (round, runner) in ["identity-round-a", "identity-round-b"]
@@ -3802,11 +3804,12 @@ impl CandidateGateCheckout {
             // destination. Preserve its existing direct verification path.
             return Ok(None);
         }
-        let head = Command::new("git")
-            .args(["rev-parse", "--verify", "HEAD^{commit}"])
-            .current_dir(source_root)
-            .output()
-            .map_err(|error| Error::git_command_failed(error.to_string()))?;
+        let head = homeboy_core::git::run_git_output(
+            source_root,
+            &["rev-parse", "--verify", "HEAD^{commit}"],
+            "inspect promotion worktree",
+        )
+        .map_err(|error| Error::git_command_failed(error.to_string()))?;
         if !head.status.success() {
             // Provider-owned and bootstrap destinations can still be verified,
             // but have no committed Git candidate to materialize.
@@ -3833,7 +3836,7 @@ impl CandidateGateCheckout {
         // destination's candidate whenever its tree is the destination tree,
         // whether HEAD is the base or an operator's commit of that tree.
         let reachable = committed_candidate.filter(|committed| {
-            git_output(
+            run_git_trimmed(
                 source_root,
                 &[
                     "cat-file",
@@ -3881,7 +3884,7 @@ impl CandidateGateCheckout {
         )?;
         crate::controller_scratch::mark_attempt_ephemeral(&allocation)?;
         let path = allocation.path.clone();
-        git_output(
+        run_git_trimmed(
             source_root,
             &[
                 "worktree",
@@ -3901,7 +3904,7 @@ impl CandidateGateCheckout {
                 tree: fingerprint.tree,
             },
         };
-        let status = git_output(
+        let status = run_git_trimmed(
             &checkout.path,
             &["status", "--porcelain", "--untracked-files=all"],
         )?;
@@ -3923,35 +3926,29 @@ impl CandidateGateCheckout {
 
 impl Drop for CandidateGateCheckout {
     fn drop(&mut self) {
-        let _ = Command::new("git")
-            .args(["worktree", "remove", "--force"])
-            .arg(&self.path)
-            .current_dir(&self.source_root)
-            .status();
+        let _ = homeboy_core::git::run_git_output(
+            &self.source_root,
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                &&self.path.to_string_lossy(),
+            ],
+            "inspect promotion worktree",
+        )
+        .map(|output| output.status);
         let _ = crate::controller_scratch::release_attempt(
             &self.allocation,
             "candidate_checkout_removed",
             serde_json::json!({ "commit": self.identity.commit, "tree": self.identity.tree }),
         );
-        let _ = Command::new("git")
-            .args(["worktree", "prune"])
-            .current_dir(&self.source_root)
-            .status();
+        let _ = homeboy_core::git::run_git_output(
+            &self.source_root,
+            &["worktree", "prune"],
+            "inspect promotion worktree",
+        )
+        .map(|output| output.status);
     }
-}
-
-pub(super) fn git_output(path: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(path)
-        .output()
-        .map_err(|error| Error::git_command_failed(error.to_string()))?;
-    if !output.status.success() {
-        return Err(Error::git_command_failed(
-            String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 fn run_promotion_gate(
@@ -4213,7 +4210,7 @@ fn capture_gate_verified_base(
     let Some(mut observed) = capture_declared_base(worktree_path, base_ref)? else {
         return Ok(None);
     };
-    observed.sha = git_output(worktree_path, &["merge-base", &observed.sha, "HEAD"])?;
+    observed.sha = run_git_trimmed(worktree_path, &["merge-base", &observed.sha, "HEAD"])?;
     Ok(Some(observed))
 }
 
@@ -4974,24 +4971,26 @@ fn candidate_current_diff(worktree_path: &Path) -> Result<String> {
     let index = homeboy_core::git::private_index(worktree_path)?;
     let index_path = index.path().display().to_string();
     for arguments in [vec!["read-tree", "HEAD"], vec!["add", "--all"]] {
-        let output = Command::new("git")
-            .args(arguments)
-            .env("GIT_INDEX_FILE", &index_path)
-            .current_dir(worktree_path)
-            .output()
-            .map_err(|error| Error::git_command_failed(error.to_string()))?;
+        let output = homeboy_core::git::run_git_output_with_env(
+            worktree_path,
+            &arguments,
+            "inspect promotion worktree",
+            &[("GIT_INDEX_FILE".into(), index_path.clone())],
+        )
+        .map_err(|error| Error::git_command_failed(error.to_string()))?;
         if !output.status.success() {
             return Err(Error::git_command_failed(
                 String::from_utf8_lossy(&output.stderr).trim().to_string(),
             ));
         }
     }
-    let output = Command::new("git")
-        .args(["diff", "--cached", "--binary", "--full-index", "HEAD"])
-        .env("GIT_INDEX_FILE", index_path)
-        .current_dir(worktree_path)
-        .output()
-        .map_err(|error| Error::git_command_failed(error.to_string()))?;
+    let output = homeboy_core::git::run_git_output_with_env(
+        worktree_path,
+        &["diff", "--cached", "--binary", "--full-index", "HEAD"],
+        "inspect promotion worktree",
+        &[("GIT_INDEX_FILE".into(), index_path.clone())],
+    )
+    .map_err(|error| Error::git_command_failed(error.to_string()))?;
     if !output.status.success() {
         return Err(Error::git_command_failed(
             String::from_utf8_lossy(&output.stderr).trim().to_string(),

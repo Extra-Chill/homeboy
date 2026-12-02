@@ -5,12 +5,8 @@ use std::path::Path;
 pub(crate) fn snapshot(root: &Path, base: &str, run_id: &str) -> AgentTaskCandidate {
     let index = tempfile::NamedTempFile::new().unwrap();
     let git = |args: &[&str]| {
-        let output = std::process::Command::new("git")
-            .args(args)
-            .current_dir(root)
-            .env("GIT_INDEX_FILE", index.path())
-            .output()
-            .unwrap();
+        let output = homeboy_test_support::git::GitFixture::new(root)
+            .execute_with_env(args, &[("GIT_INDEX_FILE", index.path())]);
         assert!(
             output.status.success(),
             "{}",

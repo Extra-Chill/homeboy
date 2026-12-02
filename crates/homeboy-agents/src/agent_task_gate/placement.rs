@@ -2152,26 +2152,11 @@ mod tests {
             vec!["config", "user.name", "Fixture"],
             vec!["config", "user.email", "fixture@example.invalid"],
         ] {
-            assert!(Command::new("git")
-                .args(args)
-                .current_dir(root)
-                .status()
-                .unwrap()
-                .success());
+            homeboy_test_support::git::run(root, &args);
         }
         fs::write(root.join("candidate.txt"), "candidate\n").unwrap();
-        assert!(Command::new("git")
-            .args(["add", "."])
-            .current_dir(root)
-            .status()
-            .unwrap()
-            .success());
-        assert!(Command::new("git")
-            .args(["commit", "-qm", "candidate"])
-            .current_dir(root)
-            .status()
-            .unwrap()
-            .success());
+        homeboy_test_support::git::run(root, &["add", "."]);
+        homeboy_test_support::git::run(root, &["commit", "-qm", "candidate"]);
     }
 
     fn request(root: &Path) -> LabGateRequest {
@@ -2713,15 +2698,6 @@ mod tests {
         });
     }
 
-    fn git(root: &Path, args: &[&str]) {
-        assert!(Command::new("git")
-            .args(args)
-            .current_dir(root)
-            .status()
-            .unwrap()
-            .success());
-    }
-
     fn subdirectory_component_repository(root: &Path) -> PathBuf {
         repository(root);
         fs::create_dir_all(root.join(".github/workflows")).unwrap();
@@ -2730,14 +2706,14 @@ mod tests {
         fs::create_dir_all(component.join("docs")).unwrap();
         fs::write(component.join("comp.php"), "<?php // component\n").unwrap();
         fs::write(component.join("docs/readme.md"), "docs\n").unwrap();
-        git(root, &["add", "."]);
-        git(root, &["commit", "-qm", "component"]);
+        homeboy_test_support::git::run(root, &["add", "."]);
+        homeboy_test_support::git::run(root, &["commit", "-qm", "component"]);
         component
     }
 
     /// The Lab materializes the repository at the recorded HEAD: a clone.
     fn lab_materialization(source: &Path, lab: &Path) -> PathBuf {
-        git(
+        homeboy_test_support::git::run(
             lab,
             &["clone", "-q", &source.display().to_string(), "workspace"],
         );
@@ -2746,7 +2722,7 @@ mod tests {
             vec!["config", "user.name", "Fixture"],
             vec!["config", "user.email", "fixture@example.invalid"],
         ] {
-            git(&workspace, &args);
+            homeboy_test_support::git::run(&workspace, &args);
         }
         workspace
     }
@@ -3102,18 +3078,8 @@ mod tests {
         // node_modules: the hydrated workspace keeps the candidate fingerprint
         // it was admitted with.
         fs::write(root.join(".gitignore"), "/hydration-count\n").unwrap();
-        assert!(Command::new("git")
-            .args(["add", "."])
-            .current_dir(root)
-            .status()
-            .unwrap()
-            .success());
-        assert!(Command::new("git")
-            .args(["commit", "-qm", "dependency manifest"])
-            .current_dir(root)
-            .status()
-            .unwrap()
-            .success());
+        homeboy_test_support::git::run(root, &["add", "."]);
+        homeboy_test_support::git::run(root, &["commit", "-qm", "dependency manifest"]);
     }
 
     /// #16262: the runner hydrates the materialized Lab gate workspace before
@@ -3611,8 +3577,8 @@ mod tests {
             .unwrap();
             fs::write(root.join("dist/x.mjs"), "committed bundle").unwrap();
             fs::write(root.join("src/a.ts"), "committed source").unwrap();
-            git(root, &["add", "."]);
-            git(root, &["commit", "-m", "bundle and source"]);
+            homeboy_test_support::git::run(root, &["add", "."]);
+            homeboy_test_support::git::run(root, &["commit", "-m", "bundle and source"]);
 
             for (script, status, differing) in [
                 (
@@ -3735,13 +3701,15 @@ mod tests {
                 _ => {}
             }
             let runner = tempfile::tempdir().unwrap();
-            assert!(Command::new("git")
-                .args(["clone", "-q"])
-                .arg(cwd)
-                .arg(runner.path())
-                .status()
-                .unwrap()
-                .success());
+            homeboy_test_support::git::run(
+                &std::env::current_dir().unwrap(),
+                &[
+                    "clone",
+                    "-q",
+                    &cwd.to_string_lossy(),
+                    &runner.path().to_string_lossy(),
+                ],
+            );
             let mut receipt = execute_with_context(
                 request.clone(),
                 runner.path(),

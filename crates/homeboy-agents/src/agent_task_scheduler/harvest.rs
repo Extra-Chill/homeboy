@@ -1,6 +1,7 @@
+use homeboy_core::git::run_git_trimmed;
+use homeboy_core::git::run_git_trimmed_with_env;
 use homeboy_engine_primitives::content_hash;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 #[cfg(test)]
 use super::attempt_workspace::prepare_attempt_workspace;
@@ -160,9 +161,10 @@ fn harvest_candidate_commit_with_bundle(
     // The commit is promotion authority, but callers still need durable,
     // inspectable patch evidence after the attempt checkout has been reaped.
     // Derive it from the immutable candidate, never a later worktree diff.
-    let patch = git_output_bytes_with_env(
+    let patch = homeboy_core::git::run_git_bytes_with_env(
         root,
         &["diff", "--binary", "--full-index", base, &candidate_sha],
+        "read candidate patch",
         &[],
     )?;
     let patch_dir = candidate_bundle_path(running)?.with_extension("");
@@ -223,7 +225,7 @@ fn harvest_candidate_commit_with_bundle(
         let path = candidate_bundle_path(running)?;
         let path_arg = path.display().to_string();
         let exclude_base = format!("^{base}");
-        git_output(
+        run_git_trimmed(
             root,
             &["bundle", "create", &path_arg, &candidate_ref, &exclude_base],
         )?;
@@ -310,8 +312,8 @@ pub(crate) fn upstream_advance(
     head: &str,
 ) -> Result<Option<UpstreamAdvance>, HarvestError> {
     let range = [head.to_string(), format!("^{floor}")];
-    let all = git_output(root, &["rev-list", &range[0], &range[1]])?;
-    let agent = git_output(
+    let all = run_git_trimmed(root, &["rev-list", &range[0], &range[1]])?;
+    let agent = run_git_trimmed(
         root,
         &[
             "rev-list",
@@ -344,7 +346,7 @@ pub(crate) fn upstream_advance(
             roots.push(parent);
         }
     }
-    let floor_sha = git_output(root, &["rev-parse", &format!("{floor}^{{commit}}")])?;
+    let floor_sha = run_git_trimmed(root, &["rev-parse", &format!("{floor}^{{commit}}")])?;
     if roots.contains(&floor_sha.as_str()) {
         return Ok(None);
     }
@@ -386,10 +388,7 @@ pub(crate) fn replay_agent_delta(
         onto,
         change,
     ];
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(root)
-        .output()
+    let output = homeboy_core::git::run_git_output(root, &args, "inspect harvest workspace")
         .map_err(|error| HarvestError::Git {
             command: format!("git {}", args.join(" ")),
             cwd: root.to_path_buf(),
@@ -419,14 +418,14 @@ pub(crate) fn replay_agent_delta(
 /// A descendant HEAD is checked for upstream commits above `start` (the
 /// attempt's starting commit, else the base).
 fn harvest_head(root: &Path, base: &str, start: Option<&str>) -> Result<HarvestHead, HarvestError> {
-    let head = git_output(root, &["rev-parse", "HEAD^{commit}"])?;
+    let head = run_git_trimmed(root, &["rev-parse", "HEAD^{commit}"])?;
     let rebased = !git_is_ancestor(root, base, &head)?;
     if !rebased {
         let start = match start {
             Some(start)
                 if git_is_ancestor(root, base, start)? && git_is_ancestor(root, start, &head)? =>
             {
-                git_output(root, &["rev-parse", &format!("{start}^{{commit}}")])?
+                run_git_trimmed(root, &["rev-parse", &format!("{start}^{{commit}}")])?
             }
             _ => base.to_string(),
         };
@@ -437,15 +436,16 @@ fn harvest_head(root: &Path, base: &str, start: Option<&str>) -> Result<HarvestH
         return Ok(HarvestHead { head, shape });
     }
     {
-        let output = Command::new("git")
-            .args(["merge-base", base, &head])
-            .current_dir(root)
-            .output()
-            .map_err(|error| HarvestError::Git {
-                command: format!("git merge-base {base} {head}"),
-                cwd: root.to_path_buf(),
-                message: error.to_string(),
-            })?;
+        let output = homeboy_core::git::run_git_output(
+            root,
+            &["merge-base", base, &head],
+            "inspect harvest workspace",
+        )
+        .map_err(|error| HarvestError::Git {
+            command: format!("git merge-base {base} {head}"),
+            cwd: root.to_path_buf(),
+            message: error.to_string(),
+        })?;
         if output.status.code() == Some(1) {
             return Err(HarvestError::UnrelatedHead {
                 base: base.to_string(),
@@ -471,7 +471,7 @@ fn pin_candidate_ref(root: &Path, run_id: &str, candidate_sha: &str) -> Result<(
         "{CANDIDATE_REF_PREFIX}{}",
         homeboy_core::paths::sanitize_path_segment(run_id)
     );
-    git_output(root, &["update-ref", &candidate_ref, candidate_sha])?;
+    run_git_trimmed(root, &["update-ref", &candidate_ref, candidate_sha])?;
     Ok(())
 }
 
@@ -491,10 +491,10 @@ fn candidate_from_committed_head(
         HeadShape::UpstreamAdvanced { start, advance } => {
             replay_agent_delta(root, advance, start, &head)?
         }
-        _ => git_output(root, &["rev-parse", &format!("{head}^{{tree}}")])?,
+        _ => run_git_trimmed(root, &["rev-parse", &format!("{head}^{{tree}}")])?,
     };
     let tree = without_generated_changes(root, base, &tree)?;
-    if tree == git_output(root, &["rev-parse", &format!("{base}^{{tree}}")])? {
+    if tree == run_git_trimmed(root, &["rev-parse", &format!("{base}^{{tree}}")])? {
         return Ok(None);
     }
     let candidate_sha = match shape {
@@ -506,14 +506,14 @@ fn candidate_from_committed_head(
             commit,
         )?,
         HeadShape::UpstreamAdvanced { start, .. } => {
-            if tree == git_output(root, &["rev-parse", &format!("{start}^{{tree}}")])? {
+            if tree == run_git_trimmed(root, &["rev-parse", &format!("{start}^{{tree}}")])? {
                 start
             } else {
                 write_candidate_commit(root, &tree, &[start], &head, commit)?
             }
         }
         HeadShape::Descendant => {
-            if tree == git_output(root, &["rev-parse", &format!("{head}^{{tree}}")])? {
+            if tree == run_git_trimmed(root, &["rev-parse", &format!("{head}^{{tree}}")])? {
                 head
             } else {
                 write_candidate_commit(root, &tree, std::slice::from_ref(&head), &head, commit)?
@@ -597,15 +597,15 @@ fn candidate_from_workspace_with_parent(
         message: error.to_string(),
     })?;
     let index_path = index.path().display().to_string();
-    let index_env: &[(&str, &str)] = &[("GIT_INDEX_FILE", index_path.as_str())];
-    git_output_with_env(root, &["read-tree", "HEAD"], index_env)?;
-    git_output_with_env(root, &["add", "--all", "--", "."], index_env)?;
-    let worktree_tree = git_output_with_env(root, &["write-tree"], index_env)?;
+    let index_env = &[("GIT_INDEX_FILE".into(), index_path)];
+    run_git_trimmed_with_env(root, &["read-tree", "HEAD"], index_env)?;
+    run_git_trimmed_with_env(root, &["add", "--all", "--", "."], index_env)?;
+    let worktree_tree = run_git_trimmed_with_env(root, &["write-tree"], index_env)?;
     // A clean committed destination is already an immutable candidate; do not
     // manufacture an empty child commit merely because the provider was a no-op.
     if parent.is_none()
         && pending.is_empty()
-        && worktree_tree == git_output(root, &["rev-parse", "HEAD^{tree}"])?
+        && worktree_tree == run_git_trimmed(root, &["rev-parse", "HEAD^{tree}"])?
     {
         return candidate_from_committed_head(root, base, start, run_id, commit);
     }
@@ -624,7 +624,7 @@ fn candidate_from_workspace_with_parent(
         _ => worktree_tree,
     };
     let tree = without_generated_changes(root, base, &tree)?;
-    if tree == git_output(root, &["rev-parse", &format!("{base}^{{tree}}")])? {
+    if tree == run_git_trimmed(root, &["rev-parse", &format!("{base}^{{tree}}")])? {
         return Ok(None);
     }
     let candidate_sha = write_candidate_commit(root, &tree, &parents, &head, commit)?;
@@ -664,7 +664,7 @@ fn write_candidate_commit(
     };
     let date = format!(
         "@{} +0000",
-        git_output(root, &["log", "-1", "--format=%ct", head])?
+        run_git_trimmed(root, &["log", "-1", "--format=%ct", head])?
     );
     let mut identity_env = commit.identity_env().to_vec();
     identity_env.extend([
@@ -676,7 +676,15 @@ fn write_candidate_commit(
         commit_args.extend(["-p", parent.as_str()]);
     }
     commit_args.extend(["-m", commit.message.as_str()]);
-    git_output_with_env(root, &commit_args, &identity_env)
+    run_git_trimmed_with_env(
+        root,
+        &commit_args,
+        &identity_env
+            .into_iter()
+            .map(|(key, value)| (key.into(), value.into()))
+            .collect::<Vec<_>>(),
+    )
+    .map_err(HarvestError::from)
 }
 
 /// A deadline can interrupt an otherwise valid workspace diff before the
@@ -719,30 +727,31 @@ fn candidate_bundle_path(running: &RunningTask) -> Result<PathBuf, HarvestError>
 }
 
 fn git_is_ancestor(cwd: &Path, base: &str, head: &str) -> Result<bool, HarvestError> {
-    let output = Command::new("git")
-        .args(["merge-base", "--is-ancestor", base, head])
-        .current_dir(cwd)
-        .output()
-        .map_err(|error| HarvestError::Git {
-            command: format!("git merge-base --is-ancestor {base} {head}"),
-            cwd: cwd.to_path_buf(),
-            message: error.to_string(),
-        })?;
+    let output = homeboy_core::git::run_git_output(
+        cwd,
+        &["merge-base", "--is-ancestor", base, head],
+        "inspect harvest workspace",
+    )
+    .map_err(|error| HarvestError::Git {
+        command: format!("git merge-base --is-ancestor {base} {head}"),
+        cwd: cwd.to_path_buf(),
+        message: error.to_string(),
+    })?;
     Ok(output.status.success())
 }
 
 pub(super) fn git_is_repository(cwd: &Path) -> Result<bool, HarvestError> {
-    let output = match Command::new("git")
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .current_dir(cwd)
-        .output()
-    {
+    let output = match homeboy_core::git::run_git_output(
+        cwd,
+        &["rev-parse", "--is-inside-work-tree"],
+        "inspect harvest workspace",
+    ) {
         Ok(output) => output,
         Err(error) => {
             // A missing or inaccessible cwd (e.g. reaped scratch workspace)
             // is not a git repository. Return false so callers can fall back
             // instead of propagating ENOENT as a hard harvest failure.
-            if error.kind() == std::io::ErrorKind::NotFound {
+            if !cwd.exists() {
                 return Ok(false);
             }
             return Err(HarvestError::Git {
@@ -776,62 +785,24 @@ pub(super) fn git_status_ignoring_snapshot_excludes(
     ];
     args.extend(extra);
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
-    git_output(cwd, &args)
+    run_git_trimmed(cwd, &args).map_err(HarvestError::from)
 }
 
-pub(crate) fn git_output(cwd: &Path, args: &[&str]) -> Result<String, HarvestError> {
-    Ok(git_output_raw(cwd, args)?.trim().to_string())
-}
-
-/// Preserve byte-sensitive Git output such as patches. Metadata callers use
-/// `git_output` so commit IDs and status values stay normalized.
-pub(crate) fn git_output_raw(cwd: &Path, args: &[&str]) -> Result<String, HarvestError> {
-    git_output_raw_with_env(cwd, args, &[])
-}
-
-/// Trimmed Git output with extra environment (e.g. `GIT_INDEX_FILE` for a
-/// scratch index). This is the single scheduler-side Git runner; no-env and
-/// byte-preserving callers delegate here so the command/error shape stays
-/// identical across the harvest and attempt-workspace paths.
-pub(crate) fn git_output_with_env(
-    cwd: &Path,
-    args: &[&str],
-    env: &[(&str, &str)],
-) -> Result<String, HarvestError> {
-    Ok(git_output_raw_with_env(cwd, args, env)?.trim().to_string())
-}
-
-fn git_output_raw_with_env(
-    cwd: &Path,
-    args: &[&str],
-    env: &[(&str, &str)],
-) -> Result<String, HarvestError> {
-    Ok(String::from_utf8_lossy(&git_output_bytes_with_env(cwd, args, env)?).to_string())
-}
-
-fn git_output_bytes_with_env(
-    cwd: &Path,
-    args: &[&str],
-    env: &[(&str, &str)],
-) -> Result<Vec<u8>, HarvestError> {
-    let output = Command::new("git")
-        .args(args)
-        .envs(env.iter().copied())
-        .current_dir(cwd)
-        .output()
-        .map_err(|error| HarvestError::Git {
-            command: format!("git {}", args.join(" ")),
-            cwd: cwd.to_path_buf(),
-            message: error.to_string(),
-        })?;
-    if !output.status.success() {
-        return Err(HarvestError::Git {
-            command: format!("git {}", args.join(" ")),
-            cwd: cwd.to_path_buf(),
-            message: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        });
+// Preserve the scheduler's diagnostic schema at its core Git boundary.
+impl From<homeboy_core::Error> for HarvestError {
+    fn from(error: homeboy_core::Error) -> Self {
+        let field = |key| error.details[key].as_str().unwrap_or_default();
+        let message = ["io_error", "stderr", "stdout"]
+            .into_iter()
+            .map(field)
+            .find(|text| !text.is_empty())
+            .unwrap_or(&error.message);
+        Self::Git {
+            command: field("command").to_owned(),
+            cwd: PathBuf::from(field("cwd")),
+            message: message.to_owned(),
+        }
     }
-    Ok(output.stdout)
 }
 
 #[derive(Debug)]
@@ -1114,7 +1085,7 @@ mod committed_harvest_tests {
         std::env::remove_var(homeboy_core::observation::SOURCE_SNAPSHOT_METADATA_ENV);
     }
 
-    use homeboy_core::test_support::git_command_output as git;
+    use homeboy_test_support::git::output as git;
 
     fn gate_feedback_request(workspace: &Path, current_diff: String) -> AgentTaskRequest {
         AgentTaskRequest {
@@ -1161,9 +1132,10 @@ mod committed_harvest_tests {
 
     fn candidate_patch(workspace: &Path) -> String {
         git(workspace, &["add", "--all"]);
-        let patch = git_output_raw(
+        let patch = homeboy_core::git::run_git(
             workspace,
             &["diff", "--cached", "--binary", "--full-index", "HEAD"],
+            "read fixture patch",
         )
         .expect("candidate patch");
         git(workspace, &["reset", "--quiet"]);
@@ -1370,9 +1342,10 @@ mod committed_harvest_tests {
         git(&attempt_root, &["add", "remediation.txt"]);
         git(&attempt_root, &["commit", "--quiet", "-m", "remediation"]);
         let remediation_base = attempt.base_sha().to_string();
-        let patch = git_output_raw(
+        let patch = homeboy_core::git::run_git(
             &attempt_root,
             &["diff", "--binary", &remediation_base, "HEAD"],
+            "read fixture patch",
         )
         .expect("remediation delta");
         assert!(patch.contains("remediation.txt"));
@@ -1407,7 +1380,9 @@ mod committed_harvest_tests {
             &["update-ref", "refs/homeboy/candidates/cook-1", &sha],
         );
         git(&controller, &["reset", "--hard", &base]);
-        assert!(git_output(&fresh, &["cat-file", "-e", &sha]).is_err());
+        assert!(run_git_trimmed(&fresh, &["cat-file", "-e", &sha])
+            .map_err(HarvestError::from)
+            .is_err());
         let mut request = gate_feedback_request(&fresh, String::new());
         request.inputs["cook_loop"]["candidate_commit"] = serde_json::json!({
             "base_sha": base, "candidate_sha": sha, "tree_sha": tree
@@ -1729,7 +1704,7 @@ mod committed_harvest_tests {
         assert_eq!(patch.name.as_deref(), Some("changes.patch"));
         let bytes =
             std::fs::read(patch.path.as_ref().expect("patch path")).expect("retained bytes");
-        let expected = git_output_raw(
+        let expected = homeboy_core::git::run_git(
             repository,
             &[
                 "diff",
@@ -1738,6 +1713,7 @@ mod committed_harvest_tests {
                 &candidate.base_sha,
                 &candidate.candidate_sha,
             ],
+            "read fixture patch",
         )
         .expect("candidate diff");
         assert!(!bytes.is_empty());
@@ -2652,11 +2628,12 @@ mod committed_harvest_tests {
             // The provider merges the target into the PR head and resolves
             // the conflict both sides made in the same file.
             git(&workspace, &["checkout", "--detach", &pr_head]);
-            let merge = Command::new("git")
-                .args(["merge", "--no-ff", "--no-edit", "main"])
-                .current_dir(&workspace)
-                .output()
-                .unwrap();
+            let merge = homeboy_core::git::run_git_output(
+                &workspace,
+                &["merge", "--no-ff", "--no-edit", "main"],
+                "inspect harvest workspace",
+            )
+            .unwrap();
             assert!(!merge.status.success(), "the fixture merge conflicts");
             std::fs::write(
                 workspace.join("tests.txt"),

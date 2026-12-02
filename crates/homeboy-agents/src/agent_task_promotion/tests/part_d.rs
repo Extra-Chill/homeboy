@@ -418,11 +418,8 @@ fn explicit_candidate_rejections_leave_target_unmodified() {
             &mut provider,
         )
         .expect_err(name);
-        assert!(
-            error.message.contains(expected),
-            "{name}: {}",
-            error.message
-        );
+        let rendered = format!("{} {}", error.message, error.details);
+        assert!(rendered.contains(expected), "{name}: {rendered}");
         assert!(provider.apply_calls.is_empty(), "{name} mutated target");
     }
 }
@@ -479,18 +476,14 @@ fn normalize_fixture_diff_reads_changed_files_from_header_only_sections() {
         git(repo, &["commit", "-q", "-m", "base"]);
         change(repo);
         git(repo, &["add", "-A"]);
-        let output = Command::new("git")
-            .current_dir(repo)
-            .args([
-                "diff",
-                "--cached",
-                "--binary",
-                "--full-index",
-                "--find-renames",
-                "HEAD",
-            ])
-            .output()
-            .expect("git diff");
+        let output = homeboy_test_support::git::GitFixture::new(repo).execute(&[
+            "diff",
+            "--cached",
+            "--binary",
+            "--full-index",
+            "--find-renames",
+            "HEAD",
+        ]);
         let patch = String::from_utf8(output.stdout).expect("utf8 patch");
         assert!(patch.starts_with("diff --git "), "{name} produced a patch");
 

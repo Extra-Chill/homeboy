@@ -86,6 +86,20 @@ impl GhClient {
         }
     }
 
+    /// Select the host encoded in an issue, PR, or repository URL.
+    pub fn for_url(url: &str) -> Result<Self> {
+        super::release_download::parse_github_url(url)
+            .map(|repo| Self::for_repo(&repo))
+            .ok_or_else(|| {
+                Error::validation_invalid_argument("url", "expected a GitHub URL", None, None)
+            })
+    }
+
+    /// Use the ambient host when the caller has no repository context.
+    pub fn ambient() -> Self {
+        Self::for_host(std::env::var("GH_HOST").unwrap_or_else(|_| "github.com".into()))
+    }
+
     pub fn from_repo_arg(repo: &str) -> Result<Self> {
         let repo = repo.trim();
         let parts: Vec<&str> = repo.split('/').collect();
@@ -198,6 +212,20 @@ impl GhClient {
         })
     }
 
+    /// Run from a checkout and pin its repository rather than inferring a fork parent.
+    pub fn output_in_checkout(&self, args: &[&str], cwd: &std::path::Path) -> Result<Output> {
+        let mut command = self.command(args);
+        command.current_dir(cwd);
+        if let Some(repo) = &self.repo {
+            command.env("GH_REPO", format!("{}/{repo}", self.host));
+        }
+        retry_transient_github_failures(|| {
+            command.output().map_err(|e| {
+                Error::internal_io(format!("Failed to invoke gh: {e}"), Some("gh".into()))
+            })
+        })
+    }
+
     pub fn api_json<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
         let args = ["api", path];
         let output = self.output(&args)?;
@@ -231,6 +259,16 @@ impl GhClient {
     }
 
     pub(crate) fn output_until(&self, args: &[&str], deadline: Instant) -> Result<Output> {
+        self.output_noninteractive_until(args, deadline, API_CAPTURE_LIMIT_BYTES)
+    }
+
+    /// Capture a noninteractive invocation within a deadline and per-stream output budget.
+    pub fn output_noninteractive_until(
+        &self,
+        args: &[&str],
+        deadline: Instant,
+        capture_limit: usize,
+    ) -> Result<Output> {
         if Instant::now() >= deadline {
             return Err(Error::internal_io(
                 "GitHub API deadline exhausted before invocation",
@@ -238,7 +276,11 @@ impl GhClient {
             ));
         }
         let mut command = self.command(args);
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        command
+            .env("GH_PROMPT_DISABLED", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         let mut owner = ExecutionOwner::spawn(&mut command).map_err(|e| {
             Error::internal_io(format!("Failed to invoke gh: {e}"), Some("gh".into()))
         })?;
@@ -246,11 +288,11 @@ impl GhClient {
         let stderr = owner.take_stderr().expect("piped stderr");
         let (stdout_tx, stdout_rx) = mpsc::channel();
         let stdout_reader = std::thread::spawn(move || {
-            let _ = stdout_tx.send(read_bounded(stdout, API_CAPTURE_LIMIT_BYTES));
+            let _ = stdout_tx.send(read_bounded(stdout, capture_limit));
         });
         let (stderr_tx, stderr_rx) = mpsc::channel();
         let stderr_reader = std::thread::spawn(move || {
-            let _ = stderr_tx.send(read_bounded(stderr, API_CAPTURE_LIMIT_BYTES));
+            let _ = stderr_tx.send(read_bounded(stderr, capture_limit));
         });
         let status = loop {
             match owner.try_wait() {
@@ -315,7 +357,7 @@ impl GhClient {
             return Err(Error::internal_io(
                 format!(
                     "GitHub API stdout exceeded the {} byte capture limit",
-                    API_CAPTURE_LIMIT_BYTES
+                    capture_limit
                 ),
                 Some("gh api".into()),
             ));
@@ -324,7 +366,7 @@ impl GhClient {
             return Err(Error::internal_io(
                 format!(
                     "GitHub API stderr exceeded the {} byte capture limit",
-                    API_CAPTURE_LIMIT_BYTES
+                    capture_limit
                 ),
                 Some("gh api".into()),
             ));

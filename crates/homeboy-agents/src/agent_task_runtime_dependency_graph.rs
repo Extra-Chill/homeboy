@@ -381,7 +381,6 @@ fn stale_dependency_error(label: &str, path: &str, reason: &str, hints: Vec<Stri
 mod tests {
     use super::*;
     use std::fs;
-    use std::process::Command;
 
     fn contract(slug: &str, path: &str, extra: Value) -> AgentTaskComponentContract {
         AgentTaskComponentContract {
@@ -391,7 +390,7 @@ mod tests {
         }
     }
 
-    use homeboy_core::test_support::run_git_command as run_git;
+    use homeboy_test_support::git::run as run_git;
 
     fn init_repo(path: &Path) {
         run_git(path, &["init", "-b", "main"]);
@@ -403,11 +402,8 @@ mod tests {
         fs::write(path.join(name), contents).expect("write file");
         run_git(path, &["add", name]);
         run_git(path, &["commit", "-m", name]);
-        let output = Command::new("git")
-            .args(["rev-parse", "HEAD"])
-            .current_dir(path)
-            .output()
-            .expect("rev-parse");
+        let output =
+            homeboy_test_support::git::GitFixture::new(path).execute(&["rev-parse", "HEAD"]);
         String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
 

@@ -4,6 +4,7 @@ use super::{
     AgentTaskPrResolvedBase, AgentTaskPublicationBinding, AgentTaskPublicationGitTracking,
 };
 use homeboy_core::error::{Error, Result};
+use homeboy_core::git::run_git_trimmed;
 use homeboy_core::git::{
     classify_git_push_failure, pr_create_with_token, pr_edit_with_token, pr_find_with_token,
     pr_view_with_token, push_in_checkout, remote_branch_head_over_push_transport,
@@ -57,12 +58,17 @@ fn resolve_publication_route(
         ))
     })?;
     let mut matches = Vec::new();
-    for remote in git_output(path, &["remote"])?.lines() {
-        let url = git_output(
-            path,
+    for remote in run_git_trimmed(Path::new(path), &["remote"])?.lines() {
+        let url = run_git_trimmed(
+            Path::new(path),
             &["config", "--get", &format!("remote.{remote}.pushurl")],
         )
-        .or_else(|_| git_output(path, &["config", "--get", &format!("remote.{remote}.url")]))?;
+        .or_else(|_| {
+            run_git_trimmed(
+                Path::new(path),
+                &["config", "--get", &format!("remote.{remote}.url")],
+            )
+        })?;
         if let Some(repo) = parse_github_url(&url) {
             if repo.host.eq_ignore_ascii_case(&base.host)
                 && repo.owner.eq_ignore_ascii_case(fork_owner)
@@ -205,11 +211,12 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
     }
 
     fn current_branch(&mut self, path: &str) -> Result<String> {
-        let output = std::process::Command::new("git")
-            .args(["rev-parse", "--abbrev-ref", "HEAD"])
-            .current_dir(path)
-            .output()
-            .map_err(|error| Error::git_command_failed(error.to_string()))?;
+        let output = homeboy_core::git::run_git_output(
+            Path::new(path),
+            &["rev-parse", "--abbrev-ref", "HEAD"],
+            "observe publication checkout",
+        )
+        .map_err(|error| Error::git_command_failed(error.to_string()))?;
         if !output.status.success() {
             return Err(Error::git_command_failed(format!(
                 "git rev-parse failed: {}",
@@ -251,8 +258,8 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
                 None,
             ));
         }
-        let sha = git_output(
-            path,
+        let sha = run_git_trimmed(
+            Path::new(path),
             &["rev-parse", "--verify", &format!("{reference}^{{commit}}")],
         )?;
         Ok(AgentTaskPrResolvedBase { reference, sha })
@@ -271,14 +278,11 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
                 None,
             ));
         }
-        let sha = git_output(
-            path,
-            &[
+        let sha = run_git_trimmed(Path::new(path), &[
                 "rev-parse",
                 "--verify",
                 &format!("{verified_base_sha}^{{commit}}"),
-            ],
-        )
+            ])
         .or_else(|_| {
             let fetch = homeboy_core::git::with_remote_tracking_authority_until(
                 Path::new(path),
@@ -309,14 +313,11 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
                     None,
                 ));
             }
-            git_output(
-                path,
-                &[
+            run_git_trimmed(Path::new(path), &[
                     "rev-parse",
                     "--verify",
                     &format!("{verified_base_sha}^{{commit}}"),
-                ],
-            )
+                ])
             .map_err(|_| {
                 Error::validation_invalid_argument(
                     "verified_base_sha",
@@ -341,16 +342,16 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
     }
 
     fn publication_base_sha(&mut self, path: &str, base: &str) -> Result<Option<String>> {
-        let output = std::process::Command::new("git")
-            .args([
+        let output = homeboy_core::git::run_git_output(
+            Path::new(path),
+            &[
                 "ls-remote",
                 "--heads",
                 "origin",
                 &format!("refs/heads/{base}"),
-            ])
-            .current_dir(path)
-            .output()
-            .map_err(|error| Error::git_command_failed(error.to_string()))?;
+            ],
+            "observe publication checkout",
+        )?;
         if !output.status.success() {
             return Err(Error::git_command_failed(format!(
                 "could not observe live origin base `{base}` before publication: {}",
@@ -374,8 +375,8 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
             return None;
         }
         let present = |sha: &str| {
-            git_output(
-                path,
+            run_git_trimmed(
+                Path::new(path),
                 &["rev-parse", "--verify", &format!("{sha}^{{commit}}")],
             )
             .is_ok()
@@ -409,8 +410,8 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
                 return None;
             }
         }
-        git_output(
-            path,
+        run_git_trimmed(
+            Path::new(path),
             &[
                 "rev-list",
                 "--count",
@@ -435,7 +436,7 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
         path: &str,
         base: &str,
     ) -> Result<(crate::agent_task::AgentTaskCandidate, Vec<String>)> {
-        let head = git_output(path, &["rev-parse", "HEAD"])?;
+        let head = run_git_trimmed(Path::new(path), &["rev-parse", "HEAD"])?;
         let root = Path::new(path);
         let tree = crate::agent_task_candidate_tree::workspace_tree(root)?;
         let tree_sha = crate::agent_task_generated_paths::candidate_without_generated_changes(
@@ -471,9 +472,9 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
                 args.extend(["-p", parent.as_str()]);
             }
             args.extend(["-m", "Staged Cook candidate"]);
-            git_output(path, &args)?
+            run_git_trimmed(Path::new(path), &args)?
         };
-        let files = git_output(path, &["diff", "--name-only", base, &tree_sha])?
+        let files = run_git_trimmed(Path::new(path), &["diff", "--name-only", base, &tree_sha])?
             .lines()
             .map(str::to_string)
             .collect();
@@ -488,7 +489,10 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
     }
 
     fn candidate_dates(&mut self, path: &str, candidate_sha: &str) -> Result<(String, String)> {
-        let dates = git_output(path, &["show", "-s", "--format=%aI%n%cI", candidate_sha])?;
+        let dates = run_git_trimmed(
+            Path::new(path),
+            &["show", "-s", "--format=%aI%n%cI", candidate_sha],
+        )?;
         let mut lines = dates.lines();
         Ok((
             lines.next().unwrap_or_default().into(),
@@ -522,13 +526,16 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
             args.extend(["-p", merged.as_str()]);
         }
         args.extend(["-m", message]);
-        let output = std::process::Command::new("git")
-            .current_dir(path)
-            .args(&args)
-            .env("GIT_AUTHOR_DATE", &dates.0)
-            .env("GIT_COMMITTER_DATE", &dates.1)
-            .output()
-            .map_err(|error| Error::git_command_failed(error.to_string()))?;
+        let output = homeboy_core::git::run_git_output_with_env(
+            Path::new(path),
+            &args,
+            "observe publication checkout",
+            &[
+                ("GIT_AUTHOR_DATE".into(), dates.0.clone()),
+                ("GIT_COMMITTER_DATE".into(), dates.1.clone()),
+            ],
+        )
+        .map_err(|error| Error::git_command_failed(error.to_string()))?;
         if !output.status.success() {
             return Err(Error::git_command_failed(
                 String::from_utf8_lossy(&output.stderr).to_string(),
@@ -598,24 +605,30 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
         super::ensure_published_on_remote(head, commit_sha, observed.as_deref())?;
         let verified_remote_sha = commit_sha.to_string();
 
-        git_output(
-            path,
+        run_git_trimmed(
+            Path::new(path),
             &["update-ref", &format!("refs/heads/{head}"), commit_sha],
         )?;
         // HEAD is now the published merge; conclude the pending one.
         homeboy_core::git::record_pending_merge(Path::new(path), &[])?;
         let upstream_ref = format!("refs/remotes/{push_remote}/{head}");
-        let existing_upstream =
-            git_output(path, &["rev-parse", "--symbolic-full-name", "@{upstream}"]).ok();
-        git_output(path, &["update-ref", &upstream_ref, &verified_remote_sha])?;
+        let existing_upstream = run_git_trimmed(
+            Path::new(path),
+            &["rev-parse", "--symbolic-full-name", "@{upstream}"],
+        )
+        .ok();
+        run_git_trimmed(
+            Path::new(path),
+            &["update-ref", &upstream_ref, &verified_remote_sha],
+        )?;
         if existing_upstream.as_deref() != Some(upstream_ref.as_str()) {
             // A single-branch clone fetches only its default branch, and Git
             // refuses an upstream outside the remote's fetch refspec. Track the
             // published branch the way `git remote set-branches --add` does.
             let wildcard = format!("refs/heads/*:refs/remotes/{push_remote}/*");
             let exact = format!("refs/heads/{head}:{upstream_ref}");
-            let tracked = git_output(
-                path,
+            let tracked = run_git_trimmed(
+                Path::new(path),
                 &[
                     "config",
                     "--get-all",
@@ -629,13 +642,13 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
                 refspec == wildcard || refspec == exact
             });
             if !tracked {
-                git_output(
-                    path,
+                run_git_trimmed(
+                    Path::new(path),
                     &["remote", "set-branches", "--add", &push_remote, head],
                 )?;
             }
-            git_output(
-                path,
+            run_git_trimmed(
+                Path::new(path),
                 &[
                     "branch",
                     "--set-upstream-to",
@@ -817,8 +830,10 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
     ) -> Result<AgentTaskPublicationBinding> {
         // Observed, not assumed: finalization compares it to the published commit.
         let remote_sha = remote_branch_head(path, head)?.unwrap_or_default();
-        let candidate_tree =
-            git_output(path, &["rev-parse", &format!("{candidate_sha}^{{tree}}")])?;
+        let candidate_tree = run_git_trimmed(
+            Path::new(path),
+            &["rev-parse", &format!("{candidate_sha}^{{tree}}")],
+        )?;
         let repository = gh_json(path, &["repo", "view", "--json", "nameWithOwner"])?
             ["nameWithOwner"]
             .as_str()
@@ -1064,16 +1079,6 @@ fn push_recovery_hint(
 /// live in one place (richer diagnostics: command, cwd, exit code, stderr).
 /// `run_git` returns raw stdout, so trim here to preserve this wrapper's
 /// long-standing trimmed contract for its call sites.
-fn git_output(path: &str, args: &[&str]) -> Result<String> {
-    run_git(
-        std::path::Path::new(path),
-        args,
-        &format!("git {}", args.join(" ")),
-    )
-    .map(|stdout| stdout.trim().to_string())
-    .map_err(|error| publication_observation_context(error, &format!("git {}", args.join(" "))))
-}
-
 /// Tags an observation failure with the step that produced it, so a bare
 /// `IO error` still names where publication evidence became unavailable.
 fn publication_observation_context(mut error: Error, stage: &str) -> Error {
@@ -1088,30 +1093,19 @@ fn publication_observation_context(mut error: Error, stage: &str) -> Error {
 
 fn publication_gh_output(path: &str, args: &[&str]) -> Result<std::process::Output> {
     let credential = publication_credential(path)?;
-    let mut command = std::process::Command::new("gh");
-    command.args(args).current_dir(path);
-    // Publication targets the checkout's origin. Without GH_REPO, gh resolves
-    // a GitHub fork to its parent (or to a fork after `repo fork`), so PR
-    // reads and writes would land on another repository's PR numbers.
-    if let Some(repo) = homeboy_core::git::release_download::detect_remote_url(Path::new(path))
-        .and_then(|url| homeboy_core::git::release_download::parse_github_url(&url))
-    {
-        command.env(
-            "GH_REPO",
-            format!("{}/{}/{}", repo.host, repo.owner, repo.repo),
-        );
+    let path = Path::new(path);
+    let repo = homeboy_core::git::release_download::detect_remote_url(path)
+        .and_then(|url| homeboy_core::git::release_download::parse_github_url(&url));
+    let mut client = repo
+        .as_ref()
+        .map(homeboy_core::git::GhClient::for_repo)
+        .unwrap_or_else(homeboy_core::git::GhClient::ambient);
+    if let Some((_, credential)) = &credential {
+        client = client.with_token(credential.token());
     }
-    if let Some((repo, credential)) = &credential {
-        command
-            .env("GH_TOKEN", credential.token())
-            .env("GH_ENTERPRISE_TOKEN", credential.token())
-            .env("GH_HOST", &repo.host);
-    }
-    let mut output = homeboy_core::git::retry_transient_github_failures(|| {
-        command
-            .output()
-            .map_err(|_| Error::git_command_failed("Could not invoke gh"))
-    })?;
+    let mut output = client
+        .output_in_checkout(args, path)
+        .map_err(|_| Error::git_command_failed("Could not invoke gh"))?;
     if let Some((_, credential)) = credential {
         output.stdout = String::from_utf8_lossy(&output.stdout)
             .replace(credential.token(), "[REDACTED]")
@@ -1208,10 +1202,9 @@ mod pr_head_repository_tests {
 #[cfg(test)]
 mod remote_base_tests {
     use super::*;
-    use std::process::Command;
     use std::sync::{Mutex, MutexGuard, OnceLock};
 
-    use homeboy_core::test_support::run_git_command as git;
+    use homeboy_test_support::git::run as git;
 
     /// `GIT_SSH_COMMAND` is process-global, so tests that set it must not
     /// overlap. Rewrites go in repo-local config, never `GIT_CONFIG_*` env.
@@ -1260,10 +1253,7 @@ mod remote_base_tests {
     }
 
     fn upstream(path: &std::path::Path) -> Result<String> {
-        git_output(
-            path.to_str().unwrap(),
-            &["rev-parse", "--symbolic-full-name", "@{upstream}"],
-        )
+        run_git_trimmed(path, &["rev-parse", "--symbolic-full-name", "@{upstream}"])
     }
 
     #[test]
@@ -1307,7 +1297,7 @@ mod remote_base_tests {
                 assert_eq!(route.route, expected_route);
                 assert_eq!(route.push_remote, expected_remote);
                 assert_eq!(route.pr_head("feature"), expected_head);
-                let sha = git_output(path, &["rev-parse", "HEAD"]).unwrap();
+                let sha = homeboy_test_support::git::output(path, &["rev-parse", "HEAD"]);
                 let tracking = RealAgentTaskPrFinalizationBackend
                     .push_branch(path, &sha, "feature")
                     .unwrap();
@@ -1325,11 +1315,10 @@ mod remote_base_tests {
                 } else {
                     fork.path()
                 };
-                assert!(git_output(
-                    untouched.to_str().unwrap(),
-                    &["show-ref", "--verify", "refs/heads/feature"]
-                )
-                .is_err());
+                assert!(!homeboy_test_support::git::GitFixture::new(untouched)
+                    .execute(&["show-ref", "--verify", "refs/heads/feature"])
+                    .status
+                    .success());
                 let mut intent = super::super::build_pr_publication_intent(
                     &super::super::tests::options(),
                     "feature",
@@ -1360,6 +1349,57 @@ mod remote_base_tests {
         });
     }
 
+    #[test]
+    fn live_publication_base_uses_configured_git_transport() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let (repo, origin) = publication_repo();
+            let transport = repo.path().join("fixture-ssh");
+            let upload_pack =
+                homeboy_engine_primitives::shell::quote_path(&origin.path().to_string_lossy());
+            homeboy_test_support::write_executable(
+                &transport,
+                format!("#!/bin/sh\nexec git upload-pack {upload_pack}\n"),
+                0o755,
+            )
+            .unwrap();
+            let host = "github.enterprise.test";
+            git(
+                repo.path(),
+                &[
+                    "remote",
+                    "set-url",
+                    "origin",
+                    &format!("git@{host}:Extra-Chill/homeboy.git"),
+                ],
+            );
+            homeboy_core::defaults::save_config(&homeboy_core::defaults::HomeboyConfig {
+                github_hosts: std::collections::HashMap::from([(
+                    host.into(),
+                    homeboy_core::component::GithubHostConfig {
+                        proxy: None,
+                        env: std::collections::HashMap::from([(
+                            "GIT_SSH_COMMAND".into(),
+                            homeboy_engine_primitives::shell::quote_path(
+                                &transport.to_string_lossy(),
+                            ),
+                        )]),
+                    },
+                )]),
+                ..Default::default()
+            })
+            .unwrap();
+
+            let path = repo.path().to_str().unwrap();
+            let expected = homeboy_test_support::git::head(origin.path());
+            assert_eq!(
+                RealAgentTaskPrFinalizationBackend
+                    .publication_base_sha(path, "main")
+                    .unwrap(),
+                Some(expected)
+            );
+        });
+    }
+
     /// A checkout of a GitHub fork publishes directly to that fork. gh must
     /// target the origin there too: unpinned, it resolves the fork's parent,
     /// so PR numbers and quarantine writes land on someone else's PRs.
@@ -1373,13 +1413,13 @@ mod remote_base_tests {
                     "remote",
                     "set-url",
                     "origin",
-                    "https://github.com/Extra-Chill/blocks-everywhere.git",
+                    "https://github.enterprise.test/Extra-Chill/blocks-everywhere.git",
                 ],
             );
             let bin = home.path().join("bin");
             std::fs::create_dir_all(&bin).unwrap();
             let gh = bin.join("gh");
-            std::fs::write(&gh, "#!/bin/sh\nprintf '%s' \"$GH_REPO\"\n").unwrap();
+            std::fs::write(&gh, "#!/bin/sh\nprintf '%s %s' \"$GH_HOST\" \"$GH_REPO\"\n").unwrap();
             std::fs::set_permissions(&gh, std::os::unix::fs::PermissionsExt::from_mode(0o755))
                 .unwrap();
             let path = std::env::join_paths(
@@ -1393,7 +1433,7 @@ mod remote_base_tests {
             let output = publication_gh_output(path, &["pr", "view", "139"]).unwrap();
             assert_eq!(
                 String::from_utf8_lossy(&output.stdout),
-                "github.com/Extra-Chill/blocks-everywhere"
+                "github.enterprise.test github.enterprise.test/Extra-Chill/blocks-everywhere"
             );
         });
     }
@@ -1444,11 +1484,10 @@ mod remote_base_tests {
         let error = resolve_publication_route(path, &hosts).unwrap_err();
         assert!(error.message.contains("observed 2"));
         assert!(error.message.contains("git remote remove <duplicate>"));
-        assert!(git_output(
-            origin.path().to_str().unwrap(),
-            &["show-ref", "--verify", "refs/heads/feature"]
-        )
-        .is_err());
+        assert!(!homeboy_test_support::git::GitFixture::new(origin.path())
+            .execute(&["show-ref", "--verify", "refs/heads/feature"])
+            .status
+            .success());
     }
 
     #[test]
@@ -1461,9 +1500,14 @@ mod remote_base_tests {
         options.path = path.into();
         options.manual_finalization = true;
         options.head = Some("feature".into());
-        options.verified_base_sha = Some(git_output(path, &["rev-parse", "HEAD^"]).unwrap());
-        options.verified_candidate_tree =
-            Some(git_output(path, &["rev-parse", "HEAD^{tree}"]).unwrap());
+        options.verified_base_sha = Some(homeboy_test_support::git::output(
+            path,
+            &["rev-parse", "HEAD^"],
+        ));
+        options.verified_candidate_tree = Some(homeboy_test_support::git::output(
+            path,
+            &["rev-parse", "HEAD^{tree}"],
+        ));
         options.changed_files = vec!["feature.txt".into()];
         let run_id = options.run_id.clone();
         let mut backend = super::super::tests::MockBackend::default();
@@ -1505,9 +1549,9 @@ mod remote_base_tests {
     fn publishes_gated_tree_reproducibly_and_leaves_pr_open_on_read_failure() {
         let (repo, _origin) = publication_repo();
         let path = repo.path().to_str().unwrap();
-        let base = git_output(path, &["rev-parse", "HEAD^"]).unwrap();
-        let candidate_sha = git_output(path, &["rev-parse", "HEAD"]).unwrap();
-        let tree = git_output(path, &["rev-parse", "HEAD^{tree}"]).unwrap();
+        let base = homeboy_test_support::git::output(path, &["rev-parse", "HEAD^"]);
+        let candidate_sha = homeboy_test_support::git::output(path, &["rev-parse", "HEAD"]);
+        let tree = homeboy_test_support::git::output(path, &["rev-parse", "HEAD^{tree}"]);
         // Destination bytes are not publication input.
         std::fs::write(repo.path().join("unrelated"), "do not publish").unwrap();
         let mut options = super::super::tests::options();
@@ -1534,11 +1578,11 @@ mod remote_base_tests {
             .commit_sha
             .unwrap();
         assert_eq!(
-            git_output(path, &["rev-parse", &format!("{sha}^{{tree}}")]).unwrap(),
+            homeboy_test_support::git::output(path, &["rev-parse", &format!("{sha}^{{tree}}")]),
             tree
         );
         assert_eq!(
-            git_output(path, &["rev-parse", &format!("{sha}^")]).unwrap(),
+            homeboy_test_support::git::output(path, &["rev-parse", &format!("{sha}^")]),
             base
         );
         backend.existing_pr = Some(AgentTaskPrRef {
@@ -1579,8 +1623,8 @@ mod remote_base_tests {
     fn publishing_a_staged_candidate_leaves_the_destination_clean_at_the_pushed_head() {
         let (repo, _origin) = publication_repo();
         let path = repo.path().to_str().unwrap();
-        let base = git_output(path, &["rev-parse", "HEAD"]).unwrap();
-        let trunk = git_output(
+        let base = homeboy_test_support::git::output(path, &["rev-parse", "HEAD"]);
+        let trunk = homeboy_test_support::git::output(
             path,
             &[
                 "commit-tree",
@@ -1590,8 +1634,7 @@ mod remote_base_tests {
                 "-m",
                 "trunk moved",
             ],
-        )
-        .unwrap();
+        );
         std::fs::write(repo.path().join("feature.txt"), "candidate").unwrap();
         std::fs::write(repo.path().join("added.txt"), "added").unwrap();
         git(repo.path(), &["add", "-A"]);
@@ -1606,20 +1649,28 @@ mod remote_base_tests {
         let tracking = backend.push_branch(path, &published, "feature").unwrap();
 
         assert_eq!(
-            git_output(
+            homeboy_test_support::git::output(
                 path,
                 &[
                     "rev-parse",
                     &format!("{published}^1"),
                     &format!("{published}^2")
                 ]
-            )
-            .unwrap(),
+            ),
             format!("{base}\n{trunk}")
         );
-        assert_eq!(git_output(path, &["status", "--porcelain"]).unwrap(), "");
-        assert!(git_output(path, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_err());
-        assert_eq!(git_output(path, &["rev-parse", "HEAD"]).unwrap(), published);
+        assert_eq!(
+            homeboy_test_support::git::output(path, &["status", "--porcelain"]),
+            ""
+        );
+        assert!(!homeboy_test_support::git::GitFixture::new(Path::new(path))
+            .execute(&["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+            .status
+            .success());
+        assert_eq!(
+            homeboy_test_support::git::output(path, &["rev-parse", "HEAD"]),
+            published
+        );
         assert_eq!(tracking.verified_remote_sha, published);
     }
 
@@ -1652,7 +1703,7 @@ mod remote_base_tests {
                 }
                 _ => {}
             }
-            let commit_sha = git_output(&path, &["rev-parse", "HEAD"]).unwrap();
+            let commit_sha = homeboy_test_support::git::output(&path, &["rev-parse", "HEAD"]);
 
             let tracking = RealAgentTaskPrFinalizationBackend
                 .push_branch(&path, &commit_sha, "feature")
@@ -1668,7 +1719,7 @@ mod remote_base_tests {
             assert_eq!(tracking.upstream_ref, "refs/remotes/origin/feature");
             assert_eq!(tracking.verified_remote_sha, commit_sha, "{setup}");
             assert_eq!(
-                git_output(&path, &["rev-parse", "@{upstream}"]).unwrap(),
+                homeboy_test_support::git::output(&path, &["rev-parse", "@{upstream}"]),
                 commit_sha,
                 "{setup}"
             );
@@ -1682,9 +1733,9 @@ mod remote_base_tests {
     fn push_from_a_detached_worktree_sets_up_the_publication_branch() {
         let (repo, _origin) = publication_repo();
         let path = repo.path().to_str().unwrap().to_string();
-        let commit_sha = git_output(&path, &["rev-parse", "HEAD"]).unwrap();
+        let commit_sha = homeboy_test_support::git::output(&path, &["rev-parse", "HEAD"]);
         git(repo.path(), &["checkout", "--detach", "main"]);
-        let detached_at = git_output(&path, &["rev-parse", "HEAD"]).unwrap();
+        let detached_at = homeboy_test_support::git::output(&path, &["rev-parse", "HEAD"]);
 
         let tracking = RealAgentTaskPrFinalizationBackend
             .push_branch(&path, &commit_sha, "fix/cook")
@@ -1692,15 +1743,15 @@ mod remote_base_tests {
 
         assert_eq!(tracking.verified_remote_sha, commit_sha);
         assert_eq!(
-            git_output(&path, &["rev-parse", "refs/heads/fix/cook"]).unwrap(),
+            homeboy_test_support::git::output(&path, &["rev-parse", "refs/heads/fix/cook"]),
             commit_sha
         );
         assert_eq!(
-            git_output(&path, &["rev-parse", "fix/cook@{upstream}"]).unwrap(),
+            homeboy_test_support::git::output(&path, &["rev-parse", "fix/cook@{upstream}"]),
             commit_sha
         );
         assert_eq!(
-            git_output(&path, &["rev-parse", "HEAD"]).unwrap(),
+            homeboy_test_support::git::output(&path, &["rev-parse", "HEAD"]),
             detached_at
         );
     }
@@ -1711,7 +1762,7 @@ mod remote_base_tests {
     fn publication_base_behind_by_counts_commits_the_gated_base_lacks() {
         let (repo, origin) = publication_repo();
         let path = repo.path().to_str().unwrap();
-        let verified = git_output(path, &["rev-parse", "main"]).unwrap();
+        let verified = homeboy_test_support::git::output(path, &["rev-parse", "main"]);
         let other = tempfile::tempdir().unwrap();
         git(
             other.path(),
@@ -1745,7 +1796,7 @@ mod remote_base_tests {
     #[test]
     fn failed_push_does_not_mutate_branch_tracking() {
         let (repo, origin) = publication_repo();
-        let commit_sha = git_output(repo.path().to_str().unwrap(), &["rev-parse", "HEAD"]).unwrap();
+        let commit_sha = homeboy_test_support::git::output(repo.path(), &["rev-parse", "HEAD"]);
         // A rejecting pre-receive hook fails the push with non-transport
         // evidence, so the generic `git push failed` path is exercised.
         homeboy_test_support::write_executable(
@@ -1769,7 +1820,7 @@ mod remote_base_tests {
     fn push_accepted_but_remote_branch_unchanged_is_a_typed_blocker() {
         let (repo, origin) = publication_repo();
         let path = repo.path().to_str().unwrap();
-        let commit_sha = git_output(path, &["rev-parse", "HEAD"]).unwrap();
+        let commit_sha = homeboy_test_support::git::output(path, &["rev-parse", "HEAD"]);
         homeboy_test_support::write_executable(
             origin.path().join("hooks/post-receive"),
             "#!/bin/sh\ngit update-ref -d refs/heads/feature\n",
@@ -1812,7 +1863,7 @@ mod remote_base_tests {
             &["push", origin.path().to_str().unwrap(), "main"],
         );
         let path = repo.path().to_str().unwrap().to_string();
-        let main_sha = git_output(&path, &["rev-parse", "main"]).unwrap();
+        let main_sha = homeboy_test_support::git::output(&path, &["rev-parse", "main"]);
 
         let fixture = tempfile::tempdir().unwrap();
         let ssh_fixture = fixture.path().join("unreachable-ssh");
@@ -1877,25 +1928,23 @@ mod remote_base_tests {
         );
         git(repo.path(), &["push", "-u", "origin", "main"]);
         let clone = tempfile::tempdir().unwrap();
-        assert!(Command::new("git")
-            .args([
+        homeboy_test_support::git::run(
+            &std::env::current_dir().unwrap(),
+            &[
                 "clone",
                 "-b",
                 "main",
                 remote.path().to_str().unwrap(),
-                clone.path().to_str().unwrap()
-            ])
-            .status()
-            .unwrap()
-            .success());
+                clone.path().to_str().unwrap(),
+            ],
+        );
         git(clone.path(), &["config", "user.email", "test@example.com"]);
         git(clone.path(), &["config", "user.name", "Test"]);
         std::fs::write(clone.path().join("remote.txt"), "fresh").unwrap();
         git(clone.path(), &["add", "remote.txt"]);
         git(clone.path(), &["commit", "-m", "remote advance"]);
         git(clone.path(), &["push", "origin", "main"]);
-        let remote_head =
-            git_output(clone.path().to_str().unwrap(), &["rev-parse", "HEAD"]).unwrap();
+        let remote_head = homeboy_test_support::git::output(clone.path(), &["rev-parse", "HEAD"]);
 
         let resolved = RealAgentTaskPrFinalizationBackend
             .resolve_base(repo.path().to_str().unwrap(), "main")
@@ -1919,12 +1968,13 @@ mod remote_base_tests {
         std::fs::write(repo.path().join("snapshot.txt"), "snapshot").unwrap();
         git(repo.path(), &["add", "snapshot.txt"]);
         git(repo.path(), &["commit", "-m", "verified snapshot"]);
-        let snapshot = git_output(repo.path().to_str().unwrap(), &["rev-parse", "HEAD"]).unwrap();
+        let snapshot = homeboy_test_support::git::output(repo.path(), &["rev-parse", "HEAD"]);
         git(repo.path(), &["push", "origin", "snapshot"]);
 
         let clone = tempfile::tempdir().unwrap();
-        assert!(Command::new("git")
-            .args([
+        homeboy_test_support::git::run(
+            &std::env::current_dir().unwrap(),
+            &[
                 "clone",
                 "--no-local",
                 "--single-branch",
@@ -1932,25 +1982,21 @@ mod remote_base_tests {
                 "main",
                 remote.path().to_str().unwrap(),
                 clone.path().to_str().unwrap(),
-            ])
-            .status()
-            .unwrap()
+            ],
+        );
+        assert!(!homeboy_test_support::git::GitFixture::new(clone.path())
+            .execute(&["cat-file", "-e", &format!("{snapshot}^{{commit}}")])
+            .status
             .success());
-        assert!(git_output(
-            clone.path().to_str().unwrap(),
-            &["cat-file", "-e", &format!("{snapshot}^{{commit}}")],
-        )
-        .is_err());
 
         let resolved = RealAgentTaskPrFinalizationBackend
             .resolve_verified_base(clone.path().to_str().unwrap(), &snapshot)
             .expect("exact snapshot rematerialized");
         assert_eq!(resolved.sha, snapshot);
-        assert!(git_output(
-            clone.path().to_str().unwrap(),
-            &["cat-file", "-e", &format!("{}^{{commit}}", resolved.sha)],
-        )
-        .is_ok());
+        assert!(homeboy_test_support::git::GitFixture::new(clone.path())
+            .execute(&["cat-file", "-e", &format!("{}^{{commit}}", resolved.sha)])
+            .status
+            .success());
 
         for snapshot in ["not-a-sha", &"f".repeat(40)] {
             let error = RealAgentTaskPrFinalizationBackend

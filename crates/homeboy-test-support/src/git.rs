@@ -25,8 +25,17 @@ impl<'a> GitFixture<'a> {
     }
 
     pub fn execute(&self, args: &[&str]) -> Output {
+        self.execute_with_env(args, &[] as &[(&str, &str)])
+    }
+
+    pub fn execute_with_env(
+        &self,
+        args: &[&str],
+        env: &[(&str, impl AsRef<std::ffi::OsStr>)],
+    ) -> Output {
         let mut command = Command::new("git");
         command.args(args).current_dir(self.repo);
+        command.envs(env.iter().map(|(key, value)| (key, value.as_ref())));
         if let Some((name, email)) = self.identity {
             command
                 .env("GIT_AUTHOR_NAME", name)

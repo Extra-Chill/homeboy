@@ -1,3 +1,4 @@
+use homeboy_core::git::run_git_trimmed;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, OnceLock};
@@ -2214,7 +2215,7 @@ fn recoverable_commit_proof(
             running.run_id.as_deref().unwrap_or("unrecorded-run")
         )
     );
-    if super::git_output(workspace.root(), &["rev-parse", &reference])
+    if run_git_trimmed(workspace.root(), &["rev-parse", &reference])
         .map_err(|error| format!("{error:?}"))?
         != candidate.candidate_sha
     {
