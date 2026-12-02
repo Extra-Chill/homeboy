@@ -506,7 +506,7 @@ fn hydrate_declared_dependencies_unlocked(
             hydration_download_auth(&plan, &policy.environment, &mut secrets)?;
         environment.extend(auth_environment);
         auth_mappings.insert(plan.provider_id.clone(), auth_evidence);
-        let mapping = hydration_download_cache(&plan, &policy.environment)?;
+        let mapping = hydration_download_cache(&plan, &policy.environment, reuse_from.is_some())?;
         environment.extend(mapping.clone());
         let provider_id = crate::redaction::redact_string(&plan.provider_id);
         cache_mappings.insert(provider_id.clone(), mapping);
@@ -923,15 +923,28 @@ fn hydration_download_auth(
     Ok((mapping, evidence))
 }
 
+/// Pass only the download-cache root to nested hydration in an isolated gate.
+/// The gate's HOME and Homeboy data root stay isolated.
+pub const DEPENDENCY_DOWNLOAD_CACHE_ROOT_ENV: &str = "HOMEBOY_DEPENDENCY_DOWNLOAD_CACHE_ROOT";
+
+pub fn dependency_download_cache_root() -> Result<PathBuf> {
+    Ok(crate::paths::homeboy_data()?.join("controller-state/dependency-download-cache"))
+}
+
 fn hydration_download_cache(
     plan: &provider::DependencyProviderHydrationPlan,
     environment: &DependencyHydrationEnvironment,
+    comparison_checkout: bool,
 ) -> Result<BTreeMap<String, String>> {
     let mut mapping = BTreeMap::new();
+    let gate_root = comparison_checkout
+        .then(|| std::env::var_os(DEPENDENCY_DOWNLOAD_CACHE_ROOT_ENV))
+        .flatten()
+        .map(PathBuf::from);
     let Some(cache) = plan
         .download_cache
         .as_ref()
-        .filter(|_| environment.isolate_download_cache)
+        .filter(|_| environment.isolate_download_cache || gate_root.is_some())
     else {
         return Ok(mapping);
     };
@@ -952,11 +965,24 @@ fn hydration_download_cache(
             None,
         ));
     }
-    if let Some(value) = environment.set.get(&cache.env) {
-        mapping.insert(cache.env.clone(), value.clone());
+    let override_value = environment.set.get(&cache.env).cloned().or_else(|| {
+        gate_root.as_ref()?;
+        std::env::var(&cache.env).ok()
+    });
+    if let Some(value) = override_value {
+        mapping.insert(cache.env.clone(), value);
         return Ok(mapping);
     }
-    let root = crate::paths::homeboy_data()?.join("controller-state/dependency-download-cache");
+    let root = match gate_root {
+        Some(root) if root.is_absolute() => root,
+        Some(_) => {
+            return Err(Error::internal_io(
+                "Dependency download cache root must be absolute".to_string(),
+                None,
+            ))
+        }
+        None => dependency_download_cache_root()?,
+    };
     ensure_safe_download_cache_root(&root)?;
     let directory = root.join(&plan.provider_id);
     ensure_safe_download_cache_root(&directory)?;

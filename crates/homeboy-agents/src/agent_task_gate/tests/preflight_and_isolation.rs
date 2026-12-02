@@ -833,6 +833,32 @@ fn gate_command_drops_worker_identity_but_keeps_capabilities_and_policy_inputs()
 }
 
 #[test]
+fn isolated_gate_download_cache_uses_injected_data_root() {
+    let _guard = homeboy_core::test_support::home_env_guard();
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let policy = AgentTaskGateEnvironmentPolicy {
+        isolate_home: true,
+        ..AgentTaskGateEnvironmentPolicy::default()
+    };
+    let cache_env = homeboy_core::deps::DEPENDENCY_DOWNLOAD_CACHE_ROOT_ENV;
+    let data_root = context.data_dir();
+    let expected = data_root.join("controller-state/dependency-download-cache");
+
+    let selected = verdict::with_data_root(Some(&data_root), || {
+        selected_gate_environment(&policy, None).expect("gate environment")
+    });
+    assert_eq!(
+        selected.values.get(cache_env).map(Path::new),
+        Some(expected.as_path())
+    );
+
+    let selected = verdict::with_data_root(None, || {
+        selected_gate_environment(&policy, None).expect("in-memory gate environment")
+    });
+    assert!(!selected.values.contains_key(cache_env));
+}
+
+#[test]
 fn dependency_setup_environment_matches_the_gate_command_environment() {
     let runtime_tmpdir = tempfile::tempdir().expect("runtime tmpdir");
     for mode in [

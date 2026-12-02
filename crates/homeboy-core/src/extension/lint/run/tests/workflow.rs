@@ -695,6 +695,104 @@ test -f "$HOMEBOY_COMPONENT_PATH/installed/dependency" || exit 2
 }
 
 #[test]
+fn changed_since_comparison_hydrates_extension_dependencies_in_isolated_home() {
+    homeboy_core::test_support::with_isolated_home(|home| {
+        use homeboy_core::test_support::EnvVarGuard;
+
+        crate::extension::component_script::register_component_script_runner();
+        let runner = tempfile::tempdir().unwrap();
+        let cache = runner.path().join("dependency-download-cache");
+        let _cache_root = EnvVarGuard::set(crate::deps::DEPENDENCY_DOWNLOAD_CACHE_ROOT_ENV, &cache);
+        let _cache_override = EnvVarGuard::unset("FIXTURE_DOWNLOAD_CACHE");
+        let _tmp = EnvVarGuard::set("TMPDIR", home.path());
+        let root = runner.path().join("candidate");
+        std::fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-q"]);
+        git(&root, &["config", "user.email", "homeboy@example.com"]);
+        git(&root, &["config", "user.name", "Homeboy Test"]);
+        for (file, contents) in [
+            (".gitignore", "/vendor/\n"),
+            ("composer.json", "{}\n"),
+            ("composer.lock", "locked\n"),
+            ("legacy.php", "<?php // base\n"),
+        ] {
+            std::fs::write(root.join(file), contents).unwrap();
+        }
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", "base"]);
+        git(&root, &["branch", "baseline"]);
+        std::fs::write(root.join("legacy.php"), "<?php // candidate\n").unwrap();
+        git(&root, &["commit", "-qam", "candidate"]);
+        std::fs::create_dir(root.join("vendor")).unwrap();
+        std::fs::write(root.join("vendor/autoload.php"), "candidate\n").unwrap();
+
+        let component = routed_lint_component(
+            home.path(),
+            &root,
+            r#"#!/bin/sh
+printf '[]' > "$HOMEBOY_LINT_FINDINGS_FILE"
+test -f "$HOMEBOY_COMPONENT_PATH/vendor/autoload.php" || exit 2
+"#,
+        );
+        let extension = home
+            .path()
+            .join(".config/homeboy/extensions/routed-lint-fixture");
+        let manifest = extension.join("routed-lint-fixture.json");
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        config["deps"] = serde_json::json!({"extension_script": "deps.sh"});
+        std::fs::write(manifest, config.to_string()).unwrap();
+        homeboy_test_support::write_executable(
+            extension.join("deps.sh"),
+            r#"#!/bin/sh
+case "$1" in
+    status) echo '{"package_manager":"fixture"}' ;;
+    install-command)
+        printf '{"command":["sh","%s","install"],"cache_key_files":["composer.json","composer.lock"],"outputs":[{"kind":"file","path":"vendor/autoload.php"}],"download_cache":{"env":"FIXTURE_DOWNLOAD_CACHE"}}\n' "$0"
+        ;;
+    install)
+        set -eu
+        test -d "$FIXTURE_DOWNLOAD_CACHE"
+        case "$(pwd -P)" in "$(cd "$HOME" && pwd -P)"/*/base) ;; *) exit 3 ;; esac
+        mkdir -p vendor
+        printf '%s\n' "$HOME" > "$FIXTURE_DOWNLOAD_CACHE/install-home"
+        printf 'fallback\n' > vendor/autoload.php
+        ;;
+    *) exit 2 ;;
+esac
+"#,
+            0o755,
+        )
+        .unwrap();
+
+        let run = || {
+            let mut args = lint_args();
+            args.changed_since = Some("baseline".into());
+            args.precomputed_changed_files = Some(vec!["legacy.php".into()]);
+            let result =
+                run_main_lint_workflow(&component, &root, args, &RunDir::create().unwrap())
+                    .unwrap();
+            assert_eq!((result.status.as_str(), result.exit_code), ("passed", 0));
+            assert!(result.baseline_provenance.unwrap().compared);
+        };
+        run();
+        assert!(
+            !cache.exists(),
+            "matching lockfiles should not need an install"
+        );
+
+        std::fs::write(root.join("composer.lock"), "different\n").unwrap();
+        run();
+        assert_eq!(
+            std::fs::read_to_string(cache.join("fixture/install-home"))
+                .unwrap()
+                .trim(),
+            home.path().to_str().unwrap()
+        );
+    });
+}
+
+#[test]
 fn invalid_git_base_measurement_fails_even_with_clean_candidate() {
     homeboy_core::test_support::with_isolated_home(|home| {
         let source = tempfile::tempdir().expect("source dir");
