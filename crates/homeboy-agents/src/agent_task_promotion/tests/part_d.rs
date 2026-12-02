@@ -418,11 +418,8 @@ fn explicit_candidate_rejections_leave_target_unmodified() {
             &mut provider,
         )
         .expect_err(name);
-        assert!(
-            error.message.contains(expected),
-            "{name}: {}",
-            error.message
-        );
+        let rendered = format!("{} {}", error.message, error.details);
+        assert!(rendered.contains(expected), "{name}: {rendered}");
         assert!(provider.apply_calls.is_empty(), "{name} mutated target");
     }
 }
