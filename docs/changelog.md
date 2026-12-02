@@ -4,6 +4,17 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.518.0] - 2026-12-02
+
+### Added
+- add `agent-task list --active` with one row per in-flight Cook
+
+### Fixed
+- resolve checkout-less component releases by SemVer
+- reuse completed baseline admissions without locking
+- show recorded gate failure output and hydration steps in diagnose and status
+- give every category a turn in a bare sweep and skip non-git roots by name
+
 ## [0.517.9] - 2026-12-02
 
 ### Fixed
