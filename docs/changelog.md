@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.517.9] - 2026-12-02
+
+### Fixed
+- fast batch status for --all and multiple Cook IDs
+- stop a terminal continuation worker at the Cook cancellation fence
+
 ## [0.517.8] - 2026-12-02
 
 ### Changed
