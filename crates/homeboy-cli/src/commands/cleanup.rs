@@ -392,8 +392,7 @@ impl CleanupJobDriver {
                 // A durable job retains partial, resumable evidence as a
                 // successful pass. Only an interactive cleanup must turn that
                 // state into a failing command envelope.
-                let deadline = SystemTime::now().checked_add(cleanup_inventory_timeout(args.apply));
-                cleanup_inventory_with_deadline(args, deadline)
+                cleanup_inventory_with_deadline(args, cleanup_inventory_deadline())
             },
         )?;
         let output = serde_json::json!({
@@ -723,7 +722,8 @@ fn bounded_retained_storage_report(args: CleanupRetainedStorageArgs) -> CmdResul
 fn retained_storage_child_report(args: CleanupRetainedStorageArgs) -> CmdResult<Value> {
     const CATEGORY: &str = "retained_storage";
     if cfg!(test) || std::env::var(CLEANUP_CATEGORY_CHILD_ENV).ok().as_deref() == Some(CATEGORY) {
-        run_cleanup_category_fixture(CATEGORY)?;
+        // Its supervisor (or the test) owns the deadline.
+        run_cleanup_category_fixture(CATEGORY, None)?;
         return retained_storage_report(args)
             .and_then(|output| {
                 serde_json::to_value(output).map_err(|error| {
@@ -1958,15 +1958,6 @@ struct AutomaticRetentionRotation {
     next_phase: Option<&'static str>,
 }
 
-/// Cap an in-process owner phase to one category's share of the pass budget,
-/// so it cannot drain the aggregate the phases after it need.
-fn automatic_owner_phase_deadline(deadline: Option<SystemTime>) -> Option<SystemTime> {
-    SystemTime::now().checked_add(cleanup_category_timeout(
-        cleanup_category_budget(false),
-        deadline,
-    ))
-}
-
 fn deferred_phase_value(reason: &str) -> Value {
     serde_json::json!({ "status": CLEANUP_PHASE_OUTCOME_DEFERRED, "reason": reason })
 }
@@ -2078,7 +2069,7 @@ fn automatic_retention() -> CmdResult<Value> {
                     false
                 }
                 CleanupPhaseAdmission::Run(deadline) => {
-                    let deadline = automatic_owner_phase_deadline(deadline);
+                    let deadline = cleanup_category_deadline(false, deadline);
                     match owner {
                         AutomaticRetentionPhase::RepoArtifacts => {
                             repo_artifacts = automatic_repo_artifacts(&data, deadline)?;
@@ -2185,8 +2176,7 @@ fn automatic_retention() -> CmdResult<Value> {
 }
 
 fn cleanup_inventory(args: CleanupArgs) -> homeboy::core::Result<CleanupInventoryResult> {
-    let deadline = SystemTime::now().checked_add(cleanup_inventory_timeout(args.apply));
-    let mut result = cleanup_inventory_with_deadline(args, deadline)?;
+    let mut result = cleanup_inventory_with_deadline(args, cleanup_inventory_deadline())?;
     // An interactive aggregate has no scheduler to perform its next bounded
     // pass. Do not acknowledge an incomplete mutation inventory as success
     // when there is retention work left undone: callers must receive the
@@ -2231,21 +2221,18 @@ fn finalize_synchronous_cleanup_result(result: &mut CleanupInventoryResult) {
     result.exit_code = 1;
 }
 
-/// Aggregate sweep budget.
-fn cleanup_inventory_timeout(_apply: bool) -> Duration {
-    if let Some(inherited) = std::env::var(CLEANUP_CATEGORY_CHILD_TIMEOUT_ENV)
+/// Hard deadline for one `homeboy cleanup` invocation.
+///
+/// A sweep has no shared wall-clock cap: every selected category gets its own
+/// bounded turn from [`cleanup_category_deadline`], so a category that exhausts
+/// its budget stops with its continuation and the sweep moves on instead of
+/// deferring every category after it (#19831). Only an isolated category child
+/// inherits a hard deadline, the one its supervisor reaps it at.
+fn cleanup_inventory_deadline() -> Option<SystemTime> {
+    std::env::var(CLEANUP_CATEGORY_CHILD_TIMEOUT_ENV)
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
-        .map(Duration::from_millis)
-    {
-        return inherited;
-    }
-    let configured = Duration::from_secs(
-        defaults::load_config()
-            .retention
-            .cleanup_aggregate_max_seconds,
-    );
-    configured
+        .and_then(|milliseconds| SystemTime::now().checked_add(Duration::from_millis(milliseconds)))
 }
 
 fn cleanup_inventory_with_deadline(
@@ -2534,7 +2521,11 @@ fn run_cleanup_category(
     let apply = args.apply;
     let metadata = cleanup_category_metadata(category);
     let deadline = match budget.admit(cleanup_category_start_minimum(metadata)) {
-        CleanupPhaseAdmission::Run(deadline) => deadline,
+        // Each category gets its own bounded turn; a pass deadline can only
+        // shorten it.
+        CleanupPhaseAdmission::Run(deadline) => {
+            cleanup_category_deadline(args.include.len() == 1, deadline)
+        }
         CleanupPhaseAdmission::Deferred(reason) => {
             categories.push(cleanup_category_deferred(
                 metadata,
@@ -3376,15 +3367,31 @@ fn isolate_cleanup_category_bounded(
                 metadata.category
             );
         }
-        if let Err(error) = run_cleanup_category_fixture(metadata.category) {
-            categories.push(cleanup_category_failure(
-                metadata,
-                apply,
-                commands.canonical,
-                commands.specialist,
-                error,
-            ));
-            return;
+        // A spawned child is reaped by its supervisor; only a category with
+        // no supervisor stops its fixture at its own deadline.
+        let fixture_deadline = deadline.filter(|_| !is_cleanup_category_child(metadata));
+        match run_cleanup_category_fixture(metadata.category, fixture_deadline) {
+            Ok(None) => {}
+            Ok(Some(timeout)) => {
+                categories.push(cleanup_category_timeout_failure(
+                    metadata,
+                    apply,
+                    timeout,
+                    Some(format!("fixture: {}", metadata.category)),
+                    cleanup_category_replay_command(metadata, args),
+                ));
+                return;
+            }
+            Err(error) => {
+                categories.push(cleanup_category_failure(
+                    metadata,
+                    apply,
+                    commands.canonical,
+                    commands.specialist,
+                    error,
+                ));
+                return;
+            }
         }
         isolate_cleanup_category(
             categories,
@@ -3791,6 +3798,18 @@ fn cleanup_category_budget(scoped: bool) -> Duration {
     })
 }
 
+/// The deadline one category's turn must stop by: its own budget from now,
+/// shortened by the pass deadline when one exists.
+fn cleanup_category_deadline(
+    scoped: bool,
+    pass_deadline: Option<SystemTime>,
+) -> Option<SystemTime> {
+    SystemTime::now().checked_add(cleanup_category_timeout(
+        cleanup_category_budget(scoped),
+        pass_deadline,
+    ))
+}
+
 fn cleanup_category_timeout(required: Duration, deadline: Option<SystemTime>) -> Duration {
     deadline.map_or(required, |deadline| {
         required.min(
@@ -3843,23 +3862,41 @@ fn test_cleanup_category_timeout() -> Option<Duration> {
     None
 }
 
+/// Run the test fixture standing in for `category`'s work. Returns how long it
+/// ran when it outlived `deadline` and was stopped there.
 #[cfg(any(test, feature = "test-support"))]
-fn run_cleanup_category_fixture(category: &str) -> homeboy::core::Result<()> {
+fn run_cleanup_category_fixture(
+    category: &str,
+    deadline: Option<SystemTime>,
+) -> homeboy::core::Result<Option<Duration>> {
     let Some(fixture) = std::env::var_os(CLEANUP_CATEGORY_FIXTURE_ENV) else {
-        return Ok(());
+        return Ok(None);
     };
     eprintln!("HOMEBOY_PROGRESS {{\"phase\":\"fixture\",\"current\":\"{category}\"}}");
-    let status = Command::new(fixture)
+    let io_error = |error: std::io::Error| {
+        homeboy::core::Error::internal_io(
+            error.to_string(),
+            Some(format!("run {category} cleanup test fixture")),
+        )
+    };
+    let started = Instant::now();
+    let mut child = Command::new(fixture)
         .arg(category)
-        .status()
-        .map_err(|error| {
-            homeboy::core::Error::internal_io(
-                error.to_string(),
-                Some(format!("run {category} cleanup test fixture")),
-            )
-        })?;
+        .spawn()
+        .map_err(io_error)?;
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(io_error)? {
+            break status;
+        }
+        if deadline.is_some_and(|deadline| SystemTime::now() >= deadline) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(Some(started.elapsed()));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
     if status.success() {
-        Ok(())
+        Ok(None)
     } else {
         Err(homeboy::core::Error::internal_unexpected(format!(
             "{category} cleanup test fixture exited with {status}"
@@ -3868,8 +3905,11 @@ fn run_cleanup_category_fixture(category: &str) -> homeboy::core::Result<()> {
 }
 
 #[cfg(not(any(test, feature = "test-support")))]
-fn run_cleanup_category_fixture(_category: &str) -> homeboy::core::Result<()> {
-    Ok(())
+fn run_cleanup_category_fixture(
+    _category: &str,
+    _deadline: Option<SystemTime>,
+) -> homeboy::core::Result<Option<Duration>> {
+    Ok(None)
 }
 
 /// Whether a category stopped because it ran out of bounded time rather than
@@ -4440,6 +4480,9 @@ fn repo_artifact_failure_message(
     }
 }
 
+/// Skip reason for a configured repo-artifact root outside any git checkout.
+const REPO_ARTIFACT_SKIP_NOT_A_GIT_CHECKOUT: &str = "not_a_git_checkout";
+
 fn repo_artifact_roots(
     configured_roots: Vec<PathBuf>,
     include_source_checkout: bool,
@@ -4463,23 +4506,22 @@ fn repo_artifact_roots(
             });
             continue;
         }
-        let repository_root = homeboy::core::git::repo_root(&path);
-        if repository_root.is_none() && path.is_dir() {
-            // A deployed plugin or other non-git component directory owns no
-            // repository artifacts; it is skipped, not a failed root (#17394).
+        let Some(repository_root) = homeboy::core::git::repo_root(&path) else {
+            // A deployed plugin, a removed worktree, or any other root outside
+            // a git checkout owns no repository artifacts. It is a named skip,
+            // not a failed root, so the category still completes (#17394,
+            // #19831).
             collection.diagnostics.push(RepoArtifactRootDiagnostic {
                 scope: "configured_component",
                 path: Some(path.to_string_lossy().to_string()),
                 success: true,
                 output: None,
                 error: None,
-                skip_reason: Some("not a git checkout; no repository artifacts".to_string()),
+                skip_reason: Some(REPO_ARTIFACT_SKIP_NOT_A_GIT_CHECKOUT.to_string()),
             });
             continue;
-        }
-        let root = repository_root
-            .and_then(|root| std::fs::canonicalize(root).ok())
-            .unwrap_or(path);
+        };
+        let root = std::fs::canonicalize(&repository_root).unwrap_or(repository_root);
         if seen.insert(root.clone()) {
             collection.roots.push((
                 "configured_component",
@@ -7180,11 +7222,12 @@ mod tests {
                     .unwrap_or_default();
                 for row in rows {
                     let category = row["category"].as_str().unwrap_or_default().to_string();
-                    if row["outcome"] == CLEANUP_CATEGORY_OUTCOME_TIMED_OUT {
-                        if row["timeout_ms"] == 0 {
-                            zero_deadline_timeouts.push(category);
-                        }
+                    if row["outcome"] == CLEANUP_CATEGORY_OUTCOME_TIMED_OUT
+                        && row["timeout_ms"] == 0
+                    {
+                        zero_deadline_timeouts.push(category);
                     } else if row["outcome"] != "deferred" {
+                        // Started: it completed, or spent its own bounded turn.
                         ran.insert(category);
                     }
                 }
@@ -7203,6 +7246,90 @@ mod tests {
                 zero_deadline_timeouts.is_empty(),
                 "never-started categories reported as 0 ms timeouts: {zero_deadline_timeouts:?}"
             );
+        });
+    }
+
+    /// A bare sweep gives every category its own bounded turn. One early
+    /// category that exhausts its budget stops with its continuation, and
+    /// the categories after it still run instead of being deferred because
+    /// the earlier ones spent the time (#19831).
+    #[cfg(unix)]
+    #[test]
+    fn bare_sweep_runs_every_category_after_an_early_category_times_out() {
+        homeboy::test_support::with_isolated_home(|root| {
+            // An aggregate budget the early category alone exceeds.
+            let mut config = defaults::load_config();
+            config.retention.cleanup_aggregate_max_seconds = 1;
+            defaults::save_config(&config).expect("save retention budget");
+            let runtime_tmp = root.path().join("runtime-tmp");
+            std::fs::create_dir_all(&runtime_tmp).expect("runtime temp root");
+            let fixture = root.path().join("hang-repo-artifacts.sh");
+            homeboy_test_support::write_executable(
+                &fixture,
+                "#!/bin/sh\n[ \"$1\" = repo_artifacts ] && exec sleep 3\nexit 0\n",
+                0o755,
+            )
+            .expect("write fixture");
+
+            let previous = [
+                ("HOMEBOY_RUNTIME_TMPDIR", runtime_tmp.into_os_string()),
+                (CLEANUP_CATEGORY_FIXTURE_ENV, fixture.into_os_string()),
+                (CLEANUP_CATEGORY_TIMEOUT_ENV, "1500".into()),
+            ]
+            .map(|(name, value)| {
+                let previous = std::env::var_os(name);
+                std::env::set_var(name, value);
+                (name, previous)
+            });
+
+            let result = cleanup_inventory(CleanupArgs {
+                apply: false,
+                include: Vec::new(),
+                exclude: Vec::new(),
+                include_untagged: false,
+                older_than_days: None,
+                runtime_tmp_managed_older_than_days: None,
+                limit: None,
+                full: false,
+                cursor: None,
+                command: None,
+            });
+
+            for (name, previous) in previous {
+                match previous {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+
+            let output = result.expect("cleanup inventory").output;
+            let categories = output["categories"].as_array().expect("categories");
+            let row = |name: &str| {
+                categories
+                    .iter()
+                    .find(|category| category["category"] == name)
+                    .unwrap_or_else(|| panic!("{name} missing: {output:#}"))
+            };
+            let repo_artifacts = row("repo_artifacts");
+            assert_eq!(
+                repo_artifacts["outcome"], CLEANUP_CATEGORY_OUTCOME_TIMED_OUT,
+                "{output:#}"
+            );
+            assert_eq!(
+                repo_artifacts["continuation_command"],
+                "homeboy cleanup --include repo-artifacts"
+            );
+            assert_eq!(
+                row("caller_cargo_targets")["outcome"],
+                "completed",
+                "{output:#}"
+            );
+            let deferred = categories
+                .iter()
+                .filter(|category| category["outcome"] == CLEANUP_PHASE_OUTCOME_DEFERRED)
+                .map(|category| category["category"].clone())
+                .collect::<Vec<_>>();
+            assert!(deferred.is_empty(), "deferred categories: {deferred:?}");
         });
     }
 
@@ -7392,10 +7519,11 @@ mod tests {
 
     #[test]
     fn aggregate_repo_artifact_roots_do_not_depend_on_the_caller_directory() {
-        let configured = vec![
-            PathBuf::from("/configured/one"),
-            PathBuf::from("/configured/two"),
-        ];
+        let repositories = [artifact_repository(), artifact_repository()];
+        let configured = repositories
+            .iter()
+            .map(|repository| repository.path().canonicalize().expect("canonical root"))
+            .collect::<Vec<_>>();
         let roots = repo_artifact_roots(configured.clone(), true, false, 100);
 
         assert_eq!(roots.roots.len(), 3);
@@ -7413,15 +7541,13 @@ mod tests {
 
     #[test]
     fn aggregate_repo_artifact_roots_deduplicate_configured_paths_and_preserve_apply() {
-        let root = PathBuf::from("/configured/root");
-        let roots = repo_artifact_roots(vec![root.clone(), root], false, true, 7);
+        let repository = artifact_repository();
+        let root = repository.path().canonicalize().expect("canonical root");
+        let roots = repo_artifact_roots(vec![root.clone(), root.clone()], false, true, 7);
 
         assert_eq!(roots.roots.len(), 1);
         assert_eq!(roots.roots[0].0, "configured_component");
-        assert_eq!(
-            roots.roots[0].1.path,
-            Some(PathBuf::from("/configured/root"))
-        );
+        assert_eq!(roots.roots[0].1.path, Some(root));
         assert!(roots.roots[0].1.apply);
         assert_eq!(roots.roots[0].1.limit, Some(7));
     }
@@ -7470,8 +7596,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn invalid_owned_root_does_not_abort_other_repo_artifact_roots() {
+    /// A git repository with one ignored `target/` artifact.
+    fn artifact_repository() -> TempDir {
         let repository = TempDir::new().expect("repository");
         Command::new("git")
             .args(["init", "-b", "main"])
@@ -7501,17 +7627,18 @@ mod tests {
         std::fs::create_dir_all(repository.path().join("target/debug")).expect("target directory");
         std::fs::write(repository.path().join("target/debug/app"), "artifact")
             .expect("target artifact");
+        repository
+    }
 
-        let roots = repo_artifact_roots(
-            vec![
-                PathBuf::from("/does/not/exist"),
-                repository.path().to_path_buf(),
-            ],
-            false,
-            false,
-            100,
-        );
-        let output = cleanup_repo_artifact_roots(roots.roots, None);
+    #[test]
+    fn invalid_owned_root_does_not_abort_other_repo_artifact_roots() {
+        let repository = artifact_repository();
+        let mut roots =
+            repo_artifact_roots(vec![repository.path().to_path_buf()], false, false, 100).roots;
+        let mut invalid = roots[0].clone();
+        invalid.1.path = Some(PathBuf::from("/does/not/exist"));
+        roots.insert(0, invalid);
+        let output = cleanup_repo_artifact_roots(roots, None);
 
         assert_eq!(output.diagnostics.len(), 2);
         assert!(!output.diagnostics[0].success);
@@ -7519,36 +7646,63 @@ mod tests {
         assert_eq!(output.candidate_count, 1);
     }
 
-    /// A deployed plugin directory is a registered component with no git
-    /// checkout. It owns no repository artifacts, so it is a skip with a
-    /// reason rather than a failed root that makes every dry-run exit 1
-    /// (#17394). A path that does not exist at all still fails.
+    /// A configured root outside any git checkout -- a deployed plugin
+    /// directory (#17394) or a removed worktree (#19831) -- owns no repository
+    /// artifacts. It is a named `not_a_git_checkout` skip, and the category
+    /// still inventories the remaining roots and completes.
     #[test]
-    fn non_git_component_directories_are_skipped_not_failed() {
-        let deployed = TempDir::new().expect("deployed plugin directory");
-        let roots = repo_artifact_roots(
-            vec![
-                deployed.path().to_path_buf(),
-                PathBuf::from("/does/not/exist"),
-            ],
-            false,
-            false,
-            100,
-        );
+    fn non_git_configured_roots_are_named_skips_and_repo_artifacts_completes() {
+        homeboy::test_support::with_isolated_home(|home| {
+            let repository = artifact_repository();
+            let deployed = TempDir::new().expect("deployed plugin directory");
+            let removed_worktree = home.path().join("removed-worktree");
+            let components = home.path().join(".config/homeboy/components");
+            std::fs::create_dir_all(&components).expect("components directory");
+            for (id, path) in [
+                ("checkout", repository.path()),
+                ("deployed", deployed.path()),
+                ("removed", removed_worktree.as_path()),
+            ] {
+                std::fs::write(
+                    components.join(format!("{id}.json")),
+                    serde_json::json!({ "id": id, "local_path": path }).to_string(),
+                )
+                .expect("register component");
+            }
 
-        assert_eq!(roots.roots.len(), 1);
-        assert_eq!(
-            roots.roots[0].1.path,
-            Some(PathBuf::from("/does/not/exist"))
-        );
-        assert_eq!(roots.diagnostics.len(), 1);
-        let skipped = &roots.diagnostics[0];
-        assert!(skipped.success);
-        assert!(skipped.error.is_none() && skipped.output.is_none());
-        assert_eq!(
-            skipped.skip_reason.as_deref(),
-            Some("not a git checkout; no repository artifacts")
-        );
+            let result = cleanup_inventory(CleanupArgs {
+                apply: false,
+                include: vec![CleanupCategoryArg::RepoArtifacts],
+                exclude: Vec::new(),
+                include_untagged: false,
+                older_than_days: None,
+                runtime_tmp_managed_older_than_days: None,
+                limit: None,
+                full: false,
+                cursor: None,
+                command: None,
+            })
+            .expect("cleanup inventory");
+
+            let category = &result.output["categories"][0];
+            assert_eq!(category["category"], "repo_artifacts", "{category:#}");
+            assert_eq!(category["outcome"], "completed", "{category:#}");
+            assert!(category["failure"].is_null(), "{category:#}");
+            assert_eq!(category["candidate_count"], 1, "{category:#}");
+            let skipped = category["output"]
+                .as_array()
+                .expect("root diagnostics")
+                .iter()
+                .filter(|root| root["skip_reason"] == REPO_ARTIFACT_SKIP_NOT_A_GIT_CHECKOUT)
+                .filter_map(|root| root["path"].as_str().map(PathBuf::from))
+                .collect::<HashSet<_>>();
+            assert_eq!(
+                skipped,
+                HashSet::from([deployed.path().to_path_buf(), removed_worktree]),
+                "{category:#}"
+            );
+            assert_eq!(result.exit_code, 0, "{:#}", result.output);
+        });
     }
 
     #[test]
