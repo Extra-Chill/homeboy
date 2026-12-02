@@ -943,7 +943,7 @@ fn project_terminal_runner_pre_provider_failure_in_store(
     // onto the stored record at its own revision, and only while it still
     // carries this pre-provider failure, so a write that landed in between is
     // neither lost nor overwritten by a stale copy (#15718).
-    let projected = lifecycle_store.transition_when(&failed.run_id, |current| {
+    let projected = lifecycle_store.transition_when(&failed.run_id, |current, _| {
         let still_this_failure = current.state() == failed.state()
             && current
                 .metadata

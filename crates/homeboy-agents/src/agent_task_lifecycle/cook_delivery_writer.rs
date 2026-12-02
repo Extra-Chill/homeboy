@@ -44,7 +44,7 @@ pub(crate) fn record_cook_delivery(
     ) -> Option<CookDeliveryCommit>,
 ) -> Result<AgentTaskRunRecord> {
     let run_id = sanitize_run_id(run_id);
-    let committed = lifecycle_store.transition_when(&run_id, |current| {
+    let committed = lifecycle_store.transition_when(&run_id, |current, _| {
         let mut prepared = current.clone();
         let previous = CookDelivery::from_run_metadata(&current.metadata);
         let mut draft = CookDeliveryDraft {

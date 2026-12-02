@@ -273,7 +273,7 @@ fn a_deferred_then_executed_gate_never_stays_gate_environment_unavailable() {
         let run_id = "run-cook-delivery-deferred";
         let lifecycle_store = store_with_run(&context, run_id);
         lifecycle_store
-            .transition_when(run_id, |current| {
+            .transition_when(run_id, |current, _| {
                 let mut prepared = current.clone();
                 set_run_state(&mut prepared, RunExecutionState::Succeeded);
                 Some(AgentTaskTransition::CommitRecord {
@@ -429,7 +429,7 @@ fn every_cook_outcome_path_reports_one_status_label() {
     }
     let provider_succeeded: Step = |store, run_id| {
         store
-            .transition_when(run_id, |current| {
+            .transition_when(run_id, |current, _| {
                 let mut prepared = current.clone();
                 set_run_state(&mut prepared, RunExecutionState::Succeeded);
                 Some(AgentTaskTransition::CommitRecord {

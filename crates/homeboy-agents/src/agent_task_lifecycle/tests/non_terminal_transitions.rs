@@ -322,6 +322,79 @@ fn annotations_cannot_change_state_or_ownership() {
     );
 }
 
+/// The sealed Cook fields (#19768) change only through their own typed
+/// transition. A snapshot changing one is refused as an annotation and as any
+/// other typed advance, and committed by the advance that owns the field.
+#[test]
+fn sealed_cook_fields_change_only_through_their_own_transition() {
+    use crate::agent_task_lifecycle::{
+        AgentTaskAdvance, AgentTaskRunRecord, CookContinuation, CookContinuationScheduler,
+        DetachedAdmission, DetachedHandoff,
+    };
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    planned_proxy(&store);
+    rewrite_record_in_store(&store, RUN_ID, |record| {
+        record.set_detached_handoff_for_test(Some(DetachedHandoff::new(
+            DetachedAdmission::PreSupervisor,
+        )));
+    })
+    .expect("seed a detached admission");
+
+    let continuation = CookContinuation {
+        work: None,
+        scheduler: Some(CookContinuationScheduler::AwaitingArtifactProjection {
+            reason: "pending".into(),
+        }),
+    };
+    type Change = Box<dyn Fn(&mut AgentTaskRunRecord)>;
+    let cases: [(&str, Change, AgentTaskAdvance, AgentTaskAdvance); 2] = [
+        (
+            "detached admission",
+            Box::new(|record| {
+                record.set_detached_handoff_for_test(Some(DetachedHandoff::new(
+                    DetachedAdmission::StepAdmitted,
+                )))
+            }),
+            AgentTaskAdvance::DetachedHandoff,
+            AgentTaskAdvance::CookContinuation,
+        ),
+        (
+            "the Cook continuation",
+            Box::new(move |record| {
+                record.set_cook_continuation_for_test(Some(continuation.clone()))
+            }),
+            AgentTaskAdvance::CookContinuation,
+            AgentTaskAdvance::DetachedHandoff,
+        ),
+    ];
+    for (field, change, owner, other) in cases {
+        let mut prepared = store.read_record(RUN_ID).expect("stored");
+        change(&mut prepared);
+        let error = store
+            .commit_record(&mut prepared.clone())
+            .expect_err("an annotation cannot change a sealed field");
+        assert!(error.message.contains(field), "{field}: {}", error.message);
+        store
+            .advance_record(&mut prepared.clone(), other)
+            .expect_err("another transition cannot change a sealed field");
+        store
+            .advance_record(&mut prepared, owner)
+            .unwrap_or_else(|error| panic!("{field}: {}", error.message));
+        let stored = store.read_record(RUN_ID).expect("stored");
+        assert_eq!(
+            stored.detached_handoff(),
+            prepared.detached_handoff(),
+            "{field}"
+        );
+        assert_eq!(
+            stored.cook_continuation(),
+            prepared.cook_continuation(),
+            "{field}"
+        );
+    }
+}
+
 /// The runner may accept a Lab handoff after its acceptance deadline expired
 /// and cancelled the run. Whatever that late acceptance commits, the expiry's
 /// `run.cancelled` receipt is immutable and every view of the run agrees: the

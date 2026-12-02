@@ -952,7 +952,7 @@ pub(super) fn consume_execution_terminal_in_store(
                             || error["details"]["step_outcome"] == "exit_status_unknown"
                     }))));
     let mut interrupted_attempt = None;
-    let committed = store.transition_when(subject, |stored| {
+    let committed = store.transition_when(subject, |stored, _| {
         if stored.metadata["execution_scheduling"]["current_intent_id"].as_str()
             != Some(&delivery.key)
             || (stored.state().is_terminal()
@@ -1174,7 +1174,7 @@ pub(super) fn consume_execution_terminal_in_store(
         if !deterministic_store_error(&error) {
             return Err(error);
         }
-        store.transition_when(subject, |record| {
+        store.transition_when(subject, |record, _| {
             (record.metadata["execution_scheduling"]["current_intent_id"].as_str()
                 == Some(&delivery.key)
                 && !record.state().is_terminal())
@@ -1204,7 +1204,7 @@ pub(super) fn consume_execution_terminal_in_store(
             }
             // Broken immutable provenance is a terminal diagnostic, not a
             // poison delivery to retry forever. A new step owner still wins.
-            store.transition_when(&run_id, |record| {
+            store.transition_when(&run_id, |record, _| {
                 let key = record.metadata["execution_scheduling"]["current_intent_id"].as_str();
                 (!record.state().is_terminal() && key.is_none_or(|key| key == delivery.key))
                     .then(|| deterministic_failure(&error, delivery))

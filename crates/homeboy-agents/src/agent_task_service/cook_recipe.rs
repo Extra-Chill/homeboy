@@ -699,16 +699,19 @@ impl CookRecipeStore {
             if !lifecycle_store.record_exists(&attempt.run_id)? {
                 continue;
             }
-            lifecycle_store.advance_cook_continuation(&attempt.run_id, |record| {
-                record.state().is_terminal()
-                    && update_continuation_work(record, |work| {
-                        if !matches!(work.stage, CookContinuationStage::Pending { .. }) {
-                            return false;
-                        }
-                        apply_continuation_decision(work, ContinuationDecision::Complete);
-                        true
-                    })
-            })?;
+            lifecycle_store.advance_cook_continuation(
+                &attempt.run_id,
+                |record, continuation| {
+                    record.state().is_terminal()
+                        && update_continuation_work(continuation, |work| {
+                            if !matches!(work.stage, CookContinuationStage::Pending { .. }) {
+                                return false;
+                            }
+                            apply_continuation_decision(work, ContinuationDecision::Complete);
+                            true
+                        })
+                },
+            )?;
         }
         Ok(())
     }
@@ -2312,18 +2315,10 @@ fn continuation_claimable(work: Option<&CookContinuationWork>, foreign_driver: b
 /// [`agent_task_lifecycle::AgentTaskLifecycleStore::advance_cook_continuation`]
 /// decision. Returns whether `change` changed it.
 fn update_continuation_work(
-    record: &mut agent_task_lifecycle::AgentTaskRunRecord,
+    continuation: &mut CookContinuation,
     change: impl FnOnce(&mut CookContinuationWork) -> bool,
 ) -> bool {
-    let mut continuation = record.cook_continuation().cloned().unwrap_or_default();
-    let Some(work) = continuation.work.as_mut() else {
-        return false;
-    };
-    if !change(work) {
-        return false;
-    }
-    record.set_cook_continuation(Some(continuation));
-    true
+    continuation.work.as_mut().is_some_and(change)
 }
 
 /// A pending, unclaimed continuation whose scheduled job is no longer live.
@@ -2383,8 +2378,7 @@ fn enqueue_lifecycle_continuation(
     let stranded_job =
         terminal_scheduler_job(&lifecycle_store, &lifecycle_store.read_record(run_id)?);
     let mut enqueued = false;
-    lifecycle_store.advance_cook_continuation(run_id, |record| {
-        let continuation = record.cook_continuation().cloned().unwrap_or_default();
+    lifecycle_store.advance_cook_continuation(run_id, |_, continuation| {
         let previous = continuation.work.as_ref();
         // Scheduling never revives settled or claimed work; operator recovery
         // owns that. The job read above may have been replaced since, so only
@@ -2417,10 +2411,10 @@ fn enqueue_lifecycle_continuation(
         }
         enqueued = matches!(work.stage, CookContinuationStage::Pending { .. });
         // New or rearmed work is not yet handed to any consumer job.
-        record.set_cook_continuation(Some(CookContinuation {
+        *continuation = CookContinuation {
             work: Some(work),
             scheduler: None,
-        }));
+        };
         true
     })?;
     Ok(enqueued)
@@ -2615,8 +2609,8 @@ fn claim_lifecycle_record(
         .is_some();
     let claim_identity = format!("{}-{}", std::process::id(), Uuid::new_v4());
     let mut claimed = false;
-    lifecycle_store.advance_cook_continuation(run_id, |record| {
-        update_continuation_work(record, |work| {
+    lifecycle_store.advance_cook_continuation(run_id, |_, continuation| {
+        update_continuation_work(continuation, |work| {
             if work.cook_id != cook_id || !continuation_claimable(Some(work), foreign_driver) {
                 return false;
             }
@@ -2670,8 +2664,8 @@ fn transition_lifecycle_continuation(
     transition: LifecycleContinuationTransition<'_>,
 ) -> Result<()> {
     let mut transitioned = false;
-    lifecycle_store.advance_cook_continuation(run_id, |record| {
-        update_continuation_work(record, |work| {
+    lifecycle_store.advance_cook_continuation(run_id, |_, continuation| {
+        update_continuation_work(continuation, |work| {
             if !matches!(
                 &work.stage,
                 CookContinuationStage::Claimed { claim_identity: held, .. } if held == claim_identity
@@ -2870,8 +2864,8 @@ pub fn claim_continuation_for_recovery_and_clear_failure_in_store(
 ) -> Result<Option<ClaimedCookContinuation>> {
     let claim_identity = format!("{}-{}", std::process::id(), Uuid::new_v4());
     let mut claimed = false;
-    lifecycle_store.advance_cook_continuation(run_id, |record| {
-        let rearmed = update_continuation_work(record, |work| {
+    lifecycle_store.advance_cook_continuation(run_id, |record, continuation| {
+        let rearmed = update_continuation_work(continuation, |work| {
             if !matches!(work.stage, CookContinuationStage::Failed { .. })
                 || work.cook_id != cook_id
             {
