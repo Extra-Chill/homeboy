@@ -78,7 +78,7 @@ fn subcommand_index_before_passthrough(args: &[String], subcommand: &str) -> Opt
 /// Accepts both `--flag value` and `--flag=value`; repeated flags yield one
 /// entry each. The token after a bare `--flag` is consumed as its value
 /// verbatim, and scanning stops at the `--` passthrough separator.
-pub(super) fn flag_values<'a>(args: &'a [String], start_index: usize, flag: &str) -> Vec<&'a str> {
+pub(crate) fn flag_values<'a>(args: &'a [String], start_index: usize, flag: &str) -> Vec<&'a str> {
     let flag_eq = format!("{flag}=");
     let mut values = Vec::new();
     let mut iter = args.iter().skip(start_index);
