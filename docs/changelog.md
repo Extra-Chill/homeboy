@@ -4,6 +4,16 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.517.4] - 2026-12-02
+
+### Changed
+- Wave 11.1: one verify step — fold ReplaceGates into regate with operator gates
+
+### Fixed
+- publish zero free slots and the winning constraint when admission is held
+- prune stale missing-path branch claimants instead of refusing admission
+- settle formless recovered candidates without a publication title before gates
+
 ## [0.517.3] - 2026-12-02
 
 ### Changed
