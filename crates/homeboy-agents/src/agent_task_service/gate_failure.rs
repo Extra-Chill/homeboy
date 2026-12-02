@@ -10,12 +10,18 @@ use serde_json::{json, Value};
 /// its environment.
 pub fn gate_failure_projection(promotion: &Value, cancellation: Option<&Value>) -> Option<Value> {
     let gates = promotion.get("deterministic_gates")?.as_array()?;
-    let (index, gate) = gates.iter().enumerate().find(|(_, gate)| {
-        matches!(
-            gate["status"].as_str(),
-            Some("failed" | "failure" | "unavailable" | "deferred")
-        )
-    })?;
+    let (index, gate) = gates
+        .iter()
+        .enumerate()
+        .find(|(_, gate)| is_baseline_red(gate))
+        .or_else(|| {
+            gates.iter().enumerate().find(|(_, gate)| {
+                matches!(
+                    gate["status"].as_str(),
+                    Some("failed" | "failure" | "unavailable" | "deferred")
+                )
+            })
+        })?;
     Some(project_gate(
         promotion,
         index,
@@ -79,6 +85,15 @@ pub fn gate_failure_summaries(promotion: &Value) -> Vec<Value> {
         .collect()
 }
 
+fn is_baseline_red(gate: &Value) -> bool {
+    gate["status"] == "failed"
+        && gate["baseline_comparison"]["result"] == "baseline_red"
+        && !matches!(
+            gate["failure_evidence"]["classification"].as_str(),
+            Some("gate_declaration" | "zero_tests_selected")
+        )
+}
+
 fn project_gate(
     promotion: &Value,
     index: usize,
@@ -107,6 +122,8 @@ fn project_gate(
     };
     let reason = if termination == "cancelled" {
         "cancelled"
+    } else if is_baseline_red(gate) {
+        "baseline_red"
     } else if unavailable || (environment && termination == "completed") {
         "gate_environment_unavailable"
     } else if matches!(termination, "timed_out" | "no_progress" | "cancelled") {
@@ -148,8 +165,12 @@ fn project_gate(
     let failed_tests = revealed
         .then(|| failed_test_ids(gate, nested.as_ref()))
         .unwrap_or_default();
+    let baseline_red = reason == "baseline_red";
     let output_tail = revealed.then(|| {
         let combined = match nested.as_ref() {
+            _ if baseline_red => text("/baseline_comparison/baseline_output_tail")
+                .unwrap_or_default()
+                .to_string(),
             // A nested Homeboy review envelope is read structurally: its raw
             // bytes end in the last passing tests, never the failure (#19585).
             Some(nested) => nested.excerpt(&failed_tests, stderr),
@@ -207,6 +228,7 @@ fn project_gate(
             cancel["actor"].as_str().unwrap_or("operator"),
             cancel["at"].as_str().unwrap_or("unknown time")
         )),
+        (None, None) if baseline_red => Some("the required gate failed on base and did not verify the candidate; repair the runner/setup or declare a gate that passes on base, then re-gate".to_string()),
         (None, None) => {
             let summary = text("/failure_evidence/summary")
                 .filter(|summary| !summary.trim().is_empty())
@@ -229,7 +251,7 @@ fn project_gate(
         "command": command,
         "failed_tests": failed_tests,
         "test_counts": test_counts,
-        "exit_code": gate.get("exit_code").or_else(|| gate.pointer("/lab_receipt/exit_code")).or_else(|| gate.pointer("/failure_evidence/exit_code")),
+        "exit_code": if baseline_red { gate.pointer("/baseline_comparison/exit_code") } else { gate.get("exit_code").or_else(|| gate.pointer("/lab_receipt/exit_code")).or_else(|| gate.pointer("/failure_evidence/exit_code")) },
         "error_code": transport.and_then(|cause| cause["code"].as_str()),
         "message": message,
         "cancellation": cancelled,
@@ -237,7 +259,11 @@ fn project_gate(
         "termination": termination,
         "reason": reason,
         "output_tail": output_tail,
-        "artifact": gate.pointer("/lab_receipt/artifact_ref").or_else(|| gate.get("artifact_ref")),
+        "artifact": if baseline_red {
+            revealed.then(|| gate.pointer("/baseline_comparison/baseline_artifact")).flatten()
+        } else {
+            gate.pointer("/lab_receipt/artifact_ref").or_else(|| gate.get("artifact_ref"))
+        },
     })
 }
 

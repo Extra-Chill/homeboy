@@ -101,9 +101,8 @@ impl From<CandidateProofRefusal> for Error {
     }
 }
 
-/// The single gate-eligibility decision for publication. A proven inherited
-/// (baseline-red) failure passes, as [`AgentTaskPromotionReport::finalization_eligible`]
-/// defines.
+/// The single gate-eligibility decision for publication. Baseline-red
+/// evidence does not satisfy a required gate.
 pub(crate) fn candidate_gate_proof(
     run_id: &str,
     promotion: &AgentTaskPromotionReport,

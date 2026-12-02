@@ -1469,18 +1469,11 @@ fn validate_replacement_proof_finalization_eligibility(
         if gate.command.is_empty() {
             return Err(failed("command", Some(&gate.id)));
         }
-        if !replacement.command_evidence.iter().any(|evidence| {
-            evidence.command == gate.command
-                && match gate.status {
-                    crate::agent_task_gate::AgentTaskGateStatus::Succeeded => {
-                        evidence.exit_code == 0
-                    }
-                    crate::agent_task_gate::AgentTaskGateStatus::AcceptedInheritedFailure => {
-                        evidence.exit_code == gate.exit_code
-                    }
-                    _ => false,
-                }
-        }) {
+        if !replacement
+            .command_evidence
+            .iter()
+            .any(|evidence| evidence.command == gate.command && evidence.exit_code == 0)
+        {
             return Err(failed("matching_command_evidence", Some(&gate.id)));
         }
         if candidate_checkout.is_none()
@@ -1502,19 +1495,7 @@ fn validate_replacement_proof_finalization_eligibility(
     if visible_gates.is_empty() {
         return Err(failed("visibility", None));
     }
-    let candidate_bound_gates = visible_gates
-        .iter()
-        .copied()
-        .filter(|gate| match gate.status {
-            crate::agent_task_gate::AgentTaskGateStatus::Succeeded => gate.exit_code == 0,
-            crate::agent_task_gate::AgentTaskGateStatus::AcceptedInheritedFailure => true,
-            _ => false,
-        })
-        .collect::<Vec<_>>();
-    if candidate_bound_gates.is_empty() {
-        return Err(failed("candidate_checkout", None));
-    }
-    if !candidate_bound_gates.iter().any(|gate| {
+    if !visible_gates.iter().any(|gate| {
         gate.invocation()
             .map(|invocation| invocation.reviewer_command())
             .is_ok_and(|command| {
@@ -1937,10 +1918,8 @@ fn regate_candidate_gates_owned(
             .iter()
             .filter(|gate| {
                 // Exit 0 alone is not proof: unexecuted gates also carry it.
-                (gate.status == crate::agent_task_gate::AgentTaskGateStatus::Succeeded
-                    && gate.exit_code == 0)
-                    || gate.status
-                        == crate::agent_task_gate::AgentTaskGateStatus::AcceptedInheritedFailure
+                gate.status == crate::agent_task_gate::AgentTaskGateStatus::Succeeded
+                    && gate.exit_code == 0
             })
             .map(
                 |gate| crate::agent_task_promotion::AgentTaskPromotionCommandReport {
@@ -2525,16 +2504,7 @@ pub(super) fn draft_publication_gap(
             failed.join(", ")
         )));
     }
-    // Eligible gates that include no pass are proven inherited failures: the
-    // candidate is publishable, but only as a draft without verified commands.
-    let unverified = crate::agent_task_review_dossier::verified_commands_from_promotion(promotion)
-        .is_empty()
-        && promotion.deterministic_gates.iter().any(|gate| {
-            gate.status == crate::agent_task_gate::AgentTaskGateStatus::AcceptedInheritedFailure
-        });
-    if crate::agent_task_review_dossier::verified_commands_from_promotion(promotion).is_empty()
-        && !unverified
-    {
+    if crate::agent_task_review_dossier::verified_commands_from_promotion(promotion).is_empty() {
         return Err(Error::validation_invalid_argument(
             "verification",
             "Cook cannot publish a test command without matching successful visible durable gate evidence bound to the promoted candidate",
@@ -2551,7 +2521,7 @@ pub(super) fn draft_publication_gap(
             review.findings.len()
         )));
     }
-    let review_failure = if unverified || supplied_form {
+    let review_failure = if supplied_form {
         None
     } else {
         let aggregate = lifecycle_store.read_aggregate(run_id)?;
@@ -2572,16 +2542,12 @@ pub(super) fn draft_publication_gap(
             Err(error) => Some(error.to_string()),
         }
     };
-    Ok(if unverified {
-        Some("No deterministic gate passed on this candidate; every gate failure is inherited from the base".to_string())
-    } else {
-        review_failure.map(|reason| {
-            format!(
-                "Review form unavailable: {}; completion not assessed; deterministic gates passed",
-                reason.replace(['\n', '\r'], " ")
-            )
-        })
-    })
+    Ok(review_failure.map(|reason| {
+        format!(
+            "Review form unavailable: {}; completion not assessed; deterministic gates passed",
+            reason.replace(['\n', '\r'], " ")
+        )
+    }))
 }
 
 /// The run's self-review of exactly this promotion's candidate.
@@ -3057,6 +3023,10 @@ impl AgentTaskSuppliedReviewForm {
 fn failed_draft_candidate(promotion: &AgentTaskPromotionReport) -> bool {
     promotion.status == AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
         && !promotion.changed_files.is_empty()
+        && !promotion
+            .deterministic_gates
+            .iter()
+            .any(|gate| gate.baseline_red())
 }
 
 pub(super) type PartialTracker<'a> = dyn FnMut(&[&str]) -> Result<String> + 'a;
@@ -6187,8 +6157,12 @@ fn delivered_candidate_facts(
     // An agent-declared incomplete form does not hide regate: an unjudged
     // candidate is re-gated first, and the review-form path stays open (#17802).
     use crate::agent_task_gate::{AgentTaskGateFailureClassification, AgentTaskGateStatus};
+    let baseline_red = promotion
+        .finalization_blocking_gates()
+        .any(|gate| gate.baseline_red());
     let regate_ready = applied_gate_failure
-        && (super::promotion_blocked_only_by_known_flakes(&promotion)
+        && (baseline_red
+            || super::promotion_blocked_only_by_known_flakes(&promotion)
             || promotion.finalization_blocking_gates().all(|gate| {
                 matches!(
                     gate.status,
@@ -6203,6 +6177,7 @@ fn delivered_candidate_facts(
         applied_gate_failure,
         regate_ready,
         candidate_code_gate_failure: applied_gate_failure
+            && !baseline_red
             && record.state().is_terminal()
             && crate::agent_task_feedback::candidate_sha(record).is_some()
             && super::cook_feedback::repairable_gates(&promotion)

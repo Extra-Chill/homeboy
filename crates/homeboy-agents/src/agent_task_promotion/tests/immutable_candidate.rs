@@ -84,10 +84,8 @@ fn request(repo: &Path, candidate: Option<AgentTaskCandidate>) -> AgentTaskPromo
     options
 }
 
-fn ordered_fail_fast_inherited_then(
-    second_gate: &str,
-    check: impl FnOnce(AgentTaskPromotionReport),
-) {
+#[test]
+fn ordered_fail_fast_baseline_red_skips_successors() {
     use crate::agent_task_gate::{AgentTaskGateDifferentialResult, AgentTaskGateStatus};
 
     fixture(|repo, candidate, store| {
@@ -101,7 +99,7 @@ fn ordered_fail_fast_inherited_then(
             crate::agent_task_gate::AgentTaskGateExecutionPolicy::OrderedFailFast;
         options.gates.verify = vec![
             "printf 'shared test failure\\n' >&2; exit 1".to_string(),
-            second_gate.to_string(),
+            "test -f provider".to_string(),
         ];
         let report = promote_with_provider_and_checkpoint_in_observation_store(
             options,
@@ -112,13 +110,10 @@ fn ordered_fail_fast_inherited_then(
         .unwrap();
         assert_eq!(report.deterministic_gates.len(), 2);
         let inherited = &report.deterministic_gates[0];
-        assert_eq!(
-            inherited.status,
-            AgentTaskGateStatus::AcceptedInheritedFailure
-        );
+        assert_eq!(inherited.status, AgentTaskGateStatus::Failed);
         assert_eq!(
             inherited.step.status,
-            homeboy_core::plan::PlanStepStatus::Success
+            homeboy_core::plan::PlanStepStatus::Failed
         );
         assert_eq!(inherited.exit_code, 1);
         let comparison = inherited.baseline_comparison.as_ref().unwrap();
@@ -128,49 +123,11 @@ fn ordered_fail_fast_inherited_then(
             AgentTaskGateDifferentialResult::BaselineRed
         );
         assert!(comparison.matches_candidate_failure);
-        assert!(report.deterministic_gates[1].skip_reason.is_none());
-        check(report);
-    });
-}
-
-#[test]
-fn ordered_fail_fast_inherited_then_passing_gate_promotes() {
-    ordered_fail_fast_inherited_then("test -f provider", |report| {
         assert_eq!(
             report.deterministic_gates[1].status,
-            crate::agent_task_gate::AgentTaskGateStatus::Succeeded
+            AgentTaskGateStatus::Skipped
         );
-        assert_eq!(report.status, AgentTaskPromotionStatus::Applied);
-        assert!(report.applied_with_passing_verdict());
-        assert!(report
-            .operator_notification
-            .message
-            .contains("gate-1: baseline-red"));
-    });
-}
-
-#[test]
-fn ordered_fail_fast_inherited_then_regression_reports_the_second_gate() {
-    ordered_fail_fast_inherited_then("test ! -f provider", |report| {
-        assert_eq!(
-            report.status,
-            AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
-        );
-        let blockers: Vec<_> = report.finalization_blocking_gates().collect();
-        assert_eq!(blockers.len(), 1);
-        assert_eq!(blockers[0].id, "gate-2");
-        assert_eq!(
-            blockers[0].status,
-            crate::agent_task_gate::AgentTaskGateStatus::Failed
-        );
-        assert_eq!(
-            blockers[0].baseline_comparison.as_ref().unwrap().result,
-            crate::agent_task_gate::AgentTaskGateDifferentialResult::CandidateRegression
-        );
-        assert!(report
-            .operator_notification
-            .message
-            .contains("failed=[gate-2]"));
+        assert!(!report.finalization_eligible());
     });
 }
 

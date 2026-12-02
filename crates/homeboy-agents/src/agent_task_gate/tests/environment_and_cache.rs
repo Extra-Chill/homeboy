@@ -131,24 +131,6 @@ fn persisted_minimal_gate_policy_decodes_to_defaults() {
 }
 
 #[test]
-fn accepted_inherited_failure_rebuilds_the_embedded_plan_step() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let mut report = run_gate_command(temp.path(), 1, "exit 1").expect("failed gate");
-
-    report.accept_inherited_failure();
-
-    assert_eq!(report.status, AgentTaskGateStatus::AcceptedInheritedFailure);
-    let step = serde_json::to_value(&report.step).expect("serialize step");
-    assert_eq!(step["status"], "success");
-    assert_eq!(step["outputs"]["accepted_inherited_failure"], true);
-    assert_eq!(step["outputs"]["baseline_red"], true);
-    assert_eq!(
-        step["outputs"]["gate_result"]["status"],
-        "accepted_inherited_failure"
-    );
-}
-
-#[test]
 fn gate_command_uses_the_declared_runtime_scratch_root() {
     let worktree = tempfile::tempdir().expect("worktree");
     #[cfg(unix)]

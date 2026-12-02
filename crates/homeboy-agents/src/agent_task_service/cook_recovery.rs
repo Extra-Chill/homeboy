@@ -588,7 +588,7 @@ fn continuation_step(inputs: &CookRecoveryInputs<'_>) -> CookRecoveryStep {
 /// is repaired, or re-verify the candidate with corrected gates.
 pub(crate) fn baseline_red_refusal(cook_id: &str) -> String {
     format!(
-        "candidate and immutable baseline failed the same required gate; repair the inherited infrastructure or gate environment, then run `homeboy agent-task recover {cook_id} --regate`, or re-verify the candidate with corrected gates via `homeboy agent-task recover {cook_id} --regate --verify '<COMMAND>'`"
+        "a required command gate failed on the immutable base and did not verify the candidate; repair the runner/setup, then run `homeboy agent-task recover {cook_id} --regate`, or declare a gate that passes on base with `homeboy agent-task recover {cook_id} --regate --verify '<COMMAND>'`"
     )
 }
 

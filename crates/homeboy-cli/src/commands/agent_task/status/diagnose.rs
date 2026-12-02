@@ -143,8 +143,17 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         nested_reasons.insert(0, diagnostic);
     }
     let gate_failure = recorded_gate_failure(&record);
-    nested_reasons.extend(gate_failure.as_ref().map(gate_failure_diagnostic));
+    let baseline_red = gate_failure
+        .as_ref()
+        .filter(|failure| failure["reason"] == "baseline_red")
+        .map(gate_failure_diagnostic);
+    if baseline_red.is_none() {
+        nested_reasons.extend(gate_failure.as_ref().map(gate_failure_diagnostic));
+    }
     let mut ranked_reasons = ranked_diagnostics(nested_reasons);
+    if let Some(diagnostic) = baseline_red {
+        ranked_reasons.insert(0, diagnostic);
+    }
     // An accepted inherited failure is why the gate is red. It names the gate
     // and its output, so it leads the generic gate-rejection blocker it
     // explains rather than leaving no root cause (#19838).
@@ -827,6 +836,9 @@ fn attach_gate_recovery_action(
     let mut action = cook_diagnose_next_action(&plan.step, prefix, &plan.run_id);
     let mut commands = Vec::new();
     if plan.step == CookRecoveryStep::Regate {
+        if value["failure"]["reason"] == "baseline_red" {
+            action.label = "Repair the runner/setup or declare a gate that passes on base, then re-gate the candidate".to_string();
+        }
         if let Some(connect) = value["failure"]["next_action"].as_str() {
             commands.push(connect.to_string());
         }

@@ -2301,7 +2301,7 @@ fn observe_cook_attempt(
                         }
                         AgentTaskCookLoopStatus::BaselineRed => (
                             CookStatus::BaselineRed,
-                            "loaded the terminal persisted promotion with inherited baseline failures",
+                            "a required command gate failed on base; repair the runner/setup or declare a gate that passes on base, then use recover --regate",
                             1,
                         ),
                         AgentTaskCookLoopStatus::Gate(GateVerdict::NoChanges) => (
@@ -3045,10 +3045,6 @@ fn decide_cook_attempt(
             return Ok(ControlFlow::Break(report));
         }
         AgentTaskCookLoopStatus::BaselineRed => {
-            if promotion.finalization_eligible() {
-                return super::cook_delivery::ensure_published(&mut delivery, promotion)
-                    .map(ControlFlow::Break);
-            }
             let stop_reason = super::cook_recovery::baseline_red_refusal(&cook_id);
             return Ok(ControlFlow::Break(stores.report(CookReportInput {
                 cook_id,

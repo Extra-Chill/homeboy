@@ -8136,7 +8136,7 @@ fn real_failed_gate_is_visible_in_diagnose_and_failure_only_evidence() {
 /// A run whose gate failed on the baseline and the candidate alike, recorded
 /// with the real output of the failing command, and the Lab dependency install
 /// its hydration stage receipt recorded (#19838).
-fn record_inherited_gate_failure_and_hydration(run_id: &str) {
+fn record_baseline_red_gate_and_hydration(run_id: &str) {
     agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).unwrap();
     let output = std::process::Command::new("sh")
         .args([
@@ -8151,12 +8151,15 @@ fn record_inherited_gate_failure_and_hydration(run_id: &str) {
             "schema": "homeboy/agent-task-promotion-report/v1",
             "status": "gate_failed",
             "deterministic_gates": [{
-                "id": "gate-1", "status": "accepted_inherited_failure",
-                "exit_code": output.status.code(),
+                "id": "gate-1", "status": "failed",
+                "exit_code": 2,
                 "command": "composer test",
-                "stdout": String::from_utf8_lossy(&output.stdout),
-                "stderr": String::from_utf8_lossy(&output.stderr),
-                "lab_receipt": {"artifact_ref": "homeboy://run/lab-gate/artifact/output"}
+                "stderr": "candidate output",
+                "baseline_comparison": {
+                    "result": "baseline_red", "exit_code": output.status.code(),
+                    "baseline_output_tail": String::from_utf8_lossy(&output.stderr),
+                    "baseline_artifact": "homeboy://run/lab-gate/artifact/output"
+                }
             }]
         }),
     )
@@ -8186,23 +8189,20 @@ fn record_inherited_gate_failure_and_hydration(run_id: &str) {
 }
 
 #[test]
-fn diagnose_names_an_accepted_inherited_gate_failure_and_its_output() {
+fn diagnose_names_a_baseline_red_gate_and_its_output() {
     with_temp_home(|| {
-        let run_id = "run-inherited-gate-diagnose";
-        record_inherited_gate_failure_and_hydration(run_id);
+        let run_id = "run-baseline-red-gate-diagnose";
+        record_baseline_red_gate_and_hydration(run_id);
         let (diagnosis, _) = diagnose(DiagnoseArgs {
             run_id: run_id.into(),
             full: false,
         })
         .unwrap();
         assert_eq!(diagnosis["diagnosis_outcome"], "root_cause_identified");
-        assert_eq!(
-            diagnosis["root_cause"]["class"],
-            "gate.accepted_inherited_failure"
-        );
+        assert_eq!(diagnosis["root_cause"]["class"], "gate.baseline_red");
         let message = diagnosis["root_cause"]["message"].as_str().unwrap();
-        assert!(message.contains("gate gate-1#1"), "{message}");
-        assert!(message.contains("baseline failed the same way"));
+        assert!(message.contains("failed on base"), "{message}");
+        assert!(message.contains("repair the runner/setup"));
         assert!(message.contains("Could not find /tmp/wordpress-tests-lib"));
         assert_eq!(diagnosis["gate_failures"][0]["exit_code"], 1);
         assert_eq!(
@@ -8215,8 +8215,8 @@ fn diagnose_names_an_accepted_inherited_gate_failure_and_its_output() {
 #[test]
 fn status_full_projects_gate_failure_output_and_hydration_steps() {
     with_temp_home(|| {
-        let run_id = "run-inherited-gate-status-full";
-        record_inherited_gate_failure_and_hydration(run_id);
+        let run_id = "run-baseline-red-gate-status-full";
+        record_baseline_red_gate_and_hydration(run_id);
         let (value, _) = status(StatusArgs {
             run_id: run_id.into(),
             full: true,
@@ -8226,7 +8226,7 @@ fn status_full_projects_gate_failure_output_and_hydration_steps() {
         })
         .unwrap();
         let gate = &value["gate_failures"][0];
-        assert_eq!(gate["reason"], "accepted_inherited_failure");
+        assert_eq!(gate["reason"], "baseline_red");
         assert_eq!(gate["exit_code"], 1);
         assert_eq!(gate["artifact"], "homeboy://run/lab-gate/artifact/output");
         assert!(gate["output_tail"]
@@ -8246,8 +8246,8 @@ fn status_full_projects_gate_failure_output_and_hydration_steps() {
 #[test]
 fn status_human_renders_gate_failure_output_and_hydration_steps() {
     with_temp_home(|| {
-        let run_id = "run-inherited-gate-status-human";
-        record_inherited_gate_failure_and_hydration(run_id);
+        let run_id = "run-baseline-red-gate-status-human";
+        record_baseline_red_gate_and_hydration(run_id);
         let (value, _) = status(StatusArgs {
             run_id: run_id.into(),
             interval: "5s".into(),
@@ -8261,7 +8261,7 @@ fn status_human_renders_gate_failure_output_and_hydration_steps() {
         )
         .unwrap();
         for line in [
-            "Gate gate-1#1: accepted_inherited_failure (exit 1): the baseline failed the same way",
+            "Gate gate-1#1: baseline_red (exit 1): the required gate failed on base",
             "  Could not find /tmp/wordpress-tests-lib/includes/functions.php",
             "  Full output: homeboy://run/lab-gate/artifact/output",
             "Dependency hydration: pnpm `pnpm install --frozen-lockfile` in /runner/ws (exit 0)",

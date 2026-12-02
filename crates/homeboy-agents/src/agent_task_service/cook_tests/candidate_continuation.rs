@@ -1006,9 +1006,8 @@ fn every_wedged_cook_state_has_one_progressing_recovery_step() {
 }
 
 /// #17508: recovery step selection and the publication guard apply one
-/// passing verdict to an applied candidate's gates. A proven inherited
-/// failure passes, so the step recovery selects for it publishes instead of
-/// deadlocking between a refused publish and refused replacement gates.
+/// passing verdict to an applied candidate's gates. A baseline-red gate
+/// needs re-verification, not publication.
 #[test]
 fn applied_candidate_gate_verdicts_select_a_completing_recovery_step() {
     use crate::agent_task_gate::{
@@ -1045,6 +1044,8 @@ fn applied_candidate_gate_verdicts_select_a_completing_recovery_step() {
             }
             if second == AgentTaskGateStatus::AcceptedInheritedFailure {
                 gate.baseline_comparison = Some(AgentTaskGateBaselineComparison {
+                    baseline_artifact: None,
+                    baseline_output_tail: String::new(),
                     base_ref: "main".to_string(),
                     exit_code: 1,
                     failure_fingerprint: "inherited".to_string(),
@@ -1061,6 +1062,10 @@ fn applied_candidate_gate_verdicts_select_a_completing_recovery_step() {
                 .record_promotion(run, serde_json::to_value(&promotion).unwrap())
                 .unwrap();
             let plan = crate::agent_task_service::plan_cook_recovery(cook).unwrap();
+            if second == AgentTaskGateStatus::AcceptedInheritedFailure {
+                assert_eq!(plan.step, CookRecoveryStep::Regate);
+                return;
+            }
             if second == AgentTaskGateStatus::Failed {
                 // A real failure never selects publication; a regate with
                 // operator gates is admitted for it.
@@ -1112,7 +1117,6 @@ fn applied_candidate_gate_verdicts_select_a_completing_recovery_step() {
             assert!(backend.created, "{second:?}");
             assert!(backend.draft, "no verified repro: {second:?}");
             assert_published_candidate(&target, origin.path(), &backend, &promotion);
-            // The inherited failure stays recorded as evidence, not erased.
             let stored = persisted_promotion_for_attempt(run).unwrap().unwrap();
             assert_eq!(stored.deterministic_gates[1].status, second);
         });
@@ -1330,6 +1334,8 @@ fn push_added_gate(
         diagnostics: Vec::new(),
     });
     gate.baseline_comparison = Some(AgentTaskGateBaselineComparison {
+        baseline_artifact: None,
+        baseline_output_tail: String::new(),
         base_ref: "main".to_string(),
         exit_code: 1,
         failure_fingerprint: "inherited".to_string(),

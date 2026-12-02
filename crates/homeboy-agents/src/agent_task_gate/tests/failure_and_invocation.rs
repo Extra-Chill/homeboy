@@ -520,17 +520,15 @@ fn missing_gate_executables_are_environment_failures() {
         );
         report.status = AgentTaskGateStatus::Failed;
         report.failure_evidence = Some(evidence);
-        report.accept_inherited_failure();
         assert_eq!(report.status, AgentTaskGateStatus::Failed, "{command}");
     }
 }
 
 #[test]
-fn composer_missing_dev_tool_cannot_be_accepted_as_inherited() {
+fn composer_missing_dev_tool_is_an_environment_failure() {
     let temp = tempfile::tempdir().unwrap();
     let command = "printf '%s\\n' 'sh: 1: phpcs: not found' 'Script phpcs --standard=phpcs.xml.dist handling the lint:php event returned with error code 127' >&2; exit 1";
-    let mut report = run_gate_command(temp.path(), 1, command).unwrap();
-    report.accept_inherited_failure();
+    let report = run_gate_command(temp.path(), 1, command).unwrap();
     assert_eq!(report.status, AgentTaskGateStatus::Failed);
     let evidence = report.failure_evidence.unwrap();
     assert_eq!(
@@ -595,6 +593,8 @@ fn baseline_comparison_diagnostic_is_optional_on_the_wire() {
         .is_none());
 
     let comparison = AgentTaskGateBaselineComparison {
+        baseline_artifact: None,
+        baseline_output_tail: String::new(),
         base_ref: "abc".to_string(),
         exit_code: 124,
         failure_fingerprint: String::new(),

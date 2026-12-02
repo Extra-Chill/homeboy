@@ -245,14 +245,7 @@ pub fn evaluate_cook_loop(options: AgentTaskCookLoopOptions) -> AgentTaskCookLoo
         .promotion_report
         .deterministic_gates
         .iter()
-        .any(|gate| {
-            gate.status == AgentTaskGateStatus::AcceptedInheritedFailure
-                && gate.baseline_comparison.as_ref().is_some_and(|comparison| {
-                    comparison.result
-                        == crate::agent_task_gate::AgentTaskGateDifferentialResult::BaselineRed
-                        && comparison.matches_candidate_failure
-                })
-        });
+        .any(AgentTaskGateReport::baseline_red);
     let intentional_no_change = (options.promotion_report.status
         == AgentTaskPromotionStatus::VerifiedNoChanges)
         .then(|| {
@@ -380,6 +373,7 @@ pub fn evaluate_cook_loop(options: AgentTaskCookLoopOptions) -> AgentTaskCookLoo
             &failure_progression,
         ))
     } else if no_change_gap
+        && !baseline_red
         && environment_failure.is_none()
         && !invalid_gate_declaration
         && !gate_budget_exceeded
@@ -394,6 +388,8 @@ pub fn evaluate_cook_loop(options: AgentTaskCookLoopOptions) -> AgentTaskCookLoo
 
     let status = if follow_up_request.is_some() {
         AgentTaskCookLoopStatus::RetryRequested
+    } else if baseline_red {
+        AgentTaskCookLoopStatus::BaselineRed
     } else if environment_failure.is_some() {
         AgentTaskCookLoopStatus::Gate(GateVerdict::GateEnvironmentUnavailable)
     } else if agent_reported_incomplete {
@@ -418,11 +414,6 @@ pub fn evaluate_cook_loop(options: AgentTaskCookLoopOptions) -> AgentTaskCookLoo
         AgentTaskCookLoopStatus::IntentionalNoChange
     } else if quality.classification == AgentTaskCookLoopQualityClassification::NoChanges {
         AgentTaskCookLoopStatus::Gate(GateVerdict::NoChanges)
-    } else if baseline_red && failed_gate_results.is_empty() {
-        AgentTaskCookLoopStatus::BaselineRed
-    } else if baseline_red {
-        // The inherited failure is evidence, not the verdict on a later regression.
-        AgentTaskCookLoopStatus::Gate(GateVerdict::GateFailed)
     } else if known_flaky_candidate {
         AgentTaskCookLoopStatus::Gate(GateVerdict::GateFailed)
     } else if !failed_gates.is_empty() {
@@ -1943,9 +1934,6 @@ mod tests {
                 .as_mut()
                 .expect("comparison")
                 .matches_candidate_failure = true;
-            gate.accept_inherited_failure();
-            assert_eq!(gate.status, AgentTaskGateStatus::Failed);
-
             // Defend persisted reports too: a malformed historical status cannot
             // make an intrinsic failure eligible for explicit acceptance.
             gate.status = AgentTaskGateStatus::AcceptedInheritedFailure;
@@ -2125,6 +2113,8 @@ mod tests {
         }
         rejected.baseline_comparison =
             Some(crate::agent_task_gate::AgentTaskGateBaselineComparison {
+                baseline_artifact: None,
+                baseline_output_tail: String::new(),
                 base_ref: "base".to_string(),
                 exit_code: 2,
                 failure_fingerprint: "sh: 1: set: Illegal option -o pipefail".to_string(),
@@ -2135,8 +2125,6 @@ mod tests {
             });
         // The baseline replay's matching failure must not convert a broken
         // declaration into an accepted inherited failure.
-        rejected.accept_inherited_failure();
-        assert_eq!(rejected.status, AgentTaskGateStatus::Failed);
         let report = evaluate_cook_loop(AgentTaskCookLoopOptions {
             source_request: source_request(),
             promotion_report: promotion_report(
@@ -2158,11 +2146,12 @@ mod tests {
     }
 
     #[test]
-    fn accepted_inherited_failure_reports_baseline_red_without_retrying() {
+    fn failed_command_reports_baseline_red_without_retrying() {
         let mut inherited = failed_gate();
-        inherited.status = AgentTaskGateStatus::AcceptedInheritedFailure;
         inherited.baseline_comparison =
             Some(crate::agent_task_gate::AgentTaskGateBaselineComparison {
+                baseline_artifact: None,
+                baseline_output_tail: String::new(),
                 base_ref: "base".to_string(),
                 exit_code: 1,
                 failure_fingerprint: "rustup unavailable".to_string(),
@@ -2194,10 +2183,12 @@ mod tests {
     }
 
     #[test]
-    fn ordered_fail_fast_inherited_then_regression_is_not_a_baseline_red_verdict() {
+    fn red_baseline_stops_cook_even_with_a_candidate_regression() {
         let mut inherited = failed_gate();
         inherited.baseline_comparison =
             Some(crate::agent_task_gate::AgentTaskGateBaselineComparison {
+                baseline_artifact: None,
+                baseline_output_tail: String::new(),
                 base_ref: "base".to_string(),
                 exit_code: 1,
                 failure_fingerprint: "shared failure".to_string(),
@@ -2206,7 +2197,6 @@ mod tests {
                 diagnostic: None,
                 failure_attribution: None,
             });
-        inherited.accept_inherited_failure();
         let mut regression = failed_gate();
         regression.id = "gate-2".to_string();
         let feedback = evaluate_cook_loop(AgentTaskCookLoopOptions {
@@ -2222,13 +2212,10 @@ mod tests {
             review_form: None,
             metadata: Value::Null,
         });
-        assert_eq!(
-            feedback.status,
-            AgentTaskCookLoopStatus::Gate(GateVerdict::GateFailed)
-        );
+        assert_eq!(feedback.status, AgentTaskCookLoopStatus::BaselineRed);
         assert_eq!(feedback.metadata["baseline_red"], true);
-        assert_eq!(feedback.failed_gate_results.len(), 1);
-        assert_eq!(feedback.failed_gate_results[0].id, "gate-2");
+        assert_eq!(feedback.failed_gate_results.len(), 2);
+        assert!(feedback.follow_up_request.is_none());
     }
 
     #[test]
@@ -3137,6 +3124,8 @@ mod tests {
             AgentTaskGateEnvironment::default(),
         );
         gate.baseline_comparison = Some(crate::agent_task_gate::AgentTaskGateBaselineComparison {
+            baseline_artifact: None,
+            baseline_output_tail: String::new(),
             base_ref: "base".to_string(),
             exit_code: 0,
             failure_fingerprint: String::new(),
@@ -3214,6 +3203,8 @@ mod tests {
             AgentTaskGateEnvironment::default(),
         );
         gate.baseline_comparison = Some(crate::agent_task_gate::AgentTaskGateBaselineComparison {
+            baseline_artifact: None,
+            baseline_output_tail: String::new(),
             base_ref: "base".to_string(),
             exit_code: 0,
             failure_fingerprint: String::new(),

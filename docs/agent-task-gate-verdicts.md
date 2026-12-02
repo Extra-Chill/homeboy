@@ -45,41 +45,25 @@ initial run, including exit status, parsed failing identities and an output tail
 Identical admissions reuse durable baseline observations for the same base and
 gate inputs; placements do not share observations.
 
-The default `--baseline-policy=new-failures-only` accepts candidate failures that
-are a subset of the base failures. When a required gate fails, Cook replays it
-on the immutable base automatically (cached per base SHA and gate inputs), so no
-flag is needed to recover from a gate that is already red on trunk.
+When a required command gate fails, Cook checks the immutable base, reusing a
+matching baseline observation when available. A failure on base cannot verify
+a failing candidate, even when both executions report the same failures. Cook
+stops unpublished at `baseline_red`; `status` and `diagnose` show the baseline
+exit code, bounded output tail and retained output artifact for visible gates.
+Repair the runner/setup or declare a gate that passes on base, then use
+`homeboy agent-task recover <cook-id> --regate`. Explicit operator-supplied
+verification evidence remains separate from automatic gate verification.
 
-Each conclusive comparison records `baseline_comparison.failure_attribution` in
-the gate receipt: `classification` is `gate_already_red_on_baseline` when every
-candidate failure also fails on the base, or `candidate_broke_gate` otherwise,
-with complete `base_failures` and `head_failures` lists and the set difference
-in `new_failures` (the intersection is `inherited_failures`).
-Only new failures block; inherited failures keep their failed exit code and the
-gate is reported as an accepted inherited failure.
+Baseline comparisons retain failure attribution for diagnosis, not acceptance.
+A green baseline can still help identify candidate regressions and flaky runs;
+replay errors or timeouts do not turn failed commands into passes. Structured
+review gates such as `review lint --changed-since` retain their own finding-level
+comparisons. Repro gates retain their separate requirement to fail on base and
+pass on the candidate.
 
-When the initial comparison would blame the candidate, Cook performs one extra
-run on each side under the same timeout and recorded gate inputs. Only failures
-present in both candidate runs and absent from the union of baseline failures
-block promotion. `failure_attribution.flaky_failures` lists identities seen in
-only one run on either side; these never block on their own. For example, base
-`{a,b}` then `{a}` and candidate `{a,b,c}` then `{a,c}` produces inherited `{a}`,
-new `{c}`, and flaky `{b}`. An opaque candidate that passes its extra run is
-explicitly recorded as flaky-passing, with its original failure evidence retained.
-Replay errors or timeouts remain inconclusive and cannot excuse a failed gate.
-
-Subset acceptance requires comparable failure identities on both sides. If
-neither run names its failures, a red base and red candidate are reported as
-`baseline_red`; their normalized failure fingerprints are retained in the
-base/head lists as evidence. If only one side names failures, the runs are not comparable
-and the candidate failure blocks as `candidate_broke_gate`.
-`--baseline-policy=strict` stops before provider dispatch when a base gate is red.
-Repro gates retain their separate requirement to demonstrate the issue on base.
-
-Cook reports, control-plane status/list summaries, and shared CLI verdicts expose
-an `inherited_failures` count of accepted red gates. Completion notifications name
-that count explicitly as inherited, not passing. Lifecycle success remains success;
-this additive evidence distinguishes it from an entirely green verification.
+`--baseline-policy=strict` stops before provider dispatch on a red base. The
+`new-failures-only` default allows base observation alongside provider work;
+it does not accept a failed candidate command as passing.
 
 ## Candidate verdict reuse
 

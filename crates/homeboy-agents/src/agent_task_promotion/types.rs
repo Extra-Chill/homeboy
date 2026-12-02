@@ -87,9 +87,8 @@ pub struct AgentTaskPromotionGateOutcome {
 }
 
 impl AgentTaskPromotionReport {
-    /// Whether the report can cross the finalization boundary. Proven inherited
-    /// failures are non-regressions, not rejections; they retain their baseline-red
-    /// evidence.
+    /// Whether every required gate passed and the report can cross the
+    /// finalization boundary.
     pub fn finalization_eligible(&self) -> bool {
         !self.deterministic_gates.is_empty() && self.finalization_blocking_gates().next().is_none()
     }
@@ -97,8 +96,6 @@ impl AgentTaskPromotionReport {
     /// Whether this report is an already-applied candidate carrying a passing
     /// verdict: the one rule both recovery step selection and the publication
     /// guard apply, so they cannot disagree about what may publish (#17508).
-    /// A proven inherited failure passes (see [`Self::finalization_eligible`])
-    /// while staying recorded as baseline-red evidence.
     pub fn applied_with_passing_verdict(&self) -> bool {
         matches!(
             self.status,
@@ -439,19 +436,8 @@ fn promotion_report_schema() -> String {
 fn gate_finalization_eligible(gate: &AgentTaskGateReport) -> bool {
     match gate.status {
         AgentTaskGateStatus::Succeeded => gate.exit_code == 0,
-        AgentTaskGateStatus::AcceptedInheritedFailure => {
-            !gate.setup_stalled()
-                && gate.failure_evidence.as_ref().is_some_and(|evidence| {
-                    evidence.classification
-                        == crate::agent_task_gate::AgentTaskGateFailureClassification::CandidateCode
-                })
-                && gate.baseline_comparison.as_ref().is_some_and(|comparison| {
-                    comparison.matches_candidate_failure
-                        && comparison.result
-                            == crate::agent_task_gate::AgentTaskGateDifferentialResult::BaselineRed
-                })
-        }
-        AgentTaskGateStatus::Failed
+        AgentTaskGateStatus::AcceptedInheritedFailure
+        | AgentTaskGateStatus::Failed
         | AgentTaskGateStatus::Skipped
         | AgentTaskGateStatus::Deferred
         | AgentTaskGateStatus::Unavailable => false,

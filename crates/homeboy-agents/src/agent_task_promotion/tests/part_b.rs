@@ -1129,8 +1129,8 @@ fn operator_gates_compare_candidate_failures_to_the_immutable_base() {
     for (command, expected_gate, expected_promotion) in [
         (
             "echo inherited >&2; exit 1",
-            "accepted_inherited_failure",
-            AgentTaskPromotionStatus::Applied,
+            "failed",
+            AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed),
         ),
         (
             "test \"$(cat src/lib.rs)\" = old",
@@ -1200,11 +1200,11 @@ fn operator_gates_compare_candidate_failures_to_the_immutable_base() {
             report.deterministic_gates[0].baseline_comparison.is_some(),
             expected_gate != "succeeded"
         );
-        if expected_gate == "accepted_inherited_failure" {
+        if report.deterministic_gates[0].baseline_red() {
             assert!(report
                 .operator_notification
                 .message
-                .contains("baseline-red"));
+                .contains("failed=[gate-1]"));
         }
     }
 }

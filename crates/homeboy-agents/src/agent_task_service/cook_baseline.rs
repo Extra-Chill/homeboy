@@ -298,7 +298,7 @@ fn replay_gate_policy(
 }
 
 // Older observations may have run in the package directory.
-const BASELINE_RECORDS: &str = "cook-gate-baseline-v2";
+const BASELINE_RECORDS: &str = "cook-gate-baseline-v3";
 
 #[derive(Serialize, Deserialize)]
 struct BaselineFacts {
@@ -310,13 +310,37 @@ struct BaselineFacts {
     package_artifacts: Vec<AgentTaskGatePackageArtifactProvenance>,
     #[serde(default)]
     output_tail: String,
+    #[serde(default)]
+    artifact: Option<String>,
 }
 
 impl BaselineFacts {
+    fn observe(
+        gate: &AgentTaskGateReport,
+        run_dir: &homeboy_core::engine::run_dir::RunDir,
+    ) -> Result<Self> {
+        let mut facts = Self::from_gate(gate);
+        if gate.status == AgentTaskGateStatus::Failed {
+            let path = run_dir.step_file("baseline-gate.json");
+            let bytes = serde_json::to_vec(gate)
+                .map_err(|error| Error::internal_unexpected(error.to_string()))?;
+            std::fs::write(&path, bytes).map_err(|error| {
+                Error::internal_io(
+                    error.to_string(),
+                    Some("retain baseline gate output".to_string()),
+                )
+            })?;
+            facts.artifact = Some(path.display().to_string());
+            run_dir.finish(false);
+        }
+        Ok(facts)
+    }
+
     fn from_gate(gate: &AgentTaskGateReport) -> Self {
         Self {
             exit_code: gate.exit_code,
             status: gate.status,
+            artifact: None,
             failure_fingerprint: failure_fingerprint(
                 gate.exit_code,
                 &gate.stdout,
@@ -405,13 +429,8 @@ impl BaselineFacts {
             .filter(|record| !self.failure_records.contains(record))
             .cloned()
             .collect();
-        // Opaque gates have only an exit-status contract. Do not attribute an
-        // already-red host or toolchain to the candidate based on output text.
-        // That excuse applies only when neither run named its failures: a
-        // candidate that names failures the baseline cannot account for (or
-        // a baseline that names failures the candidate replaced with opaque
-        // output) is not a reproduction of the baseline breakage. The base
-        // and head fingerprints are still recorded as inheritance evidence.
+        // Attribution is diagnostic only. Neither matching fingerprints nor
+        // overlapping named failures can make a red command gate pass.
         let opaque = self.failure_records.is_empty() && candidate.failure_records.is_empty();
         let base_failures = self.failure_identities();
         let head_failures = candidate.failure_identities();
@@ -431,18 +450,21 @@ impl BaselineFacts {
             && ((self.status == AgentTaskGateStatus::Failed
                 && (opaque || (comparable_records && new.is_empty())))
                 || (reproduced_named && new.is_empty()));
-        let diagnostic = Some(format!("{}; inherited failures: {:?}; new failures: {:?}; flaky failures: {:?}; base failures: {:?}; base output tail: {}",
-            diagnostic.unwrap_or_default(), inherited, new, flaky, self.failure_records, self.output_tail));
+        let result = if self.status == AgentTaskGateStatus::Failed {
+            AgentTaskGateDifferentialResult::BaselineRed
+        } else if !self.comparable() || matches {
+            AgentTaskGateDifferentialResult::Inconclusive
+        } else {
+            AgentTaskGateDifferentialResult::CandidateRegression
+        };
         gate.baseline_comparison = Some(AgentTaskGateBaselineComparison {
+            baseline_artifact: self.artifact.clone(),
+            baseline_output_tail: self.output_tail.clone(),
             base_ref: base_sha.to_string(),
             exit_code: self.exit_code,
             failure_fingerprint: self.failure_fingerprint.clone(),
             matches_candidate_failure: matches,
-            result: if matches {
-                AgentTaskGateDifferentialResult::BaselineRed
-            } else {
-                AgentTaskGateDifferentialResult::CandidateRegression
-            },
+            result,
             diagnostic,
             failure_attribution: (gate.status == AgentTaskGateStatus::Failed).then(|| {
                 AgentTaskGateFailureAttribution {
@@ -459,9 +481,6 @@ impl BaselineFacts {
                 }
             }),
         });
-        if matches {
-            gate.accept_inherited_failure();
-        }
     }
 }
 
@@ -472,7 +491,8 @@ fn replay_comparison_gate(
     index: usize,
     timeout: std::time::Duration,
     component_id: Option<&str>,
-) -> Result<AgentTaskGateReport> {
+    on_base: bool,
+) -> Result<(AgentTaskGateReport, BaselineFacts)> {
     let run_dir = homeboy_core::engine::run_dir::RunDir::create()?;
     let result = (|| {
         let runtime = homeboy_core::engine::invocation::InvocationGuard::acquire(
@@ -516,7 +536,12 @@ fn replay_comparison_gate(
                 "comparison probe changed gate inputs",
             ));
         }
-        Ok(replay)
+        let facts = if on_base {
+            BaselineFacts::observe(&replay, &run_dir)?
+        } else {
+            BaselineFacts::from_gate(&replay)
+        };
+        Ok((replay, facts))
     })();
     run_dir.finish(result.is_ok());
     result
@@ -554,12 +579,11 @@ fn refine_gate_comparison(
     baseline: &BaselineFacts,
     gate: &mut AgentTaskGateReport,
     candidate_retry: &AgentTaskGateReport,
-    baseline_retry: &AgentTaskGateReport,
+    mut baseline_second: BaselineFacts,
     base_sha: &str,
 ) {
     let candidate = BaselineFacts::from_gate(gate);
     let candidate_second = BaselineFacts::from_gate(candidate_retry);
-    let mut baseline_second = BaselineFacts::from_gate(baseline_retry);
     if !candidate_second.comparable() || !baseline_second.comparable() {
         if let Some(comparison) = &mut gate.baseline_comparison {
             comparison.result = AgentTaskGateDifferentialResult::Inconclusive;
@@ -592,6 +616,17 @@ fn refine_gate_comparison(
     }
     flaky.sort();
     flaky.dedup();
+    if baseline_second.status == AgentTaskGateStatus::Failed {
+        baseline_second.apply_candidate(
+            gate,
+            base_sha,
+            Some("baseline failed bounded replay".into()),
+            &candidate,
+            flaky,
+            false,
+        );
+        return;
+    }
     // An outright recovery is a passing gate, but retain the original failure
     // evidence and an explicit receipt: never silently turn red into green.
     if candidate_retry.status == AgentTaskGateStatus::Succeeded {
@@ -599,6 +634,8 @@ fn refine_gate_comparison(
         let mut recovered = candidate_retry.clone();
         recovered.flaky = evidence;
         recovered.baseline_comparison = Some(AgentTaskGateBaselineComparison {
+            baseline_artifact: None,
+            baseline_output_tail: String::new(),
             base_ref: base_sha.to_string(),
             exit_code: baseline.exit_code,
             failure_fingerprint: baseline.failure_fingerprint.clone(),
@@ -1022,9 +1059,9 @@ pub(crate) fn admit_base_gates_observed(
                             )
                         }
                     })();
-                    run_dir.finish(result.is_ok());
                     let gate = result?;
-                    let facts = BaselineFacts::from_gate(&gate);
+                    let facts = BaselineFacts::observe(&gate, &run_dir)?;
+                    run_dir.finish(true);
                     let payload = serde_json::to_value(&facts)
                         .map_err(|error| Error::internal_unexpected(error.to_string()))?;
                     if facts.comparable() {
@@ -1204,15 +1241,9 @@ pub(crate) fn recorded_base_explains_failure(
         return false;
     }
     await_base_observations_in_flight(base_sha);
-    let Ok(Some((key, facts))) = recorded_baseline(store, gate, base_sha) else {
-        return false;
-    };
-    if facts.status != AgentTaskGateStatus::Failed {
-        return false;
-    }
-    let mut comparison = gate.clone();
-    facts.apply(&mut comparison, base_sha, Some(key));
-    comparison.status == AgentTaskGateStatus::AcceptedInheritedFailure
+    recorded_baseline(store, gate, base_sha).is_ok_and(|record| {
+        record.is_some_and(|(_, facts)| facts.status == AgentTaskGateStatus::Failed)
+    })
 }
 
 /// A failed gate the immutable base may explain. A repro gate is declared to
@@ -1368,6 +1399,8 @@ fn replay_gate_failures_on_base(
             for gate in &mut *gates {
                 if awaits_base_comparison(gate, repro) {
                     gate.baseline_comparison = Some(AgentTaskGateBaselineComparison {
+                        baseline_artifact: None,
+                        baseline_output_tail: String::new(),
                         base_ref: base_sha.to_string(),
                         exit_code: 124,
                         failure_fingerprint: String::new(),
@@ -1390,6 +1423,8 @@ fn replay_gate_failures_on_base(
             let Some(package_artifacts) = gate.environment.package_artifact_replay_requirements()
             else {
                 gate.baseline_comparison = Some(AgentTaskGateBaselineComparison {
+                    baseline_artifact: None,
+                    baseline_output_tail: String::new(),
                     base_ref: base_sha.to_string(),
                     exit_code: 124,
                     failure_fingerprint: String::new(),
@@ -1441,6 +1476,8 @@ fn replay_gate_failures_on_base(
             if let Ok(baseline) = &baseline {
                 if baseline.invocation()?.identity_digest()? != invocation.identity_digest()? {
                     gate.baseline_comparison = Some(AgentTaskGateBaselineComparison {
+                        baseline_artifact: None,
+                        baseline_output_tail: String::new(),
                         base_ref: base_sha.to_string(),
                         exit_code: baseline.exit_code,
                         failure_fingerprint: String::new(),
@@ -1457,6 +1494,8 @@ fn replay_gate_failures_on_base(
                 }
                 if baseline.environment.package_artifacts != gate.environment.package_artifacts {
                     gate.baseline_comparison = Some(AgentTaskGateBaselineComparison {
+                        baseline_artifact: None,
+                        baseline_output_tail: String::new(),
                         base_ref: base_sha.to_string(),
                         exit_code: baseline.exit_code,
                         failure_fingerprint: String::new(),
@@ -1475,6 +1514,8 @@ fn replay_gate_failures_on_base(
             let result: Result<()> = match baseline {
                 Ok(baseline) if baseline.exit_code == 124 => {
                     gate.baseline_comparison = Some(AgentTaskGateBaselineComparison {
+                        baseline_artifact: None,
+                        baseline_output_tail: String::new(),
                         base_ref: base_sha.to_string(),
                         exit_code: baseline.exit_code,
                         failure_fingerprint: failure_fingerprint(
@@ -1498,25 +1539,27 @@ fn replay_gate_failures_on_base(
                     Ok(())
                 }
                 Ok(baseline) => {
-                    let facts = BaselineFacts::from_gate(&baseline);
+                    let facts = BaselineFacts::observe(&baseline, &baseline_run_dir)?;
                     facts.apply(gate, base_sha, None);
                     if gate.baseline_comparison.as_ref().is_some_and(|comparison| {
                         comparison.result == AgentTaskGateDifferentialResult::CandidateRegression
                     }) {
-                        let retry: Result<(AgentTaskGateReport, AgentTaskGateReport)> = (|| {
-                            let candidate_retry = replay_comparison_gate(
+                        let retry: Result<(AgentTaskGateReport, BaselineFacts)> = (|| {
+                            let (candidate_retry, _) = replay_comparison_gate(
                                 gate,
                                 repository_root,
                                 index,
                                 timeout,
                                 component_id,
+                                false,
                             )?;
-                            let baseline_retry = replay_comparison_gate(
+                            let (_, baseline_retry) = replay_comparison_gate(
                                 gate,
                                 baseline_gate_workspace,
                                 index,
                                 timeout,
                                 component_id,
+                                true,
                             )?;
                             Ok((candidate_retry, baseline_retry))
                         })(
@@ -1527,7 +1570,7 @@ fn replay_gate_failures_on_base(
                                     &facts,
                                     gate,
                                     &candidate_retry,
-                                    &baseline_retry,
+                                    baseline_retry,
                                     base_sha,
                                 );
                             }
@@ -1565,6 +1608,8 @@ fn replay_gate_failures_on_base(
                 }
                 Err(error) => {
                     gate.baseline_comparison = Some(AgentTaskGateBaselineComparison {
+                        baseline_artifact: None,
+                        baseline_output_tail: String::new(),
                         base_ref: base_sha.to_string(),
                         exit_code: 124,
                         failure_fingerprint: String::new(),
@@ -1962,10 +2007,7 @@ mod tests {
         let base = BaselineFacts::from_gate(&run("test A ... FAILED\\n"));
         let mut inherited = run("test A ... FAILED\\n");
         base.apply(&mut inherited, "base", None);
-        assert_eq!(
-            inherited.status,
-            AgentTaskGateStatus::AcceptedInheritedFailure
-        );
+        assert_eq!(inherited.status, AgentTaskGateStatus::Failed);
         let attribution = inherited
             .baseline_comparison
             .as_ref()
@@ -1985,9 +2027,8 @@ mod tests {
         let comparison = regression.baseline_comparison.unwrap();
         assert_eq!(
             comparison.result,
-            AgentTaskGateDifferentialResult::CandidateRegression
+            AgentTaskGateDifferentialResult::BaselineRed
         );
-        assert!(comparison.diagnostic.unwrap().contains("B"));
         let attribution = comparison
             .failure_attribution
             .expect("regression attribution");
@@ -2005,10 +2046,7 @@ mod tests {
         opaque.apply(&mut candidate, "base", None);
         // Opaque gates keep an exit-status contract: differing output on a
         // red base is still inherited, with both fingerprints as evidence.
-        assert_eq!(
-            candidate.status,
-            AgentTaskGateStatus::AcceptedInheritedFailure
-        );
+        assert_eq!(candidate.status, AgentTaskGateStatus::Failed);
         let proof = candidate
             .baseline_comparison
             .unwrap()
@@ -2072,14 +2110,14 @@ mod tests {
             }
             gate
         };
-        let base = BaselineFacts::from_gate(&gate(&["a", "b"], 1));
+        let base = BaselineFacts::from_gate(&gate(&[], 0));
         let mut candidate = gate(&["a", "b", "c"], 1);
         base.apply(&mut candidate, "base", None);
         refine_gate_comparison(
             &base,
             &mut candidate,
             &gate(&["a", "c"], 1),
-            &gate(&["a"], 1),
+            BaselineFacts::from_gate(&gate(&["a"], 1)),
             "base",
         );
         let attribution = candidate
@@ -2089,55 +2127,23 @@ mod tests {
             .failure_attribution
             .as_ref()
             .unwrap();
-        assert_eq!(attribution.new_failures, vec!["test:c"]);
+        assert_eq!(attribution.new_failures, vec!["test:b", "test:c"]);
         assert_eq!(attribution.inherited_failures, vec!["test:a"]);
-        assert_eq!(attribution.flaky_failures, vec!["test:b"]);
+        assert_eq!(attribution.flaky_failures, vec!["test:a", "test:b"]);
         assert_eq!(candidate.status, AgentTaskGateStatus::Failed);
 
-        // A candidate-only intermittent failure does not block promotion.
+        // Even a passing candidate retry cannot override a red base replay.
         let mut candidate = gate(&["a", "c"], 1);
         base.apply(&mut candidate, "base", None);
         refine_gate_comparison(
             &base,
             &mut candidate,
-            &gate(&["a"], 1),
-            &gate(&["a"], 1),
+            &gate(&[], 0),
+            BaselineFacts::from_gate(&gate(&["a", "c"], 1)),
             "base",
         );
-        assert_eq!(
-            candidate.status,
-            AgentTaskGateStatus::AcceptedInheritedFailure
-        );
-        assert!(candidate
-            .baseline_comparison
-            .unwrap()
-            .failure_attribution
-            .unwrap()
-            .new_failures
-            .is_empty());
-
-        // A failure first observed on the baseline's second run belongs to
-        // the baseline union, even if it reproduces on the candidate.
-        let mut candidate = gate(&["a", "c"], 1);
-        base.apply(&mut candidate, "base", None);
-        refine_gate_comparison(
-            &base,
-            &mut candidate,
-            &gate(&["a", "c"], 1),
-            &gate(&["a", "c"], 1),
-            "base",
-        );
-        assert_eq!(
-            candidate.status,
-            AgentTaskGateStatus::AcceptedInheritedFailure
-        );
-        let attribution = candidate
-            .baseline_comparison
-            .unwrap()
-            .failure_attribution
-            .unwrap();
-        assert!(attribution.new_failures.is_empty());
-        assert!(attribution.flaky_failures.contains(&"test:c".to_string()));
+        assert!(candidate.baseline_red());
+        assert_eq!(candidate.status, AgentTaskGateStatus::Failed);
 
         // Opaque failures that recover are visibly flaky-passing.
         let mut candidate = gate(&[], 1);
@@ -2146,7 +2152,7 @@ mod tests {
             &base,
             &mut candidate,
             &gate(&[], 0),
-            &gate(&["a"], 1),
+            BaselineFacts::from_gate(&gate(&[], 0)),
             "base",
         );
         assert_eq!(candidate.status, AgentTaskGateStatus::Succeeded);
@@ -2165,7 +2171,7 @@ mod tests {
             &base,
             &mut candidate,
             &gate(&["a"], 124),
-            &gate(&["a"], 1),
+            BaselineFacts::from_gate(&gate(&[], 0)),
             "base",
         );
         assert_eq!(candidate.status, AgentTaskGateStatus::Failed);
@@ -2223,7 +2229,7 @@ mod tests {
             (
                 "new failure",
                 vec![0, 1, 2],
-                AgentTaskGateDifferentialResult::CandidateRegression,
+                AgentTaskGateDifferentialResult::BaselineRed,
             ),
             (
                 "fixed one failure",
@@ -2256,11 +2262,7 @@ mod tests {
                 expected,
                 "{name}"
             );
-            assert_eq!(
-                candidate.status == AgentTaskGateStatus::AcceptedInheritedFailure,
-                expected == AgentTaskGateDifferentialResult::BaselineRed,
-                "{name}"
-            );
+            assert_eq!(candidate.status, AgentTaskGateStatus::Failed, "{name}");
         }
     }
 
@@ -2645,19 +2647,14 @@ mod tests {
                     expected
                 );
                 assert_eq!(
-                    promotion.deterministic_gates[0].status
-                        == AgentTaskGateStatus::AcceptedInheritedFailure,
-                    accepted
+                    promotion.deterministic_gates[0].status,
+                    AgentTaskGateStatus::Failed
                 );
                 assert_eq!(
                     promotion.status,
-                    if accepted {
-                        crate::agent_task_promotion::AgentTaskPromotionStatus::Applied
-                    } else {
-                        crate::agent_task_promotion::AgentTaskPromotionStatus::Gate(
-                            GateVerdict::GateFailed,
-                        )
-                    }
+                    crate::agent_task_promotion::AgentTaskPromotionStatus::Gate(
+                        GateVerdict::GateFailed
+                    )
                 );
             }
         });
@@ -2735,10 +2732,10 @@ mod tests {
         assert_ne!(key(&first, "base"), key(&first, "moved"));
     }
 
-    /// An identical base failure excuses an ordinary gate, but never a repro
-    /// or bench gate. A missing feature on base cannot excuse a bench verdict.
+    /// Ordinary gates compare against the immutable base; repro and bench
+    /// gates already have their own base contract.
     #[test]
-    fn differential_gate_comparison_accepts_an_identical_failure_except_for_comparison_gates() {
+    fn differential_gate_comparison_records_red_base_except_for_comparison_gates() {
         let ordinary = "cd packages/missing-component && cargo test";
         let bench = "cd packages/missing-component && homeboy bench compare --cook-gate --base base --head WORKTREE";
         for (command, repro, inherited) in [
@@ -2818,11 +2815,7 @@ mod tests {
 
                 let gate = &promotion.deterministic_gates[0];
                 if inherited {
-                    assert_eq!(
-                        gate.status,
-                        AgentTaskGateStatus::AcceptedInheritedFailure,
-                        "{gate:#?}"
-                    );
+                    assert_eq!(gate.status, AgentTaskGateStatus::Failed, "{gate:#?}");
                     assert_eq!(
                         gate.baseline_comparison
                             .as_ref()

@@ -538,8 +538,7 @@ fn default_gate_no_progress_timeout_seconds() -> u64 {
 /// Whether the immutable base can explain a failure of the declared gate
 /// `command`. Repro gates are declared red on base, and bench gates
 /// (`--verify-bench`) compare base with the candidate themselves, so neither
-/// is replayed on base nor ever accepted as an inherited failure (#18722,
-/// #18869).
+/// is replayed on base by Cook (#18722, #18869).
 pub fn base_explainable(command: &str, repro: &[String]) -> bool {
     !repro.iter().any(|declared| declared == command)
         && !homeboy_core::bench_compare::is_cook_gate_command(command)
@@ -976,6 +975,12 @@ pub struct AgentTaskGateBaselineComparison {
     pub matches_candidate_failure: bool,
     #[serde(default)]
     pub result: AgentTaskGateDifferentialResult,
+    /// The observed baseline run, when retained (not the candidate artifact).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_artifact: Option<String>,
+    /// Bounded output from the baseline run.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub baseline_output_tail: String,
     /// Why the comparison could not conclude.
     ///
     /// Carries the baseline replay error forward so an `Inconclusive` result
@@ -1023,7 +1028,7 @@ pub struct AgentTaskGateFailureAttribution {
 }
 
 /// The durable outcome of replaying a candidate gate against its immutable base.
-/// `InheritedRed` is deliberately distinct from a passing gate.
+/// `BaselineRed` blocks verification; reproduction is not a pass.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentTaskGateDifferentialResult {
@@ -1845,43 +1850,19 @@ impl AgentTaskGateReport {
             })
     }
 
-    pub(crate) fn accept_inherited_failure(&mut self) {
-        // Only a candidate-code failure can be explained by an identical base
-        // replay. Gate declarations and invalid focused selections are intrinsic
-        // policy failures, even when the base has the same bad configuration.
-        // A stalled dependency setup never reached a candidate verdict, so an
-        // identical stall on the baseline proves nothing about either (#17423).
-        if self.setup_stalled()
-            || !self.failure_evidence.as_ref().is_some_and(|evidence| {
-                evidence.classification == AgentTaskGateFailureClassification::CandidateCode
-            })
-        {
-            return;
-        }
-        self.status = AgentTaskGateStatus::AcceptedInheritedFailure;
-        let gate_result = HomeboyGateResult::new(
-            self.id.clone(),
-            self.id.clone(),
-            HomeboyGateKind::Command,
-            HomeboyGateStatus::AcceptedInheritedFailure,
-        )
-        .summary(
-            "candidate failure matches the immutable baseline; accepted as non-regressing (baseline red)",
-        )
-        .visibility(self.visibility)
-        .reveal_policy(self.reveal_policy)
-        .retryable(false);
-        self.step = PlanStep::builder(self.id.clone(), "agent_task.gate", PlanStepStatus::Success)
-            .inputs(PlanValues::new().json("command", &self.command))
-            .output_value("exit_code", serde_json::json!(self.exit_code))
-            .output_value("accepted_inherited_failure", serde_json::json!(true))
-            .output_value("baseline_red", serde_json::json!(true))
-            .output_value(
-                "failure_origin",
-                serde_json::json!("inherited_infrastructure"),
+    pub(crate) fn baseline_red(&self) -> bool {
+        matches!(
+            self.status,
+            AgentTaskGateStatus::Failed | AgentTaskGateStatus::AcceptedInheritedFailure
+        ) && self.failure_evidence.as_ref().is_none_or(|evidence| {
+            !matches!(
+                evidence.classification,
+                AgentTaskGateFailureClassification::GateDeclaration
+                    | AgentTaskGateFailureClassification::ZeroTestsSelected
             )
-            .gate_result(gate_result)
-            .build();
+        }) && self.baseline_comparison.as_ref().is_some_and(|comparison| {
+            comparison.result == AgentTaskGateDifferentialResult::BaselineRed
+        })
     }
 }
 

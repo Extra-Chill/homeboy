@@ -1061,12 +1061,7 @@ fn validate_finalization_gates(gates: &[HomeboyGateResult]) -> Result<()> {
     }
     let red: Vec<String> = gates
         .iter()
-        .filter(|gate| {
-            !matches!(
-                gate.status,
-                HomeboyGateStatus::Passed | HomeboyGateStatus::AcceptedInheritedFailure
-            )
-        })
+        .filter(|gate| gate.status != HomeboyGateStatus::Passed)
         .map(|gate| format!("{}={:?}", gate.name, gate.status))
         .collect();
     if !red.is_empty() {
