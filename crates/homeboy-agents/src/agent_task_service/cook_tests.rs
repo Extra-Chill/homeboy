@@ -14151,6 +14151,166 @@ fn green_incomplete_cook_publishes_partial_and_tracks_remaining_scope() {
     });
 }
 
+/// #19807: every publish entry asks the one derived candidate proof, so a
+/// baseline-red candidate passes all four and a failed candidate is refused
+/// by all four with the same regate refusal.
+#[test]
+fn every_publish_entry_makes_the_same_candidate_proof_decision() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let cook_id = "cook-candidate-proof-19807";
+        let run_id = "cook-candidate-proof-19807-attempt-1";
+        let target = tempfile::tempdir().unwrap();
+        let mut options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
+        options.identity.initial_run_id = run_id.into();
+        options.identity.initial_plan.tasks[0].executor.model = Some("fixture-model".into());
+        options.workspace.source_refs = vec!["https://github.com/o/tracker/issues/1".into()];
+        persist_initial_recipe(&options).unwrap();
+        agent_task_lifecycle::submit_plan(&options.identity.initial_plan, Some(run_id)).unwrap();
+        agent_task_lifecycle::record_cook_attempt_in_store(
+            &test_lifecycle_store(),
+            cook_id,
+            1,
+            run_id,
+        )
+        .unwrap();
+        let mut aggregate = review_form_aggregate(&options.identity.initial_plan);
+        aggregate.outcomes[0].outputs["review_form"]["completion"] =
+            serde_json::json!("incomplete");
+        aggregate.outcomes[0].outputs["review_form"]["incomplete_reason"] =
+            serde_json::json!("Live acceptance unavailable in sandbox.");
+        test_lifecycle_store()
+            .record_run_aggregate(run_id, &options.identity.initial_plan, &aggregate)
+            .unwrap();
+
+        let green = promotion_with_existing_path(run_id, target.path());
+        let mut inherited = green.clone();
+        inherited.status = AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed);
+        let gate = &mut inherited.deterministic_gates[0];
+        gate.status = crate::agent_task_gate::AgentTaskGateStatus::AcceptedInheritedFailure;
+        gate.exit_code = 1;
+        gate.failure_evidence = Some(crate::agent_task_gate::AgentTaskGateFailureEvidence {
+            classification:
+                crate::agent_task_gate::AgentTaskGateFailureClassification::CandidateCode,
+            summary: "inherited candidate failure".to_string(),
+            command: "cargo test".to_string(),
+            exit_code: 1,
+            stdout_tail: String::new(),
+            stderr_tail: String::new(),
+            failed_tests: Vec::new(),
+            agent_feedback: String::new(),
+            diagnostics: Vec::new(),
+        });
+        gate.baseline_comparison = Some(crate::agent_task_gate::AgentTaskGateBaselineComparison {
+            base_ref: "main".to_string(),
+            exit_code: 1,
+            failure_fingerprint: "inherited".to_string(),
+            matches_candidate_failure: true,
+            result: crate::agent_task_gate::AgentTaskGateDifferentialResult::BaselineRed,
+            diagnostic: None,
+            failure_attribution: None,
+        });
+        inherited.normalize_gate_outcome();
+        assert!(inherited.finalization_eligible());
+        let mut failed = green.clone();
+        failed.status = AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed);
+        failed.deterministic_gates[0].status = crate::agent_task_gate::AgentTaskGateStatus::Failed;
+        failed.deterministic_gates[0].exit_code = 1;
+
+        const REFUSAL: &str = "candidate gates are not finalization-eligible";
+        // A decision is either publication or the candidate-proof refusal.
+        let refusal = |result: Result<()>| match result {
+            Ok(()) => None,
+            Err(error) if error.message.contains(REFUSAL) => Some(error.message),
+            Err(error) => panic!("unexpected non-proof refusal: {error:?}"),
+        };
+        // The refused candidate runs first: the passing one publishes.
+        for (name, candidate) in [("failed", &failed), ("inherited", &inherited)] {
+            agent_task_lifecycle::record_promotion(
+                run_id,
+                serde_json::to_value(candidate).unwrap(),
+            )
+            .unwrap();
+            let backend = || CaptureBackend {
+                synthetic_gate_proof: Some(candidate.clone()),
+                ..Default::default()
+            };
+            let decisions = [
+                (
+                    "cook finalize",
+                    refusal(
+                        finalize_or_load_cook_pr_with_backend(
+                            &options,
+                            run_id,
+                            candidate,
+                            &mut backend(),
+                        )
+                        .map(drop),
+                    ),
+                ),
+                (
+                    "recover publish",
+                    refusal(
+                        recover_cook_pr_with_backend_and_review_form(
+                            run_id,
+                            &Default::default(),
+                            true,
+                            &mut backend(),
+                        )
+                        .map(drop),
+                    ),
+                ),
+                (
+                    "publish evidence",
+                    refusal(
+                        super::super::cook_promotion::publish_operator_verified_cook_with(
+                            run_id,
+                            &crate::agent_task_service::CookPublishRequest {
+                                evidence: Some("Live acceptance passed.".into()),
+                                ..Default::default()
+                            },
+                            true,
+                            &mut backend(),
+                        )
+                        .map(drop),
+                    ),
+                ),
+                (
+                    "publish partial",
+                    refusal(
+                        super::super::cook_promotion::publish_partial_cook_with(
+                            run_id,
+                            &crate::agent_task_service::CookPublishRequest {
+                                partial: true,
+                                ..Default::default()
+                            },
+                            true,
+                            &mut backend(),
+                            &mut |args: &[&str]| panic!("unexpected tracker call {args:?}"),
+                        )
+                        .map(drop),
+                    ),
+                ),
+            ];
+            for (entry, decision) in &decisions {
+                assert_eq!(
+                    decision, &decisions[0].1,
+                    "{name}: {entry} disagrees with cook finalize"
+                );
+            }
+            match name {
+                "inherited" => assert_eq!(decisions[0].1, None, "{decisions:?}"),
+                _ => assert!(
+                    decisions[0]
+                        .1
+                        .as_deref()
+                        .is_some_and(|message| message.contains("--regate [--verify '<COMMAND>']")),
+                    "{decisions:?}"
+                ),
+            }
+        }
+    });
+}
+
 #[test]
 fn malformed_agent_review_form_recovers_by_publishing_a_supplied_form() {
     homeboy_core::test_support::with_isolated_home(|_| {

@@ -1422,77 +1422,6 @@ fn validate_legacy_replacement_candidate_checkout(
     Ok(())
 }
 
-/// Name the gate(s) that kept a replacement proof from being green, with
-/// bounded output tails, so operators can act without re-reading the run.
-fn replacement_green_gate_status_error(
-    run_id: &str,
-    replacement: &AgentTaskPromotionReport,
-) -> Error {
-    const TAIL_LINES: usize = 40;
-    let failing = replacement
-        .finalization_blocking_gates()
-        .collect::<Vec<_>>();
-    let tail = |captured: &str, evidence: Option<&str>| {
-        let source = if captured.is_empty() {
-            evidence.unwrap_or_default()
-        } else {
-            captured
-        };
-        bounded_gate_detail(&crate::agent_task_gate::text_tail(source, TAIL_LINES))
-    };
-    let failing_gates = failing
-        .iter()
-        .map(|gate| {
-            let evidence = gate.failure_evidence.as_ref();
-            let executed = gate.skip_reason.is_none()
-                && !matches!(
-                    gate.status,
-                    crate::agent_task_gate::AgentTaskGateStatus::Skipped
-                        | crate::agent_task_gate::AgentTaskGateStatus::Deferred
-                        | crate::agent_task_gate::AgentTaskGateStatus::Unavailable
-                );
-            serde_json::json!({
-                "gate_id": gate.id,
-                "status": gate.status,
-                "exit_code": gate.exit_code,
-                "termination": gate.termination,
-                "executed": executed,
-                "skip_reason": gate.skip_reason,
-                "stdout_tail": tail(&gate.stdout, evidence.map(|e| e.stdout_tail.as_str())),
-                "stderr_tail": tail(&gate.stderr, evidence.map(|e| e.stderr_tail.as_str())),
-            })
-        })
-        .collect::<Vec<_>>();
-    let suffix = match failing.first() {
-        Some(gate) if failing_gates[0]["executed"] == false => format!(
-            " (gate `{}` {}: {})",
-            gate.id,
-            failing_gates[0]["status"].as_str().unwrap_or("unavailable"),
-            gate.skip_reason
-                .as_ref()
-                .map(|skip| skip.reason.as_str())
-                .filter(|reason| !reason.is_empty())
-                .unwrap_or_else(|| failing_gates[0]["stderr_tail"].as_str().unwrap_or_default()),
-        ),
-        Some(gate) => format!(" (gate `{}` exited {})", gate.id, gate.exit_code),
-        None => String::new(),
-    };
-    let mut error = Error::validation_invalid_argument(
-        "replacement_gate_proof",
-        format!(
-            "replacement proof is not finalization-eligible: failed `green_gate_status`{suffix}"
-        ),
-        Some(run_id.to_string()),
-        None,
-    );
-    error.details["failed_eligibility_predicate"] = serde_json::json!("green_gate_status");
-    if let Some(gate) = failing.first() {
-        error.details["gate_id"] = serde_json::json!(gate.id);
-    }
-    error.details["failing_gates"] = serde_json::json!(failing_gates);
-    error
-}
-
 /// Admission and recovery share the same gate facts: an accepted replacement
 /// must be able to hydrate a reviewer-runnable finalization dossier.
 fn validate_replacement_proof_finalization_eligibility(
@@ -1522,9 +1451,7 @@ fn validate_replacement_proof_finalization_eligibility(
     if replacement.verified_base.is_none() {
         return Err(failed("verified_base", None));
     }
-    if !replacement.finalization_eligible() {
-        return Err(replacement_green_gate_status_error(run_id, replacement));
-    }
+    super::candidate_proof::candidate_gate_proof(run_id, replacement)?;
     let candidate_checkout = replacement.provenance.get("candidate_checkout");
     for gate in &replacement.deterministic_gates {
         if gate.command.is_empty() {
@@ -2680,18 +2607,8 @@ pub(crate) fn finalize_or_load_cook_pr_with_backend_with_stores<
         && promotion.status
             == crate::agent_task_promotion::AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
         && !promotion.changed_files.is_empty();
-    if !(promotion.finalization_eligible() || failed_draft) {
-        return Err(Error::validation_invalid_argument(
-            "promotion",
-            format!(
-                "agent-task cook finalization requires green gates or proven inherited baseline failures; inspect the blocking gates with `homeboy agent-task status {successful_run_id}`, then run `homeboy agent-task recover {successful_run_id}`"
-            ),
-            Some(successful_run_id.to_string()),
-            Some(vec![
-                format!("homeboy agent-task status {successful_run_id}"),
-                format!("homeboy agent-task recover {successful_run_id}"),
-            ]),
-        ));
+    if !failed_draft {
+        super::candidate_proof::candidate_gate_proof(successful_run_id, &promotion)?;
     }
     let finalization = cook_finalization_options_with_stores(
         store,
@@ -3275,14 +3192,7 @@ fn recover_cook_pr_with_receipt<B: AgentTaskPrFinalizationBackend>(
             return Ok(receipt);
         }
     }
-    let promotion = persisted_promotion_for_attempt(&run_id)?.ok_or_else(|| {
-        Error::validation_invalid_argument(
-            "cook_delivery.artifacts.promotion",
-            "recovery requires the attempt's persisted applied promotion",
-            Some(run_id.clone()),
-            None,
-        )
-    })?;
+    let promotion = super::candidate_proof(&run_id)?.promotion;
     let mut options = super::cook_recipe::reconstruct_options_without_dispatcher(&recipe)?;
     // The operator's recovery `--title` is the operator title publication
     // already ranks first; the title policy still validates it.
@@ -3300,22 +3210,6 @@ fn recover_cook_pr_with_receipt<B: AgentTaskPrFinalizationBackend>(
         })?;
         options.finalization.base = verified_base.base.clone();
         options.finalization.head = promotion.target.branch.clone();
-    }
-    // Normalize historical status from the same authoritative eligibility rule
-    // used by fresh Cook; recovery never executes gates to refresh this view.
-    let recovery_outcome = promotion.gate_outcome();
-    if !promotion.finalization_eligible()
-        || !(recovery_outcome.status == AgentTaskPromotionStatus::Applied
-            || (recovery_outcome.status == AgentTaskPromotionStatus::VerifiedNoChanges
-                && !promotion.changed_files.is_empty()))
-    {
-        let next_command = format!("homeboy agent-task status {run_id}");
-        return Err(Error::validation_invalid_argument(
-            "cook_delivery.artifacts.promotion.status",
-            format!("persisted gates are not finalization-eligible; inspect the blocking gate evidence with `{next_command}`"),
-            Some(run_id.clone()),
-            Some(vec![next_command]),
-        ));
     }
     // A supplied form replaces the agent's form whatever its state; the
     // agent's form is never consulted alongside it (#16441).
@@ -3482,14 +3376,7 @@ fn recover_verified_no_change_finalization(
                 None,
             )
         })?;
-    if !promotion.finalization_eligible() {
-        return Err(Error::validation_invalid_argument(
-            "cook_delivery.artifacts.promotion",
-            "verified no-change recovery requires green deterministic gates",
-            Some(run_id.to_string()),
-            None,
-        ));
-    }
+    super::candidate_proof::candidate_gate_proof(run_id, &promotion)?;
     let selection = canonical_cook_candidate(&recipe.cook_id)
         .filter(|candidate| {
             candidate["incomplete"] != true && candidate["run_id"].as_str() == Some(run_id)
@@ -6780,61 +6667,24 @@ mod replacement_green_gate_status_tests {
     }
 
     #[test]
-    fn non_green_replacement_gate_is_named_with_exit_code_and_bounded_tail() {
-        let stderr = format!(
-            "thread 'it_breaks' panicked: marker-16236 {}",
-            "x".repeat(64 * 1024)
-        );
+    fn non_green_replacement_gate_is_refused_naming_the_blocking_gate() {
         let report = replacement(serde_json::json!([
             {"id": "gate-0", "status": "succeeded", "command": ["sh", "-c", "true"], "exit_code": 0},
-            {"id": "gate-1", "status": "failed", "command": ["sh", "-c", "cargo test"],
-             "exit_code": 101, "stdout": "running 3 tests\ntest it_breaks ... FAILED",
-             "stderr": stderr}
+            {"id": "gate-1", "status": "failed", "command": ["sh", "-c", "cargo test"], "exit_code": 101}
         ]));
 
         let error = validate_replacement_proof_finalization_eligibility("run-16236", &report)
             .expect_err("non-green replacement gate is rejected");
 
+        // Replacement proof is refused by the one candidate-proof rule (#19807).
         assert!(
             error
                 .message
-                .contains("failed `green_gate_status` (gate `gate-1` exited 101)"),
+                .contains("candidate gates are not finalization-eligible (blocking gate `gate-1`)"),
             "{}",
             error.message
         );
-        assert_eq!(
-            error.details["failed_eligibility_predicate"],
-            "green_gate_status"
-        );
-        assert_eq!(error.details["gate_id"], "gate-1");
-        let failing = error.details["failing_gates"]
-            .as_array()
-            .expect("failing gates");
-        assert_eq!(failing.len(), 1);
-        assert_eq!(failing[0]["gate_id"], "gate-1");
-        assert_eq!(failing[0]["status"], "failed");
-        assert_eq!(failing[0]["exit_code"], 101);
-        assert_eq!(failing[0]["executed"], true);
-        assert!(failing[0]["stdout_tail"]
-            .as_str()
-            .unwrap()
-            .contains("it_breaks ... FAILED"));
-        let tail = failing[0]["stderr_tail"].as_str().unwrap();
-        assert!(tail.contains("marker-16236"));
-        assert!(tail.len() <= 4096 + "…[truncated]".len());
-    }
-
-    #[test]
-    fn unexecuted_replacement_names_status_and_transport_cause() {
-        let report = replacement(serde_json::json!([
-            {"id": "gate-1", "status": "unavailable", "command": ["true"],
-             "exit_code": 0, "stderr": "[runner.lab_transport_failure] Lab gate runner admission is stale or unavailable"}
-        ]));
-        let error = replacement_green_gate_status_error("run", &report);
-        assert!(error.message.contains("unavailable"));
-        assert!(error.message.contains("runner.lab_transport_failure"));
-        assert!(!error.message.contains("exited 0"));
-        assert_eq!(error.details["failing_gates"][0]["executed"], false);
+        assert!(error.message.contains("--regate"), "{}", error.message);
     }
 }
 

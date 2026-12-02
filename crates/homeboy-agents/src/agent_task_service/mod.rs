@@ -7,6 +7,10 @@
 
 pub use crate::agent_task_gate::failure_excerpt::gate_failure_excerpt_from_value;
 
+mod candidate_proof;
+pub use candidate_proof::{
+    candidate_proof, CandidateGateProof, CandidateProof, CandidateProofRefusal, CandidateScope,
+};
 mod cook;
 mod cook_admission;
 mod cook_ci;
