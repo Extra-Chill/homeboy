@@ -192,10 +192,12 @@ fn runner_build_skew(controller: &str, runner: &str) -> Option<RunnerBuildSkew> 
 const LAB_GATE_PUBLIC_MESSAGE: &str =
     "Lab gate transport did not produce verified passing evidence";
 
-/// How long past the gate's own `timeout_seconds` the controller waits for the
-/// runner job's terminal receipt. The runner bounds dependency setup and the
-/// gate command by one deadline of `timeout_seconds` (#16938), so this margin
-/// only has to cover job startup, workspace verification and receipt transfer.
+/// How long past the gate's own budget the controller waits for the runner
+/// job's terminal receipt. The runner bounds dependency setup by
+/// `timeout_seconds` and gives the gate command a fresh `timeout_seconds`
+/// from spawn (#19792), so the controller waits for both plus this margin,
+/// which only has to cover job startup, workspace verification and receipt
+/// transfer.
 /// A gate that runs out of time therefore writes its own TimedOut report well
 /// before the controller would cancel the job.
 const LAB_GATE_RECEIPT_MARGIN: std::time::Duration = std::time::Duration::from_secs(120);
@@ -1066,7 +1068,7 @@ fn execute_owned(
     let terminal = crate::execution::observe_daemon_job_until_terminal_with(
         &request.runner_id,
         job_id,
-        std::time::Duration::from_secs(request.timeout_seconds)
+        std::time::Duration::from_secs(request.timeout_seconds.saturating_mul(2))
             .saturating_add(LAB_GATE_RECEIPT_MARGIN),
         &cancelled,
         &on_status,

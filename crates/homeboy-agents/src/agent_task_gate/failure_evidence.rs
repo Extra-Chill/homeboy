@@ -1,5 +1,18 @@
 use super::*;
 
+/// When and where a supervised gate ran: its execution time since spawn, the
+/// time it waited before spawn (queue, admission, locks, setup), and the host
+/// pressure sampled when supervision stopped it.
+pub(super) struct GateBudgetTiming<'a> {
+    pub executed: Duration,
+    pub queued: Duration,
+    pub host_pressure: &'a serde_json::Value,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "supervision evidence names the command, its output, and its timing"
+)]
 pub(super) fn gate_budget_failure_evidence(
     command: &str,
     exit_code: i32,
@@ -8,11 +21,20 @@ pub(super) fn gate_budget_failure_evidence(
     termination: AgentTaskGateTermination,
     progress_instrumented: bool,
     budget: Option<Duration>,
+    timing: &GateBudgetTiming<'_>,
 ) -> Option<AgentTaskGateFailureEvidence> {
     let cause = match termination {
         AgentTaskGateTermination::TimedOut => format!(
-            "wall-clock limit of {} ms exceeded; killed (timed_out)",
-            budget.unwrap_or_default().as_millis()
+            "wall-clock limit of {} ms exceeded; killed (timed_out); executed {} ms after {} ms queued before spawn (not charged to the budget); host at kill: {}{}",
+            budget.unwrap_or_default().as_millis(),
+            timing.executed.as_millis(),
+            timing.queued.as_millis(),
+            telemetry::host_pressure_summary(timing.host_pressure),
+            if telemetry::host_contended(timing.host_pressure) {
+                "; infrastructure contention, not a hang"
+            } else {
+                ""
+            }
         ),
         AgentTaskGateTermination::NoProgress => format!(
             "{} for {} ms; killed (no_progress)",
