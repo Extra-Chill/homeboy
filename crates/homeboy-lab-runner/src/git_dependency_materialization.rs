@@ -249,7 +249,8 @@ fn ensure_git_dependency_fresh(
     }
 
     let before = homeboy_core::git::run_git_trimmed(local_path, &["rev-parse", "HEAD"])?;
-    let branch = homeboy_core::git::current_branch(local_path);
+    let branch =
+        homeboy_core::git::run_git_trimmed(local_path, &["rev-parse", "--abbrev-ref", "HEAD"]).ok();
     if branch.as_deref() == Some("HEAD") && pinned_ref.is_none() {
         let freshness = DependencyFreshness::at_head(
             DependencyUpdateStatus::DetachedUnpinned,

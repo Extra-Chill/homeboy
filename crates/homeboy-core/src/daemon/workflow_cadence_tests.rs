@@ -475,7 +475,7 @@ fn a_branch_change_starts_exactly_one_instance_after_the_debounce() {
         register_workflow_job_driver();
         let repo = home.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
-        homeboy_test_support::git::run(&repo, &["init", "-q"]);
+        homeboy_test_support::git::init(&repo);
         homeboy_test_support::git::run(&repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
         let runs = home.path().join("runs.log");
         let mut request = template(

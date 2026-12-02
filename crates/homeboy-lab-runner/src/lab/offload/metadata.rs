@@ -656,7 +656,10 @@ pub(crate) fn lab_source_checkout_metadata(source_path: &Path) -> serde_json::Va
     let git_branch = homeboy_core::git::run_git_trimmed(source_path, &["branch", "--show-current"])
         .ok()
         .filter(|value| !value.is_empty())
-        .or_else(|| homeboy_core::git::current_branch(source_path));
+        .or_else(|| {
+            homeboy_core::git::run_git_trimmed(source_path, &["rev-parse", "--abbrev-ref", "HEAD"])
+                .ok()
+        });
     let git_sha = homeboy_core::git::head_sha(source_path).filter(|value| !value.is_empty());
     let git_remote = homeboy_core::git::output_allow_empty(
         source_path,

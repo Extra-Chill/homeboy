@@ -74,14 +74,17 @@ impl<'a> GitFixture<'a> {
         env: &[(&str, impl AsRef<std::ffi::OsStr>)],
     ) -> std::io::Result<Output> {
         let mut command = Command::new("git");
-        command.args(args).current_dir(self.repo);
+        command.current_dir(self.repo);
+        // A leading `-c` identity is a default: repository config is outranked,
+        // but a caller's own later `-c user.*` (e.g. a Cook author) still wins.
         if let Some((name, email)) = self.identity {
             command
-                .env("GIT_AUTHOR_NAME", name)
-                .env("GIT_AUTHOR_EMAIL", email)
-                .env("GIT_COMMITTER_NAME", name)
-                .env("GIT_COMMITTER_EMAIL", email);
+                .arg("-c")
+                .arg(format!("user.name={name}"))
+                .arg("-c")
+                .arg(format!("user.email={email}"));
         }
+        command.args(args);
         command
             .envs(env.iter().map(|(key, value)| (key, value.as_ref())))
             .output()

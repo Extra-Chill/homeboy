@@ -11,7 +11,7 @@ struct Cli {
 fn fixture(home: &Path, mode: &str) -> (std::path::PathBuf, String, String) {
     let repo = home.join("candidate");
     fs::create_dir_all(&repo).unwrap();
-    homeboy_test_support::git::output(&repo, &["init", "-q"]);
+    homeboy_test_support::git::init(&repo);
     fs::write(repo.join("source.txt"), "base\n").unwrap();
     homeboy_test_support::git::output(&repo, &["add", "."]);
     homeboy_test_support::git::output(&repo, &["commit", "-qm", "base"]);

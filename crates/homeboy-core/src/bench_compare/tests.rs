@@ -187,7 +187,7 @@ fn results_reject_missing_empty_and_skipped_evaluation() {
 #[test]
 fn concurrent_compares_own_refs_and_candidate_files_and_fail_closed() {
     let repo = tempfile::tempdir().unwrap();
-    homeboy_test_support::git::run(repo.path(), &["init", "--quiet"]);
+    homeboy_test_support::git::init(repo.path());
     std::fs::write(repo.path().join("candidate"), "committed").unwrap();
     homeboy_test_support::git::run(repo.path(), &["add", "."]);
     homeboy_test_support::git::run(repo.path(), &["commit", "--quiet", "-m", "fixture"]);
@@ -264,7 +264,7 @@ fn concurrent_compares_own_refs_and_candidate_files_and_fail_closed() {
 fn compare_runs_both_sides_and_leaves_no_processes_or_worktrees() {
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();
-    homeboy_test_support::git::run(root, &["init", "--quiet"]);
+    homeboy_test_support::git::init(root);
     std::fs::write(root.join("blocker.txt"), "missing-block\n").unwrap();
     homeboy_test_support::git::run(root, &["add", "."]);
     homeboy_test_support::git::run(root, &["commit", "--quiet", "-m", "base"]);
@@ -384,7 +384,7 @@ fn gate_evidence_round_trips_through_its_marker_line() {
 fn worktree_head_gate_passes_when_unchanged_and_fails_on_regression() {
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();
-    homeboy_test_support::git::run(root, &["init", "--quiet"]);
+    homeboy_test_support::git::init(root);
     std::fs::write(root.join("blocker.txt"), "").unwrap();
     homeboy_test_support::git::run(root, &["add", "."]);
     homeboy_test_support::git::run(root, &["commit", "--quiet", "-m", "base"]);

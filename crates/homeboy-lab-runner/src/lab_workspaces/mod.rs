@@ -1213,7 +1213,9 @@ fn runtime_refresh_source_provenance(path: &Path) -> serde_json::Value {
     let git_branch = homeboy_core::git::run_git_trimmed(path, &["branch", "--show-current"])
         .ok()
         .filter(|value| !value.is_empty())
-        .or_else(|| homeboy_core::git::current_branch(path));
+        .or_else(|| {
+            homeboy_core::git::run_git_trimmed(path, &["rev-parse", "--abbrev-ref", "HEAD"]).ok()
+        });
     let git_sha = homeboy_core::git::head_sha(path).filter(|value| !value.is_empty());
     let git_remote =
         homeboy_core::git::output_allow_empty(path, &["config", "--get", "remote.origin.url"])

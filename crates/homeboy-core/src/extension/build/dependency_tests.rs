@@ -104,7 +104,7 @@ fn disposable_overlapping_dependencies_build_once_and_reuse_content_cache() {
                 "scripts":{"build":["test ! -e build/count && mkdir -p build && echo run > build/count && echo artifact > build/package.txt"]}
             }).to_string()).unwrap();
         }
-        homeboy_test_support::git::run(root.path(), &["init", "-q"]);
+        homeboy_test_support::git::init(root.path());
         homeboy_test_support::git::run(root.path(), &["add", "."]);
         homeboy_test_support::git::run(root.path(), &["commit", "-qm", "fixture"]);
         let mut community = component::try_discover_from_portable(&root.path().join("community"))
