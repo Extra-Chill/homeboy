@@ -856,7 +856,7 @@ fn provider_success_and_enrichment_keep_stable_receipts() {
     reserve_provider_execution_in_store(&lifecycle_store, run_id, &plan.tasks[0], 1)
         .expect("reserved");
     rewrite_record_in_store(&lifecycle_store, run_id, |record| {
-        record.metadata["provider_executions"][0]["owner_pid"] = json!(0);
+        record.metadata["provider_executions"][0]["heartbeat_at"] = json!("2026-07-24T00:00:30Z");
         record.metadata["provider_executions"][0]["launch_context"] = json!({"ok": true});
     })
     .expect("enriched running execution");

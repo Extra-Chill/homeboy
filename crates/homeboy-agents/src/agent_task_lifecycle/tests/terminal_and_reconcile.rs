@@ -3557,8 +3557,11 @@ fn cancel_run_reclaims_stale_running_record() {
     // Reserving provider execution records the libtest process as its owner.
     // Leaving that live PID in this stale-owner fixture makes cancellation
     // terminate every subprocess owned by parallel peer tests (#11897).
-    record.metadata["provider_executions"][0]["owner_pid"] = json!(u32::MAX);
-    record.metadata["provider_executions"][0]["owner_linux_starttime_ticks"] = Value::Null;
+    record.set_run_owner_for_test(StoredRunOwner::for_test(
+        RunOwnerRole::Provider,
+        u32::MAX,
+        None,
+    ));
     lifecycle_store
         .write_record(&record)
         .expect("stored stale record");
@@ -3778,8 +3781,12 @@ fn local_provider_reservation_persists_reusable_owner_identity_before_execution(
     let record = lifecycle_store
         .read_record("owner-identity")
         .expect("record");
+    let owner = record
+        .run_owner(RunOwnerRole::Provider)
+        .expect("provider owner");
+    assert_eq!(owner.process.pid, std::process::id());
+    assert!(owner.process.start_identity.is_some());
     let execution = &record.metadata["provider_executions"][0];
-    assert_eq!(execution["owner_pid"], json!(std::process::id()));
     assert_eq!(
         execution["owner_identity"],
         json!("owner-identity:task-a:1")
@@ -3843,9 +3850,8 @@ fn legacy_provider_reservation_without_owner_proof_remains_joinable() {
             let execution = record.metadata["provider_executions"][0]
                 .as_object_mut()
                 .expect("provider execution object");
-            execution.remove("owner_pid");
-            execution.remove("owner_linux_starttime_ticks");
             execution.remove("owner_identity");
+            record.release_run_owner(&SealedWrite::for_test(), RunOwnerRole::Provider);
         })
         .expect("legacy reservation fixture");
 
@@ -3874,7 +3880,11 @@ fn pid_starttime_mismatch_reclaims_a_reused_provider_pid_without_signalling_it()
         .expect("reserved");
         rewrite_record_for_test("owner-pid-reused", |record| {
             record.set_runner_pid_for_test(u32::MAX);
-            record.metadata["provider_executions"][0]["owner_linux_starttime_ticks"] = json!(0);
+            record.set_run_owner_for_test(StoredRunOwner::for_test(
+                RunOwnerRole::Provider,
+                std::process::id(),
+                Some(homeboy_core::process::ProcessStartIdentity::Linux { starttime_ticks: 0 }),
+            ));
         })
         .expect("reused PID fixture");
 
@@ -3945,8 +3955,11 @@ fn dead_local_provider_owner_terminalizes_running_reservation_once() {
             .expect("start provider owner");
         rewrite_record_for_test("owner-dead", |record| {
             record.set_runner_pid_for_test(u32::MAX);
-            record.metadata["provider_executions"][0]["owner_pid"] = json!(owner.id());
-            record.metadata["provider_executions"][0]["owner_linux_starttime_ticks"] = Value::Null;
+            record.set_run_owner_for_test(StoredRunOwner::for_test(
+                RunOwnerRole::Provider,
+                owner.id(),
+                None,
+            ));
         })
         .expect("provider owner fixture");
         owner.kill().expect("interrupt provider owner");
@@ -4015,9 +4028,8 @@ fn observer_interruption_is_retryable_but_operator_cancellation_stays_terminal()
                 let execution = record.metadata["provider_executions"][0]
                     .as_object_mut()
                     .expect("provider execution");
-                execution.remove("owner_pid");
-                execution.remove("owner_linux_starttime_ticks");
                 execution.remove("owner_identity");
+                record.release_run_owner(&SealedWrite::for_test(), RunOwnerRole::Provider);
             })
             .expect("unverifiable owner");
         }
@@ -4103,8 +4115,11 @@ fn dead_owner_does_not_call_late_provider_success_a_candidate_without_artifact()
             .expect("start provider owner");
         rewrite_record_for_test("owner-late-success", |record| {
             record.set_runner_pid_for_test(u32::MAX);
-            record.metadata["provider_executions"][0]["owner_pid"] = json!(owner.id());
-            record.metadata["provider_executions"][0]["owner_linux_starttime_ticks"] = Value::Null;
+            record.set_run_owner_for_test(StoredRunOwner::for_test(
+                RunOwnerRole::Provider,
+                owner.id(),
+                None,
+            ));
         })
         .expect("provider owner fixture");
         owner.kill().expect("interrupt provider owner");
@@ -4173,9 +4188,8 @@ fn ownerless_terminal_provider_results_converge_once() {
                 let execution = record.metadata["provider_executions"][0]
                     .as_object_mut()
                     .expect("provider execution");
-                for key in ["owner_pid", "owner_linux_starttime_ticks", "owner_identity"] {
-                    execution.remove(key);
-                }
+                execution.remove("owner_identity");
+                record.release_run_owner(&SealedWrite::for_test(), RunOwnerRole::Provider);
             })
             .expect("interrupted foreground owner fixture");
 
@@ -4236,8 +4250,11 @@ fn interrupted_foreground_owner_converges_terminal_provider_failure() {
             .expect("start foreground owner");
         rewrite_record_for_test("provider-failed-owner-dead", |record| {
             record.set_runner_pid_for_test(u32::MAX);
-            record.metadata["provider_executions"][0]["owner_pid"] = json!(owner.id());
-            record.metadata["provider_executions"][0]["owner_linux_starttime_ticks"] = Value::Null;
+            record.set_run_owner_for_test(StoredRunOwner::for_test(
+                RunOwnerRole::Provider,
+                owner.id(),
+                None,
+            ));
         })
         .expect("foreground owner fixture");
         owner.kill().expect("interrupt foreground owner");
@@ -4312,13 +4329,10 @@ fn provider_terminalization_observes_cancellation_that_won_the_race() {
             // The test covers durable ordering, not process signalling. Remove
             // the reservation's libtest PID so cancelling this fixture cannot
             // kill subprocesses belonging to parallel tests (#11897).
-            execution.remove("owner_pid");
-            execution.remove("owner_linux_starttime_ticks");
             execution.remove("owner_identity");
-            record.release_run_owner(
-                &crate::agent_task_lifecycle::SealedWrite::for_test(),
-                crate::agent_task_lifecycle::RunOwnerRole::Runner,
-            );
+            let write = &SealedWrite::for_test();
+            record.release_run_owner(write, RunOwnerRole::Provider);
+            record.release_run_owner(write, RunOwnerRole::Runner);
         })
         .expect("remove ambient test-harness owner");
         cancel_run("provider-terminal-cancel-race", Some("stale owner"))

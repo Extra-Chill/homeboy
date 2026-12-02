@@ -4454,31 +4454,7 @@ fn projected_cook_recovery(
 
 fn project_dead_candidate_adoption(record: &AgentTaskRunRecord) -> AgentTaskRunRecord {
     let mut projected = record.clone();
-    let Some(adoption) = projected.candidate_adoption.as_mut() else {
-        return projected;
-    };
-    if adoption.state != "verification_running"
-        || crate::agent_task_lifecycle::run_owner::RunOwner::process(adoption.owner_pid)
-            .live_pid()
-            .is_some()
-    {
-        return projected;
-    }
-    adoption.state = "interrupted".to_string();
-    adoption.phase = if adoption.gate_process_group.is_some_and(|pgid| {
-        homeboy_engine_primitives::command::process_group_is_running(pgid).unwrap_or(false)
-    }) {
-        "gate_orphaned"
-    } else {
-        "owner_stale"
-    }
-    .to_string();
-    adoption.terminal_error = Some(if adoption.phase == "gate_orphaned" {
-        "adoption controller stopped while its gate process group remains live; cancel the adoption before resuming"
-    } else {
-        "adoption owner process is not running; rerun adopt with the recorded candidate SHA to resume"
-    }
-    .to_string());
+    crate::agent_task_lifecycle::project_interrupted_adoption(&mut projected);
     projected
 }
 
@@ -7341,14 +7317,14 @@ mod tests {
             "metadata": {
                 "provider_executions": [{
                     "state": "running",
-                    "task_id": "provider",
-                    "owner_pid": std::process::id()
+                    "task_id": "provider"
                 }],
                 "cook_progress": {
                     "phase": "provider_execution",
                     "updated_at": "2026-01-01T00:00:05Z"
                 }
-            }
+            },
+            "run_owners": [{ "role": "provider", "pid": std::process::id() }]
         }))
         .expect("record");
         record.metadata["aggregate_absent"] = json!(true);
@@ -10642,11 +10618,15 @@ mod tests {
                 "active_gate": "cargo test",
                 "started_at": "2026-01-01T00:00:00Z",
                 "updated_at": "2026-01-01T00:00:00Z",
-                "owner_pid": u32::MAX,
                 "heartbeat_at": "2026-01-01T00:00:00Z"
             }))
             .expect("candidate adoption"),
         );
+        record.set_run_owner_for_test(crate::agent_task_lifecycle::StoredRunOwner::for_test(
+            crate::agent_task_lifecycle::RunOwnerRole::CandidateAdoption,
+            u32::MAX,
+            None,
+        ));
 
         let resource = project_record(&record, None, None).expect("project stale adoption");
         assert_eq!(resource.candidate.expect("candidate").state, "interrupted");

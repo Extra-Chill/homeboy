@@ -64,7 +64,7 @@ fn cook_alias_status_projects_active_adoption_from_earlier_attempt() {
     )
     .expect("start unrelated adoption");
 
-    let projected = reconcile_status_in_store(
+    let mut projected = reconcile_status_in_store(
         &lifecycle_store,
         cook_id,
         AgentTaskStatusOptions::default(),
@@ -74,6 +74,15 @@ fn cook_alias_status_projects_active_adoption_from_earlier_attempt() {
     .record;
     assert_eq!(projected.run_id, latest.run_id);
     assert_eq!(projected.state(), latest.state());
+    assert!(!project_interrupted_adoption(&mut projected));
+    assert!(projected
+        .run_owner(RunOwnerRole::CandidateAdoption)
+        .is_none());
+    assert!(lifecycle_store
+        .read_record(&earlier.run_id)
+        .expect("source attempt")
+        .run_owner(RunOwnerRole::CandidateAdoption)
+        .is_some());
     assert_eq!(
         projected.adoption_run_id.as_deref(),
         Some(earlier.run_id.as_str())
@@ -310,11 +319,7 @@ fn candidate_adoption_status_persists_running_stale_resume_and_completion() {
             lifecycle_store.roots().data(),
         );
         rewrite_record_for_test(&record.run_id, |record| {
-            record
-                .candidate_adoption
-                .as_mut()
-                .expect("attempt")
-                .owner_pid = u32::MAX;
+            record.release_run_owner(&SealedWrite::for_test(), RunOwnerRole::CandidateAdoption);
         })
     })
     .expect("make owner stale without sleeping");
@@ -390,6 +395,9 @@ fn candidate_adoption_status_persists_running_stale_resume_and_completion() {
     .expect("completed status")
     .record;
     assert_eq!(completed.state(), RunExecutionState::Queued);
+    assert!(completed
+        .run_owner(RunOwnerRole::CandidateAdoption)
+        .is_none());
     let adoption = completed
         .candidate_adoption
         .expect("terminal attempt retained");
@@ -449,11 +457,7 @@ fn candidate_adoption_start_reconciles_dead_owner_without_status_poll() {
             lifecycle_store.roots().data(),
         );
         rewrite_record_for_test(run_id, |record| {
-            record
-                .candidate_adoption
-                .as_mut()
-                .expect("adoption")
-                .owner_pid = u32::MAX;
+            record.release_run_owner(&SealedWrite::for_test(), RunOwnerRole::CandidateAdoption);
         })
     })
     .expect("simulate dead owner");
@@ -516,11 +520,7 @@ fn interrupted_candidate_adoption_can_be_explicitly_replaced_with_audit_history(
             lifecycle_store.roots().data(),
         );
         rewrite_record_for_test(&record.run_id, |record| {
-            record
-                .candidate_adoption
-                .as_mut()
-                .expect("original adoption")
-                .owner_pid = u32::MAX;
+            record.release_run_owner(&SealedWrite::for_test(), RunOwnerRole::CandidateAdoption);
         })
     })
     .unwrap();
@@ -794,11 +794,7 @@ fn candidate_adoption_reconciles_and_cancels_an_orphaned_gate_group() {
     // environment lock can outlive the fake gate under parallel test load.
     lifecycle_store
         .mutate_record(&record.run_id, |record| {
-            record
-                .candidate_adoption
-                .as_mut()
-                .expect("adoption")
-                .owner_pid = u32::MAX;
+            record.release_run_owner(&SealedWrite::for_test(), RunOwnerRole::CandidateAdoption);
             true
         })
         .expect("simulate controller interruption");

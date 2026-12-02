@@ -6005,10 +6005,13 @@ fn diagnose_interrupted_local_owner_names_budget_and_duplication_instead_of_gene
                 "attempt": 1,
                 "backend": "test",
                 "state": "running",
-                "owner_pid": owner.id(),
-                "owner_linux_starttime_ticks": null,
                 "owner_identity": format!("{run_id}:task-a:1"),
             }]);
+            record.set_run_owner_for_test(agent_task_lifecycle::StoredRunOwner::for_test(
+                agent_task_lifecycle::RunOwnerRole::Provider,
+                owner.id(),
+                homeboy_core::process::process_start_identity(owner.id()).unwrap(),
+            ));
             // The interrupted observer is the run's local owner, as in a real Cook.
             record.set_runner_pid_for_test(owner.id());
         })

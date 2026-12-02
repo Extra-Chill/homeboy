@@ -161,9 +161,11 @@ fn multi_attempt_candidate_recoverable_recover_publishes_candidate_sha() {
             .deterministic_gates
             .iter()
             .all(|gate| gate.exit_code == 0));
+        let origin = publication_origin(&target);
         let performer = PublishCandidate(std::sync::Mutex::new(CaptureBackend {
             hydrate_run_id: Some(options.identity.initial_run_id.clone()),
-            committed_sha: Some(sha.to_string()),
+            commit_real: true,
+            push_real: true,
             ..Default::default()
         }));
         let (report, exit) = crate::agent_task_service::recover_cook(
@@ -182,7 +184,43 @@ fn multi_attempt_candidate_recoverable_recover_publishes_candidate_sha() {
         assert!(backend.created);
         assert!(backend.draft, "passing gates do not verify a repro");
         assert!(backend.body.contains("Pi"), "{}", backend.body);
+        assert_published_candidate(&target, origin.path(), &backend, &promotion);
     });
+}
+
+fn publication_origin(target: &Path) -> tempfile::TempDir {
+    let origin = tempfile::tempdir().unwrap();
+    git_output(origin.path(), &["init", "--bare", "-b", "main"]).unwrap();
+    git_output(
+        target,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            origin.path().to_str().unwrap(),
+        ],
+    )
+    .unwrap();
+    git_output(target, &["push", "origin", "main", "fix/8058"]).unwrap();
+    origin
+}
+
+fn assert_published_candidate(
+    target: &Path,
+    origin: &Path,
+    backend: &CaptureBackend,
+    promotion: &AgentTaskPromotionReport,
+) {
+    let published = git_output(origin, &["rev-parse", "refs/heads/fix/8058"]).unwrap();
+    assert_eq!(backend.pushed_sha.as_deref(), Some(published.as_str()));
+    assert_eq!(
+        git_output(target, &["rev-parse", &format!("{published}^{{tree}}")]).unwrap(),
+        promotion.candidate.as_ref().unwrap().tree_sha
+    );
+    assert_eq!(
+        git_output(target, &["rev-parse", &format!("{published}^")]).unwrap(),
+        promotion.verified_base.as_ref().unwrap().sha
+    );
 }
 
 #[test]
@@ -976,7 +1014,7 @@ fn applied_candidate_gate_verdicts_select_a_completing_recovery_step() {
         AgentTaskGateStatus::Failed,
         AgentTaskGateStatus::Succeeded,
     ] {
-        with_own_green_gates(|options, _| {
+        with_own_green_gates(|options, target| {
             let cook = &options.identity.cook_id;
             let run = &options.identity.initial_run_id;
             let store = test_lifecycle_store();
@@ -1046,13 +1084,11 @@ fn applied_candidate_gate_verdicts_select_a_completing_recovery_step() {
                 return;
             }
             assert_eq!(plan.step, CookRecoveryStep::Publish, "{second:?}: {plan:?}");
-            let sha = promotion.provenance["candidate_commit"]["candidate_sha"]
-                .as_str()
-                .unwrap()
-                .to_string();
+            let origin = publication_origin(&target);
             let performer = PublishCandidate(std::sync::Mutex::new(CaptureBackend {
                 hydrate_run_id: Some(run.clone()),
-                committed_sha: Some(sha),
+                commit_real: true,
+                push_real: true,
                 ..Default::default()
             }));
             let (report, exit) =
@@ -1068,6 +1104,7 @@ fn applied_candidate_gate_verdicts_select_a_completing_recovery_step() {
             let backend = performer.0.lock().unwrap();
             assert!(backend.created, "{second:?}");
             assert!(backend.draft, "no verified repro: {second:?}");
+            assert_published_candidate(&target, origin.path(), &backend, &promotion);
             // The inherited failure stays recorded as evidence, not erased.
             let stored = persisted_promotion_for_attempt(run).unwrap().unwrap();
             assert_eq!(stored.deterministic_gates[1].status, second);
