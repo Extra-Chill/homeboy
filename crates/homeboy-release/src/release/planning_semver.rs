@@ -456,7 +456,7 @@ mod tests {
     use homeboy_core::git;
     use homeboy_core::git::SemverBump;
 
-    use homeboy_core::test_support::run_git_command as run_git;
+    use homeboy_test_support::git::run as run_git;
 
     use homeboy_test_support::git::commit_file;
 
@@ -898,11 +898,8 @@ mod tests {
         run_git(work_dir, &["config", "user.name", "Homeboy Test"]);
 
         // Precondition: the release tag is genuinely absent locally.
-        let listed = std::process::Command::new("git")
-            .args(["tag", "-l", "v0.1.18"])
-            .current_dir(work_dir)
-            .output()
-            .expect("git tag -l");
+        let listed =
+            homeboy_test_support::git::GitFixture::new(work_dir).execute(&["tag", "-l", "v0.1.18"]);
         assert!(
             String::from_utf8_lossy(&listed.stdout).trim().is_empty(),
             "tag should be missing locally before the fetch-before-guard step"

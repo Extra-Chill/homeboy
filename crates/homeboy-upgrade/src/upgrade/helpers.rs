@@ -2956,22 +2956,22 @@ pub(crate) fn source_promotion_decision(
         return SourceUpgradeDecision::IdentityUnavailable;
     };
     let active_object = format!("{active_commit}^{{commit}}");
-    let object_exists = Command::new("git")
-        .arg("-C")
-        .arg(source_path)
-        .args(["cat-file", "-e", &active_object])
-        .status()
-        .is_ok_and(|status| status.success());
+    let object_exists = homeboy_core::git::run_git_output(
+        source_path,
+        &["cat-file", "-e", &active_object],
+        "check active source commit",
+    )
+    .is_ok_and(|output| output.status.success());
     if !object_exists {
         return SourceUpgradeDecision::IdentityUnavailable;
     }
 
-    if Command::new("git")
-        .arg("-C")
-        .arg(source_path)
-        .args(["merge-base", "--is-ancestor", active_commit, "HEAD"])
-        .status()
-        .is_ok_and(|status| status.success())
+    if homeboy_core::git::run_git_output(
+        source_path,
+        &["merge-base", "--is-ancestor", active_commit, "HEAD"],
+        "check active source commit",
+    )
+    .is_ok_and(|output| output.status.success())
     {
         SourceUpgradeDecision::DifferentIdentity
     } else {
@@ -3113,7 +3113,6 @@ fn is_lowercase_hex(value: &str, length: usize) -> bool {
 #[cfg(test)]
 mod runner_source_upgrade_tests {
     use super::*;
-    use std::process::Command;
     use tempfile::tempdir;
 
     #[test]
@@ -3670,32 +3669,22 @@ mod runner_source_upgrade_tests {
     #[cfg(unix)]
     #[test]
     fn upgrade_refreshes_shared_linked_root_once() {
-        let git_fixture = |path: &Path, args: &[&str]| {
-            let output = Command::new("git")
-                .arg("-C")
-                .arg(path)
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{args:?}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        };
         homeboy_core::test_support::with_isolated_home(|home| {
             let source = home.path().join("source");
             std::fs::create_dir_all(&source).unwrap();
             for id in ["fixture-a", "fixture-b"] {
                 link_registered_extension(home.path(), id, &source.join(id));
             }
-            git_fixture(&source, &["init", "-b", "main"]);
-            git_fixture(&source, &["config", "user.email", "fixture@example.com"]);
-            git_fixture(&source, &["config", "user.name", "Fixture"]);
-            git_fixture(&source, &["add", "."]);
-            git_fixture(&source, &["commit", "-m", "initial extensions"]);
+            homeboy_test_support::git::run(&source, &["init", "-b", "main"]);
+            homeboy_test_support::git::run(
+                &source,
+                &["config", "user.email", "fixture@example.com"],
+            );
+            homeboy_test_support::git::run(&source, &["config", "user.name", "Fixture"]);
+            homeboy_test_support::git::run(&source, &["add", "."]);
+            homeboy_test_support::git::run(&source, &["commit", "-m", "initial extensions"]);
             let remote = home.path().join("remote.git");
-            git_fixture(
+            homeboy_test_support::git::run(
                 home.path(),
                 &[
                     "clone",
@@ -3704,12 +3693,12 @@ mod runner_source_upgrade_tests {
                     remote.to_str().unwrap(),
                 ],
             );
-            git_fixture(
+            homeboy_test_support::git::run(
                 &source,
                 &["remote", "add", "origin", remote.to_str().unwrap()],
             );
-            git_fixture(&source, &["fetch", "origin"]);
-            git_fixture(
+            homeboy_test_support::git::run(&source, &["fetch", "origin"]);
+            homeboy_test_support::git::run(
                 &source,
                 &["branch", "--set-upstream-to=origin/main", "main"],
             );
@@ -3736,7 +3725,7 @@ mod runner_source_upgrade_tests {
             .unwrap();
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
-            git_fixture(
+            homeboy_test_support::git::run(
                 &source,
                 &[
                     "config",
@@ -4373,10 +4362,8 @@ version = "0.0.0"
         );
         write_source_manifest(source.path(), "1.2.3");
         git(source.path(), &["add", "."]);
-        let commit = Command::new("git")
-            .arg("-C")
-            .arg(source.path())
-            .args([
+        let commit = homeboy_test_support::git::GitFixture::new(source.path()).execute_with_env(
+            &[
                 "-c",
                 "user.name=Homeboy Snapshot",
                 "-c",
@@ -4384,11 +4371,12 @@ version = "0.0.0"
                 "commit",
                 "-m",
                 "Homeboy snapshot snapshot:0123456789abcdef",
-            ])
-            .env("GIT_AUTHOR_DATE", "1970-01-01T00:00:00 +0000")
-            .env("GIT_COMMITTER_DATE", "1970-01-01T00:00:00 +0000")
-            .output()
-            .expect("create synthetic snapshot");
+            ],
+            &[
+                ("GIT_AUTHOR_DATE", "1970-01-01T00:00:00 +0000"),
+                ("GIT_COMMITTER_DATE", "1970-01-01T00:00:00 +0000"),
+            ],
+        );
         assert!(
             commit.status.success(),
             "{}",
@@ -4498,53 +4486,37 @@ mod symlinked_extension_tests {
         }
     }
 
-    fn git_fixture(path: &Path, args: &[&str]) {
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(path)
-            .args(args)
-            .output()
-            .expect("run git fixture command");
-        assert!(
-            output.status.success(),
-            "git {:?} failed: {}{}",
-            args,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
     /// Build a local remote plus a clone of it that is exactly one commit
     /// behind, and a second clone used only to advance the remote. Returns the
     /// tempdir (kept alive by the caller) and the behind clone path.
     fn behind_clone_fixture() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().expect("tempdir");
         let remote = dir.path().join("remote.git");
-        git_fixture(
+        homeboy_test_support::git::run(
             dir.path(),
             &["init", "--bare", "-b", "main", &remote.to_string_lossy()],
         );
 
         let clone = dir.path().join("clone");
-        git_fixture(dir.path(), &["clone", &remote.to_string_lossy(), "clone"]);
-        git_fixture(&clone, &["config", "user.email", "test@example.com"]);
-        git_fixture(&clone, &["config", "user.name", "test"]);
+        homeboy_test_support::git::run(dir.path(), &["clone", &remote.to_string_lossy(), "clone"]);
+        homeboy_test_support::git::run(&clone, &["config", "user.email", "test@example.com"]);
+        homeboy_test_support::git::run(&clone, &["config", "user.name", "test"]);
         std::fs::write(clone.join("wordpress.txt"), "initial").expect("write initial");
-        git_fixture(&clone, &["add", "-A"]);
-        git_fixture(&clone, &["commit", "-m", "initial"]);
-        git_fixture(&clone, &["push", "-u", "origin", "main"]);
+        homeboy_test_support::git::run(&clone, &["add", "-A"]);
+        homeboy_test_support::git::run(&clone, &["commit", "-m", "initial"]);
+        homeboy_test_support::git::run(&clone, &["push", "-u", "origin", "main"]);
 
         let upstream = dir.path().join("upstream");
-        git_fixture(
+        homeboy_test_support::git::run(
             dir.path(),
             &["clone", &remote.to_string_lossy(), "upstream"],
         );
-        git_fixture(&upstream, &["config", "user.email", "test@example.com"]);
-        git_fixture(&upstream, &["config", "user.name", "test"]);
+        homeboy_test_support::git::run(&upstream, &["config", "user.email", "test@example.com"]);
+        homeboy_test_support::git::run(&upstream, &["config", "user.name", "test"]);
         std::fs::write(upstream.join("wordpress.txt"), "advanced").expect("write advanced");
-        git_fixture(&upstream, &["add", "-A"]);
-        git_fixture(&upstream, &["commit", "-m", "advance"]);
-        git_fixture(&upstream, &["push", "origin", "main"]);
+        homeboy_test_support::git::run(&upstream, &["add", "-A"]);
+        homeboy_test_support::git::run(&upstream, &["commit", "-m", "advance"]);
+        homeboy_test_support::git::run(&upstream, &["push", "origin", "main"]);
 
         (dir, clone)
     }

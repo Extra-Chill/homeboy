@@ -1026,7 +1026,7 @@ mod tests {
     use homeboy_core::server::SshClient;
     use tempfile::TempDir;
 
-    use homeboy_core::test_support::run_git_command as run_git;
+    use homeboy_test_support::git::run as run_git;
 
     fn init_source_repo(path: &Path) {
         run_git(path, &["init", "-q", "-b", "main"]);
@@ -1044,19 +1044,14 @@ mod tests {
     }
 
     fn clone_repo(source: &Path, target: &Path) {
-        let output = std::process::Command::new("git")
-            .args([
+        homeboy_test_support::git::run(
+            source,
+            &[
                 "clone",
                 "-q",
                 source.to_str().expect("source path"),
                 target.to_str().expect("target path"),
-            ])
-            .output()
-            .expect("git clone");
-        assert!(
-            output.status.success(),
-            "git clone failed: {}",
-            String::from_utf8_lossy(&output.stderr)
+            ],
         );
     }
 

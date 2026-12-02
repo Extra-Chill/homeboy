@@ -7,7 +7,6 @@ use homeboy_core::git;
 use homeboy_core::plan::{PlanStep, PlanStepStatus};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::process::Command;
 
 pub(super) struct ReleaseExecutionContext<'a> {
     pub(super) component: &'a Component,
@@ -737,17 +736,13 @@ fn remove_ignored_untracked_composer_lock(component_path: &Path) -> Result<()> {
         return Ok(());
     }
 
-    let ignored = Command::new("git")
-        .args(["check-ignore", "-q", "--", COMPOSER_LOCK])
-        .current_dir(component_path)
-        .status()
-        .map_err(|error| {
-            Error::internal_io(
-                error.to_string(),
-                Some("inspect generated Composer lock".to_string()),
-            )
-        })?
-        .success();
+    let ignored = homeboy_core::git::run_git_output(
+        component_path,
+        &["check-ignore", "-q", "--", COMPOSER_LOCK],
+        "inspect generated Composer lock",
+    )?
+    .status
+    .success();
     if !ignored {
         return Ok(());
     }
@@ -1256,8 +1251,8 @@ mod tests {
         homeboy_core::test_support::with_isolated_home(|_| {
             let root = tempfile::tempdir().expect("repo");
             let remote = tempfile::tempdir().expect("remote");
-            run_in(remote.path(), &["git", "init", "--bare", "-q"]);
-            run_in(root.path(), &["git", "init", "-q", "-b", "main"]);
+            homeboy_test_support::git::run(remote.path(), &["init", "--bare", "-q"]);
+            homeboy_test_support::git::run(root.path(), &["init", "-q", "-b", "main"]);
             configure_git_user(root.path());
             std::fs::create_dir_all(root.path().join("packages/example")).expect("component");
             std::fs::create_dir_all(root.path().join("packages/other")).expect("sibling");
@@ -1265,9 +1260,9 @@ mod tests {
                 .expect("component file");
             std::fs::write(root.path().join("packages/other/file"), "excluded")
                 .expect("sibling file");
-            run_in(root.path(), &["git", "add", "."]);
-            run_in(root.path(), &["git", "commit", "-qm", "release"]);
-            run_in(root.path(), &["git", "tag", "source-v1"]);
+            homeboy_test_support::git::run(root.path(), &["add", "."]);
+            homeboy_test_support::git::run(root.path(), &["commit", "-qm", "release"]);
+            homeboy_test_support::git::run(root.path(), &["tag", "source-v1"]);
 
             let mut component = Component {
                 id: "fixture".to_string(),
@@ -1320,9 +1315,9 @@ mod tests {
                 .and_then(|data| data[0].get("source_commit"))
                 .and_then(serde_json::Value::as_str)
                 .is_some());
-            run_in(
+            homeboy_test_support::git::run(
                 remote.path(),
-                &["git", "show-ref", "--verify", "refs/heads/main"],
+                &["show-ref", "--verify", "refs/heads/main"],
             );
         });
     }
@@ -1332,10 +1327,10 @@ mod tests {
         homeboy_core::test_support::with_isolated_home(|_| {
             let repo = tempfile::tempdir().expect("repo");
             std::fs::write(repo.path().join("plugin.php"), "<?php\n").expect("plugin");
-            run_in(repo.path(), &["git", "init", "-q"]);
+            homeboy_test_support::git::run(repo.path(), &["init", "-q"]);
             configure_git_user(repo.path());
-            run_in(repo.path(), &["git", "add", "plugin.php"]);
-            run_in(repo.path(), &["git", "commit", "-qm", "Initial commit"]);
+            homeboy_test_support::git::run(repo.path(), &["add", "plugin.php"]);
+            homeboy_test_support::git::run(repo.path(), &["commit", "-qm", "Initial commit"]);
             let counter = repo.path().join("package-count");
             let package = package_extension(&format!(
                 "n=$(cat '{counter}' 2>/dev/null || echo 0); echo $((n + 1)) > '{counter}'; \
@@ -1396,10 +1391,10 @@ mod tests {
         homeboy_core::test_support::with_isolated_home(|_| {
             let repo = tempfile::tempdir().expect("repo");
             std::fs::write(repo.path().join("VERSION"), "1.2.2\n").expect("version");
-            run_in(repo.path(), &["git", "init", "-q"]);
+            homeboy_test_support::git::run(repo.path(), &["init", "-q"]);
             configure_git_user(repo.path());
-            run_in(repo.path(), &["git", "add", "VERSION"]);
-            run_in(repo.path(), &["git", "commit", "-qm", "Initial commit"]);
+            homeboy_test_support::git::run(repo.path(), &["add", "VERSION"]);
+            homeboy_test_support::git::run(repo.path(), &["commit", "-qm", "Initial commit"]);
             std::fs::write(repo.path().join("VERSION"), "1.2.3\n").expect("release version");
             assert!(tracked_dirty_snapshot(&repo.path().to_string_lossy())
                 .expect("dirty snapshot")
@@ -1461,10 +1456,10 @@ mod tests {
         homeboy_core::test_support::with_isolated_home(|_| {
             let repo = tempfile::tempdir().expect("repo");
             std::fs::write(repo.path().join("plugin.php"), "<?php\n").expect("plugin");
-            run_in(repo.path(), &["git", "init", "-q"]);
+            homeboy_test_support::git::run(repo.path(), &["init", "-q"]);
             configure_git_user(repo.path());
-            run_in(repo.path(), &["git", "add", "plugin.php"]);
-            run_in(repo.path(), &["git", "commit", "-qm", "Initial commit"]);
+            homeboy_test_support::git::run(repo.path(), &["add", "plugin.php"]);
+            homeboy_test_support::git::run(repo.path(), &["commit", "-qm", "Initial commit"]);
             let preexisting = repo.path().join("fixture-previous.tgz");
             std::fs::write(&preexisting, "operator artifact").expect("preexisting artifact");
             let package = package_extension(
@@ -1528,10 +1523,10 @@ mod tests {
         homeboy_core::test_support::with_isolated_home(|_| {
             let repo = tempfile::tempdir().expect("repo");
             std::fs::write(repo.path().join("plugin.php"), "<?php\n").expect("plugin");
-            run_in(repo.path(), &["git", "init", "-q"]);
+            homeboy_test_support::git::run(repo.path(), &["init", "-q"]);
             configure_git_user(repo.path());
-            run_in(repo.path(), &["git", "add", "plugin.php"]);
-            run_in(repo.path(), &["git", "commit", "-qm", "Initial commit"]);
+            homeboy_test_support::git::run(repo.path(), &["add", "plugin.php"]);
+            homeboy_test_support::git::run(repo.path(), &["commit", "-qm", "Initial commit"]);
             let unrelated = repo.path().join("operator.tgz");
             std::fs::write(&unrelated, "operator artifact").expect("unrelated artifact");
             let package = package_extension(
@@ -1620,13 +1615,13 @@ mod tests {
             std::fs::create_dir_all(repo.path().join("agents")).expect("agents");
             std::fs::write(repo.path().join("plugin.php"), "<?php\n").expect("plugin");
             std::fs::write(repo.path().join("agents/runtime.php"), "<?php\n").expect("runtime");
-            run_in(repo.path(), &["git", "init", "-q"]);
+            homeboy_test_support::git::run(repo.path(), &["init", "-q"]);
             configure_git_user(repo.path());
-            run_in(
+            homeboy_test_support::git::run(
                 repo.path(),
-                &["git", "add", "plugin.php", "agents/runtime.php"],
+                &["add", "plugin.php", "agents/runtime.php"],
             );
-            run_in(repo.path(), &["git", "commit", "-qm", "Initial commit"]);
+            homeboy_test_support::git::run(repo.path(), &["commit", "-qm", "Initial commit"]);
             let package = package_extension(
                 "mkdir -p build/stage; cp plugin.php build/stage/plugin.php; (cd build && zip -q fixture.zip stage/plugin.php); printf '[{\"path\":\"build/fixture.zip\",\"type\":\"archive\"}]'",
             );
@@ -1820,7 +1815,7 @@ mod tests {
     #[test]
     fn dependency_preflight_discards_ignored_untracked_composer_lock() {
         let repo = tempfile::tempdir().expect("repo");
-        run_in(repo.path(), &["git", "init", "-q"]);
+        homeboy_test_support::git::run(repo.path(), &["init", "-q"]);
         configure_git_user(repo.path());
         std::fs::write(repo.path().join(".gitignore"), "composer.lock\n").expect("gitignore");
         std::fs::write(
@@ -1833,8 +1828,8 @@ mod tests {
             }}"#,
         )
         .expect("write deps manifest");
-        run_in(repo.path(), &["git", "add", ".gitignore", "homeboy.json"]);
-        run_in(repo.path(), &["git", "commit", "-qm", "Initial commit"]);
+        homeboy_test_support::git::run(repo.path(), &["add", ".gitignore", "homeboy.json"]);
+        homeboy_test_support::git::run(repo.path(), &["commit", "-qm", "Initial commit"]);
         std::fs::write(repo.path().join("composer.lock"), "stale generated lock\n")
             .expect("stale lock");
 
@@ -1933,19 +1928,13 @@ mod tests {
     #[test]
     fn preflight_default_branch_returns_failed_step_on_feature_branch() {
         let temp = tempfile::tempdir().expect("tempdir");
-        run_in(temp.path(), &["git", "init", "-q"]);
-        run_in(
-            temp.path(),
-            &["git", "config", "user.email", "test@example.com"],
-        );
-        run_in(temp.path(), &["git", "config", "user.name", "Test"]);
+        homeboy_test_support::git::run(temp.path(), &["init", "-q"]);
+        homeboy_test_support::git::run(temp.path(), &["config", "user.email", "test@example.com"]);
+        homeboy_test_support::git::run(temp.path(), &["config", "user.name", "Test"]);
         std::fs::write(temp.path().join("README.md"), "fixture\n").expect("write fixture");
-        run_in(temp.path(), &["git", "add", "."]);
-        run_in(
-            temp.path(),
-            &["git", "commit", "-q", "-m", "Initial commit"],
-        );
-        run_in(temp.path(), &["git", "checkout", "-q", "-b", "feature"]);
+        homeboy_test_support::git::run(temp.path(), &["add", "."]);
+        homeboy_test_support::git::run(temp.path(), &["commit", "-q", "-m", "Initial commit"]);
+        homeboy_test_support::git::run(temp.path(), &["checkout", "-q", "-b", "feature"]);
 
         let component = Component {
             id: "fixture".to_string(),
@@ -1980,14 +1969,11 @@ mod tests {
     #[test]
     fn head_preflight_recovers_with_the_persisted_release_notes_file() {
         let temp = tempfile::tempdir().expect("tempdir");
-        run_in(temp.path(), &["git", "init", "-q"]);
+        homeboy_test_support::git::run(temp.path(), &["init", "-q"]);
         configure_git_user(temp.path());
         std::fs::write(temp.path().join("README.md"), "fixture\n").expect("write fixture");
-        run_in(temp.path(), &["git", "add", "."]);
-        run_in(
-            temp.path(),
-            &["git", "commit", "-q", "-m", "Initial commit"],
-        );
+        homeboy_test_support::git::run(temp.path(), &["add", "."]);
+        homeboy_test_support::git::run(temp.path(), &["commit", "-q", "-m", "Initial commit"]);
         std::fs::create_dir(temp.path().join("build")).expect("create build directory");
         std::fs::write(temp.path().join("build/v1.2.3-release-notes.md"), "notes\n")
             .expect("write persisted notes");
@@ -2032,31 +2018,24 @@ mod tests {
         let checkout = temp.path().join("checkout");
         let remote_str = remote.to_string_lossy().to_string();
 
-        run_in(
+        homeboy_test_support::git::run(
             temp.path(),
-            &[
-                "git",
-                "init",
-                "--bare",
-                "--initial-branch",
-                "main",
-                &remote_str,
-            ],
+            &["init", "--bare", "--initial-branch", "main", &remote_str],
         );
-        run_in(temp.path(), &["git", "clone", &remote_str, "seed"]);
+        homeboy_test_support::git::run(temp.path(), &["clone", &remote_str, "seed"]);
         configure_git_user(&seed);
         std::fs::write(seed.join("README.md"), "fixture\n").expect("write fixture");
-        run_in(&seed, &["git", "add", "."]);
-        run_in(&seed, &["git", "commit", "-q", "-m", "Initial commit"]);
-        run_in(&seed, &["git", "push", "-q", "origin", "main"]);
+        homeboy_test_support::git::run(&seed, &["add", "."]);
+        homeboy_test_support::git::run(&seed, &["commit", "-q", "-m", "Initial commit"]);
+        homeboy_test_support::git::run(&seed, &["push", "-q", "origin", "main"]);
 
-        run_in(temp.path(), &["git", "clone", &remote_str, "checkout"]);
+        homeboy_test_support::git::run(temp.path(), &["clone", &remote_str, "checkout"]);
         configure_git_user(&checkout);
 
         std::fs::write(seed.join("README.md"), "fixture\nsecond\n").expect("write update");
-        run_in(&seed, &["git", "add", "."]);
-        run_in(&seed, &["git", "commit", "-q", "-m", "Second commit"]);
-        run_in(&seed, &["git", "push", "-q", "origin", "main"]);
+        homeboy_test_support::git::run(&seed, &["add", "."]);
+        homeboy_test_support::git::run(&seed, &["commit", "-q", "-m", "Second commit"]);
+        homeboy_test_support::git::run(&seed, &["push", "-q", "origin", "main"]);
 
         let component = Component {
             id: "fixture".to_string(),
@@ -2186,7 +2165,7 @@ mod tests {
     #[test]
     fn quality_preflight_reports_phase_that_dirties_tracked_files() {
         let temp = tempfile::tempdir().expect("tempdir");
-        run_in(temp.path(), &["git", "init", "-q"]);
+        homeboy_test_support::git::run(temp.path(), &["init", "-q"]);
         configure_git_user(temp.path());
         std::fs::write(temp.path().join("tracked.txt"), "clean\n").expect("write tracked file");
         std::fs::create_dir(temp.path().join("scripts")).expect("create scripts dir");
@@ -2195,11 +2174,8 @@ mod tests {
             "printf 'dirty\\n' > tracked.txt\n",
         )
         .expect("write test script");
-        run_in(temp.path(), &["git", "add", "."]);
-        run_in(
-            temp.path(),
-            &["git", "commit", "-q", "-m", "Initial commit"],
-        );
+        homeboy_test_support::git::run(temp.path(), &["add", "."]);
+        homeboy_test_support::git::run(temp.path(), &["commit", "-q", "-m", "Initial commit"]);
 
         let component = Component {
             id: "fixture".to_string(),
@@ -2438,7 +2414,7 @@ mod tests {
     #[test]
     fn version_step_uses_planned_bump_input() {
         let temp = tempfile::tempdir().expect("tempdir");
-        run_in(temp.path(), &["git", "init", "-q"]);
+        homeboy_test_support::git::run(temp.path(), &["init", "-q"]);
         configure_git_user(temp.path());
         std::fs::write(
             temp.path().join("plugin.php"),
@@ -2450,8 +2426,8 @@ mod tests {
             "# Changelog\n\n## Unreleased\n\n- Planned bump fixture\n",
         )
         .expect("write changelog");
-        run_in(temp.path(), &["git", "add", "."]);
-        run_in(temp.path(), &["git", "commit", "-q", "-m", "initial"]);
+        homeboy_test_support::git::run(temp.path(), &["add", "."]);
+        homeboy_test_support::git::run(temp.path(), &["commit", "-q", "-m", "initial"]);
         let component = Component {
             id: "fixture".to_string(),
             local_path: temp.path().to_string_lossy().to_string(),
@@ -2501,7 +2477,7 @@ mod tests {
     fn planned_release_tag_name_rejects_unreachable_higher_tag() {
         let temp = tempfile::tempdir().expect("tempdir");
         let root = temp.path();
-        run_in(root, &["git", "init", "-q"]);
+        homeboy_test_support::git::run(root, &["init", "-q"]);
         configure_git_user(root);
         let component_dir = root.join("packages/fixture");
         std::fs::create_dir_all(&component_dir).expect("create component dir");
@@ -2510,20 +2486,20 @@ mod tests {
             "{\"version\":\"0.1.0\"}\n",
         )
         .expect("write version file");
-        run_in(root, &["git", "add", "packages/fixture/fixture.json"]);
-        run_in(root, &["git", "commit", "-q", "-m", "chore: initial"]);
-        run_in(root, &["git", "branch", "-M", "main"]);
-        run_in(root, &["git", "tag", "fixture-v0.1.0"]);
-        run_in(root, &["git", "checkout", "-q", "-b", "release-v0.2.0"]);
+        homeboy_test_support::git::run(root, &["add", "packages/fixture/fixture.json"]);
+        homeboy_test_support::git::run(root, &["commit", "-q", "-m", "chore: initial"]);
+        homeboy_test_support::git::run(root, &["branch", "-M", "main"]);
+        homeboy_test_support::git::run(root, &["tag", "fixture-v0.1.0"]);
+        homeboy_test_support::git::run(root, &["checkout", "-q", "-b", "release-v0.2.0"]);
         std::fs::write(
             component_dir.join("fixture.json"),
             "{\"version\":\"0.2.0\"}\n",
         )
         .expect("write release version");
-        run_in(root, &["git", "add", "packages/fixture/fixture.json"]);
-        run_in(root, &["git", "commit", "-q", "-m", "release: v0.2.0"]);
-        run_in(root, &["git", "tag", "fixture-v0.2.0"]);
-        run_in(root, &["git", "checkout", "-q", "main"]);
+        homeboy_test_support::git::run(root, &["add", "packages/fixture/fixture.json"]);
+        homeboy_test_support::git::run(root, &["commit", "-q", "-m", "release: v0.2.0"]);
+        homeboy_test_support::git::run(root, &["tag", "fixture-v0.2.0"]);
+        homeboy_test_support::git::run(root, &["checkout", "-q", "main"]);
 
         let component = Component {
             id: "fixture".to_string(),
@@ -2706,21 +2682,6 @@ mod tests {
         }
     }
 
-    fn run_in(dir: &std::path::Path, args: &[&str]) {
-        let output = std::process::Command::new(args[0])
-            .args(&args[1..])
-            .current_dir(dir)
-            .output()
-            .expect("spawn command");
-        assert!(
-            output.status.success(),
-            "command {:?} failed: stdout={:?} stderr={:?}",
-            args,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-    }
-
     fn run_output(dir: &std::path::Path, args: &[&str]) -> String {
         let output = std::process::Command::new(args[0])
             .args(&args[1..])
@@ -2738,7 +2699,7 @@ mod tests {
     }
 
     fn configure_git_user(dir: &std::path::Path) {
-        run_in(dir, &["git", "config", "user.email", "test@example.com"]);
-        run_in(dir, &["git", "config", "user.name", "Test"]);
+        homeboy_test_support::git::run(dir, &["config", "user.email", "test@example.com"]);
+        homeboy_test_support::git::run(dir, &["config", "user.name", "Test"]);
     }
 }

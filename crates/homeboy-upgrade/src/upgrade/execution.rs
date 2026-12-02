@@ -1594,7 +1594,14 @@ pub(crate) fn resolve_source_workspace(source_path: Option<&Path>) -> Result<Pat
 pub(crate) fn prepare_source_workspace_for_upgrade(
     workspace_root: &Path,
 ) -> Result<Option<String>> {
-    if !git_command_success(workspace_root, &["rev-parse", "--is-inside-work-tree"])? {
+    if !run_git_output(
+        workspace_root,
+        &["rev-parse", "--is-inside-work-tree"],
+        "prepare source checkout",
+    )?
+    .status
+    .success()
+    {
         return Ok(None);
     }
 
@@ -1606,7 +1613,11 @@ pub(crate) fn prepare_source_workspace_for_upgrade(
 }
 
 fn ensure_clean_source_workspace(workspace_root: &Path) -> Result<()> {
-    let status = git_command_stdout(workspace_root, &["status", "--porcelain"])?;
+    let status = run_git(
+        workspace_root,
+        &["status", "--porcelain"],
+        "prepare source checkout",
+    )?;
     if status.trim().is_empty() {
         return Ok(());
     }
@@ -1639,18 +1650,6 @@ fn source_workspace_revision(workspace_root: &Path) -> Result<String> {
     Ok(revision)
 }
 
-fn git_command_success(workspace_root: &Path, args: &[&str]) -> Result<bool> {
-    Ok(
-        run_git_output(workspace_root, args, "prepare source checkout")?
-            .status
-            .success(),
-    )
-}
-
-fn git_command_stdout(workspace_root: &Path, args: &[&str]) -> Result<String> {
-    run_git(workspace_root, args, "prepare source checkout").map(|stdout| stdout.trim().to_string())
-}
-
 const EXPLICIT_SOURCE_GIT_UPDATE_GUARD: &str = r#"HOMEBOY_REAL_GIT="$(command -v git)"
 HOMEBOY_GIT_GUARD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/homeboy-git-guard.XXXXXX")"
 cat > "$HOMEBOY_GIT_GUARD_DIR/git" <<'HOMEBOY_GIT_GUARD'
@@ -1680,12 +1679,25 @@ fn source_upgrade_command_for_prepared_workspace(
     workspace_root: &Path,
     explicit_source_path: bool,
 ) -> Result<String> {
-    if !git_command_success(workspace_root, &["rev-parse", "--is-inside-work-tree"])? {
+    if !run_git_output(
+        workspace_root,
+        &["rev-parse", "--is-inside-work-tree"],
+        "prepare source checkout",
+    )?
+    .status
+    .success()
+    {
         return Ok(upgrade_command.to_string());
     }
 
     if !explicit_source_path
-        && git_command_success(workspace_root, &["symbolic-ref", "-q", "HEAD"])?
+        && run_git_output(
+            workspace_root,
+            &["symbolic-ref", "-q", "HEAD"],
+            "prepare source checkout",
+        )?
+        .status
+        .success()
     {
         return Ok(upgrade_command.to_string());
     }

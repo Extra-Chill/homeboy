@@ -66,7 +66,7 @@ mod tests {
         ArtifactInput, Component, ComponentScriptsConfig, VersionTarget,
     };
     use homeboy_core::project::Project;
-    use homeboy_core::test_support::run_git_command as git;
+    use homeboy_test_support::git::run as git;
     use std::io::Write;
 
     #[test]

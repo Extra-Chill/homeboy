@@ -134,15 +134,23 @@ where
 }
 
 fn run_external(command: &str, args: &[&str]) -> Result<ProbeOutput, String> {
-    Command::new(command)
-        .args(args)
-        .output()
-        .map(|output| ProbeOutput {
-            success: output.status.success(),
-            stdout: String::from_utf8_lossy(&output.stdout).trim().to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        })
-        .map_err(|e| e.to_string())
+    let output = match (command, args) {
+        ("git", ["-C", checkout, git_args @ ..]) => homeboy_core::git::run_git_output(
+            Path::new(checkout),
+            git_args,
+            "inspect source checkout",
+        )
+        .map_err(|error| error.to_string()),
+        _ => Command::new(command)
+            .args(args)
+            .output()
+            .map_err(|error| error.to_string()),
+    };
+    output.map(|output| ProbeOutput {
+        success: output.status.success(),
+        stdout: String::from_utf8_lossy(&output.stdout).trim().to_string(),
+        stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+    })
 }
 
 fn detect_install_method_from_path(path: Option<&Path>) -> InstallMethod {

@@ -1,6 +1,5 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use crate::release::types::ReleaseArtifact;
 #[cfg(test)]
@@ -237,30 +236,16 @@ fn package_completeness_error(
 }
 
 fn tracked_runtime_files(component: &Component, component_path: &Path) -> Result<Vec<String>> {
-    let output = Command::new("git")
-        .args(["ls-files", "-z"])
-        .current_dir(component_path)
-        .output()
-        .map_err(|e| {
-            Error::internal_io(
-                format!(
-                    "Failed to inspect tracked files for package completeness: {}",
-                    e
-                ),
-                Some(component_path.display().to_string()),
-            )
-        })?;
-    if !output.status.success() {
-        return Err(Error::internal_unexpected(format!(
-            "Failed to inspect tracked files for package completeness: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
+    let output = homeboy_core::git::run_git_bytes_with_env(
+        component_path,
+        &["ls-files", "-z"],
+        "Failed to inspect tracked files for package completeness",
+        &[],
+    )?;
 
     let scope = release_scope(component);
     let build_ignore = BuildIgnore::load(component_path)?;
     Ok(output
-        .stdout
         .split(|byte| *byte == 0)
         .filter(|raw| !raw.is_empty())
         .filter_map(|raw| String::from_utf8(raw.to_vec()).ok())
@@ -837,7 +822,7 @@ mod tests {
         }]
     }
 
-    use homeboy_core::test_support::run_git_command as run_git;
+    use homeboy_test_support::git::run as run_git;
 
     fn write_zip(path: &Path, entries: &[(&str, &str)]) {
         let file = std::fs::File::create(path).expect("zip file");

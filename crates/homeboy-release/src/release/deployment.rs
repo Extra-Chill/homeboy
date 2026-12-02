@@ -647,7 +647,7 @@ mod tests {
             .map(|stored| stored.recovery)
     }
 
-    use homeboy_core::test_support::git_command_output as run_git;
+    use homeboy_test_support::git::output as run_git;
 
     fn write_release_artifact(path: &Path) {
         let file = std::fs::File::create(path).expect("create release artifact");

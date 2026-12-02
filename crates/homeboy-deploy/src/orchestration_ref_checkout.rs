@@ -921,7 +921,6 @@ fn remote_transport_error(remote: &str, component_id: &str, error: &Error) -> Er
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
 
     #[test]
     fn exact_ref_transport_uses_component_host_policy_without_exposing_values() {
@@ -966,11 +965,12 @@ mod tests {
         let _home = homeboy_core::test_support::env_lock();
         let repo = fixture_repo();
         let component = fixture_component(repo.path());
-        let accepted_sha = git_output(repo.path(), &["rev-parse", "accepted"]);
+        let accepted_sha =
+            homeboy_test_support::git::output(repo.path(), &["rev-parse", "accepted"]);
         std::fs::write(repo.path().join("payload.txt"), "newer checkout\n").expect("write");
         git(repo.path(), &["add", "payload.txt"]);
         commit(repo.path(), "new checkout head");
-        let checkout_head = git_output(repo.path(), &["rev-parse", "HEAD"]);
+        let checkout_head = homeboy_test_support::git::output(repo.path(), &["rev-parse", "HEAD"]);
         assert_ne!(accepted_sha, checkout_head);
 
         let worktree_path = {
@@ -992,7 +992,7 @@ mod tests {
             "temporary worktree should be removed"
         );
         assert_eq!(
-            git_output(repo.path(), &["rev-parse", "HEAD"]),
+            homeboy_test_support::git::output(repo.path(), &["rev-parse", "HEAD"]),
             checkout_head
         );
         assert_eq!(
@@ -1005,8 +1005,8 @@ mod tests {
     fn dry_resolution_is_read_only_and_unresolvable_refs_fail_clearly() {
         let repo = fixture_repo();
         let component = fixture_component(repo.path());
-        let sha = git_output(repo.path(), &["rev-parse", "HEAD"]);
-        let before = git_output(repo.path(), &["status", "--porcelain=v1"]);
+        let sha = homeboy_test_support::git::output(repo.path(), &["rev-parse", "HEAD"]);
+        let before = homeboy_test_support::git::output(repo.path(), &["status", "--porcelain=v1"]);
         for requested in [sha.as_str(), "accepted", "v1.0.0"] {
             assert_eq!(
                 resolve_exact_ref(&component, requested)
@@ -1026,7 +1026,7 @@ mod tests {
             repo.path().canonicalize().expect("canonical repo")
         );
         assert_eq!(
-            git_output(repo.path(), &["status", "--porcelain=v1"]),
+            homeboy_test_support::git::output(repo.path(), &["status", "--porcelain=v1"]),
             before
         );
         let err =
@@ -1040,31 +1040,40 @@ mod tests {
         let fixture = remote_fixture();
         let sha_checkout = stale_clone(&fixture);
         let sha_component = fixture_component(&sha_checkout);
-        let sha_head = git_output(&sha_checkout, &["rev-parse", "HEAD"]);
-        let sha_index = git_output(&sha_checkout, &["write-tree"]);
+        let sha_head = homeboy_test_support::git::output(&sha_checkout, &["rev-parse", "HEAD"]);
+        let sha_index = homeboy_test_support::git::output(&sha_checkout, &["write-tree"]);
 
         let sha_identity = resolve_exact_ref(&sha_component, &fixture.target_sha)
             .expect("fetch exact SHA from remote");
         assert_eq!(sha_identity.resolved_sha, fixture.target_sha);
         assert_eq!(sha_identity.source, "remote:origin");
         assert_eq!(sha_identity.resolution_mode, "remote_sha");
-        assert_eq!(git_output(&sha_checkout, &["rev-parse", "HEAD"]), sha_head);
-        assert_eq!(git_output(&sha_checkout, &["write-tree"]), sha_index);
+        assert_eq!(
+            homeboy_test_support::git::output(&sha_checkout, &["rev-parse", "HEAD"]),
+            sha_head
+        );
+        assert_eq!(
+            homeboy_test_support::git::output(&sha_checkout, &["write-tree"]),
+            sha_index
+        );
 
         let named_checkout = stale_clone(&fixture);
         let named_component = fixture_component(&named_checkout);
-        let named_head = git_output(&named_checkout, &["rev-parse", "HEAD"]);
-        let named_index = git_output(&named_checkout, &["write-tree"]);
+        let named_head = homeboy_test_support::git::output(&named_checkout, &["rev-parse", "HEAD"]);
+        let named_index = homeboy_test_support::git::output(&named_checkout, &["write-tree"]);
         let named_state = materialization_source_state(&named_checkout);
         let checkout = ExactRefCheckout::materialize(&named_component, "accepted", None, None)
             .expect("fetch and materialize named remote ref");
         assert_eq!(checkout.identity.resolved_sha, fixture.target_sha);
         assert_eq!(checkout.identity.resolution_mode, "remote_named_ref");
         assert_eq!(
-            git_output(&named_checkout, &["rev-parse", "HEAD"]),
+            homeboy_test_support::git::output(&named_checkout, &["rev-parse", "HEAD"]),
             named_head
         );
-        assert_eq!(git_output(&named_checkout, &["write-tree"]), named_index);
+        assert_eq!(
+            homeboy_test_support::git::output(&named_checkout, &["write-tree"]),
+            named_index
+        );
         assert_eq!(materialization_source_state(&named_checkout), named_state);
     }
 
@@ -1109,7 +1118,7 @@ mod tests {
         std::fs::write(checkout.join("payload.txt"), "moved\n").expect("moved payload");
         git(&checkout, &["add", "payload.txt"]);
         commit(&checkout, "move accepted branch");
-        let moved_sha = git_output(&checkout, &["rev-parse", "HEAD"]);
+        let moved_sha = homeboy_test_support::git::output(&checkout, &["rev-parse", "HEAD"]);
         git(
             &checkout,
             &["push", "-q", "--force", "origin", "HEAD:accepted"],
@@ -1159,7 +1168,7 @@ mod tests {
         std::fs::write(repo.path().join("other.txt"), "other\n").expect("other payload");
         git(repo.path(), &["add", "other.txt"]);
         commit(repo.path(), "other commit");
-        let other_sha = git_output(repo.path(), &["rev-parse", "HEAD"]);
+        let other_sha = homeboy_test_support::git::output(repo.path(), &["rev-parse", "HEAD"]);
         let checkout = ExactRefCheckout::materialize(&component, "accepted", None, None)
             .expect("materialize accepted branch");
         git(
@@ -1305,7 +1314,7 @@ mod tests {
         std::fs::write(repo.path().join(".gitignore"), "*.log\n").expect("gitignore");
         git(repo.path(), &["add", "."]);
         commit(repo.path(), "old");
-        let old_sha = git_output(repo.path(), &["rev-parse", "HEAD"]);
+        let old_sha = homeboy_test_support::git::output(repo.path(), &["rev-parse", "HEAD"]);
         for dir in ["a", "b"] {
             std::fs::write(repo.path().join(dir).join("payload.txt"), "new\n").expect("payload");
         }
@@ -1379,7 +1388,7 @@ mod tests {
         ];
         for (name, mutate, expect_in_place) in cases {
             let (repo, _) = monorepo_fixture();
-            let head = git_output(repo.path(), &["rev-parse", "HEAD"]);
+            let head = homeboy_test_support::git::output(repo.path(), &["rev-parse", "HEAD"]);
             let components = monorepo_components(repo.path());
             mutate(repo.path());
 
@@ -1472,7 +1481,10 @@ mod tests {
             !root.exists(),
             "the shared tree is removed with its last component"
         );
-        assert_eq!(git_output(repo.path(), &["status", "--porcelain"]), "");
+        assert_eq!(
+            homeboy_test_support::git::output(repo.path(), &["status", "--porcelain"]),
+            ""
+        );
     }
 
     fn local_dependency_fixture() -> (tempfile::TempDir, String, Component) {
@@ -1511,7 +1523,7 @@ mod tests {
         }
         git(repo.path(), &["add", "."]);
         commit(repo.path(), "local dependencies");
-        let sha = git_output(repo.path(), &["rev-parse", "HEAD"]);
+        let sha = homeboy_test_support::git::output(repo.path(), &["rev-parse", "HEAD"]);
         let component = fixture_component(&repo.path().join("plugins/a"));
         (repo, sha, component)
     }
@@ -1614,7 +1626,7 @@ mod tests {
         std::fs::write(seed.join("payload.txt"), "accepted\n").expect("accepted payload");
         git(&seed, &["add", "payload.txt"]);
         commit(&seed, "accepted");
-        let target_sha = git_output(&seed, &["rev-parse", "HEAD"]);
+        let target_sha = homeboy_test_support::git::output(&seed, &["rev-parse", "HEAD"]);
         git(&seed, &["branch", "accepted"]);
         git(&seed, &["push", "-q", "origin", "main", "accepted"]);
         RemoteFixture {
@@ -1679,31 +1691,14 @@ mod tests {
         );
     }
 
-    use homeboy_core::test_support::run_git_command as git;
-
-    fn git_output(path: &Path, args: &[&str]) -> String {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(path)
-            .output()
-            .expect("git command");
-        assert!(
-            output.status.success(),
-            "git {:?}: {}",
-            args,
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8(output.stdout)
-            .expect("utf8")
-            .trim()
-            .to_string()
-    }
+    use homeboy_test_support::git::run as git;
 
     fn git_state_snapshot(path: &Path) -> (String, String, Option<Vec<u8>>) {
-        let fetch_head = git_output(path, &["rev-parse", "--git-path", "FETCH_HEAD"]);
+        let fetch_head =
+            homeboy_test_support::git::output(path, &["rev-parse", "--git-path", "FETCH_HEAD"]);
         (
-            git_output(path, &["status", "--porcelain=v1"]),
-            git_output(path, &["worktree", "list", "--porcelain"]),
+            homeboy_test_support::git::output(path, &["status", "--porcelain=v1"]),
+            homeboy_test_support::git::output(path, &["worktree", "list", "--porcelain"]),
             std::fs::read(path.join(fetch_head)).ok(),
         )
     }
@@ -1711,13 +1706,17 @@ mod tests {
     fn materialization_source_state(
         path: &Path,
     ) -> (String, String, String, String, String, Option<Vec<u8>>) {
-        let fetch_head = git_output(path, &["rev-parse", "--git-path", "FETCH_HEAD"]);
+        let fetch_head =
+            homeboy_test_support::git::output(path, &["rev-parse", "--git-path", "FETCH_HEAD"]);
         (
-            git_output(path, &["for-each-ref", "--format=%(refname) %(objectname)"]),
-            git_output(path, &["status", "--porcelain=v1"]),
-            git_output(path, &["rev-parse", "HEAD"]),
-            git_output(path, &["write-tree"]),
-            git_output(path, &["worktree", "list", "--porcelain"]),
+            homeboy_test_support::git::output(
+                path,
+                &["for-each-ref", "--format=%(refname) %(objectname)"],
+            ),
+            homeboy_test_support::git::output(path, &["status", "--porcelain=v1"]),
+            homeboy_test_support::git::output(path, &["rev-parse", "HEAD"]),
+            homeboy_test_support::git::output(path, &["write-tree"]),
+            homeboy_test_support::git::output(path, &["worktree", "list", "--porcelain"]),
             std::fs::read(path.join(fetch_head)).ok(),
         )
     }

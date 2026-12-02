@@ -1090,7 +1090,7 @@ mod tests {
     #[test]
     fn exact_ref_preparation_builds_detached_bytes_and_cleans_owned_resources() {
         let _home = homeboy_core::test_support::env_lock();
-        use homeboy_core::test_support::git_command_output as git;
+        use homeboy_test_support::git::output as git;
 
         let repo = tempfile::tempdir().expect("repo");
         git(repo.path(), &["init", "-q"]);
@@ -1165,7 +1165,7 @@ mod tests {
     #[test]
     fn exact_ref_default_extension_build_replaces_stale_artifact_and_records_source_commit() {
         homeboy_core::test_support::with_isolated_home(|home| {
-            use homeboy_core::test_support::git_command_output as git;
+            use homeboy_test_support::git::output as git;
 
             let extension_dir = home
                 .path()

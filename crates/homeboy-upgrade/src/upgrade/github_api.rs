@@ -1,11 +1,11 @@
 //! Authenticated, status-checked requests shared by upgrade release readers.
 use homeboy_core::error::{Error, ErrorCode, Result};
+use homeboy_core::git::GhClient;
 use reqwest::blocking::{Client, Response};
 use reqwest::header::{HeaderValue, AUTHORIZATION};
 use reqwest::StatusCode;
-use std::process::Command;
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 struct Authentication {
     token: Option<String>,
@@ -14,7 +14,7 @@ struct Authentication {
 
 fn resolve_token(
     env: impl Fn(&str) -> Option<String>,
-    command: impl FnOnce(&mut Command, Duration) -> Option<String>,
+    command: impl FnOnce(&[&str], Duration) -> Option<String>,
 ) -> Authentication {
     for name in ["GH_TOKEN", "GITHUB_TOKEN"] {
         if let Some(token) = env(name).filter(|value| !value.trim().is_empty()) {
@@ -25,7 +25,7 @@ fn resolve_token(
         }
     }
     let token = command(
-        Command::new("gh").args(["auth", "token", "--hostname", "github.com"]),
+        &["auth", "token", "--hostname", "github.com"],
         Duration::from_secs(5),
     )
     .map(|value| value.trim().to_owned())
@@ -39,8 +39,9 @@ fn authentication() -> &'static Authentication {
     AUTH.get_or_init(|| {
         resolve_token(
             |name| std::env::var(name).ok(),
-            |command, timeout| {
-                super::execution::command_output_with_timeout(command, timeout, "read GitHub token")
+            |args, timeout| {
+                GhClient::for_host("github.com")
+                    .output_until(args, Instant::now() + timeout)
                     .ok()
                     .filter(|output| output.status.success())
                     .and_then(|output| String::from_utf8(output.stdout).ok())
@@ -146,13 +147,9 @@ mod tests {
                     }
                     .map(str::to_owned)
                 },
-                |command, timeout| {
+                |args, timeout| {
                     assert_ne!(source, "env", "environment must bypass gh");
-                    assert_eq!(command.get_program(), "gh");
-                    assert_eq!(
-                        command.get_args().collect::<Vec<_>>(),
-                        ["auth", "token", "--hostname", "github.com"]
-                    );
+                    assert_eq!(args, ["auth", "token", "--hostname", "github.com"]);
                     assert_eq!(timeout, Duration::from_secs(5));
                     cli.map(str::to_owned)
                 },

@@ -386,15 +386,6 @@ mod tests {
 
     use homeboy_test_support::git::run as run_git;
 
-    fn git_stdout(dir: &std::path::Path, args: &[&str]) -> String {
-        let output = std::process::Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .output()
-            .expect("git");
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
-    }
-
     fn init_repo() -> tempfile::TempDir {
         let temp = tempfile::tempdir().expect("tempdir");
         let dir = temp.path();
@@ -439,7 +430,7 @@ mod tests {
     fn rollback_deletes_the_tag_the_failed_run_created() {
         let temp = init_repo();
         let dir = temp.path();
-        let original_head = git_stdout(dir, &["rev-parse", "HEAD"]);
+        let original_head = homeboy_test_support::git::output(dir, &["rev-parse", "HEAD"]);
         let guard = ReleaseCheckoutGuard::capture(&Component {
             id: "fixture".to_string(),
             local_path: dir.to_string_lossy().to_string(),
@@ -453,14 +444,20 @@ mod tests {
         run_git(dir, &["add", "."]);
         run_git(dir, &["commit", "-q", "-m", "release: v1.2.3"]);
         run_git(dir, &["tag", "-a", "v1.2.3", "-m", "Release v1.2.3"]);
-        assert_eq!(git_stdout(dir, &["tag", "-l", "v1.2.3"]), "v1.2.3");
+        assert_eq!(
+            homeboy_test_support::git::output(dir, &["tag", "-l", "v1.2.3"]),
+            "v1.2.3"
+        );
 
         let mut run = failed_run(vec![tag_step(serde_json::json!({"tag": "v1.2.3"}))]);
         restore_checkout_after_failed_run(Some(&guard), &mut run).expect("rollback");
 
-        assert_eq!(git_stdout(dir, &["rev-parse", "HEAD"]), original_head);
         assert_eq!(
-            git_stdout(dir, &["tag", "-l", "v1.2.3"]),
+            homeboy_test_support::git::output(dir, &["rev-parse", "HEAD"]),
+            original_head
+        );
+        assert_eq!(
+            homeboy_test_support::git::output(dir, &["tag", "-l", "v1.2.3"]),
             "",
             "a rolled-back release must not leave its tag behind to block the next one"
         );
@@ -488,7 +485,7 @@ mod tests {
         restore_checkout_after_failed_run(Some(&guard), &mut run).expect("rollback");
 
         assert_eq!(
-            git_stdout(dir, &["tag", "-l", "v1.2.3"]),
+            homeboy_test_support::git::output(dir, &["tag", "-l", "v1.2.3"]),
             "v1.2.3",
             "rollback must not delete a tag that existed before the release ran"
         );

@@ -284,31 +284,20 @@ pub(super) fn ensure_changelog_initialized(component: &Component, dry_run: bool)
 /// the file itself is already written and the working-tree gate tolerates the
 /// component's declared changelog target either way.
 fn stage_bootstrapped_changelog(component: &Component, changelog_path: &std::path::Path) {
-    let output = std::process::Command::new("git")
-        .arg("add")
-        .arg("--")
-        .arg(changelog_path)
-        .current_dir(&component.local_path)
-        .output();
-
-    match output {
-        Ok(output) if output.status.success() => {}
-        Ok(output) => {
-            homeboy_core::log_status!(
-                "release",
-                "Warning: could not stage bootstrapped changelog {}: {}",
-                changelog_path.display(),
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
-        Err(err) => {
-            homeboy_core::log_status!(
-                "release",
-                "Warning: could not stage bootstrapped changelog {}: {}",
-                changelog_path.display(),
-                err
-            );
-        }
+    let Some(changelog_path_arg) = changelog_path.to_str() else {
+        return;
+    };
+    if let Err(err) = git::run_git(
+        std::path::Path::new(&component.local_path),
+        &["add", "--", changelog_path_arg],
+        "stage bootstrapped changelog",
+    ) {
+        homeboy_core::log_status!(
+            "release",
+            "Warning: could not stage bootstrapped changelog {}: {}",
+            changelog_path.display(),
+            err
+        );
     }
 }
 
@@ -412,7 +401,7 @@ mod tests {
         }
     }
 
-    use homeboy_core::test_support::run_git_command as run_git;
+    use homeboy_test_support::git::run as run_git;
 
     use homeboy_test_support::git::commit_file;
 
@@ -499,11 +488,8 @@ mod tests {
             super::changelog::INITIAL_CHANGELOG_CONTENT
         );
 
-        let status = std::process::Command::new("git")
-            .args(["status", "--porcelain"])
-            .current_dir(temp.path())
-            .output()
-            .expect("git status");
+        let status = homeboy_test_support::git::GitFixture::new(temp.path())
+            .execute(&["status", "--porcelain"]);
         let status = String::from_utf8_lossy(&status.stdout);
 
         assert!(
