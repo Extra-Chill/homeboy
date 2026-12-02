@@ -62,7 +62,7 @@ pub(crate) fn record_execution_step_fixture(record: &mut AgentTaskRunRecord, coo
     record.metadata["cook_id"] = json!(cook_id);
     record.metadata["execution_scheduling"] =
         json!({"epoch": 1, "current_intent_id": "fixture-step", "recovery_failures": 0});
-    record.execution_custody_mut().step = Some(ExecutionStepProcess {
+    record.execution_custody_mut(&SealedWrite::for_test()).step = Some(ExecutionStepProcess {
         intent_id: "fixture-step".into(),
         job_id: Some("fixture-job".into()),
         pid: std::process::id(),
@@ -287,13 +287,15 @@ pub struct AgentTaskRunRecord {
     pub latest_executor_evidence: Option<AgentTaskLatestExecutorEvidence>,
     #[serde(default)]
     pub lifecycle: RunLifecycleRecord,
+    /// The controller's Lab handoff. It, the execution custody, detached
+    /// admission, run owners, Cook continuation, placement decision and Lab
+    /// preacceptance change only inside a typed transition, the one place
+    /// holding the [`SealedWrite`] their setters require.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lab_handoff: Option<AgentTaskLabHandoff>,
+    lab_handoff: Option<AgentTaskLabHandoff>,
     /// Custody is local to this execution; older rows have no recorded custody.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     execution_custody: Option<ExecutionCustody>,
-    /// Detached Cook admission; changes only inside a typed transition, the
-    /// one place holding the [`SealedWrite`] its setters require.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     detached_handoff: Option<DetachedHandoff>,
     /// The processes holding this run, at most one per role (#19767). Handing
@@ -310,10 +312,8 @@ pub struct AgentTaskRunRecord {
     /// only owner; it changes only through
     /// [`AgentTaskRunRecord::adopt_execution_placement`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) execution_placement_decision:
-        Option<homeboy_lab_contract::ExecutionPlacementDecision>,
-    /// Cook-owned Lab preacceptance receipt; changes only through
-    /// [`AgentTaskRunRecord::lab_preacceptance_mut`].
+    execution_placement_decision: Option<homeboy_lab_contract::ExecutionPlacementDecision>,
+    /// Cook-owned Lab preacceptance receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lab_preacceptance: Option<LabPreacceptanceReceipt>,
     /// Controller-owned progress for an externally prepared candidate being
@@ -995,8 +995,20 @@ impl AgentTaskRunRecord {
             .and_then(AgentTaskLabHandoff::validation_error)
     }
 
-    pub(crate) fn record_runner_metadata(&mut self, reclaimed_stale: bool) {
-        self.hand_run_owner_to_current_process(super::RunOwnerRole::Runner);
+    pub fn lab_handoff(&self) -> Option<&AgentTaskLabHandoff> {
+        self.lab_handoff.as_ref()
+    }
+
+    pub(crate) fn set_lab_handoff(
+        &mut self,
+        _: &SealedWrite,
+        handoff: Option<AgentTaskLabHandoff>,
+    ) {
+        self.lab_handoff = handoff;
+    }
+
+    pub(crate) fn record_runner_metadata(&mut self, write: &SealedWrite, reclaimed_stale: bool) {
+        self.hand_run_owner_to_current_process(write, super::RunOwnerRole::Runner);
         let metadata = self.ensure_metadata_object();
         metadata.insert("runner_started_at".to_string(), json!(now_timestamp()));
         if reclaimed_stale {
@@ -1162,8 +1174,9 @@ impl AgentTaskRunRecord {
     ///   operator's authorized local override unless the mission requires Lab.
     /// - A route may refine any decision, but never moves a Lab placement onto
     ///   the controller.
-    pub fn adopt_execution_placement(
+    pub(crate) fn adopt_execution_placement(
         &mut self,
+        _: &SealedWrite,
         candidate: homeboy_lab_contract::ExecutionPlacementDecision,
         source: ExecutionPlacementSource,
     ) -> bool {
@@ -1207,9 +1220,12 @@ impl AgentTaskRunRecord {
         self.lab_preacceptance.as_ref()
     }
 
-    /// Prepare the Lab preacceptance receipt for a typed lifecycle transition.
-    pub(crate) fn lab_preacceptance_mut(&mut self) -> &mut Option<LabPreacceptanceReceipt> {
-        &mut self.lab_preacceptance
+    pub(crate) fn set_lab_preacceptance(
+        &mut self,
+        _: &SealedWrite,
+        receipt: Option<LabPreacceptanceReceipt>,
+    ) {
+        self.lab_preacceptance = receipt;
     }
 
     pub(crate) fn execution_custody(&self) -> Option<&ExecutionCustody> {
@@ -1225,13 +1241,36 @@ impl AgentTaskRunRecord {
         self.cook_continuation = stored.and_then(|stored| stored.cook_continuation.clone());
     }
 
-    /// Prepare custody for a typed lifecycle transition.
-    pub(crate) fn execution_custody_mut(&mut self) -> &mut ExecutionCustody {
+    /// Carry Cook-owned identity across a resubmission of `existing`, which
+    /// refreshes only plan-owned fields. A local retry's supervisor is
+    /// reserved before the child re-enters submission, and its pinned run
+    /// stays the owner through terminalization. The record owns its placement
+    /// decision; a resubmission only offers one. An accepted Lab handoff stays
+    /// only when `keep_lab_handoff`.
+    pub(crate) fn resubmit_sealed_state_from(
+        &mut self,
+        write: &SealedWrite,
+        existing: &Self,
+        keep_lab_handoff: bool,
+    ) {
+        if let Some(supervisor) = existing.execution_supervisor() {
+            self.execution_custody_mut(write).supervisor = Some(supervisor.clone());
+        }
+        if existing.lab_preacceptance.is_some() {
+            self.lab_preacceptance = existing.lab_preacceptance.clone();
+        }
+        self.execution_placement_decision = existing.execution_placement_decision.clone();
+        if keep_lab_handoff {
+            self.lab_handoff = existing.lab_handoff.clone();
+        }
+    }
+
+    pub(crate) fn execution_custody_mut(&mut self, _: &SealedWrite) -> &mut ExecutionCustody {
         self.execution_custody
             .get_or_insert_with(ExecutionCustody::default)
     }
 
-    pub(crate) fn clear_execution_step_process(&mut self) {
+    pub(crate) fn clear_execution_step_process(&mut self, _: &SealedWrite) {
         if let Some(custody) = &mut self.execution_custody {
             custody.step = None;
             if custody.supervisor.is_none() {
@@ -1254,25 +1293,29 @@ impl AgentTaskRunRecord {
     }
 
     /// Hand `role` to this process, replacing that role's previous owner.
-    pub(crate) fn hand_run_owner_to_current_process(&mut self, role: super::RunOwnerRole) {
-        self.hand_run_owner(super::StoredRunOwner::current_process(role));
+    pub(crate) fn hand_run_owner_to_current_process(
+        &mut self,
+        write: &SealedWrite,
+        role: super::RunOwnerRole,
+    ) {
+        self.hand_run_owner(write, super::StoredRunOwner::current_process(role));
     }
 
     /// Hand `owner.role` to `owner`, replacing that role's previous owner.
-    pub(crate) fn hand_run_owner(&mut self, owner: super::StoredRunOwner) {
-        self.release_run_owner(owner.role);
+    pub(crate) fn hand_run_owner(&mut self, write: &SealedWrite, owner: super::StoredRunOwner) {
+        self.release_run_owner(write, owner.role);
         self.run_owners.push(owner);
     }
 
     /// Release `role`: its previous owner is no longer evidence about the run.
-    pub(crate) fn release_run_owner(&mut self, role: super::RunOwnerRole) {
+    pub(crate) fn release_run_owner(&mut self, _: &SealedWrite, role: super::RunOwnerRole) {
         self.run_owners.retain(|owner| owner.role != role);
     }
 
     /// Replace the owner of `owner.role`.
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_run_owner_for_test(&mut self, owner: super::StoredRunOwner) {
-        self.hand_run_owner(owner);
+        self.hand_run_owner(&SealedWrite::for_test(), owner);
     }
 
     /// A runner owner recorded without start evidence.

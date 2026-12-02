@@ -149,6 +149,20 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     let gate_failure = recorded_gate_failure(&record);
     nested_reasons.extend(gate_failure.as_ref().map(gate_failure_diagnostic));
     let mut ranked_reasons = ranked_diagnostics(nested_reasons);
+    // An accepted inherited failure is why the gate is red. It names the gate
+    // and its output, so it leads the generic gate-rejection blocker it
+    // explains rather than leaving no root cause (#19838).
+    if let Some(inherited) = gate_failure
+        .is_none()
+        .then(|| inherited_gate_failure_diagnostic(&record))
+        .flatten()
+    {
+        let index = ranked_reasons
+            .iter()
+            .position(|reason| reason.class == "agent_task.promotion_gate_failed")
+            .unwrap_or(ranked_reasons.len());
+        ranked_reasons.insert(index, inherited);
+    }
     let recovery_attempt = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
         .ok()
         .and_then(|store| agent_task_service::recovery_step_projection(&store, &record));
@@ -353,6 +367,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         )),
     );
     attach_gate_cleanup_warnings(&mut value, &record);
+    attach_recorded_gate_and_hydration_evidence(&mut value, &record);
     super::super::candidate_location::attach_candidate_location(&mut value, &record);
     let mut gate_phases = Vec::new();
     if let Ok(Some(promotion)) = agent_task_service::recorded_promotion_report(&record.metadata) {
@@ -702,6 +717,52 @@ pub(super) fn attach_gate_failure(value: &mut Value, record: &AgentTaskRunRecord
     project_gate_failure(value, recorded_gate_failure(record), &record.run_id);
 }
 
+/// What the run recorded about its red gates and its dependency installs
+/// (#19838): each failed or inherited-failure gate's exit code, bounded output
+/// tail and artifact handle, and the Lab dependency hydration steps from the
+/// run's hydration stage receipt.
+pub(super) fn attach_recorded_gate_and_hydration_evidence(
+    value: &mut Value,
+    record: &AgentTaskRunRecord,
+) {
+    let failures = recorded_gate_failure_summaries(record);
+    if !failures.is_empty() {
+        value["gate_failures"] = json!(failures);
+    }
+    let steps = homeboy::runner::recorded_lab_hydration_steps(&record.run_id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|step| {
+            json!({
+                "provider": step.provider_id,
+                "command": step.command.join(" "),
+                "package_root": step.package_root,
+                "exit_code": step.exit_code,
+            })
+        })
+        .collect::<Vec<_>>();
+    if !steps.is_empty() {
+        value["dependency_hydration_steps"] = json!(steps);
+    }
+}
+
+fn inherited_gate_failure_diagnostic(record: &AgentTaskRunRecord) -> Option<CollectedDiagnostic> {
+    let failure = recorded_gate_failure_summaries(record)
+        .into_iter()
+        .find(|failure| failure["reason"] == "accepted_inherited_failure")?;
+    let mut diagnostic = gate_failure_diagnostic(&failure);
+    diagnostic.message = format!("gate {}: {}", diagnostic.task_id, diagnostic.message);
+    Some(diagnostic)
+}
+
+fn recorded_gate_failure_summaries(record: &AgentTaskRunRecord) -> Vec<Value> {
+    agent_task_service::recorded_promotion_report(&record.metadata)
+        .ok()
+        .flatten()
+        .map(|report| agent_task_service::gate_failure_summaries(&report))
+        .unwrap_or_default()
+}
+
 /// The retained gate failure, read under the Cook's mission cancellation fence.
 fn recorded_gate_failure(record: &AgentTaskRunRecord) -> Option<Value> {
     let report = agent_task_service::recorded_promotion_report(&record.metadata)
@@ -790,7 +851,12 @@ pub(super) fn cook_diagnose_recovery_actions(
     retry: &RetryReplayAction,
 ) -> Vec<CommandNextAction> {
     let mut actions = Vec::new();
-    if let Some(runner) = lab_runner.filter(|_| plan.step == CookRecoveryStep::Retry) {
+    if let Some(runner) = lab_runner.filter(|_| {
+        plan.step
+            == CookRecoveryStep::Retry {
+                replaces_checkpoint: false,
+            }
+    }) {
         if retry.owner["runner_id"].as_str() == Some(runner) {
             actions.extend(retry.action.clone());
         }

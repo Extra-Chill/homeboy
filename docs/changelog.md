@@ -4,6 +4,99 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.519.0] - 2026-12-02
+
+### Changed
+- consolidate recover flags by operator intent
+
+### Fixed
+- stage the repository root for subdirectory review-test paths
+
+## [0.518.4] - 2026-12-02
+
+### Changed
+- seal typed attempt fields behind lifecycle transitions (#19768, slice 2)
+
+### Fixed
+- read nextest status lines as test results in gate failure evidence
+- recover gate-green Cooks according to pending feedback
+- registry repair keeps other-schema records and restores readable quarantines
+
+## [0.518.3] - 2026-12-02
+
+### Fixed
+- reuse locked WordPress dependencies in comparison checkouts
+
+## [0.518.2] - 2026-12-02
+
+### Fixed
+- keep runner configuration env out of review-test requests
+- refuse hydration when the host package manager does not satisfy the declared version
+
+## [0.518.1] - 2026-12-02
+
+### Changed
+- observe base gates concurrently with the provider instead of blocking dispatch
+- unify Cook publication and type gate proofs
+
+### Fixed
+- honor explicit issue closures and omit unfilled PR template sections
+- restore generated files after gates and exclude them from candidates
+- release finished Cook worktrees from registry-active state so cleanup reclaims their build output
+- per-component gate timeout, actionable timeout outcome, no identical re-gate
+- give the release catalog page a 30s budget
+
+## [0.518.0] - 2026-12-02
+
+### Added
+- add `agent-task list --active` with one row per in-flight Cook
+
+### Fixed
+- resolve checkout-less component releases by SemVer
+- reuse completed baseline admissions without locking
+- show recorded gate failure output and hydration steps in diagnose and status
+- give every category a turn in a bare sweep and skip non-git roots by name
+
+## [0.517.9] - 2026-12-02
+
+### Fixed
+- fast batch status for --all and multiple Cook IDs
+- stop a terminal continuation worker at the Cook cancellation fence
+
+## [0.517.8] - 2026-12-02
+
+### Changed
+- run-again recovery steps 5 → 3 (Continue{rearm}, Retry{replaces_checkpoint}, Relaunch)
+
+## [0.517.7] - 2026-12-02
+
+### Changed
+- one derived CandidateProof decides every publish entry
+
+### Fixed
+- admit Lab gates by reserved CPU weight, not one slot per job
+- admit distinct-prompt Cooks on one task URL as derived slices and refuse duplicates at submit
+
+## [0.517.6] - 2026-12-02
+
+### Fixed
+- keep upstream commits out of harvested and gate-guided candidates
+- local dispatch queues on hot pressure only behind a running local dispatch
+- reclaim idle caller Cargo targets under XDG cache and $HOME
+- skip entries that vanish mid-walk in path usage measurement
+- report skipped no-PHPUnit runs to core and keep undeclared test-*.php out of the inventory
+- restore homeboy-agents test build on main (CookOutcome.exit_code is Option)
+- use the PR head when a PR-URL Cook's --to-worktree doesn't match
+- give a gate-green candidate_recoverable Cook a legal forward action
+- show gate failure summaries and report gates stopped by a Cook cancel as cancelled
+- count descendant activity as provider progress only while a tool call is in flight
+- wait through transient Lab capacity at Cook preacceptance
+- keep merge shape for PR-rework base merges and gate against the merged target
+- rebase stale annotations over concurrent state advances instead of failing the run
+- classify an unresolvable --changed-since base ref as a gate-environment failure
+- stop recover on a repeated deterministic blocker and stop billing recovery waits as agent time
+- start gate wall-clock budget at spawn and stop re-gating timeouts under identical conditions
+
 ## [0.517.5] - 2026-12-02
 
 ### Fixed

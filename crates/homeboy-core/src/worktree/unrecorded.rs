@@ -739,7 +739,7 @@ pub(super) fn recorded_handle_for_path(store_dir: &Path, id: &str) -> Result<Opt
     }
     Ok(records
         .into_iter()
-        .filter(|record| record.state == TaskWorktreeState::Active)
+        .filter(|record| record.state.holds_checkout())
         .find(|record| canonical_or_raw(Path::new(&record.worktree_path)) == target)
         .map(|record| record.id))
 }

@@ -34,7 +34,7 @@ pub(crate) fn rebase_onto(
 ) -> Option<AgentTaskRunRecord> {
     let base = prepared.read_base.0.as_deref()?;
     let handoff = |record: &AgentTaskRunRecord| {
-        record.lab_handoff.as_ref().map(|handoff| {
+        record.lab_handoff().map(|handoff| {
             (
                 handoff.state,
                 handoff.runner_id.clone(),

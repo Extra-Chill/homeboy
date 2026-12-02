@@ -17,7 +17,7 @@ pub(crate) fn has_expired_pending_runner_submission_intent(
         record.state(),
         RunExecutionState::Queued | RunExecutionState::Running
     ) && record.runner_job_id().is_none()
-        && record.lab_handoff.as_ref().is_some_and(|handoff| {
+        && record.lab_handoff().is_some_and(|handoff| {
             handoff.is_valid()
                 && handoff.state == AgentTaskLabHandoffState::Pending
                 && handoff
@@ -174,9 +174,6 @@ pub(crate) fn expire_unaccepted_lab_handoff_in_store(
     let expired_at = now_timestamp();
     let record_run_id = record.run_id.clone();
     let runner_id = record.runner_id().unwrap_or_default().to_string();
-    if let Some(handoff) = record.lab_handoff.as_ref() {
-        record.lab_handoff = Some(handoff.expired(expired_at.clone()));
-    }
     let metadata = record.ensure_metadata_object();
     metadata.insert("phase".to_string(), json!("handoff_rejected"));
     metadata.insert(
@@ -206,7 +203,19 @@ pub(crate) fn expire_unaccepted_lab_handoff_in_store(
     );
     // Fenced at the revision the cancellation committed, so nothing written
     // after it is replaced by this annotation (#15718).
-    lifecycle_store.advance_record(&mut record, AgentTaskAdvance::ExpireLabHandoff)?;
+    lifecycle_store.advance_record(
+        &mut record,
+        AgentTaskAdvance::ExpireLabHandoff,
+        |record, write| {
+            if let Some(expired) = record
+                .lab_handoff()
+                .map(|handoff| handoff.expired(expired_at))
+            {
+                record.set_lab_handoff(write, Some(expired));
+            }
+            Ok(())
+        },
+    )?;
     Ok(true)
 }
 

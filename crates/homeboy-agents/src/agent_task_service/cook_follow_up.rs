@@ -568,7 +568,9 @@ pub(crate) fn dispatch_cook_follow_up(
     } else {
         // A blocking self-review of the candidate is gate remediation by the
         // provider that produced it, like a failed gate (#19588).
-        known_same_executor
+        // An operator revision clones the source request's route. Like a
+        // gate fix, it need not recover executor identity from the aggregate.
+        (known_same_executor || follow_up_request.inputs["cook_loop"]["operator_feedback"] == true)
             .then_some(true)
             .or_else(|| {
                 super::cook_promotion::blocking_self_review(
@@ -801,6 +803,12 @@ pub(super) fn dispatch_bound_cook_follow_up(
                 &dispatch_intent,
             )? {
                 agent_task_lifecycle::ClaimOutcome::Acquired(_lease) => {
+                    let (feedback_store, pending) =
+                        crate::agent_task_feedback::hand_off_for_detached_dispatch(
+                            &mut follow_up_plan,
+                            lifecycle_store,
+                            cook_id,
+                        )?;
                     let dispatched = dispatcher.dispatch_attempt(
                         follow_up_plan,
                         &next_run_id,
@@ -831,6 +839,7 @@ pub(super) fn dispatch_bound_cook_follow_up(
                         )
                         .with_retryable(true)
                     })?;
+                    feedback_store.acknowledge_attempt(cook_id, &pending, Some(&next_run_id))?;
                     _lease.complete(serde_json::json!({
                         "dispatched_run_id": next_run_id,
                         "dispatch_receipt": receipt,

@@ -821,7 +821,7 @@ fn detached_attempt_terminal_preserves_cook_notification_for_final_report() {
             attempt.state(),
             homeboy_lifecycle_contract::RunExecutionState::Failed
         );
-        crate::agent_task_service::finalize_detached_cook_attempt(cook_id, attempt_id)
+        crate::agent_task_service::finish_cook_terminal(&test_lifecycle_store(), cook_id)
             .expect("detached finalizer");
         let delivery = latest_delivery(cook_id);
         assert_eq!(delivery["status"], "delivered");

@@ -180,8 +180,7 @@ fn reconcile_availability(
 fn dead_candidate_adoption_owner(record: &AgentTaskRunRecord) -> bool {
     record.candidate_adoption.as_ref().is_some_and(|adoption| {
         (adoption.state == "verification_running"
-            && super::run_owner::live_run_owner_pid(record, super::RunOwnerRole::CandidateAdoption)
-                .is_none())
+            && super::lifecycle_candidate_adoption::adoption_owner_is_missing(record))
             || (adoption.state == "interrupted"
                 && matches!(adoption.phase.as_str(), "owner_stale" | "gate_orphaned"))
     })
@@ -589,12 +588,16 @@ mod tests {
             }
             record.metadata["execution_scheduling"] = json!({"current_intent_id": "step"});
             if let Some(step) = step {
-                record.execution_custody_mut().step = Some(step);
+                record
+                    .execution_custody_mut(&crate::agent_task_lifecycle::SealedWrite::for_test())
+                    .step = Some(step);
             }
             if jobs.is_some() {
                 let supervisor =
                     ExecutionSupervisor::supervising(job_id.to_string(), &record.run_id);
-                record.execution_custody_mut().supervisor = Some(supervisor);
+                record
+                    .execution_custody_mut(&crate::agent_task_lifecycle::SealedWrite::for_test())
+                    .supervisor = Some(supervisor);
             }
             let legacy = record.execution_custody().is_none();
             if legacy {

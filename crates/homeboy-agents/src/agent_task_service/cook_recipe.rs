@@ -2559,7 +2559,11 @@ fn reconstruct_missing_attempt_record(
     // Fenced at revision 0: it creates the record, and never replaces one
     // another writer published meanwhile (#15718).
     let mut record = record;
-    lifecycle_store.advance_record(&mut record, agent_task_lifecycle::AgentTaskAdvance::Submit)?;
+    lifecycle_store.advance_record(
+        &mut record,
+        agent_task_lifecycle::AgentTaskAdvance::Submit,
+        |_, _| Ok(()),
+    )?;
     Ok(true)
 }
 
@@ -5877,6 +5881,7 @@ mod tests {
                     base: None,
                 };
                 record.adopt_execution_placement(
+                    &crate::agent_task_lifecycle::SealedWrite::for_test(),
                     homeboy_lab_contract::ExecutionPlacementDecision::controller_local(
                         "fixture",
                         "v1",

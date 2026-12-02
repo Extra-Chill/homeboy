@@ -753,15 +753,15 @@ fn matches_discovery_options(
         })
 }
 
-struct DiscoveryIdentity {
-    repo: Option<String>,
-    workspace: Option<String>,
-    task_url: Option<String>,
+pub(super) struct DiscoveryIdentity {
+    pub(super) repo: Option<String>,
+    pub(super) workspace: Option<String>,
+    pub(super) task_url: Option<String>,
 }
 
 /// Materialized plans are the primary identity source. Before Cook creates a
 /// task, its immutable admission binding is the only durable task identity.
-fn discovery_identity(record: &AgentTaskRunRecord) -> DiscoveryIdentity {
+pub(super) fn discovery_identity(record: &AgentTaskRunRecord) -> DiscoveryIdentity {
     let plan = agent_task_lifecycle::load_controller_plan(&record.run_id).ok();
     let first_task = plan.as_ref().and_then(|plan| plan.tasks.first());
     let plan_repo = plan
@@ -1141,7 +1141,7 @@ pub(super) fn run_source(record: &AgentTaskRunRecord) -> String {
     "local".to_string()
 }
 
-fn is_fixture_runner_record(record: &AgentTaskRunRecord) -> bool {
+pub(super) fn is_fixture_runner_record(record: &AgentTaskRunRecord) -> bool {
     agent_task_lifecycle::load_controller_plan(&record.run_id)
         .ok()
         .and_then(|plan| agent_task_lifecycle::fixture_runner_provenance(record, &plan))

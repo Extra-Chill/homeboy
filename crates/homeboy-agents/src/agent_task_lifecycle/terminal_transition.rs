@@ -105,6 +105,17 @@ pub enum AgentTaskAdvance {
     ExpireLabHandoff,
     /// Change the Cook continuation without changing run state.
     CookContinuation,
+    /// Adopt a placement decision or record its Lab preacceptance receipt
+    /// without changing run state.
+    ExecutionPlacement,
+    /// Hand promotion custody to this process with its progress.
+    PromotionProgress,
+    /// Reserve provider execution or hand its custody to the child process.
+    ProviderExecution,
+    /// Claim, supersede or release a replacement gate fence and its custody.
+    ReplacementGate,
+    /// Start, interrupt or close adoption without changing run state.
+    CandidateAdoption,
 }
 
 impl AgentTaskAdvance {
@@ -120,6 +131,11 @@ impl AgentTaskAdvance {
             Self::ReleaseLabHandoff => "release_lab_handoff",
             Self::ExpireLabHandoff => "expire_lab_handoff",
             Self::CookContinuation => "cook_continuation",
+            Self::ExecutionPlacement => "execution_placement",
+            Self::PromotionProgress => "promotion_progress",
+            Self::ProviderExecution => "provider_execution",
+            Self::ReplacementGate => "replacement_gate",
+            Self::CandidateAdoption => "candidate_adoption",
         }
     }
 
@@ -129,8 +145,7 @@ impl AgentTaskAdvance {
         stored: &AgentTaskRunRecord,
         prepared: &AgentTaskRunRecord,
     ) -> Option<&'static str> {
-        let handoff_state =
-            |record: &AgentTaskRunRecord| record.lab_handoff.as_ref().map(|h| h.state);
+        let handoff_state = |record: &AgentTaskRunRecord| record.lab_handoff().map(|h| h.state);
         if stored.execution_step_process() != prepared.execution_step_process()
             && !matches!(self, Self::Submit | Self::Start | Self::Requeue)
         {
@@ -214,15 +229,22 @@ impl AgentTaskAdvance {
             Self::ReleaseLabHandoff => (stored.state().is_terminal()
                 || prepared.state() != stored.state()
                 || accepted(stored).is_some()
-                || prepared.lab_handoff.is_some())
+                || prepared.lab_handoff().is_some())
             .then_some("only a live, unaccepted Lab handoff can be released"),
             Self::ExpireLabHandoff => (stored.state() != RunExecutionState::Cancelled
                 || prepared.state() != stored.state()
                 || handoff_state(prepared) != Some(AgentTaskLabHandoffState::Expired))
             .then_some("only a cancelled run's Lab handoff can expire"),
-            Self::CookContinuation => ownership_change(stored, prepared)
-                .is_some()
-                .then_some("a Cook continuation change cannot change run state or ownership"),
+            Self::CookContinuation
+            | Self::ExecutionPlacement
+            | Self::PromotionProgress
+            | Self::ProviderExecution
+            | Self::ReplacementGate
+            | Self::CandidateAdoption => {
+                ownership_change(stored, prepared)
+                    .is_some()
+                    .then_some("this transition cannot change run state or ownership")
+            }
         }
     }
 }
@@ -230,8 +252,7 @@ impl AgentTaskAdvance {
 /// The runner daemon's accepted handoff, when the record carries one.
 fn accepted(record: &AgentTaskRunRecord) -> Option<&AgentTaskLabHandoff> {
     record
-        .lab_handoff
-        .as_ref()
+        .lab_handoff()
         .filter(|handoff| handoff.is_valid() && handoff.state == AgentTaskLabHandoffState::Accepted)
 }
 
@@ -248,7 +269,7 @@ pub(super) fn ownership_change(
     };
     if prepared.state() != stored.state() {
         Some("the run state")
-    } else if prepared.lab_handoff != stored.lab_handoff {
+    } else if prepared.lab_handoff() != stored.lab_handoff() {
         Some("the Lab handoff")
     } else if prepared.detached_handoff() != stored.detached_handoff() {
         Some("detached admission")
@@ -681,15 +702,15 @@ pub(crate) fn settle_run(
 }
 
 /// Return a zero-execution run to the queue and drop its exact-step owner.
-pub(crate) fn reset_for_requeue(record: &mut AgentTaskRunRecord) {
+pub(crate) fn reset_for_requeue(record: &mut AgentTaskRunRecord, write: &super::SealedWrite) {
     set_run_state(record, RunExecutionState::Queued);
     record.lifecycle.execution.started_at = None;
     record.lifecycle.execution.finished_at = None;
     for task in &mut record.tasks {
         task.write_state(ControlPlaneState::Queued, AUTHORITY);
     }
-    record.clear_execution_step_process();
-    record.release_run_owner(super::RunOwnerRole::Runner);
+    record.clear_execution_step_process(write);
+    record.release_run_owner(write, super::RunOwnerRole::Runner);
     if let Some(metadata) = record.metadata.as_object_mut() {
         metadata.remove("runner_started_at");
     }

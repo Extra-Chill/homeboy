@@ -4431,6 +4431,9 @@ fn projected_cook_recovery(
                 quote(&plan.cook_id)
             ),
         ),
+        crate::agent_task_service::CookRecoveryStep::FeedbackHandoff { command } => {
+            (None, command.clone())
+        }
         step if step.is_none() => (
             None,
             format!("homeboy agent-task diagnose {}", quote(&plan.cook_id)),
@@ -7605,13 +7608,16 @@ mod tests {
             },
         }))
         .unwrap();
-        snapshot.record.lab_handoff = Some(
-            crate::agent_task_lifecycle::AgentTaskLabHandoff::pending(
-                "homeboy-lab",
-                "2026-01-01T00:00:00Z".to_string(),
-                "2026-01-01T00:02:00Z".to_string(),
-            )
-            .accepted("job-1", "2026-01-01T00:01:00Z".to_string()),
+        snapshot.record.set_lab_handoff(
+            &crate::agent_task_lifecycle::SealedWrite::for_test(),
+            Some(
+                crate::agent_task_lifecycle::AgentTaskLabHandoff::pending(
+                    "homeboy-lab",
+                    "2026-01-01T00:00:00Z".to_string(),
+                    "2026-01-01T00:02:00Z".to_string(),
+                )
+                .accepted("job-1", "2026-01-01T00:01:00Z".to_string()),
+            ),
         );
         snapshot.record.metadata["runner_job_events"] = json!([
             {"kind": "stdout", "message": "{}"},
@@ -10612,11 +10618,15 @@ mod tests {
                 "active_gate": "cargo test",
                 "started_at": "2026-01-01T00:00:00Z",
                 "updated_at": "2026-01-01T00:00:00Z",
-                "owner_pid": u32::MAX,
                 "heartbeat_at": "2026-01-01T00:00:00Z"
             }))
             .expect("candidate adoption"),
         );
+        record.set_run_owner_for_test(crate::agent_task_lifecycle::StoredRunOwner::for_test(
+            crate::agent_task_lifecycle::RunOwnerRole::CandidateAdoption,
+            u32::MAX,
+            None,
+        ));
 
         let resource = project_record(&record, None, None).expect("project stale adoption");
         assert_eq!(resource.candidate.expect("candidate").state, "interrupted");

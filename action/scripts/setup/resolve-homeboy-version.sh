@@ -102,25 +102,29 @@ wait_for_asset() {
   return 1
 }
 
-# Prints the tag of the newest release in the TSV rows that carries the
-# archive; empty when none does. Rows arrive newest-first.
+# Prints the highest stable SemVer tag in the TSV rows carrying the archive.
+# GitHub's release listing is not necessarily in version order.
 newest_tag_with_asset() {
   local rows="$1"
   local archive="$2"
-  local tag asset
+  local semver='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\+[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*)?$'
+  local tag asset ranked highest
 
-  while IFS=$'\t' read -r tag asset; do
-    if [ "${asset}" = "${archive}" ]; then
-      printf '%s' "${tag}"
-      return 0
-    fi
-  done <<< "${rows}"
+  ranked="$(
+    while IFS=$'\t' read -r tag asset; do
+      if [ "${asset}" = "${archive}" ] && [[ "${tag}" =~ ${semver} ]]; then
+        printf '%s\t%s\n' "${tag#v}" "${tag}"
+      fi
+    done <<< "${rows}" | LC_ALL=C sort -t . -k1,1nr -k2,2nr -k3,3nr
+  )"
+  highest="${ranked%%$'\n'*}"
+  printf '%s' "${highest#*$'\t'}"
 }
 
 # Prints the tag of the newest stable release carrying the archive, or an
 # empty string when neither lookup can confirm one. The small releases/latest
-# endpoint is stable by definition, so it is consulted first; the paged scan
-# only runs when it does not carry the platform archive. Both lookups retry
+# endpoint is consulted first; the listing is only needed when it does not
+# carry the platform archive. Both lookups retry
 # empty or failed responses, so a definitive "no such release" requires a
 # non-empty listing without the asset.
 resolve_latest_tag() {

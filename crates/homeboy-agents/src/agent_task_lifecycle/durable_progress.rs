@@ -277,82 +277,85 @@ fn write_promotion_progress_in_store(
     output_tail: Option<&str>,
     position: Option<PromotionGatePosition>,
 ) -> Result<()> {
-    let run_id = sanitize_run_id(run_id);
     let output_tail = output_tail.map(bound_promotion_progress_output);
     let record = lifecycle_store
-        .mutate_record(&run_id, |record| {
-            let now = now_timestamp();
-            let previous = record
-                .metadata
-                .get("promotion_progress")
-                .filter(|progress| progress["active"] == true)
-                .cloned();
-            // A heartbeat names no gate; it continues the gate its phase
-            // last started rather than erasing it.
-            let continued = previous
-                .as_ref()
-                .filter(|progress| progress["phase"].as_str() == Some(phase));
-            let gate = gate.map(str::to_string).or_else(|| {
-                continued
-                    .and_then(|progress| progress["gate"].as_str())
-                    .map(str::to_string)
-            });
-            let gate_started = position.is_some();
-            let position = match position {
-                Some(position) => json!({
-                    "ordinal": position.ordinal,
-                    "total": position.total,
-                    "base_replay": position.base_replay,
-                }),
-                None => continued
+        .advance_when(
+            run_id,
+            AgentTaskAdvance::PromotionProgress,
+            |record, write| {
+                let now = now_timestamp();
+                let previous = record
+                    .metadata
+                    .get("promotion_progress")
+                    .filter(|progress| progress["active"] == true)
+                    .cloned();
+                // A heartbeat names no gate; it continues the gate its phase
+                // last started rather than erasing it.
+                let continued = previous
+                    .as_ref()
+                    .filter(|progress| progress["phase"].as_str() == Some(phase));
+                let gate = gate.map(str::to_string).or_else(|| {
+                    continued
+                        .and_then(|progress| progress["gate"].as_str())
+                        .map(str::to_string)
+                });
+                let gate_started = position.is_some();
+                let position = match position {
+                    Some(position) => json!({
+                        "ordinal": position.ordinal,
+                        "total": position.total,
+                        "base_replay": position.base_replay,
+                    }),
+                    None => continued
+                        .filter(|progress| progress["gate"].as_str() == gate.as_deref())
+                        .and_then(|progress| progress.get("gate_position"))
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                };
+                let started_at = previous
+                    .as_ref()
+                    .and_then(|progress| progress.get("started_at"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(&now)
+                    .to_string();
+                // A gate start opens a new phase even when it reruns the
+                // command the phase last ran.
+                let phase_started_at = continued
+                    .filter(|_| !gate_started)
                     .filter(|progress| progress["gate"].as_str() == gate.as_deref())
-                    .and_then(|progress| progress.get("gate_position"))
-                    .cloned()
-                    .unwrap_or(Value::Null),
-            };
-            let started_at = previous
-                .as_ref()
-                .and_then(|progress| progress.get("started_at"))
-                .and_then(Value::as_str)
-                .unwrap_or(&now)
-                .to_string();
-            // A gate start opens a new phase even when it reruns the
-            // command the phase last ran.
-            let phase_started_at = continued
-                .filter(|_| !gate_started)
-                .filter(|progress| progress["gate"].as_str() == gate.as_deref())
-                .filter(|progress| progress.get("gate_position") == Some(&position))
-                .and_then(|progress| progress["phase_started_at"].as_str())
-                .unwrap_or(&now)
-                .to_string();
-            let elapsed_seconds = chrono::DateTime::parse_from_rfc3339(&started_at)
-                .ok()
-                .map(|started| {
-                    chrono::Utc::now()
-                        .signed_duration_since(started.with_timezone(&chrono::Utc))
-                        .num_seconds()
-                        .max(0) as u64
-                })
-                .unwrap_or(0);
-            let progress = json!({
-                "schema": "homeboy/agent-task-promotion-progress/v1",
-                "active": phase != "terminal",
-                "phase": phase,
-                "gate": gate,
-                "gate_position": position,
-                "last_progress": detail,
-                "detail": detail,
-                "output_tail": output_tail,
-                "started_at": started_at,
-                "phase_started_at": phase_started_at,
-                "updated_at": now,
-                "elapsed_seconds": elapsed_seconds,
-            });
-            record.metadata["promotion_progress"] = progress;
-            record.hand_run_owner_to_current_process(super::RunOwnerRole::Promotion);
-            record.updated_at = Some(now);
-            true
-        })?
+                    .filter(|progress| progress.get("gate_position") == Some(&position))
+                    .and_then(|progress| progress["phase_started_at"].as_str())
+                    .unwrap_or(&now)
+                    .to_string();
+                let elapsed_seconds = chrono::DateTime::parse_from_rfc3339(&started_at)
+                    .ok()
+                    .map(|started| {
+                        chrono::Utc::now()
+                            .signed_duration_since(started.with_timezone(&chrono::Utc))
+                            .num_seconds()
+                            .max(0) as u64
+                    })
+                    .unwrap_or(0);
+                let progress = json!({
+                    "schema": "homeboy/agent-task-promotion-progress/v1",
+                    "active": phase != "terminal",
+                    "phase": phase,
+                    "gate": gate,
+                    "gate_position": position,
+                    "last_progress": detail,
+                    "detail": detail,
+                    "output_tail": output_tail,
+                    "started_at": started_at,
+                    "phase_started_at": phase_started_at,
+                    "updated_at": now,
+                    "elapsed_seconds": elapsed_seconds,
+                });
+                record.metadata["promotion_progress"] = progress;
+                record.hand_run_owner_to_current_process(write, super::RunOwnerRole::Promotion);
+                record.updated_at = Some(now);
+                true
+            },
+        )?
         .ok_or_else(|| Error::internal_unexpected("promotion progress record was unchanged"))?;
     let run = RunId::new(&record.run_id).map_err(|error| {
         Error::validation_invalid_argument(

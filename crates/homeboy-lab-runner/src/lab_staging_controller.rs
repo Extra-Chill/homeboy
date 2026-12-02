@@ -5,7 +5,7 @@
 
 use homeboy_engine_primitives::content_hash;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -34,6 +34,7 @@ pub const LAB_STAGING_DISPATCH_SCHEMA: &str = "homeboy/lab-staging-dispatch/v1";
 pub const LAB_STAGING_CHECKPOINT_SCHEMA: &str = "homeboy/lab-staging-dispatch-checkpoint/v1";
 pub const LAB_STAGING_RECIPE_SCHEMA: &str = "homeboy/lab-staging-recipe/v1";
 pub const LAB_STAGING_RECIPE_ATTACHMENT_KIND: &str = "lab-staging-recipe";
+pub const GENERIC_LAB_REPLAY_SCHEMA: &str = "homeboy/generic-lab-command-replay/v1";
 const DURABLE_LAB_WORKSPACE_STAGE_ATTACHMENT_KIND: &str = "durable-lab-workspace-stage";
 const DURABLE_LAB_RUNTIME_STAGE_ATTACHMENT_KIND: &str = "durable-lab-runtime-stage";
 const DURABLE_LAB_HYDRATION_STAGE_ATTACHMENT_KIND: &str = "durable-lab-hydration-stage";
@@ -41,6 +42,84 @@ const DURABLE_LAB_DISPATCH_RECEIPT_ATTACHMENT_KIND: &str = "durable-lab-dispatch
 const DURABLE_LAB_TERMINAL_RECEIPT_ATTACHMENT_KIND: &str = "durable-lab-terminal-receipt";
 const DEFERRED_RUNNER_STAGING_RECEIPT_ATTACHMENT_KIND: &str = "deferred-runner-staging-receipt";
 const CONTROLLER_SUBMISSION_ATTEMPTS: usize = 3;
+
+/// The source tree to transfer and, for a scoped review, the command's path within it.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct LabStagingSource {
+    pub canonical_root: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_subdirectory: Option<PathBuf>,
+}
+
+impl LabStagingSource {
+    pub fn resolve(command: &LabOffloadCommand, args: &[String], path: &Path) -> Result<Self> {
+        let path = homeboy_core::paths::absolute_local_path(path)?;
+        let scope = (command.hot_label == "review test"
+            && !crate::lab::args_util::flag_values(args, 1, "--path").is_empty())
+        .then(|| {
+            let scope = path.canonicalize().ok()?;
+            let root = homeboy_core::git::repo_root(&scope)?.canonicalize().ok()?;
+            let subdirectory = scope.strip_prefix(&root).ok()?.to_path_buf();
+            (!subdirectory.as_os_str().is_empty()).then_some((root, subdirectory))
+        })
+        .flatten();
+        Ok(match scope {
+            Some((canonical_root, subdirectory)) => Self {
+                canonical_root,
+                review_subdirectory: Some(subdirectory),
+            },
+            None => Self {
+                canonical_root: path,
+                review_subdirectory: None,
+            },
+        })
+    }
+
+    pub(crate) fn from_request(
+        request: &LabOffloadRequest<'_>,
+        command: &LabOffloadCommand,
+        path: Option<&Path>,
+    ) -> Result<Option<Self>> {
+        // Generic admission already resolved the tree in order to attest its
+        // content. Replay uses that same scope, never a fresh Git lookup.
+        if let Some(source) = request
+            .durable_agent_task_plan
+            .and_then(|plan| plan.metadata.get("generic_lab_command_replay"))
+            .filter(|replay| replay["schema"] == GENERIC_LAB_REPLAY_SCHEMA)
+            .and_then(|replay| replay.get("materialization"))
+        {
+            let source: Self = serde_json::from_value(source.clone()).map_err(|error| {
+                Error::validation_invalid_json(
+                    error,
+                    Some("Lab replay staging source".to_string()),
+                    None,
+                )
+            })?;
+            if let Some(subdirectory) = &source.review_subdirectory {
+                validate_review_subdirectory(subdirectory)?;
+            }
+            return Ok(Some(source));
+        }
+        path.map(|path| Self::resolve(command, request.normalized_args, path))
+            .transpose()
+    }
+}
+
+pub(crate) fn validate_review_subdirectory(path: &Path) -> Result<()> {
+    if path.as_os_str().is_empty()
+        || !path
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+    {
+        return Err(Error::validation_invalid_argument(
+            "review_subdirectory",
+            "Lab review scope must be a nonempty relative path within the staged workspace",
+            Some(path.display().to_string()),
+            None,
+        ));
+    }
+    Ok(())
+}
 
 /// Immutable pre-staging input stored privately against an agent-task attempt.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -74,6 +153,8 @@ pub struct LabStagingRecipe {
     pub read_only_polling: bool,
     pub require_controller_git_bundle: bool,
     pub source_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_subdirectory: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_source_snapshot_identity: Option<String>,
     pub verified_cook_baseline: Option<Value>,
@@ -130,6 +211,7 @@ impl LabStagingRecipe {
         for name in &secret_env_names {
             job_override_env.remove(name);
         }
+        let source = LabStagingSource::from_request(request, command, request.source_path)?;
         let recipe = Self {
             schema: LAB_STAGING_RECIPE_SCHEMA.to_string(),
             run_id: run_id.into(),
@@ -152,15 +234,10 @@ impl LabStagingRecipe {
                 || local_output_run_id_emitted,
             read_only_polling: request.read_only_polling,
             require_controller_git_bundle: request.require_controller_git_bundle,
-            // Durable staging replays this recipe from a controller daemon
-            // whose working directory is unrelated to the operator's checkout.
-            // Bind relative source paths to the initiating process's cwd now,
-            // while it is still the directory the operator invoked from
-            // (#16166).
-            source_path: request
-                .source_path
-                .map(homeboy_core::paths::absolute_local_path)
-                .transpose()?,
+            review_subdirectory: source
+                .as_ref()
+                .and_then(|source| source.review_subdirectory.clone()),
+            source_path: source.map(|source| source.canonical_root),
             expected_source_snapshot_identity: request
                 .expected_source_snapshot_identity
                 .map(str::to_string),
@@ -262,6 +339,9 @@ impl LabStagingRecipe {
                     "Re-run the command; the controller resolves --path/--cwd to an absolute checkout before staging.".to_string(),
                 ]),
             ));
+        }
+        if let Some(subdirectory) = &self.review_subdirectory {
+            validate_review_subdirectory(subdirectory)?;
         }
         if self.output_file_requested && !self.local_output_run_id_emitted {
             return Err(Error::validation_invalid_argument(
@@ -1102,9 +1182,19 @@ fn submit_deferred_runner_staging(
                     )?),
                 )
             } else {
+                let replay_snapshot = if recipe.expected_source_snapshot_identity.is_some() {
+                    crate::lab::offload::workspace_stage::prepare_replay_snapshot(
+                        &crate::load(runner_id)?,
+                        &source_path,
+                        recipe.expected_source_snapshot_identity.as_deref(),
+                    )?
+                } else {
+                    None
+                };
+                let transfer_source = replay_snapshot.as_ref().map(|snapshot| snapshot.path());
                 match SourceArtifactTransfer::from_directory_controlled(
                     format!("source-{run_id}"),
-                    &source_path,
+                    transfer_source.as_deref().unwrap_or(&source_path),
                     control,
                 ) {
                     Ok(artifact) => (Some(artifact), None),
@@ -1354,6 +1444,7 @@ fn stage_deferred_cook_workspace(
             crate::lab_plan::base_lab_plan(None),
             runner_id,
             source_path,
+            recipe.review_subdirectory.as_deref(),
             &["homeboy".to_string()],
             request.job_overrides.workspace_root.as_deref(),
             Some(run_id.to_string()),
@@ -1832,6 +1923,28 @@ fn hydration_metadata_from_record(record: &Value) -> Value {
 }
 
 impl DurableLabWorkspaceStage {
+    fn review_subdirectory(&self) -> Result<Option<&Path>> {
+        match self.stage.get("review_subdirectory") {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(value))
+                if validate_review_subdirectory(Path::new(value)).is_ok() =>
+            {
+                Ok(Some(Path::new(value)))
+            }
+            _ => Err(durable_stage_tamper_error(
+                "durable_workspace_stage",
+                "review subdirectory",
+            )),
+        }
+    }
+
+    fn command_cwd(&self) -> Result<String> {
+        Ok(crate::lab::offload::workspace_command_cwd(
+            &self.remote_cwd,
+            self.review_subdirectory()?,
+        ))
+    }
+
     fn validate(
         &self,
         request: &LabStagingExecutionRequest,
@@ -1848,6 +1961,8 @@ impl DurableLabWorkspaceStage {
         )? || self.remote_cwd.trim().is_empty()
             || self.source_snapshot_id.trim().is_empty()
             || self.workspace_id != self.remote_cwd
+            || (request.recipe.review_subdirectory.is_some()
+                && self.review_subdirectory()? != request.recipe.review_subdirectory.as_deref())
             || self
                 .stage
                 .pointer("/source_snapshot/workspace_snapshot_identity")
@@ -1906,6 +2021,31 @@ impl LabStagingRecipeRef {
         }
         Ok(())
     }
+}
+
+/// The dependency hydration steps a Lab staged run recorded in its immutable
+/// hydration stage receipt (#19838). Empty when the run recorded none.
+pub fn recorded_lab_hydration_steps(
+    run_id: &str,
+) -> Result<Vec<crate::lab::offload::LabWorkspaceHydrationStep>> {
+    let Some(stage) = homeboy_agents::agent_task_lifecycle::try_load_private_run_attachment::<
+        DurableLabHydrationStage,
+    >(run_id, DURABLE_LAB_HYDRATION_STAGE_ATTACHMENT_KIND)?
+    else {
+        return Ok(Vec::new());
+    };
+    let steps = stage
+        .payload
+        .hydration_metadata
+        .get("steps")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    serde_json::from_value(steps).map_err(|error| {
+        Error::internal_json(
+            error.to_string(),
+            Some("read recorded Lab hydration steps".to_string()),
+        )
+    })
 }
 
 pub fn load_lab_staging_recipe(run_id: &str) -> Result<LabStagingRequest> {
@@ -3263,6 +3403,7 @@ impl LabStagingStageOperations for ProductionLabStagingOperations {
                 crate::lab_plan::base_lab_plan(None),
                 &request.recipe.runner_id,
                 source_path,
+                request.recipe.review_subdirectory.as_deref(),
                 &["homeboy".to_string()],
                 workspace_root,
                 Some(request.recipe.run_id.clone()),
@@ -3544,6 +3685,7 @@ impl LabStagingStageOperations for ProductionLabStagingOperations {
                 plan,
                 Some(&request.recipe.run_id),
                 component_id.as_deref(),
+                workspace.review_subdirectory()?,
             )?;
         Self::check_cancelled(cancellation)?;
         let plan = serde_json::to_value(&recorded.hydration.plan).map_err(|error| {
@@ -3783,7 +3925,7 @@ impl LabStagingStageOperations for ProductionLabStagingOperations {
                     homeboy_core::runner_job_execution_context::RunnerJobExecutionContext::local(
                         homeboy_path,
                     ),
-                cwd: Some(workspace.payload.remote_cwd.clone()),
+                cwd: Some(workspace.payload.command_cwd()?),
                 command: dispatch_command,
                 env,
                 secret_env_names: secret_handoff.secret_env_names.clone(),
@@ -8279,6 +8421,116 @@ mod tests {
             serde_json::to_value(&inconsistent).expect("serialize"),
         )
         .is_err());
+    }
+
+    #[test]
+    fn durable_review_test_stages_repository_and_runs_in_subdirectory() {
+        use homeboy_core::test_support::run_git_fixture_command as git;
+
+        crate::test_support::with_isolated_home(|home| {
+            let root = home.path().join("monorepo");
+            let scope = Path::new("projects/plugins/example");
+            let component = root.join(scope);
+            let sibling = root.join("projects/packages/autoloader");
+            for directory in [&component, &sibling] {
+                std::fs::create_dir_all(directory).unwrap();
+                std::fs::write(directory.join("composer.json"), "{}").unwrap();
+            }
+            git(&root, &["init", "-q"]);
+            git(&root, &["add", "."]);
+            git(
+                &root,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "-qm",
+                    "fixture",
+                ],
+            );
+
+            let remote = home.path().join("runner-workspaces");
+            std::fs::create_dir(&remote).unwrap();
+            crate::create(
+                &json!({"id": "lab-1", "kind": "local", "workspace_root": remote}).to_string(),
+                false,
+            )
+            .unwrap();
+            let args = [
+                "homeboy",
+                "review",
+                "test",
+                "--path",
+                scope.to_str().unwrap(),
+            ]
+            .map(str::to_string);
+            let command = homeboy_core::lab_routing::lab_offload_command_from_contract(
+                homeboy_core::lab_contract::LabCommandContract::portable(
+                    "review test",
+                    None,
+                    false,
+                    &[],
+                ),
+                Vec::new(),
+            );
+            let run_id = "durable-scoped-review";
+            submit_recipe_run(run_id);
+            let identity = crate::generic_lab_replay_artifact_identity_for_runner("lab-1", &root)
+                .expect("attest the repository, not the review subdirectory");
+            let request = LabOffloadRequest {
+                source_path: Some(&component),
+                expected_source_snapshot_identity: Some(&identity),
+                require_controller_git_bundle: false,
+                job_overrides: Default::default(),
+                ..recipe_request(Some(command), &args, HashMap::new())
+            };
+            persist_lab_staging_recipe(run_id, "lab-1", &request).unwrap();
+            let request =
+                LabStagingExecutionRequest::from(load_lab_staging_recipe(run_id).unwrap());
+            assert_eq!(
+                request.recipe.source_path.as_deref(),
+                Some(root.canonicalize().unwrap().as_path())
+            );
+            assert_eq!(request.recipe.review_subdirectory.as_deref(), Some(scope));
+            let mut checkpoint = LabStagingCheckpoint::initial(&envelope());
+            checkpoint.phase = LabStagingPhase::AcceptedMaterializeWorkspace;
+            let (snapshot, workspace) = ProductionLabStagingOperations
+                .materialize_workspace(
+                    &request,
+                    &checkpoint,
+                    None,
+                    &LabStagingCancellationToken::default(),
+                )
+                .expect("durable controller workspace materialization");
+            checkpoint.phase = LabStagingPhase::MaterializeRuntime;
+            checkpoint.source_snapshot_id = Some(snapshot);
+            checkpoint.workspace_id = Some(workspace);
+            let workspace = ProductionLabStagingOperations::durable_workspace(&request).unwrap();
+            workspace.payload.validate(&request, &checkpoint).unwrap();
+            let cwd = workspace.payload.command_cwd().unwrap();
+            let staged_root = Path::new(&workspace.payload.remote_cwd);
+            assert!(staged_root
+                .join("projects/packages/autoloader/composer.json")
+                .is_file());
+            assert_eq!(Path::new(&cwd), staged_root.join(scope));
+            let command: Vec<String> =
+                serde_json::from_value(workspace.payload.stage["command"].clone()).unwrap();
+            let path = command.windows(2).find(|args| args[0] == "--path").unwrap();
+            let output = std::process::Command::new("sh")
+                .args([
+                    "-eu",
+                    "-c",
+                    "test \"$1\" = \"$(pwd -P)\"; test -f ../../packages/autoloader/composer.json",
+                    "review-fixture",
+                    &path[1],
+                ])
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        });
     }
 
     fn durable_workspace_state(request: &LabStagingExecutionRequest) -> DurableLabWorkspaceStage {

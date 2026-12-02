@@ -514,17 +514,12 @@ pub(super) fn run_gate_argv(
     )? {
         admission::Admission::Admitted(permit, wait) => (permit, wait),
         admission::Admission::Cancelled => {
-            let error = Error::new(
-                homeboy_core::ErrorCode::InternalUnexpected,
-                "local gate admission cancelled before the gate started",
-                serde_json::json!({"gate_disposition": "cancelled", "stage": "local_admission"}),
-            );
-            let mut report = placement::gate_non_execution_report(
+            let mut report = placement::gate_cancelled_before_start_report(
                 index,
                 command_vec,
                 visibility,
                 reveal_policy,
-                &error,
+                "local_admission",
             );
             report.test_execution_outcome = declared_plan.map(|_| {
                 homeboy_engine_primitives::test_execution::TestExecutionOutcome::Cancelled
@@ -689,6 +684,7 @@ pub(super) fn run_gate_argv_local(
             Some(format!("contain deterministic gate {command}")),
         )
     })?;
+    execution_start::check_fresh_dispatch()?;
     execution_start::before_command_start()?;
     let resources_before = telemetry::children();
     let child = process.spawn().map_err(|error| {
@@ -916,6 +912,16 @@ pub(super) fn run_gate_argv_local(
     report.cargo_selection = cargo_selection;
     report.bench_compare = bench_compare;
     report.termination = termination;
+    if termination == AgentTaskGateTermination::TimedOut {
+        if let Some(limit) = timeout {
+            let source = if declared_plan.is_some() {
+                GateTimeoutSource::TestPlan
+            } else {
+                gate_environment.timeout_source.unwrap_or_default()
+            };
+            report.timeout = Some(GateTimeoutEvidence::new(limit, source, executed));
+        }
+    }
     if let Ok(mut collector) = phase_collector.lock() {
         let zero_tests = [&report.stderr, &report.stdout].into_iter().any(|text| {
             super::test_evidence::adapter_test_results(text.lines())
@@ -936,7 +942,7 @@ pub(super) fn run_gate_argv_local(
                 .take(20)
                 .collect::<Vec<_>>()
                 .join("\n");
-            if !diagnostics.is_empty() {
+            if !diagnostics.is_empty() && termination == AgentTaskGateTermination::Completed {
                 report.stderr = format!("{diagnostics}\n{}", report.stderr);
                 report.failure_evidence = Some(gate_failure_evidence(
                     command,
@@ -948,6 +954,11 @@ pub(super) fn run_gate_argv_local(
             }
         }
         report.phases = std::mem::take(&mut *collector).finish();
+    }
+    if let (Some(timeout), Some(evidence)) = (&report.timeout, &mut report.failure_evidence) {
+        let diagnosis = timeout.diagnosis();
+        evidence.summary.push_str(&format!("; {diagnosis}"));
+        evidence.agent_feedback.push_str(&format!(" {diagnosis}"));
     }
     report.cleanup_warning = cleanup_warning;
     #[cfg(unix)]

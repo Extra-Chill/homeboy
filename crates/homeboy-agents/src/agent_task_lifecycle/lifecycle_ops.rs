@@ -1161,7 +1161,7 @@ pub(crate) fn apply_cook_handoff_event(
                 handoff.attempt_run_id = Some(attempt_run_id.to_owned());
                 handoff.materializing_attempt_run_id = None;
                 let mut prepared = record.clone();
-                release_launcher_ownership(&mut prepared);
+                release_launcher_ownership(&mut prepared, write);
                 prepared.set_detached_handoff(write, Some(handoff));
                 prepared.updated_at = Some(now_timestamp());
                 return Some(AgentTaskTransition::Advance {
@@ -1195,10 +1195,10 @@ pub(crate) fn apply_cook_handoff_event(
                     Admit(_, job_id) => {
                         handoff.admission = DetachedAdmission::StepAdmitted;
                         handoff.supervisor_job_id = Some(job_id.to_owned());
-                        release_launcher_ownership(&mut prepared);
+                        release_launcher_ownership(&mut prepared, write);
                     }
                     Supervise(_, pid, identity, job_id) => {
-                        release_launcher_ownership(&mut prepared);
+                        release_launcher_ownership(&mut prepared, write);
                         handoff.admission = DetachedAdmission::Supervising;
                         handoff.child = Some(ProcessOwner {
                             pid,
@@ -1211,7 +1211,7 @@ pub(crate) fn apply_cook_handoff_event(
                             && handoff.admission != DetachedAdmission::Materialized =>
                     {
                         handoff.materializing_attempt_run_id = Some(attempt_run_id.to_owned());
-                        release_launcher_ownership(&mut prepared);
+                        release_launcher_ownership(&mut prepared, write);
                         if let Some(admission) = handoff.unmaterialized.as_mut() {
                             admission.state = UnmaterializedAdmissionState::Materializing;
                             admission.reason = format!("materializing attempt {attempt_run_id}");
@@ -1296,8 +1296,8 @@ pub(crate) fn apply_cook_handoff_event(
 /// records. The process that ran the parent until then (the launcher or the
 /// admission step) is no longer its owner, so its pid stops being evidence
 /// about the parent's liveness (#19561).
-fn release_launcher_ownership(parent: &mut AgentTaskRunRecord) {
-    parent.release_run_owner(super::RunOwnerRole::Runner);
+fn release_launcher_ownership(parent: &mut AgentTaskRunRecord, write: &SealedWrite) {
+    parent.release_run_owner(write, super::RunOwnerRole::Runner);
 }
 
 /// Return custody of a reconciler-cancelled handoff parent to the child attempt
@@ -1331,7 +1331,7 @@ pub fn reopen_cancelled_detached_cook_handoff_for_candidate_in_store(
                 handoff.materializing_attempt_run_id = None;
                 let mut parent = stored.clone();
                 parent.set_detached_handoff(write, Some(handoff));
-                release_launcher_ownership(&mut parent);
+                release_launcher_ownership(&mut parent, write);
                 parent.updated_at = Some(now_timestamp());
                 Some(AgentTaskTransition::Advance {
                     kind: AgentTaskAdvance::DetachedHandoff,
@@ -1439,7 +1439,7 @@ pub fn requeue_orphaned_unmaterialized_cook_admission_in_store(
             return None;
         }
         let mut prepared = stored.clone();
-        reset_for_requeue(&mut prepared);
+        reset_for_requeue(&mut prepared, write);
         let reason =
             "execution step exited before the Cook materialized; requeued for daemon admission";
         let admission = prepared.unmaterialized_admission_mut(write)?;
@@ -1567,39 +1567,49 @@ pub fn record_execution_placement_outcome_in_store(
     outcome: homeboy_lab_contract::ExecutionPlacementOutcome,
 ) -> Result<()> {
     let mut record = lifecycle_store.read_record(&sanitize_run_id(run_id))?;
-    record.adopt_execution_placement(routed.clone(), ExecutionPlacementSource::Route);
-    let decision = record.execution_placement_decision().ok_or_else(|| {
-        Error::validation_invalid_argument(
-            "execution_placement_decision",
-            "durable run has no canonical placement decision",
-            Some(run_id.to_string()),
-            None,
-        )
-    })?;
-    if decision.decision_id != outcome.decision_id
-        || !decision.verifies_outcome(outcome.effective)
-        || (outcome.effective == homeboy_lab_contract::EffectiveExecutionPlacement::Lab
-            && decision
-                .runner
-                .as_ref()
-                .map(|runner| runner.runner_id.as_str())
-                != outcome.runner_id.as_deref())
-    {
-        return Err(Error::validation_invalid_argument(
-            "execution_placement_outcome",
-            "verified placement outcome contradicts the durable routing decision",
-            Some(run_id.to_string()),
-            None,
-        ));
-    }
-    record.metadata["execution_placement_outcome"] =
-        serde_json::to_value(outcome).map_err(|error| {
-            Error::internal_json(
-                error.to_string(),
-                Some("serialize placement outcome".to_string()),
-            )
-        })?;
-    lifecycle_store.commit_record(&mut record)
+    lifecycle_store.advance_record(
+        &mut record,
+        AgentTaskAdvance::ExecutionPlacement,
+        |record, write| {
+            record.adopt_execution_placement(
+                write,
+                routed.clone(),
+                ExecutionPlacementSource::Route,
+            );
+            let decision = record.execution_placement_decision().ok_or_else(|| {
+                Error::validation_invalid_argument(
+                    "execution_placement_decision",
+                    "durable run has no canonical placement decision",
+                    Some(run_id.to_string()),
+                    None,
+                )
+            })?;
+            if decision.decision_id != outcome.decision_id
+                || !decision.verifies_outcome(outcome.effective)
+                || (outcome.effective == homeboy_lab_contract::EffectiveExecutionPlacement::Lab
+                    && decision
+                        .runner
+                        .as_ref()
+                        .map(|runner| runner.runner_id.as_str())
+                        != outcome.runner_id.as_deref())
+            {
+                return Err(Error::validation_invalid_argument(
+                    "execution_placement_outcome",
+                    "verified placement outcome contradicts the durable routing decision",
+                    Some(run_id.to_string()),
+                    None,
+                ));
+            }
+            record.metadata["execution_placement_outcome"] = serde_json::to_value(outcome)
+                .map_err(|error| {
+                    Error::internal_json(
+                        error.to_string(),
+                        Some("serialize placement outcome".to_string()),
+                    )
+                })?;
+            Ok(())
+        },
+    )
 }
 
 /// `transition_execution_placement_for_continuation` against an explicitly
@@ -1645,23 +1655,33 @@ pub fn transition_execution_placement_for_continuation_in_store(
     }
 
     let replacement_decision_id = replacement.decision_id.clone();
-    record.adopt_execution_placement(replacement, ExecutionPlacementSource::LocalContinuation);
-    record.metadata["execution_placement_outcome"] = Value::Null;
-    record.metadata["execution_placement_transition"] = json!({
-        "kind": "explicit_local_continuation",
-        "prior_decision_id": prior.decision_id,
-        "replacement_decision_id": replacement_decision_id,
-        "reason": "pre_provider_failure",
-    });
-    // This is a one-shot admission reset, not a retry-budget reset. The
-    // replacement run consumes it by receiving a new transport identity.
-    record.metadata["transport_admission_reset"] = json!({
-        "kind": "placement_transition",
-        "prior_decision_id": prior.decision_id,
-        "replacement_decision_id": replacement_decision_id,
-        "reason": "explicit_local_continuation_after_pre_provider_failure",
-    });
-    lifecycle_store.commit_record(&mut record)
+    lifecycle_store.advance_record(
+        &mut record,
+        AgentTaskAdvance::ExecutionPlacement,
+        |record, write| {
+            record.adopt_execution_placement(
+                write,
+                replacement,
+                ExecutionPlacementSource::LocalContinuation,
+            );
+            record.metadata["execution_placement_outcome"] = Value::Null;
+            record.metadata["execution_placement_transition"] = json!({
+                "kind": "explicit_local_continuation",
+                "prior_decision_id": prior.decision_id,
+                "replacement_decision_id": replacement_decision_id,
+                "reason": "pre_provider_failure",
+            });
+            // This is a one-shot admission reset, not a retry-budget reset. The
+            // replacement run consumes it by receiving a new transport identity.
+            record.metadata["transport_admission_reset"] = json!({
+                "kind": "placement_transition",
+                "prior_decision_id": prior.decision_id,
+                "replacement_decision_id": replacement_decision_id,
+                "reason": "explicit_local_continuation_after_pre_provider_failure",
+            });
+            Ok(())
+        },
+    )
 }
 
 #[cfg(test)]
@@ -2363,18 +2383,11 @@ where
     record.workspace_lifecycle_revision = plan.workspace_lifecycle_revision;
     record.workspace_owner_lease = plan.workspace_owner_lease.clone();
     record.metadata = metadata;
-    if let Ok(job_id) =
-        std::env::var(homeboy_core::daemon::step_job::LOCAL_COOK_SUPERVISOR_JOB_ID_ENV)
-    {
-        if !job_id.trim().is_empty() {
-            record.execution_custody_mut().supervisor =
-                Some(ExecutionSupervisor::supervising(job_id, &run_id));
-        }
-    }
     let mut preserved_controller_runtime = None;
     let mut pre_execution_recovery = false;
     let mut controller_pre_execution_recovery = false;
-    if let Some(existing) = existing {
+    let mut keeps_lab_handoff = false;
+    if let Some(existing) = &existing {
         if let Some(scheduling) = existing.metadata.get("execution_scheduling") {
             record.metadata["execution_scheduling"] = scheduling.clone();
         }
@@ -2413,26 +2426,9 @@ where
         }
         pre_execution_recovery =
             crate::agent_task_service::cook_pre_execution::retryable_pre_execution_failure(
-                &existing,
+                existing,
             );
         controller_pre_execution_recovery = execution_runner_id.is_none() && pre_execution_recovery;
-        // A runner may re-submit the plan after the controller reserved a
-        // side-effect claim. Claims are durable exactly-once ownership, not
-        // plan-derived state, so replacing the record must retain them.
-        // Cook reports `provider_start` before a local executor or Lab runner
-        // re-submits its materialized plan. That submission refreshes plan-owned
-        // fields but must not erase Cook-owned execution identity. In particular,
-        // a local retry's supervisor is reserved before the child re-enters this
-        // path, and its exact pinned run remains the owner through terminalization.
-        if let Some(supervisor) = existing.execution_supervisor() {
-            record.execution_custody_mut().supervisor = Some(supervisor.clone());
-        }
-        if let Some(receipt) = existing.lab_preacceptance() {
-            *record.lab_preacceptance_mut() = Some(receipt.clone());
-        }
-        // The record owns its placement decision; a resubmission only offers
-        // one (below).
-        record.execution_placement_decision = existing.execution_placement_decision.clone();
         for key in ["cook_id", "cook_attempt", "cook_progress"] {
             if let Some(value) = existing.metadata.get(key) {
                 record.metadata[key] = value.clone();
@@ -2497,44 +2493,60 @@ where
                 .metadata
                 .get(homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY)
                 .cloned();
-            if CookRunState::accepted_lab_handoff(&existing) {
-                record.lab_handoff = existing.lab_handoff;
-            }
+            keeps_lab_handoff = CookRunState::accepted_lab_handoff(existing);
         }
         // A replay of the same run retains its fenced ownership. A different
         // claim is never silently substituted after ownership was established.
         if existing.workspace_identity == record.workspace_identity
             && existing.workspace_lifecycle_revision == record.workspace_lifecycle_revision
         {
-            record.workspace_owner_lease = existing.workspace_owner_lease;
+            record.workspace_owner_lease = existing.workspace_owner_lease.clone();
         }
     }
-    // A recovery resubmission replays the original attempt; its plan has no
-    // authority over the decision the record already holds (#11897).
-    if let Some((decision, source)) = offered_placement {
-        if !pre_execution_recovery || record.execution_placement_decision().is_none() {
-            record.adopt_execution_placement(decision, source);
+    let env_supervisor =
+        std::env::var(homeboy_core::daemon::step_job::LOCAL_COOK_SUPERVISOR_JOB_ID_ENV)
+            .ok()
+            .filter(|job_id| !job_id.trim().is_empty())
+            .map(|job_id| ExecutionSupervisor::supervising(job_id, &run_id));
+    // The submission's sealed fields, set by whichever typed transition
+    // commits it: the `Submit` advance or the pre-execution rearm.
+    let seal_submission = |record: &mut AgentTaskRunRecord, write: &SealedWrite| -> Result<()> {
+        if let Some(supervisor) = env_supervisor.clone() {
+            record.execution_custody_mut(write).supervisor = Some(supervisor);
         }
-    }
-    if matches!(record.execution_supervisor(),
-        Some(ExecutionSupervisor::Supervising { pinned_run_id, .. }) if pinned_run_id == &run_id)
-    {
-        // This process is the daemon-supervised local executor. Publish its
-        // identity in the first visible record rather than leaving a queued or
-        // re-submitted plan temporarily ownerless until `mark_running`.
-        record.record_runner_metadata(false);
-    }
+        if let Some(existing) = &existing {
+            record.resubmit_sealed_state_from(write, existing, keeps_lab_handoff);
+        }
+        // A recovery resubmission replays the original attempt; its plan has
+        // no authority over the decision the record already holds (#11897).
+        if let Some((decision, source)) = offered_placement.clone() {
+            if !pre_execution_recovery || record.execution_placement_decision().is_none() {
+                record.adopt_execution_placement(write, decision, source);
+            }
+        }
+        if matches!(record.execution_supervisor(),
+            Some(ExecutionSupervisor::Supervising { pinned_run_id, .. }) if pinned_run_id == &run_id)
+        {
+            // This process is the daemon-supervised local executor. Publish
+            // its identity in the first visible record rather than leaving a
+            // queued or re-submitted plan temporarily ownerless until
+            // `mark_running`.
+            record.record_runner_metadata(write, false);
+        }
+        // Retry intents derive their runner from the adopted placement.
+        if record.metadata.get("execution_scheduling").is_none()
+            && (is_unmaterialized_cook_admission(record) || record.metadata["retry_of"].is_string())
+        {
+            crate::agent_task_service::prepare_execution_intent(lifecycle_store, record, None)?;
+        }
+        Ok(())
+    };
     require_record_workspace_owner_in_store(&workspace_claim_store, &record)?;
-    if record.metadata.get("execution_scheduling").is_none()
-        && (is_unmaterialized_cook_admission(&record) || record.metadata["retry_of"].is_string())
-    {
-        crate::agent_task_service::prepare_execution_intent(lifecycle_store, &mut record, None)?;
-    }
     // Leave the terminal evidence intact until runtime admission succeeds.
     // The rearm below validates it again and atomically replaces it with the
     // queued submission, clearing its synthetic failure aggregate.
     if !pre_execution_recovery || admit_runtime.is_none() {
-        lifecycle_store.advance_record(&mut record, AgentTaskAdvance::Submit)?;
+        lifecycle_store.advance_record(&mut record, AgentTaskAdvance::Submit, &seal_submission)?;
     }
 
     // The queue is durable independently of this foreground controller. Status
@@ -2583,7 +2595,7 @@ where
                 // Clear the terminal pre-provider projection. The record
                 // already carries the controller pin chosen above; runner
                 // execution keeps its own runtime provenance (#13552).
-                record = lifecycle_store.rearm_pre_execution_record(&record)?;
+                record = lifecycle_store.rearm_pre_execution_record(&record, &seal_submission)?;
             } else {
                 // Admission may have waited in the queue. Apply the runtime
                 // provenance to the record read under the lock, so a
@@ -2860,7 +2872,7 @@ pub fn mark_running_in_store(
     let run_id = sanitize_run_id(run_id);
     let mut error = None;
     lifecycle_store
-        .transition_when(&run_id, |stored, _| {
+        .transition_when(&run_id, |stored, write| {
             let mut prepared = stored.clone();
             let record = &mut prepared;
             if record.state() == RunExecutionState::Queued
@@ -2903,7 +2915,7 @@ pub fn mark_running_in_store(
             let reclaimed_stale = record.state() == RunExecutionState::Running;
             record.updated_at = Some(now_timestamp());
             start_run(record);
-            record.record_runner_metadata(reclaimed_stale);
+            record.record_runner_metadata(write, reclaimed_stale);
             Some(AgentTaskTransition::Advance {
                 kind: AgentTaskAdvance::Start,
                 prepared: Box::new(prepared),
@@ -2979,7 +2991,7 @@ fn defer_cook_admission_in_store(
     let run_id = sanitize_run_id(run_id);
     let now = now_timestamp();
     let mut intent_error = None;
-    let deferred = lifecycle_store.transition_when(&run_id, |stored, _| {
+    let deferred = lifecycle_store.transition_when(&run_id, |stored, write| {
         let mut prepared = stored.clone();
         let record = &mut prepared;
         if !matches!(
@@ -3013,7 +3025,7 @@ fn defer_cook_admission_in_store(
             record.metadata["cook_runtime_admission"]["job_id"] = owner["job_id"].clone();
         }
         record.updated_at = Some(now.clone());
-        reset_for_requeue(record);
+        reset_for_requeue(record, write);
         let not_before = Some((chrono::Utc::now() + chrono::Duration::seconds(2)).to_rfc3339());
         if let Err(error) =
             crate::agent_task_service::prepare_execution_intent(lifecycle_store, record, not_before)
@@ -3051,7 +3063,9 @@ pub fn reserve_provider_execution_in_store(
     )?;
     let execution_key = format!("{}:{attempt}", task.task_id);
     let mut reservation = ProviderExecutionReservation::AlreadyReserved;
-    lifecycle_store.mutate_record(&run_id, |record| {
+    let kind = AgentTaskAdvance::ProviderExecution;
+    lifecycle_store.advance_when(&run_id, kind, |record, write| {
+        reservation = ProviderExecutionReservation::AlreadyReserved;
         let started_at = now_timestamp();
         {
             let metadata = record.ensure_metadata_object();
@@ -3081,7 +3095,7 @@ pub fn reserve_provider_execution_in_store(
         }
         // This process owns the synchronous local provider boundary, captured
         // before the scheduler can block on it.
-        record.hand_run_owner_to_current_process(super::RunOwnerRole::Provider);
+        record.hand_run_owner_to_current_process(write, super::RunOwnerRole::Provider);
         // Advance the heartbeat to provider-execution start for a local
         // (in-process) cook. Before this, a local cook left the heartbeat frozen
         // at submission time for the entire provider run, so operators could not
@@ -3166,17 +3180,18 @@ pub fn record_provider_execution_process_in_store(
 ) -> Result<AgentTaskRunRecord> {
     let run_id = sanitize_run_id(run_id);
     let key = format!("{task_id}:{attempt}");
-    let record = lifecycle_store.mutate_record(&run_id, |record| {
+    let kind = AgentTaskAdvance::ProviderExecution;
+    let record = lifecycle_store.advance_when(&run_id, kind, |record, write| {
         if !record.metadata["provider_executions"]
             .as_array()
             .is_some_and(|executions| executions.iter().any(|execution| execution["key"] == key))
         {
             return false;
         }
-        record.hand_run_owner(super::StoredRunOwner::process(
-            super::RunOwnerRole::Provider,
-            pid,
-        ));
+        record.hand_run_owner(
+            write,
+            super::StoredRunOwner::process(super::RunOwnerRole::Provider, pid),
+        );
         true
     })?;
     record.ok_or_else(|| {
@@ -4485,7 +4500,9 @@ pub fn reconcile_terminal_artifact_projection(run_id: &str) -> Result<bool> {
 /// controller-local* run because the read path unconditionally entered runner
 /// reconciliation.
 pub fn is_controller_local(record: &AgentTaskRunRecord) -> bool {
-    record.runner_id().is_none() && record.runner_job_id().is_none() && record.lab_handoff.is_none()
+    record.runner_id().is_none()
+        && record.runner_job_id().is_none()
+        && record.lab_handoff().is_none()
 }
 
 /// Whether explicit convergence ([`reconcile_status_with_options`]) may reach the
@@ -4929,7 +4946,11 @@ fn reconcile_resolved_run_state_in_store(
 ) -> Result<(AgentTaskRunRecord, AgentTaskRunnerProbePlan)> {
     // A candidate adoption whose owner process died is interrupted. Decided
     // from a fresh read under the store lock, not from a caller copy.
-    lifecycle_store.mutate_record(resolved_run_id, reconcile_candidate_adoption)?;
+    lifecycle_store.advance_when(
+        resolved_run_id,
+        AgentTaskAdvance::CandidateAdoption,
+        reconcile_candidate_adoption,
+    )?;
     let mut record = lifecycle_store.read_record(resolved_run_id)?;
     if super::lifecycle_runner_projection::lost_observation_write(&record) {
         super::lab_handoff_reconciliation::observe_terminal_runner_record_in_store(
@@ -4992,7 +5013,11 @@ fn reconcile_resolved_run_state_in_store(
                         .project_terminal_aggregate(&reconciled, record.state(), &aggregate)
                         .map(|committed| reconciled = committed)
                 } else if reconciled.state() != record.state() {
-                    lifecycle_store.advance_record(&mut reconciled, AgentTaskAdvance::Start)
+                    lifecycle_store.advance_record(
+                        &mut reconciled,
+                        AgentTaskAdvance::Start,
+                        |_, _| Ok(()),
+                    )
                 } else {
                     lifecycle_store.commit_record(&mut reconciled)
                 };
@@ -6489,10 +6514,14 @@ pub(crate) fn record_cook_attempt_locked_in_store(
         None
     };
     let committed = if let Some(job_id) = inherited_job {
-        record.execution_custody_mut().supervisor = Some(ExecutionSupervisor::Inherited { job_id });
         lifecycle_store.advance_record_locked_without_terminal_projection(
-            &record,
+            record.clone(),
             AgentTaskAdvance::InheritExecutionSupervisor,
+            |record, write| {
+                record.execution_custody_mut(write).supervisor =
+                    Some(ExecutionSupervisor::Inherited { job_id });
+                Ok(())
+            },
         )?
     } else {
         lifecycle_store.commit_record_locked_without_terminal_projection(&record)?

@@ -707,8 +707,7 @@ mod workspace_paths {
             .worktrees
             .into_iter()
             .filter(|workspace| {
-                workspace.component_id == component_id
-                    && workspace.state == worktree::TaskWorktreeState::Active
+                workspace.component_id == component_id && workspace.state.holds_checkout()
             })
             .max_by(|left, right| left.created_at.cmp(&right.created_at))
             .map(|workspace| workspace.worktree_path)

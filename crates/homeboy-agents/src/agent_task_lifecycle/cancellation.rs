@@ -691,18 +691,22 @@ fn cancel_resolved_run_in_store(
             }
         }
         let now = now_timestamp();
-        record = annotate_stored_record(lifecycle_store, &record.run_id, |stored| {
-            if let Some(attempt) = stored.candidate_adoption.as_mut() {
-                attempt.state = "cancelled".to_string();
-                attempt.phase = "terminal".to_string();
-                attempt.terminal_error = Some(reason);
-                attempt.completed_at = Some(now.clone());
-                attempt.updated_at = now.clone();
-                attempt.heartbeat_at = now.clone();
-            }
-            stored.release_run_owner(super::RunOwnerRole::CandidateAdoption);
-            stored.updated_at = Some(now);
-        })?;
+        let kind = super::AgentTaskAdvance::CandidateAdoption;
+        record = lifecycle_store
+            .advance_when(&record.run_id, kind, |stored, write| {
+                if let Some(attempt) = stored.candidate_adoption.as_mut() {
+                    attempt.state = "cancelled".to_string();
+                    attempt.phase = "terminal".to_string();
+                    attempt.terminal_error = Some(reason.clone());
+                    attempt.completed_at = Some(now.clone());
+                    attempt.updated_at = now.clone();
+                    attempt.heartbeat_at = now.clone();
+                }
+                stored.release_run_owner(write, super::RunOwnerRole::CandidateAdoption);
+                stored.updated_at = Some(now.clone());
+                true
+            })?
+            .expect("adoption cancellation always prepares a transition");
         return Ok(CancelResolvedOutcome::Cancelled(record));
     }
     if record.state() == RunExecutionState::Cancelled {
@@ -1513,7 +1517,9 @@ mod tests {
         submit_plan(&AgentTaskPlan::new(id, Vec::new()), Some(id)).unwrap();
         let mut record = store.read_record(id).unwrap();
         record.metadata["execution_scheduling"] = json!({"current_intent_id": "intent"});
-        record.execution_custody_mut().step = Some(ExecutionStepProcess {
+        record
+            .execution_custody_mut(&crate::agent_task_lifecycle::SealedWrite::for_test())
+            .step = Some(ExecutionStepProcess {
             pid,
             process_start_identity: Some(identity),
             job_id: Some("step-job".into()),
@@ -1556,7 +1562,14 @@ mod tests {
                 let id = format!("unverified-step-owner-{invalid}");
                 queued_step_owner(&store, &id, child.0.id());
                 super::rewrite_record_for_test(&id, |record| {
-                    let owner = record.execution_custody_mut().step.as_mut().unwrap();
+                    let owner =
+                        record
+                            .execution_custody_mut(
+                                &crate::agent_task_lifecycle::SealedWrite::for_test(),
+                            )
+                            .step
+                            .as_mut()
+                            .unwrap();
                     match invalid {
                         "intent" => owner.intent_id = "other-intent".into(),
                         "identity" => {

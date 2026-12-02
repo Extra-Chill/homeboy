@@ -1116,6 +1116,7 @@ fn cook_task_proof_decides_closes_or_refs_and_draft_state_together() {
             } else {
                 "#3678".into()
             },
+            explicit_close: false,
         }];
 
         let report = finalize_pr_with_backend(finalization, &mut backend).expect(case);
@@ -2494,6 +2495,7 @@ pub(super) fn options() -> AgentTaskPrFinalizationOptions {
                 contribution: String::new(),
             },
             source_relationships: Vec::new(),
+            template_checks: Vec::new(),
             overrides: Vec::new(),
             out_of_scope_changes: Vec::new(),
             repro: None,

@@ -160,7 +160,7 @@ pub struct NativeWorktreeProvider;
 
 fn missing_active_task(record: &worktree::WorkspaceRefRecord) -> bool {
     matches!(record, worktree::WorkspaceRefRecord::Task(record)
-        if record.state == worktree::TaskWorktreeState::Active
+        if record.state.holds_checkout()
             && !Path::new(&record.worktree_path).exists())
 }
 
@@ -231,7 +231,7 @@ impl NativeWorktreeProvider {
         let mut workspaces = Vec::new();
         let mut diagnostics = Vec::new();
         for record in records {
-            if record.state() != &worktree::TaskWorktreeState::Active {
+            if !record.state().holds_checkout() {
                 continue;
             }
             match Self::workspace_from_record(&record) {
@@ -308,7 +308,7 @@ impl NativeWorktreeProvider {
         if record.handle() != reference {
             return Err(handle_mismatch_error(record.handle(), reference));
         }
-        if record.state() != &worktree::TaskWorktreeState::Active {
+        if !record.state().holds_checkout() {
             return Err(Error::validation_invalid_argument(
                 "to_worktree",
                 format!(

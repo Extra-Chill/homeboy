@@ -16,7 +16,7 @@
 //! or framework-specific logic is introduced here; detection stays in `deps.rs`.
 
 use homeboy_core::error::posix_quote_arg;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use homeboy_core::deps;
 use homeboy_core::{Error, Result};
@@ -43,10 +43,14 @@ pub(crate) const RECORDED_HYDRATION_STATUSES: [&str; 5] = [
 /// Per-provider result of hydrating a materialized runner workspace. Mirrors the
 /// shape operators read from `homeboy runner job logs`: the provider that ran,
 /// the install command, how long it took, and its exit status.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LabWorkspaceHydrationStep {
     pub provider_id: String,
     pub command: Vec<String>,
+    /// The package root the install ran in, below the workspace root.
+    /// Absent on steps recorded before it was captured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_root: Option<String>,
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
@@ -338,11 +342,25 @@ fn hydrate_workspace(
         ));
     }
 
+    let source_root = deps::dependency_install_workspace_root(std::path::Path::new(local_path))?;
     let mut steps = Vec::new();
     let mut cache_hits = 0;
     for (index, plan_step) in plan.iter().enumerate() {
         let command = runner_hydration_command(&plan_step.invocation)?;
         let component_root = dependency_root(remote_path, plan_step)?;
+        if let deps::DependencyInstallInvocation::Argv { argv } = &plan_step.invocation {
+            let package_root =
+                deps::dependency_install_step_workspace_root(&source_root, plan_step)?;
+            if let Some(check) = deps::PackageManagerVersionCheck::for_install(argv, &package_root)
+            {
+                check_runner_package_manager_version(
+                    runner_id,
+                    &component_root,
+                    &plan_step.provider_id,
+                    &check,
+                )?;
+            }
+        }
         let wrapped = cache_command(&runner, plan_step, &command, false)?;
         let is_wrapped = wrapped.is_some();
         let options = hydration_runner_exec_options(
@@ -359,6 +377,7 @@ fn hydrate_workspace(
         let step = LabWorkspaceHydrationStep {
             provider_id: plan_step.provider_id.clone(),
             command,
+            package_root: Some(component_root),
             exit_code,
             stdout: output.stdout,
             stderr: output.stderr,
@@ -684,6 +703,48 @@ fn exec_hydration(
     Ok((output, exit_code))
 }
 
+fn check_runner_package_manager_version(
+    runner_id: &str,
+    package_root: &str,
+    provider_id: &str,
+    check: &deps::PackageManagerVersionCheck,
+) -> Result<()> {
+    let options = RunnerExecOptions::raw_command(vec![
+        "sh".into(),
+        "-c".into(),
+        r#"probe_dir=$(mktemp -d) || exit 1
+trap 'rmdir -- "$probe_dir"' EXIT
+(cd "$probe_dir" && "$1" --version </dev/null)"#
+            .into(),
+        "homeboy-package-manager-version".into(),
+        check.program.clone(),
+    ])
+    .with_cwd(package_root)
+    .without_evidence_mirror();
+    let (output, exit_code) = exec_hydration(runner_id, options)?;
+    if let Some(mismatch) = check.mismatch(exit_code == 0, &output.stdout, &output.stderr) {
+        return Err(Error::new(
+            homeboy_core::ErrorCode::DependencyStepFailed,
+            format!(
+                "Lab workspace dependency hydration failed: provider `{provider_id}` in `{package_root}`: {}",
+                mismatch.message(&check.program),
+            ),
+            serde_json::json!({
+                "schema": HYDRATION_SCHEMA,
+                "field": "lab_workspace_dependency_hydration",
+                "classification": "workspace_setup",
+                "workspace": package_root,
+                "provider_id": provider_id,
+                "program": check.program,
+                "version_mismatch": mismatch,
+                "job_id": output.job_id,
+            }),
+        )
+        .with_retryable(true));
+    }
+    Ok(())
+}
+
 /// Convert the controller-created declaration into runner-owned argv. Extension
 /// entrypoints are deliberately resolved by the runner shell from its HOME,
 /// never from the controller's absolute extension installation path.
@@ -747,23 +808,22 @@ fn runner_hydration_command(invocation: &deps::DependencyInstallInvocation) -> R
     }
 }
 
-/// Keep a character-bounded suffix, dropping a partial first line when possible.
-/// A single oversized line retains its suffix rather than losing all output.
-fn output_tail(text: &str, max_chars: usize) -> &str {
+/// Keep both ends: some providers print the error before a long usage block,
+/// while others print the cause last. The marker counts against the budget.
+fn bounded_output(text: &str, max_chars: usize) -> std::borrow::Cow<'_, str> {
+    const OMITTED: &str = "\n…\n";
     let text = text.trim();
-    let start = text
-        .char_indices()
-        .rev()
-        .take(max_chars)
-        .last()
-        .map_or(text.len(), |(index, _)| index);
-    let tail = &text[start..];
-    if start > 0 && !text[..start].ends_with('\n') {
-        if let Some((_, lines)) = tail.split_once('\n') {
-            return lines;
-        }
+    let Some((end, _)) = text.char_indices().nth(max_chars) else {
+        return text.into();
+    };
+    let budget = max_chars.saturating_sub(OMITTED.chars().count());
+    if budget < 2 {
+        return text[..end].into();
     }
-    tail
+    let tail_chars = budget / 3 + usize::from(budget < 3);
+    let head_end = text.char_indices().nth(budget - tail_chars).unwrap().0;
+    let tail_start = text.char_indices().rev().nth(tail_chars - 1).unwrap().0;
+    format!("{}{OMITTED}{}", &text[..head_end], &text[tail_start..]).into()
 }
 
 /// A runner cancellation is not a provider exit, even if runner.exec
@@ -798,32 +858,33 @@ fn hydration_cancellation_error(job: Option<&homeboy_core::api_jobs::Job>) -> Op
 
 /// Characters of provider output carried in the failure message itself, so
 /// the bounded `agent-task status`/`diagnose` message shows why it failed.
-const MESSAGE_OUTPUT_TAIL_CHARS: usize = 300;
+const MESSAGE_OUTPUT_CHARS: usize = 300;
+const DETAIL_OUTPUT_CHARS: usize = 2_000;
 
 /// Build the pre-executor failure for a hydration step that exited non-zero.
 ///
 /// A provider install that fails in the materialized runner workspace is a
 /// runner environment fault (`dependency_step_failed`, retryable), not a
 /// caller mistake. `classification = "workspace_setup"` keeps it distinct from
-/// a provider/agent execution failure. The message carries the bounded output
-/// tail so status and diagnose show the cause, not only the exit code.
+/// a provider/agent execution failure. The message carries a bounded excerpt
+/// so status and diagnose show the cause, not only the exit code.
 pub fn hydration_failure_error(remote_path: &str, step: &LabWorkspaceHydrationStep) -> Error {
     let (source, output) = if step.stderr.trim().is_empty() {
         ("stdout", &step.stdout)
     } else {
         ("stderr", &step.stderr)
     };
-    let tail = output_tail(output, 2_000);
-    let excerpt = if tail.is_empty() {
+    let detail_output = bounded_output(output, DETAIL_OUTPUT_CHARS);
+    let excerpt = if detail_output.is_empty() {
         "The provider install produced no output.".to_string()
     } else {
-        format!("{source} (last lines): {tail}")
+        format!("{source}: {detail_output}")
     };
-    let message_tail = output_tail(tail, MESSAGE_OUTPUT_TAIL_CHARS);
-    let cause = if message_tail.is_empty() {
+    let message_output = bounded_output(output, MESSAGE_OUTPUT_CHARS);
+    let cause = if message_output.is_empty() {
         "with no output".to_string()
     } else {
-        format!("({source}: {message_tail})")
+        format!("({source}: {message_output})")
     };
     let command = step.command.join(" ");
     let mut error = Error::new(
@@ -888,6 +949,7 @@ pub(crate) fn hydrate_for_lab_workspace_exec_with_lifecycle_for_component(
     plan: HomeboyPlan,
     agent_task_run_id: Option<&str>,
     component_id: Option<&str>,
+    review_subdirectory: Option<&Path>,
 ) -> Result<RecordedLabDependencyHydration> {
     // The phase executions recorded here belong to the run this hydrates (#7505).
     let lab_lifecycle_store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
@@ -899,6 +961,7 @@ pub(crate) fn hydrate_for_lab_workspace_exec_with_lifecycle_for_component(
         plan,
         agent_task_run_id,
         component_id,
+        review_subdirectory,
     )?;
     let execution_ids = match &hydration.record {
         LabWorkspaceHydrationRecord::Applied(output) => output
@@ -930,19 +993,34 @@ fn hydrate_for_lab_workspace_exec_internal(
     plan: HomeboyPlan,
     agent_task_run_id: Option<&str>,
     component_id: Option<&str>,
+    review_subdirectory: Option<&Path>,
 ) -> Result<LabOffloadDependencyHydration> {
     let mut record = if skip_deps_hydration {
         LabWorkspaceHydrationRecord::NotApplied { reason: "opt_out" }
     } else {
         // A Cook attempt installs only what its declared verify gates need.
-        let scopes = agent_task_run_id.and_then(|run_id| {
-            let root =
-                deps::dependency_install_workspace_root(std::path::Path::new(local_path)).ok()?;
-            homeboy_agents::agent_task_service::cook_attempt_gate_dependency_scopes(run_id, &root)
-        });
+        let (discovery_path, scopes) = if let Some(subdirectory) = review_subdirectory {
+            // Discover the review target's providers, then exclude any inferred
+            // installs outside its scope. Provider cwd is still repo-relative.
+            (
+                Path::new(local_path).join(subdirectory),
+                Some(vec![deps::DependencyScope {
+                    relative_dir: subdirectory.to_path_buf(),
+                    ..Default::default()
+                }]),
+            )
+        } else {
+            let scopes = agent_task_run_id.and_then(|run_id| {
+                let root = deps::dependency_install_workspace_root(Path::new(local_path)).ok()?;
+                homeboy_agents::agent_task_service::cook_attempt_gate_dependency_scopes(
+                    run_id, &root,
+                )
+            });
+            (local_path.into(), scopes)
+        };
         LabWorkspaceHydrationRecord::Applied(hydrate_lab_workspace_dependencies_for_component(
             runner_id,
-            local_path,
+            &discovery_path.to_string_lossy(),
             remote_path,
             agent_task_run_id,
             component_id,
@@ -1198,18 +1276,23 @@ mod tests {
     }
 
     #[test]
-    fn hydration_failure_keeps_actionable_output_tail() {
-        let noisy_output = format!(
-            "npm warn first warning must be omitted\n{}npm error code EINTEGRITY\n",
-            "npm warn deprecated dépendance 🦀\n".repeat(200),
-        );
-        for (stderr, stdout, source) in [
-            (noisy_output.as_str(), "ignored stdout", "stderr"),
-            (" \n", noisy_output.as_str(), "stdout"),
+    fn hydration_failure_bounds_both_ends_of_provider_output() {
+        let head = "In PathDownloader.php: Source path ../../packages/autoloader is not found";
+        let tail = "Usage: composer install [options]";
+        let short = format!(" {head}\n{tail}\n");
+        let long = format!("{head}\n{}\n{tail}\n", "dépendance 🦀\n".repeat(200));
+        let exact = "🦀".repeat(DETAIL_OUTPUT_CHARS);
+        for (stderr, stdout, source, message_truncated, detail_truncated) in [
+            (short.as_str(), "ignored stdout", "stderr", false, false),
+            (long.as_str(), "ignored stdout", "stderr", true, true),
+            (" \n", long.as_str(), "stdout", true, true),
+            (exact.as_str(), "ignored stdout", "stderr", true, false),
+            ("", "", "stdout", false, false),
         ] {
             let step = LabWorkspaceHydrationStep {
-                provider_id: "npm".to_string(),
-                command: vec!["npm".to_string(), "ci".to_string()],
+                provider_id: "composer".to_string(),
+                command: vec!["composer".to_string(), "install".to_string()],
+                package_root: None,
                 exit_code: 1,
                 stdout: stdout.to_string(),
                 stderr: stderr.to_string(),
@@ -1217,16 +1300,42 @@ mod tests {
                 event_count: 0,
             };
             let error = hydration_failure_error("/runner/workspace", &step);
-            let excerpt = error.details["output_tail"].as_str().expect("output tail");
-            let prefix = format!("{source} (last lines): ");
-            let tail = excerpt.strip_prefix(&prefix).expect("source label");
-            assert!(tail.contains("npm error code EINTEGRITY"));
-            assert!(!tail.contains("first warning"));
-            assert!(!tail.contains("ignored stdout"));
-            assert!(tail.chars().count() <= 2_000);
-            assert!(tail.starts_with("npm warn "));
-            assert!(tail.contains("dépendance 🦀"));
+            let excerpt = error.details["output_tail"]
+                .as_str()
+                .expect("output excerpt");
             assert!(error.hints.iter().any(|hint| hint.message == excerpt));
+            let original = if source == "stderr" { stderr } else { stdout }.trim();
+            if original.is_empty() {
+                assert_eq!(excerpt, "The provider install produced no output.");
+                assert!(error.message.contains("with no output"));
+                continue;
+            }
+            let prefix = format!("{source}: ");
+            let details = excerpt.strip_prefix(&prefix).expect("source label");
+            let message = error
+                .message
+                .split_once(&prefix)
+                .unwrap()
+                .1
+                .strip_suffix(") in `/runner/workspace`")
+                .unwrap();
+            for (output, bound, truncated) in [
+                (details, DETAIL_OUTPUT_CHARS, detail_truncated),
+                (message, MESSAGE_OUTPUT_CHARS, message_truncated),
+            ] {
+                assert!(output.chars().count() <= bound);
+                if truncated {
+                    let (first, last) = output.split_once("\n…\n").expect("omission marker");
+                    assert!(!first.is_empty() && original.starts_with(first));
+                    assert!(!last.is_empty() && original.ends_with(last));
+                    if original.starts_with(head) {
+                        assert!(first.contains(head));
+                        assert!(last.contains(tail));
+                    }
+                } else {
+                    assert_eq!(output, original);
+                }
+            }
         }
     }
 
@@ -1325,6 +1434,7 @@ mod tests {
             "/missing/controller-workspace",
             "/missing/runner-workspace",
             HomeboyPlan::for_description(homeboy_core::plan::PlanKind::LabOffload, "hydration"),
+            None,
             None,
             None,
         )
@@ -1447,6 +1557,44 @@ mod tests {
         });
     }
 
+    #[test]
+    fn hydration_checks_package_manager_on_runner_for_selected_steps() {
+        crate::test_support::with_isolated_home(|_| {
+            let bin = FakeBinGuard::install(
+                "pnpm",
+                "#!/bin/sh\nif [ \"$1\" = --version ] && [ ! -f package.json ]; then echo 1.2.3; else : > installed; fi\n",
+            );
+            crate::create(&bin.local_runner_spec("lab-local"), false).unwrap();
+            let project = tempfile::tempdir().unwrap();
+            std::fs::write(project.path().join("homeboy.json"), r#"{"id":"fixture-deps","deps":{"provider":"pnpm","commands":{"install":{"argv":["pnpm","install"]}}}}"#).unwrap();
+            std::fs::write(
+                project.path().join("package.json"),
+                r#"{"packageManager":"pnpm@12.22.0"}"#,
+            )
+            .unwrap();
+            let path = project.path().to_str().unwrap();
+            let scopes = [deps::DependencyScope {
+                relative_dir: "composer-package".into(),
+                programs: ["composer".to_string()].into_iter().collect(),
+            }];
+            let skipped = hydrate_lab_workspace_dependencies_for_component(
+                "lab-local",
+                path,
+                path,
+                None,
+                None,
+                Some(&scopes),
+            )
+            .unwrap();
+            assert!(skipped.is_empty());
+            let error = hydrate_lab_workspace_dependencies("lab-local", path, path).unwrap_err();
+            assert_eq!(error.code, homeboy_core::ErrorCode::DependencyStepFailed);
+            assert_eq!(error.details["classification"], "workspace_setup");
+            assert!(error.message.contains("pnpm 1.2.3"), "{error}");
+            assert!(!project.path().join("installed").exists());
+        });
+    }
+
     /// A prepared-source marker is stale while any declared output is missing:
     /// both the dependency directory and the build output must exist to reuse.
     #[test]
@@ -1542,41 +1690,104 @@ mod tests {
     }
 
     #[test]
-    fn detected_composer_hydrates_nested_component_from_repository_root() {
+    fn review_test_stages_repository_and_runs_in_subdirectory() {
+        use homeboy_core::test_support::run_git_fixture_command as git;
+
         crate::test_support::with_isolated_home(|home| {
             write_detected_composer_adapter(home.path());
-            let path_guard = FakeBinGuard::install(
+            let composer = FakeBinGuard::install(
                 "composer",
-                "#!/bin/sh\nprintf '%s' \"$PWD\" > composer-cwd\nmkdir -p vendor\nprintf autoload > vendor/autoload.php\n",
+                "#!/bin/sh\nset -eu\ntest -f ../../packages/autoloader/composer.json\nmkdir -p vendor\nprintf autoload > vendor/autoload.php\n",
             );
-            crate::create(&path_guard.local_runner_spec("lab-nested-composer"), false)
-                .expect("create local runner");
+            let runner_root = tempfile::tempdir().expect("runner workspace root");
+            let runner_id = "lab-nested-composer";
+            let mut spec: serde_json::Value =
+                serde_json::from_str(&composer.local_runner_spec(runner_id)).unwrap();
+            spec["workspace_root"] = serde_json::json!(runner_root.path());
+            crate::create(&spec.to_string(), false).expect("local runner");
+
             let repository = tempfile::tempdir().expect("controller repository");
-            homeboy_core::test_support::run_git_fixture_command(repository.path(), &["init", "-q"]);
-            let component = repository.path().join("php-transformer");
-            std::fs::create_dir_all(&component).expect("controller component");
-            std::fs::write(component.join("composer.json"), "{}").expect("composer manifest");
-            let remote = tempfile::tempdir().expect("runner repository");
-            let remote_component = remote.path().join("php-transformer");
-            std::fs::create_dir_all(&remote_component).expect("runner component");
-            std::fs::write(remote_component.join("composer.json"), "{}")
-                .expect("composer manifest");
-
-            let output = hydrate_lab_workspace_dependencies(
-                "lab-nested-composer",
-                &component.display().to_string(),
-                &remote.path().display().to_string(),
-            )
-            .expect("nested Composer hydration succeeds");
-
-            assert_eq!(output.status, "hydrated");
-            assert_eq!(output.steps[0].provider_id, "composer");
-            assert_eq!(
-                std::fs::read_to_string(remote_component.join("composer-cwd"))
-                    .expect("Composer working directory"),
-                remote_component.display().to_string()
+            let root = repository.path().canonicalize().unwrap();
+            let scope = "projects/plugins/example";
+            let component = root.join(scope);
+            let sibling = root.join("projects/packages/autoloader");
+            for package in [&root, &component, &sibling] {
+                std::fs::create_dir_all(package).unwrap();
+                std::fs::write(package.join("composer.json"), "{}").unwrap();
+            }
+            git(&root, &["init", "-q"]);
+            git(&root, &["add", "."]);
+            git(
+                &root,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "-qm",
+                    "fixture",
+                ],
             );
-            assert!(remote_component.join("vendor/autoload.php").is_file());
+
+            let cli = FakeBinGuard::install(
+                "homeboy",
+                "#!/bin/sh\nset -eu\ntest \"$1 $2 $3\" = 'review test --path'\ntest \"$4\" = \"$(pwd -P)\"\ntest -f ../../packages/autoloader/composer.json\ntest -f vendor/autoload.php\n",
+            );
+            let args = ["homeboy", "review", "test", "--path", scope].map(str::to_string);
+            let request = LabOffloadRequest {
+                source_path: Some(&component),
+                ..LabOffloadRequest::for_test(&args)
+            };
+            let contract = homeboy_core::lab_routing::lab_offload_command_from_contract(
+                homeboy_core::lab_contract::LabCommandContract::portable(
+                    "review test",
+                    None,
+                    false,
+                    &[],
+                ),
+                Vec::new(),
+            );
+            let stage = prepare_lab_offload_workspace_stage(
+                &request,
+                contract,
+                base_lab_plan(None),
+                runner_id,
+                &component,
+                &[format!("{}/homeboy", cli.bin_dir())],
+                runner_root.path().to_str(),
+                None,
+                &args,
+                None,
+            )
+            .expect("stage review workspace");
+            assert_eq!(Path::new(&stage.synced.local_path), root);
+            let scoped_path = stage.review_subdirectory.as_deref();
+            let hydration = hydrate_for_lab_workspace_exec_internal(
+                false,
+                runner_id,
+                &stage.synced.local_path,
+                &stage.remote_cwd,
+                stage.plan,
+                None,
+                None,
+                scoped_path,
+            )
+            .expect("only the review target's Composer install should run");
+            let LabWorkspaceHydrationRecord::Applied(output) = hydration.record else {
+                panic!("expected hydration");
+            };
+            assert_eq!(output.steps.len(), 1);
+            let cwd = workspace_command_cwd(&stage.remote_cwd, scoped_path);
+            assert_eq!(output.steps[0].package_root.as_deref(), Some(cwd.as_str()));
+            let (output, code) = crate::exec(
+                runner_id,
+                RunnerExecOptions::raw_command(stage.command)
+                    .with_cwd(&cwd)
+                    .without_evidence_mirror(),
+            )
+            .expect("run staged review command");
+            assert_eq!(code, 0, "{}", output.stderr);
         });
     }
 
@@ -1967,6 +2178,7 @@ mod tests {
                 &project.path().display().to_string(),
                 &remote.path().display().to_string(),
                 base_lab_plan(None),
+                None,
                 None,
                 None,
             )

@@ -195,7 +195,7 @@ pub(super) fn maybe_resolve_workspace_ref(
             // not a known workspace handle to this caller, so it fails the
             // same way an absent one does rather than with a distinct
             // "removed" message.
-            if record.state != homeboy_core::worktree::TaskWorktreeState::Active {
+            if !record.state.holds_checkout() {
                 return Err(Error::validation_invalid_argument(
                     "workspace_ref",
                     format!(

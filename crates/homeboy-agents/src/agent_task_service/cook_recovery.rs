@@ -32,16 +32,15 @@ pub const COOK_RECOVERY_SCHEMA: &str = "homeboy/agent-task-cook-recovery/v1";
 pub enum CookRecoveryStep {
     /// Continue the Cook from its durable recipe. This also
     /// materializes a recipe-only attempt whose lifecycle record is absent.
-    Continue,
+    /// `rearm` first rearms the attempt's failed terminal continuation.
+    Continue { rearm: bool },
     /// Re-run the recorded gates on the existing candidate, then publish.
     Regate,
-    /// Rearm the attempt's failed terminal continuation.
-    Rearm,
     /// Reserve and run a fresh successor attempt (`retry --run`).
-    Retry,
-    /// The exact checkpoint no longer matches its destination; fork a
-    /// replacement attempt that preserves the evidence (`retry --run`).
-    ForkReplacement,
+    /// `replaces_checkpoint`: the exact checkpoint no longer matches its
+    /// destination, so the successor replaces it while preserving the
+    /// evidence, and continuation overrides are refused.
+    Retry { replaces_checkpoint: bool },
     /// A promotion claim is still held; reconcile it before anything else
     /// (`reconcile --apply`).
     Reconcile,
@@ -69,6 +68,8 @@ pub enum CookRecoveryStep {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attempts: Vec<String>,
     },
+    /// The attempt budget is spent; the operator must start a new Cook.
+    FeedbackHandoff { command: String },
     /// Nothing `recover` can perform; `reason` names what is required.
     None { reason: String },
 }
@@ -94,12 +95,22 @@ impl CookRecoveryStep {
                 command(&["recover", run_id, "--publish-partial"]),
             ),
             Self::None { reason } => (reason.clone(), command(&["status", run_id])),
+            Self::FeedbackHandoff { command } => (
+                "the feedback attempt budget is spent; apply the feedback in a new Cook".to_string(),
+                command.clone(),
+            ),
             Self::Adopt { candidate_ref } => (
                 "adopt the preserved candidate".to_string(),
                 command(&["recover", run_id, "--candidate-ref", candidate_ref]),
             ),
             Self::Relaunch => (
                 "requeue the Cook from its recorded admission inputs (same task and notification route, fresh run id)".to_string(),
+                command(&["recover", run_id]),
+            ),
+            Self::Retry {
+                replaces_checkpoint: true,
+            } => (
+                "the exact checkpoint no longer matches its destination; retry with a replacement attempt that preserves the evidence".to_string(),
                 command(&["recover", run_id]),
             ),
             Self::Regate => (
@@ -122,15 +133,14 @@ impl CookRecoveryStep {
     /// step. `None` advertises no mutating action.
     pub fn action_name(&self) -> Option<&'static str> {
         Some(match self {
-            Self::Continue => "resume",
+            Self::Continue { .. } => "resume",
             Self::Regate => "regate",
-            Self::Rearm => "rearm",
-            Self::Retry => "retry",
-            Self::ForkReplacement => "fork_replacement",
+            Self::Retry { .. } => "retry",
             Self::Reconcile => "reconcile",
             Self::Publish => "publish",
             Self::Adopt { .. } => "adopt",
             Self::Relaunch => "relaunch",
+            Self::FeedbackHandoff { .. } => "feedback_handoff",
             Self::Blocked { .. } | Self::None { .. } => return None,
         })
     }
@@ -182,6 +192,7 @@ pub(crate) struct CookRecoveryInputs<'a> {
     pub retry_admitted: bool,
     /// Operator findings waiting for a fresh provider attempt.
     pub pending_operator_feedback: bool,
+    pub feedback_handoff: Option<&'a str>,
     /// Why retry admission refused this attempt, when it did.
     pub retry_refusal: Option<&'a str>,
     /// The attempt was cancelled without an operator request (a runner-side
@@ -189,7 +200,7 @@ pub(crate) struct CookRecoveryInputs<'a> {
     /// fresh attempt from its plan. Continuation admission does not apply:
     /// the cancelled attempt has no terminal result to continue from.
     pub involuntary_cancellation_retry_admitted: bool,
-    /// The checkpoint's typed recovery action is `fork_replacement`.
+    /// The checkpoint's typed recovery action is `replace_checkpoint`.
     pub exact_checkpoint_candidate_mismatch: bool,
     /// The attempt's terminal continuation failed and must be rearmed.
     pub continuation_rearm_required: bool,
@@ -248,6 +259,14 @@ pub(crate) fn regate_recovery_command(id: &str) -> String {
 /// would not perform.
 pub(crate) fn cook_recovery_step(inputs: &CookRecoveryInputs<'_>) -> CookRecoveryStep {
     let step = decide_cook_recovery_step(inputs);
+    // Newly submitted feedback changes the next attempt's input even when
+    // the preserved candidate fingerprint has not changed.
+    if inputs.pending_operator_feedback
+        && inputs.verified_unpublished
+        && matches!(step, CookRecoveryStep::Retry { .. })
+    {
+        return step;
+    }
     match (inputs.no_progress, step.action_name()) {
         // A reproduced deterministic blocker blocks every step that would act
         // on the same candidate again; only reconciling a held claim is not a
@@ -285,7 +304,7 @@ format!(
         return CookRecoveryStep::Reconcile;
     }
     if inputs.disconnected_runner && !inputs.pending_operator_feedback {
-        return CookRecoveryStep::Continue;
+        return CookRecoveryStep::Continue { rearm: false };
     }
     let status = CookStatus::from_status(inputs.status).or_else(|| {
         inputs
@@ -313,15 +332,22 @@ format!(
         && !matches!(inputs.status, "published" | "merged")
         && (status != Some(CookStatus::Cancelled) || inputs.involuntary_cancellation_retry_admitted)
     {
-        // Both a fresh attempt and a continuation dispatch the provider with
-        // the pending findings; only a refusal of both blocks the revision.
+        // A green candidate cannot see feedback that arrived after its prompt
+        // froze. Reserve a new attempt rather than replaying its continuation.
         return if inputs.retry_admitted {
-            CookRecoveryStep::Retry
-        } else if inputs.continuation_refusal.is_none() && !inputs.provider_outcome_missing {
-            if inputs.continuation_rearm_required {
-                CookRecoveryStep::Rearm
-            } else {
-                CookRecoveryStep::Continue
+            CookRecoveryStep::Retry {
+                replaces_checkpoint: false,
+            }
+        } else if let Some(command) = inputs.feedback_handoff {
+            CookRecoveryStep::FeedbackHandoff {
+                command: command.to_string(),
+            }
+        } else if !inputs.verified_unpublished
+            && inputs.continuation_refusal.is_none()
+            && !inputs.provider_outcome_missing
+        {
+            CookRecoveryStep::Continue {
+                rearm: inputs.continuation_rearm_required,
             }
         } else {
             CookRecoveryStep::none(format!(
@@ -377,7 +403,9 @@ format!(
     // A stale destination checkpoint cannot authorize replacing a verified
     // candidate. Publication validates and uses its immutable candidate commit.
     if inputs.exact_checkpoint_candidate_mismatch && inputs.retry_admitted {
-        return CookRecoveryStep::ForkReplacement;
+        return CookRecoveryStep::Retry {
+            replaces_checkpoint: true,
+        };
     }
     if let Some(blocker) = inputs.post_agent_failure {
         if regate_failed_candidate {
@@ -399,7 +427,7 @@ format!(
         }
         return CookRecoveryStep::none(
 format!(
-            "The candidate's terminal continuation is already completed; inspect it with `homeboy agent-task diagnose {run}`, then publish it with `homeboy agent-task recover {run} --review-form @FORM.json --review-form-tool <TOOL> --review-form-model <MODEL> --review-form-author <IDENTITY>`.",
+            "The candidate's terminal continuation is already completed; inspect it with `homeboy agent-task diagnose {run}`, then publish it with `homeboy agent-task recover {run} --review-form @FORM.json` (include tool, model, and author in the document).",
             run = inputs.run_id
         ));
     }
@@ -427,7 +455,9 @@ format!(
     }
     if status == Some(CookStatus::PreExecutionFailure) {
         if inputs.retry_admitted {
-            return CookRecoveryStep::Retry;
+            return CookRecoveryStep::Retry {
+                replaces_checkpoint: false,
+            };
         }
         if let Some(refusal) = inputs.retry_refusal {
             return CookRecoveryStep::none(format!(
@@ -440,7 +470,9 @@ format!(
     // left it without a result, and `agent-task retry` already admits a fresh
     // attempt, so `recover` performs that retry instead of reporting no step.
     if status == Some(CookStatus::Cancelled) && inputs.involuntary_cancellation_retry_admitted {
-        return CookRecoveryStep::Retry;
+        return CookRecoveryStep::Retry {
+            replaces_checkpoint: false,
+        };
     }
     let continuation_eligible = match status {
         Some(CookStatus::ReviewReady)
@@ -518,7 +550,9 @@ fn continuation_step(inputs: &CookRecoveryInputs<'_>) -> CookRecoveryStep {
     if let Some(refusal) = inputs.continuation_refusal {
         if inputs.provider_outcome_missing {
             return if inputs.retry_admitted {
-                CookRecoveryStep::Retry
+                CookRecoveryStep::Retry {
+                    replaces_checkpoint: false,
+                }
             } else {
                 CookRecoveryStep::none(format!(
                     "No provider candidate exists; retry admission refused this attempt: {}. Inspect it with `homeboy agent-task diagnose {}`.",
@@ -532,10 +566,8 @@ fn continuation_step(inputs: &CookRecoveryInputs<'_>) -> CookRecoveryStep {
             inputs.run_id
         ));
     }
-    if inputs.continuation_rearm_required {
-        CookRecoveryStep::Rearm
-    } else {
-        CookRecoveryStep::Continue
+    CookRecoveryStep::Continue {
+        rearm: inputs.continuation_rearm_required,
     }
 }
 
@@ -610,7 +642,7 @@ impl CookRecoveryOverrides {
 #[serde(deny_unknown_fields)]
 pub struct CookExternalProof {
     pub promotion: Box<crate::agent_task_promotion::AgentTaskPromotionReport>,
-    /// Explicit operator authorization (`--authorize-external-proof`).
+    /// Explicit operator authorization (`--reason`).
     pub authorization: String,
 }
 
@@ -644,20 +676,28 @@ pub struct CookRegateInputs {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub external_proof: Option<CookExternalProof>,
     /// Operator authorization recorded when the regate reruns gates after an
-    /// interrupted execution (`--authorize-interrupted-rerun`). A live owner
+    /// interrupted execution (`--reason`). A live owner
     /// still vetoes the rerun.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interrupted_rerun_authorization: Option<String>,
+    /// Admission wait budget for a daemon-owned regate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admission_timeout: Option<std::time::Duration>,
 }
 
 impl CookRegateInputs {
     pub fn is_empty(&self) -> bool {
-        self.gates.is_none()
-            && self.gate_timeout_seconds.is_none()
-            && self.gate_no_progress_timeout_seconds.is_none()
-            && self.placement.is_none()
-            && self.external_proof.is_none()
+        !self.changes_gate_policy()
             && self.interrupted_rerun_authorization.is_none()
+            && self.admission_timeout.is_none()
+    }
+
+    fn changes_gate_policy(&self) -> bool {
+        self.gates.is_some()
+            || self.gate_timeout_seconds.is_some()
+            || self.gate_no_progress_timeout_seconds.is_some()
+            || self.placement.is_some()
+            || self.external_proof.is_some()
     }
 
     /// The gates a regate of `recipe` executes: the recorded gate policy with
@@ -696,6 +736,8 @@ impl CookRegateInputs {
         }
         if let Some(seconds) = self.gate_timeout_seconds {
             recorded.gate_timeout_seconds = seconds;
+            recorded.gate_environment.timeout_source =
+                Some(crate::agent_task_gate::GateTimeoutSource::Flag);
         }
         if let Some(seconds) = self.gate_no_progress_timeout_seconds {
             recorded.gate_no_progress_timeout_seconds = seconds;
@@ -868,6 +910,11 @@ pub trait CookRecoveryPerformer {
             }
             return self.publish(run_id, &CookPublishRequest::default(), false);
         }
+        if inputs.external_proof.is_none() {
+            if let Some(promotion) = &persisted {
+                validate_regate_timeout(run_id, promotion, inputs)?;
+            }
+        }
         let recipe = super::load_recipe_for_attempt(run_id)?.ok_or_else(|| {
             Error::validation_invalid_argument(
                 "regate",
@@ -898,7 +945,8 @@ pub trait CookRecoveryPerformer {
             (_, Some(proof)) => super::record_replacement_gate_proof(
                 run_id,
                 (*proof.promotion).clone(),
-                Some(proof.authorization.clone()),
+                super::ReplacementGateProofKind::External,
+                proof.authorization.clone(),
             )?,
             (Some(promoted), None)
                 if inputs.gates.is_none() || promoted.applied_with_passing_verdict() =>
@@ -912,7 +960,14 @@ pub trait CookRecoveryPerformer {
                 super::cook_promotion::regate_candidate_gates(
                     run_id,
                     gates,
-                    inputs.authorization(),
+                    (
+                        if inputs.gates.is_some() {
+                            super::ReplacementGateProofKind::Replaced
+                        } else {
+                            super::ReplacementGateProofKind::Declared
+                        },
+                        inputs.authorization(),
+                    ),
                     inputs.interrupted_rerun_authorization.clone(),
                 )?
             }
@@ -934,7 +989,9 @@ pub trait CookRecoveryPerformer {
                         ),
                         // A regate that deferred or timed out again never judged the
                         // candidate; operator-supplied gates are its way forward (#19572).
-                        "next_command": if report.status.gate_deferred() {
+                        "next_command": if let Some(timeout) = promotion_timeout(&report) {
+                            timeout_recovery_command(run_id, &report, &timeout)
+                        } else if report.status.gate_deferred() {
                             regate_recovery_command(run_id)
                         } else {
                             format!("homeboy agent-task status {run_id}")
@@ -973,15 +1030,22 @@ pub trait CookRecoveryPerformer {
         request: &CookPublishRequest,
         preflight: bool,
     ) -> Result<(Value, i32)> {
-        if request.partial {
-            return super::cook_promotion::publish_partial_cook(run_id, request, preflight);
-        }
-        if request.evidence.is_some() {
-            return super::cook_promotion::publish_operator_verified_cook(
-                run_id, request, preflight,
-            );
-        }
-        let value = super::recover_cook_pr_with_review_form(run_id, request, preflight)?;
+        use super::cook_promotion::{
+            partial_tracker_command, publish_cook_candidate, CookPublication, CookStores,
+        };
+        let value = publish_cook_candidate(
+            run_id,
+            CookPublication::Recovery {
+                request,
+                preflight,
+                tracker: &mut partial_tracker_command,
+            },
+            &mut crate::agent_task_finalization::RealAgentTaskPrFinalizationBackend,
+            CookStores {
+                recipe: &super::CookRecipeStore::from_current_data_root()?,
+                lifecycle: &agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?,
+            },
+        )?;
         let success = value
             .get("status")
             .and_then(Value::as_str)
@@ -993,6 +1057,70 @@ pub trait CookRecoveryPerformer {
             });
         Ok((value, i32::from(!success)))
     }
+}
+
+/// Refuse before admission (and recheck on the daemon before execution): a
+/// replay of the recipe can have a lower budget than the last actual run.
+fn validate_regate_timeout(
+    run_id: &str,
+    promotion: &crate::agent_task_promotion::AgentTaskPromotionReport,
+    inputs: &CookRegateInputs,
+) -> Result<()> {
+    let Some(timeout) = promotion_timeout(promotion) else {
+        return Ok(());
+    };
+    if inputs
+        .gate_timeout_seconds
+        .is_some_and(|seconds| seconds.max(1) > timeout.limit_seconds)
+        && (inputs.gates.is_some() || !timed_out_test_plan(promotion))
+    {
+        return Ok(());
+    }
+    Err(Error::validation_invalid_argument(
+        "gate-timeout-seconds",
+        format!(
+            "Recovery would repeat a timed-out gate without a higher limit. {}",
+            timeout.diagnosis()
+        ),
+        Some(run_id.to_string()),
+        Some(vec![timeout_recovery_command(run_id, promotion, &timeout)]),
+    ))
+}
+
+pub(super) fn promotion_timeout(
+    promotion: &crate::agent_task_promotion::AgentTaskPromotionReport,
+) -> Option<crate::agent_task_gate::GateTimeoutEvidence> {
+    promotion
+        .finalization_blocking_gates()
+        .filter_map(crate::agent_task_gate::AgentTaskGateReport::timeout_evidence)
+        .max_by_key(|timeout| timeout.limit_seconds)
+}
+
+fn timed_out_test_plan(promotion: &crate::agent_task_promotion::AgentTaskPromotionReport) -> bool {
+    promotion.finalization_blocking_gates().any(|gate| {
+        gate.termination == crate::agent_task_gate::AgentTaskGateTermination::TimedOut
+            && matches!(
+                gate.invocation(),
+                Ok(crate::agent_task_gate::AgentTaskGateInvocation::DeclaredTest { .. })
+            )
+    })
+}
+
+pub(super) fn timeout_recovery_command(
+    id: &str,
+    promotion: &crate::agent_task_promotion::AgentTaskPromotionReport,
+    timeout: &crate::agent_task_gate::GateTimeoutEvidence,
+) -> String {
+    let id = homeboy_core::error::posix_quote_arg(id);
+    let replacement = if timed_out_test_plan(promotion) {
+        " --verify '<COMMAND>'"
+    } else {
+        ""
+    };
+    format!(
+        "homeboy agent-task recover {id} --regate{replacement} --gate-timeout-seconds {}",
+        timeout.suggested_seconds
+    )
 }
 
 /// `agent-task recover` output.
@@ -1034,7 +1162,7 @@ fn finish_without_step(mut report: CookRecoveryReport) -> (CookRecoveryReport, i
     {
         if !attempts.is_empty() {
             let operator_action = format!(
-                "fix the blocker (or the gate that reports it), then run `homeboy agent-task recover {cook} --unblock`; re-gate with corrected gates via `homeboy agent-task recover {cook} --regate --verify '<COMMAND>'`; or cancel the Cook with `homeboy agent-task cancel {cook}`",
+                "fix the blocker (or the gate that reports it), then run `homeboy agent-task recover {cook} --replace --reason '<TEXT>'`; re-gate with corrected gates via `homeboy agent-task recover {cook} --regate --verify '<COMMAND>'`; or cancel the Cook with `homeboy agent-task cancel {cook}`",
                 cook = report.cook_id,
             );
             report.failure = Some(serde_json::json!({
@@ -1058,7 +1186,7 @@ fn finish_without_step(mut report: CookRecoveryReport) -> (CookRecoveryReport, i
         report.failure = Some(serde_json::json!({
             "code": "agent_task.recover_blocked",
             "message": format!(
-                "`recover` already performed `{repeated}` from this exact durable state and environment and it made no progress: {blocker}. Resolve that blocker, then run `homeboy agent-task recover {run} --unblock`, or supply explicit recovery inputs. Upgrading the controller or refreshing or reconnecting a runner retries it without `--unblock`.",
+                "`recover` already performed `{repeated}` from this exact durable state and environment and it made no progress: {blocker}. Resolve that blocker, then run `homeboy agent-task recover {run} --replace --reason '<TEXT>'`, or supply explicit recovery inputs. Upgrading the controller or refreshing or reconnecting a runner retries it without `--replace`.",
                 blocker = blocker.trim_end_matches('.'),
                 run = report.cook_id,
             ),
@@ -1074,6 +1202,14 @@ fn finish_without_step(mut report: CookRecoveryReport) -> (CookRecoveryReport, i
     let exit_code = i32::from(
         !CookStatus::from_status(&report.status).is_some_and(|status| status.is_success_exit()),
     );
+    if let CookRecoveryStep::FeedbackHandoff { command } = &report.step {
+        report.failure = Some(serde_json::json!({
+            "code": "cook_feedback.attempt_budget_exhausted",
+            "message": format!("The Cook has used its attempt budget. Apply the pending feedback with a new Cook: `{command}`."),
+            "next_command": command,
+        }));
+        return (report, 1);
+    }
     if exit_code != 0 {
         if let CookRecoveryStep::None { reason } = &report.step {
             report.failure = Some(serde_json::json!({
@@ -1356,7 +1492,7 @@ fn plan_cook_recovery_for_cook(id: &str, live_probes: bool) -> Result<CookRecove
             cook_id: recipe.cook_id,
             run_id,
             status: RECIPE_ONLY_STATUS.to_string(),
-            step: CookRecoveryStep::Continue,
+            step: CookRecoveryStep::Continue { rearm: false },
         });
     }
     let record = agent_task_lifecycle::exact_record(&run_id)?;
@@ -1375,7 +1511,14 @@ fn plan_cook_recovery_for_cook(id: &str, live_probes: bool) -> Result<CookRecove
             }
         });
         match admission {
-            Ok(()) => CookRecoveryStep::Retry,
+            Ok(()) => CookRecoveryStep::Retry {
+                replaces_checkpoint: false,
+            },
+            Err(error) if is_review_rework_budget_spent(&error) => {
+                feedback_budget_handoff(&store, &recipe)
+                    .map(|command| CookRecoveryStep::FeedbackHandoff { command })
+                    .unwrap_or_else(|| CookRecoveryStep::none(error.message))
+            }
             Err(error) if live_probes => return Err(error),
             Err(error) => CookRecoveryStep::none(error.message),
         }
@@ -1389,7 +1532,7 @@ fn plan_cook_recovery_for_cook(id: &str, live_probes: bool) -> Result<CookRecove
         // until it reaches a verdict or its owner stops (#19108).
         CookRecoveryStep::none(live_gate_reason(&gate, &recipe.cook_id))
     } else if super::cook_recipe::abandoned_cook_continuation(&record) {
-        CookRecoveryStep::Continue
+        CookRecoveryStep::Continue { rearm: false }
     } else {
         let recipe_store = super::cook_recipe::CookRecipeStore::for_lifecycle_store(&store);
         super::cook_promotion::cook_failure_context_with_probe_policy(
@@ -1407,7 +1550,12 @@ fn plan_cook_recovery_for_cook(id: &str, live_probes: bool) -> Result<CookRecove
     };
     // A failed review-rework successor retries inside the same rework budget
     // and against the same open PR as the feedback that started it.
-    let step = if pending_feedback && publication.is_none() && step == CookRecoveryStep::Retry {
+    let step = if pending_feedback
+        && publication.is_none()
+        && step
+            == (CookRecoveryStep::Retry {
+                replaces_checkpoint: false,
+            }) {
         match published_feedback_decision(&store, &recipe, live_probes) {
             Ok(_) => step,
             Err(error) if live_probes => return Err(error),
@@ -1520,13 +1668,42 @@ pub(super) fn unconsumed_feedback_next_action(
     else {
         return recover;
     };
-    match published_feedback_decision(store, &recipe, false) {
-        Err(error) if is_review_rework_budget_spent(&error) => error.details["tried"][0]
-            .as_str()
-            .map(str::to_string)
-            .unwrap_or(recover),
-        _ => recover,
+    feedback_budget_handoff(store, &recipe).unwrap_or(recover)
+}
+
+/// Name the existing PR for rework if one is known; before first publication,
+/// start from the recipe's original task (or give a standalone Cook command).
+pub(super) fn feedback_budget_handoff(
+    store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    recipe: &super::cook_recipe::AgentTaskCookRecipe,
+) -> Option<String> {
+    let latest = recipe.attempts.last()?;
+    let next = latest.attempt.checked_add(1)?;
+    if next <= cook_attempt_limit(store, recipe, next).ok()? {
+        return None;
     }
+    let pr = latest_published_attempt(store, recipe)
+        .ok()
+        .flatten()
+        .map(|(pr, _)| pr);
+    let task_url = pr.as_deref().or_else(|| {
+        recipe
+            .attempts
+            .first()?
+            .plan
+            .tasks
+            .first()?
+            .workspace
+            .task_url
+            .as_deref()
+    });
+    Some(match task_url {
+        Some(url) => format!(
+            "homeboy agent-task cook --task-url {} --prompt @feedback.md",
+            homeboy_core::error::posix_quote_arg(url)
+        ),
+        None => "homeboy agent-task cook --prompt @feedback.md".to_string(),
+    })
 }
 
 /// Whether `error` is the admission decision's refusal because the owning
@@ -1896,16 +2073,20 @@ fn recover_cook_once(
     let result = (|| {
         Ok(match &report.step {
             CookRecoveryStep::Regate => performer.regate(run_id, &regate_inputs)?,
-            CookRecoveryStep::Retry | CookRecoveryStep::ForkReplacement => {
+            CookRecoveryStep::Retry { .. } => {
                 // A fresh provider attempt never starts from a pre-patched
                 // destination (#16292).
                 let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
                 let recipe = super::load_recipe(&report.cook_id)?;
                 let record = agent_task_lifecycle::exact_record_bounded_in_store(&store, run_id)?;
-                let published_feedback = report.step == CookRecoveryStep::Retry
-                    && crate::agent_task_feedback::has_pending(&store, &report.cook_id)
-                    && latest_published_attempt(&store, &recipe)?.is_some();
-                if !published_feedback && published_pull_request(&record).is_none() {
+                // A feedback revision refines the candidate, unlike an
+                // ordinary retry that needs a clean destination.
+                let feedback_revision = report.step
+                    == CookRecoveryStep::Retry {
+                        replaces_checkpoint: false,
+                    }
+                    && crate::agent_task_feedback::has_pending(&store, &report.cook_id);
+                if !feedback_revision && published_pull_request(&record).is_none() {
                     super::cook_attempt_workspace::prepare_fresh_attempt_workspace_for_cook(
                         &recipe, run_id,
                     )?;
@@ -1916,10 +2097,12 @@ fn recover_cook_once(
             CookRecoveryStep::Adopt { candidate_ref } => performer.adopt(run_id, candidate_ref)?,
             CookRecoveryStep::Relaunch => relaunch_unmaterialized_cook(&report.cook_id)?,
             CookRecoveryStep::Publish => performer.publish(run_id, &publish, false)?,
-            CookRecoveryStep::Blocked { .. } | CookRecoveryStep::None { .. } => {
+            CookRecoveryStep::Blocked { .. }
+            | CookRecoveryStep::None { .. }
+            | CookRecoveryStep::FeedbackHandoff { .. } => {
                 unreachable!("no-step handled before performing")
             }
-            CookRecoveryStep::Continue | CookRecoveryStep::Rearm => {
+            CookRecoveryStep::Continue { .. } => {
                 unreachable!("continuation steps are admitted before performing")
             }
         })
@@ -1960,7 +2143,7 @@ fn plan_recovery_step(
     // a repeat of the previous recovery's step.
     let explicit_inputs =
         regate || !overrides.is_empty() || corrected_gates.is_some() || !publish.is_empty();
-    if !regate && !regate_inputs.is_empty() {
+    if !regate && regate_inputs.changes_gate_policy() {
         return Err(Error::validation_invalid_argument(
             "regate",
             "replacement regate gates and gate budgets require --regate",
@@ -2232,7 +2415,10 @@ fn plan_recovery_step(
                 .status
                 .cook_status()
                 != Some(CookStatus::PreExecutionFailure)
-            || plan.step != CookRecoveryStep::Retry
+            || plan.step
+                != (CookRecoveryStep::Retry {
+                    replaces_checkpoint: false,
+                })
         {
             return Err(Error::validation_invalid_argument(
                 "verify",
@@ -2313,11 +2499,13 @@ fn plan_recovery_step(
             report.result = Some(result);
         }
     }
-    let continuation = !overrides.is_empty()
-        || matches!(
-            report.step,
-            CookRecoveryStep::Continue | CookRecoveryStep::Rearm
-        );
+    if report.step == CookRecoveryStep::Regate && regate_inputs.external_proof.is_none() {
+        if let Some(promotion) = super::cook_promotion::persisted_promotion_for_attempt(run_id)? {
+            validate_regate_timeout(run_id, &promotion, &regate_inputs)?;
+        }
+    }
+    let continuation =
+        !overrides.is_empty() || matches!(report.step, CookRecoveryStep::Continue { .. });
     if !preflight && (continuation || report.step == CookRecoveryStep::Regate) {
         if let Some(admission) = performer.admit_step(&report, &overrides)? {
             note_recovery_attempt(&report.cook_id, &report.run_id, &report.step);
@@ -2338,8 +2526,7 @@ fn plan_recovery_step(
             return Ok(ControlFlow::Break(finish_performed_step(report, result)));
         }
         let continuation = match &report.step {
-            CookRecoveryStep::Continue => Some(false),
-            CookRecoveryStep::Rearm => Some(true),
+            CookRecoveryStep::Continue { rearm } => Some(*rearm),
             _ => None,
         };
         // A recipe-only attempt has no lifecycle record to admit yet: the
@@ -2351,7 +2538,7 @@ fn plan_recovery_step(
         let result = performer.preflight_continue_cook(run_id, rearm);
         return Ok(ControlFlow::Break(finish_performed_step(report, result)));
     }
-    if report.step.is_none() {
+    if report.step.is_none() || matches!(report.step, CookRecoveryStep::FeedbackHandoff { .. }) {
         return Ok(ControlFlow::Break(finish_without_step(report)));
     }
     Ok(ControlFlow::Continue(Box::new(PlannedRecoveryStep {
@@ -2513,8 +2700,7 @@ fn validate_step_inputs(
     }
     match &plan.step {
         step if *step == selected => Ok(()),
-        CookRecoveryStep::Continue
-        | CookRecoveryStep::Rearm
+        CookRecoveryStep::Continue { .. }
         | CookRecoveryStep::Regate
         | CookRecoveryStep::Blocked { .. }
         | CookRecoveryStep::None { .. } => {
@@ -2555,9 +2741,10 @@ fn validate_overrides(plan: &CookRecoveryPlan, preflight: bool) -> Result<()> {
         CookRecoveryStep::Adopt { .. } => refuse(
             "the recovery step adopts the worktree's committed candidate; it reserves no provider attempt to override",
         ),
-        CookRecoveryStep::ForkReplacement => refuse(
+        CookRecoveryStep::Retry { replaces_checkpoint: true } => refuse(
             "the recovery step forks a replacement attempt that preserves the checkpoint; it accepts no overrides",
         ),
+        CookRecoveryStep::FeedbackHandoff { .. } => refuse("the Cook's attempt budget is spent"),
         CookRecoveryStep::Relaunch => refuse(
             "the recovery step relaunches the Cook from its recorded admission inputs; it accepts no overrides",
         ),
@@ -2766,7 +2953,7 @@ fn reproduced_blocker(
 /// durable state: this controller's build and each runner session it holds
 /// (the runner's build and when it connected). Upgrading the controller, or
 /// refreshing or reconnecting a runner, changes it, so a step blocked by the
-/// old environment is performed again without `--unblock` (#17873).
+/// old environment is performed again without `--replace` (#17873).
 fn recovery_environment() -> String {
     let mut facts = vec![format!(
         "controller {}",
@@ -3018,7 +3205,7 @@ mod tests {
     #[test]
     fn pending_feedback_revises_a_gate_failed_candidate() {
         for (pending, admitted, expected) in [
-            (true, true, CookRecoveryStep::Retry),
+            (true, true, CookRecoveryStep::Retry { replaces_checkpoint: false }),
             (false, true, CookRecoveryStep::Regate),
             (
                 true,
@@ -3051,7 +3238,7 @@ mod tests {
                     inputs.continuation_rearm_required = true;
                     inputs.retry_refusal = Some("provider already succeeded");
                 }),
-                CookRecoveryStep::Rearm
+                CookRecoveryStep::Continue { rearm: true }
             );
         }
     }
@@ -3059,7 +3246,7 @@ mod tests {
     #[test]
     fn refused_continuation_retries_only_without_a_provider_outcome() {
         for (missing, admitted, expected) in [
-            (true, true, CookRecoveryStep::Retry),
+            (true, true, CookRecoveryStep::Retry { replaces_checkpoint: false }),
             (true, false, CookRecoveryStep::none(
                 "No provider candidate exists; retry admission refused this attempt: retry budget exhausted. Inspect it with `homeboy agent-task diagnose attempt`.",
             )),
@@ -3120,7 +3307,7 @@ mod tests {
         );
         assert_eq!(
             step("candidate_recoverable", |_| {}),
-            CookRecoveryStep::Continue,
+            CookRecoveryStep::Continue { rearm: false },
             "other recoverable candidates still continue"
         );
         // Every continuation re-reads the verdict; steps that replace the
@@ -3141,7 +3328,9 @@ mod tests {
             (
                 "pre_execution_failure",
                 |i| i.retry_admitted = true,
-                Some(CookRecoveryStep::Retry),
+                Some(CookRecoveryStep::Retry {
+                    replaces_checkpoint: false,
+                }),
             ),
         ] {
             let decided = step(status, |inputs| {
@@ -3225,7 +3414,7 @@ mod tests {
         );
         assert_eq!(
             step("no_changes", |_| {}),
-            CookRecoveryStep::Continue,
+            CookRecoveryStep::Continue { rearm: false },
             "no_changes with nothing ahead of base keeps today's recovery"
         );
         assert_ne!(
@@ -3294,31 +3483,33 @@ mod tests {
                 inputs.retry_admitted = false;
                 inputs.continuation_rearm_required = true;
             }),
-            CookRecoveryStep::Rearm,
+            CookRecoveryStep::Continue { rearm: true },
             "infrastructure recovery does not require provider retry budget"
         );
         assert_eq!(
             step("verification_pending", |_| {}),
-            CookRecoveryStep::Continue
+            CookRecoveryStep::Continue { rearm: false }
         );
         assert_eq!(
             step("finalization_failed", |_| {}),
-            CookRecoveryStep::Continue
+            CookRecoveryStep::Continue { rearm: false }
         );
         assert_eq!(
             step("gate_failed", |inputs| inputs.retry_admitted = true),
-            CookRecoveryStep::Continue
+            CookRecoveryStep::Continue { rearm: false }
         );
         assert_eq!(
             step("verification_pending", |inputs| {
                 inputs.continuation_rearm_required = true
             }),
-            CookRecoveryStep::Rearm
+            CookRecoveryStep::Continue { rearm: true }
         );
         assert_eq!(
             step("pre_execution_failure", |inputs| inputs.retry_admitted =
                 true),
-            CookRecoveryStep::Retry
+            CookRecoveryStep::Retry {
+                replaces_checkpoint: false
+            }
         );
         assert_eq!(
             step("pre_execution_failure", |inputs| {
@@ -3326,14 +3517,16 @@ mod tests {
                 inputs.applied_gate_failure = true;
                 inputs.continuation_rearm_required = true;
             }),
-            CookRecoveryStep::Rearm
+            CookRecoveryStep::Continue { rearm: true }
         );
         assert_eq!(
             step("verification_pending", |inputs| {
                 inputs.retry_admitted = true;
                 inputs.exact_checkpoint_candidate_mismatch = true;
             }),
-            CookRecoveryStep::ForkReplacement
+            CookRecoveryStep::Retry {
+                replaces_checkpoint: true
+            }
         );
         assert_eq!(
             step("verification_pending", |inputs| inputs.blocking_claim =
@@ -3397,7 +3590,7 @@ mod tests {
                 inputs.applied_gate_failure = true;
                 inputs.retry_admitted = true;
             }),
-            CookRecoveryStep::Continue,
+            CookRecoveryStep::Continue { rearm: false },
             "an admitted retry still continues the Cook"
         );
         assert!(
@@ -3501,7 +3694,7 @@ mod tests {
     fn refused_performed_step_reports_the_error_as_its_failure_cause() {
         let message = "cannot be claimed because its continuation is Completed";
         let mut report = no_step_report("candidate_recoverable", "");
-        report.step = CookRecoveryStep::Continue;
+        report.step = CookRecoveryStep::Continue { rearm: false };
         let error = Error::validation_invalid_argument("run_id", message, None, None);
         let (report, exit_code) = finish_performed_step(report, Err(error));
         assert_eq!(exit_code, 1);
@@ -3529,7 +3722,9 @@ mod tests {
                 }),
             ] {
                 let mut report = no_step_report("pre_execution_failure", "");
-                report.step = CookRecoveryStep::Retry;
+                report.step = CookRecoveryStep::Retry {
+                    replaces_checkpoint: false,
+                };
                 report.preflight = preflight;
                 let (report, exit_code) = finish_performed_step(report, Ok((payload.clone(), 1)));
                 assert_eq!(exit_code, 1);
@@ -3549,7 +3744,7 @@ mod tests {
     #[test]
     fn recovery_reports_the_started_attempt() {
         let mut report = no_step_report("candidate_recoverable", "fixture");
-        report.step = CookRecoveryStep::Continue;
+        report.step = CookRecoveryStep::Continue { rearm: false };
         let (report, code) = finish_performed_step(
             report,
             Ok((
@@ -3562,7 +3757,7 @@ mod tests {
         assert_eq!(code, 0);
         assert_eq!(report.run_id, "cook-attempt-2");
         assert_eq!(report.status, "running");
-        assert_eq!(report.step, CookRecoveryStep::Continue);
+        assert_eq!(report.step, CookRecoveryStep::Continue { rearm: false });
     }
 
     /// #17650: lock contention re-runs the operation with backoff a bounded
@@ -3881,7 +4076,7 @@ mod tests {
             "the regate guard reads this legal action"
         );
         for (needs_gates, expected) in [
-            (false, CookRecoveryStep::Continue),
+            (false, CookRecoveryStep::Continue { rearm: false }),
             (true, CookRecoveryStep::Regate),
         ] {
             let (status_step, recover_step) = status_and_recover_steps(&record, |inputs| {
@@ -3891,7 +4086,7 @@ mod tests {
             assert_eq!(status_step, expected);
             assert_eq!(recover_step, status_step);
         }
-        let next = CookRecoveryStep::Continue.next_action("homeboy", "cook-17976");
+        let next = CookRecoveryStep::Continue { rearm: false }.next_action("homeboy", "cook-17976");
         assert!(!next.show);
         assert!(next.command.contains("recover"), "{}", next.command);
 
@@ -3959,7 +4154,7 @@ mod tests {
             .allows(homeboy_control_plane_contract::ControlPlaneAction::Cancel));
         // The verb the review projection names accepts the run.
         let (status_step, recover_step) = status_and_recover_steps(&record, |_| {});
-        assert_eq!(recover_step, CookRecoveryStep::Continue);
+        assert_eq!(recover_step, CookRecoveryStep::Continue { rearm: false });
         assert_eq!(recover_step, status_step);
     }
 

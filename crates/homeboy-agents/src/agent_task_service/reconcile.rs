@@ -1087,7 +1087,10 @@ mod tests {
             agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("submitted");
             agent_task_lifecycle::mark_running(run_id).expect("running");
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-                record.release_run_owner(crate::agent_task_lifecycle::RunOwnerRole::Runner);
+                record.release_run_owner(
+                    &crate::agent_task_lifecycle::SealedWrite::for_test(),
+                    crate::agent_task_lifecycle::RunOwnerRole::Runner,
+                );
                 record.set_unmaterialized_admission_for_test(
                     agent_task_lifecycle::UnmaterializedAdmissionState::Queued,
                     "",
@@ -1322,7 +1325,10 @@ mod tests {
             let orphan_run_id = "reconcile-tick-ownerless-runner";
             orphaned_running_run(orphan_run_id);
             agent_task_lifecycle::rewrite_record_for_test(orphan_run_id, |record| {
-                record.release_run_owner(crate::agent_task_lifecycle::RunOwnerRole::Runner);
+                record.release_run_owner(
+                    &crate::agent_task_lifecycle::SealedWrite::for_test(),
+                    crate::agent_task_lifecycle::RunOwnerRole::Runner,
+                );
             })
             .expect("owner identity removed");
             let stale = agent_task_lifecycle::reconcile_status(orphan_run_id)
@@ -1375,7 +1381,10 @@ mod tests {
             )
             .expect("planned Lab proxy");
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-                record.release_run_owner(crate::agent_task_lifecycle::RunOwnerRole::Runner);
+                record.release_run_owner(
+                    &crate::agent_task_lifecycle::SealedWrite::for_test(),
+                    crate::agent_task_lifecycle::RunOwnerRole::Runner,
+                );
             })
             .expect("initiating client ended");
 
@@ -1418,7 +1427,10 @@ mod tests {
             let plan = AgentTaskPlan::new("reconcile-tick-plan", Vec::new());
             agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("submitted");
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-                record.release_run_owner(crate::agent_task_lifecycle::RunOwnerRole::Runner);
+                record.release_run_owner(
+                    &crate::agent_task_lifecycle::SealedWrite::for_test(),
+                    crate::agent_task_lifecycle::RunOwnerRole::Runner,
+                );
                 record.metadata["runner_id"] = serde_json::json!("homeboy-lab");
             })
             .expect("runner has not been submitted yet");
@@ -1583,7 +1595,10 @@ mod tests {
             agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("submitted");
             agent_task_lifecycle::mark_running(run_id).expect("running");
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-                record.release_run_owner(crate::agent_task_lifecycle::RunOwnerRole::Runner);
+                record.release_run_owner(
+                    &crate::agent_task_lifecycle::SealedWrite::for_test(),
+                    crate::agent_task_lifecycle::RunOwnerRole::Runner,
+                );
                 record.metadata["runner_id"] = serde_json::json!("homeboy-lab");
                 record.metadata["cook_progress"] = serde_json::json!({
                     "phase": "runner_submission",
@@ -1620,7 +1635,10 @@ mod tests {
             let plan = AgentTaskPlan::new("reconcile-tick-plan", Vec::new());
             agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("submitted");
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-                record.release_run_owner(crate::agent_task_lifecycle::RunOwnerRole::Runner);
+                record.release_run_owner(
+                    &crate::agent_task_lifecycle::SealedWrite::for_test(),
+                    crate::agent_task_lifecycle::RunOwnerRole::Runner,
+                );
                 let metadata = record.metadata.as_object_mut().expect("metadata object");
                 metadata.insert("cook_id".to_string(), serde_json::json!(cook_id));
                 metadata.insert(
@@ -1863,7 +1881,10 @@ mod tests {
         agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("submitted");
         agent_task_lifecycle::mark_running(run_id).expect("running");
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.release_run_owner(crate::agent_task_lifecycle::RunOwnerRole::Runner);
+            record.release_run_owner(
+                &crate::agent_task_lifecycle::SealedWrite::for_test(),
+                crate::agent_task_lifecycle::RunOwnerRole::Runner,
+            );
             record.metadata["runner_job_id"] = serde_json::json!(runner_job_id);
             record.updated_at = Some(
                 (chrono::Utc::now() - chrono::Duration::hours(2))

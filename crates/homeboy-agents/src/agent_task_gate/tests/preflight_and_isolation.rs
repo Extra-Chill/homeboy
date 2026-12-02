@@ -5,7 +5,8 @@ use super::*;
 #[test]
 fn isolated_gate_resolves_monorepo_packages_by_id_and_cwd() {
     let _guard = env_mutex();
-    if !rerun_alone_to_replace_path(
+    // Component resolution reads the process cwd, so only the child changes it.
+    if !rerun_alone_for_process_isolation(
         module_path!(),
         "isolated_gate_resolves_monorepo_packages_by_id_and_cwd",
     ) {
@@ -108,7 +109,7 @@ fn isolated_gate_resolves_monorepo_packages_by_id_and_cwd() {
 #[test]
 fn isolated_gate_resolves_unregistered_monorepo_package_from_cook_cwd() {
     let _guard = env_mutex();
-    if !rerun_alone_to_replace_path(
+    if !rerun_alone_for_process_isolation(
         module_path!(),
         "isolated_gate_resolves_unregistered_monorepo_package_from_cook_cwd",
     ) {
@@ -209,7 +210,7 @@ fn isolated_gate_resolves_unregistered_monorepo_package_from_cook_cwd() {
 #[test]
 fn gate_probe_resolves_a_registry_only_component_under_isolated_home() {
     let _guard = env_mutex();
-    if !rerun_alone_to_replace_path(
+    if !rerun_alone_for_process_isolation(
         module_path!(),
         "gate_probe_resolves_a_registry_only_component_under_isolated_home",
     ) {
@@ -269,7 +270,7 @@ exit 2
 #[test]
 fn gate_probe_sees_the_components_linked_extensions_under_isolated_home() {
     let _guard = env_mutex();
-    if !rerun_alone_to_replace_path(
+    if !rerun_alone_for_process_isolation(
         module_path!(),
         "gate_probe_sees_the_components_linked_extensions_under_isolated_home",
     ) {
@@ -387,7 +388,7 @@ exit 2
 #[test]
 fn gate_env_provisions_declared_extension_so_review_test_preflight_is_ready() {
     let _guard = env_mutex();
-    if !rerun_alone_to_replace_path(
+    if !rerun_alone_for_process_isolation(
         module_path!(),
         "gate_env_provisions_declared_extension_so_review_test_preflight_is_ready",
     ) {
@@ -829,6 +830,32 @@ fn gate_command_drops_worker_identity_but_keeps_capabilities_and_policy_inputs()
     assert!(String::from_utf8_lossy(&output.stdout)
         .lines()
         .any(|line| line == "HOMEBOY_RUN_ID=gate-run"));
+}
+
+#[test]
+fn isolated_gate_download_cache_uses_injected_data_root() {
+    let _guard = homeboy_core::test_support::home_env_guard();
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let policy = AgentTaskGateEnvironmentPolicy {
+        isolate_home: true,
+        ..AgentTaskGateEnvironmentPolicy::default()
+    };
+    let cache_env = homeboy_core::deps::DEPENDENCY_DOWNLOAD_CACHE_ROOT_ENV;
+    let data_root = context.data_dir();
+    let expected = data_root.join("controller-state/dependency-download-cache");
+
+    let selected = verdict::with_data_root(Some(&data_root), || {
+        selected_gate_environment(&policy, None).expect("gate environment")
+    });
+    assert_eq!(
+        selected.values.get(cache_env).map(Path::new),
+        Some(expected.as_path())
+    );
+
+    let selected = verdict::with_data_root(None, || {
+        selected_gate_environment(&policy, None).expect("in-memory gate environment")
+    });
+    assert!(!selected.values.contains_key(cache_env));
 }
 
 #[test]

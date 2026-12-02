@@ -30,15 +30,13 @@ pub(crate) fn project_cook_alias_adoption_in_store(
         usize,
         String,
         AgentTaskCandidateAdoptionAttempt,
-        Option<StoredRunOwner>,
     )> = None;
 
     for (index_order, indexed_attempt) in index.attempts.iter().enumerate() {
         let Ok(mut attempt_record) = lifecycle_store.read_record(&indexed_attempt.run_id) else {
             continue;
         };
-        reconcile_candidate_adoption(&mut attempt_record);
-        let owner = attempt_record.run_owner(CandidateAdoption).cloned();
+        project_interrupted_adoption(&mut attempt_record);
         let Some(adoption) = attempt_record.candidate_adoption else {
             continue;
         };
@@ -48,7 +46,6 @@ pub(crate) fn project_cook_alias_adoption_in_store(
             index_order,
             indexed_attempt.run_id.clone(),
             adoption,
-            owner,
         );
         let replace = selected.as_ref().is_none_or(|current| {
             candidate.0 & !current.0
@@ -63,11 +60,7 @@ pub(crate) fn project_cook_alias_adoption_in_store(
         }
     }
 
-    record.release_run_owner(CandidateAdoption);
-    if let Some((_, _, _, adoption_run_id, adoption, owner)) = selected {
-        if let Some(owner) = owner {
-            record.hand_run_owner(owner);
-        }
+    if let Some((_, _, _, adoption_run_id, adoption)) = selected {
         record.adoption_run_id = Some(adoption_run_id);
         record.candidate_adoption = Some(adoption);
     } else {
@@ -126,8 +119,8 @@ pub fn start_candidate_adoption_with_policy_in_store(
     let candidate_sha = candidate_sha.to_string();
     let ai_model = ai_model.to_string();
     let active_gate = active_gate.to_string();
-    let mut conflict = false;
-    let record = lifecycle_store.mutate_record(&run_id, |record| {
+    let kind = AgentTaskAdvance::CandidateAdoption;
+    let record = lifecycle_store.advance_when(&run_id, kind, |record, write| {
         let now = now_timestamp();
         let mut replacement = None;
         let owner_live = live_run_owner_pid(record, CandidateAdoption).is_some();
@@ -135,12 +128,10 @@ pub fn start_candidate_adoption_with_policy_in_store(
             if existing.gate_process_group.is_some_and(|pgid| {
                 homeboy_engine_primitives::command::process_group_is_running(pgid).unwrap_or(false)
             }) {
-                conflict = true;
                 return false;
             }
             if existing.state == "verification_running" {
                 if owner_live {
-                    conflict = true;
                     return false;
                 }
                 existing.state = "interrupted".to_string();
@@ -161,7 +152,7 @@ pub fn start_candidate_adoption_with_policy_in_store(
                 existing.updated_at = now.clone();
                 existing.resume_count += 1;
                 existing.terminal_error = None;
-                record.hand_run_owner_to_current_process(CandidateAdoption);
+                record.hand_run_owner_to_current_process(write, CandidateAdoption);
                 record.updated_at = Some(now);
                 return true;
             }
@@ -169,14 +160,8 @@ pub fn start_candidate_adoption_with_policy_in_store(
                 && existing.candidate_sha == candidate_sha
                 && existing.ai_model == ai_model
                 && !rerun_completed_gates
+                || (existing.state == "interrupted" && replacement.is_none())
             {
-                conflict = true;
-                return false;
-            }
-            if replacement.is_none()
-                && (existing.state == "verification_running" || existing.state == "interrupted")
-            {
-                conflict = true;
                 return false;
             }
             if replacement.is_none() && existing.state == "failed" {
@@ -214,38 +199,18 @@ pub fn start_candidate_adoption_with_policy_in_store(
             remediation_run_id: None,
             remediation_status_command: None,
         });
-        record.hand_run_owner_to_current_process(CandidateAdoption);
+        record.hand_run_owner_to_current_process(write, CandidateAdoption);
         record.updated_at = Some(now);
         true
     })?;
-    let record = match record {
-        Some(record) => record,
-        None => lifecycle_store.read_record(&run_id)?,
-    };
-    if conflict {
-        return Err(Error::validation_invalid_argument(
+    record
+        .filter(|record| live_run_owner_pid(record, CandidateAdoption) == Some(std::process::id()))
+        .ok_or_else(|| Error::validation_invalid_argument(
             "candidate_ref",
             "candidate adoption conflicts with an existing durable attempt; use its immutable candidate SHA and model after recovery",
             Some(candidate_sha),
             None,
-        ));
-    }
-    let attempt = record.candidate_adoption.as_ref().ok_or_else(|| {
-        Error::internal_unexpected("candidate adoption claim did not persist a durable attempt")
-    })?;
-    if attempt.state != "verification_running"
-        || live_run_owner_pid(&record, CandidateAdoption) != Some(std::process::id())
-        || attempt.candidate_sha != candidate_sha
-        || attempt.ai_model != ai_model
-    {
-        return Err(Error::validation_invalid_argument(
-            "candidate_ref",
-            "candidate adoption conflicts with an existing durable attempt; use its immutable candidate SHA and model after recovery",
-            Some(candidate_sha),
-            None,
-        ));
-    }
-    Ok(record)
+        ))
 }
 
 pub(crate) fn checkpoint_candidate_adoption_remediation_in_store(
@@ -410,9 +375,9 @@ pub fn finish_candidate_adoption_in_store(
     let record = if error.is_none() && supersede_pre_execution_failure {
         // A terminal transition: decide from the stored record and commit at
         // its revision (#15718).
-        lifecycle_store.transition_when(&run_id, |current, _| {
+        lifecycle_store.transition_when(&run_id, |current, write| {
             let mut next = current.clone();
-            if !finish_candidate_adoption_attempt(&mut next, &error) {
+            if !finish_candidate_adoption_attempt(&mut next, write, &error) {
                 return None;
             }
             set_run_state(&mut next, RunExecutionState::Succeeded);
@@ -421,9 +386,11 @@ pub fn finish_candidate_adoption_in_store(
             })
         })?
     } else {
-        lifecycle_store.mutate_record(&run_id, |record| {
-            finish_candidate_adoption_attempt(record, &error)
-        })?
+        lifecycle_store.advance_when(
+            &run_id,
+            AgentTaskAdvance::CandidateAdoption,
+            |record, write| finish_candidate_adoption_attempt(record, write, &error),
+        )?
     };
     Ok(record.unwrap_or(lifecycle_store.read_record(&run_id)?))
 }
@@ -432,6 +399,7 @@ pub fn finish_candidate_adoption_in_store(
 /// it was cancelled, which leaves the record untouched.
 fn finish_candidate_adoption_attempt(
     record: &mut AgentTaskRunRecord,
+    write: &SealedWrite,
     error: &Option<String>,
 ) -> bool {
     let Some(attempt) = record.candidate_adoption.as_mut() else {
@@ -452,7 +420,7 @@ fn finish_candidate_adoption_attempt(
     }
     .to_string();
     attempt.phase = "terminal".to_string();
-    record.release_run_owner(CandidateAdoption);
+    record.release_run_owner(write, CandidateAdoption);
     record.updated_at = Some(now);
     true
 }
@@ -475,7 +443,10 @@ pub fn record_candidate_adoption_result_in_store(
     Ok(())
 }
 
-pub(crate) fn reconcile_candidate_adoption(record: &mut AgentTaskRunRecord) -> bool {
+pub(crate) fn reconcile_candidate_adoption(
+    record: &mut AgentTaskRunRecord,
+    write: &SealedWrite,
+) -> bool {
     if !project_interrupted_adoption(record) {
         return false;
     }
@@ -483,15 +454,21 @@ pub(crate) fn reconcile_candidate_adoption(record: &mut AgentTaskRunRecord) -> b
     if let Some(attempt) = record.candidate_adoption.as_mut() {
         attempt.updated_at = now.clone();
     }
-    record.release_run_owner(CandidateAdoption);
+    record.release_run_owner(write, CandidateAdoption);
     record.updated_at = Some(now);
     true
+}
+
+/// A projected alias already checked the source attempt's owner. The owner
+/// on the resolved record does not apply to that projection.
+pub(crate) fn adoption_owner_is_missing(record: &AgentTaskRunRecord) -> bool {
+    record.adoption_run_id.is_none() && live_run_owner_pid(record, CandidateAdoption).is_none()
 }
 
 /// Read-only projections apply the same interruption rule without inventing a
 /// new update timestamp or persisting an owner transition.
 pub(crate) fn project_interrupted_adoption(record: &mut AgentTaskRunRecord) -> bool {
-    if live_run_owner_pid(record, CandidateAdoption).is_some() {
+    if !adoption_owner_is_missing(record) {
         return false;
     }
     let Some(attempt) = record.candidate_adoption.as_mut() else {
@@ -521,7 +498,7 @@ pub fn candidate_adoption_recovery_outcome(
     record: &AgentTaskRunRecord,
     task: &AgentTaskRequest,
 ) -> Option<AgentTaskOutcome> {
-    let expired_handoff = record.lab_handoff.as_ref().is_some_and(|handoff| {
+    let expired_handoff = record.lab_handoff().is_some_and(|handoff| {
         record.state() == RunExecutionState::Cancelled
             && record.totals.is_none()
             && record.artifact_refs.is_empty()

@@ -317,7 +317,7 @@ mod tests {
     #[test]
     fn incomplete_review_names_reason_and_full_override_for_read_surfaces() {
         let mut run = resource(ControlPlaneState::CandidateRecoverable);
-        let command = "homeboy agent-task recover cook-incomplete --review-form @FILE --review-form-tool <tool> --review-form-model <model> --review-form-author <author>";
+        let command = "homeboy agent-task recover cook-incomplete --review-form @FILE";
         run.blocker = Some(ControlPlaneBlocker {
             code: Some("review_form.incomplete".into()),
             message: "The agent's review form declares the task incomplete: regression not covered"

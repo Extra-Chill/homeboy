@@ -118,7 +118,7 @@ pub fn verify_linked_worktree_root(path: &Path) -> Result<PathBuf> {
 pub(crate) fn is_registered_task_checkout(root: &Path, source: &Path) -> Result<bool> {
     let (records, _) = store_ops::scan_registry(&metadata_dir()?)?;
     Ok(records.into_iter().any(|record| {
-        record.state == TaskWorktreeState::Active
+        record.state.holds_checkout()
             && Path::new(&record.worktree_path)
                 .canonicalize()
                 .as_deref()
@@ -224,7 +224,7 @@ fn ownership_probe_in_root(
         .or_else(|| live_holders.first().cloned());
     let holder = live_holder.or_else(|| record.run_id.clone());
     let stopped =
-        record.state == TaskWorktreeState::Removed || record.terminal_disposition.is_some();
+        record.state != TaskWorktreeState::Active || record.terminal_disposition.is_some();
     let activity = if stopped {
         WorktreeLeaseActivity::Stopped
     } else if live_holders.is_empty() {
@@ -246,6 +246,7 @@ fn ownership_probe_in_root(
             .terminal_disposition
             .unwrap_or_else(|| match record.state {
                 TaskWorktreeState::Active => "active".to_string(),
+                TaskWorktreeState::Terminal => "terminal".to_string(),
                 TaskWorktreeState::Removed => "removed".to_string(),
             }),
         heartbeat_fresh: !owners.is_empty(),
@@ -381,6 +382,12 @@ pub fn finalize_provider_lifecycle_with_effect_fence(
             )
         })?;
         record.terminal_workspace_authority = None;
+        // The disposition is recorded; leave `active` now unless a live run,
+        // lease or claim still owns the workspace. Cleanup settles the rest.
+        store_ops::settle_terminal_record(
+            &mut record,
+            &store_ops::workspace_claim_store_for_worktrees(&store)?,
+        );
         before_effect()?;
         store_ops::write_record_unlocked(&store, &record)?;
         Ok(record)
@@ -393,6 +400,33 @@ pub(crate) fn list_unlocked() -> Result<WorktreeListOutput> {
 
 pub(crate) fn list_unlocked_in_root(data_root: &Path) -> Result<WorktreeListOutput> {
     list_with_store(&metadata_dir_in_root(data_root))
+}
+
+/// Checkout paths of registry-active task worktrees.
+pub(crate) fn registry_active_paths_unlocked() -> Result<Vec<String>> {
+    store_ops::registry_active_paths(&metadata_dir()?)
+}
+
+/// Move every finished, unowned task-worktree record out of `active`.
+pub(crate) fn settle_terminal_task_worktrees() -> Result<Vec<String>> {
+    let store = metadata_dir()?;
+    with_task_worktree_registry_write_lock_at(&store, || {
+        store_ops::settle_terminal_records_unlocked(&store)
+    })
+}
+
+/// Checkout paths of registry-active task worktrees under `data_root`.
+pub(crate) fn registry_active_paths_unlocked_in_root(data_root: &Path) -> Result<Vec<String>> {
+    store_ops::registry_active_paths(&metadata_dir_in_root(data_root))
+}
+
+/// Move every finished, unowned task-worktree record under `data_root` out of
+/// `active`, returning the settled handles.
+pub(crate) fn settle_terminal_task_worktrees_in_root(data_root: &Path) -> Result<Vec<String>> {
+    let store = metadata_dir_in_root(data_root);
+    with_task_worktree_registry_write_lock_at(&store, || {
+        store_ops::settle_terminal_records_unlocked(&store)
+    })
 }
 
 /// Evidence retained when a malformed task-worktree record is removed from the
@@ -414,6 +448,14 @@ pub struct TaskWorktreeRegistryQuarantine {
 /// Plan or apply bounded malformed-record quarantine. Every returned record
 /// remains active protection until `clear_task_worktree_registry_quarantine`
 /// records an explicit verified terminal reconciliation.
+///
+/// Binaries of different versions share one registry (a runner daemon, the
+/// CLI and long-running Cooks are upgraded at different moments). A record
+/// that is a well-formed JSON object this binary cannot type was written by
+/// another schema, not corrupted: it stays in place. Applying also restores
+/// any quarantined record that reads cleanly now and whose handle is free, so
+/// records an older binary moved aside come back once a binary that
+/// understands them runs repair.
 pub(crate) fn reconcile_malformed_task_worktree_records(
     apply: bool,
 ) -> Result<Vec<TaskWorktreeRegistryQuarantine>> {
@@ -436,6 +478,9 @@ fn reconcile_malformed_task_worktree_records_with_store(
             return Ok(Vec::new());
         }
         let quarantine = store.join(".quarantine");
+        if apply {
+            restore_readable_quarantines(store, &quarantine)?;
+        }
         let mut entries: Vec<_> = fs::read_dir(&store)
             .map_err(|error| {
                 Error::internal_io(error.to_string(), Some(store.display().to_string()))
@@ -462,6 +507,9 @@ fn reconcile_malformed_task_worktree_records_with_store(
             let Err(error) = read_record_path(&path) else {
                 continue;
             };
+            if written_by_another_schema(&path) {
+                continue;
+            }
             let quarantined_at = chrono::Utc::now().to_rfc3339();
             let name = entry.file_name().to_string_lossy().to_string();
             let quarantined_path = quarantine.join(format!("{name}-{}.json", uuid::Uuid::new_v4()));
@@ -507,6 +555,55 @@ fn reconcile_malformed_task_worktree_records_with_store(
         }
         Ok(quarantined)
     })
+}
+
+/// Whether an unreadable record is a well-formed JSON object this binary cannot
+/// type: another Homeboy schema's record, not corruption.
+fn written_by_another_schema(path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    serde_json::from_str::<serde_json::Value>(&raw).is_ok_and(|value| value.is_object())
+        && serde_json::from_str::<TaskWorktreeRecord>(&raw).is_err()
+}
+
+/// Return quarantined records that read cleanly now to their handle, unless
+/// that handle has since been reused. The quarantined bytes and provenance stay
+/// as evidence; the provenance is marked cleared so it no longer counts as an
+/// active quarantine.
+fn restore_readable_quarantines(store: &Path, quarantine: &Path) -> Result<()> {
+    for mut record in active_task_worktree_registry_quarantines(quarantine)? {
+        let record_path = Path::new(&record.record_path);
+        let quarantined = Path::new(&record.quarantine_path);
+        if record_path.parent() != Some(store)
+            || record_path.exists()
+            || read_record_path(quarantined).is_err()
+        {
+            continue;
+        }
+        let raw = fs::read_to_string(quarantined).map_err(|error| {
+            Error::internal_io(error.to_string(), Some(record.quarantine_path.clone()))
+        })?;
+        crate::io::write_output_file_atomically(
+            record_path,
+            raw,
+            crate::io::OutputWriteOptions::file(),
+        )
+        .map_err(|error| Error::internal_io(error.to_string(), Some(record.record_path.clone())))?;
+        record.cleared_at = Some(chrono::Utc::now().to_rfc3339());
+        let provenance = serde_json::to_string_pretty(&record).map_err(|error| {
+            Error::internal_json(error.to_string(), Some(record.provenance_path.clone()))
+        })?;
+        crate::io::write_output_file_atomically(
+            Path::new(&record.provenance_path),
+            format!("{provenance}\n"),
+            crate::io::OutputWriteOptions::file(),
+        )
+        .map_err(|error| {
+            Error::internal_io(error.to_string(), Some(record.provenance_path.clone()))
+        })?;
+    }
+    Ok(())
 }
 
 /// Mark one retained quarantine as terminally reconciled without deleting its
@@ -927,6 +1024,44 @@ pub fn record_linked_active_for_test(
         TaskWorktreeState::Active,
         run_id,
     );
+}
+
+/// Register an active task worktree whose owner `run_id` already recorded
+/// `disposition`, as a Cook finished before its record could leave `active`.
+#[cfg(test)]
+pub(crate) fn record_finalized_for_test(
+    id: &str,
+    worktree_path: &Path,
+    run_id: &str,
+    disposition: &str,
+) {
+    record_for_test(id, worktree_path, TaskWorktreeState::Active, Some(run_id));
+    let store = metadata_dir().expect("task worktree store");
+    let mut record = read_record(&store, id).expect("read task worktree record");
+    record.terminal_disposition = Some(disposition.to_string());
+    write_record(&store, &record).expect("write task worktree record");
+}
+
+/// Hold a live owner lease for `run_id` on the task worktree `id`.
+#[cfg(test)]
+pub(crate) fn register_live_owner_for_test(id: &str, run_id: &str) {
+    let store = metadata_dir().expect("task worktree store");
+    let record = read_record(&store, id).expect("read task worktree record");
+    store_ops::workspace_claim_store_for_worktrees(&store)
+        .expect("workspace claim store")
+        .register_owner(
+            record.effective_workspace_identity().expect("identity"),
+            run_id,
+            crate::workspace_claim::MAX_WORKSPACE_CLAIM_TTL_MS,
+            now_ms(),
+        )
+        .expect("register live owner lease");
+}
+
+/// Read one task-worktree record from the current test home.
+#[cfg(test)]
+pub(crate) fn read_record_for_test(id: &str) -> TaskWorktreeRecord {
+    read_record(&metadata_dir().expect("task worktree store"), id).expect("read record")
 }
 
 #[cfg(test)]

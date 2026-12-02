@@ -1981,6 +1981,10 @@ struct ExtensionInstallCommandOutput {
     reusable: Option<ExtensionReusableStateOutput>,
     #[serde(default)]
     outputs: Vec<DependencyAdapterOutput>,
+    #[serde(default)]
+    cache_key_files: Vec<PathBuf>,
+    #[serde(default)]
+    download_cache: Option<DependencyDownloadCache>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2039,9 +2043,28 @@ fn hydration_plan_from_extension_output(
                 .unwrap_or_else(|| "provider_declared_state_stale".to_string()),
         }
     });
+    let cache_key_files = plan
+        .cache_key_files
+        .iter()
+        .map(|file| {
+            if file.as_os_str().is_empty()
+                || !file
+                    .components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_)))
+            {
+                return Err(Error::validation_invalid_argument(
+                    "dependency_provider.cache_key_files",
+                    "dependency cache key files must be non-empty paths relative to the workspace",
+                    Some(file.display().to_string()),
+                    None,
+                ));
+            }
+            Ok(path.join(file))
+        })
+        .collect::<Result<Vec<_>>>()?;
     Ok(Some(DependencyProviderHydrationPlan {
         provider_id,
-        download_cache: None,
+        download_cache: plan.download_cache,
         download_auth: None,
         install: DependencyProviderCommand::new(
             plan.command.first().cloned().unwrap_or_default(),
@@ -2051,7 +2074,7 @@ fn hydration_plan_from_extension_output(
         install_success_exit_codes: success_codes(plan.success_exit_codes),
         reusable,
         outputs: dependency_install_outputs(&plan.outputs)?,
-        cache_key_files: Vec::new(),
+        cache_key_files,
     }))
 }
 

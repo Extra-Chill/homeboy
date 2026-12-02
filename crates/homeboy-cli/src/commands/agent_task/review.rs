@@ -389,14 +389,17 @@ fn manual_finalization_options(
             .map(|reference| AgentTaskReviewIssueRelationship {
                 kind: AgentTaskReviewIssueRelationshipKind::Closes,
                 reference,
+                explicit_close: true,
             })
             .chain(args.relates_to.iter().cloned().map(|reference| {
                 AgentTaskReviewIssueRelationship {
                     kind: AgentTaskReviewIssueRelationshipKind::RelatesTo,
                     reference,
+                    explicit_close: false,
                 }
             }))
             .collect(),
+        template_checks: Vec::new(),
         overrides: args
             .review_overrides
             .iter()
@@ -494,58 +497,33 @@ fn manual_verification_progress_message(
 /// candidate's provider outcome recorded none.
 pub(crate) fn supplied_review_form(
     review_form: Option<&str>,
-    tool: Option<&str>,
-    model: Option<&str>,
-    author: Option<&str>,
 ) -> homeboy::core::Result<Option<agent_task_service::AgentTaskSuppliedReviewForm>> {
-    let Some(review_form) = review_form else {
+    #[derive(serde::Deserialize)]
+    struct SuppliedFormDocument {
+        tool: String,
+        model: String,
+        author: String,
+        #[serde(flatten)]
+        form: AiFilledReviewForm,
+    }
+
+    let Some(spec) = review_form else {
         return Ok(None);
     };
-    let missing = [
-        (tool, "--review-form-tool"),
-        (model, "--review-form-model"),
-        (author, "--review-form-author"),
-    ]
-    .into_iter()
-    .filter_map(|(value, flag)| {
-        value
-            .filter(|value| !value.trim().is_empty())
-            .is_none()
-            .then_some(flag)
-    })
-    .collect::<Vec<_>>();
-    if !missing.is_empty() {
-        return Err(Error::validation_invalid_argument(
-            "review_form",
-            format!("{} are required with --review-form", missing.join(", ")),
-            None,
-            None,
-        ));
-    }
-    let raw = config::read_json_spec_to_string(review_form)?;
-    let form = serde_json::from_str::<AiFilledReviewForm>(&raw).map_err(|error| {
-        Error::validation_invalid_argument(
-            "review_form",
-            format!("review form must be a complete typed JSON object: {error}"),
-            None,
-            None,
-        )
-    })?;
-    let required = |value: Option<&str>, field: &str, flag: &str| {
-        value.map(str::to_string).ok_or_else(|| {
+    let document: SuppliedFormDocument =
+        serde_json::from_str(&config::read_json_spec_to_string(spec)?).map_err(|error| {
             Error::validation_invalid_argument(
-                field,
-                format!("{flag} is required with --review-form"),
+                "review_form",
+                format!("supply a complete review form with tool, model, and author: {error}"),
                 None,
                 None,
             )
-        })
-    };
+        })?;
     Ok(Some(agent_task_service::AgentTaskSuppliedReviewForm {
-        form,
-        tool: required(tool, "review_form_tool", "--review-form-tool")?,
-        model: required(model, "review_form_model", "--review-form-model")?,
-        operator: required(author, "review_form_author", "--review-form-author")?,
+        form: document.form,
+        tool: document.tool,
+        model: document.model,
+        operator: document.author,
     }))
 }
 
@@ -2270,34 +2248,30 @@ fn parse_gate_results(raw: &[String]) -> homeboy::core::Result<Vec<AgentTaskGate
 #[cfg(test)]
 mod tests {
     #[test]
-    fn supplied_review_form_reports_all_missing_provenance_flags() {
-        for (tool, model, author, missing) in [
-            (
-                None,
-                None,
-                None,
-                vec![
-                    "--review-form-tool",
-                    "--review-form-model",
-                    "--review-form-author",
-                ],
-            ),
-            (
-                Some("pi"),
-                None,
-                Some(""),
-                vec!["--review-form-model", "--review-form-author"],
-            ),
-        ] {
-            let error = super::supplied_review_form(Some("{}"), tool, model, author).unwrap_err();
-            let message = error.to_string();
-            for flag in missing {
-                assert!(message.contains(flag), "{message}");
-            }
-        }
-        assert!(super::supplied_review_form(None, None, None, None)
+    fn recover_supplied_review_form_reads_document_provenance() {
+        let mut document = serde_json::json!({
+            "summary": "Ready for review.",
+            "tool": "Pi",
+            "model": "openai/gpt-5.6-terra",
+            "author": "operator@example.test",
+        });
+        let supplied = super::supplied_review_form(Some(&document.to_string()))
             .unwrap()
-            .is_none());
+            .unwrap();
+        assert_eq!(supplied.form.summary, "Ready for review.");
+        assert_eq!(supplied.tool, "Pi");
+        assert_eq!(supplied.model, "openai/gpt-5.6-terra");
+        assert_eq!(supplied.operator, "operator@example.test");
+        for field in ["tool", "model", "author"] {
+            let value = document.as_object_mut().unwrap().remove(field).unwrap();
+            let error = super::supplied_review_form(Some(&document.to_string())).unwrap_err();
+            assert!(
+                error.message.contains(&format!("missing field `{field}`")),
+                "{error}"
+            );
+            document[field] = value;
+        }
+        assert!(super::supplied_review_form(None).unwrap().is_none());
     }
 
     use super::*;

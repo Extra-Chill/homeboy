@@ -136,8 +136,8 @@ fn update_existing_pr<B: AgentTaskPrFinalizationBackend + ?Sized>(
 /// Whether a Cook publication proved its task (#18931): either the repro
 /// proved the issue or the operator verified acceptance on the green candidate,
 /// no item remains undelivered, and completion is `complete`. This predicate
-/// decides both the draft state and `Closes` versus `Refs`, so they cannot
-/// disagree.
+/// decides both the draft state and the default `Closes` versus `Refs`
+/// wording, unless the task explicitly requests closure.
 pub fn cook_proved_task(
     dossier: &crate::agent_task_review_dossier::AgentTaskReviewDossier,
 ) -> bool {
@@ -155,10 +155,10 @@ pub fn cook_proved_task(
 /// Apply `cook_proved_task` to the dossier's same-repository issue
 /// relationships and return whether the publication must be a draft. A Cook
 /// that proves its task on rework turns an earlier `Refs` into `Closes`.
-/// `Relates to` (cross-repository issues, PRs, other trackers) is untouched.
+/// Explicit closing instructions and `Relates to` relationships are untouched.
 /// Manual finalization records no repro and keeps its operator-chosen
 /// relationships; only partial delivery makes it a draft (#18884).
-fn settle_task_proof(
+pub(crate) fn settle_task_proof(
     dossier: &mut crate::agent_task_review_dossier::AgentTaskReviewDossier,
 ) -> bool {
     use crate::agent_task_review_dossier::AgentTaskReviewIssueRelationshipKind as Kind;
@@ -167,7 +167,7 @@ fn settle_task_proof(
     }
     let proven = cook_proved_task(dossier);
     for relationship in &mut dossier.source_relationships {
-        if relationship.kind != Kind::RelatesTo {
+        if !relationship.explicit_close && relationship.kind != Kind::RelatesTo {
             relationship.kind = if proven { Kind::Closes } else { Kind::Refs };
         }
     }

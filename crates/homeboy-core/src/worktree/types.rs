@@ -17,7 +17,19 @@ pub fn task_worktree_workspace_identity(
 #[serde(rename_all = "snake_case")]
 pub enum TaskWorktreeState {
     Active,
+    /// The lifecycle owner recorded a terminal disposition and no live run,
+    /// lease or claim owns the workspace any more. The checkout may still be on
+    /// disk, but it is no longer registry-active: cleanup may reclaim its build
+    /// output and, when safe, the worktree itself.
+    Terminal,
     Removed,
+}
+
+impl TaskWorktreeState {
+    /// Whether the record still owns a checkout on disk (it is not retired).
+    pub fn holds_checkout(&self) -> bool {
+        matches!(self, Self::Active | Self::Terminal)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -490,6 +502,8 @@ pub enum WorktreeInventoryAuthorization {
 pub struct WorktreeInventoryCrossTab {
     pub active_path_present: usize,
     pub active_path_missing: usize,
+    pub terminal_path_present: usize,
+    pub terminal_path_missing: usize,
     pub removed_path_present: usize,
     pub removed_path_missing: usize,
 }

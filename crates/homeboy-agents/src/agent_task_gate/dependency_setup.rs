@@ -13,6 +13,21 @@ pub(crate) fn hydrate_gate_dependencies(
     if !enabled {
         return Ok(Vec::new());
     }
+    let (checkout, component_root) = gate_dependency_roots(checkout, environment)?;
+    hydrate_dependency_roots(
+        &checkout,
+        &component_root,
+        workspace,
+        policy,
+        environment.admitted_component_id.as_deref(),
+        Some(gate_commands),
+    )
+}
+
+fn gate_dependency_roots(
+    checkout: &Path,
+    environment: &AgentTaskGateEnvironmentPolicy,
+) -> Result<(PathBuf, PathBuf)> {
     let checkout = checkout.canonicalize().map_err(|error| {
         Error::internal_io(error.to_string(), Some(checkout.display().to_string()))
     })?;
@@ -32,14 +47,32 @@ pub(crate) fn hydrate_gate_dependencies(
             "dependency setup component path escapes the gate checkout",
         ));
     }
-    hydrate_dependency_roots(
+    Ok((checkout, component_root))
+}
+
+pub(crate) fn preflight_gate_dependency_tools(
+    checkout: &Path,
+    environment: &AgentTaskGateEnvironmentPolicy,
+    gate_commands: &[String],
+    component_id: Option<&str>,
+) -> Result<Vec<homeboy_core::deps::MissingDependencyTool>> {
+    let (checkout, component_root) = gate_dependency_roots(checkout, environment)?;
+    let mut findings = Vec::new();
+    walk_gate_dependency_roots(
         &checkout,
         &component_root,
-        workspace,
-        policy,
-        environment.admitted_component_id.as_deref(),
+        "dependency_tool_preflight",
+        &homeboy_core::deps::DependencyHydrationPolicy::default(),
+        component_id,
         Some(gate_commands),
-    )
+        |component, root, relative| {
+            let (mut tools, planned) =
+                homeboy_core::deps::missing_dependency_tools(component, root, relative);
+            findings.append(&mut tools);
+            Ok((planned, false))
+        },
+    )?;
+    Ok(findings)
 }
 
 pub(crate) fn hydrate_gate_dependency_roots_for_component(
@@ -77,14 +110,35 @@ fn hydrate_dependency_roots(
         .time_with_outcome::<_, homeboy_core::Error>(
             "stage.dependency_hydration",
             || {
-                walk_gate_dependency_roots(
+                let mut evidence = Vec::new();
+                if let Some(outcome) = walk_gate_dependency_roots(
                     checkout,
                     component_root,
                     workspace,
                     policy,
                     component_id,
                     gate_commands,
-                )
+                    |component, root, relative| {
+                        let mut outcomes =
+                            homeboy_core::deps::hydrate_declared_dependencies_with_component(
+                                component, root, workspace, relative, policy,
+                            )?;
+                        let failed = outcomes.iter().any(|outcome| {
+                            outcome.status == homeboy_core::deps::DependencyHydrationStatus::Failed
+                        });
+                        let hydrated = !outcomes.is_empty();
+                        evidence.append(&mut outcomes);
+                        Ok((hydrated, failed))
+                    },
+                )? {
+                    evidence.push(outcome);
+                }
+                evidence.sort_by(|left, right| {
+                    left.package_root
+                        .cmp(&right.package_root)
+                        .then_with(|| left.provider_id.cmp(&right.provider_id))
+                });
+                Ok(evidence)
             },
             |outcomes| {
                 outcomes.iter().any(|outcome| {
@@ -101,7 +155,8 @@ fn walk_gate_dependency_roots(
     policy: &homeboy_core::deps::DependencyHydrationPolicy,
     component_id: Option<&str>,
     gate_commands: Option<&[String]>,
-) -> Result<Vec<AgentTaskGateSetupEvidence>> {
+    mut visit: impl FnMut(&homeboy_core::component::Component, &Path, &str) -> Result<(bool, bool)>,
+) -> Result<Option<AgentTaskGateSetupEvidence>> {
     let component = match homeboy_core::deps::resolve_dependency_hydration_component(
         component_root,
         workspace,
@@ -110,9 +165,9 @@ fn walk_gate_dependency_roots(
         component_id,
     )? {
         homeboy_core::deps::DependencyHydrationComponent::Resolved(component) => component,
-        homeboy_core::deps::DependencyHydrationComponent::Unavailable => return Ok(Vec::new()),
+        homeboy_core::deps::DependencyHydrationComponent::Unavailable => return Ok(None),
         homeboy_core::deps::DependencyHydrationComponent::DeadlineExceeded(outcome) => {
-            return Ok(vec![outcome]);
+            return Ok(Some(outcome));
         }
     };
     let mut candidates = vec![checkout.to_path_buf()];
@@ -158,7 +213,6 @@ fn walk_gate_dependency_roots(
         }
     }
     candidates.sort();
-    let mut evidence = Vec::new();
     // Candidates sort before their descendants, so an ancestor selection root
     // hydrates before any directory that resolves to it. A descendant whose
     // selections all name an already-hydrated root is that root's own install
@@ -212,30 +266,15 @@ fn walk_gate_dependency_roots(
         } else {
             &unscoped_component
         };
-        let mut outcomes = homeboy_core::deps::hydrate_declared_dependencies_with_component(
-            setup_component,
-            &candidate,
-            workspace,
-            relative,
-            policy,
-        )?;
-        let failed = outcomes
-            .iter()
-            .any(|outcome| outcome.status == homeboy_core::deps::DependencyHydrationStatus::Failed);
-        if !outcomes.is_empty() {
+        let (hydrated, stop) = visit(setup_component, &candidate, relative)?;
+        if hydrated {
             hydrated_roots.insert(candidate);
         }
-        evidence.append(&mut outcomes);
-        if failed {
+        if stop {
             break;
         }
     }
-    evidence.sort_by(|left, right| {
-        left.package_root
-            .cmp(&right.package_root)
-            .then_with(|| left.provider_id.cmp(&right.provider_id))
-    });
-    Ok(evidence)
+    Ok(None)
 }
 
 /// `candidate`'s path from `checkout` as a `/`-separated string; empty for the

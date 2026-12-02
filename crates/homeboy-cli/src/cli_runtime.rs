@@ -1557,8 +1557,9 @@ impl CliRuntime {
                 }
             }
         }
+        let wait = !cli.detach_after_handoff();
         if let Commands::Workflow(args) = &mut cli.command {
-            args.absorb_wait(!cli.detach_after_handoff);
+            args.absorb_wait(wait);
             args.absorb_placement(cli.placement);
         }
         if let Commands::Fuzz(args) = &mut cli.command {
@@ -1672,7 +1673,7 @@ impl CliRuntime {
                 cli.notification_route = Some(route.route.clone());
             }
         }
-        if cli.detach_after_handoff
+        if cli.detach_after_handoff()
             && notification_route.is_none()
             && matches!(
                 &cli.command,

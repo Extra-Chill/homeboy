@@ -1164,6 +1164,11 @@ fn finalization_is_owner_bound_idempotent_conflict_safe_and_never_cleans_up() {
         assert_eq!(replay, finalized);
         assert_eq!(finalized.lifecycle_revision, 1);
         assert_eq!(finalized.terminal_disposition.as_deref(), Some("failed"));
+        assert_eq!(
+            finalized.state,
+            TaskWorktreeState::Terminal,
+            "finalization with no live owner leaves active"
+        );
         assert_eq!(finalized.cleanup_policy, CleanupPolicy::PreserveOnFailure);
         assert!(path.exists(), "finalization must not clean up the worktree");
         assert!(finalize_provider_lifecycle(
@@ -2355,6 +2360,74 @@ fn identityless_manifest_is_a_diagnostic_and_does_not_stop_residue_retirement() 
     assert!(!legacy_path.exists());
 }
 
+/// A record another Homeboy schema wrote (here, a state this binary does not
+/// know) is left in place by registry repair, and a record an older binary
+/// quarantined comes back once it reads cleanly. An older binary quarantining
+/// `state: "terminal"` records hid a draft PR's worktree from its rework Cook.
+#[test]
+fn registry_repair_keeps_other_schema_records_and_restores_readable_quarantines() {
+    let _home = crate::test_support::HomeGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let source = git_repo();
+    let store = dir.path().join("store");
+
+    let mut newer = fixture_record(source.path(), &dir.path().join("newer"));
+    rebind_handle(&mut newer, "fixture@newer".to_string());
+    let mut raw = serde_json::to_value(&newer).unwrap();
+    raw["state"] = serde_json::json!("from_a_future_homeboy");
+    let newer_path = record_path(&store, &newer.id);
+    fs::create_dir_all(&store).unwrap();
+    fs::write(&newer_path, raw.to_string()).unwrap();
+    let corrupt_path = store.join("corrupt.json");
+    fs::write(&corrupt_path, "{\"id\": \"torn").unwrap();
+
+    let quarantined = reconcile_malformed_task_worktree_records_with_store(true, &store).unwrap();
+    assert_eq!(quarantined.len(), 1, "{quarantined:?}");
+    assert_eq!(
+        quarantined[0].record_path,
+        corrupt_path.display().to_string()
+    );
+    assert!(newer_path.exists());
+
+    // What an older binary did to a valid record: move it aside.
+    let mut finished = fixture_record(source.path(), &dir.path().join("finished"));
+    rebind_handle(&mut finished, "fixture@finished".to_string());
+    finished.state = TaskWorktreeState::Terminal;
+    write_record(&store, &finished).unwrap();
+    let finished_path = record_path(&store, &finished.id);
+    let moved = store.join(".quarantine/finished.json-old.json");
+    fs::rename(&finished_path, &moved).unwrap();
+    let provenance = TaskWorktreeRegistryQuarantine {
+        record_path: finished_path.display().to_string(),
+        quarantine_path: moved.display().to_string(),
+        provenance_path: store
+            .join(".quarantine/finished.json-old.provenance.json")
+            .display()
+            .to_string(),
+        reason: "JSON error".to_string(),
+        planned: false,
+        cleared_at: None,
+        quarantined_at: chrono::Utc::now().to_rfc3339(),
+    };
+    fs::write(
+        &provenance.provenance_path,
+        serde_json::to_string(&provenance).unwrap(),
+    )
+    .unwrap();
+
+    let quarantined = reconcile_malformed_task_worktree_records_with_store(true, &store).unwrap();
+    assert_eq!(
+        quarantined.len(),
+        1,
+        "only the corrupt record stays quarantined"
+    );
+    assert_eq!(
+        read_record(&store, &finished.id).unwrap().state,
+        TaskWorktreeState::Terminal
+    );
+    assert!(moved.exists(), "quarantined bytes stay as evidence");
+}
+
 #[test]
 fn tombstoned_missing_worktree_is_retired_and_live_path_is_not() {
     let dir = tempfile::tempdir().unwrap();
@@ -3211,9 +3284,11 @@ fn cleanup_keeps_branch_when_worktree_removal_fails_and_continues() {
         source.path(),
         &["show-ref", "--verify", "--quiet", "refs/heads/locked-task"],
     );
+    // The failed removal keeps the record and its checkout; cleanup only
+    // settled it out of `active` because its owner finished.
     assert_eq!(
         read_record(&store, &locked_record.id).unwrap().state,
-        TaskWorktreeState::Active
+        TaskWorktreeState::Terminal
     );
     assert_eq!(
         read_record(&store, &removable_record.id).unwrap().state,
@@ -3755,9 +3830,11 @@ fn expired_cleanup_apply_keeps_the_unprocessed_candidate_active_and_replays_appl
         output.continuation.as_deref(),
         Some("homeboy cleanup --include task-worktrees --limit 7 --apply")
     );
+    // The finished, unowned record settles out of `active`, but the expired
+    // page never removes it: it keeps its checkout for the replayed apply.
     assert_eq!(
         read_record(&store, &record.id).unwrap().state,
-        TaskWorktreeState::Active
+        TaskWorktreeState::Terminal
     );
     assert!(worktree.exists());
 }

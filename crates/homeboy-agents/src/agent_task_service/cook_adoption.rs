@@ -38,8 +38,8 @@ use super::cook::{
     AgentTaskCookAttemptReport, AgentTaskCookReport, CookFollowUpBudgetScope, CookFollowUpDispatch,
 };
 use super::cook_promotion::{
-    finalize_or_load_cook_pr_with_backend_with_stores, persisted_promotion_for_attempt_in_store,
-    promotion_source_in_store, CookReportInput, CookStores,
+    persisted_promotion_for_attempt_in_store, promotion_source_in_store, publish_cook_candidate,
+    CookPublication, CookReportInput, CookStores,
 };
 use super::cook_recipe::CookRecipeStore;
 use super::AgentTaskRunResult;
@@ -722,13 +722,14 @@ pub fn adopt_cook_candidate(
                          options: &_,
                          run_id: &_,
                          promotion: &_| {
-                            finalize_or_load_cook_pr_with_backend_with_stores(
-                                recipe_store,
-                                lifecycle_store,
-                                options,
+                            publish_cook_candidate(
                                 run_id,
-                                promotion,
+                                CookPublication::Automatic(options, promotion),
                                 backend,
+                                CookStores {
+                                    recipe: recipe_store,
+                                    lifecycle: lifecycle_store,
+                                },
                             )
                         },
                         &|_| Ok(()),
@@ -862,13 +863,14 @@ pub fn adopt_cook_candidate(
         "finalization",
         "finalize pull request",
     )?;
-    let mut finalization = match finalize_or_load_cook_pr_with_backend_with_stores(
-        recipe_store,
-        lifecycle_store,
-        &options,
+    let mut finalization = match publish_cook_candidate(
         &record.run_id,
-        &promotion,
+        CookPublication::Automatic(&options, &promotion),
         backend,
+        CookStores {
+            recipe: recipe_store,
+            lifecycle: lifecycle_store,
+        },
     ) {
         Ok(finalization) => finalization,
         Err(error) => {
@@ -1618,7 +1620,10 @@ mod reuse_tests {
             .expect("persist applied promotion for the original candidate");
         lifecycle_store
             .mutate_record(run_id, |record| {
-                record.release_run_owner(agent_task_lifecycle::RunOwnerRole::CandidateAdoption);
+                record.release_run_owner(
+                    &agent_task_lifecycle::SealedWrite::for_test(),
+                    agent_task_lifecycle::RunOwnerRole::CandidateAdoption,
+                );
                 true
             })
             .expect("stale original owner");

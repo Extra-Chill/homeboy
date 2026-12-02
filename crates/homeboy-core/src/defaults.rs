@@ -286,10 +286,11 @@ pub struct RetentionConfig {
     /// budget never has to be mirrored here.
     #[serde(default = "default_cleanup_category_max_seconds")]
     pub cleanup_category_max_seconds: u64,
-    /// Wall-clock budget for one aggregate `homeboy cleanup` sweep.
+    /// Wall-clock budget for a single-category `homeboy cleanup --include`
+    /// run, the published continuation of a category that timed out.
     ///
-    /// Also a floor: the aggregate grows to absorb category budgets that
-    /// exceed [`Self::cleanup_category_max_seconds`], so a slow provider
+    /// A multi-category sweep has no shared deadline: each category gets its
+    /// own [`Self::cleanup_category_max_seconds`] turn, so a slow category
     /// cannot starve the categories scheduled after it.
     #[serde(default = "default_cleanup_aggregate_max_seconds")]
     pub cleanup_aggregate_max_seconds: u64,

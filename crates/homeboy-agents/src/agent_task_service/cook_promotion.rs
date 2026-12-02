@@ -4,7 +4,7 @@
 //! (`promotion_source_in_store`/`source_worktree_path`), the durable
 //! promote-or-load boundary (`promote_attempt`/`promote_or_load_attempt_in_store`/
 //! `persisted_promotion_for_attempt`), PR finalization
-//! (`finalize_or_load_cook_pr*` and the shared `publish_cook_finalization`), the
+//! (`publish_cook_candidate`), the
 //! `cook_report` builder, and small spec helpers. These sit downstream of a
 //! terminal provider result and publish controller-owned state; grouping them
 //! keeps the promote → finalize boundary in one place.
@@ -22,14 +22,15 @@ use homeboy_core::error::posix_quote_arg;
 use homeboy_engine_primitives::content_hash;
 use homeboy_engine_primitives::shell::quote_args;
 
+use super::candidate_proof::ReplacementGateProofKind;
 use crate::agent_task_finalization::{
     finalize_pr_with_checkpoint, preflight_pr_with_backend, AgentTaskPrEvidence,
     AgentTaskPrFinalizationBackend, AgentTaskPrFinalizationOptions, AgentTaskPrRuntimeGuardrails,
-    AgentTaskPrSourceRelationship, AgentTaskPrVerification, RealAgentTaskPrFinalizationBackend,
+    AgentTaskPrSourceRelationship, AgentTaskPrVerification,
 };
 use crate::agent_task_lifecycle;
 use crate::agent_task_lifecycle::run_owner::live_run_owner_pid;
-use crate::agent_task_lifecycle::RunOwnerRole::ReplacementGate;
+use crate::agent_task_lifecycle::{AgentTaskAdvance, RunOwnerRole::ReplacementGate, SealedWrite};
 use crate::agent_task_promotion::{
     candidate_fingerprint, promote_with_checkpoint_in_observation_store,
     resume_promoted_patch_in_observation_store,
@@ -634,11 +635,21 @@ fn cook_gate_supervision(
                     .read_cook_index(&cook_id)
                     .is_ok_and(|index| index.cancellation_fence.is_some())
             };
-            // A fence written while this gate runs cancels it. A fence that
-            // already closed the mission does not: regating a preserved
-            // candidate is the path that mission cancellation keeps open.
+            // A fence written while these gates run cancels the running gate
+            // and every later one. A fence that already closed the mission
+            // does not: regating a preserved candidate is the path that
+            // mission cancellation keeps open.
             let fenced_at_start = fenced();
-            move || !fenced_at_start && fenced()
+            // A signalled terminal continuation worker stops its gates too
+            // (#19844). The scope is captured because gate supervision may be
+            // polled off this thread.
+            let scope = homeboy_core::foreground_wait::current();
+            move || {
+                scope
+                    .as_ref()
+                    .is_some_and(|scope| scope.stop_requested().is_some())
+                    || (!fenced_at_start && fenced())
+            }
         }),
     }
 }
@@ -1129,7 +1140,8 @@ pub(crate) fn applied_candidate_needs_replacement_gates(
 pub fn record_replacement_gate_proof(
     run_id: &str,
     mut replacement: AgentTaskPromotionReport,
-    external_authorization: Option<String>,
+    kind: ReplacementGateProofKind,
+    authorization: String,
 ) -> Result<AgentTaskPromotionReport> {
     let original = persisted_promotion_for_attempt(run_id)?.ok_or_else(|| {
         Error::validation_invalid_argument(
@@ -1167,13 +1179,10 @@ pub fn record_replacement_gate_proof(
             None,
         ));
     }
-    if external_authorization
-        .as_deref()
-        .is_none_or(|authorization| authorization.trim().is_empty())
-    {
+    if authorization.trim().is_empty() {
         return Err(Error::validation_invalid_argument(
-            "authorize_external_proof",
-            "externally produced replacement gate proof requires explicit operator authorization",
+            "reason",
+            "externally produced replacement gate proof requires explicit operator authorization (--reason)",
             Some(run_id.to_string()),
             None,
         ));
@@ -1254,7 +1263,8 @@ pub fn record_replacement_gate_proof(
             "sha256": original_digest,
         },
         "reason": reason,
-        "operator_authorization": external_authorization,
+        "kind": kind,
+        "operator_authorization": authorization,
         "externally_produced": true,
 
         // `Inherit` serializes as the default in gate reports; recording the
@@ -1424,77 +1434,6 @@ fn validate_legacy_replacement_candidate_checkout(
     Ok(())
 }
 
-/// Name the gate(s) that kept a replacement proof from being green, with
-/// bounded output tails, so operators can act without re-reading the run.
-fn replacement_green_gate_status_error(
-    run_id: &str,
-    replacement: &AgentTaskPromotionReport,
-) -> Error {
-    const TAIL_LINES: usize = 40;
-    let failing = replacement
-        .finalization_blocking_gates()
-        .collect::<Vec<_>>();
-    let tail = |captured: &str, evidence: Option<&str>| {
-        let source = if captured.is_empty() {
-            evidence.unwrap_or_default()
-        } else {
-            captured
-        };
-        bounded_gate_detail(&crate::agent_task_gate::text_tail(source, TAIL_LINES))
-    };
-    let failing_gates = failing
-        .iter()
-        .map(|gate| {
-            let evidence = gate.failure_evidence.as_ref();
-            let executed = gate.skip_reason.is_none()
-                && !matches!(
-                    gate.status,
-                    crate::agent_task_gate::AgentTaskGateStatus::Skipped
-                        | crate::agent_task_gate::AgentTaskGateStatus::Deferred
-                        | crate::agent_task_gate::AgentTaskGateStatus::Unavailable
-                );
-            serde_json::json!({
-                "gate_id": gate.id,
-                "status": gate.status,
-                "exit_code": gate.exit_code,
-                "termination": gate.termination,
-                "executed": executed,
-                "skip_reason": gate.skip_reason,
-                "stdout_tail": tail(&gate.stdout, evidence.map(|e| e.stdout_tail.as_str())),
-                "stderr_tail": tail(&gate.stderr, evidence.map(|e| e.stderr_tail.as_str())),
-            })
-        })
-        .collect::<Vec<_>>();
-    let suffix = match failing.first() {
-        Some(gate) if failing_gates[0]["executed"] == false => format!(
-            " (gate `{}` {}: {})",
-            gate.id,
-            failing_gates[0]["status"].as_str().unwrap_or("unavailable"),
-            gate.skip_reason
-                .as_ref()
-                .map(|skip| skip.reason.as_str())
-                .filter(|reason| !reason.is_empty())
-                .unwrap_or_else(|| failing_gates[0]["stderr_tail"].as_str().unwrap_or_default()),
-        ),
-        Some(gate) => format!(" (gate `{}` exited {})", gate.id, gate.exit_code),
-        None => String::new(),
-    };
-    let mut error = Error::validation_invalid_argument(
-        "replacement_gate_proof",
-        format!(
-            "replacement proof is not finalization-eligible: failed `green_gate_status`{suffix}"
-        ),
-        Some(run_id.to_string()),
-        None,
-    );
-    error.details["failed_eligibility_predicate"] = serde_json::json!("green_gate_status");
-    if let Some(gate) = failing.first() {
-        error.details["gate_id"] = serde_json::json!(gate.id);
-    }
-    error.details["failing_gates"] = serde_json::json!(failing_gates);
-    error
-}
-
 /// Admission and recovery share the same gate facts: an accepted replacement
 /// must be able to hydrate a reviewer-runnable finalization dossier.
 fn validate_replacement_proof_finalization_eligibility(
@@ -1524,9 +1463,7 @@ fn validate_replacement_proof_finalization_eligibility(
     if replacement.verified_base.is_none() {
         return Err(failed("verified_base", None));
     }
-    if !replacement.finalization_eligible() {
-        return Err(replacement_green_gate_status_error(run_id, replacement));
-    }
+    super::candidate_proof::candidate_gate_proof(run_id, replacement)?;
     let candidate_checkout = replacement.provenance.get("candidate_checkout");
     for gate in &replacement.deterministic_gates {
         if gate.command.is_empty() {
@@ -1604,15 +1541,13 @@ const REPLACEMENT_GATE_EXECUTION_FENCES_KEY: &str = "replacement_gate_execution_
 /// failing or unavailable run is returned (not raised) after it is persisted
 /// as the attempt's latest promotion, so status, diagnose and the Cook report
 /// show the new gate run while the promotion history keeps the earlier one.
-/// The regate spends no provider budget and the operator asked for exactly
-/// this rerun, so a start fence left by an interrupted earlier execution whose
-/// owner is gone is superseded with a recorded reason (and the operator's
-/// `interrupted_rerun_authorization`, when given) instead of blocking it
-/// (#18042, #18075). A live owner still vetoes the rerun.
+/// Rerunning an interrupted execution requires operator authorization. A
+/// finished Lab receipt can be adopted without rerunning the gate, but a
+/// live owner still vetoes recovery.
 pub(crate) fn regate_candidate_gates(
     cook_or_attempt_id: &str,
     gates: crate::agent_task_gate::VerifyGateOptions,
-    authorization: String,
+    proof: (ReplacementGateProofKind, String),
     interrupted_rerun_authorization: Option<String>,
 ) -> Result<AgentTaskPromotionReport> {
     let run_id = super::cook_recipe::resolve_cook_continuation_run_id(cook_or_attempt_id)?;
@@ -1657,11 +1592,15 @@ pub(crate) fn regate_candidate_gates(
                 &lifecycle_store,
                 &run_id,
                 gates,
-                authorization,
+                proof,
                 interrupted_rerun_authorization,
             );
             // Gates that returned, green or failing, are finished, not interrupted.
-            lifecycle_store.mutate_record(&run_id, finish_replacement_gate_execution)?;
+            lifecycle_store.advance_when(
+                &run_id,
+                AgentTaskAdvance::ReplacementGate,
+                finish_replacement_gate_execution,
+            )?;
             match result {
                 // A regate that ran but did not pass is persisted evidence, not
                 // a completed proof: fail the claim so the next regate runs
@@ -1727,7 +1666,7 @@ fn regate_candidate_gates_owned(
     lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
     run_id: &str,
     gates: crate::agent_task_gate::VerifyGateOptions,
-    authorization: String,
+    (kind, authorization): (ReplacementGateProofKind, String),
     interrupted_rerun_authorization: Option<String>,
 ) -> Result<AgentTaskPromotionReport> {
     let mut gates = gates;
@@ -1782,17 +1721,25 @@ fn regate_candidate_gates_owned(
             Some(false) => true,
             None => false,
         };
-    // A regate re-runs the deterministic gates of a candidate that already
-    // exists and spends no provider budget, so the dead fence protects
-    // nothing the operator's `--regate` did not just ask for (#18042, #18075).
-    let superseded_fence = if recovering_interrupted_execution {
-        Some(supersede_interrupted_replacement_gate_fence(
-            lifecycle_store,
+    let rerun_refusal = (recovering_interrupted_execution
+        && interrupted_rerun_authorization.is_none())
+    .then(|| {
+        let mut error = Error::invalid_argument_for(
+            "reason",
+            "rerunning interrupted gate execution requires --reason",
             run_id,
-        )?)
-    } else {
-        None
-    };
+        );
+        error.details["next_command"] = Value::String(format!(
+            "homeboy agent-task recover {run_id} --regate --reason '<TEXT>'"
+        ));
+        error
+    });
+    if let Some(error) = rerun_refusal
+        .as_ref()
+        .filter(|_| adoptable_gate_jobs.is_empty())
+    {
+        return Err(error.clone());
+    }
     if !original.status.applied_without_passing_verdict() {
         return Err(Error::validation_invalid_argument(
             "cook_delivery.artifacts.promotion.status",
@@ -1873,6 +1820,14 @@ fn regate_candidate_gates_owned(
         })
     };
     let mut gate_job_adoptions = Vec::new();
+    let mut superseded_fence = if recovering_interrupted_execution && rerun_refusal.is_none() {
+        Some(supersede_interrupted_replacement_gate_fence(
+            lifecycle_store,
+            run_id,
+        )?)
+    } else {
+        None
+    };
     let replacement = crate::agent_task_promotion::with_gate_supervision(supervision, || {
         // Each runner job is recorded as soon as its daemon accepts it, so
         // recovery reads the daemon's start record for it even if this
@@ -1881,41 +1836,49 @@ fn regate_candidate_gates_owned(
             adoptable_gate_jobs,
             || {
                 crate::agent_task_gate::execution_start::with_job_submission(job_submission, || {
-                    resume_promoted_patch_replacement_gates_in_observation_store(
-                        AgentTaskPromotionRequest {
-                            source,
-                            source_run_id: Some(run_id.to_string()),
-                            source_path: None,
-                            // Candidate identity remains rooted at the persisted promotion target.
-                            source_worktree_path: None,
-                            base_ref: Some(verified_base.base.clone()),
-                            task_base_sha: inputs
-                                .and_then(|value| value.get("task_base_sha"))
-                                .and_then(Value::as_str)
-                                .map(str::to_string),
-                            candidate_ref: inputs
-                                .and_then(|value| value.get("candidate_ref"))
-                                .and_then(Value::as_str)
-                                .map(str::to_string),
-                            to_worktree: original.to_worktree.clone(),
-                            task_id: Some(original.source.task_id.clone()),
-                            artifact_id: None,
-                            dry_run: false,
-                            gates,
-                            provider_invocation: None,
-                            repository_integrity_evidence: original
-                                .repository_integrity_evidence
-                                .clone(),
-                        },
-                        &target_path,
-                        &original_value,
-                        &observation_store,
-                        {
-                            let lifecycle_store = lifecycle_store.clone();
-                            let run_id = run_id.to_string();
-                            move || {
-                                mark_replacement_gate_execution_started(&lifecycle_store, &run_id)
-                            }
+                    crate::agent_task_gate::execution_start::with_fresh_dispatch_guard(
+                        rerun_refusal,
+                        || {
+                            resume_promoted_patch_replacement_gates_in_observation_store(
+                                AgentTaskPromotionRequest {
+                                    source,
+                                    source_run_id: Some(run_id.to_string()),
+                                    source_path: None,
+                                    // Candidate identity remains rooted at the persisted promotion target.
+                                    source_worktree_path: None,
+                                    base_ref: Some(verified_base.base.clone()),
+                                    task_base_sha: inputs
+                                        .and_then(|value| value.get("task_base_sha"))
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string),
+                                    candidate_ref: inputs
+                                        .and_then(|value| value.get("candidate_ref"))
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string),
+                                    to_worktree: original.to_worktree.clone(),
+                                    task_id: Some(original.source.task_id.clone()),
+                                    artifact_id: None,
+                                    dry_run: false,
+                                    gates,
+                                    provider_invocation: None,
+                                    repository_integrity_evidence: original
+                                        .repository_integrity_evidence
+                                        .clone(),
+                                },
+                                &target_path,
+                                &original_value,
+                                &observation_store,
+                                {
+                                    let lifecycle_store = lifecycle_store.clone();
+                                    let run_id = run_id.to_string();
+                                    move || {
+                                        mark_replacement_gate_execution_started(
+                                            &lifecycle_store,
+                                            &run_id,
+                                        )
+                                    }
+                                },
+                            )
                         },
                     )
                 })
@@ -1940,6 +1903,20 @@ fn regate_candidate_gates_owned(
         return Err(stop);
     }
     let mut replacement = replacement?;
+    if recovering_interrupted_execution && superseded_fence.is_none() {
+        // All candidate gates were adopted (or already cached); none started.
+        superseded_fence = Some(supersede_interrupted_replacement_gate_fence(
+            lifecycle_store,
+            run_id,
+        )?);
+    }
+    if recovering_interrupted_execution {
+        lifecycle_store.mutate_record(run_id, |record| {
+            record.metadata[REPLACEMENT_GATE_EXECUTION_JOBS_KEY]
+                .as_object_mut()
+                .is_some_and(|jobs| jobs.remove("verify-replacement").is_some())
+        })?;
+    }
     let adopted_gate_jobs = gate_job_adoptions
         .iter()
         .filter(|outcome| outcome["adopted"] == true)
@@ -2001,7 +1978,7 @@ fn regate_candidate_gates_owned(
             &authorization,
         );
     }
-    record_replacement_gate_proof(run_id, replacement, Some(authorization))
+    record_replacement_gate_proof(run_id, replacement, kind, authorization)
 }
 
 const REGATE_SUPERSEDES_FENCE_REASON: &str = "recover --regate re-runs the deterministic gates of the already-produced candidate without provider work; the interrupted execution's owner is gone, so its start fence is superseded";
@@ -2013,7 +1990,9 @@ fn supersede_interrupted_replacement_gate_fence(
     run_id: &str,
 ) -> Result<Value> {
     let mut superseded = Value::Null;
-    lifecycle_store.mutate_record(run_id, |record| {
+    let kind = AgentTaskAdvance::ReplacementGate;
+    lifecycle_store.advance_when(run_id, kind, |record, write| {
+        superseded = Value::Null;
         let owner = record.run_owner(ReplacementGate).cloned();
         let metadata = record.ensure_metadata_object();
         let Some(fence) = metadata
@@ -2041,7 +2020,7 @@ fn supersede_interrupted_replacement_gate_fence(
         }));
         let overflow = supersessions.len().saturating_sub(16);
         supersessions.drain(..overflow);
-        record.release_run_owner(ReplacementGate);
+        record.release_run_owner(write, ReplacementGate);
         true
     })?;
     Ok(superseded)
@@ -2196,7 +2175,8 @@ pub(crate) fn mark_replacement_gate_execution_started(
     lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
     run_id: &str,
 ) -> Result<()> {
-    lifecycle_store.mutate_record(run_id, |record| {
+    let kind = AgentTaskAdvance::ReplacementGate;
+    lifecycle_store.advance_when(run_id, kind, |record, write| {
         let fences = record
             .ensure_metadata_object()
             .entry(REPLACEMENT_GATE_EXECUTION_FENCES_KEY.to_string())
@@ -2208,7 +2188,7 @@ pub(crate) fn mark_replacement_gate_execution_started(
             "schema": "homeboy/agent-task-replacement-gate-execution-fence/v1",
             "state": "started",
         });
-        record.hand_run_owner_to_current_process(ReplacementGate);
+        record.hand_run_owner_to_current_process(write, ReplacementGate);
         true
     })?;
     Ok(())
@@ -2218,11 +2198,12 @@ pub(crate) fn mark_replacement_gate_execution_started(
 /// execution has returned.
 fn finish_replacement_gate_execution(
     record: &mut agent_task_lifecycle::AgentTaskRunRecord,
+    write: &SealedWrite,
 ) -> bool {
     if !owns_replacement_gate(record) {
         return false;
     }
-    record.release_run_owner(ReplacementGate);
+    record.release_run_owner(write, ReplacementGate);
     for key in [
         REPLACEMENT_GATE_EXECUTION_FENCES_KEY,
         REPLACEMENT_GATE_EXECUTION_JOBS_KEY,
@@ -2247,9 +2228,10 @@ pub(crate) fn mark_replacement_gate_job_submitted(
     job_id: &str,
     submission: &Value,
 ) -> Result<()> {
-    lifecycle_store.mutate_record(run_id, |record| {
+    let kind = AgentTaskAdvance::ReplacementGate;
+    lifecycle_store.advance_when(run_id, kind, |record, write| {
         let owned = owns_replacement_gate(record);
-        record.hand_run_owner_to_current_process(ReplacementGate);
+        record.hand_run_owner_to_current_process(write, ReplacementGate);
         let entries = record
             .ensure_metadata_object()
             .entry(REPLACEMENT_GATE_EXECUTION_JOBS_KEY.to_string())
@@ -2382,9 +2364,8 @@ pub(crate) fn admitted_replacement_gate_job(run_id: &str) -> Option<Value> {
 
 /// Reconcile the local start fence with the daemon's start record of jobs a
 /// dead controller submitted: an admitted job becomes the fence it never
-/// wrote, and one still running vetoes a second execution. The submitted-job
-/// record is dropped once none of its jobs still runs; its finished jobs are
-/// returned so the gates can adopt their receipts (#18727).
+/// wrote, and one still running vetoes a second execution. Finished jobs
+/// remain available for adoption until recovery settles (#18727).
 fn reconcile_admitted_replacement_gate_jobs(
     lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
     run_id: &str,
@@ -2415,7 +2396,7 @@ fn reconcile_admitted_replacement_gate_jobs(
                 "runner_job": job.to_value(),
             });
         }
-        if running.is_none() {
+        if jobs.is_empty() {
             if let Some(entries) = metadata
                 .get_mut(REPLACEMENT_GATE_EXECUTION_JOBS_KEY)
                 .and_then(Value::as_object_mut)
@@ -2518,42 +2499,6 @@ fn normalized_changed_files(files: &[String]) -> Vec<String> {
     files.sort();
     files.dedup();
     files
-}
-
-pub(crate) fn finalize_or_load_cook_pr_with_stores(
-    store: &super::cook_recipe::CookRecipeStore,
-    lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
-    options: &CookRequest,
-    successful_run_id: &str,
-    promotion: &AgentTaskPromotionReport,
-) -> Result<Value> {
-    finalize_or_load_cook_pr_with_backend_with_stores(
-        store,
-        lifecycle_store,
-        options,
-        successful_run_id,
-        promotion,
-        &mut RealAgentTaskPrFinalizationBackend,
-    )
-}
-
-#[cfg(test)]
-pub(crate) fn finalize_or_load_cook_pr_with_backend<B: AgentTaskPrFinalizationBackend>(
-    options: &CookRequest,
-    successful_run_id: &str,
-    promotion: &AgentTaskPromotionReport,
-    backend: &mut B,
-) -> Result<Value> {
-    let store = super::cook_recipe::CookRecipeStore::from_current_data_root()?;
-    let lifecycle_store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
-    finalize_or_load_cook_pr_with_backend_with_stores(
-        &store,
-        &lifecycle_store,
-        options,
-        successful_run_id,
-        promotion,
-        backend,
-    )
 }
 
 /// The reviewer-visible gap that requires draft publication.
@@ -2664,55 +2609,6 @@ pub(super) fn blocking_self_review(
     recorded_self_review(lifecycle_store, run_id, promotion).filter(|review| review.blocks())
 }
 
-pub(crate) fn finalize_or_load_cook_pr_with_backend_with_stores<
-    B: AgentTaskPrFinalizationBackend + ?Sized,
->(
-    store: &super::cook_recipe::CookRecipeStore,
-    lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
-    options: &CookRequest,
-    successful_run_id: &str,
-    promotion: &AgentTaskPromotionReport,
-    backend: &mut B,
-) -> Result<Value> {
-    let mut promotion = promotion.clone();
-    promotion.normalize_gate_outcome();
-    let failed_draft = options.finalization.publish_incomplete_draft
-        && promotion.status
-            == crate::agent_task_promotion::AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
-        && !promotion.changed_files.is_empty();
-    if !(promotion.finalization_eligible() || failed_draft) {
-        return Err(Error::validation_invalid_argument(
-            "promotion",
-            format!(
-                "agent-task cook finalization requires green gates or proven inherited baseline failures; inspect the blocking gates with `homeboy agent-task status {successful_run_id}`, then run `homeboy agent-task recover {successful_run_id}`"
-            ),
-            Some(successful_run_id.to_string()),
-            Some(vec![
-                format!("homeboy agent-task status {successful_run_id}"),
-                format!("homeboy agent-task recover {successful_run_id}"),
-            ]),
-        ));
-    }
-    let finalization = cook_finalization_options_with_stores(
-        store,
-        lifecycle_store,
-        options,
-        successful_run_id,
-        &promotion,
-        Vec::new(),
-        None,
-    )?;
-    publish_cook_finalization(
-        lifecycle_store,
-        successful_run_id,
-        &promotion,
-        finalization,
-        backend,
-        false,
-        None,
-    )
-}
-
 /// The one finalize-and-record tail shared by automatic Cook finalization and
 /// `--recover`. Publication persists the promotion it publishes, runs the
 /// engine, and records the receipt on the attempt's Cook delivery; a preflight
@@ -2768,6 +2664,7 @@ pub(crate) fn cook_finalization_options(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn cook_finalization_options_with_stores(
     store: &super::cook_recipe::CookRecipeStore,
     lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
@@ -2790,7 +2687,6 @@ pub(crate) fn cook_finalization_options_with_stores(
 }
 
 struct RecoveryPublicationReceipt {
-    run_id: String,
     key: &'static str,
     excludes: &'static str,
     value: Value,
@@ -2864,8 +2760,11 @@ fn cook_finalization_options_with_receipt(
         receipt,
     )?;
     review_dossier.overrides = overrides;
-    review_dossier.source_relationships =
-        cook_task_issue_relationships(&options.workspace.source_refs, Path::new(&path));
+    review_dossier.source_relationships = cook_task_issue_relationships(
+        &options.workspace.source_refs,
+        &options.identity.initial_plan,
+        Path::new(&path),
+    );
     let targeted_checks_run = review_dossier
         .verified_commands
         .iter()
@@ -2917,8 +2816,8 @@ fn cook_finalization_options_with_receipt(
     )?;
     // Passing regression gates is not proof that the task was completed. Only
     // a Cook that proved its task authorizes a new ready PR, from the same
-    // predicate that picks `Closes` over `Refs` (#18931). Existing PR state is
-    // preserved by finalization.
+    // predicate that defaults to `Closes` over `Refs` (#18931). An explicit
+    // closing directive changes the wording, not the draft state.
     let draft_pr = options.finalization.draft_pr
         || gap.is_some()
         || !crate::agent_task_finalization::cook_proved_task(&review_dossier);
@@ -3024,21 +2923,44 @@ fn cook_finalization_options_with_receipt(
 
 /// Source relationships for the Cook PR: the task's source refs mapped against
 /// the GitHub repository the PR is published to.
-pub(super) fn cook_task_issue_relationships(
+fn cook_task_issue_relationships(
     source_refs: &[String],
+    plan: &crate::agent_task_schedule::AgentTaskPlan,
     worktree: &Path,
 ) -> Vec<crate::agent_task_review_dossier::AgentTaskReviewIssueRelationship> {
+    use crate::agent_task_review_dossier::{
+        explicit_task_closures, task_issue_relationship, AgentTaskReviewIssueRelationship,
+    };
+
     let destination =
         homeboy_core::git::publication_repository(None, &worktree.display().to_string()).ok();
-    let mut relationships = Vec::new();
-    for source_ref in source_refs {
-        if let Some(relationship) = crate::agent_task_review_dossier::task_issue_relationship(
-            source_ref,
-            destination.as_ref(),
-        ) {
-            if !relationships.contains(&relationship) {
-                relationships.push(relationship);
-            }
+    let instructions = plan.tasks.iter().flat_map(|task| {
+        let source = &task.inputs[crate::agent_task_prompt_template::HOMEBOY_CONTEXT_INPUT_KEY]
+            [crate::agent_task_source_snapshot::TASK_SOURCE_INPUT_KEY];
+        // A reworked PR's old body is not a task instruction. Use the
+        // original issue body when the snapshot includes it.
+        let issue = if source["kind"] == "pull_request" {
+            &source["linked_issue"]
+        } else {
+            source
+        };
+        [Some(task.instructions.as_str()), issue["body"].as_str()]
+            .into_iter()
+            .flatten()
+    });
+    let candidates =
+        instructions
+            .flat_map(|text| explicit_task_closures(text, destination.as_ref()))
+            .chain(source_refs.iter().filter_map(|source_ref| {
+                task_issue_relationship(source_ref, destination.as_ref())
+            }));
+    let mut relationships: Vec<AgentTaskReviewIssueRelationship> = Vec::new();
+    for relationship in candidates {
+        if !relationships
+            .iter()
+            .any(|existing| existing.reference == relationship.reference)
+        {
+            relationships.push(relationship);
         }
     }
     relationships
@@ -3086,11 +3008,7 @@ fn terminal_form_title(
 
 #[path = "cook_partial_publication.rs"]
 mod partial_publication;
-pub(super) use partial_publication::{publish_operator_verified_cook, publish_partial_cook};
-#[cfg(test)]
-pub(super) use partial_publication::{
-    publish_operator_verified_cook_with, publish_partial_cook_with,
-};
+pub(super) use partial_publication::partial_tracker_command;
 
 /// Auditable authorship for a review form supplied outside provider execution.
 /// The Cook controller owns the surrounding deterministic dossier, while this
@@ -3136,72 +3054,165 @@ impl AgentTaskSuppliedReviewForm {
     }
 }
 
-/// Recover publication using an operator-supplied form only when the immutable
-/// candidate's historical provider outcome did not retain one.
-pub fn recover_cook_pr_with_review_form(
-    run_or_cook_id: &str,
-    request: &super::CookPublishRequest,
-    preflight: bool,
-) -> Result<Value> {
-    recover_cook_pr_with_backend_and_review_form(
-        run_or_cook_id,
-        request,
-        preflight,
-        &mut RealAgentTaskPrFinalizationBackend,
-    )
+fn failed_draft_candidate(promotion: &AgentTaskPromotionReport) -> bool {
+    promotion.status == AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
+        && !promotion.changed_files.is_empty()
 }
 
-pub fn recover_cook_pr_with_backend<B: AgentTaskPrFinalizationBackend>(
-    run_or_cook_id: &str,
-    overrides: Vec<AgentTaskReviewOverride>,
-    preflight: bool,
-    backend: &mut B,
-) -> Result<Value> {
-    recover_cook_pr_with_backend_and_review_form(
-        run_or_cook_id,
-        &super::CookPublishRequest {
-            review_overrides: overrides,
-            ..Default::default()
-        },
-        preflight,
-        backend,
-    )
+pub(super) type PartialTracker<'a> = dyn FnMut(&[&str]) -> Result<String> + 'a;
+
+enum RecoveryScope<'a> {
+    Recorded,
+    OperatorAccepted(&'a str),
+    Partial(&'a mut PartialTracker<'a>),
 }
 
-/// Publish the verified candidate with the operator's recovery inputs: a
-/// supplied review form, reviewer overrides, and a `--title` that replaces the
-/// recorded publication title (#19749).
-pub(crate) fn recover_cook_pr_with_backend_and_review_form<B: AgentTaskPrFinalizationBackend>(
-    run_or_cook_id: &str,
-    request: &super::CookPublishRequest,
-    preflight: bool,
-    backend: &mut B,
-) -> Result<Value> {
-    recover_cook_pr_with_receipt(
-        run_or_cook_id,
-        request.review_form.clone(),
-        request.review_overrides.clone(),
-        request.title.as_deref(),
-        preflight,
-        backend,
-        None,
-    )
+pub(crate) enum CookPublication<'a> {
+    Automatic(&'a CookRequest, &'a AgentTaskPromotionReport),
+    ExhaustedDraft(&'a CookRequest),
+    Recovery {
+        request: &'a super::CookPublishRequest,
+        preflight: bool,
+        tracker: &'a mut PartialTracker<'a>,
+    },
 }
 
-fn recover_cook_pr_with_receipt<B: AgentTaskPrFinalizationBackend>(
+/// Derive the proof, build the dossier, and open or load the candidate's PR.
+pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>(
     run_or_cook_id: &str,
-    review_form: Option<AgentTaskSuppliedReviewForm>,
-    overrides: Vec<AgentTaskReviewOverride>,
-    title: Option<&str>,
-    preflight: bool,
+    scope_input: CookPublication<'_>,
     backend: &mut B,
-    receipt: Option<&RecoveryPublicationReceipt>,
+    stores: CookStores<'_>,
 ) -> Result<Value> {
-    let (recipe, recovered_retry) = if super::cook_recipe::recipe_exists(run_or_cook_id)? {
-        (super::cook_recipe::load_recipe(run_or_cook_id)?, false)
-    } else if let Some(recipe) = super::cook_recipe::load_recipe_for_attempt(run_or_cook_id)? {
+    let CookStores {
+        recipe: recipe_store,
+        lifecycle: lifecycle_store,
+    } = stores;
+    let mut finalize = |run_id: &str,
+                        options: &CookRequest,
+                        promotion: &AgentTaskPromotionReport,
+                        overrides,
+                        supplied_form: Option<&AgentTaskSuppliedReviewForm>,
+                        preflight,
+                        receipt: Option<&RecoveryPublicationReceipt>| {
+        let finalization = cook_finalization_options_with_receipt(
+            recipe_store,
+            lifecycle_store,
+            options,
+            run_id,
+            promotion,
+            overrides,
+            supplied_form,
+            receipt,
+        )?;
+        if let (false, Some(submission)) = (preflight, supplied_form) {
+            persist_supplied_recovery_review_form(
+                lifecycle_store,
+                run_id,
+                submission,
+                promotion,
+                options,
+            )?;
+        }
+        publish_cook_finalization(
+            lifecycle_store,
+            run_id,
+            promotion,
+            finalization,
+            backend,
+            preflight,
+            receipt,
+        )
+    };
+    let (request, preflight, tracker) = match scope_input {
+        CookPublication::Automatic(options, promotion) => {
+            let mut promotion = promotion.clone();
+            promotion.normalize_gate_outcome();
+            if !(options.finalization.publish_incomplete_draft
+                && failed_draft_candidate(&promotion))
+            {
+                super::candidate_proof::candidate_proof_in_store(
+                    run_or_cook_id,
+                    lifecycle_store,
+                    Some(&promotion),
+                )?;
+            }
+            return finalize(
+                run_or_cook_id,
+                options,
+                &promotion,
+                Vec::new(),
+                None,
+                false,
+                None,
+            );
+        }
+        CookPublication::ExhaustedDraft(options) => {
+            if options.finalization.publish_incomplete_draft && !options.finalization.no_finalize {
+                // Newer ungated attempts must not hide the latest gate-failed candidate.
+                let recipe = recipe_store.load_recipe(run_or_cook_id)?;
+                for attempt in recipe.attempts.iter().rev() {
+                    if let Some(promotion) =
+                        persisted_promotion_for_attempt_in_store(lifecycle_store, &attempt.run_id)?
+                            .filter(failed_draft_candidate)
+                    {
+                        return finalize(
+                            &attempt.run_id,
+                            options,
+                            &promotion,
+                            Vec::new(),
+                            None,
+                            false,
+                            None,
+                        );
+                    }
+                }
+            }
+            return Ok(Value::Null);
+        }
+        CookPublication::Recovery {
+            request,
+            preflight,
+            tracker,
+        } => (request, preflight, tracker),
+    };
+    let scope = if request.partial {
+        RecoveryScope::Partial(tracker)
+    } else if let Some(evidence) = request.evidence.as_deref() {
+        if evidence.trim().is_empty() {
+            return Err(Error::validation_invalid_argument(
+                "evidence",
+                "operator-verified publication requires non-empty evidence",
+                None,
+                None,
+            ));
+        }
+        RecoveryScope::OperatorAccepted(evidence)
+    } else {
+        RecoveryScope::Recorded
+    };
+    let explicit_scope = !matches!(scope, RecoveryScope::Recorded);
+    let exact_run;
+    let run_or_cook_id = if matches!(scope, RecoveryScope::OperatorAccepted(_)) {
+        exact_run = super::cook_recipe::resolve_cook_continuation_run_id_in_store(
+            recipe_store,
+            lifecycle_store,
+            run_or_cook_id,
+        )?;
+        exact_run.as_str()
+    } else {
+        run_or_cook_id
+    };
+    let review_form = &request.review_form;
+    let (recipe, recovered_retry) = if recipe_store.recipe_exists(run_or_cook_id) {
+        (recipe_store.load_recipe(run_or_cook_id)?, false)
+    } else if let Some(recipe) = recipe_store.load_recipe_for_attempt(run_or_cook_id)? {
         (recipe, false)
-    } else if let Some(recipe) = cook_recipe_for_retry_lineage(run_or_cook_id)? {
+    } else if let Some(recipe) = (!explicit_scope)
+        .then(|| cook_recipe_for_retry_lineage(run_or_cook_id))
+        .transpose()?
+        .flatten()
+    {
         (recipe, true)
     } else {
         return Err(Error::validation_invalid_argument(
@@ -3211,18 +3222,21 @@ fn recover_cook_pr_with_receipt<B: AgentTaskPrFinalizationBackend>(
             None,
         ));
     };
-    if let Some(form) = &review_form {
+    if let Some(form) = review_form {
         form.validate(title_policy_for_recipe(&recipe, run_or_cook_id))?;
     }
-    let completed = if recovered_retry {
+    let completed = if explicit_scope || recovered_retry {
         completed_finalization_receipt_for_run(run_or_cook_id)?
     } else {
         completed_finalization_receipt_for_recovery(&recipe, run_or_cook_id)?
     };
-    if let Some(receipt) = completed {
-        return Ok(receipt);
+    if !explicit_scope {
+        if let Some(receipt) = completed {
+            return Ok(receipt);
+        }
     }
-    let run_id = if recovered_retry
+    let run_id = if explicit_scope
+        || recovered_retry
         || recipe
             .attempts
             .iter()
@@ -3248,7 +3262,7 @@ fn recover_cook_pr_with_receipt<B: AgentTaskPrFinalizationBackend>(
     // candidate, not a replacement candidate. Recover the source promotion so
     // an exact `--recover <remediation>` cannot hide that applied promotion.
     let run_id = substantive_source_for_empty_remediation(&recipe, &run_id).unwrap_or(run_id);
-    if receipt.is_some_and(|receipt| receipt.run_id != run_id) {
+    if explicit_scope && run_id != run_or_cook_id {
         return Err(Error::validation_invalid_argument(
             "run_id",
             "publication receipt must bind to the exact candidate attempt",
@@ -3256,8 +3270,8 @@ fn recover_cook_pr_with_receipt<B: AgentTaskPrFinalizationBackend>(
             None,
         ));
     }
-    let timing_store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
-        .and_then(|store| store.open_observation_initialized())
+    let timing_store = lifecycle_store
+        .open_observation_initialized()
         .map_err(|error| {
             homeboy_core::log_status!("observe", "phase timing persistence failed: {}", error);
         })
@@ -3267,26 +3281,23 @@ fn recover_cook_pr_with_receipt<B: AgentTaskPrFinalizationBackend>(
             .phase_timer(&run_id)
             .into_guard("promote.recover.finalization")
     });
-    if persisted_promotion_for_attempt(&run_id)?.is_some_and(|promotion| {
-        promotion.status == AgentTaskPromotionStatus::VerifiedNoChanges
-            && promotion.changed_files.is_empty()
-    }) {
+    if !explicit_scope {
         if let Some(receipt) = recover_verified_no_change_finalization(&recipe, &run_id)? {
             return Ok(receipt);
         }
     }
-    let promotion = persisted_promotion_for_attempt(&run_id)?.ok_or_else(|| {
-        Error::validation_invalid_argument(
-            "cook_delivery.artifacts.promotion",
-            "recovery requires the attempt's persisted applied promotion",
-            Some(run_id.clone()),
-            None,
-        )
-    })?;
+    let proof = super::candidate_proof::candidate_proof_in_store(&run_id, lifecycle_store, None)?;
+    let promotion = &proof.promotion;
     let mut options = super::cook_recipe::reconstruct_options_without_dispatcher(&recipe)?;
     // The operator's recovery `--title` is the operator title publication
     // already ranks first; the title policy still validates it.
-    if let Some(title) = title.map(str::trim).filter(|title| !title.is_empty()) {
+    if let Some(title) = request
+        .title
+        .as_deref()
+        .filter(|_| !explicit_scope)
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+    {
         options.finalization.title = title.to_string();
     }
     if recovered_retry {
@@ -3301,52 +3312,36 @@ fn recover_cook_pr_with_receipt<B: AgentTaskPrFinalizationBackend>(
         options.finalization.base = verified_base.base.clone();
         options.finalization.head = promotion.target.branch.clone();
     }
-    // Normalize historical status from the same authoritative eligibility rule
-    // used by fresh Cook; recovery never executes gates to refresh this view.
-    let recovery_outcome = promotion.gate_outcome();
-    if !promotion.finalization_eligible()
-        || !(recovery_outcome.status == AgentTaskPromotionStatus::Applied
-            || (recovery_outcome.status == AgentTaskPromotionStatus::VerifiedNoChanges
-                && !promotion.changed_files.is_empty()))
-    {
-        let next_command = format!("homeboy agent-task status {run_id}");
-        return Err(Error::validation_invalid_argument(
-            "cook_delivery.artifacts.promotion.status",
-            format!("persisted gates are not finalization-eligible; inspect the blocking gate evidence with `{next_command}`"),
-            Some(run_id.clone()),
-            Some(vec![next_command]),
-        ));
-    }
     // A supplied form replaces the agent's form whatever its state; the
     // agent's form is never consulted alongside it (#16441).
-    let supplied_review_form = resolve_supplied_recovery_review_form(&run_id, review_form)?;
-    let lifecycle_store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
-    let recipe_store = super::cook_recipe::CookRecipeStore::from_current_data_root()?;
-    let finalization = cook_finalization_options_with_receipt(
-        &recipe_store,
-        &lifecycle_store,
-        &options,
-        &run_id,
-        &promotion,
-        overrides,
-        supplied_review_form.as_ref(),
-        receipt,
-    )?;
-    if let (false, Some(submission)) = (preflight, &supplied_review_form) {
-        // Record the exact validated submission before publication. A retry
-        // reuses this immutable receipt rather than losing provenance after
-        // an interrupted finalization.
-        persist_supplied_recovery_review_form(&run_id, submission, &promotion, &options)?;
+    let mut publish = |preflight, receipt: Option<&RecoveryPublicationReceipt>| {
+        if let Some(value) = &completed {
+            return Ok(value.clone());
+        }
+        let supplied_form = resolve_supplied_recovery_review_form(&run_id, review_form.clone())?;
+        finalize(
+            &run_id,
+            &options,
+            promotion,
+            request.review_overrides.clone(),
+            supplied_form.as_ref(),
+            preflight,
+            receipt,
+        )
+    };
+    if explicit_scope {
+        return partial_publication::prepare_publication_scope(
+            &run_id,
+            &recipe,
+            request,
+            preflight,
+            scope,
+            lifecycle_store,
+            &proof,
+            &mut publish,
+        );
     }
-    publish_cook_finalization(
-        &lifecycle_store,
-        &run_id,
-        &promotion,
-        finalization,
-        backend,
-        preflight,
-        receipt,
-    )
+    publish(preflight, None)
 }
 
 fn resolve_supplied_recovery_review_form(
@@ -3383,12 +3378,12 @@ fn resolve_supplied_recovery_review_form(
 }
 
 fn persist_supplied_recovery_review_form(
+    lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
     run_id: &str,
     submission: &AgentTaskSuppliedReviewForm,
     promotion: &AgentTaskPromotionReport,
     options: &CookRequest,
 ) -> Result<()> {
-    let lifecycle_store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
     lifecycle_store.compare_and_set_metadata_value(
         run_id,
         "recovery_review_form",
@@ -3457,7 +3452,9 @@ fn recover_verified_no_change_finalization(
     let Some(promotion) = persisted_promotion_for_attempt(run_id)? else {
         return Ok(None);
     };
-    if promotion.status != AgentTaskPromotionStatus::VerifiedNoChanges {
+    if promotion.status != AgentTaskPromotionStatus::VerifiedNoChanges
+        || !promotion.changed_files.is_empty()
+    {
         return Ok(None);
     }
     let aggregate = agent_task_lifecycle::read_attempt_aggregate(run_id)?;
@@ -3482,14 +3479,7 @@ fn recover_verified_no_change_finalization(
                 None,
             )
         })?;
-    if !promotion.finalization_eligible() {
-        return Err(Error::validation_invalid_argument(
-            "cook_delivery.artifacts.promotion",
-            "verified no-change recovery requires green deterministic gates",
-            Some(run_id.to_string()),
-            None,
-        ));
-    }
+    super::candidate_proof::candidate_gate_proof(run_id, &promotion)?;
     let selection = canonical_cook_candidate(&recipe.cook_id)
         .filter(|candidate| {
             candidate["incomplete"] != true && candidate["run_id"].as_str() == Some(run_id)
@@ -4022,6 +4012,7 @@ fn cook_review_dossier_with_stores_and_review_form(
             contribution: terminal_form.used_for.clone(),
         },
         source_relationships: Vec::new(),
+        template_checks: terminal_form.template_checks.clone(),
         overrides: Vec::new(),
         out_of_scope_changes,
         repro: Some(repro),
@@ -5522,6 +5513,11 @@ pub(crate) fn cook_failure_context_with_probe_policy(
             // Whether recovery may act is the record's run state, whatever
             // label the caller rendered: `status` and `recover` therefore
             // project one classification (#17976, #17384).
+            let feedback_handoff = (pending_operator_feedback
+                && !retry_admitted
+                && delivered_candidate.verified_unpublished)
+                .then(|| super::cook_recovery::feedback_budget_handoff(lifecycle_store, &recipe))
+                .flatten();
             cook_recovery_actions_with_prefix(
                 status,
                 record.as_ref().map(agent_task_lifecycle::CookRunState::of),
@@ -5537,6 +5533,7 @@ pub(crate) fn cook_failure_context_with_probe_policy(
                 recovery_legal,
                 blocking_claim.is_some(),
                 pending_operator_feedback,
+                feedback_handoff.as_deref(),
                 if provider_outcome_missing || pending_operator_feedback {
                     retry_admitted
                 } else {
@@ -6323,6 +6320,7 @@ fn cook_recovery_actions(
         recovery_legal,
         blocking_claim,
         false,
+        None,
         retry_admitted,
         None,
         false,
@@ -6350,6 +6348,7 @@ fn cook_recovery_actions_with_prefix(
     recovery_legal: bool,
     blocking_claim: bool,
     pending_operator_feedback: bool,
+    feedback_handoff: Option<&str>,
     retry_admitted: bool,
     retry_refusal: Option<&str>,
     involuntary_cancellation_retry_admitted: bool,
@@ -6377,6 +6376,7 @@ fn cook_recovery_actions_with_prefix(
             live_driver,
             blocking_claim,
             pending_operator_feedback,
+            feedback_handoff,
             retry_admitted,
             retry_refusal,
             involuntary_cancellation_retry_admitted,
@@ -6470,7 +6470,7 @@ fn recipe_only_recovery(
     }
     let prefix = super::cook_recovery_command_prefix(run_id);
     let command = |args: &[&str]| super::cook_recovery_command_with_prefix(&prefix, args);
-    let step = super::CookRecoveryStep::Continue;
+    let step = super::CookRecoveryStep::Continue { rearm: false };
     let mut legal_actions = vec![super::AgentTaskCookRecoveryAction {
         action: "status".to_string(),
         command: command(&["status", run_id]),
@@ -6495,7 +6495,7 @@ fn exact_checkpoint_candidate_mismatch(diagnostic: &Option<Value>) -> bool {
         .as_ref()
         .and_then(|diagnostic| diagnostic.pointer("/details/recovery/action"))
         .and_then(Value::as_str)
-        == Some("fork_replacement")
+        == Some("replace_checkpoint")
 }
 
 #[cfg(test)]
@@ -6680,7 +6680,7 @@ mod recovery_action_tests {
                     "homeboy agent-task diagnose checkpoint-mismatch-attempt-1".to_string()
                 ),
                 (
-                    "fork_replacement".to_string(),
+                    "retry".to_string(),
                     "homeboy agent-task recover checkpoint-mismatch-attempt-1".to_string()
                 ),
             ]
@@ -6690,10 +6690,10 @@ mod recovery_action_tests {
             actions(&recovery.legal_actions)
         );
 
-        // Only the typed `fork_replacement` recovery names a mismatch.
+        // Only the typed `replace_checkpoint` recovery names a mismatch.
         assert!(exact_checkpoint_candidate_mismatch(&Some(
             serde_json::json!({
-                "details": { "recovery": { "action": "fork_replacement" } },
+                "details": { "recovery": { "action": "replace_checkpoint" } },
             })
         )));
         assert!(!exact_checkpoint_candidate_mismatch(&Some(
@@ -6745,6 +6745,7 @@ mod recovery_action_tests {
                 true,
                 false,
                 false,
+                None,
                 true,
                 None,
                 false,
@@ -6913,61 +6914,24 @@ mod replacement_green_gate_status_tests {
     }
 
     #[test]
-    fn non_green_replacement_gate_is_named_with_exit_code_and_bounded_tail() {
-        let stderr = format!(
-            "thread 'it_breaks' panicked: marker-16236 {}",
-            "x".repeat(64 * 1024)
-        );
+    fn non_green_replacement_gate_is_refused_naming_the_blocking_gate() {
         let report = replacement(serde_json::json!([
             {"id": "gate-0", "status": "succeeded", "command": ["sh", "-c", "true"], "exit_code": 0},
-            {"id": "gate-1", "status": "failed", "command": ["sh", "-c", "cargo test"],
-             "exit_code": 101, "stdout": "running 3 tests\ntest it_breaks ... FAILED",
-             "stderr": stderr}
+            {"id": "gate-1", "status": "failed", "command": ["sh", "-c", "cargo test"], "exit_code": 101}
         ]));
 
         let error = validate_replacement_proof_finalization_eligibility("run-16236", &report)
             .expect_err("non-green replacement gate is rejected");
 
+        // Replacement proof is refused by the one candidate-proof rule (#19807).
         assert!(
             error
                 .message
-                .contains("failed `green_gate_status` (gate `gate-1` exited 101)"),
+                .contains("candidate gates are not finalization-eligible (blocking gate `gate-1`)"),
             "{}",
             error.message
         );
-        assert_eq!(
-            error.details["failed_eligibility_predicate"],
-            "green_gate_status"
-        );
-        assert_eq!(error.details["gate_id"], "gate-1");
-        let failing = error.details["failing_gates"]
-            .as_array()
-            .expect("failing gates");
-        assert_eq!(failing.len(), 1);
-        assert_eq!(failing[0]["gate_id"], "gate-1");
-        assert_eq!(failing[0]["status"], "failed");
-        assert_eq!(failing[0]["exit_code"], 101);
-        assert_eq!(failing[0]["executed"], true);
-        assert!(failing[0]["stdout_tail"]
-            .as_str()
-            .unwrap()
-            .contains("it_breaks ... FAILED"));
-        let tail = failing[0]["stderr_tail"].as_str().unwrap();
-        assert!(tail.contains("marker-16236"));
-        assert!(tail.len() <= 4096 + "…[truncated]".len());
-    }
-
-    #[test]
-    fn unexecuted_replacement_names_status_and_transport_cause() {
-        let report = replacement(serde_json::json!([
-            {"id": "gate-1", "status": "unavailable", "command": ["true"],
-             "exit_code": 0, "stderr": "[runner.lab_transport_failure] Lab gate runner admission is stale or unavailable"}
-        ]));
-        let error = replacement_green_gate_status_error("run", &report);
-        assert!(error.message.contains("unavailable"));
-        assert!(error.message.contains("runner.lab_transport_failure"));
-        assert!(!error.message.contains("exited 0"));
-        assert_eq!(error.details["failing_gates"][0]["executed"], false);
+        assert!(error.message.contains("--regate"), "{}", error.message);
     }
 }
 

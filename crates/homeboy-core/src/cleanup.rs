@@ -684,6 +684,7 @@ fn run_automatic_artifact_retention_at(
         reserve_bytes: retention.reconstructable_artifact_reserve_bytes,
     };
     crate::worktree::retire_residue_in_root(data_root)?;
+    crate::worktree::settle_terminal_task_worktrees_in_root(data_root)?;
     let registry_quarantines =
         crate::worktree::reconcile_malformed_task_worktree_records_in_root(true, data_root)?;
     crate::worktree::with_task_worktree_registry_read_lock_in_root(data_root, || {
@@ -738,7 +739,7 @@ fn run_automatic_artifact_retention_at(
                 measurement_step_limit: None,
                 automatic_policy: Some(automatic_policy),
             },
-            ActiveWorktrees::from_listing(listing),
+            ActiveWorktrees::resolve_in_root(data_root),
             Some(data_root),
         )
     })
@@ -1018,21 +1019,25 @@ struct ActiveWorktrees {
 
 impl ActiveWorktrees {
     fn resolve() -> Self {
-        Self::from_listing(crate::worktree::list_unlocked())
+        Self::from_paths(crate::worktree::registry_active_paths_unlocked())
     }
 
-    fn from_listing(listing: Result<crate::worktree::WorktreeListOutput>) -> Self {
-        let Ok(listing) = listing else {
+    fn resolve_in_root(data_root: &Path) -> Self {
+        Self::from_paths(crate::worktree::registry_active_paths_unlocked_in_root(
+            data_root,
+        ))
+    }
+
+    fn from_paths(paths: Result<Vec<String>>) -> Self {
+        let Ok(paths) = paths else {
             return Self {
                 paths: HashSet::new(),
                 available: false,
             };
         };
-        let paths = listing
-            .worktrees
+        let paths = paths
             .into_iter()
-            .filter(|record| record.state == crate::worktree::TaskWorktreeState::Active)
-            .map(|record| canonical_or_owned(Path::new(&record.worktree_path)))
+            .map(|path| canonical_or_owned(Path::new(&path)))
             .collect();
         Self {
             paths,
@@ -1225,6 +1230,9 @@ fn canonical_or_owned(path: &Path) -> PathBuf {
 pub fn cleanup_artifacts(options: ArtifactCleanupOptions) -> Result<ArtifactCleanupOutput> {
     let registry_quarantines =
         crate::worktree::reconcile_malformed_task_worktree_records(options.apply)?;
+    if options.apply {
+        crate::worktree::settle_terminal_task_worktrees()?;
+    }
     crate::worktree::with_task_worktree_registry_read_lock(|| {
         let root = resolve_root(&options)?;
         let worktrees = match options.scope {
@@ -1289,6 +1297,7 @@ pub fn cleanup_worktree_artifacts_in_root(
 ) -> Result<ArtifactCleanupOutput> {
     let registry_quarantines =
         crate::worktree::reconcile_malformed_task_worktree_records_in_root(true, data_root)?;
+    crate::worktree::settle_terminal_task_worktrees_in_root(data_root)?;
     crate::worktree::with_task_worktree_registry_read_lock_in_root(data_root, || {
         let root = git_root(worktree)?;
         let worktree = root.clone();
@@ -1302,7 +1311,7 @@ pub fn cleanup_worktree_artifacts_in_root(
             false,
             registry_quarantines,
             ArtifactInventoryBounds::default(),
-            ActiveWorktrees::from_listing(crate::worktree::list_unlocked_in_root(data_root)),
+            ActiveWorktrees::resolve_in_root(data_root),
             Some(data_root),
         )
     })
@@ -6290,6 +6299,93 @@ mod tests {
             assert_eq!(
                 run.metadata_json["cleanup"]["applied"][0]["provenance"]["run_ref"],
                 target.provenance.run_ref
+            );
+        });
+    }
+
+    /// A clean checkout whose branch is pushed to a bare `origin`, holding a
+    /// Cargo `target/` tagged with `CACHEDIR.TAG`.
+    fn pushed_checkout_with_cargo_target() -> (TempDir, TempDir) {
+        let repo = repo_with_ignored_artifacts();
+        let origin = TempDir::new().expect("origin tempdir");
+        git(origin.path(), &["init", "--bare", "-b", "main"]);
+        let origin_path = origin.path().display().to_string();
+        git(repo.path(), &["remote", "add", "origin", &origin_path]);
+        git(repo.path(), &["push", "-u", "origin", "main"]);
+        write_file(
+            &repo.path().join("target/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        );
+        write_file(&repo.path().join("target/debug/app"), "build output");
+        (repo, origin)
+    }
+
+    #[test]
+    fn cleanup_reclaims_target_of_finished_cook_worktree_without_live_owner() {
+        crate::test_support::with_isolated_home(|_| {
+            let (repo, _origin) = pushed_checkout_with_cargo_target();
+            crate::worktree::record_finalized_for_test(
+                "fixture-finished",
+                repo.path(),
+                "run-finished",
+                "succeeded",
+            );
+
+            let plan = cleanup_artifacts(dry_run_options(repo.path())).expect("dry run");
+            assert!(
+                plan.candidates
+                    .iter()
+                    .any(|row| row.relative_path == "target"),
+                "a finished Cook worktree with no live owner plans its target: {:?}",
+                plan.skipped
+            );
+            assert_eq!(plan.worktrees[0].liveness, LIVENESS_IDLE);
+
+            let output = cleanup_artifacts(ArtifactCleanupOptions {
+                apply: true,
+                ..dry_run_options(repo.path())
+            })
+            .expect("apply");
+            assert!(output
+                .applied
+                .iter()
+                .any(|row| row.relative_path == "target"));
+            assert!(!repo.path().join("target").exists());
+            assert_eq!(
+                crate::worktree::read_record_for_test("fixture-finished").state,
+                crate::worktree::TaskWorktreeState::Terminal,
+                "cleanup settles the finished record out of active"
+            );
+        });
+    }
+
+    #[test]
+    fn cleanup_keeps_target_of_finished_worktree_whose_run_is_live() {
+        crate::test_support::with_isolated_home(|_| {
+            let (repo, _origin) = pushed_checkout_with_cargo_target();
+            crate::worktree::record_finalized_for_test(
+                "fixture-live",
+                repo.path(),
+                "run-live",
+                "succeeded",
+            );
+            crate::worktree::register_live_owner_for_test("fixture-live", "run-live");
+
+            let output = cleanup_artifacts(ArtifactCleanupOptions {
+                apply: true,
+                ..dry_run_options(repo.path())
+            })
+            .expect("apply");
+
+            assert!(output
+                .skipped
+                .iter()
+                .any(|row| row.relative_path == "target"
+                    && row.reason.contains("active task worktree")));
+            assert!(repo.path().join("target/debug/app").exists());
+            assert_eq!(
+                crate::worktree::read_record_for_test("fixture-live").state,
+                crate::worktree::TaskWorktreeState::Active
             );
         });
     }

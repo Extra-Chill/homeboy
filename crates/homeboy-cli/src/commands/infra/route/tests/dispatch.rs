@@ -795,7 +795,7 @@ fn cook_dispatch_stages_runner_identity_without_starting_handoff_lease() {
         assert_eq!(error.retryable, Some(true));
         let record = agent_task_lifecycle::reconcile_status("cook-preacceptance-order")
             .expect("controller record remains inspectable after preacceptance failure");
-        assert!(record.lab_handoff.is_none());
+        assert!(record.lab_handoff().is_none());
         assert_eq!(record.metadata["runner_id"], "missing-homeboy-lab");
         assert_eq!(
             record.metadata["runner_execution_record"]["status"],
@@ -2229,7 +2229,7 @@ fn detached_retry_materializes_failed_plan_and_persists_bounded_preacceptance_fa
         // The emitted command is accepted by the real CLI parser without
         // inventing a global --cwd. The route carries the selected task
         // checkout separately, and workspace staging maps it to the job cwd.
-        assert!(remote_cli.detach_after_handoff);
+        assert!(remote_cli.detach_after_handoff());
         let replacement =
             agent_task_lifecycle::reconcile_status(&handoff.run_id).expect("replacement");
         assert_eq!(replacement.metadata["retry_of"], "failed-run");
@@ -2270,7 +2270,7 @@ fn detached_retry_materializes_failed_plan_and_persists_bounded_preacceptance_fa
         assert_eq!(replacement.metadata["kind"], "lab_offload_controller_proxy");
         assert_eq!(replacement.metadata["runner_id"], "homeboy-lab");
         assert!(
-            replacement.lab_handoff.is_none(),
+            replacement.lab_handoff().is_none(),
             "staging must not claim a handoff the submission has not made"
         );
 
@@ -2417,7 +2417,7 @@ fn queued_cook_admission_starts_its_scheduling_daemon_and_blocks_only_when_it_ca
         )
         .expect("record unmaterialized admission");
         let cli = Cli::parse_from(["homeboy", "agent-task", "cook", "--prompt", "queued"]);
-        assert!(cli.detach_after_handoff);
+        assert!(cli.detach_after_handoff());
         let output = home.path().join("admission.json");
         let report = |start: fn() -> homeboy::core::Result<()>| {
             let exit = with_scheduling_daemon_start(start, || {
@@ -3220,7 +3220,7 @@ fn cook_admission_placement_is_independent_of_wait_policy() {
             argv.push("--wait");
         }
         let cli = Cli::parse_from(argv);
-        assert_eq!(cli.detach_after_handoff, !wait);
+        assert_eq!(cli.detach_after_handoff(), !wait);
         assert!(cook_requires_unmaterialized_admission(
             &cli,
             &preflight(&cli, FallbackDirective::None)
@@ -3515,7 +3515,7 @@ fn admission_inputs_reconstructs_cook_from_references_without_secret_values() {
         let replay =
             Cli::try_parse_from(replay).expect("intent reconstructs normal Cook CLI inputs");
         assert!(
-            replay.detach_after_handoff,
+            replay.detach_after_handoff(),
             "replay retains default handoff"
         );
         assert_eq!(replay.runner.as_deref(), Some("lab"));

@@ -64,7 +64,7 @@ fn cook_alias_status_projects_active_adoption_from_earlier_attempt() {
     )
     .expect("start unrelated adoption");
 
-    let projected = reconcile_status_in_store(
+    let mut projected = reconcile_status_in_store(
         &lifecycle_store,
         cook_id,
         AgentTaskStatusOptions::default(),
@@ -74,6 +74,15 @@ fn cook_alias_status_projects_active_adoption_from_earlier_attempt() {
     .record;
     assert_eq!(projected.run_id, latest.run_id);
     assert_eq!(projected.state(), latest.state());
+    assert!(!project_interrupted_adoption(&mut projected));
+    assert!(projected
+        .run_owner(RunOwnerRole::CandidateAdoption)
+        .is_none());
+    assert!(lifecycle_store
+        .read_record(&earlier.run_id)
+        .expect("source attempt")
+        .run_owner(RunOwnerRole::CandidateAdoption)
+        .is_some());
     assert_eq!(
         projected.adoption_run_id.as_deref(),
         Some(earlier.run_id.as_str())
@@ -310,7 +319,7 @@ fn candidate_adoption_status_persists_running_stale_resume_and_completion() {
             lifecycle_store.roots().data(),
         );
         rewrite_record_for_test(&record.run_id, |record| {
-            record.release_run_owner(RunOwnerRole::CandidateAdoption);
+            record.release_run_owner(&SealedWrite::for_test(), RunOwnerRole::CandidateAdoption);
         })
     })
     .expect("make owner stale without sleeping");
@@ -386,6 +395,9 @@ fn candidate_adoption_status_persists_running_stale_resume_and_completion() {
     .expect("completed status")
     .record;
     assert_eq!(completed.state(), RunExecutionState::Queued);
+    assert!(completed
+        .run_owner(RunOwnerRole::CandidateAdoption)
+        .is_none());
     let adoption = completed
         .candidate_adoption
         .expect("terminal attempt retained");
@@ -445,7 +457,7 @@ fn candidate_adoption_start_reconciles_dead_owner_without_status_poll() {
             lifecycle_store.roots().data(),
         );
         rewrite_record_for_test(run_id, |record| {
-            record.release_run_owner(RunOwnerRole::CandidateAdoption);
+            record.release_run_owner(&SealedWrite::for_test(), RunOwnerRole::CandidateAdoption);
         })
     })
     .expect("simulate dead owner");
@@ -508,7 +520,7 @@ fn interrupted_candidate_adoption_can_be_explicitly_replaced_with_audit_history(
             lifecycle_store.roots().data(),
         );
         rewrite_record_for_test(&record.run_id, |record| {
-            record.release_run_owner(RunOwnerRole::CandidateAdoption);
+            record.release_run_owner(&SealedWrite::for_test(), RunOwnerRole::CandidateAdoption);
         })
     })
     .unwrap();
@@ -782,7 +794,7 @@ fn candidate_adoption_reconciles_and_cancels_an_orphaned_gate_group() {
     // environment lock can outlive the fake gate under parallel test load.
     lifecycle_store
         .mutate_record(&record.run_id, |record| {
-            record.release_run_owner(RunOwnerRole::CandidateAdoption);
+            record.release_run_owner(&SealedWrite::for_test(), RunOwnerRole::CandidateAdoption);
             true
         })
         .expect("simulate controller interruption");
@@ -2139,17 +2151,20 @@ fn record_health_reports_unsupported_and_malformed_records_as_malformed() {
         // The validated writer refuses a malformed typed handoff, so both
         // corruptions are planted through the raw injector (#11446).
         let validation_error = rewrite_record_for_test("malformed-typed-pending", |record| {
-            record.lab_handoff = Some(AgentTaskLabHandoff {
-                state: AgentTaskLabHandoffState::Pending,
-                runner_id: "homeboy-lab".to_string(),
-                submission_key: None,
-                payload_fingerprint: None,
-                runner_job_id: None,
-                submitted_at: Some("invalid".to_string()),
-                acceptance_deadline_at: None,
-                accepted_at: None,
-                expired_at: None,
-            });
+            record.set_lab_handoff(
+                &crate::agent_task_lifecycle::SealedWrite::for_test(),
+                Some(AgentTaskLabHandoff {
+                    state: AgentTaskLabHandoffState::Pending,
+                    runner_id: "homeboy-lab".to_string(),
+                    submission_key: None,
+                    payload_fingerprint: None,
+                    runner_job_id: None,
+                    submitted_at: Some("invalid".to_string()),
+                    acceptance_deadline_at: None,
+                    accepted_at: None,
+                    expired_at: None,
+                }),
+            );
         })
         .expect_err("validated test rewrite rejects malformed typed handoff");
         assert_eq!(validation_error.code, ErrorCode::InternalJsonError);

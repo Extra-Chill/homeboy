@@ -1,3 +1,4 @@
+use clap::builder::TypedValueParser;
 use clap::Args;
 
 use super::super::super::review;
@@ -46,7 +47,22 @@ pub struct PlacementUpdateArgs {
 #[derive(Args, Debug, Clone)]
 pub struct StatusArgs {
     /// Durable run ID, Cook ID, or published GitHub pull request URL.
+    #[arg(default_value = "", required_unless_present = "all")]
     pub run_id: String,
+    /// More Cook or run IDs. With more than one ID, status prints one compact
+    /// row per Cook from a single durable store read, with no runner probes.
+    #[arg(
+        value_name = "RUN_ID",
+        conflicts_with_all = ["full", "exact", "watch", "strict_subject_exit"]
+    )]
+    pub more_run_ids: Vec<String>,
+    /// One compact row per active or recently updated Cook, from a single
+    /// durable store read with no runner probes.
+    #[arg(
+        long,
+        conflicts_with_all = ["run_id", "full", "exact", "watch", "strict_subject_exit"]
+    )]
+    pub all: bool,
     /// Include the complete lifecycle and eligibility report.
     #[arg(long)]
     pub full: bool,
@@ -116,6 +132,43 @@ mod tests {
         );
     }
 
+    fn parse_status(args: &[&str]) -> Result<super::StatusArgs, clap::Error> {
+        let cli = Cli::try_parse_from(
+            ["homeboy", "agent-task", "status"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )?;
+        let Commands::AgentTask(agent_task) = cli.command else {
+            panic!("expected agent-task command");
+        };
+        let AgentTaskCommand::Status(args) = agent_task.command else {
+            panic!("expected status command");
+        };
+        Ok(args)
+    }
+
+    /// #19789: batch status takes `--all` or several IDs.
+    #[test]
+    fn status_accepts_all_or_multiple_ids_for_batch_rows() {
+        let all = parse_status(&["--all"]).expect("--all parses");
+        assert!(all.all);
+        assert!(all.run_id.is_empty());
+
+        let many = parse_status(&["cook-a", "cook-b", "cook-c"]).expect("ids parse");
+        assert!(!many.all);
+        assert_eq!(many.run_id, "cook-a");
+        assert_eq!(many.more_run_ids, ["cook-b", "cook-c"]);
+
+        let one = parse_status(&["cook-a"]).expect("one id parses");
+        assert_eq!(one.run_id, "cook-a");
+        assert!(one.more_run_ids.is_empty());
+
+        assert!(parse_status(&[]).is_err(), "an id or --all is required");
+        assert!(parse_status(&["--all", "cook-a"]).is_err());
+        assert!(parse_status(&["--all", "--watch"]).is_err());
+        assert!(parse_status(&["cook-a", "cook-b", "--full"]).is_err());
+    }
+
     #[test]
     fn status_watch_uses_bounded_duration_flags() {
         let cli = Cli::try_parse_from([
@@ -164,14 +217,13 @@ pub struct RecoverArgs {
     /// Publish a green incomplete candidate unchanged and file remaining scope on its tracker.
     #[arg(long, conflicts_with_all = ["review_form", "regate", "candidate_ref", "review_overrides"])]
     pub publish_partial: bool,
-    /// Publish as complete after operator verification of the remaining acceptance.
-    #[arg(long, requires = "evidence", conflicts_with_all = ["publish_partial", "review_form", "review_overrides", "regate", "candidate_ref"])]
-    pub publish: bool,
-    /// Operator-verified acceptance evidence: literal text or @path to a UTF-8 file.
-    #[arg(long, requires = "publish", value_name = "TEXT|@FILE")]
+    /// Publish as complete with operator acceptance evidence: text or @path to a UTF-8 file.
+    #[arg(long, value_name = "TEXT|@FILE", conflicts_with_all = ["publish_partial", "review_form", "review_overrides", "regate", "candidate_ref"])]
     pub evidence: Option<String>,
-    /// Explanation for this operator intervention
-    #[arg(long)]
+    /// Operator authorization for replacement, external proof, or rerunning interrupted gates.
+    #[arg(long, value_name = "TEXT", value_parser = clap::builder::NonEmptyStringValueParser::new().try_map(|text| {
+        if text.trim().is_empty() { Err("reason must not be blank") } else { Ok(text) }
+    }))]
     pub reason: Option<String>,
     /// Adopt this immutable commit through the recorded Cook recipe.
     #[arg(long, value_name = "SHA", conflicts_with_all = ["preflight", "regate", "timeout_ms", "backend", "selector", "model", "acknowledge_model_override"])]
@@ -187,9 +239,6 @@ pub struct RecoverArgs {
         conflicts_with = "model"
     )]
     pub adoption_model: Option<String>,
-    /// Replace a stale interrupted adoption, retaining its evidence.
-    #[arg(long, requires = "candidate_ref")]
-    pub replace_interrupted: bool,
     /// Stable key for resuming a non-Cook run without executing it twice.
     #[arg(long, value_name = "KEY")]
     pub idempotency_key: Option<String>,
@@ -198,32 +247,28 @@ pub struct RecoverArgs {
     /// runner work and releases its operation lease. Admits nothing.
     #[arg(
         long,
-        conflicts_with_all = ["preflight", "replace_step", "wait", "regate", "publish", "publish_partial", "candidate_ref", "unblock"]
+        conflicts_with_all = ["preflight", "replace", "wait", "regate", "evidence", "publish_partial", "candidate_ref"]
     )]
     pub cancel_step: bool,
-    /// Stop the in-flight recovery step as `--cancel-step` does, then
-    /// perform this recovery in its place.
-    #[arg(long, conflicts_with = "preflight")]
-    pub replace_step: bool,
-    /// Follow the admitted daemon step through status/watch.
-    #[arg(long, conflicts_with = "preflight")]
-    pub wait: bool,
-    /// Maximum wait; timing out never cancels daemon-owned work.
-    #[arg(long, default_value = "30m", requires = "wait")]
-    pub timeout: String,
+    /// Supersede an in-flight or blocked recovery step, or a stale candidate adoption.
+    #[arg(long, requires = "reason", conflicts_with = "preflight")]
+    pub replace: bool,
+    /// Follow the admitted daemon step (default 30m); timing out never cancels it.
+    #[arg(long, value_name = "DURATION", require_equals = true, num_args = 0..=1, default_missing_value = "30m", value_parser = crate::commands::utils::watch::parse_duration_arg, conflicts_with = "preflight")]
+    pub wait: Option<std::time::Duration>,
     /// Longest this client waits for Lab admission or runner capacity before
     /// a gate it runs starts. Past it, queued gate work is withdrawn, no
     /// start fence is kept, and recover exits non-zero. SIGINT/SIGTERM stop
     /// the same way at any time.
-    #[arg(long, value_name = "SECONDS", conflicts_with = "preflight")]
-    pub wait_timeout_seconds: Option<u64>,
+    #[arg(long, value_name = "DURATION", value_parser = crate::commands::utils::watch::parse_duration_arg, conflicts_with = "preflight")]
+    pub admission_timeout: Option<std::time::Duration>,
     /// Re-run deterministic gates on the newest candidate's existing SHA,
     /// without a provider attempt. Each regate executes fresh gate jobs. With
     /// `--verify`/`--verify-file`/`--private-verify`, those commands replace
     /// the declared verify commands for this regate whether the candidate's
     /// original gates failed, deferred or timed out; supplying them is the
     /// operator authorization recorded in the candidate's gate evidence.
-    /// `--promotion` with `--authorize-external-proof` records external
+    /// `--promotion` with `--reason` records external
     /// candidate-bound proof instead. `--gate-timeout-seconds` and
     /// `--gate-no-progress-timeout-seconds` (`0` disables it) replace the
     /// recorded per-gate budgets whenever passed; the override is recorded as
@@ -239,10 +284,6 @@ pub struct RecoverArgs {
     /// continuation step also validates continuation admission read-only.
     #[arg(long)]
     pub preflight: bool,
-    /// Perform a step the previous `recover` reported `blocked` because it made
-    /// no progress, after resolving the blocker it named.
-    #[arg(long, conflicts_with = "preflight")]
-    pub unblock: bool,
 
     /// Explicitly increase the provider timeout for a new retry attempt of a
     /// terminal provider timeout. The override and its operator authority are
@@ -271,23 +312,13 @@ pub struct RecoverArgs {
     /// With `--wait`, report the complete lifecycle status rather than the bounded summary.
     #[arg(long)]
     pub full: bool,
-    /// Regate step: explicit operator authorization for the external
-    /// candidate-bound proof supplied with `--promotion`.
-    #[arg(long, value_name = "TEXT", requires = "promotion")]
-    pub authorize_external_proof: Option<String>,
-    /// Regate step: operator authorization recorded when the regate reruns
-    /// gates after an interrupted gate execution. Homeboy still refuses while
-    /// the original operation lease is live.
-    #[arg(long, value_name = "TEXT", requires = "regate")]
-    pub authorize_interrupted_rerun: Option<String>,
     /// Regate step: complete typed promotion report produced by an external,
     /// candidate-bound gate executor: inline JSON, `@FILE`, or `-`. Recorded
     /// as the candidate's replacement proof instead of executing gates.
     #[arg(
         long,
         value_name = "JSON|@FILE|-",
-        requires_all = ["authorize_external_proof", "regate"],
-        conflicts_with = "authorize_interrupted_rerun"
+        requires_all = ["reason", "regate"]
     )]
     pub promotion: Option<String>,
     /// Corrected verification gates: with --regate, replace the declared
@@ -297,18 +328,9 @@ pub struct RecoverArgs {
     pub gates: VerifyGateArgs,
     /// Publish step: complete typed AI review form for a candidate whose
     /// provider outcome recorded none (or declared the task incomplete):
-    /// inline JSON, `@FILE`, or `-`.
+    /// inline JSON, `@FILE`, or `-`. Include `tool`, concrete `model`, and `author` fields.
     #[arg(long, value_name = "JSON|@FILE|-")]
     pub review_form: Option<String>,
-    /// Tool that authored the supplied review form.
-    #[arg(long, value_name = "TOOL", requires = "review_form")]
-    pub review_form_tool: Option<String>,
-    /// Concrete model that authored the supplied review form.
-    #[arg(long, value_name = "MODEL", requires = "review_form")]
-    pub review_form_model: Option<String>,
-    /// Operator or agent identity submitting the supplied review form.
-    #[arg(long, value_name = "IDENTITY", requires = "review_form")]
-    pub review_form_author: Option<String>,
     /// Publish step: explicit reviewer override in `TARGET=VALUE@PROVENANCE`
     /// form. Overrides require a recorded or supplied review form.
     #[arg(long = "review-override", value_name = "TARGET=VALUE@PROVENANCE")]
@@ -316,7 +338,7 @@ pub struct RecoverArgs {
     /// Publish step: publication title (PR title and commit subject). It
     /// replaces any recorded title and must satisfy the component's title
     /// policy, e.g. `<type>(<scope>): <subject>` under conventional commits.
-    #[arg(long, value_name = "TITLE", conflicts_with_all = ["publish_partial", "publish", "regate", "candidate_ref", "cancel_step"])]
+    #[arg(long, value_name = "TITLE", conflicts_with_all = ["publish_partial", "evidence", "regate", "candidate_ref", "cancel_step"])]
     pub title: Option<String>,
     /// The global `--placement`, projected onto this command: it places a
     /// regate's gates.

@@ -528,8 +528,8 @@ pub(crate) struct FuzzStablePlanArgs {
     pub(crate) tracker_refs: Vec<String>,
 
     /// Observe each Lab run until terminal completion.
-    #[arg(long = "wait", id = "wait", action = clap::ArgAction::SetFalse)]
-    pub(crate) detach_after_handoff: bool,
+    #[arg(long, num_args = 0, default_missing_value = "30m", value_parser = crate::commands::utils::watch::parse_duration_arg)]
+    pub(crate) wait: Option<std::time::Duration>,
 
     /// Optional component id for comparison commands.
     #[arg(long = "component", value_name = "ID")]

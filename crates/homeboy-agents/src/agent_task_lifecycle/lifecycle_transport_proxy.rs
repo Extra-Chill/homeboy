@@ -354,8 +354,7 @@ pub(crate) fn bind_pending_lab_handoff_snapshot_in_store(
         return Ok(());
     }
     let runner_id = record
-        .lab_handoff
-        .as_ref()
+        .lab_handoff()
         .filter(|_| !CookRunState::accepted_lab_handoff(record))
         .map(|handoff| handoff.runner_id.clone())
         .or_else(|| record.runner_id().map(str::to_string))

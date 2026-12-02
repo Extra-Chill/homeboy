@@ -7,6 +7,11 @@
 
 pub use crate::agent_task_gate::failure_excerpt::gate_failure_excerpt_from_value;
 
+mod candidate_proof;
+pub use candidate_proof::{
+    candidate_proof, CandidateGateProof, CandidateProof, CandidateProofRefusal, CandidateScope,
+    ReplacementGateProofKind,
+};
 mod cook;
 mod cook_admission;
 mod cook_ci;
@@ -55,6 +60,11 @@ mod cook_delivery_artifacts;
 mod cook_summary;
 pub(crate) use cook_summary::cook_summary_in_store;
 pub use cook_summary::{cook_summary, cook_summary_for_run};
+mod cook_status_batch;
+pub use cook_status_batch::{
+    cook_status_batch, cook_status_batch_in_store, CookStatusBatch, CookStatusBatchSelection,
+    CookStatusRow, COOK_STATUS_BATCH_SCHEMA,
+};
 mod cook_continuation;
 /// `agent-task cook-feedback`: record review feedback and admit its consumer.
 mod cook_feedback;
@@ -70,12 +80,18 @@ mod cook_recipe;
 mod cook_repro;
 mod cook_self_review;
 pub use cook_repro::{CookReproBaseEvidence, CookReproBaseResult};
+/// One row per in-flight Cook for `agent-task list --active`.
+mod cook_list;
 /// The one Cook recovery decision and its `agent-task recover` executor.
 mod cook_recovery;
 /// Detached Cook execution as a daemon `step` with an admitted environment.
 mod cook_step;
 /// Resource supervision of a running Cook against its declared budgets.
 mod cook_supervision;
+pub use cook_list::{
+    list_in_flight_cooks, InFlightCook, InFlightCookList, InFlightCookListOptions,
+    IN_FLIGHT_COOK_LIST_SCHEMA,
+};
 mod discovery;
 mod lab_admission;
 pub use lab_admission::{
@@ -95,7 +111,7 @@ pub mod process_activity;
 mod promotion_service;
 mod reconcile;
 mod status_support;
-pub use gate_failure::{gate_failure_next_action, gate_failure_projection};
+pub use gate_failure::{gate_failure_next_action, gate_failure_projection, gate_failure_summaries};
 /// Shared daemon lifecycle for newly submitted orchestration work.
 mod work_job;
 
@@ -210,10 +226,13 @@ fn start_scheduling_daemon() -> homeboy_core::Result<()> {
     homeboy_core::daemon::ensure_running(homeboy_core::daemon::DEFAULT_ADDR).map(drop)
 }
 
+#[cfg(any(test, feature = "test-support"))]
+type SchedulingDaemonStart = fn() -> homeboy_core::Result<()>;
+
 // This crate's own unit tests never start a daemon from their test binary.
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
-    static SCHEDULING_DAEMON_START: std::cell::Cell<Option<fn() -> homeboy_core::Result<()>>> =
+    static SCHEDULING_DAEMON_START: std::cell::Cell<Option<SchedulingDaemonStart>> =
         const { std::cell::Cell::new(if cfg!(test) { Some(scheduling_daemon_running) } else { None }) };
 }
 
@@ -226,7 +245,7 @@ fn scheduling_daemon_running() -> homeboy_core::Result<()> {
 /// this thread, so in-process tests never spawn their own binary as a daemon.
 #[cfg(any(test, feature = "test-support"))]
 pub fn with_scheduling_daemon_start<R>(
-    start: fn() -> homeboy_core::Result<()>,
+    start: SchedulingDaemonStart,
     body: impl FnOnce() -> R,
 ) -> R {
     let previous = SCHEDULING_DAEMON_START.with(|slot| slot.replace(Some(start)));
@@ -234,8 +253,6 @@ pub fn with_scheduling_daemon_start<R>(
     SCHEDULING_DAEMON_START.with(|slot| slot.set(previous));
     result
 }
-#[cfg(test)]
-pub(crate) use cook_step::finalize_detached_cook_attempt;
 pub use cook_step::*;
 pub use cook_supervision::{resolve_supervision_policy, CookSupervisionTick, CookSupervisor};
 pub use discovery::*;
