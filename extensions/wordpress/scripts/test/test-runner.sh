@@ -147,7 +147,9 @@ homeboy_wordpress_full_suite_phpunit_root() {
 }
 
 # Whether the component declares a PHPUnit config or suite: a component
-# phpunit.xml(.dist), wp_codebox_phpunit_config, or wp_codebox_phpunit_suites.
+# phpunit.xml(.dist), phpunit.<N>.xml(.dist), wp_codebox_phpunit_config, or
+# wp_codebox_phpunit_suites. The adapter selects a compatible version after
+# dependencies are materialized; the router only needs the declaration.
 # Only a declared config can opt `test-*.php` files into PHPUnit (the classic
 # WordPress plugin layout); without one, `test-*.php` is just a script name
 # (for example a plain-PHP test harness) and only `*Test.php` signals PHPUnit,
@@ -158,8 +160,10 @@ homeboy_wordpress_declares_phpunit_config() {
     local settings_json="${HOMEBOY_SETTINGS_JSON:-}"
     [ -n "$settings_json" ] || settings_json="{}"
 
-    for candidate in phpunit.xml phpunit.xml.dist; do
-        [ -f "${PLUGIN_PATH}/${candidate}" ] && return 0
+    for candidate in "$PLUGIN_PATH"/phpunit.xml "$PLUGIN_PATH"/phpunit.xml.dist "$PLUGIN_PATH"/phpunit.*.xml "$PLUGIN_PATH"/phpunit.*.xml.dist; do
+        if [ -f "$candidate" ] && [[ "${candidate##*/}" =~ ^phpunit(\.[1-9][0-9]*)?\.xml(\.dist)?$ ]]; then
+            return 0
+        fi
     done
     printf '%s' "$settings_json" | jq -e '
         ((.wp_codebox_phpunit_config // "") | type == "string" and length > 0)
