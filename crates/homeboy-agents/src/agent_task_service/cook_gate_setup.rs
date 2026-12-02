@@ -57,6 +57,11 @@ pub(super) fn defer_gate_preflight_transport_failure(preflight: Result<()>) -> R
 /// backoff. `on_retry` receives the cause, the retry number, its budget and
 /// the delay. Any other result, and the last one once a budget is spent, is
 /// returned unchanged.
+///
+/// A re-gate never repeats a wall-clock timeout under identical conditions
+/// (#19792): a timeout on a contended host re-gates with the gate budget
+/// doubled, and the same gates timing out again on an uncontended host under
+/// the same budget stop re-gating with a diagnosis on each gate.
 pub(super) fn promote_with_gate_setup_retries(
     side_effects: &mut CookSideEffects<'_>,
     lifecycle_store: &AgentTaskLifecycleStore,
@@ -65,7 +70,10 @@ pub(super) fn promote_with_gate_setup_retries(
     mut on_retry: impl FnMut(&str, u32, u32, std::time::Duration),
 ) -> Result<AgentTaskPromotionReport> {
     let (mut setup_retry, mut regate) = (0, 0);
+    let mut scaled_options: Option<CookRequest> = None;
+    let mut previous_timeouts: Option<Vec<String>> = None;
     loop {
+        let options = scaled_options.as_ref().unwrap_or(options);
         // The loop owns re-gating gates that never reached a verdict, so a
         // gate does not also re-run itself inside each promotion.
         let promoted = crate::agent_task_gate::with_caller_regating_unavailable(|| {
@@ -88,18 +96,38 @@ pub(super) fn promote_with_gate_setup_retries(
             // supervision stop) never judged the candidate: re-gate the same
             // candidate before settling it (#19693). The cook deadline still
             // bounds the wait.
-            Ok(report)
+            Ok(mut report)
                 if report.status.gate_deferred()
                     && regate < GATE_UNAVAILABLE_REGATES
                     && expired_cook_deadline().is_none() =>
             {
+                let timeouts = timed_out_gate_ids(&report);
+                let contended = report
+                    .finalization_blocking_gates()
+                    .any(|gate| gate.timed_out_under_contention());
+                let budget = options.gates.gate_timeout_seconds;
+                if !contended && previous_timeouts.as_ref() == Some(&timeouts) {
+                    diagnose_repeated_timeout(&mut report, budget);
+                    return Ok(report);
+                }
+                previous_timeouts = (!timeouts.is_empty() && !contended).then_some(timeouts);
+                let mut cause = format!(
+                    "gates unavailable: {}",
+                    unavailable_gate_names(&report).join(", ")
+                );
+                if contended {
+                    let scaled = budget.max(1).saturating_mul(2);
+                    cause.push_str(&format!(
+                        " (timed out on a contended host; re-gating with the gate budget scaled from {budget}s to {scaled}s)"
+                    ));
+                    let mut next = options.clone();
+                    next.gates.gate_timeout_seconds = scaled;
+                    scaled_options = Some(next);
+                }
                 regate += 1;
                 (
                     "gate_unavailable",
-                    format!(
-                        "gates unavailable: {}",
-                        unavailable_gate_names(&report).join(", ")
-                    ),
+                    cause,
                     regate,
                     GATE_UNAVAILABLE_REGATES,
                     gate_unavailable_regate_delay(regate),
@@ -112,6 +140,33 @@ pub(super) fn promote_with_gate_setup_retries(
             .into_guard("promote.retry_backoff")
             .with_blocking_reason(blocking_reason);
         std::thread::sleep(delay);
+    }
+}
+
+/// The blocking gates supervision stopped at their wall-clock limit.
+fn timed_out_gate_ids(report: &AgentTaskPromotionReport) -> Vec<String> {
+    report
+        .finalization_blocking_gates()
+        .filter(|gate| {
+            gate.termination == crate::agent_task_gate::AgentTaskGateTermination::TimedOut
+        })
+        .map(|gate| gate.id.clone())
+        .collect()
+}
+
+/// Name a repeated identical timeout on each gate it stopped, instead of
+/// re-gating it again under the same conditions (#19792).
+fn diagnose_repeated_timeout(report: &mut AgentTaskPromotionReport, budget_seconds: u64) {
+    let diagnosis = format!(
+        "repeated identical timeout: the gate exceeded the same {budget_seconds}s wall-clock budget on consecutive re-gates without host contention, so re-gating stopped; the suite needs a larger budget or hangs"
+    );
+    for gate in report.deterministic_gates.iter_mut().filter(|gate| {
+        gate.termination == crate::agent_task_gate::AgentTaskGateTermination::TimedOut
+    }) {
+        if let Some(evidence) = gate.failure_evidence.as_mut() {
+            evidence.summary = format!("{}; {diagnosis}", evidence.summary);
+            evidence.agent_feedback = format!("{} {diagnosis}.", evidence.agent_feedback);
+        }
     }
 }
 

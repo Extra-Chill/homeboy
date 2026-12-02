@@ -15016,6 +15016,86 @@ fn promotion_setup_retry_policy() {
     }
 }
 
+/// #19792: a wall-clock timeout on a contended host is infrastructure
+/// contention, so its re-gate runs with a scaled budget instead of identical
+/// conditions; the same timeout repeating on a quiet host under the same
+/// budget stops re-gating with a diagnosis instead of looping.
+#[test]
+fn timed_out_gate_regate_changes_conditions_and_stops_on_identical_repeat() {
+    fn timed_out(run_id: &str, contended: bool) -> AgentTaskPromotionReport {
+        let mut report = promotion(run_id);
+        report.status = AgentTaskPromotionStatus::Gate(GateVerdict::GateEnvironmentUnavailable);
+        let gate = &mut report.deterministic_gates[0];
+        gate.status = crate::agent_task_gate::AgentTaskGateStatus::Unavailable;
+        gate.termination = crate::agent_task_gate::AgentTaskGateTermination::TimedOut;
+        gate.environment.host_pressure_end = Some(serde_json::json!({
+            "load": {"one": if contended { 40.0 } else { 0.5 }, "five": 1.0, "fifteen": 1.0},
+            "cpus": 8,
+        }));
+        gate.failure_evidence = Some(crate::agent_task_gate::AgentTaskGateFailureEvidence {
+            classification:
+                crate::agent_task_gate::AgentTaskGateFailureClassification::ExecutionBudget,
+            summary: "deterministic gate supervision: wall-clock limit exceeded".to_string(),
+            command: "composer test".to_string(),
+            exit_code: 124,
+            stdout_tail: String::new(),
+            stderr_tail: String::new(),
+            failed_tests: Vec::new(),
+            agent_feedback: "Inspect the gate runtime.".to_string(),
+            diagnostics: Vec::new(),
+        });
+        report
+    }
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    let mut options = compile_options("timeout-regate");
+    options.gates.gate_timeout_seconds = 1800;
+    for (case, contended, budgets) in [
+        // Contended: every re-gate doubles the budget.
+        ("contended", true, vec![1800, 3600, 7200]),
+        // Quiet host: one re-gate, then the identical repeat stops.
+        ("identical repeat", false, vec![1800, 1800]),
+    ] {
+        let seen = std::cell::RefCell::new(Vec::new());
+        let mut effects = CookSideEffects::for_test(
+            |_, options, run_id| {
+                seen.borrow_mut().push(options.gates.gate_timeout_seconds);
+                Ok(timed_out(run_id, contended))
+            },
+            |_, _, _, _| Ok(Value::Null),
+        );
+        let causes = std::cell::RefCell::new(Vec::new());
+        let report = super::promote_with_gate_setup_retries(
+            &mut effects,
+            &store,
+            &options,
+            "timeout-regate-run",
+            |cause, _, _, _| causes.borrow_mut().push(cause.to_string()),
+        )
+        .unwrap();
+        assert_eq!(*seen.borrow(), budgets, "{case}");
+        let summary = &report.deterministic_gates[0]
+            .failure_evidence
+            .as_ref()
+            .unwrap()
+            .summary;
+        if contended {
+            assert!(
+                causes.borrow()[0].contains("scaled from 1800s to 3600s"),
+                "{:?}",
+                causes.borrow()
+            );
+            assert!(!summary.contains("repeated identical timeout"), "{summary}");
+        } else {
+            assert!(
+                summary.contains("repeated identical timeout")
+                    && summary.contains("same 1800s wall-clock budget"),
+                "{summary}"
+            );
+        }
+    }
+}
+
 /// #15364: detached Lab dispatch returns before the runner daemon accepts the
 /// handoff; the acceptance receipt is written minutes later by staging. The
 /// controller waits for it instead of failing on the first read, and a

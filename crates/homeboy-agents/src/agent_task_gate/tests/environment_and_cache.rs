@@ -32,6 +32,16 @@ fn timeout_is_distinct_from_no_progress() {
         "execution_budget"
     );
     assert!(evidence.summary.contains("wall-clock limit of 30 ms"));
+    // #19792: a timed-out gate names its execution vs pre-spawn time and the
+    // host load at kill time.
+    assert!(
+        evidence.summary.contains(" ms queued before spawn")
+            && evidence.summary.contains("; executed ")
+            && evidence.summary.contains("host at kill: load")
+            && evidence.summary.contains(" CPUs"),
+        "{}",
+        evidence.summary
+    );
     let first = report.supervision_regate.as_ref().expect("first run");
     assert!(first.summary.contains("wall-clock limit of 30 ms"));
 }
