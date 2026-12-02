@@ -135,6 +135,8 @@ mkdir -p "${mixed}/tests/Unit" "${mixed}/checks"
 printf '{}\n' > "${mixed}/composer.json"
 printf '<?php\n' > "${mixed}/tests/Unit/ZetaTest.php"
 printf '<?php\n' > "${mixed}/tests/test-eta.php"
+# A declared config is what makes tests/test-eta.php a PHPUnit file (#19766).
+printf '<?xml version="1.0"?>\n<phpunit/>\n' > "${mixed}/phpunit.xml.dist"
 printf '<?php echo "spec";\n' > "${mixed}/checks/behavior-spec.php"
 printf '<?php echo "booted";\n' > "${mixed}/checks/booted-smoke.php"
 mixed_settings='{"standalone_php_test_paths":["checks/behavior-spec.php","checks/booted-smoke.php"],"wordpress_test_paths":["checks/booted-smoke.php"]}'

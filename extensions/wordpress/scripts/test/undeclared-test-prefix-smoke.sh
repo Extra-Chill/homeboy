@@ -9,6 +9,11 @@ set -euo pipefail
 # the controller). The classic plugin layout, phpunit.xml.dist plus
 # tests/test-*.php, must still reach the WP Codebox runner.
 #
+# The skipped no-PHPUnit path also writes Homeboy core's nonce-bound
+# no-tests-applicable evidence, and inventory-only mode applies the same
+# declaration rule: no WP Codebox discovery without a declared suite or a
+# *Test.php, and no undeclared test- file in the PHPUnit inventory.
+#
 # Self-contained: every Homeboy runtime helper the router resolves is stubbed
 # here, so this runs with no Homeboy environment.
 
@@ -90,7 +95,7 @@ run_router() {
     HOMEBOY_RUNTIME_RUNNER_PRELUDE="$runner_prelude" \
     HOMEBOY_RUNTIME_SETTINGS_HELPER="$settings_helper" \
     HOMEBOY_RUNTIME_WRITE_TEST_RESULTS="$results_writer" \
-    HOMEBOY_RUNTIME_TEST_RUNNER_WP_CODEBOX="$wp_codebox_stub" \
+    HOMEBOY_RUNTIME_TEST_RUNNER_WP_CODEBOX="${SMOKE_WP_CODEBOX_RUNNER:-$wp_codebox_stub}" \
     HOMEBOY_RUNTIME_TEST_RUNNER_HOST_SMOKE_WP="$smoke_runner_stub" \
     HOMEBOY_TEST_RESULTS_FILE="${WORK_DIR}/results.json" \
     HOMEBOY_EXTENSION_PATH="$EXTENSION_PATH" \
@@ -123,6 +128,83 @@ fi
 [ "$status" -eq 0 ] || fail "${WORK_DIR}/undeclared.out" "expected exit 0 for a component with no PHPUnit tests, got ${status}"
 grep -Fq "Skipping PHPUnit: no canonical test files were discovered." "${WORK_DIR}/undeclared.out" \
     || fail "${WORK_DIR}/undeclared.out" "expected the no-PHPUnit-tests report"
+
+# The skipped policy reports positive no-tests evidence to Homeboy core, bound
+# to the invocation nonce; the fail policy never does.
+evidence="${WORK_DIR}/no-tests-applicable.json"
+set +e
+HOMEBOY_NO_TESTS_APPLICABLE_FILE="$evidence" \
+HOMEBOY_NO_TESTS_APPLICABLE_NONCE="nonce-19766" \
+HOMEBOY_NO_TESTS_APPLICABLE_EXTENSION_ID="wordpress" \
+    run_router "$undeclared" > "${WORK_DIR}/evidence.out" 2>&1
+status=$?
+set -e
+[ "$status" -eq 0 ] || fail "${WORK_DIR}/evidence.out" "expected exit 0 with the skipped policy, got ${status}"
+[ -f "$evidence" ] || fail "${WORK_DIR}/evidence.out" "the skipped policy must write no-tests-applicable evidence"
+jq -e '
+    .schema == "homeboy/no-tests-applicable/v1"
+    and .extension_id == "wordpress"
+    and .step == "test"
+    and .nonce == "nonce-19766"
+    and (.reason | type == "string" and length > 0)
+    and (keys == ["extension_id", "nonce", "reason", "schema", "step"])
+' "$evidence" >/dev/null || fail "$evidence" "invalid no-tests-applicable evidence"
+rm -f "$evidence"
+
+set +e
+SMOKE_SETTINGS_JSON='{"phpunit_no_tests":"fail"}' \
+HOMEBOY_NO_TESTS_APPLICABLE_FILE="$evidence" \
+HOMEBOY_NO_TESTS_APPLICABLE_NONCE="nonce-19766" \
+HOMEBOY_NO_TESTS_APPLICABLE_EXTENSION_ID="wordpress" \
+    run_router "$undeclared" > "${WORK_DIR}/evidence-fail.out" 2>&1
+status=$?
+set -e
+[ "$status" -ne 0 ] || fail "${WORK_DIR}/evidence-fail.out" "phpunit_no_tests=fail must fail a component with no tests"
+[ ! -e "$evidence" ] || fail "${WORK_DIR}/evidence-fail.out" "phpunit_no_tests=fail must not write no-tests-applicable evidence"
+
+# Inventory-only mode applies the same rule: the undeclared test- harness never
+# enters the inventory, and empty PHPUnit discovery needs no WP Codebox. A
+# standalone smoke keeps the inventory non-empty (core refuses an empty one).
+printf '%s\n' '<?php // standalone smoke' > "${undeclared}/tests/contract/runner-smoke.php"
+inventory="${WORK_DIR}/inventory.json"
+set +e
+HOMEBOY_TEST_INVENTORY_ONLY=1 HOMEBOY_TEST_INVENTORY_FILE="$inventory" \
+    run_router "$undeclared" > "${WORK_DIR}/inventory.out" 2>&1
+status=$?
+set -e
+if grep -Fq "WP_CODEBOX_RUNNER_INVOKED" "${WORK_DIR}/inventory.out"; then
+    fail "${WORK_DIR}/inventory.out" "inventory-only mode must not invoke WP Codebox discovery without a declared PHPUnit suite"
+fi
+[ "$status" -eq 0 ] || fail "${WORK_DIR}/inventory.out" "expected inventory-only mode to succeed, got ${status}"
+jq -e '
+    ([.tests[] | select(.target == "phpunit")] | length) == 0
+    and ([.tests[].id] == ["tests/contract/runner-smoke.php"])
+' "$inventory" >/dev/null || fail "$inventory" "expected an empty PHPUnit inventory holding only the standalone smoke"
+
+# With a *Test.php present discovery runs, but an undeclared test- file it
+# lists (WP Codebox's default prefixes include test-) is filtered out.
+printf '%s\n' '<?php // PHPUnit test.' > "${undeclared}/tests/ContractTest.php"
+discovery_stub="${WORK_DIR}/wp-codebox-discovery.sh"
+cat > "$discovery_stub" <<'SH'
+#!/usr/bin/env bash
+[ "${HOMEBOY_WORDPRESS_PHPUNIT_DISCOVERY_ONLY:-}" = "1" ] || exit 97
+jq -cn '{schema:"wp-codebox/phpunit-discovery/v1",plugin_slug:"undeclared",files:["/wordpress/wp-content/plugins/undeclared/tests/ContractTest.php","/wordpress/wp-content/plugins/undeclared/tests/contract/test-runner.php"]}'
+SH
+chmod +x "$discovery_stub"
+set +e
+SMOKE_WP_CODEBOX_RUNNER="$discovery_stub" \
+HOMEBOY_TEST_INVENTORY_ONLY=1 HOMEBOY_TEST_INVENTORY_FILE="$inventory" \
+    run_router "$undeclared" > "${WORK_DIR}/inventory-filter.out" 2>&1
+status=$?
+set -e
+[ "$status" -eq 0 ] || fail "${WORK_DIR}/inventory-filter.out" "expected filtered inventory-only mode to succeed, got ${status}"
+jq -e '
+    [.tests[] | [.id, .target]] == [
+        ["tests/ContractTest.php", "phpunit"],
+        ["tests/contract/runner-smoke.php", "standalone-php"]
+    ]
+' "$inventory" >/dev/null || fail "$inventory" "an undeclared test- file must be filtered out of PHPUnit discovery"
+rm -f "${undeclared}/tests/ContractTest.php" "${undeclared}/tests/contract/runner-smoke.php"
 
 # An explicitly requested undeclared test- file is not classified as PHPUnit either.
 set +e

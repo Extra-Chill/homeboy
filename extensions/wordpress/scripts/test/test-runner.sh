@@ -51,9 +51,35 @@ if [ "${HOMEBOY_DEBUG:-}" = "1" ]; then
     echo "DEBUG: Component path: ${COMPONENT_PATH:-$(pwd)}"
 fi
 
+# Canonical PHPUnit discovery for the inventory producer. It applies the same
+# declaration rule the runtime router does (homeboy_wordpress_declares_phpunit_config):
+# without a declared PHPUnit config only `*Test.php` is PHPUnit, so an
+# undeclared `test-*.php` script never enters the inventory, and a component
+# with no `*Test.php` under its PHPUnit root gets an empty discovery without
+# requiring WP Codebox on the controller (#19766).
 homeboy_wordpress_discover_phpunit_files() {
     local output_file="$1"
     local discovery_tmp
+    local phpunit_root
+    local phpunit_status=0
+    local declared=0
+
+    homeboy_wordpress_declares_phpunit_config || declared=$?
+    if [ "$declared" -ne 0 ]; then
+        phpunit_root="$(homeboy_wordpress_full_suite_phpunit_root || true)"
+        if [ -n "$phpunit_root" ]; then
+            homeboy_wordpress_has_phpunit_tests "$phpunit_root" || phpunit_status=$?
+            if [ "$phpunit_status" -gt 1 ]; then
+                echo "ERROR: unable to inspect PHPUnit test root: ${phpunit_root}" >&2
+                return 1
+            fi
+            if [ "$phpunit_status" -eq 1 ]; then
+                printf '%s\n' '{"schema":"wp-codebox/phpunit-discovery/v1","files":[]}' > "$output_file"
+                return 0
+            fi
+        fi
+    fi
+
     discovery_tmp="$(mktemp)" || return 1
     if ! HOMEBOY_WORDPRESS_PHPUNIT_DISCOVERY_ONLY=1 bash "$WP_CODEBOX_RUNNER" > "$discovery_tmp"; then
         rm -f "$discovery_tmp"
@@ -65,7 +91,95 @@ homeboy_wordpress_discover_phpunit_files() {
         echo "ERROR: WP Codebox returned an invalid canonical PHPUnit discovery result." >&2
         return 1
     fi
+    if [ "$declared" -ne 0 ]; then
+        if ! jq -c '.files |= map(select(split("/") | last | endswith("Test.php")))' "$discovery_tmp" > "$output_file"; then
+            rm -f "$discovery_tmp"
+            echo "ERROR: could not filter the canonical PHPUnit discovery result." >&2
+            return 1
+        fi
+        rm -f "$discovery_tmp"
+        return 0
+    fi
     mv "$discovery_tmp" "$output_file"
+}
+
+# PHPUnit declaration helpers live above the inventory-only branch: the
+# inventory producer must apply the same "is this PHPUnit?" rule the runtime
+# router does (#19766).
+homeboy_wordpress_resolve_wp_codebox_sandbox_path() {
+    local sandbox_path="$1"
+    local settings_json="${HOMEBOY_SETTINGS_JSON:-}"
+    [ -n "$settings_json" ] || settings_json="{}"
+
+    if [ -e "$sandbox_path" ]; then
+        printf '%s\n' "$sandbox_path"
+        return 0
+    fi
+
+    printf '%s' "$settings_json" | jq -r --arg sandboxPath "$sandbox_path" '
+        (.wp_codebox_phpunit_mounts // [])[]
+        | select((.source // "") != "" and (.target // "") != "")
+        | (.target | rtrimstr("/")) as $target
+        | (.source | rtrimstr("/")) as $source
+        | select($sandboxPath == $target or ($sandboxPath | startswith($target + "/")))
+        | $source + ($sandboxPath | sub("^" + ($target | gsub("([][\\.^$*+?{}|()-])"; "\\\\\\1")); ""))
+    ' 2>/dev/null | while IFS= read -r candidate; do
+        if [ -e "$candidate" ]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+}
+
+homeboy_wordpress_full_suite_phpunit_root() {
+    local configured_root
+    local resolved_root
+
+    configured_root="$(homeboy_setting wp_codebox_phpunit_test_root '.wp_codebox_phpunit_test_root' '')"
+    if [ -z "$configured_root" ]; then
+        printf '%s\n' "${PLUGIN_PATH}/tests"
+        return 0
+    fi
+
+    resolved_root="$(homeboy_wordpress_resolve_wp_codebox_sandbox_path "$configured_root" || true)"
+    [ -n "$resolved_root" ] || return 1
+    printf '%s\n' "$resolved_root"
+}
+
+# Whether the component declares a PHPUnit config or suite: a component
+# phpunit.xml(.dist), wp_codebox_phpunit_config, or wp_codebox_phpunit_suites.
+# Only a declared config can opt `test-*.php` files into PHPUnit (the classic
+# WordPress plugin layout); without one, `test-*.php` is just a script name
+# (for example a plain-PHP test harness) and only `*Test.php` signals PHPUnit,
+# matching the managed-bootstrap default suite the WP Codebox adapter
+# synthesizes (<directory suffix="Test.php">tests</directory>).
+homeboy_wordpress_declares_phpunit_config() {
+    local candidate
+    local settings_json="${HOMEBOY_SETTINGS_JSON:-}"
+    [ -n "$settings_json" ] || settings_json="{}"
+
+    for candidate in phpunit.xml phpunit.xml.dist; do
+        [ -f "${PLUGIN_PATH}/${candidate}" ] && return 0
+    done
+    printf '%s' "$settings_json" | jq -e '
+        ((.wp_codebox_phpunit_config // "") | type == "string" and length > 0)
+        or ((.wp_codebox_phpunit_suites // []) | type == "array" and length > 0)
+    ' >/dev/null 2>&1
+}
+
+homeboy_wordpress_has_phpunit_tests() {
+    local test_root="$1"
+    local test_file
+    local name_filter=(-name '*Test.php')
+
+    [ -d "$test_root" ] || return 1
+    if homeboy_wordpress_declares_phpunit_config; then
+        name_filter+=(-o -name 'test-*.php')
+    fi
+    if ! test_file="$(find "$test_root" -type f \( "${name_filter[@]}" \) -print -quit)"; then
+        return 2
+    fi
+    [ -n "$test_file" ]
 }
 
 # Test environment declarations. These helpers live above the
@@ -593,31 +707,6 @@ homeboy_wordpress_rel_test_file() {
     esac
 }
 
-homeboy_wordpress_resolve_wp_codebox_sandbox_path() {
-    local sandbox_path="$1"
-    local settings_json="${HOMEBOY_SETTINGS_JSON:-}"
-    [ -n "$settings_json" ] || settings_json="{}"
-
-    if [ -e "$sandbox_path" ]; then
-        printf '%s\n' "$sandbox_path"
-        return 0
-    fi
-
-    printf '%s' "$settings_json" | jq -r --arg sandboxPath "$sandbox_path" '
-        (.wp_codebox_phpunit_mounts // [])[]
-        | select((.source // "") != "" and (.target // "") != "")
-        | (.target | rtrimstr("/")) as $target
-        | (.source | rtrimstr("/")) as $source
-        | select($sandboxPath == $target or ($sandboxPath | startswith($target + "/")))
-        | $source + ($sandboxPath | sub("^" + ($target | gsub("([][\\.^$*+?{}|()-])"; "\\\\\\1")); ""))
-    ' 2>/dev/null | while IFS= read -r candidate; do
-        if [ -e "$candidate" ]; then
-            printf '%s\n' "$candidate"
-            return 0
-        fi
-    done
-}
-
 homeboy_wordpress_configured_phpunit_test_root() {
     local settings_json="${HOMEBOY_SETTINGS_JSON:-}"
     local test_root
@@ -647,57 +736,6 @@ homeboy_wordpress_is_configured_phpunit_file() {
     esac
 }
 
-homeboy_wordpress_full_suite_phpunit_root() {
-    local configured_root
-    local resolved_root
-
-    configured_root="$(homeboy_setting wp_codebox_phpunit_test_root '.wp_codebox_phpunit_test_root' '')"
-    if [ -z "$configured_root" ]; then
-        printf '%s\n' "${PLUGIN_PATH}/tests"
-        return 0
-    fi
-
-    resolved_root="$(homeboy_wordpress_resolve_wp_codebox_sandbox_path "$configured_root" || true)"
-    [ -n "$resolved_root" ] || return 1
-    printf '%s\n' "$resolved_root"
-}
-
-# Whether the component declares a PHPUnit config or suite: a component
-# phpunit.xml(.dist), wp_codebox_phpunit_config, or wp_codebox_phpunit_suites.
-# Only a declared config can opt `test-*.php` files into PHPUnit (the classic
-# WordPress plugin layout); without one, `test-*.php` is just a script name
-# (for example a plain-PHP test harness) and only `*Test.php` signals PHPUnit,
-# matching the managed-bootstrap default suite the WP Codebox adapter
-# synthesizes (<directory suffix="Test.php">tests</directory>).
-homeboy_wordpress_declares_phpunit_config() {
-    local candidate
-    local settings_json="${HOMEBOY_SETTINGS_JSON:-}"
-    [ -n "$settings_json" ] || settings_json="{}"
-
-    for candidate in phpunit.xml phpunit.xml.dist; do
-        [ -f "${PLUGIN_PATH}/${candidate}" ] && return 0
-    done
-    printf '%s' "$settings_json" | jq -e '
-        ((.wp_codebox_phpunit_config // "") | type == "string" and length > 0)
-        or ((.wp_codebox_phpunit_suites // []) | type == "array" and length > 0)
-    ' >/dev/null 2>&1
-}
-
-homeboy_wordpress_has_phpunit_tests() {
-    local test_root="$1"
-    local test_file
-    local name_filter=(-name '*Test.php')
-
-    [ -d "$test_root" ] || return 1
-    if homeboy_wordpress_declares_phpunit_config; then
-        name_filter+=(-o -name 'test-*.php')
-    fi
-    if ! test_file="$(find "$test_root" -type f \( "${name_filter[@]}" \) -print -quit)"; then
-        return 2
-    fi
-    [ -n "$test_file" ]
-}
-
 homeboy_wordpress_handle_no_phpunit_tests() {
     local policy
     policy="$(homeboy_setting phpunit_no_tests '.phpunit_no_tests' 'skipped')"
@@ -705,6 +743,16 @@ homeboy_wordpress_handle_no_phpunit_tests() {
     case "$policy" in
         skip|skipped)
             echo "Skipping PHPUnit: no canonical test files were discovered."
+            # Core treats a zero-count run as failed unless the extension
+            # writes positive, nonce-bound no-tests evidence. Only this branch
+            # (skipped policy, zero selected tests) may write it.
+            if [ -n "${HOMEBOY_NO_TESTS_APPLICABLE_FILE:-}" ]; then
+                jq -n \
+                    --arg extension_id "${HOMEBOY_NO_TESTS_APPLICABLE_EXTENSION_ID:-}" \
+                    --arg nonce "${HOMEBOY_NO_TESTS_APPLICABLE_NONCE:-}" \
+                    '{schema: "homeboy/no-tests-applicable/v1", extension_id: $extension_id, step: "test", nonce: $nonce, reason: "no PHPUnit suite, standalone PHP, or smoke tests declared"}' \
+                    > "$HOMEBOY_NO_TESTS_APPLICABLE_FILE" || return 1
+            fi
             return 0
             ;;
         fail)
