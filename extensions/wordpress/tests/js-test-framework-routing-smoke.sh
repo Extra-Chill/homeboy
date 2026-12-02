@@ -40,6 +40,32 @@ homeboy_runner_init() {
 }
 SH
 
+# The router resolves the settings helper from a Homeboy core checkout; stub it
+# so this smoke runs with no Homeboy environment.
+settings_helper="${WORK_DIR}/settings.sh"
+cat > "$settings_helper" <<'SH'
+homeboy_settings_json() {
+    local settings_json="${HOMEBOY_SETTINGS_JSON:-}"
+    [ -n "$settings_json" ] || settings_json='{}'
+    printf '%s' "$settings_json"
+}
+homeboy_setting() {
+    local value
+    value=$(homeboy_settings_json | jq -r "${2:-.$1}" 2>/dev/null || true)
+    case "$value" in ""|null) printf '%s' "${3:-}" ;; *) printf '%s' "$value" ;; esac
+}
+homeboy_setting_json() {
+    homeboy_settings_json | jq -c "${3:-.$1}" 2>/dev/null || printf '%s' "${2:-null}"
+}
+homeboy_setting_bool() {
+    case "$(homeboy_setting "$1" "${3:-.$1}" "${2:-false}")" in
+        true|TRUE|1|yes|YES|on|ON) printf 'true' ;;
+        *) printf 'false' ;;
+    esac
+}
+SH
+export HOMEBOY_RUNTIME_SETTINGS_HELPER="${HOMEBOY_RUNTIME_SETTINGS_HELPER:-$settings_helper}"
+
 stubs="${WORK_DIR}/stubs"
 mkdir -p "$stubs"
 # Stand in for the package manager so the smoke asserts the delegated contract
