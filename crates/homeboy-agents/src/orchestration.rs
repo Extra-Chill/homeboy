@@ -4451,31 +4451,7 @@ fn projected_cook_recovery(
 
 fn project_dead_candidate_adoption(record: &AgentTaskRunRecord) -> AgentTaskRunRecord {
     let mut projected = record.clone();
-    let Some(adoption) = projected.candidate_adoption.as_mut() else {
-        return projected;
-    };
-    if adoption.state != "verification_running"
-        || crate::agent_task_lifecycle::run_owner::RunOwner::process(adoption.owner_pid)
-            .live_pid()
-            .is_some()
-    {
-        return projected;
-    }
-    adoption.state = "interrupted".to_string();
-    adoption.phase = if adoption.gate_process_group.is_some_and(|pgid| {
-        homeboy_engine_primitives::command::process_group_is_running(pgid).unwrap_or(false)
-    }) {
-        "gate_orphaned"
-    } else {
-        "owner_stale"
-    }
-    .to_string();
-    adoption.terminal_error = Some(if adoption.phase == "gate_orphaned" {
-        "adoption controller stopped while its gate process group remains live; cancel the adoption before resuming"
-    } else {
-        "adoption owner process is not running; rerun adopt with the recorded candidate SHA to resume"
-    }
-    .to_string());
+    crate::agent_task_lifecycle::project_interrupted_adoption(&mut projected);
     projected
 }
 

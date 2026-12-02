@@ -58,6 +58,8 @@ pub enum RunOwnerRole {
     /// The controller executing replacement gates (`verify-replacement`,
     /// `recover --regate`). Its start fence outlives a promotion owner.
     ReplacementGate,
+    /// The adoption controller, distinct from its cancellable gate process group.
+    CandidateAdoption,
 }
 
 /// Stored process custody of a run in one role (#19767). A handoff replaces
@@ -141,15 +143,6 @@ impl<'a> RunOwner<'a> {
                 ..
             }
         )
-    }
-
-    pub(crate) fn live_pid(&self) -> Option<u32> {
-        match self {
-            Self::Process { pid, .. } if run_owner_liveness(self) == OwnerLiveness::Live => {
-                Some(*pid)
-            }
-            _ => None,
-        }
     }
 
     fn execution_step(step: &ExecutionStepProcess) -> Self {

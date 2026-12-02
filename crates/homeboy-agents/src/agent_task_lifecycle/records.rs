@@ -507,7 +507,6 @@ pub struct AgentTaskCandidateAdoptionAttempt {
     pub active_gate: String,
     pub started_at: String,
     pub updated_at: String,
-    pub owner_pid: u32,
     pub heartbeat_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_process_group: Option<u32>,

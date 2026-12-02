@@ -180,9 +180,8 @@ fn reconcile_availability(
 fn dead_candidate_adoption_owner(record: &AgentTaskRunRecord) -> bool {
     record.candidate_adoption.as_ref().is_some_and(|adoption| {
         (adoption.state == "verification_running"
-            && super::run_owner::run_owner_liveness(&super::run_owner::RunOwner::process(
-                adoption.owner_pid,
-            )) != super::run_owner::OwnerLiveness::Live)
+            && super::run_owner::live_run_owner_pid(record, super::RunOwnerRole::CandidateAdoption)
+                .is_none())
             || (adoption.state == "interrupted"
                 && matches!(adoption.phase.as_str(), "owner_stale" | "gate_orphaned"))
     })
@@ -685,10 +684,12 @@ mod tests {
                 LocalOwnerLiveness::Dead => OwnerLiveness::Dead,
                 _ => OwnerLiveness::Unverifiable,
             },
-            RunOwnerRole::Promotion => match live_run_owner_pid(record, role) {
-                Some(_) => OwnerLiveness::Live,
-                None => OwnerLiveness::Dead,
-            },
+            RunOwnerRole::Promotion | RunOwnerRole::CandidateAdoption => {
+                match live_run_owner_pid(record, role) {
+                    Some(_) => OwnerLiveness::Live,
+                    None => OwnerLiveness::Dead,
+                }
+            }
             RunOwnerRole::Provider => {
                 record.metadata["provider_executions"] = json!([{ "state": "running" }]);
                 let decision = annotate_local_provider_ownership(record);
@@ -725,6 +726,7 @@ mod tests {
             RunOwnerRole::Promotion,
             RunOwnerRole::Provider,
             RunOwnerRole::ReplacementGate,
+            RunOwnerRole::CandidateAdoption,
         ] {
             for (label, pid, start_identity, expected) in evidence.clone() {
                 let mut record = record(RunExecutionState::Running);
@@ -733,7 +735,9 @@ mod tests {
                 assert_eq!(owner.liveness(), expected, "{role:?} {label}");
                 let fences_only_live = matches!(
                     role,
-                    RunOwnerRole::Promotion | RunOwnerRole::ReplacementGate
+                    RunOwnerRole::Promotion
+                        | RunOwnerRole::ReplacementGate
+                        | RunOwnerRole::CandidateAdoption
                 );
                 let answer = if fences_only_live && expected != OwnerLiveness::Live {
                     OwnerLiveness::Dead

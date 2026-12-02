@@ -700,6 +700,7 @@ fn cancel_resolved_run_in_store(
                 attempt.updated_at = now.clone();
                 attempt.heartbeat_at = now.clone();
             }
+            stored.release_run_owner(super::RunOwnerRole::CandidateAdoption);
             stored.updated_at = Some(now);
         })?;
         return Ok(CancelResolvedOutcome::Cancelled(record));

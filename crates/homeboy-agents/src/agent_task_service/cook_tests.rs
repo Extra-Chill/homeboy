@@ -9915,6 +9915,7 @@ struct CaptureBackend {
     synthetic_gate_proof: Option<AgentTaskPromotionReport>,
     commit_error: bool,
     commit_real: bool,
+    push_real: bool,
 }
 
 impl AgentTaskPrFinalizationBackend for CaptureBackend {
@@ -9950,15 +9951,20 @@ impl AgentTaskPrFinalizationBackend for CaptureBackend {
         if self.commit_real {
             let sha = RealAgentTaskPrFinalizationBackend
                 .publish_tree(_path, _candidate, _parent, _message, _dates)?;
-            homeboy_core::git::run_git(
-                std::path::Path::new(_path),
-                &["update-ref", "HEAD", &sha],
-                "track published candidate",
-            )?;
+            if !self.push_real {
+                homeboy_core::git::run_git(
+                    std::path::Path::new(_path),
+                    &["update-ref", "HEAD", &sha],
+                    "track published candidate",
+                )?;
+            }
             self.committed_sha = Some(sha.clone());
             return Ok(sha);
         }
-        Ok("candidate-sha".into())
+        Ok(self
+            .committed_sha
+            .clone()
+            .unwrap_or_else(|| "candidate-sha".into()))
     }
 
     fn hydrate_run_in_store(
@@ -10043,6 +10049,9 @@ impl AgentTaskPrFinalizationBackend for CaptureBackend {
     ) -> Result<AgentTaskPublicationGitTracking> {
         self.pushed = true;
         self.pushed_sha = Some(_commit_sha.to_string());
+        if self.push_real {
+            return RealAgentTaskPrFinalizationBackend.push_branch(_path, _commit_sha, head);
+        }
         Ok(AgentTaskPublicationGitTracking {
             local_branch: head.to_string(),
             remote: "origin".to_string(),
@@ -10127,7 +10136,18 @@ impl AgentTaskPrFinalizationBackend for CaptureBackend {
                     "candidate-tree".to_string()
                 }
             },
-            remote_sha: candidate_sha.to_string(),
+            remote_sha: if self.push_real {
+                git_output(
+                    Path::new(_path),
+                    &["ls-remote", "origin", &format!("refs/heads/{_head}")],
+                )?
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_string()
+            } else {
+                candidate_sha.to_string()
+            },
             pr_head_sha: candidate_sha.to_string(),
             repository: "Extra-Chill/homeboy".to_string(),
             head_repository: "Extra-Chill/homeboy".to_string(),

@@ -1618,11 +1618,7 @@ mod reuse_tests {
             .expect("persist applied promotion for the original candidate");
         lifecycle_store
             .mutate_record(run_id, |record| {
-                record
-                    .candidate_adoption
-                    .as_mut()
-                    .expect("original adoption")
-                    .owner_pid = u32::MAX;
+                record.release_run_owner(agent_task_lifecycle::RunOwnerRole::CandidateAdoption);
                 true
             })
             .expect("stale original owner");
