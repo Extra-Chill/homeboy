@@ -547,8 +547,8 @@ pub use lab_selection::prepare_explicit_lab_runner_for_offload;
 pub use lab_staging_controller::enable_production_routing as enable_production_lab_staging;
 pub use lab_staging_controller::register as register_lab_staging_controller_driver;
 pub use lab_staging_controller::{
-    load_lab_staging_recipe, persist_lab_staging_recipe, LabStagingRecipe, LabStagingRecipeRef,
-    LabStagingRequest,
+    load_lab_staging_recipe, persist_lab_staging_recipe, recorded_lab_hydration_steps,
+    LabStagingRecipe, LabStagingRecipeRef, LabStagingRequest,
 };
 pub use lab_workspace_provenance_provider::register as register_lab_workspace_provenance_provider;
 pub use offload_changed_since::{
