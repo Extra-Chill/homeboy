@@ -1565,8 +1565,8 @@ fn probe_runner_extension_inventory(
 ) -> std::result::Result<Vec<RunnerExtensionInventoryEntry>, String> {
     let (output, code) = exec_runner(
         &runner.id,
-        RunnerExecOptions::raw_command(runner_extension_inventory_command(homeboy_path))
-            .with_env(runner.env.clone()),
+        // Runner exec loads and validates runner.env separately from job env.
+        RunnerExecOptions::raw_command(runner_extension_inventory_command(homeboy_path)),
     )
     .map_err(|err| err.message)?;
     if code != 0 {
