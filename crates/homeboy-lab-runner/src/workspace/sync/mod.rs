@@ -63,6 +63,7 @@ mod blob_tests;
 pub(super) mod blobs;
 #[cfg(test)]
 mod materialization_failure_tests;
+mod materialization_stages;
 mod protocol;
 mod protocol_controller;
 #[cfg(test)]
@@ -1562,6 +1563,13 @@ fn prune_workspaces_for_runner(
         )?;
         let page_scanned = scan.scanned_workspace_count;
         let skipped_before = skipped.len();
+        let removed_before = removed.len();
+        let stage_candidate_count = scan.stage_candidates.len();
+        removed.extend(scan.removed_stages);
+        skipped.extend(scan.failed_stages);
+        if !options.apply {
+            candidate_entries.extend(scan.stage_candidates.iter().cloned());
+        }
         scanned_workspace_count += scan.scanned_workspace_count;
         scan_complete = scan.scan_complete;
         continuation_cursor = scan.continuation_cursor;
@@ -1614,10 +1622,14 @@ fn prune_workspaces_for_runner(
             });
         }
         if pass == 0 {
-            total_candidate_count = candidates.len();
-            total_candidate_bytes = candidates.iter().map(|entry| entry.bytes).sum();
+            total_candidate_count = candidates.len() + stage_candidate_count;
+            total_candidate_bytes = candidates
+                .iter()
+                .chain(&scan.stage_candidates)
+                .map(|entry| entry.bytes)
+                .sum();
         }
-        if candidates.is_empty() {
+        if candidates.is_empty() && stage_candidate_count == 0 {
             record_prune_convergence_page(PruneConvergencePage {
                 convergence: convergence.as_mut(),
                 pass: pass + 1,
@@ -1646,8 +1658,7 @@ fn prune_workspaces_for_runner(
             }
             break;
         }
-        let candidate_count = candidates.len();
-        let removed_before = removed.len();
+        let candidate_count = candidates.len() + stage_candidate_count;
         for candidate in candidates {
             if !options.apply {
                 candidate_entries.push(candidate);
@@ -1927,9 +1938,10 @@ fn prune_candidates_for_runner(
 ) -> Result<PruneCandidateScan> {
     let deadline = Instant::now() + WORKSPACE_PRUNE_SCAN_BUDGET;
     let min_age = options.min_age_hours.saturating_mul(3600);
-    let mut after = cursor
-        .map(|cursor| decode_prune_cursor(Path::new(lab_workspaces_root), cursor))
-        .transpose()?;
+    let workspace_path = Path::new(lab_workspaces_root);
+    let workspace_root = workspace_path
+        .parent()
+        .expect("Lab workspaces have a configured parent");
     let ssh_client = match runner.kind {
         RunnerKind::Local => None,
         RunnerKind::Ssh => {
@@ -1944,10 +1956,19 @@ fn prune_candidates_for_runner(
             execute_local_command_in_dir_with_timeout(command, None, None, WORKSPACE_PRUNE_TIMEOUT)
         }
     };
-    let mut scan = PruneCandidateScan::default();
+    let mut scan = materialization_stages::scan(workspace_root, cursor, options, limit, &run)?;
+    if scan.continuation_cursor.is_some() {
+        return Ok(scan);
+    }
+    let mut after = cursor
+        .filter(|cursor| !materialization_stages::is_cursor(cursor))
+        .map(|cursor| decode_prune_cursor(workspace_path, cursor))
+        .transpose()?;
+    let limit = limit - scan.stage_candidates.len();
+    let workspace_scanned_before = scan.scanned_workspace_count;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if scan.scanned_workspace_count > 0 && remaining.is_zero() {
+        if scan.scanned_workspace_count > workspace_scanned_before && remaining.is_zero() {
             break;
         }
         let command = prune_scan_command(
@@ -2009,6 +2030,9 @@ fn prune_candidates_for_runner(
 
 #[derive(Default)]
 struct PruneCandidateScan {
+    stage_candidates: Vec<RunnerWorkspacePruneEntry>,
+    removed_stages: Vec<RunnerWorkspacePruneEntry>,
+    failed_stages: Vec<RunnerWorkspacePruneSkippedEntry>,
     candidates: Vec<RunnerWorkspacePruneEntry>,
     withheld: Vec<RunnerWorkspacePruneEntry>,
     /// Entries kept because their owner is still accountable, by reason.

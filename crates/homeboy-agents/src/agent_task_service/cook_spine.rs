@@ -1449,11 +1449,9 @@ pub(super) fn run_cook_spine(
                     // the end of this scope ran `git worktree remove` under
                     // that job, failing every first-attempt Lab Cook with
                     // "workspace identity does not match its admission
-                    // attestation" (IO error). #15379 fixed the retry path
-                    // only; preserve the dispatched baseline here as well and
-                    // leave reaping to artifact retention (#15815). A rejected
-                    // dispatch hands nothing off, so its baseline is still
-                    // dropped (and removed) here as before.
+                    // attestation" (IO error). Transfer cleanup to the durable
+                    // Cook lifecycle on handoff; a rejected dispatch still drops
+                    // its local guard.
                     if dispatched.is_ok() {
                         // An unacknowledged finding stays pending and is
                         // handed to the next revision again; nothing is lost.

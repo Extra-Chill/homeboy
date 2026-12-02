@@ -179,7 +179,7 @@ impl UnrecordedWorktree {
     /// artifact cleanup rewrites the worktree root, so neither is evidence of
     /// use. `None` when no timestamp is readable, which never passes an idle
     /// floor.
-    fn idle_for(&self) -> Option<std::time::Duration> {
+    pub(super) fn idle_for(&self) -> Option<std::time::Duration> {
         let newest = [self.git_dir.join("HEAD"), self.git_dir.join("logs/HEAD")]
             .iter()
             .filter_map(|path| fs::metadata(path).and_then(|meta| meta.modified()).ok())
@@ -470,22 +470,12 @@ pub(super) fn remove(
             Some(safety.reasons.clone()),
         ));
     }
-    let worktree = unrecorded.worktree.display().to_string();
-    run_inventory_git_until(
+    remove_linked_checkout(
         &unrecorded.primary_checkout,
-        &["worktree", "remove", &worktree],
-        "git worktree remove",
+        &unrecorded.worktree,
+        false,
         deadline,
     )?;
-    // Drop administrative entries left by worktree directories that were
-    // deleted outside Git. The removal above already succeeded, so a failed
-    // prune leaves only stale metadata Git reports as prunable.
-    let _ = run_inventory_git_until(
-        &unrecorded.primary_checkout,
-        &["worktree", "prune"],
-        "git worktree prune",
-        deadline,
-    );
     let record = unrecorded.synthetic_record(TaskWorktreeState::Removed);
     if let Some(data_root) = store_dir.parent() {
         reaping::append_reaping_audit_in_root(
@@ -524,6 +514,32 @@ pub(super) fn remove(
         branch_cleanup,
         removed: true,
     }))
+}
+
+/// Remove a proved linked checkout without touching its refs.
+pub fn remove_linked_checkout(
+    source: &Path,
+    worktree: &Path,
+    force: bool,
+    deadline: Option<std::time::Instant>,
+) -> Result<()> {
+    let mut args = vec!["worktree", "remove"];
+    if force {
+        args.push("--force");
+    }
+    let path = worktree
+        .to_str()
+        .ok_or_else(|| Error::internal_unexpected("linked worktree path is not valid UTF-8"))?;
+    args.push(path);
+    run_inventory_git_until(source, &args, "git worktree remove", deadline)?;
+    // Removal succeeded even if pruning stale administrative entries fails.
+    let _ = run_inventory_git_until(
+        source,
+        &["worktree", "prune"],
+        "git worktree prune",
+        deadline,
+    );
+    Ok(())
 }
 
 /// Cursor prefix for the unrecorded phase of a cleanup page. The remainder is
@@ -686,6 +702,16 @@ pub(super) fn cleanup_candidates(
     for component in component::registered_base()? {
         roots.insert(PathBuf::from(component.local_path));
     }
+    let artifact_root = if paths::hermetic_runtime_root().is_some() {
+        store.parent().map(|root| root.join("artifacts"))
+    } else {
+        Some(crate::artifacts::root()?)
+    };
+    let baseline_root = artifact_root.and_then(|root| {
+        root.join(super::cook_baselines::COOK_BASELINE_DIR)
+            .canonicalize()
+            .ok()
+    });
     let mut candidates = std::collections::BTreeSet::new();
     for root in roots {
         if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
@@ -712,7 +738,13 @@ pub(super) fn cleanup_candidates(
             .skip(1)
         {
             let path = canonical_or_raw(Path::new(path));
-            if path.is_dir() && !recorded.contains(&path) {
+            // Baselines have a separate owner and commit preservation policy.
+            if path.is_dir()
+                && !recorded.contains(&path)
+                && !baseline_root
+                    .as_ref()
+                    .is_some_and(|root| super::cook_baselines::is_cook_baseline(root, &path))
+            {
                 candidates.insert(path);
             }
         }

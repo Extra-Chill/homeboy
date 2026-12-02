@@ -40,12 +40,12 @@ fn silent_binary_failure_has_phase_status_stage_listing_and_response() {
         "{stderr}"
     );
     assert!(stderr.contains("response.json"), "{stderr}");
+    assert!(stderr.contains(".owner"), "{stderr}");
     assert!(stderr.contains("failure-envelope"), "{stderr}");
-    assert!(!fs::read_dir(root.path()).unwrap().any(|e| e
+    assert!(fs::read_dir(root.path().join(".homeboy-tmp"))
         .unwrap()
-        .file_name()
-        .to_string_lossy()
-        .starts_with(".materialization.")));
+        .next()
+        .is_none());
 }
 
 #[test]

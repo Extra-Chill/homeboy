@@ -40,6 +40,7 @@ use super::runs::{runs_resources, RunsOutput, RunsResourcesArgs, RunsResourcesOu
 use super::utils::response::{CommandActionableMetadata, CommandNextAction, CommandNextActionKind};
 use super::CmdResult;
 
+mod cook_baselines;
 #[cfg(test)]
 mod disk_reclaim_tests;
 mod storage_maintenance;
@@ -171,7 +172,11 @@ const AUTOMATIC_RETENTION_CATEGORIES: [CleanupCategoryArg; 10] = [
     dead_code,
     reason = "Partition table asserted by every_cleanup_category_is_either_swept_unattended_or_held_out_with_a_reason."
 )]
-const AUTOMATIC_RETENTION_OUT_OF_SCOPE: [(CleanupCategoryArg, &str); 5] = [
+const AUTOMATIC_RETENTION_OUT_OF_SCOPE: [(CleanupCategoryArg, &str); 6] = [
+    (
+        CleanupCategoryArg::CookBaselines,
+        "explicit baseline worktree reclamation",
+    ),
     (
         CleanupCategoryArg::RunnerDownloads,
         "may hold inputs a running job still needs",
@@ -1802,6 +1807,14 @@ const TASK_WORKTREES_METADATA: CleanupInventoryCategoryMetadata =
         apply_command: "homeboy worktree cleanup --cleanup-branches --apply",
     };
 
+const COOK_BASELINES_METADATA: CleanupInventoryCategoryMetadata =
+    CleanupInventoryCategoryMetadata {
+        category: "cook_baselines",
+        include_arg: "cook-baselines",
+        dry_run_command: "homeboy cleanup --include cook-baselines",
+        apply_command: "homeboy cleanup --include cook-baselines --apply",
+    };
+
 const EXTERNAL_STORAGE_METADATA: CleanupInventoryCategoryMetadata =
     CleanupInventoryCategoryMetadata {
         category: "external_storage",
@@ -2282,7 +2295,8 @@ fn observe_cleanup<T>(
 }
 
 /// The order an aggregate sweep visits its categories in.
-const CLEANUP_CATEGORY_ORDER: [CleanupCategoryArg; 15] = [
+const CLEANUP_CATEGORY_ORDER: [CleanupCategoryArg; 16] = [
+    CleanupCategoryArg::CookBaselines,
     CleanupCategoryArg::RepoArtifacts,
     CleanupCategoryArg::TaskWorktrees,
     CleanupCategoryArg::TerminalRuns,
@@ -2304,6 +2318,7 @@ fn cleanup_category_metadata(category: CleanupCategoryArg) -> CleanupInventoryCa
     match category {
         CleanupCategoryArg::RepoArtifacts => REPO_ARTIFACTS_METADATA,
         CleanupCategoryArg::TaskWorktrees => TASK_WORKTREES_METADATA,
+        CleanupCategoryArg::CookBaselines => COOK_BASELINES_METADATA,
         CleanupCategoryArg::TerminalRuns => TERMINAL_RUNS_METADATA,
         CleanupCategoryArg::PersistedRunArtifacts => PERSISTED_RUN_ARTIFACTS_METADATA,
         CleanupCategoryArg::OrphanedArtifactBytes => ORPHANED_ARTIFACT_BYTES_METADATA,
@@ -3079,6 +3094,26 @@ fn run_cleanup_category(
             );
         }
 
+        CleanupCategoryArg::CookBaselines => {
+            isolate_cleanup_category_bounded(
+                categories,
+                COOK_BASELINES_METADATA,
+                apply,
+                &args,
+                deadline,
+                CleanupCategoryCommandOverrides::default(),
+                || {
+                    cook_baselines::category(
+                        apply,
+                        policy.scan_limit(),
+                        args.cursor.as_deref(),
+                        cleanup_category_action_deadline(deadline),
+                    )
+                    .map(|row| vec![row])
+                },
+            );
+        }
+
         CleanupCategoryArg::CallerCargoTargets => {
             isolate_cleanup_category_bounded(
                 categories,
@@ -3306,6 +3341,7 @@ fn cleanup_category_arg_name(category: &CleanupCategoryArg) -> &'static str {
     match category {
         CleanupCategoryArg::RepoArtifacts => "repo-artifacts",
         CleanupCategoryArg::TaskWorktrees => "task-worktrees",
+        CleanupCategoryArg::CookBaselines => "cook-baselines",
         CleanupCategoryArg::TerminalRuns => "terminal-runs",
         CleanupCategoryArg::PersistedRunArtifacts => "persisted-run-artifacts",
         CleanupCategoryArg::OrphanedArtifactBytes => "orphaned-artifact-bytes",
@@ -7423,6 +7459,7 @@ mod tests {
 
         let bare = CleanupCategorySelection::new(Vec::new(), Vec::new());
         for category in [
+            CleanupCategoryArg::CookBaselines,
             CleanupCategoryArg::RepoArtifacts,
             CleanupCategoryArg::TaskWorktrees,
             CleanupCategoryArg::TerminalRuns,

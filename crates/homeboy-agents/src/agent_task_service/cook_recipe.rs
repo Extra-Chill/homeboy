@@ -3072,7 +3072,9 @@ fn continuation_source_run_id(
     let empty_terminal_attempt =
         matches!(
             latest.state(),
-            RunExecutionState::Cancelled | RunExecutionState::Failed
+            RunExecutionState::Cancelled
+                | RunExecutionState::Failed
+                | RunExecutionState::CandidateRecoverable
         ) && !agent_task_lifecycle::attempt_preserves_candidate_or_gate(
             lifecycle_store,
             &latest_run_id,
@@ -4635,6 +4637,68 @@ mod tests {
                 &lifecycle_store, "cook",
             ).unwrap());
         }
+    }
+
+    #[test]
+    fn gate_feedback_preflight_refusal_does_not_hide_candidate() {
+        let context = homeboy_core::test_support::HermeticTestContext::new();
+        let (store, lifecycle_store) = rooted_stores(&context);
+        let (_, plan) = persist_recipe_run(&store, &lifecycle_store);
+        lifecycle_store
+            .mutate_record("run", |record| {
+                record.set_state_for_test(
+                    homeboy_lifecycle_contract::RunExecutionState::CandidateRecoverable,
+                );
+                record.candidate = Some(crate::agent_task::AgentTaskCandidate {
+                    base_sha: "base".into(),
+                    candidate_sha: "candidate".into(),
+                    tree_sha: "tree".into(),
+                });
+                true
+            })
+            .unwrap();
+        let mut retry = plan;
+        retry.tasks[0].metadata["cook_loop"] =
+            serde_json::json!({"kind": "deterministic-gate-feedback"});
+        store
+            .record_recipe_attempt("cook", 2, "retry", &retry)
+            .unwrap();
+        lifecycle_store
+            .submit_plan_with_runtime_admission(&retry, "retry", |_| Ok(serde_json::json!({})))
+            .unwrap();
+        lifecycle_store
+            .record_cook_attempt("cook", 2, "retry")
+            .unwrap();
+        let mut refused = succeeded_aggregate(&retry);
+        refused.totals.succeeded = 0;
+        refused.totals.failed = 1;
+        refused.events[0].state = ControlPlaneState::Failed;
+        refused.outcomes[0].status = AgentTaskOutcomeStatus::Failed;
+        refused.outcomes[0]
+            .evidence_refs
+            .push(crate::agent_task::AgentTaskEvidenceRef {
+                kind: "scheduler".into(),
+                uri: "homeboy://agent-task/committed-harvest-preflight".into(),
+                label: None,
+            });
+        let record = lifecycle_store
+            .record_run_aggregate("retry", &retry, &refused)
+            .unwrap();
+        assert!(record.latest_executor_evidence.is_some());
+        assert_eq!(record.provider_executions_consumed(), 0);
+        assert_eq!(
+            resolve_cook_continuation_run_id_in_store(&store, &lifecycle_store, "cook").unwrap(),
+            "run"
+        );
+        assert_eq!(
+            agent_task_lifecycle::resolve_cook_reader_run_id_in_store(&lifecycle_store, "cook")
+                .unwrap(),
+            "run"
+        );
+        assert_eq!(
+            resolve_cook_continuation_run_id_in_store(&store, &lifecycle_store, "retry").unwrap(),
+            "retry"
+        );
     }
 
     fn succeeded_aggregate(plan: &AgentTaskPlan) -> AgentTaskAggregate {

@@ -3603,6 +3603,8 @@ pub fn record_cook_terminal_result_in_store(
         record_cook_outcome_span(lifecycle_store, &cook_id, outcome)?;
         Ok::<_, Error>(record)
     })?;
+    let cook_id = record.metadata["cook_id"].as_str().unwrap_or(&run_id);
+    super::cook_baselines::release_terminal_baselines(lifecycle_store, cook_id, &run_id);
     lifecycle_store.project_terminal_record_after_unlock(&run_id)?;
     Ok(record)
 }
@@ -3659,7 +3661,9 @@ pub(crate) fn settle_cook_root_in_store(
         let attempt = lifecycle_store.read_record(run_id)?;
         let state = settle_cook_root_locked(lifecycle_store, cook_id, &attempt, attempt.state())?;
         record_cook_outcome_span(lifecycle_store, cook_id, state)
-    })
+    })?;
+    super::cook_baselines::release_terminal_baselines(lifecycle_store, cook_id, run_id);
+    Ok(())
 }
 
 fn settle_cook_root_locked(
@@ -7136,19 +7140,24 @@ pub(crate) fn attempt_preserves_candidate_or_gate(
     let Ok(record) = lifecycle_store.read_record_bounded(run_id) else {
         return false;
     };
+    if record.candidate.is_some() {
+        return true;
+    }
     if let Some(evidence) = &record.latest_executor_evidence {
         let setup_failure = lifecycle_store
             .read_aggregate(run_id)
             .is_ok_and(|aggregate| {
                 aggregate.outcomes.iter().any(|outcome| {
                     outcome.task_id == evidence.task_id
-                        && outcome.metadata["environment_setup_failure"] == true
+                        && (outcome.metadata["environment_setup_failure"] == true
+                            || outcome.evidence_refs.iter().any(|reference| {
+                                reference.uri == "homeboy://agent-task/committed-harvest-preflight"
+                            }))
                 })
             });
-        if setup_failure && record.candidate.is_none() {
-            return false;
+        if !setup_failure {
+            return true;
         }
-        return true;
     }
     use crate::agent_task_promotion::AgentTaskPromotionStatus as Status;
     let Some(delivery) =

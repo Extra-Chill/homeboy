@@ -96,6 +96,135 @@ fn planned_worktrees(task_worktrees: &Value) -> Vec<PathBuf> {
 }
 
 #[test]
+fn bare_cleanup_reclaims_idle_cook_baselines() {
+    with_isolated_home(|home| {
+        let repo = home.path().join("source");
+        let remote = home.path().join("remote.git");
+        std::fs::create_dir(&repo).unwrap();
+        std::fs::create_dir(&remote).unwrap();
+        git(&remote, &["init", "--bare", "-b", "main"]);
+        git(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join("payload"), vec![7; 16 * 1024]).unwrap();
+        git(&repo, &["add", "payload"]);
+        git(&repo, &["commit", "-m", "initial"]);
+        git(
+            &repo,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        git(&repo, &["push", "-u", "origin", "main"]);
+
+        let root = homeboy::core::artifacts::root()
+            .unwrap()
+            .join("cook-baseline");
+        let make_baseline = |name: &str| {
+            let path = root.join(name);
+            git(
+                &repo,
+                &[
+                    "worktree",
+                    "add",
+                    "--detach",
+                    path.to_str().unwrap(),
+                    "main",
+                ],
+            );
+            path.canonicalize().unwrap()
+        };
+        let idle = make_baseline("baseline-a-idle");
+        git(
+            &idle,
+            &[
+                "-c",
+                "user.name=Homeboy",
+                "-c",
+                "user.email=homeboy@localhost",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "homeboy: current Cook baseline",
+            ],
+        );
+        let fresh = make_baseline("baseline-b-fresh");
+        let human = make_baseline("baseline-c-human");
+        // A Homeboy-looking subject alone must not authorize removal.
+        git(
+            &human,
+            &[
+                "commit",
+                "--allow-empty",
+                "-m",
+                "homeboy: current Cook baseline",
+            ],
+        );
+        let pinned = make_baseline("baseline-d-pinned");
+        git(
+            &pinned,
+            &[
+                "commit",
+                "--allow-empty",
+                "-m",
+                "Candidate using the configured author",
+            ],
+        );
+        let candidate_ref = "refs/homeboy/candidates/fixture";
+        git(&pinned, &["update-ref", candidate_ref, "HEAD"]);
+        let candidate = git(&pinned, &["rev-parse", "HEAD"]);
+        for baseline in [&idle, &human, &pinned] {
+            backdate_worktree_activity(baseline);
+        }
+
+        let run_cleanup = |args| run(args, homeboy::cli_surface::Placement::Local).unwrap().0;
+        let plan = run_cleanup(args_for(false, Vec::new()));
+        let plan = category(&plan, "cook_baselines");
+        let candidates = plan["output"]["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 2, "{plan:#}");
+        assert_eq!(candidates[0]["path"], idle.to_str().unwrap());
+        assert!(candidates[0]["estimated_bytes"].as_u64().unwrap() >= 16 * 1024);
+        assert_eq!(candidates[1]["path"], pinned.to_str().unwrap());
+        let skipped = plan["output"]["skipped"].as_array().unwrap();
+        for (path, reason) in [
+            (&fresh, "within_idle_floor"),
+            (&human, "unpreserved_human_commit"),
+        ] {
+            assert!(
+                skipped
+                    .iter()
+                    .any(|row| row["path"] == path.to_str().unwrap() && row["reason"] == reason),
+                "{plan:#}"
+            );
+        }
+
+        let baselines = <CleanupCategoryArg as clap::ValueEnum>::from_str("cook-baselines", false)
+            .expect("baseline cleanup category");
+        let mut cursor = None;
+        for _ in 0..4 {
+            let mut args = args_for(true, vec![baselines]);
+            args.limit = Some(1);
+            args.cursor = cursor.clone();
+            let result = run_cleanup(args);
+            let page = category(&result, "cook_baselines");
+            assert!(
+                !idle.exists(),
+                "first page should already remove the idle baseline"
+            );
+            if cursor.is_none() {
+                assert!(page["reclaimed_bytes"].as_u64().unwrap() >= 16 * 1024);
+            }
+            let next = page["output"]["next_cursor"].as_str().map(str::to_owned);
+            if let Some(next) = &next {
+                assert!(cursor.as_ref().is_none_or(|after| next > after));
+            }
+            cursor = next;
+        }
+        assert!(cursor.is_none());
+        assert!(!pinned.exists());
+        assert!(fresh.exists() && human.exists());
+        assert_eq!(git(&repo, &["rev-parse", candidate_ref]), candidate);
+        assert!(!git(&repo, &["worktree", "list", "--porcelain"]).contains(idle.to_str().unwrap()));
+    });
+}
+
+#[test]
 fn bare_cleanup_apply_reclaims_clean_pushed_unrecorded_worktrees_and_their_targets() {
     with_isolated_home(|home| {
         let base = std::fs::canonicalize(home.path()).unwrap().join("dev");

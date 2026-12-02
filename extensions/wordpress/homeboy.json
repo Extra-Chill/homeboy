@@ -50,6 +50,8 @@
       "node tests/wp-codebox-phpunit-timeout-diagnostics-smoke.mjs",
       "node tests/wp-codebox-phpunit-timeout-options-smoke.mjs",
       "node tests/wp-codebox-phpunit-target-activation-smoke.mjs",
+      "node tests/wp-codebox-phpunit-source-root-smoke.js",
+      "bash tests/wp-codebox-phpunit-source-root-recipe-smoke.sh",
       "node tests/wp-codebox-phpunit-recipe-run-ledger-smoke.mjs",
       "node tests/wp-codebox-runtime-crash-detector-smoke.mjs",
       "node tests/wp-codebox-phpunit-runtime-crash-smoke.mjs",
