@@ -1577,12 +1577,13 @@ mod tests {
 
     #[test]
     fn workspace_mutation_gate_feedback_precedes_its_excerpt_in_gate_fix_prompt() {
-        let feedback = "The gate `npm run build` rewrote tracked candidate files (dist/app.js). Lab gates must leave the candidate tree unchanged: commit the regenerated output in the candidate.";
+        let feedback = "The gate `npm run build` rewrote tracked candidate files (src/a.ts). Lab gates must leave non-generated candidate files unchanged. Change the gate to check those files without rewriting them.";
         let mut gate = failed_gate();
-        gate.stderr = "the gate modified tracked files: dist/app.js".to_string();
+        gate.stderr = "the gate modified tracked files: src/a.ts".to_string();
         gate.failure_evidence.as_mut().unwrap().agent_feedback = feedback.to_string();
         gate.workspace_mutation = Some(crate::agent_task_gate::AgentTaskGateWorkspaceMutation {
-            differing_paths: vec!["dist/app.js".to_string()],
+            differing_paths: vec!["src/a.ts".to_string()],
+            generated_paths_restored: vec!["dist/app.js".to_string()],
             expected_tree: "aaa".to_string(),
             actual_tree: "bbb".to_string(),
             path_comparison_error: None,
@@ -2836,6 +2837,7 @@ mod tests {
             used_for: String::new(),
             evidence: Vec::new(),
             evidence_required: false,
+            template_checks: Vec::new(),
             pr_title: "fix(agent-task): guard the reload render path".to_string(),
             summary: "Fix the reload crash.".to_string(),
             what_changed: vec!["Guard the null render path.".to_string()],

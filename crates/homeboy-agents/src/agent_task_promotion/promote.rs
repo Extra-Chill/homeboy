@@ -115,6 +115,9 @@ pub(crate) fn emit_promotion_progress_with_output(
     });
 }
 
+/// The stage a gate the promotion's cancellation stopped before launch names.
+const GATE_LAUNCH_CANCELLED_STAGE: &str = "before_gate_launch";
+
 pub(crate) fn promotion_cancellation() -> Arc<dyn Fn() -> bool + Send + Sync> {
     GATE_SUPERVISION.with(|slot| {
         slot.borrow()
@@ -2206,7 +2209,9 @@ mod failed_gate_workspace_tests {
 
 /// The text of every gate a promotion runs, so destination setup hydrates only
 /// the dependency roots those gates name (#16857).
-fn promotion_gate_commands(gates: &crate::agent_task_gate::VerifyGateOptions) -> Vec<String> {
+pub(crate) fn promotion_gate_commands(
+    gates: &crate::agent_task_gate::VerifyGateOptions,
+) -> Vec<String> {
     gates
         .test_execution_plan
         .iter()
@@ -2595,6 +2600,14 @@ fn run_promotion_gates_inner(
                 AgentTaskGateRevealPolicy::FullEvidence,
                 error,
             )
+        } else if promotion_cancellation()() {
+            crate::agent_task_gate::placement::gate_cancelled_before_start_report(
+                1,
+                vec!["declared-test-plan".to_string()],
+                AgentTaskGateVisibility::Visible,
+                AgentTaskGateRevealPolicy::FullEvidence,
+                GATE_LAUNCH_CANCELLED_STAGE,
+            )
         } else {
             gate_dispatch_outcome(
                 run_declared_promotion_test(options, gate_root, 1, plan),
@@ -2632,6 +2645,16 @@ fn run_promotion_gates_inner(
                 visibility,
                 reveal_policy,
                 blocking_gate_id,
+            )
+        } else if promotion_cancellation()() {
+            // A cancellation that stopped an earlier gate (a fenced Cook
+            // mission, a signalled worker) launches no further gate (#19844).
+            crate::agent_task_gate::placement::gate_cancelled_before_start_report(
+                index,
+                crate::agent_task_gate::legacy_gate_argv(command),
+                visibility,
+                reveal_policy,
+                GATE_LAUNCH_CANCELLED_STAGE,
             )
         } else {
             emit_promotion_progress(
@@ -3733,7 +3756,7 @@ impl CandidateTreeMismatch {
                 "candidate_sha": self.candidate_sha,
                 "candidate_tree": self.candidate_tree,
                 "destination_tree": self.destination_tree,
-                "recovery": { "action": "fork_replacement" },
+                "recovery": { "action": "replace_checkpoint" },
             }),
         )
         .with_retryable(false)

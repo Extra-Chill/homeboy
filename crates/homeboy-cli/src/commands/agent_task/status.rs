@@ -124,6 +124,9 @@ pub(super) fn resolve_cook_reader_target(
 }
 
 pub(super) fn status(mut args: StatusArgs) -> CmdResult<Value> {
+    if args.all || !args.more_run_ids.is_empty() {
+        return batch_status(&args);
+    }
     if !args.exact && agent_task_service::is_github_pull_request_url(&args.run_id) {
         let cook_id =
             agent_task_service::resolve_published_cook_id(&args.run_id)?.ok_or_else(|| {
@@ -140,6 +143,22 @@ pub(super) fn status(mut args: StatusArgs) -> CmdResult<Value> {
         return Ok((value, code));
     }
     status_by_id(args)
+}
+
+/// `status --all` and `status <id> <id> ...`: one compact row per Cook from a
+/// single durable store read, with no runner or network probe (#19789).
+fn batch_status(args: &StatusArgs) -> CmdResult<Value> {
+    let selection = if args.all {
+        agent_task_service::CookStatusBatchSelection::ActiveAndRecent
+    } else {
+        agent_task_service::CookStatusBatchSelection::Ids(
+            std::iter::once(args.run_id.clone())
+                .chain(args.more_run_ids.iter().cloned())
+                .collect(),
+        )
+    };
+    let report = agent_task_service::cook_status_batch(&selection)?;
+    Ok((serde_json::to_value(report).unwrap_or(Value::Null), 0))
 }
 
 fn status_by_id(args: StatusArgs) -> CmdResult<Value> {
@@ -375,6 +394,8 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
             value["lab_staging_diagnostic"] = collected_diagnostic_value(diagnostic);
         }
         attach_gate_failure(&mut value, &record);
+        // The decisive attempt's evidence, as `diagnose` reads it (#19838).
+        attach_recorded_gate_and_hydration_evidence(&mut value, outcome);
         attach_recovery_step(&mut value, &record);
         attach_local_dispatch_wait(&mut value, &record);
         attach_pre_provider_wait(&mut value, &record);

@@ -83,12 +83,11 @@ use super::super::cook_baseline::git_output;
 use super::super::cook_pre_execution::recover_recipe_attempt_with_stores;
 use super::super::cook_promotion::{
     canonical_cook_recovery_run_id, cook_finalization_options,
-    cook_finalization_options_with_stores, cook_report, finalize_or_load_cook_pr_with_backend,
-    finalize_or_load_cook_pr_with_backend_with_stores, mark_replacement_gate_execution_started,
+    cook_finalization_options_with_stores, cook_report, mark_replacement_gate_execution_started,
     mark_replacement_gate_job_submitted, persisted_promotion_for_attempt,
     persisted_promotion_for_attempt_in_store, promote_attempt_in_store,
-    promote_or_load_attempt_in_store, recover_cook_pr_with_backend,
-    recover_cook_pr_with_backend_and_review_form, AgentTaskSuppliedReviewForm, CookReportInput,
+    promote_or_load_attempt_in_store, publish_cook_candidate, AgentTaskSuppliedReviewForm,
+    CookPublication, CookReportInput, CookStores,
 };
 use super::super::execution_step::execution_step_fixtures::{
     current_intent, kill_test_child_at_marker, step_harness, terminal_delivery, QueuedRunTransport,
@@ -127,6 +126,46 @@ use std::sync::{mpsc, Arc, Barrier, Mutex};
 /// The tests below drive the store-rooted entry points. Resolving the store
 /// once here keeps the ambient lookup in one place and lets the ambient
 /// wrappers be deleted (#7505).
+fn test_publication_stores<'a>(
+    recipe: &'a CookRecipeStore,
+    lifecycle: &'a AgentTaskLifecycleStore,
+) -> CookStores<'a> {
+    CookStores { recipe, lifecycle }
+}
+
+fn test_publish_with_review_inputs(
+    run_id: &str,
+    request: &crate::agent_task_service::CookPublishRequest,
+    preflight: bool,
+    backend: &mut impl AgentTaskPrFinalizationBackend,
+) -> Result<Value> {
+    test_publish_recovery(run_id, request, preflight, backend, &mut |args| {
+        panic!("unexpected tracker call {args:?}")
+    })
+}
+
+fn test_publish_recovery(
+    run_id: &str,
+    request: &crate::agent_task_service::CookPublishRequest,
+    preflight: bool,
+    backend: &mut impl AgentTaskPrFinalizationBackend,
+    tracker: &mut dyn FnMut(&[&str]) -> Result<String>,
+) -> Result<Value> {
+    publish_cook_candidate(
+        run_id,
+        CookPublication::Recovery {
+            request,
+            preflight,
+            tracker,
+        },
+        backend,
+        test_publication_stores(
+            &CookRecipeStore::from_current_data_root()?,
+            &test_lifecycle_store(),
+        ),
+    )
+}
+
 fn test_lifecycle_store() -> AgentTaskLifecycleStore {
     AgentTaskLifecycleStore::from_environment().expect("lifecycle store")
 }
@@ -408,6 +447,7 @@ fn test_review_form() -> crate::agent_task_review_dossier::AiFilledReviewForm {
         used_for: String::new(),
         evidence: Vec::new(),
         evidence_required: false,
+        template_checks: Vec::new(),
         pr_title: "fix(agent-task): guard the reload render path".to_string(),
         summary: "Close the issue by guarding the reload path.".to_string(),
         what_changed: vec!["Add a null guard in the render path.".to_string()],
@@ -1875,8 +1915,10 @@ fn normal_cook_promotion_uses_admitted_policy_evidence_after_policy_mutation() {
     normal_cook_promotion_fixture(false);
 }
 
+/// #19844: a Cook cancel fences a running terminal continuation: its live
+/// gate is cancelled and its remaining gate never launches.
 #[test]
-fn cook_promotion_cancel_terminates_live_gate() {
+fn cook_continuation_cancellation_stops_its_live_gate_and_launches_no_next_gate() {
     normal_cook_promotion_fixture(true);
 }
 
@@ -2093,22 +2135,28 @@ fn cook_invalid_review_form_draft_carries_the_agent_form_not_placeholders() {
             "\u{1b}[32m✓\u{1b}[39m 412 tests passed https://linear.app/private".to_string();
         // The form's prose title is not conventional, and no release type is
         // synthesized for it (#19674): publication asks for `--title`.
-        let refused = finalize_or_load_cook_pr_with_backend(
-            &options,
+        let refused = publish_cook_candidate(
             &run_id,
-            &promotion,
+            CookPublication::Automatic(&options, &promotion),
             &mut fixture.backend,
+            test_publication_stores(
+                &CookRecipeStore::from_current_data_root().unwrap(),
+                &test_lifecycle_store(),
+            ),
         )
         .expect_err("a non-conventional title must not be prefixed with `fix:`")
         .to_string();
         assert!(refused.contains("--title"), "{refused}");
         options.finalization.title =
             "fix(preview): keep categories when pulling without backup".to_string();
-        let receipt = finalize_or_load_cook_pr_with_backend(
-            &options,
+        let receipt = publish_cook_candidate(
             &run_id,
-            &promotion,
+            CookPublication::Automatic(&options, &promotion),
             &mut fixture.backend,
+            test_publication_stores(
+                &CookRecipeStore::from_current_data_root().unwrap(),
+                &test_lifecycle_store(),
+            ),
         )
         .expect("an invalid form still publishes the green candidate as a draft");
         assert_eq!(receipt["status"], "draft_published");
@@ -3896,7 +3944,9 @@ fn cleared_reserve_pressure_cook_context_offers_retry() {
         let context = report.failure_context.unwrap();
         assert_eq!(
             context.recovery_step,
-            Some(super::super::CookRecoveryStep::Retry)
+            Some(super::super::CookRecoveryStep::Retry {
+                replaces_checkpoint: false
+            })
         );
     });
 }
@@ -4561,7 +4611,12 @@ impl CandidateAdoptionFixture {
 }
 
 #[test]
-fn baseline_admission_records_failure_set_and_reuses_base_observation() {
+fn cook_baseline_admission_reuses_completed_observation_across_cooks() {
+    use crate::agent_task_gate::{
+        AgentTaskGateInputSource, AgentTaskGateRevealPolicy, AgentTaskGateVisibility,
+    };
+    use sha2::{Digest, Sha256};
+
     homeboy_core::test_support::with_isolated_home(|_| {
         let mut fixture = CandidateAdoptionFixture::new("baseline-admission", 1, 0, true, None);
         let counter = fixture.source.parent().unwrap().join("baseline-counter");
@@ -4572,6 +4627,15 @@ fn baseline_admission_records_failure_set_and_reuses_base_observation() {
             "echo run >> '{}'; printf 'test A ... FAILED\\n'; exit 1",
             counter.display()
         )];
+        let program = &fixture.options.gates.verify[0];
+        fixture.options.gates.input_sources = vec![AgentTaskGateInputSource {
+            visibility: AgentTaskGateVisibility::Visible,
+            source_kind: "file".into(),
+            path: Some("cook-a/inputs/1-verify.txt".into()),
+            sha256: format!("sha256:{:x}", Sha256::digest(program.as_bytes())),
+            size_bytes: program.len() as u64,
+            redaction_policy: AgentTaskGateRevealPolicy::FullEvidence,
+        }];
         let base = git_output(&fixture.source, &["rev-parse", "HEAD"]).unwrap();
         let store = homeboy_core::observation::store::ObservationStore::open_initialized_at(
             fixture.source.parent().unwrap().join("baseline.sqlite"),
@@ -4585,9 +4649,24 @@ fn baseline_admission_records_failure_set_and_reuses_base_observation() {
             .unwrap()
             .iter()
             .any(|record| record.as_str().unwrap().contains("A")));
+        let mut second_cook = fixture.options.clone();
+        second_cook.identity.cook_id = "baseline-admission-b".into();
+        second_cook.identity.initial_run_id = "baseline-admission-b-attempt-1".into();
+        second_cook.gates.input_sources[0].path = Some("cook-b/inputs/1-verify.txt".into());
+
+        // Make taking an admission lock impossible. The second Cook must hit
+        // the complete admission record, not just reuse individual gate results
+        // after preparing a base checkout.
+        let lock_root = homeboy_core::artifacts::root()
+            .unwrap()
+            .join("cook-baseline-locks");
+        std::fs::remove_dir_all(&lock_root).unwrap();
+        std::fs::write(&lock_root, []).unwrap();
         let second =
-            super::super::cook_baseline::admit_base_gates(&fixture.options, &store, &base).unwrap();
+            super::super::cook_baseline::admit_base_gates(&second_cook, &store, &base).unwrap();
         assert_eq!(first, second);
+        std::fs::remove_file(&lock_root).unwrap();
+
         // Admission policy changes must not execute an unchanged gate again.
         fixture.options.gates.baseline_policy = crate::agent_task_gate::BaselinePolicy::Strict;
         let strict =
@@ -4697,6 +4776,130 @@ fn candidate_failure_resolves_from_the_admission_baseline_without_retry_or_repla
             .as_deref()
             .unwrap()
             .contains("reused recorded baseline"));
+    });
+}
+
+/// The base gate observation runs beside the provider attempt, not before it
+/// (#19801): starting it returns while the base gate is still running, and a
+/// failed candidate gate waits for that observation and is attributed to the
+/// red base it recorded, with no second base replay.
+#[test]
+fn concurrent_base_observation_does_not_block_dispatch_and_attributes_red_base() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let mut fixture = CandidateAdoptionFixture::new("baseline-concurrent", 1, 0, true, None);
+        let scratch = fixture.source.parent().unwrap().to_path_buf();
+        let counter = scratch.join("baseline-counter");
+        let release = scratch.join("baseline-release");
+        fixture.options.workspace.source_worktree_path = Some(fixture.source.clone());
+        fixture.options.gates.hydrate_dependencies = false;
+        fixture.options.gates.gate_environment.hydrate_dependencies = false;
+        let command = format!(
+            "echo run >> '{}'; while [ ! -f '{}' ]; do sleep 0.05; done; printf 'test A ... FAILED\\n'; exit 1",
+            counter.display(),
+            release.display()
+        );
+        fixture.options.gates.verify = vec![command.clone()];
+        let base = git_output(&fixture.source, &["rev-parse", "HEAD"]).unwrap();
+        let database = scratch.join("baseline.sqlite");
+        let store =
+            homeboy_core::observation::store::ObservationStore::open_initialized_at(&database)
+                .unwrap();
+        let runs = || {
+            std::fs::read_to_string(&counter)
+                .map(|runs| runs.lines().count())
+                .unwrap_or(0)
+        };
+
+        // The candidate's own gate run fails.
+        std::fs::write(&release, "").unwrap();
+        let gate = crate::agent_task_gate::run_gate_command_with_supervision(
+            &fixture.source,
+            1,
+            &command,
+            crate::agent_task_gate::AgentTaskGateVisibility::Visible,
+            crate::agent_task_gate::AgentTaskGateRevealPolicy::FullEvidence,
+            None,
+            None,
+            &fixture.options.gates.gate_environment,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            gate.status,
+            crate::agent_task_gate::AgentTaskGateStatus::Failed
+        );
+        std::fs::remove_file(&release).unwrap();
+        let candidate_runs = runs();
+
+        let (sender, admitted) = std::sync::mpsc::channel();
+        let observation = {
+            let (options, base, database) =
+                (fixture.options.clone(), base.clone(), database.clone());
+            super::super::cook_baseline::observe_base_gates_concurrently(&base.clone(), move || {
+                let store =
+                    homeboy_core::observation::store::ObservationStore::open_initialized_at(
+                        &database,
+                    )
+                    .unwrap();
+                let _ = sender.send(super::super::cook_baseline::admit_base_gates(
+                    &options, &store, &base,
+                ));
+            })
+            .unwrap()
+        };
+        // Starting the observation returned while its base gate is running,
+        // so provider dispatch is not waiting on it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while runs() == candidate_runs && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(runs(), candidate_runs + 1, "the base gate started");
+        assert!(!observation.is_finished(), "the base gate is still running");
+
+        let releaser = {
+            let release = release.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                std::fs::write(release, "").unwrap();
+            })
+        };
+        let mut gates = vec![gate];
+        super::super::compare_gate_failures(
+            &store,
+            &mut gates,
+            1,
+            &fixture.options.gates.repro,
+            &fixture.source,
+            &base,
+            std::time::Duration::from_secs(30),
+            None,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        releaser.join().unwrap();
+        assert!(observation.is_finished());
+        assert_eq!(
+            runs(),
+            candidate_runs + 1,
+            "the comparison waited for the concurrent base run instead of replaying it"
+        );
+        assert_eq!(
+            gates[0].status,
+            crate::agent_task_gate::AgentTaskGateStatus::AcceptedInheritedFailure,
+            "{:#?}",
+            gates[0]
+        );
+        assert!(gates[0]
+            .baseline_comparison
+            .as_ref()
+            .unwrap()
+            .diagnostic
+            .as_deref()
+            .unwrap()
+            .contains("reused recorded baseline"));
+        drop(observation);
+        let admission = admitted.recv().unwrap().unwrap();
+        assert_eq!(admission[0]["status"], "baseline_red");
     });
 }
 
@@ -6354,7 +6557,7 @@ fn cook_recovery_operator_feedback_reaches_dispatch_and_survives_pre_execution_f
         ) -> Result<Option<Value>> {
             assert_eq!(
                 report.step,
-                crate::agent_task_service::CookRecoveryStep::Continue
+                crate::agent_task_service::CookRecoveryStep::Continue { rearm: false }
             );
             Ok(Some(serde_json::json!({"status": "admitted"})))
         }
@@ -6439,9 +6642,11 @@ fn cook_recovery_operator_feedback_reaches_dispatch_and_survives_pre_execution_f
             assert_eq!(
                 report.step,
                 if continue_attempt {
-                    crate::agent_task_service::CookRecoveryStep::Continue
+                    crate::agent_task_service::CookRecoveryStep::Continue { rearm: false }
                 } else {
-                    crate::agent_task_service::CookRecoveryStep::Retry
+                    crate::agent_task_service::CookRecoveryStep::Retry {
+                        replaces_checkpoint: false,
+                    }
                 }
             );
             if continue_attempt {
@@ -6545,10 +6750,7 @@ fn recover_finalizes_the_candidate_of_a_child_whose_handoff_parent_was_cancelled
                 .unwrap();
         assert_eq!(exit, 0, "{report:?}");
         assert!(
-            matches!(
-                report.step,
-                CookRecoveryStep::Continue | CookRecoveryStep::Rearm
-            ),
+            matches!(report.step, CookRecoveryStep::Continue { .. }),
             "{report:?}"
         );
         assert_eq!(report.run_id, attempt);
@@ -6653,7 +6855,12 @@ fn recover_removed_runner_settles_and_dispatches_in_one_call() {
         let (report, exit) =
             crate::agent_task_service::recover_cook(cook, Default::default(), &Recovery).unwrap();
         assert_eq!(exit, 0, "{report:?}");
-        assert_eq!(report.step, CookRecoveryStep::Retry);
+        assert_eq!(
+            report.step,
+            CookRecoveryStep::Retry {
+                replaces_checkpoint: false
+            }
+        );
         assert_ne!(report.run_id, *run);
         assert_eq!(
             agent_task_lifecycle::exact_record(&report.run_id)
@@ -6754,7 +6961,9 @@ esac
         assert_eq!(plan.status, "pre_execution_failure");
         assert_eq!(
             plan.step,
-            crate::agent_task_service::CookRecoveryStep::Retry
+            crate::agent_task_service::CookRecoveryStep::Retry {
+                replaces_checkpoint: false
+            }
         );
         let request = ControlPlaneActionRequest {
             schema: CONTROL_PLANE_ACTION_REQUEST_SCHEMA.into(),
@@ -7315,7 +7524,7 @@ fn recover_takes_over_abandoned_continuation_claims() {
             assert_eq!(exit, 0);
             assert_eq!(
                 report.step,
-                crate::agent_task_service::CookRecoveryStep::Continue
+                crate::agent_task_service::CookRecoveryStep::Continue { rearm: false }
             );
             assert!(
                 recipes
@@ -7336,12 +7545,16 @@ fn zero_execution_pre_execution_failure_recovers_by_retrying_its_recipe() {
         (
             "retryable substrate failure",
             true,
-            crate::agent_task_service::CookRecoveryStep::Retry,
+            crate::agent_task_service::CookRecoveryStep::Retry {
+                replaces_checkpoint: false,
+            },
         ),
         (
             "non-retryable materialization failure",
             false,
-            crate::agent_task_service::CookRecoveryStep::Retry,
+            crate::agent_task_service::CookRecoveryStep::Retry {
+                replaces_checkpoint: false,
+            },
         ),
     ] {
         homeboy_core::test_support::with_isolated_home(|_| {
@@ -7424,7 +7637,9 @@ fn lab_pre_execution_retry_preserves_admitted_placement_and_accepts_projected_st
 
         assert_eq!(
             recover_preflight_step(&options.identity.cook_id),
-            super::super::CookRecoveryStep::Retry
+            super::super::CookRecoveryStep::Retry {
+                replaces_checkpoint: false
+            }
         );
         crate::agent_task_service::retry_admission(&options.identity.initial_run_id).unwrap();
         let source = agent_task_lifecycle::exact_record(&options.identity.initial_run_id).unwrap();
@@ -11026,7 +11241,10 @@ fn regate_with_gates(
     super::super::cook_promotion::regate_candidate_gates(
         &run_id,
         gates,
-        authorization.to_string(),
+        (
+            crate::agent_task_service::ReplacementGateProofKind::Replaced,
+            authorization.to_string(),
+        ),
         None,
     )
 }
@@ -11209,6 +11427,66 @@ fn persist_deferred_fixture(run_id: &str) {
     test_lifecycle_store()
         .record_promotion(run_id, serde_json::to_value(promotion).unwrap())
         .unwrap();
+}
+
+#[test]
+fn recover_refuses_to_repeat_a_wall_clock_timeout_without_a_raised_budget() {
+    use crate::agent_task_service::{recover_cook, CookRecoveryRequest, CookRegateInputs};
+    with_corrected_gate_failure(false, |options, _| {
+        let run_id = &options.identity.initial_run_id;
+        persist_deferred_fixture(run_id);
+        let mut promotion = persisted_promotion_for_attempt(run_id).unwrap().unwrap();
+        let gate = &mut promotion.deterministic_gates[0];
+        gate.termination = crate::agent_task_gate::AgentTaskGateTermination::TimedOut;
+        gate.timeout = Some(crate::agent_task_gate::GateTimeoutEvidence::new(
+            Duration::from_secs(3600),
+            crate::agent_task_gate::GateTimeoutSource::Flag,
+            Duration::from_secs(3603),
+        ));
+        promotion.normalize_gate_outcome();
+        test_lifecycle_store()
+            .record_promotion(run_id, serde_json::to_value(promotion).unwrap())
+            .unwrap();
+
+        for (regate, seconds) in [(false, None), (true, None), (true, Some(3600))] {
+            let error = recover_cook(
+                run_id,
+                CookRecoveryRequest {
+                    regate,
+                    regate_inputs: CookRegateInputs {
+                        gate_timeout_seconds: seconds,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                &ReplacementOnlyRecoveryPerformer,
+            )
+            .unwrap_err();
+            assert!(
+                error.message.contains("without a higher limit"),
+                "{error:?}"
+            );
+            assert!(
+                error.message.contains("--gate-timeout-seconds 7206"),
+                "{error:?}"
+            );
+        }
+        let (_, exit) = recover_cook(
+            run_id,
+            CookRecoveryRequest {
+                preflight: true,
+                regate: true,
+                regate_inputs: CookRegateInputs {
+                    gate_timeout_seconds: Some(3601),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            &ReplacementOnlyRecoveryPerformer,
+        )
+        .unwrap();
+        assert_eq!(exit, 0);
+    });
 }
 
 /// #19427: the provider committed a candidate, then gate dispatch failed with a
@@ -11403,7 +11681,7 @@ fn recover_selects_regate_only_for_unjudged_complete_candidates() {
         (Gate::Unavailable, CookRecoveryStep::Regate),
         (Gate::Deferred, CookRecoveryStep::Regate),
         (Gate::Skipped, CookRecoveryStep::Regate),
-        (Gate::Failed, CookRecoveryStep::Continue),
+        (Gate::Failed, CookRecoveryStep::Continue { rearm: false }),
     ] {
         with_corrected_gate_failure(false, |options, _| {
             let run = &options.identity.initial_run_id;
@@ -11486,11 +11764,15 @@ fn recover_stops_when_recovery_reproduces_the_same_deterministic_blocker() {
 
         let (first, exit) = recover(CookRecoveryRequest::default()).unwrap();
         assert_eq!(exit, 0, "{first:#?}");
-        assert_eq!(first.step, CookRecoveryStep::Continue);
+        assert_eq!(first.step, CookRecoveryStep::Continue { rearm: false });
         assert_eq!(admitted(), 1);
         // Until the admitted step re-runs the gates, nothing was reproduced.
         let plan = crate::agent_task_service::plan_cook_recovery(cook).unwrap();
-        assert_eq!(plan.step, CookRecoveryStep::Continue, "{plan:?}");
+        assert_eq!(
+            plan.step,
+            CookRecoveryStep::Continue { rearm: false },
+            "{plan:?}"
+        );
 
         // The continuation gates the same candidate and fails the same gate.
         let mut promotion =
@@ -11782,6 +12064,10 @@ fn failed_or_deferred_candidate_regates_with_operator_gates_and_publishes() {
             );
             let stored = persisted_promotion_for_attempt(run_id).unwrap().unwrap();
             assert!(stored.finalization_eligible(), "deferred={deferred}");
+            assert_eq!(
+                stored.provenance["replacement_gate_proof"]["kind"],
+                "replaced"
+            );
             let authorization = stored.provenance["replacement_gate_proof"]
                 ["operator_authorization"]
                 .as_str()
@@ -11801,13 +12087,14 @@ fn failed_or_deferred_candidate_regates_with_operator_gates_and_publishes() {
                 &recipe_store,
                 &store,
                 |store, options, run_id, promotion| {
-                    finalize_or_load_cook_pr_with_backend_with_stores(
-                        &recipe_store,
-                        store,
-                        options,
+                    publish_cook_candidate(
                         run_id,
-                        promotion,
+                        CookPublication::Automatic(options, promotion),
                         &mut backend,
+                        CookStores {
+                            recipe: &recipe_store,
+                            lifecycle: store,
+                        },
                     )
                 },
                 &noop_cook_progress_observer,
@@ -12705,8 +12992,7 @@ impl crate::agent_task_service::CookRecoveryPerformer for RegatePublishRecoveryP
             hydrate_gate_proof_run_id: Some(run_id.to_string()),
             ..Default::default()
         };
-        let value =
-            recover_cook_pr_with_backend_and_review_form(run_id, request, preflight, &mut backend)?;
+        let value = test_publish_with_review_inputs(run_id, request, preflight, &mut backend)?;
         self.created.set(self.created.get() + backend.create_count);
         self.updated
             .set(self.updated.get() + usize::from(backend.updated));
@@ -13113,6 +13399,10 @@ fn no_progress_killed_candidate_regates_under_operator_budget_and_publishes() {
         assert!(gate_runs() > killed_runs, "the regate ran the gate again");
         let promotion = persisted_promotion_for_attempt(&run_id).unwrap().unwrap();
         assert!(promotion.finalization_eligible(), "{promotion:#?}");
+        assert_eq!(
+            promotion.provenance["replacement_gate_proof"]["kind"],
+            "declared"
+        );
         let authorization = promotion.provenance["replacement_gate_proof"]
             ["operator_authorization"]
             .as_str()
@@ -13321,13 +13611,14 @@ fn corrected_gate_guided_continuation_publishes_without_provider_redispatch_and_
                 &recipe_store,
                 &lifecycle_store,
                 |store, options, run_id, promotion| {
-                    finalize_or_load_cook_pr_with_backend_with_stores(
-                        &recipe_store,
-                        store,
-                        options,
+                    publish_cook_candidate(
                         run_id,
-                        promotion,
+                        CookPublication::Automatic(options, promotion),
                         &mut backend,
+                        CookStores {
+                            recipe: &recipe_store,
+                            lifecycle: store,
+                        },
                     )
                 },
                 &noop_cook_progress_observer,
@@ -13431,7 +13722,10 @@ fn live_replacement_gate_fence_owner_vetoes_regate_without_rerunning() {
                 verify: vec![format!("printf ran > {}", gate_log.display())],
                 ..Default::default()
             },
-            "Chris approved corrected gate evidence".to_string(),
+            (
+                crate::agent_task_service::ReplacementGateProofKind::Replaced,
+                "Chris approved corrected gate evidence".to_string(),
+            ),
             Some("Chris approved rerunning after the interrupted executor".to_string()),
         )
         .expect_err("a live interrupted owner must veto an authorized rerun");
@@ -13619,13 +13913,14 @@ fn finalization_dossier_and_backend_hydration_use_explicit_lifecycle_store() {
             synthetic_gate_proof: Some(promotion.clone()),
             ..Default::default()
         };
-        let finalization = finalize_or_load_cook_pr_with_backend_with_stores(
-            recipe_store,
-            lifecycle_store,
-            options,
+        let finalization = publish_cook_candidate(
             run_id,
-            &promotion,
+            CookPublication::Automatic(options, &promotion),
             &mut backend,
+            CookStores {
+                recipe: recipe_store,
+                lifecycle: lifecycle_store,
+            },
         )
         .unwrap();
 
@@ -13817,8 +14112,16 @@ fn cook_publishes_task_worktree_that_predates_controller_manifest() {
             commit_real: true,
             ..Default::default()
         };
-        finalize_or_load_cook_pr_with_backend(&options, run_id, &promotion, &mut backend)
-            .expect("publish the verified candidate from its manifest-less base");
+        publish_cook_candidate(
+            run_id,
+            CookPublication::Automatic(&options, &promotion),
+            &mut backend,
+            test_publication_stores(
+                &CookRecipeStore::from_current_data_root().unwrap(),
+                &test_lifecycle_store(),
+            ),
+        )
+        .expect("publish the verified candidate from its manifest-less base");
         assert!(backend.created);
         let published = backend.pushed_sha.as_deref().expect("published commit");
         assert_eq!(
@@ -13880,11 +14183,14 @@ fn interrupted_attempt_does_not_change_the_only_substantive_disclosure() {
         seed_review_form_aggregate(second_run_id, &second_plan);
 
         let mut backend = CaptureBackend::default();
-        finalize_or_load_cook_pr_with_backend(
-            &options,
+        publish_cook_candidate(
             second_run_id,
-            &promotion(second_run_id),
+            CookPublication::Automatic(&options, &promotion(second_run_id)),
             &mut backend,
+            test_publication_stores(
+                &CookRecipeStore::from_current_data_root().unwrap(),
+                &test_lifecycle_store(),
+            ),
         )
         .expect("finalize the only authenticated implementation");
 
@@ -13981,11 +14287,14 @@ fn green_retry_after_verified_no_change_attempt_finalizes_its_contribution_chain
             .expect("persist no-change promotion");
         };
         let assert_binding_fails_closed = |reason: &str| {
-            let error = finalize_or_load_cook_pr_with_backend(
-                &options,
+            let error = publish_cook_candidate(
                 green_run_id,
-                &promotion(green_run_id),
+                CookPublication::Automatic(&options, &promotion(green_run_id)),
                 &mut CaptureBackend::default(),
+                test_publication_stores(
+                    &CookRecipeStore::from_current_data_root().unwrap(),
+                    &test_lifecycle_store(),
+                ),
             )
             .expect_err(reason);
             assert!(
@@ -14017,11 +14326,14 @@ fn green_retry_after_verified_no_change_attempt_finalizes_its_contribution_chain
         record_unchanged_promotion(&unchanged_promotion);
 
         let mut backend = CaptureBackend::default();
-        finalize_or_load_cook_pr_with_backend(
-            &options,
+        publish_cook_candidate(
             green_run_id,
-            &promotion(green_run_id),
+            CookPublication::Automatic(&options, &promotion(green_run_id)),
             &mut backend,
+            test_publication_stores(
+                &CookRecipeStore::from_current_data_root().unwrap(),
+                &test_lifecycle_store(),
+            ),
         )
         .expect("a green candidate after a verified no-change attempt finalizes");
         for expected in [
@@ -14096,8 +14408,7 @@ impl crate::agent_task_service::CookRecoveryPerformer for CapturePublishRecovery
             synthetic_gate_proof: Some(self.gate_proof.clone()),
             ..Default::default()
         };
-        let value =
-            recover_cook_pr_with_backend_and_review_form(run_id, request, preflight, &mut backend)?;
+        let value = test_publish_with_review_inputs(run_id, request, preflight, &mut backend)?;
         self.created.set(self.created.get() || backend.created);
         self.pushed.set(self.pushed.get() || backend.pushed);
         self.draft.set(self.draft.get() || backend.draft);
@@ -14149,29 +14460,13 @@ fn operator_verified_incomplete_cook_publishes_complete() {
             ..Default::default()
         };
         // No persisted green proof means no attestation and no publication.
-        assert!(
-            super::super::cook_promotion::publish_operator_verified_cook_with(
-                run_id,
-                &request,
-                false,
-                &mut backend
-            )
-            .is_err()
-        );
+        assert!(test_publish_with_review_inputs(run_id, &request, false, &mut backend).is_err());
         assert!(!backend.created);
         let mut failed = promotion.clone();
         failed.deterministic_gates[0].status = crate::agent_task_gate::AgentTaskGateStatus::Failed;
         agent_task_lifecycle::record_promotion(run_id, serde_json::to_value(&failed).unwrap())
             .unwrap();
-        assert!(
-            super::super::cook_promotion::publish_operator_verified_cook_with(
-                run_id,
-                &request,
-                false,
-                &mut backend
-            )
-            .is_err()
-        );
+        assert!(test_publish_with_review_inputs(run_id, &request, false, &mut backend).is_err());
         assert!(test_lifecycle_store()
             .read_record(run_id)
             .unwrap()
@@ -14188,18 +14483,13 @@ fn operator_verified_incomplete_cook_publishes_complete() {
         assert!(timed_out.status.gate_deferred());
         agent_task_lifecycle::record_promotion(run_id, serde_json::to_value(&timed_out).unwrap())
             .unwrap();
-        let error = super::super::cook_promotion::publish_operator_verified_cook_with(
-            run_id,
-            &request,
-            false,
-            &mut backend,
-        )
-        .unwrap_err();
+        let error =
+            test_publish_with_review_inputs(run_id, &request, false, &mut backend).unwrap_err();
         assert!(
             error.message.contains("--regate [--verify '<COMMAND>']"),
             "{error:?}"
         );
-        let partial = super::super::cook_promotion::publish_partial_cook_with(
+        let partial = test_publish_recovery(
             run_id,
             &crate::agent_task_service::CookPublishRequest {
                 partial: true,
@@ -14218,9 +14508,7 @@ fn operator_verified_incomplete_cook_publishes_complete() {
         agent_task_lifecycle::record_promotion(run_id, serde_json::to_value(&promotion).unwrap())
             .unwrap();
         let publish = |preflight, backend: &mut CaptureBackend| {
-            super::super::cook_promotion::publish_operator_verified_cook_with(
-                run_id, &request, preflight, backend,
-            )
+            test_publish_with_review_inputs(run_id, &request, preflight, backend)
         };
         // Unrenderable evidence is refused before the immutable receipt is written.
         // Even valid operator evidence must not reserve the route if the
@@ -14241,33 +14529,22 @@ fn operator_verified_incomplete_cook_publishes_complete() {
             evidence: Some("passed </details>".into()),
             ..Default::default()
         };
-        assert!(
-            super::super::cook_promotion::publish_operator_verified_cook_with(
-                run_id,
-                &markup,
-                false,
-                &mut backend
-            )
-            .is_err()
-        );
+        assert!(test_publish_with_review_inputs(run_id, &markup, false, &mut backend).is_err());
         assert!(test_lifecycle_store()
             .read_record(run_id)
             .unwrap()
             .metadata
             .get("operator_acceptance")
             .is_none());
-        assert_eq!(
-            publish(true, &mut backend).unwrap().0["status"],
-            "validated"
-        );
+        assert_eq!(publish(true, &mut backend).unwrap()["status"], "validated");
         assert!(test_lifecycle_store()
             .read_record(run_id)
             .unwrap()
             .metadata
             .get("operator_acceptance")
             .is_none());
-        let (result, code) = publish(false, &mut backend).unwrap();
-        assert_eq!(code, 0, "{result}");
+        let result = publish(false, &mut backend).unwrap();
+        assert_eq!(result["status"], "review_ready");
         assert_eq!(backend.create_count, 1);
         assert!(backend.body.contains("## Evidence"), "{}", backend.body);
         assert!(
@@ -14351,14 +14628,9 @@ fn green_incomplete_cook_publishes_partial_and_tracks_remaining_scope() {
             partial: true,
             ..Default::default()
         };
-        let error = super::super::cook_promotion::publish_partial_cook_with(
-            run_id,
-            &partial,
-            false,
-            &mut backend,
-            &mut invalid_tracker,
-        )
-        .unwrap_err();
+        let error =
+            test_publish_recovery(run_id, &partial, false, &mut backend, &mut invalid_tracker)
+                .unwrap_err();
         assert!(error.attributed_message().contains("evidence"), "{error:?}");
         assert!(!backend.pushed);
         assert!(test_lifecycle_store()
@@ -14378,7 +14650,7 @@ fn green_incomplete_cook_publishes_partial_and_tracks_remaining_scope() {
                 other => panic!("unexpected tracker operation {other}"),
             }
         };
-        let (result, code) = super::super::cook_promotion::publish_partial_cook_with(
+        let result = test_publish_recovery(
             run_id,
             &crate::agent_task_service::CookPublishRequest {
                 partial: true,
@@ -14389,7 +14661,6 @@ fn green_incomplete_cook_publishes_partial_and_tracks_remaining_scope() {
             &mut tracker,
         )
         .unwrap();
-        assert_eq!(code, 0, "{result}");
         assert_eq!(result["status"], "succeeded_partial");
         let record = agent_task_lifecycle::reconcile_status(run_id).unwrap();
         assert_eq!(
@@ -14432,7 +14703,7 @@ fn green_incomplete_cook_publishes_partial_and_tracks_remaining_scope() {
                 .map(|body| serde_json::json!({"body": body})).collect::<Vec<_>>()})
             .to_string())
         };
-        super::super::cook_promotion::publish_partial_cook_with(
+        test_publish_recovery(
             run_id,
             &crate::agent_task_service::CookPublishRequest {
                 partial: true,
@@ -14547,11 +14818,14 @@ fn every_publish_entry_makes_the_same_candidate_proof_decision() {
                 (
                     "cook finalize",
                     refusal(
-                        finalize_or_load_cook_pr_with_backend(
-                            &options,
+                        publish_cook_candidate(
                             run_id,
-                            candidate,
+                            CookPublication::Automatic(&options, candidate),
                             &mut backend(),
+                            test_publication_stores(
+                                &CookRecipeStore::from_current_data_root().unwrap(),
+                                &test_lifecycle_store(),
+                            ),
                         )
                         .map(drop),
                     ),
@@ -14559,7 +14833,7 @@ fn every_publish_entry_makes_the_same_candidate_proof_decision() {
                 (
                     "recover publish",
                     refusal(
-                        recover_cook_pr_with_backend_and_review_form(
+                        test_publish_with_review_inputs(
                             run_id,
                             &Default::default(),
                             true,
@@ -14571,7 +14845,7 @@ fn every_publish_entry_makes_the_same_candidate_proof_decision() {
                 (
                     "publish evidence",
                     refusal(
-                        super::super::cook_promotion::publish_operator_verified_cook_with(
+                        test_publish_with_review_inputs(
                             run_id,
                             &crate::agent_task_service::CookPublishRequest {
                                 evidence: Some("Live acceptance passed.".into()),
@@ -14586,7 +14860,7 @@ fn every_publish_entry_makes_the_same_candidate_proof_decision() {
                 (
                     "publish partial",
                     refusal(
-                        super::super::cook_promotion::publish_partial_cook_with(
+                        test_publish_recovery(
                             run_id,
                             &crate::agent_task_service::CookPublishRequest {
                                 partial: true,
@@ -15041,7 +15315,7 @@ fn replay_failing_before_materialization_surfaces_its_cause_and_stays_recoverabl
         assert!(context.recovery_legal, "{context:#?}");
         assert_eq!(
             context.recovery_step,
-            Some(crate::agent_task_service::CookRecoveryStep::Continue)
+            Some(crate::agent_task_service::CookRecoveryStep::Continue { rearm: false })
         );
         assert!(
             !context.recovery_reason.contains("Start a fresh Cook"),
@@ -15067,7 +15341,7 @@ fn replay_failing_before_materialization_surfaces_its_cause_and_stays_recoverabl
         assert_eq!(plan.run_id, options.identity.initial_run_id);
         assert_eq!(
             plan.step,
-            crate::agent_task_service::CookRecoveryStep::Continue
+            crate::agent_task_service::CookRecoveryStep::Continue { rearm: false }
         );
 
         // The exact attempt materializes from the recipe alone.
@@ -15081,7 +15355,7 @@ fn replay_failing_before_materialization_surfaces_its_cause_and_stays_recoverabl
 }
 
 #[test]
-fn exact_checkpoint_destination_mismatch_projects_a_fork_replacement_response() {
+fn exact_checkpoint_destination_mismatch_projects_a_replace_checkpoint_response() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let cook_id = "cook-checkpoint-destination-mismatch";
         let options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
@@ -15127,7 +15401,7 @@ fn exact_checkpoint_destination_mismatch_projects_a_fork_replacement_response() 
                 "code": "ValidationInvalidArgument",
                 "details": {
                     "field": "promotion",
-                    "recovery": { "action": "fork_replacement" },
+                    "recovery": { "action": "replace_checkpoint" },
                 },
                 "deepest_cause": {
                     "code": "validation.invalid_argument",
@@ -15154,7 +15428,7 @@ fn exact_checkpoint_destination_mismatch_projects_a_fork_replacement_response() 
 
         assert_eq!(context.phase, "promotion");
         assert!(context.legal_actions.iter().any(|action| {
-            action.action == "fork_replacement"
+            action.action == "retry"
                 && action.command
                     == format!(
                         "homeboy agent-task recover {}",
@@ -15326,6 +15600,48 @@ fn dependency_tool_preflight_is_a_noop_without_dependencies() {
         assert!(super::dependency_tool_preflight_error(&options)
             .expect("absent workspace")
             .is_none());
+    });
+}
+
+#[test]
+fn lab_hydration_package_manager_does_not_probe_the_controller() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("homeboy.json"), r#"{"id":"fixture-deps","deps":{"provider":"pnpm","commands":{"install":{"argv":["pnpm","install"]}}}}"#).unwrap();
+        std::fs::write(
+            workspace.path().join("package.json"),
+            r#"{"name":"fixture","packageManager":"pnpm@12.22.0"}"#,
+        )
+        .unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let marker = bin.path().join("probed");
+        homeboy_test_support::write_executable(
+            &bin.path().join("pnpm"),
+            "#!/bin/sh\n: > \"${0%/*}/probed\"\necho 1.2.3\n",
+            0o755,
+        )
+        .unwrap();
+        let path = std::env::join_paths(std::iter::once(bin.path().to_path_buf()).chain(
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+        ))
+        .unwrap();
+        let _path = homeboy_core::test_support::EnvVarGuard::set("PATH", path);
+
+        let mut options = compile_options("dependency-tool-placement");
+        options.workspace.source_worktree_path = Some(workspace.path().to_path_buf());
+        options.gates.gate_environment.lab_runner = Some("fixture-lab".into());
+        assert!(super::dependency_tool_preflight_error(&options)
+            .unwrap()
+            .is_none());
+        assert!(!marker.exists());
+
+        options.gates.gate_environment.lab_runner = None;
+        let error = super::dependency_tool_preflight_error(&options)
+            .unwrap()
+            .expect("local version mismatch");
+        assert_eq!(error.code, homeboy_core::ErrorCode::DependencyStepFailed);
+        assert!(error.message.contains("pnpm 1.2.3"), "{error}");
+        assert!(marker.exists());
     });
 }
 
@@ -16098,13 +16414,15 @@ fn run_cook_preserves_prior_failed_candidate_before_detached_dispatch() {
 fn commit_message_finalization_options(
     commit_message: &str,
 ) -> crate::agent_task_finalization::AgentTaskPrFinalizationOptions {
-    finalization_options_for_task(commit_message, None, Vec::new())
+    finalization_options_for_task(commit_message, None, Vec::new(), None, None)
 }
 
 fn finalization_options_for_task(
     commit_message: &str,
     origin: Option<&str>,
     source_refs: Vec<String>,
+    prompt: Option<&str>,
+    task_body: Option<&str>,
 ) -> crate::agent_task_finalization::AgentTaskPrFinalizationOptions {
     let recipe_context = homeboy_core::test_support::HermeticTestContext::new();
     let lifecycle_context = homeboy_core::test_support::HermeticTestContext::new();
@@ -16121,6 +16439,16 @@ fn finalization_options_for_task(
     options.finalization.title.clear();
     options.finalization.commit_message = commit_message.to_string();
     options.workspace.source_refs = source_refs;
+    let task = &mut options.identity.initial_plan.tasks[0];
+    if let Some(prompt) = prompt {
+        task.instructions = prompt.to_string();
+    }
+    if let Some(body) = task_body {
+        crate::agent_task_prompt_template::merge_homeboy_facts(
+            task,
+            serde_json::json!({ "task_source": { "body": body } }),
+        );
+    }
     if let Some(origin) = origin {
         git_output(target.path(), &["init", "-q"]).expect("init destination checkout");
         git_output(target.path(), &["remote", "add", "origin", origin]).expect("add origin");
@@ -16157,6 +16485,60 @@ fn finalization_options_for_task(
 }
 
 #[test]
+fn agent_task_review_dossier_keeps_explicit_closures_without_repro() {
+    use crate::agent_task_review_dossier::{
+        render_review_dossier_for_worktree, AgentTaskReviewRepro,
+    };
+
+    let issue = "https://github.com/Extra-Chill/homeboy/issues/7";
+    for (prompt, task_body, expected) in [
+        (
+            Some("Implement the change.\n\nCloses #7"),
+            None,
+            "Closes #7",
+        ),
+        (None, Some("Fixes #7."), "Closes #7"),
+        (
+            Some("Resolves https://github.com/Extra-Chill/homeboy/issues/7."),
+            None,
+            "Closes #7",
+        ),
+        (Some(issue), None, "Refs #7"),
+    ] {
+        let mut options = finalization_options_for_task(
+            "",
+            Some("https://github.com/Extra-Chill/homeboy.git"),
+            vec![issue.into()],
+            prompt,
+            task_body,
+        );
+        assert_eq!(
+            options.review_dossier.repro,
+            Some(AgentTaskReviewRepro::None)
+        );
+        assert!(crate::agent_task_finalization::settle_task_proof(
+            &mut options.review_dossier
+        ));
+        let worktree = tempfile::tempdir().unwrap();
+        std::fs::write(
+            worktree.path().join("PULL_REQUEST_TEMPLATE.md"),
+            "## Summary\n",
+        )
+        .unwrap();
+        let body = render_review_dossier_for_worktree(
+            &options.review_dossier,
+            &options.review_profile,
+            worktree.path(),
+        );
+        let issue_lines = body
+            .lines()
+            .filter(|line| line.ends_with(" #7"))
+            .collect::<Vec<_>>();
+        assert_eq!(issue_lines, [expected], "{body}");
+    }
+}
+
+#[test]
 fn cook_commit_subject_respects_explicit_message_or_form_title() {
     for (case, input, expected) in [
         ("form title", "", test_review_form().pr_title),
@@ -16182,7 +16564,9 @@ fn recover_retries_a_runner_cancelled_cook_but_not_an_operator_cancelled_one() {
                 "cause": "runner_job_cancelled",
                 "reason": "runner job was cancelled",
             })),
-            Some(crate::agent_task_service::CookRecoveryStep::Retry),
+            Some(crate::agent_task_service::CookRecoveryStep::Retry {
+                replaces_checkpoint: false,
+            }),
         ),
         ("cook-operator-cancelled", None, None),
     ] {
@@ -16479,13 +16863,14 @@ echo https://github.com/example/fixture/pull/1
             let mut ready_options = options.clone();
             ready_options.finalization.publish_incomplete_draft = false;
             assert!(
-                super::super::cook_promotion::finalize_or_load_cook_pr_with_backend_with_stores(
-                    &recipes,
-                    &lifecycle,
-                    &ready_options,
+                publish_cook_candidate(
                     run_id,
-                    &failed,
+                    CookPublication::Automatic(&ready_options, &failed),
                     &mut crate::agent_task_finalization::RealAgentTaskPrFinalizationBackend,
+                    CookStores {
+                        recipe: &recipes,
+                        lifecycle: &lifecycle
+                    }
                 )
                 .is_err(),
                 "gate-failed candidates must not publish without explicit opt-in"
@@ -17553,7 +17938,9 @@ fn cook_lab_workspace_stage_failure_advertises_runtime_refresh_and_retry() {
         // No provider ran, so the recipe replays the attempt once repaired.
         assert_eq!(
             context.recovery_step,
-            Some(crate::agent_task_service::CookRecoveryStep::Retry)
+            Some(crate::agent_task_service::CookRecoveryStep::Retry {
+                replaces_checkpoint: false
+            })
         );
         assert!(context
             .next_actions

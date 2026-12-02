@@ -16,7 +16,78 @@ pub fn gate_failure_projection(promotion: &Value, cancellation: Option<&Value>) 
             Some("failed" | "failure" | "unavailable" | "deferred")
         )
     })?;
+    Some(project_gate(
+        promotion,
+        index,
+        gate,
+        cancellation,
+        GATE_FAILURE_OUTPUT_TAIL_LINES,
+    ))
+}
+
+/// Output lines the rejecting gate's projection retains.
+const GATE_FAILURE_OUTPUT_TAIL_LINES: usize = 40;
+
+/// Output lines each gate in [`gate_failure_summaries`] retains.
+const GATE_FAILURE_SUMMARY_TAIL_LINES: usize = 10;
+
+/// Characters each gate in [`gate_failure_summaries`] retains of its tail.
+const GATE_FAILURE_SUMMARY_TAIL_CHARS: usize = 1024;
+
+/// Every failed or `accepted_inherited_failure` gate, projected like
+/// [`gate_failure_projection`] but bounded to what a status line needs: the
+/// gate, its reason, exit code, a short output tail and the artifact handle
+/// of its full output (#19838).
+pub fn gate_failure_summaries(promotion: &Value) -> Vec<Value> {
+    promotion
+        .get("deterministic_gates")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter(|(_, gate)| {
+            matches!(
+                gate["status"].as_str(),
+                Some("failed" | "failure" | "accepted_inherited_failure")
+            )
+        })
+        .map(|(index, gate)| {
+            let failure = project_gate(
+                promotion,
+                index,
+                gate,
+                None,
+                GATE_FAILURE_SUMMARY_TAIL_LINES,
+            );
+            let tail = failure["output_tail"].as_str().map(|tail| {
+                let skip = tail
+                    .chars()
+                    .count()
+                    .saturating_sub(GATE_FAILURE_SUMMARY_TAIL_CHARS);
+                tail.chars().skip(skip).collect::<String>()
+            });
+            json!({
+                "gate": failure["gate"],
+                "reason": failure["reason"],
+                "command": failure["command"],
+                "exit_code": failure["exit_code"],
+                "message": failure["message"],
+                "output_tail": tail,
+                "artifact": failure["artifact"],
+            })
+        })
+        .collect()
+}
+
+fn project_gate(
+    promotion: &Value,
+    index: usize,
+    gate: &Value,
+    cancellation: Option<&Value>,
+    tail_lines: usize,
+) -> Value {
     let text = |path: &str| gate.pointer(path).and_then(Value::as_str);
+    let inherited = text("/status") == Some("accepted_inherited_failure");
     let unavailable = matches!(text("/status"), Some("unavailable" | "deferred"));
     // A gate whose environment failed before a verdict (a Homeboy setup error,
     // a missing tool, disk exhaustion) is infrastructure, not a candidate
@@ -40,6 +111,8 @@ pub fn gate_failure_projection(promotion: &Value, cancellation: Option<&Value>) 
         "gate_environment_unavailable"
     } else if matches!(termination, "timed_out" | "no_progress" | "cancelled") {
         termination
+    } else if inherited {
+        "accepted_inherited_failure"
     } else if text("/baseline_comparison/result") == Some("baseline_red")
         || promotion["reason_code"] == "baseline_red"
     {
@@ -97,7 +170,9 @@ pub fn gate_failure_projection(promotion: &Value, cancellation: Option<&Value>) 
         };
         let plain = strip_escaped_ansi(&crate::agent_task_review_dossier::plain_text(&combined));
         let lines = plain.lines().collect::<Vec<_>>();
-        homeboy_core::redaction::redact_string(&lines[lines.len().saturating_sub(40)..].join("\n"))
+        homeboy_core::redaction::redact_string(
+            &lines[lines.len().saturating_sub(tail_lines)..].join("\n"),
+        )
     });
     let transport = (unavailable && fenced.is_none())
         .then(|| transport_diagnostic(&gate["lab_receipt"]))
@@ -132,14 +207,24 @@ pub fn gate_failure_projection(promotion: &Value, cancellation: Option<&Value>) 
             cancel["actor"].as_str().unwrap_or("operator"),
             cancel["at"].as_str().unwrap_or("unknown time")
         )),
-        (None, None) => text("/failure_evidence/summary")
-            .filter(|summary| !summary.trim().is_empty())
-            .map(homeboy_core::redaction::redact_string),
+        (None, None) => {
+            let summary = text("/failure_evidence/summary")
+                .filter(|summary| !summary.trim().is_empty())
+                .map(homeboy_core::redaction::redact_string);
+            // An accepted inherited failure is one the baseline shares.
+            match (inherited, summary) {
+                (true, Some(summary)) => {
+                    Some(format!("the baseline failed the same way: {summary}"))
+                }
+                (true, None) => Some("the baseline failed the same way".to_string()),
+                (false, summary) => summary,
+            }
+        }
     };
     let test_counts = revealed
         .then(|| nested.as_ref().and_then(|nested| nested.counts.clone()))
         .flatten();
-    Some(json!({
+    json!({
         "gate": gate_name,
         "command": command,
         "failed_tests": failed_tests,
@@ -153,7 +238,7 @@ pub fn gate_failure_projection(promotion: &Value, cancellation: Option<&Value>) 
         "reason": reason,
         "output_tail": output_tail,
         "artifact": gate.pointer("/lab_receipt/artifact_ref").or_else(|| gate.get("artifact_ref")),
-    }))
+    })
 }
 
 /// Maximum failing test ids surfaced on the failure projection.

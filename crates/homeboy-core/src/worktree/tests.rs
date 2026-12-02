@@ -1164,6 +1164,11 @@ fn finalization_is_owner_bound_idempotent_conflict_safe_and_never_cleans_up() {
         assert_eq!(replay, finalized);
         assert_eq!(finalized.lifecycle_revision, 1);
         assert_eq!(finalized.terminal_disposition.as_deref(), Some("failed"));
+        assert_eq!(
+            finalized.state,
+            TaskWorktreeState::Terminal,
+            "finalization with no live owner leaves active"
+        );
         assert_eq!(finalized.cleanup_policy, CleanupPolicy::PreserveOnFailure);
         assert!(path.exists(), "finalization must not clean up the worktree");
         assert!(finalize_provider_lifecycle(
@@ -3211,9 +3216,11 @@ fn cleanup_keeps_branch_when_worktree_removal_fails_and_continues() {
         source.path(),
         &["show-ref", "--verify", "--quiet", "refs/heads/locked-task"],
     );
+    // The failed removal keeps the record and its checkout; cleanup only
+    // settled it out of `active` because its owner finished.
     assert_eq!(
         read_record(&store, &locked_record.id).unwrap().state,
-        TaskWorktreeState::Active
+        TaskWorktreeState::Terminal
     );
     assert_eq!(
         read_record(&store, &removable_record.id).unwrap().state,
@@ -3755,9 +3762,11 @@ fn expired_cleanup_apply_keeps_the_unprocessed_candidate_active_and_replays_appl
         output.continuation.as_deref(),
         Some("homeboy cleanup --include task-worktrees --limit 7 --apply")
     );
+    // The finished, unowned record settles out of `active`, but the expired
+    // page never removes it: it keeps its checkout for the replayed apply.
     assert_eq!(
         read_record(&store, &record.id).unwrap().state,
-        TaskWorktreeState::Active
+        TaskWorktreeState::Terminal
     );
     assert!(worktree.exists());
 }

@@ -1330,11 +1330,17 @@ mod tests {
             let owner = schedule_terminal_runner_exec_recovery(&test_roots())
                 .expect("schedule")
                 .expect("owner");
-            let work =
-                run_scheduled_terminal_runner_exec_recovery(&owner.owner_id, &owner.owner_token)
-                    .expect("owner schedules children")
-                    .expect("owner work");
-            let children = work.children;
+            let store = ObservationStore::open_scheduler_writer().expect("store");
+            // Test durable child admission, not how many writes fit in the
+            // production startup budget on a busy host.
+            let worker = RecoveryWorker {
+                id: owner.owner_id,
+                token: owner.owner_token,
+                deadline: Instant::now() + Duration::from_secs(180),
+            };
+            let (children, deferred) =
+                schedule_recovery_children(&store, &worker).expect("owner schedules children");
+            assert_eq!(deferred, 0);
             assert_eq!(children.len(), STARTUP_RUNNER_EXEC_RECOVERY_LIMIT as usize);
             assert_eq!(
                 children
@@ -1344,7 +1350,6 @@ mod tests {
                     .len(),
                 STARTUP_RUNNER_EXEC_RECOVERY_LIMIT as usize
             );
-            let store = ObservationStore::open_initialized().expect("store");
             for child in children {
                 let child = store
                     .get_run(&child.child_id)

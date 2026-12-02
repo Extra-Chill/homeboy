@@ -333,6 +333,7 @@ fn ensure_lab_extension_cache(
             ],
         )
     });
+    // As with Cook dispatch, runner exec loads runner.env separately from job env.
     let (output, exit_code) = exec(
         &runner.id,
         runner_raw_shell(lab_extension_cache_publish_command(
@@ -340,8 +341,7 @@ fn ensure_lab_extension_cache(
             &build_root,
             &extension_dir,
             setup.as_deref(),
-        ))
-        .with_env(runner.env.clone()),
+        )),
     )?;
     if exit_code != 0 {
         return Err(Error::validation_invalid_argument(
@@ -606,6 +606,45 @@ mod lab_job_overlay_tests {
             build.1.to_str().unwrap(),
             setup,
         ))
+    }
+
+    #[test]
+    fn review_test_offload_cache_publish_execution_keeps_runner_env_out_of_request() {
+        crate::test_support::with_isolated_home(|home| {
+            let workspace = home.path().join("workspace");
+            let source = home.path().join("source");
+            std::fs::create_dir_all(&workspace).unwrap();
+            std::fs::create_dir_all(&source).unwrap();
+            std::fs::write(source.join("fixture.txt"), "extension source").unwrap();
+            let spec = serde_json::json!({
+                "id": "review-test-lab",
+                "kind": "local",
+                "workspace_root": workspace,
+                "env": {
+                    "HOMEBOY_SESSION_SEND_URL": "https://example.invalid/session",
+                    "HOMEBOY_SESSION_SEND_TOKEN_FILE": "/runner/session-token",
+                },
+            });
+            crate::create(&spec.to_string(), false).expect("configure Lab runner");
+            let runner = crate::load("review-test-lab").unwrap();
+            let entry = workspace.join("extension-cache/review-test/hash");
+
+            // A cold review-test offload publishes its required extension through
+            // runner exec, without any caller env overrides.
+            ensure_lab_extension_cache(
+                &runner,
+                &LabExtensionCacheBuild {
+                    id: "review-test",
+                    source_path: source.to_str().unwrap(),
+                    content_hash: "hash",
+                    entry: entry.to_str().unwrap(),
+                    shared_assets: &[],
+                },
+                None,
+            )
+            .expect("review-test cache publish passes runner secret-env validation");
+            assert!(entry.join(LAB_EXTENSION_CACHE_READY).is_file());
+        });
     }
 
     #[test]
@@ -939,10 +978,7 @@ fn run_materialization_command(
     command: Vec<String>,
     exec_runner: &mut impl FnMut(&str, RunnerExecOptions) -> Result<(super::RunnerExecOutput, i32)>,
 ) -> Result<()> {
-    let result = exec_runner(
-        &runner.id,
-        runner_exec_options(runner, env, command.clone()),
-    );
+    let result = exec_runner(&runner.id, runner_exec_options(env, command.clone()));
     match result {
         Ok((_output, 0)) => Ok(()),
         Ok((output, exit_code)) => Err(Error::validation_invalid_argument(
@@ -1068,7 +1104,6 @@ pub(crate) fn runner_extension_exists(
     let result = exec_runner(
         &runner.id,
         runner_exec_options(
-            runner,
             env,
             vec![
                 homeboy_path.to_string(),
@@ -1096,12 +1131,11 @@ pub(crate) fn runner_extension_exists(
 }
 
 fn runner_exec_options(
-    runner: &Runner,
     env: Option<&HashMap<String, String>>,
     command: Vec<String>,
 ) -> RunnerExecOptions {
-    RunnerExecOptions::raw_command(command)
-        .with_env(env.cloned().unwrap_or_else(|| runner.env.clone()))
+    // Runner exec loads and validates runner.env separately from job overrides.
+    RunnerExecOptions::raw_command(command).with_env(env.cloned().unwrap_or_default())
 }
 
 fn runner_raw_shell(script: String) -> RunnerExecOptions {

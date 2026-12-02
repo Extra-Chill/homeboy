@@ -1118,7 +1118,7 @@ fn legacy_post_apply_checkpoint_recovers_only_with_corrected_non_main_base() {
     std::fs::write(target.join("unrelated.rs"), "conflict\n").expect("conflicting edit");
     let refused = resume_promoted_patch(options.clone(), &target, &checkpoint)
         .expect_err("a destination that is no longer the candidate tree is refused");
-    assert_eq!(refused.details["recovery"]["action"], "fork_replacement");
+    assert_eq!(refused.details["recovery"]["action"], "replace_checkpoint");
     assert!(target.join("unrelated.rs").exists(), "refusal never cleans");
     std::fs::remove_file(target.join("unrelated.rs")).expect("restore candidate tree");
     let report =
@@ -2063,7 +2063,7 @@ fn resumed_verification_runs_destination_gate_for_exact_dirty_candidate() {
     std::fs::write(target.join("unrelated.txt"), "drift\n").expect("diverge target");
     let refused = resume_promoted_patch(options.clone(), &target, &previous)
         .expect_err("a drifted destination is refused, never reset");
-    assert_eq!(refused.details["recovery"]["action"], "fork_replacement");
+    assert_eq!(refused.details["recovery"]["action"], "replace_checkpoint");
     std::fs::remove_file(target.join("unrelated.txt")).expect("restore candidate tree");
     let restored =
         resume_promoted_patch(options, &target, &previous).expect("candidate tree resumes");

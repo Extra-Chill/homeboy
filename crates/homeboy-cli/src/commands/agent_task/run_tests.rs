@@ -54,6 +54,52 @@ fn cook_gates(
 }
 
 #[test]
+fn cook_gate_timeout_uses_component_default_unless_flag_is_set() {
+    crate::test_support::with_isolated_home(|home| {
+        let (_root, repository) =
+            homeboy::core::test_support::shared_committed_git_repo_fixture("gate-budget");
+        homeboy::core::test_support::write_component_registration(
+            home.path(),
+            "gate-budget",
+            &repository,
+        );
+        for (portable, flag, expected) in [
+            (None, None, 1800),
+            (Some(3600), None, 3600),
+            (Some(3600), Some("1800"), 1800),
+        ] {
+            std::fs::write(
+                repository.join("homeboy.json"),
+                serde_json::json!({
+                    "id": "gate-budget", "agent_task": { "gate_timeout_seconds": portable }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let mut argv = vec![
+                "homeboy",
+                "agent-task",
+                "cook",
+                "--repo",
+                "gate-budget",
+                "--verify",
+                "cargo test",
+            ];
+            if let Some(flag) = flag {
+                argv.extend(["--gate-timeout-seconds", flag]);
+            }
+            let mut args = parse_cook(&argv);
+            super::resolve_cook_repository(&mut args)
+                .unwrap()
+                .expect("selected component");
+            let gates: homeboy::agents::agent_task_gate::VerifyGateOptions =
+                args.gates.clone().into();
+            assert_eq!(gates.gate_timeout().as_secs(), expected);
+        }
+    });
+}
+
+#[test]
 fn component_default_gates_fill_only_an_unconfigured_cook() {
     assert_eq!(
         cook_gates(&[], &["cargo test"], false, false),

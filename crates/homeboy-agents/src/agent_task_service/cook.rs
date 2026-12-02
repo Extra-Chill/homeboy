@@ -62,9 +62,9 @@ pub(super) use super::cook_pre_execution::{
     CookExecutionPreparation, PreExecutionFailureDetails,
 };
 pub(super) use super::cook_promotion::{
-    attempt_needs_execution_with_store, finalize_or_load_cook_pr_with_stores,
-    persisted_promotion_for_attempt_in_store, pre_provider_diagnostic_cause,
-    promote_or_load_attempt_in_store, CookReportInput, CookStores,
+    attempt_needs_execution_with_store, persisted_promotion_for_attempt_in_store,
+    pre_provider_diagnostic_cause, promote_or_load_attempt_in_store, publish_cook_candidate,
+    CookPublication, CookReportInput, CookStores,
 };
 pub(super) use super::cook_recipe::{CookRecipeStore, InitialRecipeMaterialization};
 pub(super) use super::cook_recovery::CookRecoveryStep;
@@ -700,7 +700,7 @@ pub(super) fn finalize_cook_destination_worktree(
     let Some(owner) = record
         .run_id
         .clone()
-        .filter(|_| record.state == homeboy_core::worktree::TaskWorktreeState::Active)
+        .filter(|_| record.state.holds_checkout())
     else {
         return Ok(());
     };
@@ -1502,45 +1502,6 @@ pub fn validate_reviewer_visible_gates(verify: &[String], cook_id: Option<&str>)
     ))
 }
 
-/// Select from durable attempts, including attempts preceding a resumed invocation.
-/// An ungated provider result must never displace a gate-failed candidate.
-pub(super) fn publish_latest_incomplete_draft(
-    options: &CookRequest,
-    lifecycle_store: &AgentTaskLifecycleStore,
-) -> Result<()> {
-    if !options.finalization.publish_incomplete_draft || options.finalization.no_finalize {
-        return Ok(());
-    }
-    let recipes = super::cook_recipe::CookRecipeStore::from_environment()?;
-    let recipe = recipes.load_recipe(&options.identity.cook_id)?;
-    for attempt in recipe.attempts.iter().rev() {
-        let record = lifecycle_store.read_record(&attempt.run_id)?;
-        if let Some(promotion) = super::recorded_promotion_report(&record.metadata)? {
-            let promotion: AgentTaskPromotionReport =
-                serde_json::from_value(promotion).map_err(|error| {
-                    Error::git_command_failed(format!("invalid promotion: {error}"))
-                })?;
-            if promotion.status
-                == crate::agent_task_promotion::AgentTaskPromotionStatus::Gate(
-                    GateVerdict::GateFailed,
-                )
-                && !promotion.changed_files.is_empty()
-            {
-                return super::cook_promotion::finalize_or_load_cook_pr_with_backend_with_stores(
-                    &recipes,
-                    lifecycle_store,
-                    options,
-                    &attempt.run_id,
-                    &promotion,
-                    &mut crate::agent_task_finalization::RealAgentTaskPrFinalizationBackend,
-                )
-                .map(|_| ());
-            }
-        }
-    }
-    Ok(())
-}
-
 /// A held draft's title, in precedence order: the operator's `--title`, the
 /// agent's specific review-form title, the tracker issue title, then the goal's
 /// headline. A Cook id or file list is not a title a reviewer can act on
@@ -1691,6 +1652,9 @@ pub(super) fn gate_budget_exceeded_stop_reason(
     promotion: &AgentTaskPromotionReport,
     cook_id: &str,
 ) -> String {
+    if let Some(reason) = gate_wall_clock_timeout_stop_reason(promotion, cook_id) {
+        return reason;
+    }
     let stopped = promotion
         .deterministic_gates
         .iter()
@@ -1717,6 +1681,18 @@ pub(super) fn gate_budget_exceeded_stop_reason(
     )
 }
 
+fn gate_wall_clock_timeout_stop_reason(
+    promotion: &AgentTaskPromotionReport,
+    cook_id: &str,
+) -> Option<String> {
+    let timeout = super::cook_recovery::promotion_timeout(promotion)?;
+    let next = super::cook_recovery::timeout_recovery_command(cook_id, promotion, &timeout);
+    Some(format!(
+        "stop: gate infrastructure timeout; {} Candidate preserved and unverified. Next: `{next}`",
+        timeout.diagnosis()
+    ))
+}
+
 /// A deferred gate never executed, so the stop reason names each typed cause
 /// and the concrete next step instead of a candidate verdict (#16932).
 pub(super) fn gate_environment_unavailable_stop_reason(
@@ -1733,6 +1709,9 @@ pub(super) fn gate_environment_unavailable_stop_reason(
                 failure["message"].as_str().unwrap_or("runner transport unavailable"),
                 homeboy_core::error::posix_quote_arg(cook_id));
         }
+    }
+    if let Some(reason) = gate_wall_clock_timeout_stop_reason(promotion, cook_id) {
+        return reason;
     }
     let causes = promotion
         .deterministic_gates

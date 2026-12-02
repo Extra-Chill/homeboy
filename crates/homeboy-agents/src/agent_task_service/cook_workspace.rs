@@ -644,7 +644,7 @@ pub(super) fn preflight_cook_workspace_base_ancestry_with_provider(
     let native_owned = matches!(
         native_cook_destination_record(options)?,
         Some(record)
-            if record.state == homeboy_core::worktree::TaskWorktreeState::Active
+            if record.state.holds_checkout()
                 && std::fs::canonicalize(&record.worktree_path).ok().as_deref()
                     == std::fs::canonicalize(target).ok().as_deref()
     );
@@ -1251,34 +1251,44 @@ pub(super) fn materialize_pending_cook_workspace(
     )
 }
 
-/// The registered component identity Cook resolved and durably recorded at
-/// admission (`cook_repository_identity`), when the checkout maps to a real
-/// registered component rather than an ad-hoc/synthetic repository target.
-///
-/// This is the same identity a shared-repository worktree's ambiguous
-/// checkout otherwise cannot disambiguate on its own (#14725): callers that
-/// need to resolve a review profile or component-scoped path for an
-/// already-admitted Cook should prefer this over re-deriving from the bare
-/// checkout path.
-/// Reject a Cook whose destination needs a dependency tool this controller
-/// lacks, before any provider runs (#15364).
+/// Check tools for local gate hydration before any provider runs (#15364).
 pub(super) fn dependency_tool_preflight_error(options: &CookRequest) -> Result<Option<Error>> {
-    let Some(dependency_workspace) =
-        super::cook_promotion::component_dependency_workspace(options)?
-            .or_else(|| options.workspace.source_worktree_path.clone())
-    else {
+    if options.gates.gate_environment.lab_runner.is_some()
+        || options
+            .provider_transport
+            .attempt_dispatcher
+            .as_ref()
+            .and_then(|dispatcher| dispatcher.placement_decision())
+            .is_some_and(|decision| {
+                decision.selected == homeboy_lab_contract::EffectiveExecutionPlacement::Lab
+            })
+    {
+        return Ok(None);
+    }
+    let Some(dependency_workspace) = options.workspace.source_worktree_path.as_deref() else {
         return Ok(None);
     };
     if !dependency_workspace.is_dir() {
         return Ok(None);
     }
     let component_id = admitted_registration_id(options);
-    let missing = homeboy_core::deps::missing_dependency_tools(
-        &dependency_workspace,
+    let missing = crate::agent_task_gate::preflight_gate_dependency_tools(
+        dependency_workspace,
+        &options.gates.gate_environment,
+        &crate::agent_task_promotion::promotion_gate_commands(&options.gates),
         component_id.as_deref(),
-    );
+    )?;
     if missing.is_empty() {
         return Ok(None);
+    }
+    let (mismatched, missing): (Vec<_>, Vec<_>) = missing
+        .into_iter()
+        .partition(|tool| tool.version_mismatch.is_some());
+    if missing.is_empty() {
+        return Ok(Some(dependency_tool_version_error(
+            dependency_workspace,
+            &mismatched,
+        )));
     }
     let summary = missing
         .iter()
@@ -1312,6 +1322,43 @@ pub(super) fn dependency_tool_preflight_error(options: &CookRequest) -> Result<O
     error.details["missing_dependency_tools"] = serde_json::to_value(&missing)
         .map_err(|error| Error::internal_json(error.to_string(), None))?;
     Ok(Some(error))
+}
+
+/// A host package manager does not satisfy the version its package root
+/// declares (#19826). The host can be fixed and the Cook retried, so this is a
+/// retryable `workspace_setup` failure rather than a caller mistake.
+fn dependency_tool_version_error(
+    dependency_workspace: &std::path::Path,
+    mismatched: &[homeboy_core::deps::MissingDependencyTool],
+) -> Error {
+    let summary = mismatched
+        .iter()
+        .filter_map(|tool| {
+            let mismatch = tool.version_mismatch.as_ref()?;
+            Some(format!(
+                "{} (provider `{}` in {})",
+                mismatch.message(&tool.program),
+                tool.provider_id,
+                tool.package_root
+            ))
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let details = serde_json::json!({
+        "field": "dependency_tools",
+        "classification": "workspace_setup",
+        "workspace": dependency_workspace.display().to_string(),
+        "dependency_tool_version_mismatches": mismatched,
+    });
+    Error::new(
+        homeboy_core::ErrorCode::DependencyStepFailed,
+        format!("this controller's dependency tool version(s) do not match what the repository declares: {summary}"),
+        details,
+    )
+    .with_retryable(true)
+    .with_hint(
+        "Install a compatible package-manager version where the Homeboy controller runs gates, then start Cook again. No provider attempt was spent.",
+    )
 }
 
 /// The component recorded at admission, with the gate environment taking precedence.

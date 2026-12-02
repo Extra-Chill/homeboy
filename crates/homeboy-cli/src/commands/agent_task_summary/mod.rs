@@ -1291,6 +1291,7 @@ fn render_status_summary(payload: &Value) -> Option<String> {
             lines.push(format!("Gates: {rendered}"));
         }
     }
+    lines.extend(recorded_gate_and_hydration_lines(payload));
     // One line per Cook attempt (#17893).
     for attempt in payload
         .get("attempts")
@@ -1397,6 +1398,54 @@ fn render_status_summary(payload: &Value) -> Option<String> {
         control_plane_next_action(payload, run_id)
     ));
     Some(finish(lines))
+}
+
+/// Each red gate's exit code, output tail and artifact handle, and the Lab
+/// dependency installs that ran, as `status` records them (#19838).
+fn recorded_gate_and_hydration_lines(payload: &Value) -> Vec<String> {
+    let mut lines = Vec::new();
+    for failure in payload
+        .get("gate_failures")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let exit = failure["exit_code"]
+            .as_i64()
+            .map(|code| format!(" (exit {code})"))
+            .unwrap_or_default();
+        let message = string_value(failure, &["message"])
+            .map(|message| format!(": {message}"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "Gate {}: {}{exit}{message}",
+            string_value(failure, &["gate"]).unwrap_or("gate"),
+            string_value(failure, &["reason"]).unwrap_or("failed"),
+        ));
+        if let Some(tail) = string_value(failure, &["output_tail"]) {
+            lines.extend(tail.lines().map(|line| format!("  {line}")));
+        }
+        if let Some(artifact) = string_value(failure, &["artifact"]) {
+            lines.push(format!("  Full output: {artifact}"));
+        }
+    }
+    for step in payload
+        .get("dependency_hydration_steps")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let root = string_value(step, &["package_root"])
+            .map(|root| format!(" in {root}"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "Dependency hydration: {} `{}`{root} (exit {})",
+            string_value(step, &["provider"]).unwrap_or("unknown"),
+            string_value(step, &["command"]).unwrap_or_default(),
+            step["exit_code"].as_i64().unwrap_or_default(),
+        ));
+    }
+    lines
 }
 
 /// The latest admitted recovery step and its recorded outcome (#18657): an

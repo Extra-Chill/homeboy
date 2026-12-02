@@ -1908,6 +1908,31 @@ impl LabStagingRecipeRef {
     }
 }
 
+/// The dependency hydration steps a Lab staged run recorded in its immutable
+/// hydration stage receipt (#19838). Empty when the run recorded none.
+pub fn recorded_lab_hydration_steps(
+    run_id: &str,
+) -> Result<Vec<crate::lab::offload::LabWorkspaceHydrationStep>> {
+    let Some(stage) = homeboy_agents::agent_task_lifecycle::try_load_private_run_attachment::<
+        DurableLabHydrationStage,
+    >(run_id, DURABLE_LAB_HYDRATION_STAGE_ATTACHMENT_KIND)?
+    else {
+        return Ok(Vec::new());
+    };
+    let steps = stage
+        .payload
+        .hydration_metadata
+        .get("steps")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    serde_json::from_value(steps).map_err(|error| {
+        Error::internal_json(
+            error.to_string(),
+            Some("read recorded Lab hydration steps".to_string()),
+        )
+    })
+}
+
 pub fn load_lab_staging_recipe(run_id: &str) -> Result<LabStagingRequest> {
     let store = homeboy_agents::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
     load_lab_staging_recipe_in_store(&store, run_id)

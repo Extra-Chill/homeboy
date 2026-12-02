@@ -122,6 +122,8 @@ pub(super) fn promote_with_gate_setup_retries(
                     ));
                     let mut next = options.clone();
                     next.gates.gate_timeout_seconds = scaled;
+                    next.gates.gate_environment.timeout_source =
+                        Some(crate::agent_task_gate::GateTimeoutSource::ContentionRetry);
                     scaled_options = Some(next);
                 }
                 regate += 1;

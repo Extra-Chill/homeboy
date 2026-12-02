@@ -493,6 +493,7 @@ fn candidate_from_committed_head(
         }
         _ => git_output(root, &["rev-parse", &format!("{head}^{{tree}}")])?,
     };
+    let tree = without_generated_changes(root, base, &tree)?;
     if tree == git_output(root, &["rev-parse", &format!("{base}^{{tree}}")])? {
         return Ok(None);
     }
@@ -511,7 +512,13 @@ fn candidate_from_committed_head(
                 write_candidate_commit(root, &tree, &[start], &head, commit)?
             }
         }
-        HeadShape::Descendant => head,
+        HeadShape::Descendant => {
+            if tree == git_output(root, &["rev-parse", &format!("{head}^{{tree}}")])? {
+                head
+            } else {
+                write_candidate_commit(root, &tree, std::slice::from_ref(&head), &head, commit)?
+            }
+        }
     };
     pin_candidate_ref(root, run_id, &candidate_sha)?;
     Ok(Some(crate::agent_task::AgentTaskCandidate {
@@ -616,6 +623,7 @@ fn candidate_from_workspace_with_parent(
         }
         _ => worktree_tree,
     };
+    let tree = without_generated_changes(root, base, &tree)?;
     if tree == git_output(root, &["rev-parse", &format!("{base}^{{tree}}")])? {
         return Ok(None);
     }
@@ -626,6 +634,15 @@ fn candidate_from_workspace_with_parent(
         candidate_sha,
         tree_sha: tree,
     }))
+}
+
+fn without_generated_changes(root: &Path, base: &str, tree: &str) -> Result<String, HarvestError> {
+    crate::agent_task_generated_paths::candidate_without_generated_changes(root, base, tree)
+        .map_err(|error| HarvestError::Git {
+            command: "keep generated candidate paths at base".to_string(),
+            cwd: root.to_path_buf(),
+            message: error.to_string(),
+        })
 }
 
 /// The commit is authored under the identity and task-derived message the
@@ -2463,6 +2480,51 @@ mod committed_harvest_tests {
     fn final_worktree_tree(workspace: &Path) -> String {
         git(workspace, &["add", "--all"]);
         git(workspace, &["write-tree"])
+    }
+
+    #[test]
+    fn harvest_keeps_generated_paths_at_base() {
+        let temp = tempfile::tempdir().unwrap();
+        let (workspace, _) = candidate_attempt_repo(temp.path());
+        std::fs::create_dir(workspace.join("dist")).unwrap();
+        std::fs::write(
+            workspace.join(".gitattributes"),
+            "dist/*.mjs linguist-generated\n",
+        )
+        .unwrap();
+        std::fs::write(workspace.join("dist/x.mjs"), "base bundle\n").unwrap();
+        git(&workspace, &["add", "."]);
+        git(&workspace, &["commit", "-m", "track bundle"]);
+        let base = git(&workspace, &["rev-parse", "HEAD"]);
+
+        std::fs::write(workspace.join("dist/x.mjs"), "rebuilt bundle\n").unwrap();
+        assert!(
+            candidate_from_workspace(&workspace, &base, "generated-only", None)
+                .unwrap()
+                .is_none()
+        );
+        std::fs::write(workspace.join("file.txt"), "source change\n").unwrap();
+        git(&workspace, &["add", "."]);
+        git(
+            &workspace,
+            &["commit", "-m", "provider committed a rebuild"],
+        );
+        let committed = candidate_from_workspace(&workspace, &base, "committed", None)
+            .unwrap()
+            .unwrap();
+        std::fs::remove_file(workspace.join("dist/x.mjs")).unwrap();
+        std::fs::write(workspace.join("dist/new.mjs"), "new bundle\n").unwrap();
+        let dirty = candidate_from_workspace(&workspace, &base, "dirty", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(committed.tree_sha, dirty.tree_sha);
+        assert_eq!(
+            git(&workspace, &["diff", "--name-only", &base, &dirty.tree_sha]),
+            "file.txt"
+        );
+        assert_eq!(git(&workspace, &["show", ":dist/x.mjs"]), "rebuilt bundle");
+        assert!(!workspace.join("dist/x.mjs").exists());
+        assert!(workspace.join("dist/new.mjs").exists());
     }
 
     #[test]

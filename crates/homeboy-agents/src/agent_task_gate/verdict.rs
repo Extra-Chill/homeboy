@@ -30,6 +30,11 @@ pub(crate) fn with_data_root<T>(root: Option<&Path>, operation: impl FnOnce() ->
     operation()
 }
 
+/// An injected `None` denotes an in-memory store; no injection allows ambient resolution.
+pub(super) fn injected_data_root() -> Option<Option<PathBuf>> {
+    DATA_ROOT.with(|slot| slot.borrow().clone())
+}
+
 pub(super) struct GateVerdict {
     key: String,
     tree: String,
@@ -115,8 +120,7 @@ impl GateVerdict {
         Some(Self {
             key,
             tree,
-            root: DATA_ROOT
-                .with(|slot| slot.borrow().clone())
+            root: injected_data_root()
                 .unwrap_or_else(|| {
                     std::env::var_os("HOMEBOY_GATE_VERDICT_DATA_ROOT")
                         .map(PathBuf::from)

@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [3.58.10] - 2026-12-02
+
+### Fixed
+- reuse locked WordPress dependencies in comparison checkouts
+
 ## [3.58.9] - 2026-12-02
 
 ### Fixed

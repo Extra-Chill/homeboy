@@ -49,6 +49,18 @@ pub struct ComponentManagedExecution {
     pub shared_cargo_target: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ComponentAgentTaskConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gate_timeout_seconds: Option<u64>,
+}
+
+impl ComponentAgentTaskConfig {
+    fn is_empty(&self) -> bool {
+        self.gate_timeout_seconds.is_none()
+    }
+}
+
 impl ComponentManagedExecution {
     pub fn is_default(&self) -> bool {
         !self.shared_cargo_target
@@ -193,6 +205,9 @@ pub struct Component {
     /// Explicit managed execution resources for component capabilities.
     #[serde(default, skip_serializing_if = "ComponentManagedExecution::is_default")]
     pub managed_execution: ComponentManagedExecution,
+    /// Per-component Cook defaults.
+    #[serde(default, skip_serializing_if = "ComponentAgentTaskConfig::is_empty")]
+    pub agent_task: ComponentAgentTaskConfig,
     /// Component-scoped environment variables applied to Homeboy-managed
     /// capability runs for this component. Per-run env overrides win on conflict.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -318,6 +333,7 @@ impl Component {
             scopes: None,
             scripts: None,
             managed_execution: ComponentManagedExecution::default(),
+            agent_task: ComponentAgentTaskConfig::default(),
             env: BTreeMap::new(),
             deps: None,
             dependency_stack: Vec::new(),

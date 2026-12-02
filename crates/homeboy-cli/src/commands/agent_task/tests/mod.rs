@@ -11,5 +11,6 @@ mod contract;
 mod dispatch;
 mod history;
 mod lifecycle;
+mod list;
 mod promotion_review;
 mod status_purity;

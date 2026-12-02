@@ -20,7 +20,10 @@ mod tool_preflight;
 pub use submodules::{
     hydrate_git_submodules, SUBMODULE_HYDRATION_PROVIDER_ID, SUBMODULE_HYDRATION_TIMEOUT,
 };
-pub use tool_preflight::{is_nested_repository, missing_dependency_tools, MissingDependencyTool};
+pub use tool_preflight::{
+    is_nested_repository, missing_dependency_tools, DependencyToolVersionMismatch,
+    MissingDependencyTool, PackageManagerVersionCheck,
+};
 #[path = "deps_provider.rs"]
 pub(crate) mod provider;
 
@@ -503,7 +506,7 @@ fn hydrate_declared_dependencies_unlocked(
             hydration_download_auth(&plan, &policy.environment, &mut secrets)?;
         environment.extend(auth_environment);
         auth_mappings.insert(plan.provider_id.clone(), auth_evidence);
-        let mapping = hydration_download_cache(&plan, &policy.environment)?;
+        let mapping = hydration_download_cache(&plan, &policy.environment, reuse_from.is_some())?;
         environment.extend(mapping.clone());
         let provider_id = crate::redaction::redact_string(&plan.provider_id);
         cache_mappings.insert(provider_id.clone(), mapping);
@@ -920,15 +923,28 @@ fn hydration_download_auth(
     Ok((mapping, evidence))
 }
 
+/// Pass only the download-cache root to nested hydration in an isolated gate.
+/// The gate's HOME and Homeboy data root stay isolated.
+pub const DEPENDENCY_DOWNLOAD_CACHE_ROOT_ENV: &str = "HOMEBOY_DEPENDENCY_DOWNLOAD_CACHE_ROOT";
+
+pub fn dependency_download_cache_root() -> Result<PathBuf> {
+    Ok(crate::paths::homeboy_data()?.join("controller-state/dependency-download-cache"))
+}
+
 fn hydration_download_cache(
     plan: &provider::DependencyProviderHydrationPlan,
     environment: &DependencyHydrationEnvironment,
+    comparison_checkout: bool,
 ) -> Result<BTreeMap<String, String>> {
     let mut mapping = BTreeMap::new();
+    let gate_root = comparison_checkout
+        .then(|| std::env::var_os(DEPENDENCY_DOWNLOAD_CACHE_ROOT_ENV))
+        .flatten()
+        .map(PathBuf::from);
     let Some(cache) = plan
         .download_cache
         .as_ref()
-        .filter(|_| environment.isolate_download_cache)
+        .filter(|_| environment.isolate_download_cache || gate_root.is_some())
     else {
         return Ok(mapping);
     };
@@ -949,11 +965,24 @@ fn hydration_download_cache(
             None,
         ));
     }
-    if let Some(value) = environment.set.get(&cache.env) {
-        mapping.insert(cache.env.clone(), value.clone());
+    let override_value = environment.set.get(&cache.env).cloned().or_else(|| {
+        gate_root.as_ref()?;
+        std::env::var(&cache.env).ok()
+    });
+    if let Some(value) = override_value {
+        mapping.insert(cache.env.clone(), value);
         return Ok(mapping);
     }
-    let root = crate::paths::homeboy_data()?.join("controller-state/dependency-download-cache");
+    let root = match gate_root {
+        Some(root) if root.is_absolute() => root,
+        Some(_) => {
+            return Err(Error::internal_io(
+                "Dependency download cache root must be absolute".to_string(),
+                None,
+            ))
+        }
+        None => dependency_download_cache_root()?,
+    };
     ensure_safe_download_cache_root(&root)?;
     let directory = root.join(&plan.provider_id);
     ensure_safe_download_cache_root(&directory)?;
@@ -2286,12 +2315,12 @@ esac
             std::os::unix::fs::symlink("/bin/sh", bin.path().join("sh")).expect("sh on PATH");
             let previous_path = std::env::var_os("PATH");
             std::env::set_var("PATH", bin.path());
-            let missing = missing_dependency_tools(project.path(), None);
+            let missing = missing_dependency_tools(&Component::default(), project.path(), ".").0;
 
             let pnpm = bin.path().join("pnpm");
             homeboy_test_support::write_executable(&pnpm, "#!/bin/sh\n", 0o755).expect("fake pnpm");
 
-            let available = missing_dependency_tools(project.path(), None);
+            let available = missing_dependency_tools(&Component::default(), project.path(), ".").0;
             match previous_path {
                 Some(path) => std::env::set_var("PATH", path),
                 None => std::env::remove_var("PATH"),
@@ -2306,6 +2335,93 @@ esac
                 .iter()
                 .any(|part| part.contains("pnpm install")));
             assert!(available.is_empty(), "{available:?}");
+        });
+    }
+
+    /// #19826: a host package manager that does not satisfy the version the
+    /// package root declares is reported, from the first of
+    /// `devEngines.packageManager`, `packageManager`, `engines.<program>`.
+    #[test]
+    fn missing_dependency_tools_reports_an_unsatisfied_package_manager_version() {
+        crate::test_support::with_isolated_home(|home| {
+            write_builtin_dependency_adapters(home.path());
+            let bin = tempfile::tempdir().expect("bin dir");
+            #[cfg(unix)]
+            std::os::unix::fs::symlink("/bin/sh", bin.path().join("sh")).expect("sh on PATH");
+            homeboy_test_support::write_executable(
+                &bin.path().join("pnpm"),
+                "#!/bin/sh\nif test -f package.json; then\n  echo 'Invalid package manager specification in package.json (pnpm@^12.22.0); expected a semver version' >&2\n  exit 1\nfi\necho 1.2.3\n",
+                0o755,
+            )
+            .expect("fake pnpm");
+            let previous_path = std::env::var_os("PATH");
+            std::env::set_var("PATH", bin.path());
+
+            // (package.json declarations, expected (declared, declared_in)).
+            let cases: &[(&str, Option<(&str, &str)>)] = &[
+                (
+                    r#""devEngines":{"packageManager":{"name":"pnpm","version":"^1.0.0"}}"#,
+                    None,
+                ),
+                (
+                    r#""devEngines":{"packageManager":{"name":"pnpm","version":"^99.0.0"}}"#,
+                    Some(("^99.0.0", "package.json devEngines.packageManager")),
+                ),
+                (
+                    r#""devEngines":{"packageManager":{"name":"pnpm","version":"^12.22.0"}}"#,
+                    Some(("^12.22.0", "package.json devEngines.packageManager")),
+                ),
+                (r#""engines":{"node":">=20"}"#, None),
+                (
+                    r#""devEngines":{"packageManager":[{"name":"npm","version":"^1.0.0"},{"name":"pnpm","version":">= 99 <100"}]},"packageManager":"pnpm@1.2.3","engines":{"pnpm":"^1"}"#,
+                    Some((">= 99 <100", "package.json devEngines.packageManager")),
+                ),
+                (
+                    r#""packageManager":"pnpm@99.0.0+sha512.abc","engines":{"pnpm":"^1"}"#,
+                    Some(("99.0.0", "package.json packageManager")),
+                ),
+                (
+                    r#""engines":{"pnpm":"^98 || ^99"}"#,
+                    Some(("^98 || ^99", "package.json engines.pnpm")),
+                ),
+                (r#""engines":{"pnpm":"latest"}"#, None),
+            ];
+            let results = cases
+                .iter()
+                .map(|(declarations, _)| {
+                    let project = tempfile::tempdir().expect("node project");
+                    std::fs::write(
+                        project.path().join("package.json"),
+                        format!(
+                            r#"{{"name":"fixture","dependencies":{{"fixture-dependency":"1.0.0"}},{declarations}}}"#
+                        ),
+                    )
+                    .expect("package");
+                    std::fs::write(project.path().join("pnpm-lock.yaml"), "").expect("lockfile");
+                    missing_dependency_tools(&Component::default(), project.path(), ".").0
+                })
+                .collect::<Vec<_>>();
+            match previous_path {
+                Some(path) => std::env::set_var("PATH", path),
+                None => std::env::remove_var("PATH"),
+            }
+
+            for ((declarations, expected), findings) in cases.iter().zip(results) {
+                let mismatches = findings
+                    .iter()
+                    .map(|finding| {
+                        assert_eq!(finding.program, "pnpm", "{declarations}");
+                        let mismatch = finding.version_mismatch.as_ref().expect("installed");
+                        assert_eq!(mismatch.found.as_deref(), Some("1.2.3"));
+                        (mismatch.declared.as_str(), mismatch.declared_in.as_str())
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    mismatches,
+                    expected.iter().copied().collect::<Vec<_>>(),
+                    "{declarations}"
+                );
+            }
         });
     }
 

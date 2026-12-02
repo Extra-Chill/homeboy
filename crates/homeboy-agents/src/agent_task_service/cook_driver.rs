@@ -117,12 +117,14 @@ impl<'a> CookRuntime<'a> {
             store,
             lifecycle_store,
             CookSideEffects::new(move |lifecycle_store, options, run_id, promotion| {
-                finalize_or_load_cook_pr_with_stores(
-                    store,
-                    lifecycle_store,
-                    options,
+                publish_cook_candidate(
                     run_id,
-                    promotion,
+                    CookPublication::Automatic(options, promotion),
+                    &mut crate::agent_task_finalization::RealAgentTaskPrFinalizationBackend,
+                    CookStores {
+                        recipe: store,
+                        lifecycle: lifecycle_store,
+                    },
                 )
             }),
             durable_observer,
@@ -175,12 +177,14 @@ pub(crate) fn run_cook(ctx: CookContext<'_>) -> Result<AgentTaskRunResult<AgentT
     };
     let mut side_effects = ctx.side_effects.unwrap_or_else(|| {
         CookSideEffects::new(|lifecycle_store, options, run_id, promotion| {
-            finalize_or_load_cook_pr_with_stores(
-                &store,
-                lifecycle_store,
-                options,
+            publish_cook_candidate(
                 run_id,
-                promotion,
+                CookPublication::Automatic(options, promotion),
+                &mut crate::agent_task_finalization::RealAgentTaskPrFinalizationBackend,
+                CookStores {
+                    recipe: &store,
+                    lifecycle: lifecycle_store,
+                },
             )
         })
     });

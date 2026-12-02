@@ -16,7 +16,7 @@
 //! or framework-specific logic is introduced here; detection stays in `deps.rs`.
 
 use homeboy_core::error::posix_quote_arg;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use homeboy_core::deps;
 use homeboy_core::{Error, Result};
@@ -43,10 +43,14 @@ pub(crate) const RECORDED_HYDRATION_STATUSES: [&str; 5] = [
 /// Per-provider result of hydrating a materialized runner workspace. Mirrors the
 /// shape operators read from `homeboy runner job logs`: the provider that ran,
 /// the install command, how long it took, and its exit status.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LabWorkspaceHydrationStep {
     pub provider_id: String,
     pub command: Vec<String>,
+    /// The package root the install ran in, below the workspace root.
+    /// Absent on steps recorded before it was captured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_root: Option<String>,
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
@@ -338,11 +342,25 @@ fn hydrate_workspace(
         ));
     }
 
+    let source_root = deps::dependency_install_workspace_root(std::path::Path::new(local_path))?;
     let mut steps = Vec::new();
     let mut cache_hits = 0;
     for (index, plan_step) in plan.iter().enumerate() {
         let command = runner_hydration_command(&plan_step.invocation)?;
         let component_root = dependency_root(remote_path, plan_step)?;
+        if let deps::DependencyInstallInvocation::Argv { argv } = &plan_step.invocation {
+            let package_root =
+                deps::dependency_install_step_workspace_root(&source_root, plan_step)?;
+            if let Some(check) = deps::PackageManagerVersionCheck::for_install(argv, &package_root)
+            {
+                check_runner_package_manager_version(
+                    runner_id,
+                    &component_root,
+                    &plan_step.provider_id,
+                    &check,
+                )?;
+            }
+        }
         let wrapped = cache_command(&runner, plan_step, &command, false)?;
         let is_wrapped = wrapped.is_some();
         let options = hydration_runner_exec_options(
@@ -359,6 +377,7 @@ fn hydrate_workspace(
         let step = LabWorkspaceHydrationStep {
             provider_id: plan_step.provider_id.clone(),
             command,
+            package_root: Some(component_root),
             exit_code,
             stdout: output.stdout,
             stderr: output.stderr,
@@ -682,6 +701,48 @@ fn exec_hydration(
         return Err(error);
     }
     Ok((output, exit_code))
+}
+
+fn check_runner_package_manager_version(
+    runner_id: &str,
+    package_root: &str,
+    provider_id: &str,
+    check: &deps::PackageManagerVersionCheck,
+) -> Result<()> {
+    let options = RunnerExecOptions::raw_command(vec![
+        "sh".into(),
+        "-c".into(),
+        r#"probe_dir=$(mktemp -d) || exit 1
+trap 'rmdir -- "$probe_dir"' EXIT
+(cd "$probe_dir" && "$1" --version </dev/null)"#
+            .into(),
+        "homeboy-package-manager-version".into(),
+        check.program.clone(),
+    ])
+    .with_cwd(package_root)
+    .without_evidence_mirror();
+    let (output, exit_code) = exec_hydration(runner_id, options)?;
+    if let Some(mismatch) = check.mismatch(exit_code == 0, &output.stdout, &output.stderr) {
+        return Err(Error::new(
+            homeboy_core::ErrorCode::DependencyStepFailed,
+            format!(
+                "Lab workspace dependency hydration failed: provider `{provider_id}` in `{package_root}`: {}",
+                mismatch.message(&check.program),
+            ),
+            serde_json::json!({
+                "schema": HYDRATION_SCHEMA,
+                "field": "lab_workspace_dependency_hydration",
+                "classification": "workspace_setup",
+                "workspace": package_root,
+                "provider_id": provider_id,
+                "program": check.program,
+                "version_mismatch": mismatch,
+                "job_id": output.job_id,
+            }),
+        )
+        .with_retryable(true));
+    }
+    Ok(())
 }
 
 /// Convert the controller-created declaration into runner-owned argv. Extension
@@ -1210,6 +1271,7 @@ mod tests {
             let step = LabWorkspaceHydrationStep {
                 provider_id: "npm".to_string(),
                 command: vec!["npm".to_string(), "ci".to_string()],
+                package_root: None,
                 exit_code: 1,
                 stdout: stdout.to_string(),
                 stderr: stderr.to_string(),
@@ -1444,6 +1506,44 @@ mod tests {
                     .expect("provider command ran"),
                 "install\n--no-interaction\n--no-progress\n"
             );
+        });
+    }
+
+    #[test]
+    fn hydration_checks_package_manager_on_runner_for_selected_steps() {
+        crate::test_support::with_isolated_home(|_| {
+            let bin = FakeBinGuard::install(
+                "pnpm",
+                "#!/bin/sh\nif [ \"$1\" = --version ] && [ ! -f package.json ]; then echo 1.2.3; else : > installed; fi\n",
+            );
+            crate::create(&bin.local_runner_spec("lab-local"), false).unwrap();
+            let project = tempfile::tempdir().unwrap();
+            std::fs::write(project.path().join("homeboy.json"), r#"{"id":"fixture-deps","deps":{"provider":"pnpm","commands":{"install":{"argv":["pnpm","install"]}}}}"#).unwrap();
+            std::fs::write(
+                project.path().join("package.json"),
+                r#"{"packageManager":"pnpm@12.22.0"}"#,
+            )
+            .unwrap();
+            let path = project.path().to_str().unwrap();
+            let scopes = [deps::DependencyScope {
+                relative_dir: "composer-package".into(),
+                programs: ["composer".to_string()].into_iter().collect(),
+            }];
+            let skipped = hydrate_lab_workspace_dependencies_for_component(
+                "lab-local",
+                path,
+                path,
+                None,
+                None,
+                Some(&scopes),
+            )
+            .unwrap();
+            assert!(skipped.is_empty());
+            let error = hydrate_lab_workspace_dependencies("lab-local", path, path).unwrap_err();
+            assert_eq!(error.code, homeboy_core::ErrorCode::DependencyStepFailed);
+            assert_eq!(error.details["classification"], "workspace_setup");
+            assert!(error.message.contains("pnpm 1.2.3"), "{error}");
+            assert!(!project.path().join("installed").exists());
         });
     }
 

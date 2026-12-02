@@ -11,6 +11,7 @@ Component configuration defines buildable and deployable units stored in `compon
   "local_path": "string",
   "remote_path": "string",
   "default_verify_gates": ["shell command"],
+  "agent_task": { "gate_timeout_seconds": 3600 },
   "build_artifact": "string",
   "deploy_together": ["component-id"],
   "artifact_inputs": [
@@ -66,6 +67,7 @@ Component configuration defines buildable and deployable units stored in `compon
 ### Optional Fields
 
 - **`name`** (string): Human-readable component name, defaults to `id`
+- **`agent_task.gate_timeout_seconds`** (integer, optional): Default wall-clock budget in seconds for each Cook verification gate. An explicit `--gate-timeout-seconds` takes precedence; if neither is set, Cook uses 1800 seconds.
 - **`default_verify_gates`** (array): Public verification commands used by `agent-task cook` when no `--verify` or private verification gates are supplied. Explicit per-run gates take precedence. Defaults do not satisfy Cook admission: a Cook that commits, pushes, and opens a PR still needs an explicit `--verify`/`--private-verify` gate (or a declared repro), so defaults fill only repro-declared and `--no-finalize` Cooks, and `--preview` refuses exactly when the real run does. Cook starts every gate at the destination repository root. For sub-component defaults, Cook generates an explicit `cd` to the repository-relative component path before running the declared commands. Independently of this field, when the component declares lint support (`scripts.lint` or a linked lint extension), Cook also requires `homeboy review lint <component> --path <repository-relative-component-path>` before promotion unless a gate already runs `review lint` or the operator passes `--no-component-lint-gate`. This lint gate runs first, ahead of the declared gates. In a checkout with several registered components, Cook also tests each component that declares test support and changed since the Cook base, unless the operator passes `--no-component-test-gate`. A component that declares `default_verify_gates` is tested with those gates (with `__HOMEBOY_COOK_BASE_SHA__` bound to the Cook base); any other component runs `homeboy review test <component> --path <repository-relative-component-path>`. Components whose `review test` or declared defaults are already among the Cook's gates are not tested twice. Declare a scope-proportional default when a component's full suite cannot finish inside one gate budget: Homeboy's own `homeboy.json` runs `scripts/cook-changed-crate-tests.sh __HOMEBOY_COOK_BASE_SHA__`, which tests only the workspace crates the candidate changed and leaves their dependents to pull request CI.
 - **`extract_command`** (string): Command to execute after artifact upload, runs inside target directory
   - Supports template variables: `{artifact}`, `{targetDir}`

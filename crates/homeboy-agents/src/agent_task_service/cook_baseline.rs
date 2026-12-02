@@ -677,15 +677,135 @@ fn base_admission_key(
     )
 }
 
-/// Observe all declared gates before paid provider work. The cache includes
-/// placement and gate inputs, not just the SHA, so hosts never share verdicts.
-/// It keys on repository identity rather than the per-Cook worktree path, so
-/// concurrent Cooks on one component and base share a single base run under
-/// the admission lock.
+/// One base gate observation running in this process beside the provider
+/// attempt, so the candidate comparison can wait for it instead of replaying
+/// the base itself.
+struct InFlightBaseObservation {
+    base_sha: String,
+    done: std::sync::Mutex<bool>,
+    finished: std::sync::Condvar,
+}
+
+fn in_flight_base_observations(
+) -> &'static std::sync::Mutex<Vec<std::sync::Arc<InFlightBaseObservation>>> {
+    static IN_FLIGHT: std::sync::OnceLock<
+        std::sync::Mutex<Vec<std::sync::Arc<InFlightBaseObservation>>>,
+    > = std::sync::OnceLock::new();
+    IN_FLIGHT.get_or_init(Default::default)
+}
+
+/// Marks its observation finished however the worker ends, including a panic
+/// or a worker that never started.
+struct InFlightBaseObservationDone(std::sync::Arc<InFlightBaseObservation>);
+
+impl Drop for InFlightBaseObservationDone {
+    fn drop(&mut self) {
+        in_flight_base_observations()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|observation| !std::sync::Arc::ptr_eq(observation, &self.0));
+        *self
+            .0
+            .done
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+        self.0.finished.notify_all();
+    }
+}
+
+/// A base gate observation running concurrently with the provider attempt
+/// (#19801). Dropping it waits for the observation to finish, so its result is
+/// recorded before the Cook that started it returns.
+pub(crate) struct ConcurrentBaseObservation {
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ConcurrentBaseObservation {
+    #[cfg(test)]
+    pub(crate) fn is_finished(&self) -> bool {
+        self.handle
+            .as_ref()
+            .is_none_or(std::thread::JoinHandle::is_finished)
+    }
+}
+
+impl Drop for ConcurrentBaseObservation {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Run `observe` for `base_sha` off the provider's critical path. Candidate
+/// comparisons on the same base in this process wait for it only when a
+/// candidate gate failed and needs the base answer.
+pub(crate) fn observe_base_gates_concurrently(
+    base_sha: &str,
+    observe: impl FnOnce() + Send + 'static,
+) -> Result<ConcurrentBaseObservation> {
+    let observation = std::sync::Arc::new(InFlightBaseObservation {
+        base_sha: base_sha.to_string(),
+        done: std::sync::Mutex::new(false),
+        finished: std::sync::Condvar::new(),
+    });
+    in_flight_base_observations()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(observation.clone());
+    let done = InFlightBaseObservationDone(observation);
+    let handle = std::thread::Builder::new()
+        .name("cook-base-gates".to_string())
+        .spawn(move || {
+            let _done = done;
+            observe();
+        })
+        .map_err(|error| Error::internal_unexpected(error.to_string()))?;
+    Ok(ConcurrentBaseObservation {
+        handle: Some(handle),
+    })
+}
+
+/// Wait for this process's in-flight base observations of `base_sha`, so a
+/// failed candidate gate is compared with the admission's recorded base run
+/// rather than a second base replay.
+fn await_base_observations_in_flight(base_sha: &str) {
+    let pending: Vec<_> = in_flight_base_observations()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .filter(|observation| observation.base_sha == base_sha)
+        .cloned()
+        .collect();
+    if pending.is_empty() {
+        return;
+    }
+    let started = std::time::Instant::now();
+    for observation in pending {
+        let mut done = observation
+            .done
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !*done {
+            done = observation
+                .finished
+                .wait(done)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+    homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+        .record_ok("gate.baseline_await", started.elapsed());
+}
+
+/// Observe all declared gates on the base. The cache includes placement and
+/// gate inputs, not just the SHA, so hosts never share verdicts. It keys on
+/// repository identity rather than the per-Cook worktree path, so concurrent
+/// Cooks on one component and base share a single base run under the
+/// admission lock.
 ///
-/// Eager observation is an explicit policy choice: it reports a red base
-/// before paid provider work is dispatched, which lazy (failure-only)
-/// comparison cannot. Its cost is bounded by the shared cache above.
+/// The Cook runs this concurrently with the provider attempt
+/// ([`observe_base_gates_concurrently`]); only the strict baseline policy,
+/// which must stop a red base before paid provider work, waits for it.
 #[cfg(test)]
 pub(crate) fn admit_base_gates(
     options: &super::cook::CookRequest,
@@ -715,9 +835,12 @@ pub(crate) fn admit_base_gates_observed(
     let component = environment.admitted_component_id.clone();
     let identity = base_observation_identity(root, root, component.as_deref());
     let key = base_admission_key(&identity, base_sha, &gates);
-    // Serialize identical admissions across controller processes. Recheck the
-    // durable cache only after obtaining the lock; concurrent Cooks must not
-    // both pay for the same base observation.
+    // Completed admissions are immutable. A warm hit needs neither a lock nor
+    // a base checkout. On a miss, recheck after taking the lock so concurrent
+    // Cooks don't both pay for the same base observation.
+    if let Some(record) = store.coordination_record(BASELINE_RECORDS, &key)? {
+        return Ok(record.payload);
+    }
     let lock_root = homeboy_core::artifacts::root()?.join("cook-baseline-locks");
     std::fs::create_dir_all(&lock_root)
         .map_err(|error| Error::internal_unexpected(error.to_string()))?;
@@ -1057,6 +1180,7 @@ pub(crate) fn recorded_base_explains_failure(
     if !awaits_base_comparison(gate, repro) {
         return false;
     }
+    await_base_observations_in_flight(base_sha);
     let Ok(Some((key, facts))) = recorded_baseline(store, gate, base_sha) else {
         return false;
     };
@@ -1162,6 +1286,7 @@ fn replay_gate_failures_on_base(
     if unresolved == 0 {
         return Ok(());
     }
+    await_base_observations_in_flight(base_sha);
     let mut compared = 0;
     for gate in &mut *gates {
         if !awaits_base_comparison(gate, repro)
@@ -1751,37 +1876,32 @@ mod tests {
             AgentTaskGateInputSource, AgentTaskGateRevealPolicy, AgentTaskGateVisibility,
             VerifyGateOptions,
         };
-        let gates = |path: &str, program: &str| {
-            let mut gates: VerifyGateOptions =
-                serde_json::from_value(serde_json::json!({})).expect("default gate options");
-            gates.verify = vec![program.to_string()];
-            gates.input_sources = vec![AgentTaskGateInputSource {
-                visibility: AgentTaskGateVisibility::Visible,
-                source_kind: "file".into(),
-                path: Some(path.into()),
-                sha256: format!("sha256:{:x}", sha2::Sha256::digest(program.as_bytes())),
-                size_bytes: program.len() as u64,
-                redaction_policy: AgentTaskGateRevealPolicy::FullEvidence,
-            }];
-            gates
-        };
-        use sha2::Digest;
+        let program = "cargo test";
+        let mut first: VerifyGateOptions =
+            serde_json::from_value(serde_json::json!({})).expect("default gate options");
+        first.verify = vec![program.into()];
+        first.input_sources = vec![AgentTaskGateInputSource {
+            visibility: AgentTaskGateVisibility::Visible,
+            source_kind: "file".into(),
+            path: Some("/data/agent-task-cook-admissions/cook-a/inputs/1-verify.txt".into()),
+            sha256: format!("sha256:{:x}", Sha256::digest(program.as_bytes())),
+            size_bytes: program.len() as u64,
+            redaction_policy: AgentTaskGateRevealPolicy::FullEvidence,
+        }];
         let identity = serde_json::json!({"repository": {"component": "demo"}});
-        let key = |gates| super::base_admission_key(&identity, "base", &gates);
-        let first = key(gates(
-            "/data/agent-task-cook-admissions/cook-a/inputs/1-verify.txt",
-            "cargo test",
-        ));
-        let second = key(gates(
-            "/data/agent-task-cook-admissions/cook-b/inputs/1-verify.txt",
-            "cargo test",
-        ));
-        assert_eq!(first, second);
-        let changed = key(gates(
-            "/data/agent-task-cook-admissions/cook-b/inputs/1-verify.txt",
-            "cargo test --all",
-        ));
-        assert_ne!(first, changed);
+        let key = |gates: &VerifyGateOptions| super::base_admission_key(&identity, "base", gates);
+        let mut second = first.clone();
+        second.input_sources[0].path =
+            Some("/data/agent-task-cook-admissions/cook-b/inputs/1-verify.txt".into());
+        assert_eq!(key(&first), key(&second));
+
+        // Hold the executable command fixed to isolate the provenance fields.
+        second.input_sources[0].sha256 = format!("sha256:{:x}", Sha256::digest(b"cargo lint"));
+        assert_ne!(key(&first), key(&second), "input digest must be keyed");
+
+        second.input_sources[0].sha256 = first.input_sources[0].sha256.clone();
+        second.input_sources[0].size_bytes += 1;
+        assert_ne!(key(&first), key(&second), "input size must be keyed");
     }
 
     #[test]

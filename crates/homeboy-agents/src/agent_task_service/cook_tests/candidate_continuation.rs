@@ -103,8 +103,12 @@ impl crate::agent_task_service::CookRecoveryPerformer for PublishCandidate {
         preflight: bool,
     ) -> Result<(Value, i32)> {
         assert!(!preflight);
-        let value =
-            recover_cook_pr_with_backend(run, Vec::new(), false, &mut *self.0.lock().unwrap())?;
+        let value = test_publish_with_review_inputs(
+            run,
+            &Default::default(),
+            false,
+            &mut *self.0.lock().unwrap(),
+        )?;
         Ok((value, 0))
     }
 }
@@ -200,7 +204,7 @@ fn publication_failure_recover_publishes_same_candidate_without_provider_executi
             commit_error: true,
             ..Default::default()
         };
-        recover_cook_pr_with_backend(run, Vec::new(), false, &mut failed)
+        test_publish_with_review_inputs(run, &Default::default(), false, &mut failed)
             .expect_err("injected publication failure");
         assert!(!failed.created);
         let performer = PublishCandidate(std::sync::Mutex::new(CaptureBackend {
@@ -426,13 +430,14 @@ fn continue_terminal(
         &recipe_store,
         &lifecycle_store,
         |store, options, run_id, promotion| {
-            finalize_or_load_cook_pr_with_backend_with_stores(
-                &recipe_store,
-                store,
-                options,
+            publish_cook_candidate(
                 run_id,
-                promotion,
+                CookPublication::Automatic(options, promotion),
                 backend,
+                CookStores {
+                    recipe: &recipe_store,
+                    lifecycle: store,
+                },
             )
         },
         &noop_cook_progress_observer,
@@ -616,7 +621,7 @@ fn stalled_continuation_owner_is_fenced_so_recovery_takes_it_over() {
             crate::agent_task_service::plan_cook_recovery(cook)
                 .unwrap()
                 .step,
-            CookRecoveryStep::Continue
+            CookRecoveryStep::Continue { rearm: false }
         );
     });
 }
@@ -748,7 +753,7 @@ impl crate::agent_task_service::CookRecoveryPerformer for ClaimingContinuation {
     ) -> Result<Option<Value>> {
         assert_eq!(
             report.step,
-            crate::agent_task_service::CookRecoveryStep::Continue
+            crate::agent_task_service::CookRecoveryStep::Continue { rearm: false }
         );
         assert!(overrides.is_empty());
         Ok(Some(serde_json::json!({ "status": "admitted" })))
@@ -904,7 +909,11 @@ fn every_wedged_cook_state_has_one_progressing_recovery_step() {
                     assert_eq!(result["status"], "review_ready", "{case:?}: {result:#}");
                 }
                 WedgedCook::ContinuationNotScheduled => {
-                    assert_eq!(plan.step, CookRecoveryStep::Continue, "{case:?}: {plan:?}");
+                    assert_eq!(
+                        plan.step,
+                        CookRecoveryStep::Continue { rearm: false },
+                        "{case:?}: {plan:?}"
+                    );
                     let (report, exit) = crate::agent_task_service::recover_cook(
                         cook,
                         Default::default(),
@@ -1103,7 +1112,13 @@ fn cook_recovery_blocks_a_repeated_non_progressing_step_on_every_surface() {
 
         let (first, _) =
             crate::agent_task_service::recover_cook(cook, Default::default(), &performer).unwrap();
-        assert_eq!(first.step, CookRecoveryStep::Retry, "{first:#?}");
+        assert_eq!(
+            first.step,
+            CookRecoveryStep::Retry {
+                replaces_checkpoint: false
+            },
+            "{first:#?}"
+        );
         assert_eq!(performed(), 1);
 
         let (second, exit) =
@@ -1152,7 +1167,13 @@ fn cook_recovery_blocks_a_repeated_non_progressing_step_on_every_surface() {
         .unwrap();
         let (refreshed, _) =
             crate::agent_task_service::recover_cook(cook, Default::default(), &performer).unwrap();
-        assert_eq!(refreshed.step, CookRecoveryStep::Retry, "{refreshed:#?}");
+        assert_eq!(
+            refreshed.step,
+            CookRecoveryStep::Retry {
+                replaces_checkpoint: false
+            },
+            "{refreshed:#?}"
+        );
         assert_eq!(performed(), 2);
 
         let (unblocked, _) = crate::agent_task_service::recover_cook(
@@ -1164,7 +1185,12 @@ fn cook_recovery_blocks_a_repeated_non_progressing_step_on_every_surface() {
             &performer,
         )
         .unwrap();
-        assert_eq!(unblocked.step, CookRecoveryStep::Retry);
+        assert_eq!(
+            unblocked.step,
+            CookRecoveryStep::Retry {
+                replaces_checkpoint: false
+            }
+        );
         assert_eq!(performed(), 3);
     });
 }
@@ -1209,14 +1235,26 @@ fn cook_recovery_retries_a_step_that_failed_on_a_lease_conflict() {
                 crate::agent_task_service::recover_cook(cook, Default::default(), &performer)
                     .unwrap();
             assert_eq!(exit, 1, "{report:#?}");
-            assert_eq!(report.step, CookRecoveryStep::Retry, "{report:#?}");
+            assert_eq!(
+                report.step,
+                CookRecoveryStep::Retry {
+                    replaces_checkpoint: false
+                },
+                "{report:#?}"
+            );
             assert_eq!(
                 performer.0.load(std::sync::atomic::Ordering::SeqCst),
                 attempt
             );
         }
         let plan = crate::agent_task_service::plan_cook_recovery(cook).unwrap();
-        assert_eq!(plan.step, CookRecoveryStep::Retry, "{plan:#?}");
+        assert_eq!(
+            plan.step,
+            CookRecoveryStep::Retry {
+                replaces_checkpoint: false
+            },
+            "{plan:#?}"
+        );
     });
 }
 

@@ -186,10 +186,10 @@ mkdir -p "${TMPDIR}/state-scan"
 status=0
 FAKE_STATE_DIR="${TMPDIR}/state-scan" \
 FAKE_LATEST_ROWS="v0.122.0${TAB}other-platform.tar.xz"$'\n' \
-FAKE_RELEASE_ROWS="v0.122.0${TAB}other-platform.tar.xz"$'\n'"v0.121.0${TAB}other-platform.tar.xz"$'\n'"v0.120.0${TAB}${ARCHIVE}"$'\n'"v0.119.0${TAB}${ARCHIVE}"$'\n' \
+FAKE_RELEASE_ROWS="v0.122.0${TAB}other-platform.tar.xz"$'\n'"v0.121.0${TAB}other-platform.tar.xz"$'\n'"v0.99.3${TAB}${ARCHIVE}"$'\n'"v0.120.0${TAB}${ARCHIVE}"$'\n' \
 run_resolver "latest" "${GITHUB_OUTPUT_FILE}" "${LOG_FILE}" || status=$?
 assert_resolver_succeeds "${status}" "${LOG_FILE}" "latest should fall back to the paged scan"
-assert_equals "resolved-version=0.120.0" "$(cat "${GITHUB_OUTPUT_FILE}")" "latest scans newest-to-oldest for newest asset-bearing release"
+assert_equals "resolved-version=0.120.0" "$(cat "${GITHUB_OUTPUT_FILE}")" "latest selects the highest version carrying the asset regardless of listing order"
 
 GITHUB_OUTPUT_FILE="${TMPDIR}/output-missing"
 LOG_FILE="${TMPDIR}/log-missing"

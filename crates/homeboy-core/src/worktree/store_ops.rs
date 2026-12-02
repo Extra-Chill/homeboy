@@ -254,6 +254,7 @@ pub(super) fn cleanup_with_store_page(
     let options = page.cleanup.clone();
     if !options.dry_run {
         retire_residue_with_store(store)?;
+        with_task_worktree_registry_write_lock(|| settle_terminal_records_unlocked(store))?;
     }
     let mut candidates = Vec::new();
     let mut removed = Vec::new();
@@ -325,7 +326,7 @@ pub(super) fn cleanup_with_store_page(
             continuation = Some(cleanup_continuation(&page, next_cursor.as_deref()));
             break;
         }
-        if record.state != TaskWorktreeState::Active {
+        if !record.state.holds_checkout() {
             last_id = Some(record.id.clone());
             continue;
         }
@@ -571,7 +572,7 @@ struct CleanupProbe {
 }
 
 fn cleanup_probe_eligible(record: &TaskWorktreeRecord) -> bool {
-    record.state == TaskWorktreeState::Active
+    record.state.holds_checkout()
         && record.cleanup_policy != CleanupPolicy::PreserveOnFailure
         && Path::new(&record.worktree_path).exists()
 }
@@ -1346,7 +1347,7 @@ pub(super) fn resolve_active_task_for_provider_admission_with_store(
 ) -> Result<TaskWorktreeRecord> {
     with_task_worktree_registry_read_lock(|| {
         let record = read_record(store_dir, id)?;
-        if record.state != TaskWorktreeState::Active {
+        if !record.state.holds_checkout() {
             return Err(Error::validation_invalid_argument(
                 "to_worktree",
                 format!("native worktree `{id}` is no longer active"),
@@ -1561,7 +1562,7 @@ pub(super) fn verify_create_record_identity(
     let expected_path = normalize_missing_path(worktree_path);
     let record_path = normalize_missing_path(Path::new(&record.worktree_path));
     let record_source = Path::new(&record.source_checkout).canonicalize().ok();
-    debug_assert_eq!(record.state, TaskWorktreeState::Active);
+    debug_assert!(record.state.holds_checkout());
     if record.component_id != component_id
         || record.branch != branch
         || record_path != expected_path
@@ -1614,6 +1615,75 @@ pub(super) fn task_worktree_liveness(
         Path::new(&record.worktree_path).exists(),
         live_claim || record.state == TaskWorktreeState::Active,
     )
+}
+
+/// The one answer to "is this task worktree registry-active?". A record is
+/// active until its lifecycle owner records a terminal disposition; after that
+/// it stays active only while a live run lease or reconciliation claim still
+/// owns the workspace, which also covers a later run reusing a terminal
+/// checkout. A record whose identity cannot be verified stays active.
+pub(super) fn registry_active(
+    record: &TaskWorktreeRecord,
+    claims: &crate::workspace_claim::WorkspaceClaimStore,
+) -> bool {
+    if !record.state.holds_checkout() {
+        return false;
+    }
+    if record.state == TaskWorktreeState::Active && record.terminal_disposition.is_none() {
+        return true;
+    }
+    record
+        .effective_workspace_identity()
+        .and_then(|workspace| claims.has_live_authority(&workspace, now_ms()))
+        .unwrap_or(true)
+}
+
+/// Move a finished, unowned record out of `active` (#19830). Returns whether
+/// the record changed; the caller persists it under the registry write lock.
+/// Settling completes the finalization transition that already advanced the
+/// lifecycle revision, so the revision is left unchanged. A record whose
+/// checkout is already gone keeps the audited missing-path retirement.
+pub(super) fn settle_terminal_record(
+    record: &mut TaskWorktreeRecord,
+    claims: &crate::workspace_claim::WorkspaceClaimStore,
+) -> bool {
+    if record.state != TaskWorktreeState::Active
+        || !Path::new(&record.worktree_path).exists()
+        || registry_active(record, claims)
+    {
+        return false;
+    }
+    record.state = TaskWorktreeState::Terminal;
+    true
+}
+
+/// Settle every active record whose owner already finalized it and that no
+/// live run, lease or claim owns, so records finished before the owner could
+/// settle them converge on the next cleanup pass.
+pub(super) fn settle_terminal_records_unlocked(store_dir: &Path) -> Result<Vec<String>> {
+    if !store_dir.exists() {
+        return Ok(Vec::new());
+    }
+    let claims = workspace_claim_store_for_worktrees(store_dir)?;
+    let mut settled = Vec::new();
+    for mut record in scan_registry(store_dir)?.0 {
+        if settle_terminal_record(&mut record, &claims) {
+            write_record_unlocked(store_dir, &record)?;
+            settled.push(record.id);
+        }
+    }
+    Ok(settled)
+}
+
+/// Paths of the records that are registry-active right now.
+pub(super) fn registry_active_paths(store_dir: &Path) -> Result<Vec<String>> {
+    let claims = workspace_claim_store_for_worktrees(store_dir)?;
+    Ok(list_with_store(store_dir)?
+        .worktrees
+        .into_iter()
+        .filter(|record| registry_active(record, &claims))
+        .map(|record| record.worktree_path)
+        .collect())
 }
 
 fn delete_record_unlocked(store_dir: &Path, id: &str) -> Result<()> {
@@ -2021,6 +2091,8 @@ pub(super) fn inventory_with_store_and_authority(
             match (&item.record.state, item.path_exists) {
                 (TaskWorktreeState::Active, true) => tab.active_path_present += 1,
                 (TaskWorktreeState::Active, false) => tab.active_path_missing += 1,
+                (TaskWorktreeState::Terminal, true) => tab.terminal_path_present += 1,
+                (TaskWorktreeState::Terminal, false) => tab.terminal_path_missing += 1,
                 (TaskWorktreeState::Removed, true) => tab.removed_path_present += 1,
                 (TaskWorktreeState::Removed, false) => tab.removed_path_missing += 1,
             }
@@ -2213,7 +2285,7 @@ fn reconcile_missing_record_with_store(
             .into_iter()
             .any(|other| {
                 other.id != record.id
-                    && other.state == TaskWorktreeState::Active
+                    && other.state.holds_checkout()
                     && other.worktree_path == record.worktree_path
             });
         if shared_active_owner {
@@ -2462,7 +2534,7 @@ pub(super) fn status_with_store(id: &str, store_dir: &Path) -> Result<WorktreeSt
 /// record can only be reported and retired as metadata (#16028). A record with
 /// either path still present is never an orphan and keeps every gate.
 pub(super) fn is_orphan_record(record: &TaskWorktreeRecord) -> bool {
-    record.state == TaskWorktreeState::Active
+    record.state.holds_checkout()
         && !Path::new(&record.worktree_path).exists()
         && !Path::new(&record.source_checkout).exists()
 }

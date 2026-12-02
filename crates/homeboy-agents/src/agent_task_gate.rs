@@ -272,10 +272,72 @@ pub enum AgentTaskGateEnvironmentMode {
     Replace,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GateTimeoutSource {
+    #[default]
+    Default,
+    Flag,
+    Component,
+    TestPlan,
+    ContentionRetry,
+    Recorded,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GateTimeoutEvidence {
+    pub limit_seconds: u64,
+    pub source: GateTimeoutSource,
+    pub suggested_seconds: u64,
+}
+
+impl GateTimeoutEvidence {
+    pub(crate) fn new(limit: Duration, source: GateTimeoutSource, elapsed: Duration) -> Self {
+        let ceil_seconds = |duration: Duration| {
+            duration
+                .as_secs()
+                .saturating_add(u64::from(duration.subsec_nanos() != 0))
+        };
+        let limit_seconds = ceil_seconds(limit);
+        Self {
+            limit_seconds,
+            source,
+            suggested_seconds: ceil_seconds(elapsed.saturating_mul(2))
+                .max(limit_seconds.saturating_add(1)),
+        }
+    }
+
+    pub(crate) fn diagnosis(&self) -> String {
+        let source = match self.source {
+            GateTimeoutSource::Default => "built-in default",
+            GateTimeoutSource::Flag => "flag --gate-timeout-seconds",
+            GateTimeoutSource::Component => "component agent_task.gate_timeout_seconds",
+            GateTimeoutSource::TestPlan => "declared test plan",
+            GateTimeoutSource::ContentionRetry => "contention retry",
+            GateTimeoutSource::Recorded => "recorded promotion; original source unavailable",
+        };
+        let remedy = if self.source == GateTimeoutSource::TestPlan {
+            "Raise the declared test plan's suite timeout before rerunning it".to_string()
+        } else {
+            format!(
+                "Rerun Cook with `--gate-timeout-seconds {0}`, recover with `--regate --gate-timeout-seconds {0}`, or set `agent_task.gate_timeout_seconds` to {0} in the component config for future Cooks",
+                self.suggested_seconds
+            )
+        };
+        format!(
+            "Wall-clock limit: {}s ({source}). {remedy}.",
+            self.limit_seconds
+        )
+    }
+}
+
 /// A portable gate environment contract. `variables` are deliberate non-secret
 /// inputs; secrets remain outside reports and this policy.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentTaskGateEnvironmentPolicy {
+    /// Provenance of the wall-clock budget passed alongside this policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_source: Option<GateTimeoutSource>,
     /// Explicit controller-owned Lab placement. Omission preserves local gates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lab_runner: Option<String>,
@@ -438,6 +500,7 @@ fn default_toolchain_probe_arguments() -> Vec<String> {
 impl Default for AgentTaskGateEnvironmentPolicy {
     fn default() -> Self {
         Self {
+            timeout_source: None,
             lab_runner: None,
             mode: AgentTaskGateEnvironmentMode::Inherit,
             variables: BTreeMap::new(),
@@ -797,6 +860,8 @@ pub struct AgentTaskGateReport {
     /// controller wall-clock or progress-deadline termination.
     #[serde(default)]
     pub termination: AgentTaskGateTermination,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<GateTimeoutEvidence>,
     /// Signal that terminated the gate process, when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal: Option<i32>,
@@ -848,8 +913,8 @@ pub struct AgentTaskGateReport {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub setup: Vec<AgentTaskGateSetupEvidence>,
     /// Tracked candidate content a Lab gate rewrote while it ran. A gate that
-    /// leaves the admitted tree changed is failed, whatever its exit code
-    /// (#16920).
+    /// leaves the admitted tree changed after generated paths are restored is
+    /// failed, whatever its exit code (#16920).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_mutation: Option<AgentTaskGateWorkspaceMutation>,
     /// Reviewer-facing name of the gate's declared source, such as the file
@@ -879,7 +944,10 @@ pub struct AgentTaskGateReport {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AgentTaskGateWorkspaceMutation {
+    /// Paths still differing after restoration.
     pub differing_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub generated_paths_restored: Vec<String>,
     pub expected_tree: String,
     pub actual_tree: String,
     /// Why the tree diff could not name the paths, when it failed.
@@ -1176,6 +1244,7 @@ impl AgentTaskGateEnvironment {
             .map(|variable| (variable.name.clone(), variable.value.clone()))
             .collect();
         AgentTaskGateEnvironmentPolicy {
+            timeout_source: None,
             lab_runner: self.lab_runner.clone(),
             requirements: AgentTaskGateRequirements {
                 host_tools: Vec::new(),
@@ -1621,6 +1690,7 @@ impl AgentTaskGateReport {
             invocation,
             exit_code,
             termination: AgentTaskGateTermination::Completed,
+            timeout: None,
             signal: None,
             test_execution_outcome: None,
             test_artifacts: Vec::new(),
@@ -1690,6 +1760,7 @@ impl AgentTaskGateReport {
             invocation,
             exit_code: 0,
             termination: AgentTaskGateTermination::Completed,
+            timeout: None,
             signal: None,
             test_execution_outcome: None,
             stdout: String::new(),
@@ -1923,6 +1994,7 @@ pub(crate) fn huge_review_test_failure_capture() -> (String, String) {
 mod dependency_setup;
 pub(crate) use dependency_setup::{
     hydrate_gate_dependencies, hydrate_gate_dependency_roots_for_component,
+    preflight_gate_dependency_tools,
 };
 
 mod diagnostics;

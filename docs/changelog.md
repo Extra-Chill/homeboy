@@ -4,6 +4,47 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.518.2] - 2026-12-02
+
+### Fixed
+- keep runner configuration env out of review-test requests
+- refuse hydration when the host package manager does not satisfy the declared version
+
+## [0.518.1] - 2026-12-02
+
+### Changed
+- observe base gates concurrently with the provider instead of blocking dispatch
+- unify Cook publication and type gate proofs
+
+### Fixed
+- honor explicit issue closures and omit unfilled PR template sections
+- restore generated files after gates and exclude them from candidates
+- release finished Cook worktrees from registry-active state so cleanup reclaims their build output
+- per-component gate timeout, actionable timeout outcome, no identical re-gate
+- give the release catalog page a 30s budget
+
+## [0.518.0] - 2026-12-02
+
+### Added
+- add `agent-task list --active` with one row per in-flight Cook
+
+### Fixed
+- resolve checkout-less component releases by SemVer
+- reuse completed baseline admissions without locking
+- show recorded gate failure output and hydration steps in diagnose and status
+- give every category a turn in a bare sweep and skip non-git roots by name
+
+## [0.517.9] - 2026-12-02
+
+### Fixed
+- fast batch status for --all and multiple Cook IDs
+- stop a terminal continuation worker at the Cook cancellation fence
+
+## [0.517.8] - 2026-12-02
+
+### Changed
+- run-again recovery steps 5 → 3 (Continue{rearm}, Retry{replaces_checkpoint}, Relaunch)
+
 ## [0.517.7] - 2026-12-02
 
 ### Changed

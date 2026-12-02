@@ -41,12 +41,10 @@ backfilled.
 
 | Step | When | What `recover` does |
 | --- | --- | --- |
-| `Continue` | A continuation is admitted (also a disconnected runner). | Re-enters the Cook spine from the durable recipe. |
+| `Continue { rearm }` | A continuation is admitted (also a disconnected runner); `rearm` is true when the terminal continuation failed. | Re-enters the Cook spine from the durable recipe, rearming the failed continuation first when `rearm` is set. |
 | `Regate` | The candidate is ready to re-verify. | Re-runs the recorded gates on the existing candidate, then publishes. With operator gates (`--regate --verify …`) it re-verifies an applied candidate whose gates failed, deferred or timed out, recording the commands as the proof's operator authorization; with `--promotion` and `--authorize-external-proof` it records external candidate-bound proof instead. |
 | `Repair` | A retained deterministic gate verdict rejects the candidate code. | Submits candidate-bound, provider-visible failure evidence through the same path as `cook-feedback`, subject to its admission and attempt budget. |
-| `Rearm` | The terminal continuation failed. | Rearms that continuation. |
-| `Retry` | Retry admission accepts a fresh attempt. | Reserves and runs a successor attempt. |
-| `ForkReplacement` | The checkpoint no longer matches its destination. | Forks a replacement attempt that keeps the evidence. |
+| `Retry { replaces_checkpoint }` | Retry admission accepts a fresh attempt; `replaces_checkpoint` is true when the exact checkpoint no longer matches its destination. | Reserves and runs a successor attempt. A checkpoint replacement keeps the evidence and refuses continuation overrides. |
 | `Reconcile` | A promotion claim is still held. | Reconciles the claim first. |
 | `Publish` | A verified candidate is unpublished. | Publishes it from the durable record (as a draft without a usable review form). |
 | `Adopt` | `no_changes`, but the destination branch has commits ahead of base. | Adopts that revision as the candidate. |
@@ -67,7 +65,8 @@ This keeps the recorded agent form unchanged. The PR is a partial-delivery draft
 quotes `incomplete_reason`, and links a follow-up issue on the source task's GitHub
 tracker. Both tracker issues receive the publication receipt and backlinks.
 Status and batch summaries use the existing `succeeded_partial` contract and
-retain the undelivered remaining scope. The source issue is referenced, not closed.
+retain the undelivered remaining scope. The source issue is referenced rather than
+closed unless the task explicitly requests closure.
 
 The command refuses candidates without passing gates, an incomplete agent form,
 or a GitHub issue source. `--preflight` validates these requirements without

@@ -307,6 +307,7 @@ impl LabGateRequest {
         };
         let mut mutation = AgentTaskGateWorkspaceMutation {
             differing_paths: Vec::new(),
+            generated_paths_restored: Vec::new(),
             expected_tree: expected.tree.clone(),
             actual_tree: actual.tree.clone(),
             path_comparison_error: None,
@@ -1082,6 +1083,7 @@ pub(super) fn dispatch(
         }
         error.details["artifact_ref"] = serde_json::json!(receipt.artifact_ref);
         let mut report = non_execution_report(request, &error);
+        report.timeout = receipt.report.timeout;
         report.setup = setup_attempts;
         return Ok(report);
     }
@@ -1271,7 +1273,7 @@ fn fail_for_workspace_mutation(
             Some(homeboy_engine_primitives::test_execution::TestExecutionOutcome::Failed);
     }
     let feedback = format!(
-        "The gate `{command}` rewrote tracked candidate files ({paths}). Lab gates must leave the candidate tree unchanged: commit the regenerated output in the candidate (for example a rebuilt `dist/`) or change the gate so it does not write tracked files."
+        "The gate `{command}` rewrote tracked candidate files ({paths}). Lab gates must leave non-generated candidate files unchanged. Change the gate to check those files without rewriting them."
     );
     match report.failure_evidence.as_mut() {
         Some(evidence) => {
@@ -1362,6 +1364,24 @@ pub(crate) fn gate_non_execution_report(
     }));
     rebuild_terminal_step(&mut report);
     report
+}
+
+/// A gate its supervisor cancelled before it started: `Unavailable` with a
+/// `Cancelled` termination, the shape a cancelled running gate also takes.
+/// `stage` names where the cancellation stopped it.
+pub(crate) fn gate_cancelled_before_start_report(
+    index: usize,
+    argv: Vec<String>,
+    visibility: AgentTaskGateVisibility,
+    reveal_policy: AgentTaskGateRevealPolicy,
+    stage: &str,
+) -> AgentTaskGateReport {
+    let error = Error::new(
+        homeboy_core::ErrorCode::InternalUnexpected,
+        format!("gate cancelled before it started ({stage})"),
+        serde_json::json!({"gate_disposition": "cancelled", "stage": stage}),
+    );
+    gate_non_execution_report(index, argv, visibility, reveal_policy, &error)
 }
 
 pub(super) fn preflight(
@@ -1635,7 +1655,16 @@ fn execute_with_context_and_resources(
             "outcome": failed,
         }));
         run_dir.finish(false);
+        let timed_out =
+            failed.termination == homeboy_core::deps::DependencyHydrationTermination::TimedOut;
         return failed_lab_gate_setup_receipt(&request, context, setup, None).map(|mut receipt| {
+            if timed_out {
+                receipt.report.timeout = Some(GateTimeoutEvidence::new(
+                    budget.limit,
+                    request.environment.timeout_source.unwrap_or_default(),
+                    budget.elapsed(),
+                ));
+            }
             receipt
                 .report
                 .lab_receipt
@@ -1723,14 +1752,40 @@ fn execute_with_context_and_resources(
     if let Some((name, source)) = playwright_provenance {
         report.environment.preserved.insert(name, source);
     }
-    // The gate already ran: a changed tree fails it with its evidence intact.
-    // Without an executed gate (or a typed tree diff) the mismatch stays fatal.
+    // The gate already ran: any change left after generated-path restoration
+    // fails it with its evidence intact. Without an executed gate the mismatch
+    // stays fatal.
     if let Some(mismatch) = request.materialized_candidate_mismatch(root)? {
-        match mismatch.mutation {
-            Some(mutation) if readiness.is_none() => {
-                fail_for_workspace_mutation(&mut report, &request.label, mutation)
-            }
-            _ => return Err(mismatch.error),
+        let Some(mut mutation) = mismatch.mutation.filter(|_| readiness.is_none()) else {
+            return Err(mismatch.error);
+        };
+        // A changed HEAD must still fail, even if its tree differs only in generated output.
+        let restored = if mutation.path_comparison_error.is_none()
+            && mismatch.error.details["expected_head"] == mismatch.error.details["actual_head"]
+        {
+            crate::agent_task_generated_paths::restore_gate_generated_paths(
+                root,
+                &mutation.expected_tree,
+                &mutation.actual_tree,
+            )?
+        } else {
+            Vec::new()
+        };
+        let changed = if restored.is_empty() {
+            true
+        } else if let Some(remaining) = request.materialized_candidate_mismatch(root)? {
+            mutation = remaining.mutation.ok_or(remaining.error)?;
+            true
+        } else {
+            mutation.differing_paths.clear();
+            false
+        };
+        mutation.generated_paths_restored = restored;
+        if changed {
+            fail_for_workspace_mutation(&mut report, &request.label, mutation);
+        } else {
+            report.workspace_mutation = Some(mutation);
+            rebuild_terminal_step(&mut report);
         }
     }
     Ok(LabGateReceipt {
@@ -1789,10 +1844,10 @@ impl LabGateBudget {
     fn limit_note(
         &self,
         termination: AgentTaskGateTermination,
+        limit: u64,
         gate_elapsed: Duration,
         setup_elapsed: Duration,
     ) -> Option<String> {
-        let limit = self.limit.as_secs();
         let setup = setup_elapsed.as_secs();
         let elapsed = gate_elapsed.as_secs();
         match termination {
@@ -1813,7 +1868,12 @@ impl LabGateBudget {
         gate_elapsed: Duration,
         setup_elapsed: Duration,
     ) {
-        let Some(note) = self.limit_note(report.termination, gate_elapsed, setup_elapsed) else {
+        let limit = report
+            .timeout
+            .as_ref()
+            .map_or(self.limit.as_secs(), |timeout| timeout.limit_seconds);
+        let Some(note) = self.limit_note(report.termination, limit, gate_elapsed, setup_elapsed)
+        else {
             return;
         };
         report.stderr = if report.stderr.is_empty() {
@@ -3135,6 +3195,7 @@ mod tests {
                 );
                 let mut request = request(temp.path());
                 request.timeout_seconds = 3;
+                request.environment.timeout_source = Some(GateTimeoutSource::Component);
                 request.argv = vec!["sh".to_string(), "-c".to_string(), command.to_string()];
 
                 let receipt = execute_with_context(request, temp.path(), &lab_context()).unwrap();
@@ -3175,6 +3236,17 @@ mod tests {
                     evidence.summary
                 );
                 assert_eq!(evidence.stdout_tail, "started");
+                let timeout = report.timeout.as_ref().unwrap();
+                assert_eq!(timeout.source, GateTimeoutSource::Component);
+                assert_eq!(timeout.limit_seconds, 3);
+                assert!(timeout.suggested_seconds >= 6);
+                assert!(evidence
+                    .summary
+                    .contains("component agent_task.gate_timeout_seconds"));
+                assert!(evidence.summary.contains(&format!(
+                    "--gate-timeout-seconds {}",
+                    timeout.suggested_seconds
+                )));
             }
         });
     }
@@ -3518,6 +3590,69 @@ mod tests {
                 !marker.exists(),
                 "a mismatched workspace never runs the gate"
             );
+        });
+    }
+
+    #[test]
+    fn agent_task_gate_restores_generated_paths() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            repository(root);
+            fs::create_dir(root.join("dist")).unwrap();
+            fs::create_dir(root.join("src")).unwrap();
+            fs::write(
+                root.join(".gitattributes"),
+                "dist/x.mjs linguist-generated\n",
+            )
+            .unwrap();
+            fs::write(root.join("dist/x.mjs"), "committed bundle").unwrap();
+            fs::write(root.join("src/a.ts"), "committed source").unwrap();
+            git(root, &["add", "."]);
+            git(root, &["commit", "-m", "bundle and source"]);
+
+            for (script, status, differing) in [
+                (
+                    "printf rebuilt > dist/x.mjs; git add dist/x.mjs",
+                    AgentTaskGateStatus::Succeeded,
+                    vec![],
+                ),
+                (
+                    "printf rebuilt > dist/x.mjs; exit 3",
+                    AgentTaskGateStatus::Failed,
+                    vec![],
+                ),
+                (
+                    "printf rebuilt > dist/x.mjs; printf changed > src/a.ts",
+                    AgentTaskGateStatus::Failed,
+                    vec!["src/a.ts"],
+                ),
+            ] {
+                let mut request = request(root);
+                request.argv[2] = script.into();
+                let receipt = execute_with_context(request, root, &lab_context()).unwrap();
+                assert_eq!(receipt.report.status, status);
+                let mutation = receipt.report.workspace_mutation.unwrap();
+                assert_eq!(mutation.generated_paths_restored, ["dist/x.mjs"]);
+                assert_eq!(mutation.differing_paths, differing);
+                assert_eq!(
+                    fs::read(root.join("dist/x.mjs")).unwrap(),
+                    b"committed bundle"
+                );
+                assert_eq!(
+                    homeboy_core::git::run_git(root, &["show", ":dist/x.mjs"], "read index")
+                        .unwrap(),
+                    "committed bundle"
+                );
+                if status == AgentTaskGateStatus::Failed && differing.is_empty() {
+                    assert_eq!(receipt.report.exit_code, 3);
+                }
+                if !differing.is_empty() {
+                    let evidence = receipt.report.failure_evidence.unwrap();
+                    assert!(evidence.agent_feedback.contains("src/a.ts"));
+                    assert!(!evidence.agent_feedback.contains("dist/x.mjs"));
+                }
+            }
         });
     }
 

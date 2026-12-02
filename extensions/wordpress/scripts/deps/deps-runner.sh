@@ -112,10 +112,32 @@ NODE
 }
 
 emit_install_command() {
-    HOMEBOY_WORDPRESS_DEPS_RUNNER="${SCRIPT_DIR}/deps-runner.sh" node <<'NODE'
-process.stdout.write(JSON.stringify({
+    HOMEBOY_WORDPRESS_DEPS_RUNNER="${SCRIPT_DIR}/deps-runner.sh" \
+    HOMEBOY_WORDPRESS_DEPS_PROJECT_PATH="$PROJECT_PATH" node <<'NODE'
+const fs = require('fs');
+const path = require('path');
+const project = process.env.HOMEBOY_WORDPRESS_DEPS_PROJECT_PATH;
+const has = (file) => fs.existsSync(path.join(project, file));
+const plan = {
   command: ['bash', process.env.HOMEBOY_WORDPRESS_DEPS_RUNNER, 'install'],
-}) + '\n');
+  download_cache: { env: 'HOMEBOY_WORDPRESS_DOWNLOAD_CACHE' },
+};
+// Only key standalone Composer installs. Mixed installs can also run npm
+// lifecycle hooks and materialize local workspace dependencies.
+if (has('composer.json') && has('composer.lock') && !has('package.json')) {
+  const composer = JSON.parse(fs.readFileSync(path.join(project, 'composer.json'), 'utf8'));
+  const lock = JSON.parse(fs.readFileSync(path.join(project, 'composer.lock'), 'utf8'));
+  const packages = [...(lock.packages || []), ...(lock['packages-dev'] || [])];
+  const installHooks = ['pre-install-cmd', 'post-install-cmd', 'pre-autoload-dump', 'post-autoload-dump'];
+  if (!process.env.COMPOSER && !process.env.COMPOSER_VENDOR_DIR &&
+      (!composer.config?.['vendor-dir'] || composer.config['vendor-dir'] === 'vendor') &&
+      !packages.some((pkg) => pkg.type === 'composer-plugin' || pkg.dist?.type === 'path') &&
+      !installHooks.some((hook) => composer.scripts?.[hook])) {
+    plan.cache_key_files = ['composer.json', 'composer.lock'];
+    plan.outputs = [{ kind: 'directory', path: 'vendor' }];
+  }
+}
+process.stdout.write(JSON.stringify(plan) + '\n');
 NODE
 }
 
@@ -176,6 +198,10 @@ case "$ACTION" in
         emit_install_command
         ;;
     install)
+        if [ -n "${HOMEBOY_WORDPRESS_DOWNLOAD_CACHE:-}" ]; then
+            export COMPOSER_CACHE_DIR="${COMPOSER_CACHE_DIR:-${HOMEBOY_WORDPRESS_DOWNLOAD_CACHE}/composer}"
+            export npm_config_cache="${npm_config_cache:-${NPM_CONFIG_CACHE:-${HOMEBOY_WORDPRESS_DOWNLOAD_CACHE}/npm}}"
+        fi
         run_install
         ;;
     update)
