@@ -709,6 +709,7 @@ pub(crate) const CONTROLLER_PRE_PROVIDER_PHASES: &[&str] = &[
     "destination_resolution",
     "destination_provisioning",
     "lab_preacceptance",
+    "transport_dispatcher_prepare",
     "workspace_provider_canonicalization",
     "prior_attempt_candidate_preservation",
     "workspace_base_preflight",

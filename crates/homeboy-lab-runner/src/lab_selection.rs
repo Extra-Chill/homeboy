@@ -1144,7 +1144,9 @@ pub(super) fn lab_runner_availability_error(
         .and_then(|freshness| freshness.runtime_paths.as_ref())
         .and_then(|paths| paths.pressure.clone());
 
-    if reasons.iter().any(|reason| reason == "pressure") {
+    let transient =
+        homeboy_core::substrate_wait::reasons_are_transient(reasons.iter().map(String::as_str));
+    if transient && reasons.iter().any(|reason| reason == "pressure") {
         let mut error = pressure
             .unwrap_or_default()
             .capacity_refusal(selected_runner_id.as_deref());
@@ -1172,8 +1174,6 @@ pub(super) fn lab_runner_availability_error(
     // A refusal that only waiting can clear (capacity, unobserved jobs) is
     // retryable, so a wait that outlives its deadline records `Transient`
     // instead of `invalid_input` (#19733).
-    let transient =
-        homeboy_core::substrate_wait::reasons_are_transient(reasons.iter().map(String::as_str));
     let mut error = Error::new(
         ErrorCode::ValidationInvalidArgument,
         format!("Invalid argument 'runner': {message}"),
@@ -1789,6 +1789,19 @@ mod daemon_repair_step_tests {
         }
         // A hard reason alongside capacity is still a hard refusal.
         assert_ne!(refusal(false, false, 2).retryable, Some(true));
+
+        let mut mixed = RunnerAvailability::from_status_parts(
+            "homeboy-lab",
+            false,
+            false,
+            2,
+            &RunnerActiveJobState::Available,
+            Some(2),
+        );
+        mixed.reasons.push("pressure".into());
+        let hard = lab_runner_availability_error("agent-task cook", Some(&mixed), None, vec![]);
+        assert_eq!(hard.code, ErrorCode::ValidationInvalidArgument);
+        assert!(!homeboy_core::substrate_wait::is_transient_error(&hard));
     }
 
     #[test]

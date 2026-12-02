@@ -284,14 +284,25 @@ fn admit_cook_spine(
             lifecycle_store,
             &options.identity.initial_run_id,
         )
-    {
-        super::cook_preacceptance::resolve_before_provisioning(
+        && super::cook_preacceptance::resolve_before_provisioning(
             store,
             lifecycle_store,
             &mut recipe,
             &mut options,
             durable_observer,
-        )?;
+            homeboy_core::substrate_wait::SUBSTRATE_WAIT_DEADLINE,
+        )? == super::cook_preacceptance::LabPreacceptance::Queued
+    {
+        return Ok(ControlFlow::Break(stores.report(CookReportInput {
+            cook_id: options.identity.cook_id.clone(),
+            status: CookStatus::Queued,
+            disposition: CookDisposition::InFlight,
+            attempts: Vec::new(),
+            finalization: None,
+            stop_reason: Some("queued for Lab runner admission".into()),
+            exit_code: 75,
+            invocation_latest_run_id: Some(&options.identity.initial_run_id),
+        })));
     }
     // Canonicalization and native-worktree discovery can block on provider
     // runtime state. The recipe and lifecycle attempt above must therefore own
@@ -1052,7 +1063,15 @@ fn admit_cook_spine(
             .as_ref()
             .filter(|dispatcher| dispatcher.placement_decision().is_none())
         {
-            if let Err(error) = dispatcher.prepare_for_cook() {
+            let result = run_cook_startup_phase(
+                lifecycle_store,
+                durable_observer,
+                &options.identity.cook_id,
+                &options.identity.initial_run_id,
+                "transport_dispatcher_prepare",
+                || Ok(dispatcher.prepare_for_cook()),
+            )?;
+            if let Err(error) = result {
                 lifecycle_store.record_pre_execution_failure(
                     &options.identity.initial_run_id,
                     &options.identity.initial_plan,

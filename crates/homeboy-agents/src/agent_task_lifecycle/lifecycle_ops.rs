@@ -2959,7 +2959,34 @@ pub fn defer_cook_runtime_admission_in_store(
     run_id: &str,
     owner: Value,
 ) -> Result<bool> {
-    defer_cook_admission_in_store(lifecycle_store, run_id, owner, None)
+    defer_cook_admission_in_store(
+        lifecycle_store,
+        run_id,
+        owner,
+        CookAdmissionDeferral::Runtime,
+    )
+}
+
+/// Keep the same Cook attempt queued behind runner eligibility, without
+/// spending a provider execution or an execution-step recovery attempt.
+pub(crate) fn defer_cook_lab_admission_in_store(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    run_id: &str,
+    runner_id: &str,
+    reason: &str,
+) -> Result<bool> {
+    defer_cook_admission_in_store(
+        lifecycle_store,
+        run_id,
+        json!({"runner_id": runner_id}),
+        CookAdmissionDeferral::Lab { reason },
+    )
+}
+
+enum CookAdmissionDeferral<'a> {
+    Runtime,
+    Lab { reason: &'a str },
+    Interrupted { recovery_limit: u64 },
 }
 
 /// Recover a lost execution child only while its zero-provider attempt still
@@ -2971,14 +2998,19 @@ pub(crate) fn defer_interrupted_cook_execution_in_store(
     owner: Value,
     recovery_limit: u64,
 ) -> Result<bool> {
-    defer_cook_admission_in_store(lifecycle_store, run_id, owner, Some(recovery_limit))
+    defer_cook_admission_in_store(
+        lifecycle_store,
+        run_id,
+        owner,
+        CookAdmissionDeferral::Interrupted { recovery_limit },
+    )
 }
 
 fn defer_cook_admission_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     run_id: &str,
     owner: Value,
-    recovery_limit: Option<u64>,
+    deferral: CookAdmissionDeferral<'_>,
 ) -> Result<bool> {
     let run_id = sanitize_run_id(run_id);
     let now = now_timestamp();
@@ -2993,14 +3025,14 @@ fn defer_cook_admission_in_store(
         {
             return None;
         }
-        if let Some(limit) = recovery_limit {
+        if let CookAdmissionDeferral::Interrupted { recovery_limit } = deferral {
             let key = record.metadata["execution_scheduling"]["current_intent_id"].as_str();
             let failures = record.metadata["execution_scheduling"]["recovery_failures"]
                 .as_u64()
                 .unwrap_or(0)
                 .max(owner["recovery_failures"].as_u64().unwrap_or(0));
             if key.is_some_and(|key| Some(key) != owner["step_key"].as_str())
-                || failures + 1 >= limit
+                || failures + 1 >= recovery_limit
             {
                 return None;
             }
@@ -3011,10 +3043,16 @@ fn defer_cook_admission_in_store(
             "state": "queued",
             "owner": owner,
         });
-        if recovery_limit.is_some() {
-            record.metadata["cook_runtime_admission"]["reason"] =
-                json!("execution_step_interrupted");
-            record.metadata["cook_runtime_admission"]["job_id"] = owner["job_id"].clone();
+        match deferral {
+            CookAdmissionDeferral::Runtime => {}
+            CookAdmissionDeferral::Lab { .. } => {
+                record.metadata["cook_runtime_admission"]["reason"] = json!("lab_preacceptance");
+            }
+            CookAdmissionDeferral::Interrupted { .. } => {
+                record.metadata["cook_runtime_admission"]["reason"] =
+                    json!("execution_step_interrupted");
+                record.metadata["cook_runtime_admission"]["job_id"] = owner["job_id"].clone();
+            }
         }
         record.updated_at = Some(now.clone());
         reset_for_requeue(record);
@@ -3024,6 +3062,12 @@ fn defer_cook_admission_in_store(
         {
             intent_error = Some(error);
             return None;
+        }
+        if let CookAdmissionDeferral::Lab { reason } = deferral {
+            record.metadata["execution_scheduling"]["admission_wait"] = json!({
+                "status": "pending_resource_admission",
+                "reason": reason,
+            });
         }
         Some(AgentTaskTransition::Advance {
             kind: AgentTaskAdvance::Requeue,

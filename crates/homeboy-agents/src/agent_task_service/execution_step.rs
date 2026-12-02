@@ -901,6 +901,14 @@ pub(super) fn consume_execution_terminal_in_store(
         value["details"]["execution_step_disposition"] == "runner_ineligible"
             || value["data"]["execution_step_disposition"] == "runner_ineligible"
     });
+    let pressure_wait_expired = diagnostic.as_ref().is_some_and(|value| {
+        [&value["details"], &value["data"]]
+            .into_iter()
+            .any(|details| {
+                details["step_outcome"] == "runner_eligibility_timeout"
+                    && details["wait_reason"] == "pressure"
+            })
+    });
     // A connected runner whose readiness is unobserved waits through the same
     // `runner_wait` requeue, bounded by consecutive failed observations.
     let readiness_unobserved = diagnostic
@@ -1042,9 +1050,16 @@ pub(super) fn consume_execution_terminal_in_store(
             0
         };
         let readiness_exhausted = unobserved >= EXECUTION_RECOVERY_LIMIT;
-        let runner_ineligible = runner_ineligible || (readiness_unobserved && !readiness_exhausted);
+        // A Cook already parked by Lab preacceptance must keep waiting even
+        // if the supervisor rotates its bounded pressure wait.
+        let admission_wait = &stored.metadata["execution_scheduling"]["admission_wait"];
+        let parked_lab = stored.metadata["cook_runtime_admission"]["reason"] == "lab_preacceptance"
+            && admission_wait["status"] == "pending_resource_admission";
+        let runner_ineligible = runner_ineligible
+            || (parked_lab && pressure_wait_expired)
+            || (readiness_unobserved && !readiness_exhausted);
         if delivery.cancelled
-            || !recoverable
+            || !(recoverable || runner_ineligible)
             || readiness_exhausted
             || (!runner_ineligible && failures + 1 >= EXECUTION_RECOVERY_LIMIT)
         {
@@ -1154,7 +1169,13 @@ pub(super) fn consume_execution_terminal_in_store(
                 "limit": EXECUTION_RECOVERY_LIMIT,
             });
         } else if let Some(scheduling) = prepared.metadata["execution_scheduling"].as_object_mut() {
-            scheduling.remove("admission_wait");
+            if parked_lab && runner_ineligible {
+                if pressure_wait_expired {
+                    scheduling["admission_wait"]["reason"] = json!("pressure");
+                }
+            } else {
+                scheduling.remove("admission_wait");
+            }
             scheduling.remove(READINESS_UNOBSERVED_OBSERVATIONS);
         }
         prepared.metadata["execution_step_failure"] = failure_record(

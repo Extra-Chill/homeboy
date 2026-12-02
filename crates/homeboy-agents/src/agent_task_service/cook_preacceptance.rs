@@ -7,17 +7,24 @@ use crate::agent_task_lifecycle::{
 };
 use homeboy_lab_contract::{EffectiveExecutionPlacement, Placement, RunnerSelectionSource};
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum LabPreacceptance {
+    Proceed,
+    Queued,
+}
+
 pub(super) fn resolve_before_provisioning(
     recipe_store: &CookRecipeStore,
     lifecycle: &AgentTaskLifecycleStore,
     recipe: &mut super::AgentTaskCookRecipe,
     options: &mut CookRequest,
     observer: Option<&CookProgressObserver<'_>>,
-) -> Result<()> {
+    deadline: std::time::Duration,
+) -> Result<LabPreacceptance> {
     let run_id = &options.identity.initial_run_id;
     if let Some(fallback) = &recipe.preacceptance_fallback {
         if fallback.run_id != *run_id {
-            return Ok(());
+            return Ok(LabPreacceptance::Proceed);
         }
         // Replay after a recorded fallback repairs the lifecycle projection
         // from the recipe without contacting Lab again.
@@ -27,13 +34,14 @@ pub(super) fn resolve_before_provisioning(
             &fallback.decision,
             agent_task_lifecycle::ExecutionPlacementSource::CookMission,
         )?;
-        return record_local_outcome(lifecycle, run_id, &fallback.decision);
+        record_local_outcome(lifecycle, run_id, &fallback.decision)?;
+        return Ok(LabPreacceptance::Proceed);
     }
     let Some(dispatcher) = &options.provider_transport.attempt_dispatcher else {
-        return Ok(());
+        return Ok(LabPreacceptance::Proceed);
     };
     let Some(live_decision) = dispatcher.placement_decision() else {
-        return Ok(());
+        return Ok(LabPreacceptance::Proceed);
     };
     let decision = super::cook_pre_execution::recipe_attempt_dispatch_placement(recipe)
         .ok_or_else(|| {
@@ -56,12 +64,13 @@ pub(super) fn resolve_before_provisioning(
         prior.state == LabPreacceptanceState::Ready
             && prior.decision.decision_id == decision.decision_id
     }) {
-        return Ok(());
+        return Ok(LabPreacceptance::Proceed);
     }
     let runner = decision.runner.as_ref().ok_or_else(|| {
         Error::internal_unexpected("Lab preacceptance requires a durable runner selection")
     })?;
     let cook_id = &options.identity.cook_id;
+    let cancelled = || super::cook_spine::provider_lookup_cancelled(lifecycle, cook_id, run_id);
     let result = run_cook_startup_phase(
         lifecycle,
         observer,
@@ -75,8 +84,8 @@ pub(super) fn resolve_before_provisioning(
             // still fail on the first attempt.
             Ok(homeboy_core::substrate_wait::wait_through(
                 "Cook Lab preacceptance",
-                homeboy_core::substrate_wait::SUBSTRATE_WAIT_DEADLINE,
-                || super::cook_spine::provider_lookup_cancelled(lifecycle, cook_id, run_id),
+                deadline,
+                cancelled,
                 |error, waited| {
                     let _ = report_cook_progress(
                         lifecycle,
@@ -105,9 +114,29 @@ pub(super) fn resolve_before_provisioning(
         fallback: None,
     };
     let error = match result {
-        Ok(()) => return lifecycle.record_lab_preacceptance(run_id, receipt),
+        Ok(()) => {
+            lifecycle.record_lab_preacceptance(run_id, receipt)?;
+            return Ok(LabPreacceptance::Proceed);
+        }
         Err(error) => error,
     };
+    if homeboy_core::substrate_wait::is_transient_error(&error) {
+        // The bounded probe loop ended. Hand the same attempt back to the
+        // durable scheduler rather than pinning this child or falling back.
+        if !cancelled()
+            && agent_task_lifecycle::defer_cook_lab_admission_in_store(
+                lifecycle,
+                run_id,
+                &runner.runner_id,
+                homeboy_core::substrate_wait::admission_blocking_reason(&error),
+            )?
+        {
+            return Ok(LabPreacceptance::Queued);
+        }
+        // Cancellation or a changed execution owner must not be overwritten
+        // by a stale preacceptance result.
+        return Err(error);
+    }
     receipt.state = LabPreacceptanceState::Failed;
     receipt.error_code = Some(error.code.as_str().to_string());
     let record = lifecycle.read_record(run_id)?;
@@ -143,7 +172,8 @@ pub(super) fn resolve_before_provisioning(
     recipe_store.persist_recipe(recipe)?;
     options.provider_transport.attempt_dispatcher = None;
     lifecycle.record_lab_preacceptance(run_id, receipt)?;
-    record_local_outcome(lifecycle, run_id, &decision)
+    record_local_outcome(lifecycle, run_id, &decision)?;
+    Ok(LabPreacceptance::Proceed)
 }
 
 fn record_local_outcome(

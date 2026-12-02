@@ -5695,6 +5695,7 @@ fn lab_preacceptance_failure_falls_back_before_ensuring_one_worktree() {
                     &mut recipe,
                     &mut staged,
                     None,
+                    homeboy_core::substrate_wait::SUBSTRATE_WAIT_DEADLINE,
                 )
                 .unwrap();
                 let record = agent_task_lifecycle::exact_record(&run_id).expect("fallback record");
@@ -5821,9 +5822,39 @@ fn lab_preacceptance_waits_through_transient_capacity_but_not_hard_refusals() {
         }
     }
 
-    for (reason, refusals, ready, expected_probes) in [
-        ("capacity_reached", 2, true, 3),
-        ("stale_daemon", usize::MAX, false, 1),
+    use super::super::cook_preacceptance::LabPreacceptance;
+    use std::time::Duration;
+
+    for (reason, refusals, deadline, expected, expected_probes) in [
+        (
+            "capacity_reached",
+            2,
+            Duration::from_secs(10),
+            Some(LabPreacceptance::Proceed),
+            3,
+        ),
+        (
+            "capacity_reached",
+            usize::MAX,
+            Duration::ZERO,
+            Some(LabPreacceptance::Queued),
+            1,
+        ),
+        (
+            "pressure",
+            usize::MAX,
+            Duration::ZERO,
+            Some(LabPreacceptance::Queued),
+            1,
+        ),
+        ("stale_daemon", usize::MAX, Duration::from_secs(10), None, 1),
+        (
+            "not_connected",
+            usize::MAX,
+            Duration::from_secs(10),
+            None,
+            1,
+        ),
     ] {
         homeboy_core::test_support::with_isolated_home(|_| {
             let (_repo, source) =
@@ -5889,13 +5920,61 @@ fn lab_preacceptance_waits_through_transient_capacity_but_not_hard_refusals() {
                 &mut recipe,
                 &mut options,
                 None,
+                deadline,
             );
 
             assert_eq!(probes.load(Ordering::SeqCst), expected_probes, "{reason}");
             let record = agent_task_lifecycle::exact_record(&run_id).expect("durable attempt");
-            let receipt = record.lab_preacceptance().expect("preacceptance receipt");
-            if ready {
-                result.expect("transient capacity is waited through");
+            if expected == Some(LabPreacceptance::Queued) {
+                assert_eq!(result.unwrap(), LabPreacceptance::Queued);
+                assert_eq!(record.state(), RunExecutionState::Queued);
+                assert_eq!(
+                    record.metadata["execution_scheduling"]["admission_wait"]["status"],
+                    "pending_resource_admission"
+                );
+                assert!(record.lab_preacceptance().is_none());
+                assert!(record.metadata["pre_execution_failure"].is_null());
+                assert_eq!(record.provider_executions_consumed(), 0);
+                let intent = super::super::current_execution_intent(&lifecycle, &record)
+                    .unwrap()
+                    .expect("durable execution intent");
+                assert_eq!(intent.runner.as_deref(), Some("fixture-lab"));
+                assert_eq!(
+                    intent.step.wait.runner_eligible.as_deref(),
+                    Some("fixture-lab")
+                );
+                assert_eq!(
+                    record.metadata["execution_scheduling"]["recovery_failures"],
+                    0
+                );
+                if reason == "pressure" {
+                    use super::super::execution_step::{
+                        consume_execution_terminal_in_store,
+                        execution_step_fixtures::terminal_delivery,
+                    };
+                    let mut delivery = terminal_delivery(&intent);
+                    delivery.outcome = homeboy_core::daemon::step_job::StepTerminalOutcome::Failed;
+                    delivery.error = Some(serde_json::json!({"data": {
+                        "step_outcome": "runner_eligibility_timeout", "wait_reason": "pressure",
+                    }}));
+                    let receipt =
+                        consume_execution_terminal_in_store(&lifecycle, &delivery).unwrap();
+                    assert_eq!(receipt["disposition"], "runner_wait");
+                    let parked = lifecycle.read_record(&run_id).unwrap();
+                    assert_eq!(parked.state(), RunExecutionState::Queued);
+                    assert_eq!(
+                        parked.metadata["execution_scheduling"]["recovery_failures"],
+                        0
+                    );
+                    assert_eq!(
+                        parked.metadata["execution_scheduling"]["admission_wait"]["reason"],
+                        "pressure"
+                    );
+                    assert!(parked.metadata["pre_execution_failure"].is_null());
+                }
+            } else if expected == Some(LabPreacceptance::Proceed) {
+                assert_eq!(result.unwrap(), LabPreacceptance::Proceed);
+                let receipt = record.lab_preacceptance().expect("preacceptance receipt");
                 assert_eq!(
                     receipt.state,
                     agent_task_lifecycle::LabPreacceptanceState::Ready
@@ -5907,6 +5986,7 @@ fn lab_preacceptance_waits_through_transient_capacity_but_not_hard_refusals() {
                 );
             } else {
                 result.expect_err("hard refusal fails immediately");
+                let receipt = record.lab_preacceptance().expect("preacceptance receipt");
                 assert_eq!(
                     receipt.state,
                     agent_task_lifecycle::LabPreacceptanceState::Failed

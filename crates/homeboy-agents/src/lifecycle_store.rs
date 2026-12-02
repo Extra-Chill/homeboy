@@ -312,6 +312,9 @@ impl AgentTaskLifecycleStore {
             {
                 let step = execution_step_process(intent_id)?;
                 record.execution_custody_mut().step = Some(step);
+                if let Some(scheduling) = record.metadata["execution_scheduling"].as_object_mut() {
+                    scheduling.remove("admission_wait");
+                }
             }
             self.advance_record_locked_without_terminal_projection(&record, AgentTaskAdvance::Start)
                 .map(Some)

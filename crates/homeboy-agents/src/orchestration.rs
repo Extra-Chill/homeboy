@@ -4825,6 +4825,15 @@ fn phase(record: &AgentTaskRunRecord) -> Option<String> {
         if record.state() == RunExecutionState::Queued {
             return Some(ADMISSION_PHASE.to_string());
         }
+        if record.state() == RunExecutionState::Running
+            && record.is_controller_pre_provider_phase()
+            && record.provider_executions_consumed() == 0
+            && record.metadata["promotion_progress"]["active"] != true
+        {
+            return record.metadata["cook_progress"]["phase"]
+                .as_str()
+                .map(|phase| bounded(phase, STATE_BOUND));
+        }
         return Some("promotion_gates".to_string());
     }
     if has_running_provider_execution(record) {
@@ -10612,6 +10621,24 @@ mod tests {
         let resource = project_record(&parked, None, None).expect("project parked step");
         assert_ne!(resource.state, ControlPlaneState::Succeeded);
         assert_eq!(resource.phase.as_deref(), Some("admission"));
+    }
+
+    #[test]
+    fn live_pre_provider_execution_step_projects_startup_not_promotion_gates() {
+        let mut record =
+            AgentTaskRunRecord::new_queued(AGENT_TASK_RUN, "plan", "/plan", "2026-01-01T00:00:00Z");
+        record.set_state_for_test(RunExecutionState::Running);
+        crate::agent_task_lifecycle::record_execution_step_fixture(&mut record, "cook");
+        assert!(record.has_live_execution_step_owner());
+        for phase in ["lab_preacceptance", "transport_dispatcher_prepare"] {
+            record.metadata["cook_progress"] = json!({"phase": phase});
+            let resource = project_record(&record, None, None).expect("project startup");
+            assert_eq!(resource.phase.as_deref(), Some(phase));
+        }
+
+        record.metadata["promotion_progress"] = json!({"active": true, "phase": "gate"});
+        let resource = project_record(&record, None, None).expect("project running gates");
+        assert_eq!(resource.phase.as_deref(), Some("promotion_gates"));
     }
 
     #[test]
