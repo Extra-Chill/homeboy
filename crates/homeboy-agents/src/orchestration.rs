@@ -4431,6 +4431,9 @@ fn projected_cook_recovery(
                 quote(&plan.cook_id)
             ),
         ),
+        crate::agent_task_service::CookRecoveryStep::FeedbackHandoff { command } => {
+            (None, command.clone())
+        }
         step if step.is_none() => (
             None,
             format!("homeboy agent-task diagnose {}", quote(&plan.cook_id)),

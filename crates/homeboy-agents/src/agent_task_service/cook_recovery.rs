@@ -68,6 +68,8 @@ pub enum CookRecoveryStep {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attempts: Vec<String>,
     },
+    /// The attempt budget is spent; the operator must start a new Cook.
+    FeedbackHandoff { command: String },
     /// Nothing `recover` can perform; `reason` names what is required.
     None { reason: String },
 }
@@ -93,6 +95,10 @@ impl CookRecoveryStep {
                 command(&["recover", run_id, "--publish-partial"]),
             ),
             Self::None { reason } => (reason.clone(), command(&["status", run_id])),
+            Self::FeedbackHandoff { command } => (
+                "the feedback attempt budget is spent; apply the feedback in a new Cook".to_string(),
+                command.clone(),
+            ),
             Self::Adopt { candidate_ref } => (
                 "adopt the preserved candidate".to_string(),
                 command(&["recover", run_id, "--candidate-ref", candidate_ref]),
@@ -134,6 +140,7 @@ impl CookRecoveryStep {
             Self::Publish => "publish",
             Self::Adopt { .. } => "adopt",
             Self::Relaunch => "relaunch",
+            Self::FeedbackHandoff { .. } => "feedback_handoff",
             Self::Blocked { .. } | Self::None { .. } => return None,
         })
     }
@@ -185,6 +192,7 @@ pub(crate) struct CookRecoveryInputs<'a> {
     pub retry_admitted: bool,
     /// Operator findings waiting for a fresh provider attempt.
     pub pending_operator_feedback: bool,
+    pub feedback_handoff: Option<&'a str>,
     /// Why retry admission refused this attempt, when it did.
     pub retry_refusal: Option<&'a str>,
     /// The attempt was cancelled without an operator request (a runner-side
@@ -251,6 +259,14 @@ pub(crate) fn regate_recovery_command(id: &str) -> String {
 /// would not perform.
 pub(crate) fn cook_recovery_step(inputs: &CookRecoveryInputs<'_>) -> CookRecoveryStep {
     let step = decide_cook_recovery_step(inputs);
+    // Newly submitted feedback changes the next attempt's input even when
+    // the preserved candidate fingerprint has not changed.
+    if inputs.pending_operator_feedback
+        && inputs.verified_unpublished
+        && matches!(step, CookRecoveryStep::Retry { .. })
+    {
+        return step;
+    }
     match (inputs.no_progress, step.action_name()) {
         // A reproduced deterministic blocker blocks every step that would act
         // on the same candidate again; only reconciling a held claim is not a
@@ -316,13 +332,20 @@ format!(
         && !matches!(inputs.status, "published" | "merged")
         && (status != Some(CookStatus::Cancelled) || inputs.involuntary_cancellation_retry_admitted)
     {
-        // Both a fresh attempt and a continuation dispatch the provider with
-        // the pending findings; only a refusal of both blocks the revision.
+        // A green candidate cannot see feedback that arrived after its prompt
+        // froze. Reserve a new attempt rather than replaying its continuation.
         return if inputs.retry_admitted {
             CookRecoveryStep::Retry {
                 replaces_checkpoint: false,
             }
-        } else if inputs.continuation_refusal.is_none() && !inputs.provider_outcome_missing {
+        } else if let Some(command) = inputs.feedback_handoff {
+            CookRecoveryStep::FeedbackHandoff {
+                command: command.to_string(),
+            }
+        } else if !inputs.verified_unpublished
+            && inputs.continuation_refusal.is_none()
+            && !inputs.provider_outcome_missing
+        {
             CookRecoveryStep::Continue {
                 rearm: inputs.continuation_rearm_required,
             }
@@ -1171,6 +1194,14 @@ fn finish_without_step(mut report: CookRecoveryReport) -> (CookRecoveryReport, i
     let exit_code = i32::from(
         !CookStatus::from_status(&report.status).is_some_and(|status| status.is_success_exit()),
     );
+    if let CookRecoveryStep::FeedbackHandoff { command } = &report.step {
+        report.failure = Some(serde_json::json!({
+            "code": "cook_feedback.attempt_budget_exhausted",
+            "message": format!("The Cook has used its attempt budget. Apply the pending feedback with a new Cook: `{command}`."),
+            "next_command": command,
+        }));
+        return (report, 1);
+    }
     if exit_code != 0 {
         if let CookRecoveryStep::None { reason } = &report.step {
             report.failure = Some(serde_json::json!({
@@ -1475,6 +1506,11 @@ fn plan_cook_recovery_for_cook(id: &str, live_probes: bool) -> Result<CookRecove
             Ok(()) => CookRecoveryStep::Retry {
                 replaces_checkpoint: false,
             },
+            Err(error) if is_review_rework_budget_spent(&error) => {
+                feedback_budget_handoff(&store, &recipe)
+                    .map(|command| CookRecoveryStep::FeedbackHandoff { command })
+                    .unwrap_or_else(|| CookRecoveryStep::none(error.message))
+            }
             Err(error) if live_probes => return Err(error),
             Err(error) => CookRecoveryStep::none(error.message),
         }
@@ -1624,13 +1660,42 @@ pub(super) fn unconsumed_feedback_next_action(
     else {
         return recover;
     };
-    match published_feedback_decision(store, &recipe, false) {
-        Err(error) if is_review_rework_budget_spent(&error) => error.details["tried"][0]
-            .as_str()
-            .map(str::to_string)
-            .unwrap_or(recover),
-        _ => recover,
+    feedback_budget_handoff(store, &recipe).unwrap_or(recover)
+}
+
+/// Name the existing PR for rework if one is known; before first publication,
+/// start from the recipe's original task (or give a standalone Cook command).
+pub(super) fn feedback_budget_handoff(
+    store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    recipe: &super::cook_recipe::AgentTaskCookRecipe,
+) -> Option<String> {
+    let latest = recipe.attempts.last()?;
+    let next = latest.attempt.checked_add(1)?;
+    if next <= cook_attempt_limit(store, recipe, next).ok()? {
+        return None;
     }
+    let pr = latest_published_attempt(store, recipe)
+        .ok()
+        .flatten()
+        .map(|(pr, _)| pr);
+    let task_url = pr.as_deref().or_else(|| {
+        recipe
+            .attempts
+            .first()?
+            .plan
+            .tasks
+            .first()?
+            .workspace
+            .task_url
+            .as_deref()
+    });
+    Some(match task_url {
+        Some(url) => format!(
+            "homeboy agent-task cook --task-url {} --prompt @feedback.md",
+            homeboy_core::error::posix_quote_arg(url)
+        ),
+        None => "homeboy agent-task cook --prompt @feedback.md".to_string(),
+    })
 }
 
 /// Whether `error` is the admission decision's refusal because the owning
@@ -2006,13 +2071,14 @@ fn recover_cook_once(
                 let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
                 let recipe = super::load_recipe(&report.cook_id)?;
                 let record = agent_task_lifecycle::exact_record_bounded_in_store(&store, run_id)?;
-                let published_feedback = report.step
+                // A feedback revision refines the candidate, unlike an
+                // ordinary retry that needs a clean destination.
+                let feedback_revision = report.step
                     == CookRecoveryStep::Retry {
                         replaces_checkpoint: false,
                     }
-                    && crate::agent_task_feedback::has_pending(&store, &report.cook_id)
-                    && latest_published_attempt(&store, &recipe)?.is_some();
-                if !published_feedback && published_pull_request(&record).is_none() {
+                    && crate::agent_task_feedback::has_pending(&store, &report.cook_id);
+                if !feedback_revision && published_pull_request(&record).is_none() {
                     super::cook_attempt_workspace::prepare_fresh_attempt_workspace_for_cook(
                         &recipe, run_id,
                     )?;
@@ -2023,7 +2089,9 @@ fn recover_cook_once(
             CookRecoveryStep::Adopt { candidate_ref } => performer.adopt(run_id, candidate_ref)?,
             CookRecoveryStep::Relaunch => relaunch_unmaterialized_cook(&report.cook_id)?,
             CookRecoveryStep::Publish => performer.publish(run_id, &publish, false)?,
-            CookRecoveryStep::Blocked { .. } | CookRecoveryStep::None { .. } => {
+            CookRecoveryStep::Blocked { .. }
+            | CookRecoveryStep::None { .. }
+            | CookRecoveryStep::FeedbackHandoff { .. } => {
                 unreachable!("no-step handled before performing")
             }
             CookRecoveryStep::Continue { .. } => {
@@ -2462,7 +2530,7 @@ fn plan_recovery_step(
         let result = performer.preflight_continue_cook(run_id, rearm);
         return Ok(ControlFlow::Break(finish_performed_step(report, result)));
     }
-    if report.step.is_none() {
+    if report.step.is_none() || matches!(report.step, CookRecoveryStep::FeedbackHandoff { .. }) {
         return Ok(ControlFlow::Break(finish_without_step(report)));
     }
     Ok(ControlFlow::Continue(Box::new(PlannedRecoveryStep {
@@ -2668,6 +2736,7 @@ fn validate_overrides(plan: &CookRecoveryPlan, preflight: bool) -> Result<()> {
         CookRecoveryStep::Retry { replaces_checkpoint: true } => refuse(
             "the recovery step forks a replacement attempt that preserves the checkpoint; it accepts no overrides",
         ),
+        CookRecoveryStep::FeedbackHandoff { .. } => refuse("the Cook's attempt budget is spent"),
         CookRecoveryStep::Relaunch => refuse(
             "the recovery step relaunches the Cook from its recorded admission inputs; it accepts no overrides",
         ),
