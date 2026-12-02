@@ -3,11 +3,10 @@ use std::path::{Path, PathBuf};
 
 use clap::Args;
 use homeboy::core::observation::{ObservationStore, RunListFilter, RunStatus};
-use homeboy::core::paths::PathRoots;
 use homeboy::core::resource_cleanup_intent::ResourceCleanupIntent;
 use homeboy::core::resource_lifecycle_index::{
     resource_lifecycle_index_from_artifacts, resource_lifecycle_record_is_actionable,
-    resource_lifecycle_record_is_cleanup_eligible,
+    resource_lifecycle_record_is_cleanup_eligible, resource_lifecycle_ttl_expired_at,
     transition_preserved_runner_workspaces_to_cleanup_pending, ResourceCleanupPolicy,
     ResourceEvidenceRetention, ResourceLifecycle, ResourceLifecycleCleanupOperation,
     ResourceLifecycleIndex, ResourceLifecycleRecord, ResourceLifecycleResourceStatus,
@@ -188,12 +187,6 @@ pub struct RunsResourcesDiagnosticOutput {
     pub force_release_warning: String,
 }
 
-pub(crate) fn runs_resources(args: RunsResourcesArgs) -> CmdResult<RunsOutput> {
-    let roots = PathRoots::from_environment()?;
-    let store = ObservationStore::open_initialized_in_roots(&roots)?;
-    runs_resources_in_store(&store, roots.config(), args)
-}
-
 pub(crate) fn runs_resources_in_store(
     store: &ObservationStore,
     config_root: &Path,
@@ -220,7 +213,7 @@ pub(crate) fn runs_resources_in_store(
         .count();
     let cleanup_eligible_count = all_resources
         .iter()
-        .filter(|record| resource_lifecycle_record_is_cleanup_eligible(record))
+        .filter(|record| cleanup_eligible(record))
         .count();
 
     let resources = all_resources
@@ -228,7 +221,7 @@ pub(crate) fn runs_resources_in_store(
         .filter(|record| resource_matches_filters(record, &args))
         .collect::<Vec<_>>();
     let cleanup = if args.cleanup_plan || args.apply {
-        Some(build_cleanup_output(&resources, &args)?)
+        Some(build_cleanup_output(store, &resources, &args)?)
     } else {
         None
     };
@@ -301,6 +294,7 @@ fn validate_cleanup_args(args: &RunsResourcesArgs) -> Result<()> {
 }
 
 fn build_cleanup_output(
+    store: &ObservationStore,
     resources: &[ResourceLifecycleRecord],
     args: &RunsResourcesArgs,
 ) -> Result<RunsResourcesCleanupOutput> {
@@ -317,7 +311,7 @@ fn build_cleanup_output(
     let mut skipped = Vec::new();
 
     for record in resources {
-        if !resource_lifecycle_record_is_cleanup_eligible(record) {
+        if !cleanup_eligible(record) {
             skipped.push(cleanup_skip(record, "resource is not cleanup eligible"));
             continue;
         }
@@ -341,7 +335,7 @@ fn build_cleanup_output(
             continue;
         };
 
-        match cleanup_dispatch(record, root, args)? {
+        match cleanup_dispatch(store, record, root, args)? {
             CleanupDispatch::Plan => {
                 planned.push(cleanup_plan_item(record, args.cleanup_operation))
             }
@@ -374,6 +368,7 @@ enum CleanupDispatch {
 }
 
 fn cleanup_dispatch(
+    store: &ObservationStore,
     record: &ResourceLifecycleRecord,
     root: &Path,
     args: &RunsResourcesArgs,
@@ -396,6 +391,31 @@ fn cleanup_dispatch(
     match ResourceLifecycle::cleanup_path(root, record) {
         Ok(path) => {
             if args.apply {
+                if record.owner == EXECUTOR_EVIDENCE_OWNER {
+                    // Recheck the run and TTL at delete time, including when
+                    // the resource came from a saved index.
+                    let evidence_root = executor_evidence_root(store)?;
+                    if path.parent() != Some(evidence_root.as_path())
+                        || path.file_name().and_then(|name| name.to_str())
+                            != Some(record.run_id.as_str())
+                        || !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir())
+                    {
+                        return Ok(CleanupDispatch::Skipped(
+                            "path is not the executor evidence directory for this run".to_string(),
+                        ));
+                    }
+                    let current = executor_evidence_resource(
+                        store,
+                        &evidence_root,
+                        &path,
+                        record.run_id.clone(),
+                    )?;
+                    if !cleanup_eligible(&current) {
+                        return Ok(CleanupDispatch::Skipped(
+                            "executor evidence is no longer cleanup eligible".to_string(),
+                        ));
+                    }
+                }
                 ResourceLifecycle::delete_path(&path)?;
                 Ok(CleanupDispatch::Applied)
             } else {
@@ -519,9 +539,11 @@ fn load_observation_store_index(
         }
     });
 
-    index
-        .resources
-        .extend(executor_evidence_resources(store, run_id)?);
+    index.resources.extend(executor_evidence_resources(
+        store,
+        &executor_evidence_root(store)?,
+        run_id,
+    )?);
     index
         .resources
         .extend(rig_lease_resources(config_root, run_id)?);
@@ -674,24 +696,103 @@ fn rig_lease_diagnostic_output(
     })
 }
 
+const EXECUTOR_EVIDENCE_OWNER: &str = "agent-task.executor-evidence";
+
+fn executor_evidence_root(store: &ObservationStore) -> Result<PathBuf> {
+    let artifact_root = store.artifact_root()?;
+    Ok(artifact_root
+        .canonicalize()
+        .unwrap_or(artifact_root)
+        .join("agent-task/executor-evidence"))
+}
+
+fn cleanup_eligible(record: &ResourceLifecycleRecord) -> bool {
+    if record.owner == EXECUTOR_EVIDENCE_OWNER {
+        // Directory age alone cannot make active executor evidence reclaimable.
+        return record.status == ResourceLifecycleResourceStatus::CleanupPending
+            && record.cleanup_intent.is_apply();
+    }
+    resource_lifecycle_record_is_cleanup_eligible(record)
+}
+
+#[derive(Serialize)]
+pub(crate) struct ExecutorEvidenceCleanup {
+    resource_count: usize,
+    actionable_count: usize,
+    cleanup_eligible_count: usize,
+    pub cleanup_candidate_count: usize,
+    pub applied_count: usize,
+    pub skipped_count: usize,
+    deferred_count: usize,
+    detail_command: &'static str,
+}
+
+pub(crate) fn cleanup_executor_evidence(
+    apply: bool,
+    limit: usize,
+) -> Result<ExecutorEvidenceCleanup> {
+    let store = ObservationStore::open_initialized()?;
+    let root = executor_evidence_root(&store)?;
+    let mut resources = executor_evidence_resources(&store, &root, None)?;
+    let mut summary = ExecutorEvidenceCleanup {
+        resource_count: resources.len(),
+        actionable_count: resources
+            .iter()
+            .filter(|record| resource_lifecycle_record_is_actionable(record))
+            .count(),
+        detail_command: "homeboy runs resources --owner agent-task.executor-evidence --cleanup-plan --cleanup-eligible",
+        cleanup_eligible_count: 0,
+        cleanup_candidate_count: 0,
+        applied_count: 0,
+        skipped_count: 0,
+        deferred_count: 0,
+    };
+    resources.retain(cleanup_eligible);
+    summary.cleanup_eligible_count = resources.len();
+    if !resources.is_empty() {
+        let cleanup = build_cleanup_output(
+            &store,
+            &resources,
+            &RunsResourcesArgs {
+                apply,
+                cleanup_root: Some(root),
+                limit,
+                ..Default::default()
+            },
+        )?;
+        summary.cleanup_candidate_count = cleanup.candidate_count;
+        summary.applied_count = cleanup.applied_count;
+        summary.skipped_count = cleanup.skipped_count;
+        summary.deferred_count = cleanup.deferred_count;
+    }
+    Ok(summary)
+}
+
 fn executor_evidence_resources(
     store: &ObservationStore,
+    root: &Path,
     run_id: Option<&str>,
 ) -> Result<Vec<ResourceLifecycleRecord>> {
-    let root = homeboy::core::artifacts::root()?.join("agent-task/executor-evidence");
-    if !root.is_dir() {
+    // Do not follow a symlink redirecting either evidence path component.
+    if !root.is_dir() || !root.canonicalize().is_ok_and(|canonical| canonical == root) {
         return Ok(Vec::new());
     }
 
     let mut resources = Vec::new();
-    for entry in fs::read_dir(&root).map_err(|error| {
+    for entry in fs::read_dir(root).map_err(|error| {
         Error::internal_io(error.to_string(), Some(format!("read {}", root.display())))
     })? {
         let entry = entry.map_err(|error| {
             Error::internal_io(error.to_string(), Some(format!("read {}", root.display())))
         })?;
         let path = entry.path();
-        if !path.is_dir() {
+        if !entry
+            .file_type()
+            .map_err(|error| {
+                Error::internal_io(error.to_string(), Some(format!("stat {}", path.display())))
+            })?
+            .is_dir()
+        {
             continue;
         }
         let Some(evidence_run_id) = entry.file_name().to_str().map(str::to_string) else {
@@ -703,7 +804,7 @@ fn executor_evidence_resources(
 
         resources.push(executor_evidence_resource(
             store,
-            &root,
+            root,
             &path,
             evidence_run_id,
         )?);
@@ -726,8 +827,8 @@ fn executor_evidence_resource(
         None => ResourceLifecycleResourceStatus::CleanupPending,
     };
 
-    Ok(ResourceLifecycleRecord {
-        owner: "agent-task.executor-evidence".to_string(),
+    let mut record = ResourceLifecycleRecord {
+        owner: EXECUTOR_EVIDENCE_OWNER.to_string(),
         run_id: run_id.clone(),
         runner_id: None,
         path: path.display().to_string(),
@@ -741,7 +842,13 @@ fn executor_evidence_resource(
             "homeboy runs resources --run-id {run_id} --cleanup-plan --cleanup-eligible"
         )),
         status,
-    })
+    };
+    if record.status == ResourceLifecycleResourceStatus::CleanupPending
+        && resource_lifecycle_ttl_expired_at(&record, chrono::Utc::now()) == Some(true)
+    {
+        record.cleanup_intent = ResourceCleanupIntent::Apply;
+    }
+    Ok(record)
 }
 
 fn apply_terminal_workspace_transitions(
@@ -829,7 +936,7 @@ fn resource_matches_filters(record: &ResourceLifecycleRecord, args: &RunsResourc
         return false;
     }
 
-    if args.cleanup_eligible && !resource_lifecycle_record_is_cleanup_eligible(record) {
+    if args.cleanup_eligible && !cleanup_eligible(record) {
         return false;
     }
 
@@ -862,11 +969,18 @@ fn sample_resource_lifecycle_index() -> ResourceLifecycleIndex {
 mod tests {
     use homeboy::core::observation::{NewRunRecord, ObservationStore};
     use homeboy::core::resource_cleanup_intent::ResourceCleanupIntent;
-    use homeboy::core::resource_lifecycle_index::resource_lifecycle_record_is_cleanup_eligible_at;
     use homeboy::rig::lease::RigRunLease;
     use homeboy::rig::spec::RigResourcesSpec;
 
     use super::*;
+
+    fn build_test_cleanup_output(
+        resources: &[ResourceLifecycleRecord],
+        args: &RunsResourcesArgs,
+    ) -> Result<RunsResourcesCleanupOutput> {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        build_cleanup_output(&temp_store(&tempdir), resources, args)
+    }
 
     /// The isolated home each test below installs, named as a config root.
     ///
@@ -958,10 +1072,15 @@ mod tests {
     #[test]
     fn sample_resources_output_is_contract_valid() {
         homeboy::core::test_support::with_isolated_home(|_| {
-            let (RunsOutput::Resources(output), exit_code) = runs_resources(RunsResourcesArgs {
-                sample: true,
-                ..Default::default()
-            })
+            let store = ObservationStore::open_initialized().expect("store");
+            let (RunsOutput::Resources(output), exit_code) = runs_resources_in_store(
+                &store,
+                &test_config_root(),
+                RunsResourcesArgs {
+                    sample: true,
+                    ..Default::default()
+                },
+            )
             .expect("sample resources") else {
                 panic!("expected resources output");
             };
@@ -1014,7 +1133,7 @@ mod tests {
             ..record(ResourceLifecycleResourceStatus::CleanupPending)
         };
 
-        let cleanup = build_cleanup_output(
+        let cleanup = build_test_cleanup_output(
             &[resource],
             &RunsResourcesArgs {
                 cleanup_plan: true,
@@ -1235,11 +1354,8 @@ mod tests {
                 resource.status,
                 ResourceLifecycleResourceStatus::CleanupPending
             );
-            assert!(!resource_lifecycle_record_is_cleanup_eligible(resource));
-            assert!(resource_lifecycle_record_is_cleanup_eligible_at(
-                resource,
-                chrono::Utc::now() + chrono::Duration::days(31)
-            ));
+            assert_eq!(resource.cleanup_intent, ResourceCleanupIntent::DryRun);
+            assert!(!cleanup_eligible(resource));
         });
     }
 
@@ -1256,14 +1372,19 @@ mod tests {
             std::fs::write(evidence_dir.join("task-1/executor-input.json"), "{}")
                 .expect("evidence file");
 
-            let mut indexes =
-                load_observation_store_index(&test_config_root(), &store, Some(run_id))
-                    .expect("store index");
-            let mut resource = indexes.remove(0).index.resources.remove(0);
-            resource.ttl = Some("0s".to_string());
+            use std::time::{Duration, SystemTime};
+            fs::File::open(&evidence_dir)
+                .expect("open evidence directory")
+                .set_modified(SystemTime::now() - Duration::from_secs(31 * 86_400))
+                .expect("age evidence directory");
+            let indexes = load_observation_store_index(&test_config_root(), &store, Some(run_id))
+                .expect("store index");
+            let resource = &indexes[0].index.resources[0];
+            assert_eq!(resource.cleanup_intent, ResourceCleanupIntent::Apply);
 
             let cleanup = build_cleanup_output(
-                &[resource],
+                &store,
+                &indexes[0].index.resources,
                 &RunsResourcesArgs {
                     cleanup_plan: true,
                     cleanup_root: Some(artifact_root.clone()),
@@ -1326,7 +1447,7 @@ mod tests {
         ];
 
         for (case, resource, reason) in cases {
-            let cleanup = build_cleanup_output(
+            let cleanup = build_test_cleanup_output(
                 &[resource],
                 &RunsResourcesArgs {
                     apply: true,
@@ -1361,7 +1482,7 @@ mod tests {
             ..record(ResourceLifecycleResourceStatus::Active)
         };
 
-        let cleanup = build_cleanup_output(
+        let cleanup = build_test_cleanup_output(
             &[resource],
             &RunsResourcesArgs {
                 apply: true,
@@ -1423,7 +1544,7 @@ mod tests {
                 ..record(ResourceLifecycleResourceStatus::CleanupPending)
             };
 
-            let cleanup = build_cleanup_output(
+            let cleanup = build_test_cleanup_output(
                 &[resource],
                 &RunsResourcesArgs {
                     apply: true,
@@ -1514,7 +1635,7 @@ mod tests {
             ..record(ResourceLifecycleResourceStatus::CleanupPending)
         };
 
-        let cleanup = build_cleanup_output(
+        let cleanup = build_test_cleanup_output(
             &[first, second],
             &RunsResourcesArgs {
                 apply: true,
