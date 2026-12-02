@@ -18109,7 +18109,7 @@ fn gated_policy_failure_candidate_publishes_instead_of_retrying() {
                 &mut record.metadata,
                 Some(crate::agent_task_service::CookOutcome {
                     status: Some(CookStatus::PolicyFailure),
-                    exit_code: 1,
+                    exit_code: Some(1),
                 }),
             );
             record.metadata["cook_controller_failure"] = serde_json::json!({

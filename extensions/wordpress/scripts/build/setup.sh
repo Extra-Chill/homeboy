@@ -120,25 +120,28 @@ NODE
         node -e 'const { createHash } = require("node:crypto"); process.stdout.write(createHash("sha256").update(process.argv[1]).digest("hex"));' "$1"
     }
 
-    # Upstream publishes a prebuilt CLI tarball for a subset of platforms only
-    # (currently macos-arm64). On every other platform the release path is not a
-    # transient registry outage that a retry could clear -- it is a permanent gap,
-    # and source is the only supported authority. Report that up front so setup
-    # selects source directly instead of burning a guaranteed-404 download and
-    # logging it as a retryable failure.
+    # Whether WP Codebox publishes a prebuilt CLI tarball for this platform is a
+    # property of the release itself, so ask the release: a missing asset is a
+    # permanent gap that no retry clears, and source is then the only supported
+    # authority. Answering up front lets setup select source directly instead of
+    # burning a guaranteed-404 download and logging it as a retryable failure.
     #
     # An explicit HOMEBOY_WP_CODEBOX_DOWNLOAD_URL is an operator assertion that an
-    # artifact exists (used by tests and private mirrors) and always wins.
+    # artifact exists (used by tests and private mirrors) and always wins. A
+    # managed release identity recorded for this exact authority proves an earlier
+    # install downloaded it; release assets are immutable, so a warm cache needs
+    # no network round-trip.
     wp_codebox_release_artifact_is_published() {
-        local candidate_platform="$1"
-        local candidate_arch="$2"
+        local candidate_url="$1"
         if [ -n "${HOMEBOY_WP_CODEBOX_DOWNLOAD_URL:-}" ]; then
             return 0
         fi
-        case "${candidate_platform}-${candidate_arch}" in
-            macos-arm64) return 0 ;;
-            *) return 1 ;;
-        esac
+        local identity_file
+        identity_file="$(wp_codebox_identity_file)"
+        if [ -f "${identity_file}" ] && [ "$(jq -r '.authority_sha256 // empty' "${identity_file}" 2>/dev/null)" = "$(wp_codebox_authority_digest "${candidate_url}")" ]; then
+            return 0
+        fi
+        command -v curl >/dev/null 2>&1 && curl -fsIL "${candidate_url}" >/dev/null 2>&1
     }
 
     report_wp_codebox_freshness() {
@@ -436,18 +439,20 @@ NODE
         arch="$(uname -m)"
         case "${platform}" in darwin) platform="macos" ;; esac
         case "${arch}" in x86_64|amd64) arch="x64" ;; aarch64) arch="arm64" ;; esac
-        if ! wp_codebox_release_artifact_is_published "${platform}" "${arch}"; then
-            echo "WP Codebox publishes no release artifact for ${platform}-${arch}; using managed source ref ${ref} (the only supported authority on this platform)" >&2
-            install_mode="source"
-        fi
-    fi
-
-    if [ "${install_mode}" != "source" ]; then
         artifact_name="wp-codebox-cli-${platform}-${arch}.tar.gz"
         if [ -z "${download_url}" ]; then
             download_url="https://github.com/Automattic/wp-codebox/releases/download/${pinned_ref}/${artifact_name}"
             expected_release_version="${pinned_ref#v}"
         fi
+        if ! wp_codebox_release_artifact_is_published "${download_url}"; then
+            echo "WP Codebox publishes no release artifact for ${platform}-${arch}; using managed source ref ${ref} (the only supported authority on this platform)" >&2
+            install_mode="source"
+            download_url=""
+            expected_release_version=""
+        fi
+    fi
+
+    if [ "${install_mode}" != "source" ]; then
         release_authority_digest="$(wp_codebox_authority_digest "${download_url}")"
         source_authority_label="managed release artifact ${artifact_name}"
         identity_file="$(wp_codebox_identity_file)"
