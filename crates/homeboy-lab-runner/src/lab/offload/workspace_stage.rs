@@ -23,6 +23,8 @@ pub(crate) struct LabOffloadWorkspaceStage {
     pub(crate) changed_since_preflight: LabOffloadChangedSincePreflight,
     pub(crate) synced: RunnerWorkspaceSyncOutput,
     pub(crate) remote_cwd: String,
+    /// Review scope relative to the materialized repository, not a workspace identity.
+    pub(crate) review_subdirectory: Option<PathBuf>,
     pub(crate) workspace_mapping: Vec<LabWorkspaceMappingEntry>,
     pub(crate) path_materialization_plan: PathMaterializationPlan,
     pub(crate) source_snapshot: SourceSnapshot,
@@ -66,6 +68,7 @@ pub(crate) fn durable_workspace_stage_projection(
 ) -> serde_json::Value {
     serde_json::json!({
         "remote_cwd": stage.remote_cwd,
+        "review_subdirectory": stage.review_subdirectory,
         "sync_mode": stage.sync_mode,
         "sync": stage.synced,
         "changed_since": {
@@ -149,6 +152,19 @@ pub(crate) fn prepare_lab_offload_workspace_stage_controlled(
     control: &crate::workspace::WorkspaceControl,
 ) -> Result<LabOffloadWorkspaceStage> {
     control.checkpoint()?;
+    let review_scope = review_test_workspace_scope(&contract, lifecycle_args, source_path);
+    let (source_path, review_subdirectory, scoped_args) = match &review_scope {
+        Some((root, subdirectory)) => (
+            root.as_path(),
+            Some(subdirectory.clone()),
+            Some(crate::lab_args::bind_review_test_path(
+                lifecycle_args,
+                &root.join(subdirectory),
+            )),
+        ),
+        None => (source_path, None, None),
+    };
+    let lifecycle_args = scoped_args.as_deref().unwrap_or(lifecycle_args);
     // Capture the orchestration facts known *before* staging so any
     // Lab-cannot-proceed error bubbling out of the pre-execution/dispatch path
     // names the selected runner, primary workspace, and ref/base, plus a
@@ -174,7 +190,47 @@ pub(crate) fn prepare_lab_offload_workspace_stage_controlled(
         preferred_attempt_run_id,
         control,
     )
+    .map(|mut stage| {
+        stage.review_subdirectory = review_subdirectory;
+        stage
+    })
     .map_err(|error| enrich_lab_cannot_proceed_error(error, &context))
+}
+
+pub(crate) fn workspace_command_cwd(workspace: &str, review_subdirectory: Option<&Path>) -> String {
+    match review_subdirectory {
+        Some(subdirectory) => Path::new(workspace)
+            .join(subdirectory)
+            .display()
+            .to_string(),
+        None => workspace.to_string(),
+    }
+}
+
+/// Keep durable replay's content identity on the same tree that staging transfers.
+pub fn lab_offload_materialization_root(
+    contract: &LabOffloadCommand,
+    args: &[String],
+    source_path: &Path,
+) -> PathBuf {
+    review_test_workspace_scope(contract, args, source_path)
+        .map_or_else(|| source_path.to_path_buf(), |(root, _)| root)
+}
+
+fn review_test_workspace_scope(
+    contract: &LabOffloadCommand,
+    args: &[String],
+    source_path: &Path,
+) -> Option<(PathBuf, PathBuf)> {
+    if contract.hot_label != "review test" || flag_values(args, 1, "--path").is_empty() {
+        return None;
+    }
+    // Admission already bound --path to the invoking cwd. Use that absolute
+    // path rather than reinterpreting relative argv during durable replay.
+    let scope = source_path.canonicalize().ok()?;
+    let root = homeboy_core::git::repo_root(&scope)?.canonicalize().ok()?;
+    let subdirectory = scope.strip_prefix(&root).ok()?.to_path_buf();
+    (!subdirectory.as_os_str().is_empty()).then_some((root, subdirectory))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -763,6 +819,7 @@ fn prepare_lab_offload_workspace_stage_inner(
             changed_since_preflight,
             synced,
             remote_cwd,
+            review_subdirectory: None,
             workspace_mapping,
             path_materialization_plan,
             source_snapshot,

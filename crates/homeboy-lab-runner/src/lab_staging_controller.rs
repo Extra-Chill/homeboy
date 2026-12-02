@@ -5,7 +5,7 @@
 
 use homeboy_engine_primitives::content_hash;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1832,6 +1832,24 @@ fn hydration_metadata_from_record(record: &Value) -> Value {
 }
 
 impl DurableLabWorkspaceStage {
+    fn review_subdirectory(&self) -> Result<Option<&Path>> {
+        match self.stage.get("review_subdirectory") {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(value))
+                if !value.is_empty()
+                    && Path::new(value)
+                        .components()
+                        .all(|part| matches!(part, std::path::Component::Normal(_))) =>
+            {
+                Ok(Some(Path::new(value)))
+            }
+            _ => Err(durable_stage_tamper_error(
+                "durable_workspace_stage",
+                "review subdirectory",
+            )),
+        }
+    }
+
     fn validate(
         &self,
         request: &LabStagingExecutionRequest,
@@ -3569,6 +3587,7 @@ impl LabStagingStageOperations for ProductionLabStagingOperations {
                 plan,
                 Some(&request.recipe.run_id),
                 component_id.as_deref(),
+                workspace.review_subdirectory()?,
             )?;
         Self::check_cancelled(cancellation)?;
         let plan = serde_json::to_value(&recorded.hydration.plan).map_err(|error| {
@@ -3808,7 +3827,10 @@ impl LabStagingStageOperations for ProductionLabStagingOperations {
                     homeboy_core::runner_job_execution_context::RunnerJobExecutionContext::local(
                         homeboy_path,
                     ),
-                cwd: Some(workspace.payload.remote_cwd.clone()),
+                cwd: Some(crate::lab::offload::workspace_command_cwd(
+                    &workspace.payload.remote_cwd,
+                    workspace.payload.review_subdirectory()?,
+                )),
                 command: dispatch_command,
                 env,
                 secret_env_names: secret_handoff.secret_env_names.clone(),
