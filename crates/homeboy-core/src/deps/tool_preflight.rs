@@ -4,8 +4,10 @@
 //! `pnpm install --frozen-lockfile` when `pnpm-lock.yaml` is present). When the
 //! provider's program is not installed on the host that runs gates, setup
 //! fails only after a provider attempt has already been paid for. This module
-//! resolves the same hydration plans without running anything and reports
+//! resolves the same hydration plans without running any install and reports
 //! which programs are missing, so admission and preview can reject early.
+//! It also reports a package manager whose version does not satisfy the
+//! version the package root declares in `package.json` (#19826).
 
 use super::provider;
 use crate::component;
@@ -20,13 +22,29 @@ pub struct MissingDependencyTool {
     pub program: String,
     pub package_root: String,
     pub install_command: Vec<String>,
+    /// Set when the program is installed but its version does not satisfy
+    /// the package root's declared version; `None` means it is not installed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_mismatch: Option<DependencyToolVersionMismatch>,
+}
+
+/// A declared package-manager version the host's program does not satisfy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DependencyToolVersionMismatch {
+    /// The declared version spec, e.g. `^12.22.0`.
+    pub declared: String,
+    /// Where it was declared, e.g. `package.json devEngines.packageManager`.
+    pub declared_in: String,
+    /// What `<program> --version` printed on this host.
+    pub found: String,
 }
 
 /// Report dependency-provider programs that hydrating `checkout` (its root and
 /// direct child package roots, as gate setup does) would need but cannot find.
 ///
 /// Discovery or planning failures are not reported here; gate setup surfaces
-/// them with full diagnostics. Only "the planned program is not installed" is.
+/// them with full diagnostics. Only "the planned program is not installed" and
+/// "the installed program does not satisfy the declared version" are.
 pub fn missing_dependency_tools(
     checkout: &Path,
     component_id: Option<&str>,
@@ -61,14 +79,24 @@ pub fn missing_dependency_tools(
             };
             // The interpreter itself (e.g. `sh` for adapter shell strings)
             // and, for shell strings, the tool the string invokes.
-            let program = [
+            let programs = [
                 Some(plan.install.program.clone()),
                 required_program(&plan.install.program, &plan.install.args),
             ]
             .into_iter()
             .flatten()
-            .find(|program| !program_is_available(program, &plan.install.cwd));
-            let Some(program) = program else {
+            .collect::<Vec<_>>();
+            let finding = match programs
+                .iter()
+                .find(|program| !program_is_available(program, &plan.install.cwd))
+            {
+                Some(program) => Some((program.clone(), None)),
+                None => programs.iter().find_map(|program| {
+                    package_manager_version_mismatch(program, &plan.install.cwd)
+                        .map(|mismatch| (program.clone(), Some(mismatch)))
+                }),
+            };
+            let Some((program, version_mismatch)) = finding else {
                 continue;
             };
             let entry = MissingDependencyTool {
@@ -76,6 +104,7 @@ pub fn missing_dependency_tools(
                 program,
                 package_root: relative.clone(),
                 install_command: crate::redaction::redact_argv(&plan.install.argv()),
+                version_mismatch,
             };
             if !missing.contains(&entry) {
                 missing.push(entry);
@@ -83,6 +112,107 @@ pub fn missing_dependency_tools(
         }
     }
     missing
+}
+
+/// Package managers whose version a `package.json` can declare.
+const VERSIONED_PACKAGE_MANAGERS: &[&str] = &["npm", "pnpm", "yarn"];
+
+/// Compare the version `cwd/package.json` declares for `program` with what
+/// `<program> --version` reports in `cwd`. No declaration, an unparseable
+/// declared or found version, or a satisfied range yields `None`.
+fn package_manager_version_mismatch(
+    program: &str,
+    cwd: &Path,
+) -> Option<DependencyToolVersionMismatch> {
+    if !VERSIONED_PACKAGE_MANAGERS.contains(&program) {
+        return None;
+    }
+    let manifest = std::fs::read_to_string(cwd.join("package.json")).ok()?;
+    let manifest: serde_json::Value = serde_json::from_str(&manifest).ok()?;
+    let (declared, declared_in) = declared_package_manager_version(&manifest, program)?;
+    let requirement = parse_version_range(&declared)?;
+    let output = std::process::Command::new(program)
+        .arg("--version")
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let found = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let version = semver::Version::parse(found.trim_start_matches('v')).ok()?;
+    if requirement
+        .iter()
+        .any(|alternative| alternative.matches(&version))
+    {
+        return None;
+    }
+    Some(DependencyToolVersionMismatch {
+        declared,
+        declared_in: format!("package.json {declared_in}"),
+        found,
+    })
+}
+
+/// The version `manifest` declares for `program`, and the field it came from:
+/// `devEngines.packageManager` (an object or array entry whose `name` matches),
+/// then `packageManager` (`pnpm@x.y.z`, ignoring a `+sha` suffix), then
+/// `engines.<program>`.
+fn declared_package_manager_version(
+    manifest: &serde_json::Value,
+    program: &str,
+) -> Option<(String, String)> {
+    let dev_engines = &manifest["devEngines"]["packageManager"];
+    let entries = match dev_engines {
+        serde_json::Value::Array(entries) => entries.iter().collect::<Vec<_>>(),
+        entry => vec![entry],
+    };
+    if let Some(version) = entries
+        .into_iter()
+        .filter(|entry| entry["name"].as_str() == Some(program))
+        .find_map(|entry| entry["version"].as_str())
+    {
+        return Some((version.to_string(), "devEngines.packageManager".to_string()));
+    }
+    if let Some(version) = manifest["packageManager"]
+        .as_str()
+        .and_then(|spec| spec.strip_prefix(program)?.strip_prefix('@'))
+    {
+        let version = version.split('+').next().unwrap_or(version);
+        return Some((version.to_string(), "packageManager".to_string()));
+    }
+    manifest["engines"][program]
+        .as_str()
+        .map(|version| (version.to_string(), format!("engines.{program}")))
+}
+
+/// Parse an npm-style range (`||` alternatives of space-separated
+/// comparators, where a bare version is exact) into `semver` requirements.
+/// Anything `semver` cannot read (hyphen ranges, tags) yields `None`.
+fn parse_version_range(spec: &str) -> Option<Vec<semver::VersionReq>> {
+    spec.split("||")
+        .map(|alternative| {
+            let mut comparators: Vec<String> = Vec::new();
+            let mut pending_operator = String::new();
+            for token in alternative.split_whitespace() {
+                if token.chars().all(|character| "<>=~^".contains(character)) {
+                    pending_operator.push_str(token);
+                    continue;
+                }
+                let token = format!("{}{token}", std::mem::take(&mut pending_operator));
+                let exact = token
+                    .trim_start_matches('v')
+                    .starts_with(|character: char| character.is_ascii_digit());
+                comparators.push(if exact {
+                    format!("={}", token.trim_start_matches('v'))
+                } else {
+                    token
+                });
+            }
+            if !pending_operator.is_empty() || comparators.is_empty() {
+                return None;
+            }
+            semver::VersionReq::parse(&comparators.join(", ")).ok()
+        })
+        .collect()
 }
 
 /// The checkout root and its real direct child directories, matching gate

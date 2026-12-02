@@ -1280,6 +1280,12 @@ pub(super) fn dependency_tool_preflight_error(options: &CookRequest) -> Result<O
     if missing.is_empty() {
         return Ok(None);
     }
+    let (mismatched, missing): (Vec<_>, Vec<_>) = missing
+        .into_iter()
+        .partition(|tool| tool.version_mismatch.is_some());
+    if missing.is_empty() {
+        return dependency_tool_version_error(&dependency_workspace, &mismatched).map(Some);
+    }
     let summary = missing
         .iter()
         .map(|tool| {
@@ -1312,6 +1318,47 @@ pub(super) fn dependency_tool_preflight_error(options: &CookRequest) -> Result<O
     error.details["missing_dependency_tools"] = serde_json::to_value(&missing)
         .map_err(|error| Error::internal_json(error.to_string(), None))?;
     Ok(Some(error))
+}
+
+/// A host package manager does not satisfy the version its package root
+/// declares (#19826). The host can be fixed and the Cook retried, so this is a
+/// retryable `workspace_setup` failure rather than a caller mistake.
+fn dependency_tool_version_error(
+    dependency_workspace: &std::path::Path,
+    mismatched: &[homeboy_core::deps::MissingDependencyTool],
+) -> Result<Error> {
+    let summary = mismatched
+        .iter()
+        .filter_map(|tool| {
+            let mismatch = tool.version_mismatch.as_ref()?;
+            Some(format!(
+                "{} {} does not satisfy {} {} {} (provider `{}` in {})",
+                tool.program,
+                mismatch.found,
+                mismatch.declared_in,
+                tool.program,
+                mismatch.declared,
+                tool.provider_id,
+                tool.package_root
+            ))
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let details = serde_json::json!({
+        "field": "dependency_tools",
+        "classification": "workspace_setup",
+        "workspace": dependency_workspace.display().to_string(),
+        "dependency_tool_version_mismatches": mismatched,
+    });
+    Ok(Error::new(
+        homeboy_core::ErrorCode::DependencyStepFailed,
+        format!("this controller's dependency tool version(s) do not match what the repository declares: {summary}"),
+        details,
+    )
+    .with_retryable(true)
+    .with_hint(
+        "Install the declared package-manager version where the Homeboy controller runs gates, then start Cook again. No provider attempt was spent.",
+    ))
 }
 
 /// The component recorded at admission, with the gate environment taking precedence.

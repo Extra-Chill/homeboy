@@ -20,7 +20,10 @@ mod tool_preflight;
 pub use submodules::{
     hydrate_git_submodules, SUBMODULE_HYDRATION_PROVIDER_ID, SUBMODULE_HYDRATION_TIMEOUT,
 };
-pub use tool_preflight::{is_nested_repository, missing_dependency_tools, MissingDependencyTool};
+pub use tool_preflight::{
+    is_nested_repository, missing_dependency_tools, DependencyToolVersionMismatch,
+    MissingDependencyTool,
+};
 #[path = "deps_provider.rs"]
 pub(crate) mod provider;
 
@@ -2306,6 +2309,89 @@ esac
                 .iter()
                 .any(|part| part.contains("pnpm install")));
             assert!(available.is_empty(), "{available:?}");
+        });
+    }
+
+    /// #19826: a host package manager that does not satisfy the version the
+    /// package root declares is reported, from the first of
+    /// `devEngines.packageManager`, `packageManager`, `engines.<program>`.
+    #[test]
+    fn missing_dependency_tools_reports_an_unsatisfied_package_manager_version() {
+        crate::test_support::with_isolated_home(|home| {
+            write_builtin_dependency_adapters(home.path());
+            let bin = tempfile::tempdir().expect("bin dir");
+            #[cfg(unix)]
+            std::os::unix::fs::symlink("/bin/sh", bin.path().join("sh")).expect("sh on PATH");
+            homeboy_test_support::write_executable(
+                &bin.path().join("pnpm"),
+                "#!/bin/sh\necho 1.2.3\n",
+                0o755,
+            )
+            .expect("fake pnpm");
+            let previous_path = std::env::var_os("PATH");
+            std::env::set_var("PATH", bin.path());
+
+            // (package.json declarations, expected (declared, declared_in)).
+            let cases: &[(&str, Option<(&str, &str)>)] = &[
+                (
+                    r#""devEngines":{"packageManager":{"name":"pnpm","version":"^1.0.0"}}"#,
+                    None,
+                ),
+                (
+                    r#""devEngines":{"packageManager":{"name":"pnpm","version":"^99.0.0"}}"#,
+                    Some(("^99.0.0", "package.json devEngines.packageManager")),
+                ),
+                (r#""engines":{"node":">=20"}"#, None),
+                (
+                    r#""devEngines":{"packageManager":[{"name":"npm","version":"^1.0.0"},{"name":"pnpm","version":">= 99 <100"}]},"packageManager":"pnpm@1.2.3","engines":{"pnpm":"^1"}"#,
+                    Some((">= 99 <100", "package.json devEngines.packageManager")),
+                ),
+                (
+                    r#""packageManager":"pnpm@99.0.0+sha512.abc","engines":{"pnpm":"^1"}"#,
+                    Some(("99.0.0", "package.json packageManager")),
+                ),
+                (
+                    r#""engines":{"pnpm":"^98 || ^99"}"#,
+                    Some(("^98 || ^99", "package.json engines.pnpm")),
+                ),
+                (r#""engines":{"pnpm":"latest"}"#, None),
+            ];
+            let results = cases
+                .iter()
+                .map(|(declarations, _)| {
+                    let project = tempfile::tempdir().expect("node project");
+                    std::fs::write(
+                        project.path().join("package.json"),
+                        format!(
+                            r#"{{"name":"fixture","dependencies":{{"fixture-dependency":"1.0.0"}},{declarations}}}"#
+                        ),
+                    )
+                    .expect("package");
+                    std::fs::write(project.path().join("pnpm-lock.yaml"), "").expect("lockfile");
+                    missing_dependency_tools(project.path(), None)
+                })
+                .collect::<Vec<_>>();
+            match previous_path {
+                Some(path) => std::env::set_var("PATH", path),
+                None => std::env::remove_var("PATH"),
+            }
+
+            for ((declarations, expected), findings) in cases.iter().zip(results) {
+                let mismatches = findings
+                    .iter()
+                    .map(|finding| {
+                        assert_eq!(finding.program, "pnpm", "{declarations}");
+                        let mismatch = finding.version_mismatch.as_ref().expect("installed");
+                        assert_eq!(mismatch.found, "1.2.3");
+                        (mismatch.declared.as_str(), mismatch.declared_in.as_str())
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    mismatches,
+                    expected.iter().copied().collect::<Vec<_>>(),
+                    "{declarations}"
+                );
+            }
         });
     }
 
