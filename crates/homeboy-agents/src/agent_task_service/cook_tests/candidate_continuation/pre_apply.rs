@@ -91,10 +91,10 @@ fn recover_gates_formless_candidate_before_requiring_publication_title() {
                 }]);
             })
             .unwrap();
-            git_output(&target, &["reset", "--hard", &base]).unwrap();
-            git_output(&target, &["branch", "-M", "main"]).unwrap();
-            git_output(&target, &["checkout", "-b", "fix/8058"]).unwrap();
-            git_output(
+            homeboy_core::git::run_git_trimmed(&target, &["reset", "--hard", &base]).unwrap();
+            homeboy_core::git::run_git_trimmed(&target, &["branch", "-M", "main"]).unwrap();
+            homeboy_core::git::run_git_trimmed(&target, &["checkout", "-b", "fix/8058"]).unwrap();
+            homeboy_core::git::run_git_trimmed(
                 &target,
                 &["remote", "add", "origin", target.to_str().unwrap()],
             )
