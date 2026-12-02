@@ -967,7 +967,10 @@ mod tests {
             ));
 
             // The transport comes back before the entry is due.
-            install_transport("outbox.flaky", vec!["true"]);
+            install_transport(
+                "outbox.flaky",
+                crate::test_support::confirming_transport_command(),
+            );
 
             // Not yet due: the pass must leave it alone.
             let early = drain(Utc::now());
@@ -1062,7 +1065,10 @@ mod tests {
     #[test]
     fn an_abandoned_inflight_entry_is_reclaimed() {
         crate::test_support::with_isolated_home(|_| {
-            install_transport("outbox.reclaim", vec!["true"]);
+            install_transport(
+                "outbox.reclaim",
+                crate::test_support::confirming_transport_command(),
+            );
             set_default_transport("outbox.reclaim");
             let inflight = inflight_dir_in_root(&ambient_config_root().unwrap());
             std::fs::create_dir_all(&inflight).unwrap();

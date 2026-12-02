@@ -552,7 +552,7 @@ fn capture_notifications(log: &std::path::Path) {
                     "sh",
                     "-c",
                     format!(
-                        "printf '%s %s\\n' \"$HOMEBOY_NOTIFY_KIND\" \"$HOMEBOY_NOTIFY_PAYLOAD\" >> '{}'",
+                        "printf '%s %s\\n' \"$HOMEBOY_NOTIFY_KIND\" \"$HOMEBOY_NOTIFY_PAYLOAD\" >> '{}'; printf '{{\"status\":\"delivered\"}}'",
                         log.display()
                     ),
                 ],

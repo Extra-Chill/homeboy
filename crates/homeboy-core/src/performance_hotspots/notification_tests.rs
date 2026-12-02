@@ -10,13 +10,13 @@ fn comparison(verdict: CohortStatus, candidate: &str) -> RegressionComparison {
         regressions: vec![],
     }
 }
-fn install_transport(command: &str) {
+fn install_transport(command: Vec<&str>) {
     let mut manifest: homeboy_extension_contract::ExtensionManifest = serde_json::from_value(serde_json::json!({
         "name": "Regression test transport",
         "version": "1.0.0",
         "notification_transports": [{
             "schema": homeboy_extension_contract::notification_transport_config::NOTIFICATION_TRANSPORT_SCHEMA,
-            "id": "regression.test", "command": [command]
+            "id": "regression.test", "command": command
         }]
     })).unwrap();
     manifest.id = "regression-test".into();
@@ -25,7 +25,7 @@ fn install_transport(command: &str) {
 #[test]
 fn clean_and_insufficient_do_not_notify_or_claim() {
     crate::test_support::with_isolated_home(|_| {
-        install_transport("true");
+        install_transport(crate::test_support::confirming_transport_command());
         let route = NotificationRoute::new("regression.test", "destination").unwrap();
         for verdict in [CohortStatus::Clean, CohortStatus::InsufficientSamples] {
             notify_regression(&comparison(verdict, "0.2.0"), Some(&route));
@@ -40,7 +40,7 @@ fn clean_and_insufficient_do_not_notify_or_claim() {
 #[test]
 fn repeated_regression_claims_once_per_pair() {
     crate::test_support::with_isolated_home(|_| {
-        install_transport("true");
+        install_transport(crate::test_support::confirming_transport_command());
         let route = NotificationRoute::new("regression.test", "destination").unwrap();
         let first = comparison(CohortStatus::Regressed, "0.2.0");
         notify_regression(&first, Some(&route));
@@ -58,7 +58,7 @@ fn repeated_regression_claims_once_per_pair() {
 #[test]
 fn queued_regression_is_not_enqueued_again() {
     crate::test_support::with_isolated_home(|_| {
-        install_transport("false");
+        install_transport(vec!["false"]);
         let route = NotificationRoute::new("regression.test", "destination").unwrap();
         let report = comparison(CohortStatus::Regressed, "0.2.0");
         notify_regression(&report, Some(&route));

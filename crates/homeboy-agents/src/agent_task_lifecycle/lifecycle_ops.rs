@@ -2738,8 +2738,9 @@ pub fn claim_cook_terminal_notification_in_store(
     )
 }
 
-/// Persist a confirmed terminal delivery beside the injected store's own Cook
-/// index. Like the claim it commits, this is a bare filesystem write with no
+/// Persist a consumed terminal claim beside the injected store's own Cook
+/// index. `state` records what consumed it (`delivered`, `queued`, or
+/// `suppressed`), never an assumed delivery. Like the claim it commits, this is a bare filesystem write with no
 /// record read in front of it, so an ambient reach here would consume the wrong
 /// root's eligibility without ever failing.
 ///
@@ -2749,13 +2750,14 @@ pub fn confirm_cook_terminal_notification_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     cook_id: &str,
     delivered_by: &str,
+    state: &str,
 ) -> Result<()> {
     lifecycle_store.confirm_cook_notification(
         cook_id,
         &json!({
             "at": now_timestamp(),
             "by": delivered_by,
-            "state": "delivered",
+            "state": state,
         }),
     )
 }

@@ -1636,6 +1636,18 @@ fn reset_cached_test_state() {
     }
 }
 
+/// Notification transport command that confirms every event the way a real
+/// transport must: `status: dry_run` for `--dry-run`, otherwise
+/// `status: delivered`. A silent exit 0 is not a delivery.
+pub fn confirming_transport_command() -> Vec<&'static str> {
+    vec![
+        "sh",
+        "-c",
+        r#"case " $* " in *" --dry-run "*) s=dry_run;; *) s=delivered;; esac; printf '{"status":"%s"}\n' "$s""#,
+        "sh",
+    ]
+}
+
 pub fn write_component_registration(home: &Path, id: &str, local_path: &Path) {
     let dir = home.join(".config/homeboy/components");
     fs::create_dir_all(&dir).expect("components dir");

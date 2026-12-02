@@ -11,7 +11,8 @@ fn detached_cook_lab_staging_failure_finishes_after_driver_exit() {
                 "name": "Test transport", "version": "1.0.0",
                 "notification_transports": [{
                     "schema": homeboy_extension_contract::notification_transport_config::NOTIFICATION_TRANSPORT_SCHEMA,
-                    "id": "test.cook", "command": ["true"]
+                    "id": "test.cook",
+                    "command": homeboy_core::test_support::confirming_transport_command()
                 }]
             }),
         ).unwrap();
