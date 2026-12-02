@@ -415,6 +415,27 @@ impl CookRecipeStore {
         load_recipe_for_attempt_from(&self.recipe_root(), run_id)
     }
 
+    /// Record the operator's title in the same recipe field read by normal
+    /// publication. This does not change any provider or gate inputs.
+    pub(super) fn record_recovery_publication_title(
+        &self,
+        cook_id: &str,
+        title: &str,
+    ) -> Result<()> {
+        let _driver = self.try_acquire_cook_driver(cook_id)?.ok_or_else(|| {
+            Error::validation_invalid_argument(
+                "title",
+                "another controller is driving this Cook",
+                Some(cook_id.to_string()),
+                None,
+            )
+        })?;
+        recover_pending_supersession(self, cook_id)?;
+        let mut recipe = self.load_recipe(cook_id)?;
+        recipe.finalization["title"] = Value::String(title.to_string());
+        self.persist_recipe(&recipe)
+    }
+
     /// Correct a stopped Cook's gate before any provider work, using the same
     /// durable recipe supersession as initial admission. Retry remains the owner
     /// of successor reservation, lineage and budget.

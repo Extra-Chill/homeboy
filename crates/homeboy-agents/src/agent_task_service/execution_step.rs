@@ -617,16 +617,18 @@ pub fn recovery_step_projection(
     };
     let failure = (state == "failed")
         .then(|| {
-            let message = job_id
-                .and_then(step_job::recorded_step_failure_cause)
-                .or_else(|| diagnostic_root_cause(&terminal["error"]))
-                .unwrap_or_else(|| {
-                    format!(
-                        "recovery step ended without success (outcome {}, exit {})",
-                        terminal["outcome"].as_str().unwrap_or("unknown"),
-                        exit_code.map_or("unknown".to_string(), |code| code.to_string())
-                    )
-                });
+            let cause = if delivered {
+                diagnostic_root_cause(&terminal["error"])
+            } else {
+                job_id.and_then(step_job::recorded_step_failure_cause)
+            };
+            let message = cause.unwrap_or_else(|| {
+                format!(
+                    "recovery step ended without success (outcome {}, exit {})",
+                    terminal["outcome"].as_str().unwrap_or("unknown"),
+                    exit_code.map_or("unknown".to_string(), |code| code.to_string())
+                )
+            });
             json!({
                 "code": "agent_task.recovery_step_failed",
                 "message": message,
@@ -672,34 +674,6 @@ pub fn with_recovery_step_submit_for_test<R>(
     RECOVERY_SUBMIT.with(|slot| *slot.borrow_mut() = Some(Box::new(submit)));
     let _reset = Reset;
     body()
-}
-
-/// Terminal outcome of the admitted job, independent of the Cook's later steps.
-/// The declared failure of the current recovery step's child, so a nonzero
-/// `recover --wait` names the cause the step reported.
-pub fn recovery_step_failure(run_id: &str) -> Result<Option<Value>> {
-    let record = AgentTaskLifecycleStore::from_environment()?.read_record(run_id)?;
-    let terminal = &record.metadata["recovery_step_terminal"];
-    let job_id =
-        if terminal["intent_id"] == record.metadata["execution_scheduling"]["current_intent_id"] {
-            terminal["job_id"].as_str()
-        } else {
-            record.metadata["recovery_step_job"]["job_id"].as_str()
-        };
-    let message = job_id
-        .and_then(step_job::recorded_step_failure_cause)
-        .or_else(|| {
-            (terminal["intent_id"] == record.metadata["execution_scheduling"]["current_intent_id"])
-                .then(|| diagnostic_root_cause(&terminal["error"]))
-                .flatten()
-        });
-    Ok(message.map(|message| {
-        json!({
-            "code": "agent_task.recovery_step_failed",
-            "message": message,
-            "details": recovery_step_failure_details(job_id),
-        })
-    }))
 }
 
 /// Lines kept from the end of a live step's log.
@@ -842,8 +816,21 @@ pub(super) fn consume_execution_terminal_in_store(
     }
     if let Ok(intent) = load_execution_intent(store, &delivery.key) {
         if matches!(intent.mode, ExecutionStepMode::Recovery { .. }) {
+            let error = if delivery.exit_code.is_some_and(|code| code != 0) {
+                step_job::step_failure_cause_from_log(&delivery.log_path)
+                    .map(|message| json!({"message": message}))
+                    .or_else(|| delivery.error.clone())
+            } else {
+                delivery.error.clone()
+            };
             store.mutate_record(subject, |record| {
-                record.metadata["recovery_step_terminal"] = json!({"intent_id": delivery.key, "job_id": delivery.job_id, "exit_code": delivery.exit_code, "outcome": delivery.outcome, "error": delivery.error});
+                if record.metadata["execution_scheduling"]["current_intent_id"].as_str()
+                    != Some(&delivery.key)
+                    || record.metadata["recovery_step_terminal"]["intent_id"] == delivery.key
+                {
+                    return false;
+                }
+                record.metadata["recovery_step_terminal"] = json!({"intent_id": delivery.key, "job_id": delivery.job_id, "exit_code": delivery.exit_code, "outcome": delivery.outcome, "error": error});
                 true
             })?;
             return Ok(json!({"acknowledged": true, "disposition": "recovery_completed"}));
