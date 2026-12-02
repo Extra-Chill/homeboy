@@ -1253,13 +1253,21 @@ fn branch_exists(source: &Path, branch: &str) -> Result<bool> {
 }
 
 pub(super) fn verify_linked_worktree_root(worktree: &Path) -> Result<PathBuf> {
+    verify_linked_worktree_root_until(worktree, None)
+}
+
+pub(super) fn verify_linked_worktree_root_until(
+    worktree: &Path,
+    deadline: Option<std::time::Instant>,
+) -> Result<PathBuf> {
     let worktree = worktree
         .canonicalize()
         .map_err(|_| linked_worktree_identity_error(worktree, "worktree root is unavailable"))?;
-    let root = git::run_git(
+    let root = run_inventory_git_until(
         &worktree,
         &["rev-parse", "--show-toplevel"],
         "git worktree root",
+        deadline,
     )?;
     let root = Path::new(root.trim()).canonicalize().map_err(|_| {
         linked_worktree_identity_error(&worktree, "Git did not resolve a canonical worktree root")
@@ -1270,15 +1278,16 @@ pub(super) fn verify_linked_worktree_root(worktree: &Path) -> Result<PathBuf> {
             "path is not the Git worktree root",
         ));
     }
-    let git_dir = git::run_git(
+    let git_dir = run_inventory_git_until(
         &worktree,
         &["rev-parse", "--absolute-git-dir"],
         "git worktree directory",
+        deadline,
     )?;
     let git_dir = Path::new(git_dir.trim()).canonicalize().map_err(|_| {
         linked_worktree_identity_error(&worktree, "Git worktree directory is unavailable")
     })?;
-    let common_dir = git_common_dir(&worktree)?;
+    let common_dir = git_common_dir_until(&worktree, deadline)?;
     let registrations = common_dir.join("worktrees");
     if git_dir == common_dir || git_dir.parent() != Some(registrations.as_path()) {
         return Err(linked_worktree_identity_error(

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub mod convergence;
+pub mod cook_baselines;
 mod queue_ops;
 mod reaping;
 mod reclaim;
@@ -52,7 +53,7 @@ pub use types::{
     WorktreeSafetyReport, WorktreeStaleLeaseRelease, WorktreeStatusOutput,
     TERMINAL_WORKSPACE_AUTHORITY_CAPABILITY, TERMINAL_WORKSPACE_AUTHORITY_SCHEMA,
 };
-pub use unrecorded::UNRECORDED_WORKTREE_LIVENESS;
+pub use unrecorded::{remove_linked_checkout, UNRECORDED_WORKTREE_LIVENESS};
 
 /// The managed handle a repo and branch pair resolves to. Creation slugifies the
 /// branch, so `fix/1234-x` becomes `repo@fix-1234-x` and the handle a caller must

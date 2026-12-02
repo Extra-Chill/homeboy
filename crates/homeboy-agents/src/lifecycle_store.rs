@@ -2789,7 +2789,7 @@ pub(super) fn read_cook_index(cook_id: &str) -> Result<AgentTaskCookIndex> {
     default_store()?.read_cook_index(cook_id)
 }
 
-fn projected_cook_index_in_store(
+pub(super) fn projected_cook_index_in_store(
     store: &AgentTaskLifecycleStore,
     cook_id: &str,
 ) -> Result<Option<AgentTaskCookIndex>> {

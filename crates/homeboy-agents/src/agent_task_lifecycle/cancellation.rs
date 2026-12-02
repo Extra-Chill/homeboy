@@ -369,6 +369,11 @@ pub fn cancel_run_in_store(
         let resolved_after_cancellation =
             resolve_run_id_in_store(lifecycle_store, &requested_run_id)?;
         if resolved_after_cancellation == resolved_run_id {
+            super::cook_baselines::release_terminal_baselines(
+                lifecycle_store,
+                &requested_run_id,
+                &record.run_id,
+            );
             return Ok(record);
         }
         resolved_run_id = resolved_after_cancellation;

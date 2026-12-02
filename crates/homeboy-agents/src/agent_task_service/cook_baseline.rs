@@ -32,7 +32,8 @@ use homeboy_core::{Error, Result};
 /// A cook-owned detached checkout turns the already-promoted dirty candidate
 /// into a clean commit before the scheduler creates its normal attempt checkout.
 pub(crate) struct CookFollowUpBaseline {
-    source_root: PathBuf,
+    source_root: Option<PathBuf>,
+    _lease: std::fs::File,
     pub(crate) path: PathBuf,
     pub(crate) capability: DerivedCookBaselineCapability,
 }
@@ -104,11 +105,9 @@ impl CookFollowUpBaseline {
         &self.capability
     }
 
-    /// A lifecycle retry persists this controller-materialized checkout for a
-    /// later provider dispatch. Unlike the in-process Cook path, no owner is
-    /// available to remove it when this function returns.
-    pub(crate) fn preserve_for_retry(self) {
-        std::mem::forget(self);
+    /// Transfer cleanup to the lifecycle that owns the persisted plan.
+    pub(crate) fn preserve_for_retry(mut self) {
+        self.source_root.take();
     }
 }
 
@@ -242,7 +241,8 @@ pub(crate) fn materialize_initial_candidate_baseline(
         )
     })?;
     Ok(Some(CookFollowUpBaseline {
-        source_root: source_root.to_path_buf(),
+        source_root: Some(source_root.to_path_buf()),
+        _lease: homeboy_core::worktree::cook_baselines::hold_cook_baseline(&path)?,
         path,
         capability: DerivedCookBaselineCapability {
             canonical_path,
@@ -263,15 +263,9 @@ pub(crate) fn materialize_initial_candidate_baseline(
 
 impl Drop for CookFollowUpBaseline {
     fn drop(&mut self) {
-        let _ = Command::new("git")
-            .args(["worktree", "remove", "--force"])
-            .arg(&self.path)
-            .current_dir(&self.source_root)
-            .status();
-        let _ = Command::new("git")
-            .args(["worktree", "prune"])
-            .current_dir(&self.source_root)
-            .status();
+        if let Some(source) = &self.source_root {
+            let _ = homeboy_core::worktree::remove_linked_checkout(source, &self.path, true, None);
+        }
     }
 }
 
@@ -1706,24 +1700,9 @@ pub(crate) fn with_detached_base_checkout<T>(
             Some("materialize immutable Cook gate baseline".to_string()),
         ));
     }
+    let _lease = homeboy_core::worktree::cook_baselines::hold_cook_baseline(&baseline_path)?;
     let result = run(&baseline_path);
-    let cleanup = std::process::Command::new("git")
-        .args(["worktree", "remove", "--force"])
-        .arg(&baseline_path)
-        .current_dir(&repository_root)
-        .status()
-        .map_err(|error| {
-            Error::internal_io(
-                error.to_string(),
-                Some("remove Cook gate baseline".to_string()),
-            )
-        })?;
-    if !cleanup.success() {
-        return Err(Error::internal_io(
-            "git worktree remove failed".to_string(),
-            Some("remove Cook gate baseline".to_string()),
-        ));
-    }
+    homeboy_core::worktree::remove_linked_checkout(&repository_root, &baseline_path, true, None)?;
     result
 }
 
@@ -1832,7 +1811,8 @@ fn materialize_follow_up_baseline_at(
         ],
     )?;
     let baseline = CookFollowUpBaseline {
-        source_root,
+        source_root: Some(source_root),
+        _lease: homeboy_core::worktree::cook_baselines::hold_cook_baseline(&path)?,
         path: path.clone(),
         // The capability is completed only after the committed baseline's
         // identity has been verified below.
