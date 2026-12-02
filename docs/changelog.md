@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.519.0] - 2026-12-02
+
+### Changed
+- consolidate recover flags by operator intent
+
+### Fixed
+- stage the repository root for subdirectory review-test paths
+
 ## [0.518.4] - 2026-12-02
 
 ### Changed
