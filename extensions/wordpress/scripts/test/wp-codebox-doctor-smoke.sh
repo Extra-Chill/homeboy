@@ -50,7 +50,7 @@ if [[ "$output" != *"WP Codebox doctor: warning"* ]]; then
     exit 1
 fi
 
-if [[ "$output" != *"pin/cache mismatch: expected v0.34.4, observed 0.21.0"* ]]; then
+if [[ "$output" != *"pin/cache mismatch: expected v0.34.5, observed 0.21.0"* ]]; then
     echo "Expected doctor to report extension pin/cache drift" >&2
     exit 1
 fi
