@@ -2716,8 +2716,11 @@ fn cook_finalization_options_with_receipt(
         receipt,
     )?;
     review_dossier.overrides = overrides;
-    review_dossier.source_relationships =
-        cook_task_issue_relationships(&options.workspace.source_refs, Path::new(&path));
+    review_dossier.source_relationships = cook_task_issue_relationships(
+        &options.workspace.source_refs,
+        &options.identity.initial_plan,
+        Path::new(&path),
+    );
     let targeted_checks_run = review_dossier
         .verified_commands
         .iter()
@@ -2769,8 +2772,8 @@ fn cook_finalization_options_with_receipt(
     )?;
     // Passing regression gates is not proof that the task was completed. Only
     // a Cook that proved its task authorizes a new ready PR, from the same
-    // predicate that picks `Closes` over `Refs` (#18931). Existing PR state is
-    // preserved by finalization.
+    // predicate that defaults to `Closes` over `Refs` (#18931). An explicit
+    // closing directive changes the wording, not the draft state.
     let draft_pr = options.finalization.draft_pr
         || gap.is_some()
         || !crate::agent_task_finalization::cook_proved_task(&review_dossier);
@@ -2876,21 +2879,44 @@ fn cook_finalization_options_with_receipt(
 
 /// Source relationships for the Cook PR: the task's source refs mapped against
 /// the GitHub repository the PR is published to.
-pub(super) fn cook_task_issue_relationships(
+fn cook_task_issue_relationships(
     source_refs: &[String],
+    plan: &crate::agent_task_schedule::AgentTaskPlan,
     worktree: &Path,
 ) -> Vec<crate::agent_task_review_dossier::AgentTaskReviewIssueRelationship> {
+    use crate::agent_task_review_dossier::{
+        explicit_task_closures, task_issue_relationship, AgentTaskReviewIssueRelationship,
+    };
+
     let destination =
         homeboy_core::git::publication_repository(None, &worktree.display().to_string()).ok();
-    let mut relationships = Vec::new();
-    for source_ref in source_refs {
-        if let Some(relationship) = crate::agent_task_review_dossier::task_issue_relationship(
-            source_ref,
-            destination.as_ref(),
-        ) {
-            if !relationships.contains(&relationship) {
-                relationships.push(relationship);
-            }
+    let instructions = plan.tasks.iter().flat_map(|task| {
+        let source = &task.inputs[crate::agent_task_prompt_template::HOMEBOY_CONTEXT_INPUT_KEY]
+            [crate::agent_task_source_snapshot::TASK_SOURCE_INPUT_KEY];
+        // A reworked PR's old body is not a task instruction. Use the
+        // original issue body when the snapshot includes it.
+        let issue = if source["kind"] == "pull_request" {
+            &source["linked_issue"]
+        } else {
+            source
+        };
+        [Some(task.instructions.as_str()), issue["body"].as_str()]
+            .into_iter()
+            .flatten()
+    });
+    let candidates =
+        instructions
+            .flat_map(|text| explicit_task_closures(text, destination.as_ref()))
+            .chain(source_refs.iter().filter_map(|source_ref| {
+                task_issue_relationship(source_ref, destination.as_ref())
+            }));
+    let mut relationships: Vec<AgentTaskReviewIssueRelationship> = Vec::new();
+    for relationship in candidates {
+        if !relationships
+            .iter()
+            .any(|existing| existing.reference == relationship.reference)
+        {
+            relationships.push(relationship);
         }
     }
     relationships
@@ -3942,6 +3968,7 @@ fn cook_review_dossier_with_stores_and_review_form(
             contribution: terminal_form.used_for.clone(),
         },
         source_relationships: Vec::new(),
+        template_checks: terminal_form.template_checks.clone(),
         overrides: Vec::new(),
         out_of_scope_changes,
         repro: Some(repro),

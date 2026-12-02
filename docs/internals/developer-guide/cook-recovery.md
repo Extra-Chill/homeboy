@@ -64,7 +64,8 @@ This keeps the recorded agent form unchanged. The PR is a partial-delivery draft
 quotes `incomplete_reason`, and links a follow-up issue on the source task's GitHub
 tracker. Both tracker issues receive the publication receipt and backlinks.
 Status and batch summaries use the existing `succeeded_partial` contract and
-retain the undelivered remaining scope. The source issue is referenced, not closed.
+retain the undelivered remaining scope. The source issue is referenced rather than
+closed unless the task explicitly requests closure.
 
 The command refuses candidates without passing gates, an incomplete agent form,
 or a GitHub issue source. `--preflight` validates these requirements without

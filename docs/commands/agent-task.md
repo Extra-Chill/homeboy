@@ -97,7 +97,7 @@ opts out.
 
 When the operator has verified the acceptance that an agent could not reach, use `homeboy agent-task recover <attempt> --publish --evidence 'Live acceptance passed with this candidate build: …'` (or `--evidence @evidence.txt`). This requires a valid recorded incomplete form and passing candidate gates. Homeboy retains the original form, binds the operator attestation to the candidate and gate proof, and includes it under `## Evidence` as operator-verified. It publishes as complete without filing a follow-up; the lifecycle state is `succeeded` and the publication summary is `review_ready`. `--preflight` validates without recording an attestation or publishing. This cannot be combined with partial publication, form replacements, or regating.
 
-For a green candidate whose agent explicitly declares `completion: incomplete`, use `homeboy agent-task recover <attempt> --publish-partial`. This preserves the recorded form, quotes its remaining scope in a draft PR, files a follow-up on the source task's GitHub tracker, and links the PR and both tracker entries. Status and batch summaries report `succeeded_partial`; the source task is not closed. `--preflight` validates without publishing or filing issues. Both publication
+For a green candidate whose agent explicitly declares `completion: incomplete`, use `homeboy agent-task recover <attempt> --publish-partial`. This preserves the recorded form, quotes its remaining scope in a draft PR, files a follow-up on the source task's GitHub tracker, and links the PR and both tracker entries. Status and batch summaries report `succeeded_partial`; the source task is referenced rather than closed unless the task explicitly requests closure. `--preflight` validates without publishing or filing issues. Both publication
 routes record their receipts only after the candidate and PR dossier pass
 validation and the body has rendered.
 
@@ -1222,6 +1222,20 @@ Each body, comment and review is bounded to 32,000 characters. The snapshot's
 source ref and in plan metadata `cook_task_source`. When GitHub cannot serve the
 task, the Cook proceeds on its URL alone and `cook_task_source.error` records
 why.
+
+### Cook PR bodies
+
+Cook renders an explicit `Closes`, `Fixes`, or `Resolves` directive from the
+operator prompt or task instructions as `Closes #N`. Use `#N` or a GitHub
+issue URL for the destination repository. Without a directive, Cook uses
+`Refs #N` for a same-repository issue unless it proved the task. A closing
+directive changes the wording, not the PR's draft state.
+
+When the destination has a PR template, Cook omits sections it did not fill,
+including prompts, HTML comments, and unchecked boxes. The review form can
+supply optional `template_checks` entries with an exact `label` and observed
+`evidence`. Only matching boxes with evidence render as checked; boxes already
+marked in the repository template do not count as the agent's checks.
 
 ### Delivery accounting
 
