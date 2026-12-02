@@ -1748,6 +1748,20 @@ fn cleanup_artifacts_in_worktrees_with_active(
         measurement_step_limit,
         automatic_policy,
     } = bounds;
+    // Baseline checkouts have their own liveness and reclamation policy. A
+    // repo sweep must not strip build output from under a live Cook.
+    let mut worktrees = worktrees;
+    if options.scope == ArtifactCleanupScope::RepositoryWorktrees {
+        use crate::worktree::cook_baselines::{is_cook_baseline, COOK_BASELINE_DIR};
+        let artifact_root = match data_root {
+            Some(root) => root.join("artifacts"),
+            None => crate::artifacts::root()?,
+        };
+        if let Ok(root) = artifact_root.join(COOK_BASELINE_DIR).canonicalize() {
+            worktrees
+                .retain(|worktree| !is_cook_baseline(&root, &canonical_or_owned(&worktree.path)));
+        }
+    }
     let start = if let Some(cursor) = &options.cursor {
         if options.scope != ArtifactCleanupScope::RepositoryWorktrees
             || cursor.root != root.to_string_lossy()

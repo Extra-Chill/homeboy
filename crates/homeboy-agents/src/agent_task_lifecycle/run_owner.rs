@@ -207,7 +207,7 @@ impl SupervisorJobs {
         )
     }
 
-    fn read_at(
+    pub(crate) fn read_at(
         status: homeboy_core::Result<homeboy_core::daemon::DaemonStatus>,
         path: homeboy_core::Result<std::path::PathBuf>,
     ) -> Self {

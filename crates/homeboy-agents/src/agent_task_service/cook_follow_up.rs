@@ -819,9 +819,8 @@ pub(super) fn dispatch_bound_cook_follow_up(
                     // controller job after `dispatch_attempt` returns. Dropping
                     // it here removed the worktree under that job, which then
                     // failed its workspace attestation with an IO error. The
-                    // checkout is preserved for the dispatched attempt, as the
-                    // lifecycle retry path already does; reaping it belongs to
-                    // artifact retention (#15364).
+                    // checkout is preserved for the dispatched attempt and
+                    // released when the Cook settles.
                     baseline.preserve_for_retry();
                     dispatched?;
                     // The accepting daemon writes this receipt atomically with

@@ -3603,6 +3603,8 @@ pub fn record_cook_terminal_result_in_store(
         record_cook_outcome_span(lifecycle_store, &cook_id, outcome)?;
         Ok::<_, Error>(record)
     })?;
+    let cook_id = record.metadata["cook_id"].as_str().unwrap_or(&run_id);
+    super::cook_baselines::release_terminal_baselines(lifecycle_store, cook_id, &run_id);
     lifecycle_store.project_terminal_record_after_unlock(&run_id)?;
     Ok(record)
 }
@@ -3659,7 +3661,9 @@ pub(crate) fn settle_cook_root_in_store(
         let attempt = lifecycle_store.read_record(run_id)?;
         let state = settle_cook_root_locked(lifecycle_store, cook_id, &attempt, attempt.state())?;
         record_cook_outcome_span(lifecycle_store, cook_id, state)
-    })
+    })?;
+    super::cook_baselines::release_terminal_baselines(lifecycle_store, cook_id, run_id);
+    Ok(())
 }
 
 fn settle_cook_root_locked(

@@ -37,12 +37,14 @@ pub(crate) mod artifact_materialization;
 mod cancellation;
 mod control_plane_identities;
 mod conversion;
+mod cook_baselines;
 mod cook_continuation;
 mod cook_delivery_writer;
 mod cook_effects;
 mod cook_liveness;
 pub(crate) mod cook_run_state;
 mod cook_workspace_restore;
+pub use cook_baselines::live_cook_baseline_paths;
 mod detached_handoff;
 mod durable_progress;
 #[cfg(any(test, feature = "test-support"))]

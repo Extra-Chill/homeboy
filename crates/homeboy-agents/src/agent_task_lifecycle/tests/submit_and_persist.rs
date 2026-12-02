@@ -1209,6 +1209,60 @@ fn execution_step_claim_preserves_existing_retry_lineage_metadata() {
     );
 }
 
+#[test]
+fn terminal_cook_releases_its_detached_baseline_without_dropping_the_candidate_ref() {
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    let repo = tempfile::tempdir().unwrap();
+    let git =
+        |args: &[&str]| homeboy_core::git::run_git(repo.path(), args, "baseline fixture").unwrap();
+    git(&["init", "-b", "main"]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.test",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "initial",
+    ]);
+    let root = store.artifact_root().join("cook-baseline");
+    std::fs::create_dir_all(&root).unwrap();
+    let baseline = root.join("baseline-fixture");
+    git(&[
+        "worktree",
+        "add",
+        "--detach",
+        baseline.to_str().unwrap(),
+        "HEAD",
+    ]);
+    let reference = "refs/homeboy/candidates/terminal-fixture";
+    git(&["update-ref", reference, "HEAD"]);
+    let candidate = git(&["rev-parse", reference]);
+
+    let run_id = "terminal-fixture";
+    let mut plan = test_plan();
+    plan.tasks[0].workspace.root = Some(baseline.display().to_string());
+    store
+        .submit_plan_with_runtime_admission(&plan, run_id, |_| Ok(json!({})))
+        .unwrap();
+    assert!(live_cook_baseline_paths(&store)
+        .unwrap()
+        .contains(&baseline.canonicalize().unwrap()));
+    record_cook_terminal_result_in_store(
+        &store,
+        run_id,
+        homeboy_core::cook_status::CookStatus::GreenNoFinalize,
+        0,
+    )
+    .unwrap();
+    assert!(!baseline.exists());
+    assert_eq!(git(&["rev-parse", reference]), candidate);
+}
+
 /// Rooted in an explicit store rather than a mutated process environment
 /// (#7505). Progress recorded before a cancellation and progress recorded after
 /// it are the same durable record, so "the terminal state did not erase the

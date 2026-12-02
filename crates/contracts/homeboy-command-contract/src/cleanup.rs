@@ -66,6 +66,8 @@ pub struct CleanupArgs {
 pub enum CleanupCategoryArg {
     RepoArtifacts,
     TaskWorktrees,
+    /// Idle orphaned Cook baseline worktrees on the artifact volume.
+    CookBaselines,
     TerminalRuns,
     PersistedRunArtifacts,
     OrphanedArtifactBytes,
