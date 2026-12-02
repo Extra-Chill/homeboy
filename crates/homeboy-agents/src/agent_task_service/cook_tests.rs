@@ -1045,6 +1045,68 @@ fn verified_unchanged_attempt_ends_as_no_changes_with_the_provider_message() {
     });
 }
 
+/// #19771: a timeout-recovered candidate has no review form, so its title
+/// must come from `--title`, the tracker, or the goal. With none conventional
+/// the Cook settles before the gates with the `--title` guidance; a
+/// conventional `--title` lets it reach the gates.
+#[test]
+fn formless_recovered_candidate_needs_a_publication_title_before_gates() {
+    for (title, gated) in [("", false), ("fix(cook): recovered candidate", true)] {
+        homeboy_core::test_support::with_isolated_home(|home| {
+            let cook_id = "cook-19771-formless";
+            let mut options =
+                batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
+            options.finalization.no_finalize = false;
+            options.finalization.title = title.to_string();
+            options.identity.initial_plan.metadata["cook_goal"] =
+                Value::String("Slice of https://example.test/plan".to_string());
+            let run_id = options.identity.initial_run_id.clone();
+            persist_initial_recipe(&options).unwrap();
+            super::super::materialize_initial_cook_attempt(&options).unwrap();
+            seed_candidate_commit_aggregate(
+                &run_id,
+                &options.identity.initial_plan,
+                &home.path().join("candidate-repo"),
+            );
+            let store = test_lifecycle_store();
+            let mut aggregate = store.read_aggregate(&run_id).unwrap();
+            aggregate.outcomes[0].status =
+                crate::agent_task::AgentTaskOutcomeStatus::CandidateRecoverable;
+            aggregate.outcomes[0].outputs = Value::Null;
+            store
+                .record_run_aggregate(&run_id, &options.identity.initial_plan, &aggregate)
+                .unwrap();
+            let promotions = Arc::new(AtomicUsize::new(0));
+            let promoted = Arc::clone(&promotions);
+            let result = run_cook(CookContext {
+                side_effects: Some(CookSideEffects::for_test(
+                    move |_, _, _| {
+                        promoted.fetch_add(1, Ordering::SeqCst);
+                        Err(Error::invalid_argument(
+                            "promotion",
+                            "stop after gate entry",
+                        ))
+                    },
+                    |_, _, _, _| panic!("must not finalize"),
+                )),
+                ..CookContext::new(options, Arc::new(UnusedExecutor))
+            })
+            .unwrap();
+
+            assert_eq!(promotions.load(Ordering::SeqCst), usize::from(gated));
+            assert_eq!(result.exit_code, 1);
+            if !gated {
+                assert_eq!(result.value.status, CookStatus::CandidateRecoverable);
+                let reason = result.value.stop_reason.as_deref().unwrap();
+                assert!(
+                    reason.contains(&format!("homeboy agent-task recover {cook_id} --title")),
+                    "{reason}"
+                );
+            }
+        });
+    }
+}
+
 #[test]
 fn cook_promotion_failure_reports_cause_and_retains_successful_candidate() {
     homeboy_core::test_support::with_isolated_home(|home| {

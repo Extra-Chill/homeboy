@@ -4600,6 +4600,26 @@ pub fn candidate_publication_title(
     super::cook::draft_title(operator, agent, tracker.as_deref(), goal, title_policy)
 }
 
+/// The publication title a Cook resolves without an agent review form: the
+/// operator `--title`, the tracker title, or the goal headline, under the
+/// plan's title policy. Errors carry the `agent-task recover --title` guidance.
+pub(super) fn formless_publication_title(options: &CookRequest) -> Result<String> {
+    let plan = &options.identity.initial_plan;
+    let operator = options.finalization.title.as_str();
+    let tracker = operator
+        .trim()
+        .is_empty()
+        .then(|| tracker_publication_title(plan))
+        .flatten();
+    super::cook::draft_title(
+        Some(operator),
+        None,
+        tracker.as_deref(),
+        plan.metadata["cook_goal"].as_str(),
+        crate::agent_task_review_dossier::PrTitlePolicy::from_plan(plan),
+    )
+}
+
 /// Resolve tracker framing only when a task URL is available. Tracker outages
 /// must not prevent publishing an otherwise authenticated candidate.
 fn tracker_publication_title(plan: &crate::agent_task_scheduler::AgentTaskPlan) -> Option<String> {
