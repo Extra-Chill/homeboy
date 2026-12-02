@@ -1836,10 +1836,12 @@ mod cook_deadline_tests {
 
         assert!(live_owner_continuation_denial(&record).is_none());
 
-        record.metadata["provider_executions"] = serde_json::json!([{
-            "state": "running",
-            "owner_pid": std::process::id()
-        }]);
+        record.metadata["provider_executions"] = serde_json::json!([{ "state": "running" }]);
+        record.set_run_owner_for_test(agent_task_lifecycle::StoredRunOwner::for_test(
+            agent_task_lifecycle::RunOwnerRole::Provider,
+            std::process::id(),
+            None,
+        ));
         let error =
             live_owner_continuation_denial(&record).expect("live child provider remains fenced");
         assert_eq!(

@@ -519,7 +519,7 @@ fn stop_and_restart_in_place_readopts_in_flight_workflow_cook() {
 
 #[cfg(unix)]
 fn workflow_cook_restart_case(restarts: usize) {
-    use homeboy::agents::agent_task_lifecycle::AgentTaskLifecycleStore;
+    use homeboy::agents::agent_task_lifecycle::{AgentTaskLifecycleStore, RunOwnerRole};
     use homeboy_core::test_support::{HermeticTestContext, TestBinary};
     use serde_json::{json, Value};
 
@@ -626,13 +626,12 @@ fn workflow_cook_restart_case(restarts: usize) {
     let run_id = store.read_cook_index(cook_id).unwrap().latest_run_id;
     let held = store.read_record(&run_id).unwrap();
     assert!(!held.state().is_terminal());
-    let owner = held.metadata["provider_executions"][0]["owner_pid"]
-        .as_u64()
-        .unwrap();
+    let owner = held
+        .run_owner(RunOwnerRole::Provider)
+        .expect("held run must record the provider subprocess owner");
     assert!(
-        !pid_alive(owner as i64),
-        "provider subprocess must have exited: {}",
-        held.metadata
+        !pid_alive(i64::from(owner.process.pid)),
+        "provider subprocess must have exited: {owner:?}"
     );
     for _ in 0..restarts {
         run(&["daemon", "stop"]);

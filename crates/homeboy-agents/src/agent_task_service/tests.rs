@@ -5026,10 +5026,6 @@ fn upgrade_admission_classifies_a_proven_dead_controller_owner_as_stale() {
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
             record.updated_at = Some("2000-01-01T00:00:00+00:00".to_string());
             record.set_runner_pid_for_test(owner.id());
-            // The process is reaped below, so no start-time guess is needed to
-            // prove it dead. Live identities remain checked by the lifecycle.
-            record.metadata["provider_executions"][0]["owner_linux_starttime_ticks"] =
-                serde_json::Value::Null;
         })
         .expect("dead owner fixture");
         owner.kill().expect("stop owner");

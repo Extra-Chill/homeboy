@@ -1256,9 +1256,13 @@ impl AgentTaskRunRecord {
 
     /// Hand `role` to this process, replacing that role's previous owner.
     pub(crate) fn hand_run_owner_to_current_process(&mut self, role: super::RunOwnerRole) {
-        self.release_run_owner(role);
-        self.run_owners
-            .push(super::StoredRunOwner::current_process(role));
+        self.hand_run_owner(super::StoredRunOwner::current_process(role));
+    }
+
+    /// Hand `owner.role` to `owner`, replacing that role's previous owner.
+    pub(crate) fn hand_run_owner(&mut self, owner: super::StoredRunOwner) {
+        self.release_run_owner(owner.role);
+        self.run_owners.push(owner);
     }
 
     /// Release `role`: its previous owner is no longer evidence about the run.
@@ -1269,8 +1273,7 @@ impl AgentTaskRunRecord {
     /// Replace the owner of `owner.role`.
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_run_owner_for_test(&mut self, owner: super::StoredRunOwner) {
-        self.release_run_owner(owner.role);
-        self.run_owners.push(owner);
+        self.hand_run_owner(owner);
     }
 
     /// A runner owner recorded without start evidence.

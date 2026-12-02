@@ -12002,8 +12002,7 @@ fn regate_after_interrupted_regate_fence_runs_without_extra_authorization() {
         let store = test_lifecycle_store();
         mark_replacement_gate_execution_started(&store, &run_id).unwrap();
         agent_task_lifecycle::rewrite_record_for_test(&run_id, |record| {
-            record.metadata["replacement_gate_execution_fences"]["verify-replacement"]
-                ["owner_pid"] = serde_json::json!(u32::MAX);
+            set_replacement_gate_owner(record, u32::MAX);
         })
         .unwrap();
 
@@ -12026,7 +12025,7 @@ fn regate_after_interrupted_regate_fence_runs_without_extra_authorization() {
         let record = store.read_record(&run_id).unwrap();
         let supersession = &record.metadata["replacement_gate_execution_fence_supersessions"][0];
         assert_eq!(supersession["superseded_by"], "regate");
-        assert_eq!(supersession["fence"]["owner_pid"], u32::MAX);
+        assert_eq!(supersession["owner"]["pid"], u32::MAX);
         let promotion = persisted_promotion_for_attempt(&run_id).unwrap().unwrap();
         assert_eq!(promotion.status, AgentTaskPromotionStatus::Applied);
         assert_eq!(
@@ -12323,10 +12322,18 @@ fn submitted_gate_job_of_dead_controller(run_id: &str, job_id: &str) {
     )
     .unwrap();
     agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-        record.metadata["replacement_gate_execution_jobs"]["verify-replacement"]["owner_pid"] =
-            serde_json::json!(u32::MAX);
+        set_replacement_gate_owner(record, u32::MAX);
     })
     .unwrap();
+}
+
+/// Hand the replacement gates to `pid`, recorded without start evidence.
+fn set_replacement_gate_owner(record: &mut agent_task_lifecycle::AgentTaskRunRecord, pid: u32) {
+    record.set_run_owner_for_test(agent_task_lifecycle::StoredRunOwner::for_test(
+        agent_task_lifecycle::RunOwnerRole::ReplacementGate,
+        pid,
+        None,
+    ));
 }
 
 fn recover_regate(
@@ -13420,8 +13427,7 @@ fn live_replacement_gate_fence_owner_vetoes_regate_without_rerunning() {
             .expect("persist start fence");
         let set_owner = |pid: u32| {
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-                record.metadata["replacement_gate_execution_fences"]["verify-replacement"]
-                    ["owner_pid"] = serde_json::json!(pid);
+                set_replacement_gate_owner(record, pid);
             })
             .expect("set fence owner");
         };

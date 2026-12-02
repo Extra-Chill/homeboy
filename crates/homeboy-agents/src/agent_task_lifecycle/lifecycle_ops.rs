@@ -3,7 +3,7 @@ use super::acceptance_verifier::{
 };
 use super::*;
 use homeboy_core::cook_status::{CookStatus, GateVerdict};
-use homeboy_core::process::{process_start_identity, ProcessStartIdentity};
+use homeboy_core::process::ProcessStartIdentity;
 
 const DETACHED_COOK_ADMISSION_LEASE_SECONDS: i64 = 30;
 use chrono::DateTime;
@@ -253,11 +253,7 @@ pub fn claim_detached_cook_handoff_parent_in_store(
 /// Bind a handoff's launcher liveness to this process, with the lease as the
 /// fallback when its identity cannot be observed.
 fn record_launcher_custody(handoff: &mut DetachedHandoff) {
-    let pid = std::process::id();
-    handoff.launcher = Some(ProcessOwner {
-        pid,
-        start_identity: process_start_identity(pid).ok().flatten(),
-    });
+    handoff.launcher = Some(ProcessOwner::current());
     handoff.deadline = Some(detached_admission_deadline());
 }
 
@@ -3079,14 +3075,13 @@ pub fn reserve_provider_execution_in_store(
                 "route": task.metadata["model_selection"]["requested"].as_str().or_else(|| task.executor.model()),
                 "state": "running",
                 "started_at": started_at.clone(),
-                // This is the process that owns the synchronous local provider
-                // boundary, captured before the scheduler can block on it.
-                "owner_pid": std::process::id(),
-                "owner_linux_starttime_ticks": homeboy_core::process::linux_process_starttime_ticks(std::process::id()).ok().flatten(),
                 "owner_identity": format!("{run_id}:{execution_key}"),
                 "execution_identity": format!("{run_id}:{execution_key}:execution"),
             }));
         }
+        // This process owns the synchronous local provider boundary, captured
+        // before the scheduler can block on it.
+        record.hand_run_owner_to_current_process(super::RunOwnerRole::Provider);
         // Advance the heartbeat to provider-execution start for a local
         // (in-process) cook. Before this, a local cook left the heartbeat frozen
         // at submission time for the entire provider run, so operators could not
@@ -3172,21 +3167,16 @@ pub fn record_provider_execution_process_in_store(
     let run_id = sanitize_run_id(run_id);
     let key = format!("{task_id}:{attempt}");
     let record = lifecycle_store.mutate_record(&run_id, |record| {
-        let Some(execution) = record.metadata["provider_executions"]
-            .as_array_mut()
-            .and_then(|executions| {
-                executions
-                    .iter_mut()
-                    .find(|execution| execution["key"] == key)
-            })
-        else {
+        if !record.metadata["provider_executions"]
+            .as_array()
+            .is_some_and(|executions| executions.iter().any(|execution| execution["key"] == key))
+        {
             return false;
-        };
-        execution["owner_pid"] = json!(pid);
-        execution["owner_linux_starttime_ticks"] =
-            json!(homeboy_core::process::linux_process_starttime_ticks(pid)
-                .ok()
-                .flatten());
+        }
+        record.hand_run_owner(super::StoredRunOwner::process(
+            super::RunOwnerRole::Provider,
+            pid,
+        ));
         true
     })?;
     record.ok_or_else(|| {
@@ -4036,6 +4026,10 @@ pub(crate) fn annotate_local_provider_ownership(
     if record.state() != RunExecutionState::Running || record.is_runner_backed() {
         return LocalProviderOwnerDecision::NotApplicable;
     }
+    let identity_state = record
+        .run_owner(super::RunOwnerRole::Provider)
+        .map(|owner| super::run_owner::process_observation(&owner.process.observed_owner()));
+    let runner_live = record.local_owner_liveness() == LocalOwnerLiveness::Live;
     let Some(executions) = record
         .metadata
         .get_mut("provider_executions")
@@ -4045,12 +4039,16 @@ pub(crate) fn annotate_local_provider_ownership(
     };
 
     let mut has_reconcilable_execution = false;
-    let mut has_live_owner = false;
-    let mut has_unverifiable_owner = false;
     let mut has_succeeded = false;
     let mut has_failed = false;
     let mut has_cancelled = false;
     let mut recovery_identity = Vec::new();
+    let owner_state = json!(match identity_state {
+        Some(homeboy_core::process::ProcessIdentityState::Live) => "live",
+        Some(homeboy_core::process::ProcessIdentityState::Dead) => "dead",
+        Some(homeboy_core::process::ProcessIdentityState::IdentityMismatch) => "identity_mismatch",
+        _ => "unverifiable",
+    });
     for execution in executions.iter_mut() {
         match execution["state"].as_str() {
             // A cancelled provider is terminal authority too. Excluding it left
@@ -4061,38 +4059,28 @@ pub(crate) fn annotate_local_provider_ownership(
                 has_failed |= execution["state"] == json!("failed");
                 has_cancelled |= execution["state"] == json!("cancelled");
                 recovery_identity.push(execution["owner_identity"].clone());
-                let identity_state = super::run_owner::RunOwner::provider(execution)
-                    .map(|owner| super::run_owner::process_observation(&owner));
-                let live = matches!(
-                    identity_state,
-                    Some(homeboy_core::process::ProcessIdentityState::Live)
-                );
-                has_unverifiable_owner |= !matches!(
-                    identity_state,
-                    Some(
-                        homeboy_core::process::ProcessIdentityState::Live
-                            | homeboy_core::process::ProcessIdentityState::Dead
-                            | homeboy_core::process::ProcessIdentityState::IdentityMismatch
-                    )
-                );
-                execution["owner_state"] = json!(match identity_state {
-                    Some(homeboy_core::process::ProcessIdentityState::Live) => "live",
-                    Some(homeboy_core::process::ProcessIdentityState::Dead) => "dead",
-                    Some(homeboy_core::process::ProcessIdentityState::IdentityMismatch) =>
-                        "identity_mismatch",
-                    _ => "unverifiable",
-                });
-                has_live_owner |= live;
+                execution["owner_state"] = owner_state.clone();
             }
             _ => {}
         }
     }
+    let has_live_owner = has_reconcilable_execution
+        && matches!(
+            identity_state,
+            Some(homeboy_core::process::ProcessIdentityState::Live)
+        );
+    let has_unverifiable_owner = has_reconcilable_execution
+        && !matches!(
+            identity_state,
+            Some(
+                homeboy_core::process::ProcessIdentityState::Live
+                    | homeboy_core::process::ProcessIdentityState::Dead
+                    | homeboy_core::process::ProcessIdentityState::IdentityMismatch
+            )
+        );
     // Provider exit does not release the Cook worker's custody: it still
     // harvests the result and commits the aggregate after the subprocess exits.
-    if record.local_owner_liveness() == LocalOwnerLiveness::Live
-        || has_live_owner
-        || (has_unverifiable_owner && !has_failed && !has_cancelled)
-    {
+    if runner_live || has_live_owner || (has_unverifiable_owner && !has_failed && !has_cancelled) {
         return LocalProviderOwnerDecision::StayRunning;
     }
     if !has_reconcilable_execution {

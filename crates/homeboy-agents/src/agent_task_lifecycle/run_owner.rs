@@ -7,7 +7,6 @@
 use std::collections::BTreeSet;
 
 use homeboy_core::process::{ProcessIdentityState, ProcessStartIdentity};
-use serde_json::Value;
 use uuid::Uuid;
 
 use super::{AgentTaskRunRecord, ExecutionStepProcess, ExecutionSupervisor};
@@ -22,12 +21,17 @@ pub struct ProcessOwner {
 impl ProcessOwner {
     /// This process, with the start identity that survives PID reuse.
     pub(crate) fn current() -> Self {
-        let pid = std::process::id();
+        Self::of(std::process::id())
+    }
+
+    /// `pid`, with its current start identity when observable.
+    fn of(pid: u32) -> Self {
+        let start_identity = homeboy_core::process::process_start_identity(pid)
+            .ok()
+            .flatten();
         Self {
             pid,
-            start_identity: homeboy_core::process::process_start_identity(pid)
-                .ok()
-                .flatten(),
+            start_identity,
         }
     }
 
@@ -47,6 +51,13 @@ pub enum RunOwnerRole {
     Runner,
     /// The process promoting the run's candidate (gates, publication).
     Promotion,
+    /// The process at the local provider boundary: the reserving Cook worker
+    /// until the provider subprocess is bound. It runs alongside the runner,
+    /// which still harvests the result after the provider exits.
+    Provider,
+    /// The controller executing replacement gates (`verify-replacement`,
+    /// `recover --regate`). Its start fence outlives a promotion owner.
+    ReplacementGate,
 }
 
 /// Stored process custody of a run in one role (#19767). A handoff replaces
@@ -61,10 +72,13 @@ pub struct StoredRunOwner {
 impl StoredRunOwner {
     /// Custody held by this process in `role`.
     pub(crate) fn current_process(role: RunOwnerRole) -> Self {
-        Self {
-            role,
-            process: ProcessOwner::current(),
-        }
+        Self::process(role, std::process::id())
+    }
+
+    /// Custody held by `pid` in `role`, with its current start identity.
+    pub(crate) fn process(role: RunOwnerRole, pid: u32) -> Self {
+        let process = ProcessOwner::of(pid);
+        Self { role, process }
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -102,7 +116,6 @@ pub(crate) enum RunOwner<'a> {
 pub(crate) enum ProcessEvidence {
     PidOnly,
     StartIdentity(Option<ProcessStartIdentity>),
-    ProviderStartTicks(Option<u64>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,15 +150,6 @@ impl<'a> RunOwner<'a> {
             }
             _ => None,
         }
-    }
-
-    pub(crate) fn provider(value: &Value) -> Option<Self> {
-        Some(Self::Process {
-            pid: u32::try_from(value["owner_pid"].as_u64()?).ok()?,
-            start_identity: ProcessEvidence::ProviderStartTicks(
-                value["owner_linux_starttime_ticks"].as_u64(),
-            ),
-        })
     }
 
     fn execution_step(step: &ExecutionStepProcess) -> Self {
@@ -247,7 +251,7 @@ pub(crate) fn process_observation(owner: &RunOwner) -> ProcessIdentityState {
     else {
         return ProcessIdentityState::Unverifiable;
     };
-    let (ticks, identity) = match start_identity {
+    let identity = match start_identity {
         ProcessEvidence::PidOnly => {
             return if homeboy_core::process::pid_is_running(*pid) {
                 ProcessIdentityState::Live
@@ -255,10 +259,9 @@ pub(crate) fn process_observation(owner: &RunOwner) -> ProcessIdentityState {
                 ProcessIdentityState::Dead
             };
         }
-        ProcessEvidence::ProviderStartTicks(ticks) => (*ticks, None),
-        ProcessEvidence::StartIdentity(identity) => (None, identity.as_ref()),
+        ProcessEvidence::StartIdentity(identity) => identity.as_ref(),
     };
-    homeboy_core::process::process_identity_state_with_start_identity(*pid, ticks, identity)
+    homeboy_core::process::process_identity_state_with_start_identity(*pid, None, identity)
 }
 
 /// Detached custody falls back to its lease only without usable identity.

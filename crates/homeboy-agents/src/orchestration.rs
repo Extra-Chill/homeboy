@@ -7338,14 +7338,14 @@ mod tests {
             "metadata": {
                 "provider_executions": [{
                     "state": "running",
-                    "task_id": "provider",
-                    "owner_pid": std::process::id()
+                    "task_id": "provider"
                 }],
                 "cook_progress": {
                     "phase": "provider_execution",
                     "updated_at": "2026-01-01T00:00:05Z"
                 }
-            }
+            },
+            "run_owners": [{ "role": "provider", "pid": std::process::id() }]
         }))
         .expect("record");
         record.metadata["aggregate_absent"] = json!(true);

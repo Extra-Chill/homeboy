@@ -75,13 +75,13 @@ pub(crate) fn continuation_child_owner(record: &AgentTaskRunRecord) -> Option<u3
         .metadata
         .get("provider_executions")
         .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|execution| execution["state"] == "running")
-        .find_map(|execution| {
-            let owner = RunOwner::provider(execution)?;
-            owner.live_pid()
-        });
+        .is_some_and(|executions| {
+            executions
+                .iter()
+                .any(|execution| execution["state"] == "running")
+        })
+        .then(|| live_run_owner_pid(record, RunOwnerRole::Provider))
+        .flatten();
     let child_gate_owner_pid = (record.metadata["promotion_progress"]["active"] == true)
         .then(|| live_run_owner_pid(record, RunOwnerRole::Promotion))
         .flatten();

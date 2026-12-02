@@ -1181,9 +1181,13 @@ mod tests {
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
                 record.metadata["provider_executions"] = serde_json::json!([{
                     "state": "running",
-                    "owner_pid": 999_999u32,
                     "owner_identity": "exited-provider"
                 }]);
+                record.set_run_owner_for_test(agent_task_lifecycle::StoredRunOwner::for_test(
+                    agent_task_lifecycle::RunOwnerRole::Provider,
+                    999_999,
+                    None,
+                ));
             })
             .expect("exited provider awaiting controller bookkeeping");
             let before = test_lifecycle_store().read_record(run_id).expect("before");

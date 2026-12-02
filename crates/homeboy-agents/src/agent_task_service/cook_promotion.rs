@@ -28,6 +28,8 @@ use crate::agent_task_finalization::{
     AgentTaskPrSourceRelationship, AgentTaskPrVerification, RealAgentTaskPrFinalizationBackend,
 };
 use crate::agent_task_lifecycle;
+use crate::agent_task_lifecycle::run_owner::live_run_owner_pid;
+use crate::agent_task_lifecycle::RunOwnerRole::ReplacementGate;
 use crate::agent_task_promotion::{
     candidate_fingerprint, promote_with_checkpoint_in_observation_store,
     resume_promoted_patch_in_observation_store,
@@ -1659,9 +1661,7 @@ pub(crate) fn regate_candidate_gates(
                 interrupted_rerun_authorization,
             );
             // Gates that returned, green or failing, are finished, not interrupted.
-            lifecycle_store.mutate_record(&run_id, |record| {
-                finish_replacement_gate_execution(&mut record.metadata)
-            })?;
+            lifecycle_store.mutate_record(&run_id, finish_replacement_gate_execution)?;
             match result {
                 // A regate that ran but did not pass is persisted evidence, not
                 // a completed proof: fail the claim so the next regate runs
@@ -1777,8 +1777,7 @@ fn regate_candidate_gates_owned(
     // receipt is bound to adopts that verdict instead of running again (#18727).
     let adoptable_gate_jobs = reconcile_admitted_replacement_gate_jobs(lifecycle_store, run_id)?;
     let recovering_interrupted_execution =
-        match replacement_gate_execution_owner_live(&lifecycle_store.read_record(run_id)?.metadata)
-        {
+        match replacement_gate_execution_owner_live(&lifecycle_store.read_record(run_id)?) {
             Some(true) => return Err(live_replacement_gate_execution_error(run_id)),
             Some(false) => true,
             None => false,
@@ -2015,6 +2014,7 @@ fn supersede_interrupted_replacement_gate_fence(
 ) -> Result<Value> {
     let mut superseded = Value::Null;
     lifecycle_store.mutate_record(run_id, |record| {
+        let owner = record.run_owner(ReplacementGate).cloned();
         let metadata = record.ensure_metadata_object();
         let Some(fence) = metadata
             .get_mut(REPLACEMENT_GATE_EXECUTION_FENCES_KEY)
@@ -2036,10 +2036,12 @@ fn supersede_interrupted_replacement_gate_fence(
             "superseded_by": "regate",
             "reason": REGATE_SUPERSEDES_FENCE_REASON,
             "fence": fence,
+            "owner": owner,
             "superseded_at": chrono::Utc::now().to_rfc3339(),
         }));
         let overflow = supersessions.len().saturating_sub(16);
         supersessions.drain(..overflow);
+        record.release_run_owner(ReplacementGate);
         true
     })?;
     Ok(superseded)
@@ -2173,20 +2175,20 @@ fn bind_persisted_promotion_artifact(
 
 /// A replacement gate execution still fenced: `Some(live)` says whether its
 /// owner process runs. A finished or never-started execution is `None`.
-pub(crate) fn replacement_gate_execution_owner_live(metadata: &Value) -> Option<bool> {
-    let fence = metadata
+pub(crate) fn replacement_gate_execution_owner_live(
+    record: &agent_task_lifecycle::AgentTaskRunRecord,
+) -> Option<bool> {
+    record
+        .metadata
         .get(REPLACEMENT_GATE_EXECUTION_FENCES_KEY)?
         .get("verify-replacement")?;
-    Some(
-        fence["owner_pid"]
-            .as_u64()
-            .and_then(|pid| u32::try_from(pid).ok())
-            .is_some_and(|pid| {
-                agent_task_lifecycle::run_owner::run_owner_liveness(
-                    &agent_task_lifecycle::run_owner::RunOwner::process(pid),
-                ) == agent_task_lifecycle::run_owner::OwnerLiveness::Live
-            }),
-    )
+    Some(live_run_owner_pid(record, ReplacementGate).is_some())
+}
+
+fn owns_replacement_gate(record: &agent_task_lifecycle::AgentTaskRunRecord) -> bool {
+    record
+        .run_owner(ReplacementGate)
+        .is_some_and(|owner| owner.process.pid == std::process::id())
 }
 
 /// Written immediately before the first replacement gate command executes.
@@ -2205,8 +2207,8 @@ pub(crate) fn mark_replacement_gate_execution_started(
         fences["verify-replacement"] = serde_json::json!({
             "schema": "homeboy/agent-task-replacement-gate-execution-fence/v1",
             "state": "started",
-            "owner_pid": std::process::id(),
         });
+        record.hand_run_owner_to_current_process(ReplacementGate);
         true
     })?;
     Ok(())
@@ -2214,20 +2216,22 @@ pub(crate) fn mark_replacement_gate_execution_started(
 
 /// Lift this process's fence and submitted-job record once its gate
 /// execution has returned.
-fn finish_replacement_gate_execution(metadata: &mut Value) -> bool {
-    let mut changed = false;
+fn finish_replacement_gate_execution(
+    record: &mut agent_task_lifecycle::AgentTaskRunRecord,
+) -> bool {
+    if !owns_replacement_gate(record) {
+        return false;
+    }
+    record.release_run_owner(ReplacementGate);
     for key in [
         REPLACEMENT_GATE_EXECUTION_FENCES_KEY,
         REPLACEMENT_GATE_EXECUTION_JOBS_KEY,
     ] {
-        let owner = format!("/{key}/verify-replacement/owner_pid");
-        if metadata.pointer(&owner) == Some(&Value::from(std::process::id())) {
-            changed |= metadata[key]
-                .as_object_mut()
-                .is_some_and(|entries| entries.remove("verify-replacement").is_some());
+        if let Some(entries) = record.metadata[key].as_object_mut() {
+            entries.remove("verify-replacement");
         }
     }
-    changed
+    true
 }
 
 const REPLACEMENT_GATE_EXECUTION_JOBS_KEY: &str = "replacement_gate_execution_jobs";
@@ -2244,6 +2248,8 @@ pub(crate) fn mark_replacement_gate_job_submitted(
     submission: &Value,
 ) -> Result<()> {
     lifecycle_store.mutate_record(run_id, |record| {
+        let owned = owns_replacement_gate(record);
+        record.hand_run_owner_to_current_process(ReplacementGate);
         let entries = record
             .ensure_metadata_object()
             .entry(REPLACEMENT_GATE_EXECUTION_JOBS_KEY.to_string())
@@ -2251,12 +2257,10 @@ pub(crate) fn mark_replacement_gate_job_submitted(
         if !entries.is_object() {
             *entries = serde_json::json!({});
         }
-        let owner_pid = std::process::id();
         let entry = &mut entries["verify-replacement"];
-        if entry["owner_pid"] != Value::from(owner_pid) || !entry["jobs"].is_array() {
+        if !owned || !entry["jobs"].is_array() {
             *entry = serde_json::json!({
                 "schema": "homeboy/agent-task-replacement-gate-execution-jobs/v1",
-                "owner_pid": owner_pid,
                 "jobs": [],
             });
         }
@@ -2281,7 +2285,7 @@ pub(crate) fn mark_replacement_gate_job_submitted(
 struct AdmittedGateJob {
     runner_id: String,
     job_id: String,
-    owner_pid: Value,
+    owner_pid: Option<u32>,
     state: crate::agent_task_gate::placement::LabGateJobState,
     submission: Value,
 }
@@ -2327,22 +2331,19 @@ impl AdmittedGateJob {
 /// Submitted jobs whose controller is gone, with the daemon's record of
 /// each: `None` when there is no such record. Jobs the daemon never admitted
 /// (still queued, or reaped from the queue) are not returned: no gate ran.
-fn dead_owner_admitted_gate_jobs(metadata: &Value) -> Option<Vec<AdmittedGateJob>> {
-    let entry = metadata
+fn dead_owner_admitted_gate_jobs(
+    record: &agent_task_lifecycle::AgentTaskRunRecord,
+) -> Option<Vec<AdmittedGateJob>> {
+    let entry = record
+        .metadata
         .get(REPLACEMENT_GATE_EXECUTION_JOBS_KEY)?
         .get("verify-replacement")?;
-    let owner_pid = entry["owner_pid"].clone();
-    let owner_live = owner_pid
-        .as_u64()
-        .and_then(|pid| u32::try_from(pid).ok())
-        .is_some_and(|pid| {
-            agent_task_lifecycle::run_owner::run_owner_liveness(
-                &agent_task_lifecycle::run_owner::RunOwner::process(pid),
-            ) == agent_task_lifecycle::run_owner::OwnerLiveness::Live
-        });
-    if owner_live {
+    if live_run_owner_pid(record, ReplacementGate).is_some() {
         return None;
     }
+    let owner_pid = record
+        .run_owner(ReplacementGate)
+        .map(|owner| owner.process.pid);
     let jobs = entry["jobs"].as_array()?;
     Some(
         jobs.iter()
@@ -2357,7 +2358,7 @@ fn dead_owner_admitted_gate_jobs(metadata: &Value) -> Option<Vec<AdmittedGateJob
                 state.started.then(|| AdmittedGateJob {
                     runner_id: runner_id.to_string(),
                     job_id: job_id.to_string(),
-                    owner_pid: owner_pid.clone(),
+                    owner_pid,
                     state,
                     submission: job.get("submission").cloned().unwrap_or(Value::Null),
                 })
@@ -2371,7 +2372,7 @@ fn dead_owner_admitted_gate_jobs(metadata: &Value) -> Option<Vec<AdmittedGateJob
 /// it instead of offering a fresh regate as if no gate had run.
 pub(crate) fn admitted_replacement_gate_job(run_id: &str) -> Option<Value> {
     let record = agent_task_lifecycle::exact_record(run_id).ok()?;
-    let jobs = dead_owner_admitted_gate_jobs(&record.metadata)?;
+    let jobs = dead_owner_admitted_gate_jobs(&record)?;
     jobs.iter()
         .find(|job| job.running())
         .or_else(|| jobs.iter().find(|job| job.adoptable()))
@@ -2389,7 +2390,7 @@ fn reconcile_admitted_replacement_gate_jobs(
     run_id: &str,
 ) -> Result<Vec<crate::agent_task_gate::placement::LabGateSubmittedJob>> {
     let record = lifecycle_store.read_record(run_id)?;
-    let Some(jobs) = dead_owner_admitted_gate_jobs(&record.metadata) else {
+    let Some(jobs) = dead_owner_admitted_gate_jobs(&record) else {
         return Ok(Vec::new());
     };
     let running = jobs.iter().find(|job| job.running()).cloned();
@@ -2410,7 +2411,6 @@ fn reconcile_admitted_replacement_gate_jobs(
             fences["verify-replacement"] = serde_json::json!({
                 "schema": "homeboy/agent-task-replacement-gate-execution-fence/v1",
                 "state": "started",
-                "owner_pid": job.owner_pid,
                 "reconciled_from": "daemon_job_start",
                 "runner_job": job.to_value(),
             });
