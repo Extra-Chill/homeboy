@@ -1,7 +1,6 @@
 //! Git owns attribute matching; Cook applies it to immutable tree snapshots.
 use std::io::{Seek, Write};
 use std::path::Path;
-use std::process::Command;
 
 use homeboy_core::{Error, Result};
 
@@ -21,8 +20,7 @@ fn git_with_input(
         );
     }
     // check-attr and update-index take NUL-delimited path bytes on stdin.
-    let mut command = Command::new("git");
-    command.current_dir(root).args(args);
+    let mut command = homeboy_core::git::git_command(root, args, &[]);
     if let Some(index) = index {
         command.env("GIT_INDEX_FILE", index);
     }

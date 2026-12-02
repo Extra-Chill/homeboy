@@ -392,14 +392,13 @@ mod tools {
     ) -> Result<Value, AgentTaskDiagnostic> {
         let root = workspace_root(input)?;
         let patch = required_string(input, &["patch", "diff"])?;
-        let mut child = Command::new("git")
-            .args(["apply", "--whitespace=nowarn", "-"])
-            .current_dir(&root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| command_spawn_error("workspace_apply_patch", error))?;
+        let mut child =
+            homeboy_core::git::git_command(&root, &["apply", "--whitespace=nowarn", "-"], &[])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|error| command_spawn_error("workspace_apply_patch", error))?;
         child
             .stdin
             .as_mut()
