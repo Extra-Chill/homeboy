@@ -870,16 +870,19 @@ pub(super) fn process_changed_since_baseline(
             else {
                 continue;
             };
+            let base_paths: Vec<String> = paths
+                .iter()
+                .filter(|(old, _)| owner_path.join(old).exists())
+                .map(|(old, _)| owner.join(old).to_string_lossy().into_owned())
+                .collect();
+            if base_paths.is_empty() {
+                continue;
+            }
             let mut source_args = args.clone();
             source_args.path_override = Some(owner_path.to_string_lossy().into_owned());
             source_args.changed_only = true;
             source_args.changed_since = None;
-            source_args.precomputed_changed_files = Some(
-                paths
-                    .iter()
-                    .map(|(old, _)| owner.join(old).to_string_lossy().into_owned())
-                    .collect(),
-            );
+            source_args.precomputed_changed_files = Some(base_paths);
             source_args.baseline_flags.ignore_baseline = true;
             prepare_comparison_dependencies(
                 &source_component,
@@ -917,18 +920,23 @@ pub(super) fn process_changed_since_baseline(
         })? {
             return Ok(Some(inherited));
         }
+        // Files the candidate added have no base version to measure; their
+        // findings are new by definition. Lint only paths present at the base.
+        let base_files: Vec<String> = changed_files
+            .into_iter()
+            .filter(|file| baseline_component_path.join(file).exists())
+            .map(|file| component_suffix.join(file).to_string_lossy().into_owned())
+            .collect();
+        if base_files.is_empty() {
+            return Ok(Some(inherited));
+        }
         let mut baseline_component = component.clone();
         baseline_component.local_path = baseline_component_path.to_string_lossy().to_string();
         let mut baseline_args = args.clone();
         baseline_args.path_override = Some(baseline_component.local_path.clone());
         baseline_args.changed_only = true;
         baseline_args.changed_since = None;
-        baseline_args.precomputed_changed_files = Some(
-            changed_files
-                .into_iter()
-                .map(|file| component_suffix.join(file).to_string_lossy().into_owned())
-                .collect(),
-        );
+        baseline_args.precomputed_changed_files = Some(base_files);
         baseline_args.baseline_flags.ignore_baseline = true;
         prepare_comparison_dependencies(
             &baseline_component,
