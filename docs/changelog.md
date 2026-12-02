@@ -4,6 +4,15 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.519.3] - 2026-12-02
+
+### Changed
+- store the remaining process owners as typed run owners
+
+### Fixed
+- route Git and GitHub CLI calls through core
+- reclaim expired agent-task executor evidence
+
 ## [0.519.2] - 2026-12-02
 
 ### Fixed
