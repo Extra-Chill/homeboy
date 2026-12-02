@@ -336,12 +336,11 @@ pub(crate) fn resolve_cook_repository(
         return Ok(None);
     };
     if args.gates.gate_timeout_seconds.is_none() {
+        // Read the portable value straight from homeboy.json: full portable
+        // discovery resolves remotes and would add git spawns to every Cook.
         args.gates.component_gate_timeout_seconds =
-            homeboy::core::component::portable::discover_from_portable(Path::new(
-                &component.local_path,
-            ))
-            .and_then(|portable| portable.agent_task.gate_timeout_seconds)
-            .or(component.agent_task.gate_timeout_seconds);
+            portable_gate_timeout_seconds(Path::new(&component.local_path))
+                .or(component.agent_task.gate_timeout_seconds);
     }
     Ok(root.map(|root| {
         let remote = homeboy::core::git::resolve_default_remote(&root);
@@ -367,6 +366,16 @@ pub(crate) fn resolve_cook_repository(
 /// A repo-only Cook has no local checkout to attest before a deferred provider
 /// lookup. Prefer configured remote identity; otherwise retain a normalized
 /// repository name that the resolved checkout must prove through its remote.
+/// `agent_task.gate_timeout_seconds` from a checkout's portable `homeboy.json`.
+fn portable_gate_timeout_seconds(root: &Path) -> Option<u64> {
+    let bytes = std::fs::read(root.join("homeboy.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    value
+        .get("agent_task")?
+        .get("gate_timeout_seconds")?
+        .as_u64()
+}
+
 pub(super) fn bind_cook_repository_identity_from_config(
     args: &mut AgentTaskCookArgs,
     configured: Vec<homeboy::core::component::Component>,
