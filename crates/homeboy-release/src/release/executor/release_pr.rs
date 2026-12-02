@@ -187,7 +187,7 @@ mod tests {
         let bin = tempfile::tempdir().unwrap();
         homeboy_test_support::write_executable(
             &bin.path().join("gh"),
-            "#!/bin/sh\nprintf '%s\\n' \"$GH_HOST\" \"$HTTPS_PROXY\" \"$PWD\" \"$@\"\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$GH_HOST\" \"$GH_REPO\" \"$HTTPS_PROXY\" \"$PWD\" \"$@\"\n",
             0o755,
         )
         .unwrap();
@@ -213,12 +213,11 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 "github.enterprise.test",
+                "github.enterprise.test/acme/widgets",
                 proxy,
                 checkout.path().to_str().unwrap(),
                 "pr",
                 "list",
-                "--repo",
-                "github.enterprise.test/acme/widgets",
             ]
         );
     }
