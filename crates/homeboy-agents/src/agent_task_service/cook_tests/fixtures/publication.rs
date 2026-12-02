@@ -142,7 +142,21 @@ pub(super) fn normal_cook_promotion_fixture(cancel_gate: bool) {
             let cook_id = options.identity.cook_id.clone();
             store.record_cook_attempt(&cook_id, 1, run_id).unwrap();
             let started = repository.path().join("gate-pid");
-            options.gates.verify = vec![format!("echo $$ > {}; exec sleep 60", started.display())];
+            let second_started = repository.path().join("second-gate-started");
+            // A continuation with two pending gates, fenced while the first runs.
+            options.gates.verify = vec![
+                format!("echo $$ > {}; exec sleep 60", started.display()),
+                format!("touch {}", second_started.display()),
+            ];
+            // As with a cancelled Lab gate, which reads `Unavailable`, nothing
+            // but the cancellation itself keeps the next gate from launching.
+            options.gates.execution_policy =
+                crate::agent_task_gate::AgentTaskGateExecutionPolicy::ContinueAll;
+            persist_initial_recipe(&options).unwrap();
+            let recipes = CookRecipeStore::for_lifecycle_store(&store);
+            recipes
+                .enqueue_terminal_continuation(&cook_id, run_id)
+                .unwrap();
             std::thread::scope(|scope| {
                 let cancellation = scope.spawn(|| {
                     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -159,15 +173,47 @@ pub(super) fn normal_cook_promotion_fixture(cancel_gate: bool) {
                     .expect("fence Cook");
                     pid.trim().to_string()
                 });
-                let promotion = promote_attempt_in_store(&store, &options, run_id)
-                    .expect("cancelled promotion report");
+                let mut promotion = None;
+                let pass_started = std::time::Instant::now();
+                let job = crate::agent_task_service::run_terminal_cook_continuation(
+                    &recipes,
+                    &cook_id,
+                    run_id,
+                    &|_| {
+                        Ok(Some(Arc::new(AcceptedDetachedAttemptDispatcher)
+                            as Arc<dyn AgentTaskCookAttemptDispatcher>))
+                    },
+                    |_, _| {
+                        promotion = Some(promote_attempt_in_store(&store, &options, run_id)?);
+                        Ok((1, CookDisposition::Terminal, None))
+                    },
+                    Value::Null,
+                    Value::Null,
+                );
                 let pid = cancellation.join().unwrap();
                 assert!(
-                    promotion.deterministic_gates.iter().any(|gate| {
+                    !matches!(
+                        job,
+                        Ok(crate::agent_task_service::WorkJobStep::Continue { .. })
+                    ),
+                    "a fenced continuation does not keep running"
+                );
+                assert!(
+                    pass_started.elapsed() < std::time::Duration::from_secs(50),
+                    "the fenced pass settles without waiting out its gate"
+                );
+                let promotion = promotion.expect("cancelled promotion report");
+                assert_eq!(promotion.deterministic_gates.len(), 2, "{promotion:?}");
+                assert!(
+                    promotion.deterministic_gates.iter().all(|gate| {
                         gate.termination
                             == crate::agent_task_gate::AgentTaskGateTermination::Cancelled
                     }),
                     "{promotion:?}"
+                );
+                assert!(
+                    !second_started.exists(),
+                    "a fenced continuation launched its next gate"
                 );
                 assert!(
                     !Command::new("kill")
