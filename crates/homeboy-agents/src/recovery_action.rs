@@ -175,6 +175,7 @@ fn execute_step(id: &str, parameters: RecoverParameters) -> Result<(Value, i32)>
                 placement: parameters.gate_placement,
                 external_proof: parameters.external_proof,
                 interrupted_rerun_authorization: parameters.interrupted_rerun_authorization,
+                admission_timeout: parameters.admission_timeout,
             },
         )
     } else {
@@ -185,6 +186,7 @@ fn execute_step(id: &str, parameters: RecoverParameters) -> Result<(Value, i32)>
             service::CookRegateInputs {
                 external_proof: parameters.external_proof,
                 interrupted_rerun_authorization: parameters.interrupted_rerun_authorization,
+                admission_timeout: parameters.admission_timeout,
                 ..Default::default()
             },
         )

@@ -1099,7 +1099,7 @@ impl crate::agent_task_service::CookRecoveryPerformer for UnscheduledRetry {
 
 /// #17650: a step that left its durable state unchanged is not performed
 /// again. The next `recover`, its preflight and the status planner all name
-/// the same typed `blocked` step and its blocker; `--unblock` performs it once
+/// the same typed `blocked` step and its blocker; `--replace --reason` performs it once
 /// more after the operator resolved the blocker.
 #[test]
 fn cook_recovery_blocks_a_repeated_non_progressing_step_on_every_surface() {

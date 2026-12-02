@@ -23,6 +23,8 @@ pub(crate) struct LabOffloadWorkspaceStage {
     pub(crate) changed_since_preflight: LabOffloadChangedSincePreflight,
     pub(crate) synced: RunnerWorkspaceSyncOutput,
     pub(crate) remote_cwd: String,
+    /// Review scope relative to the materialized repository, not a workspace identity.
+    pub(crate) review_subdirectory: Option<PathBuf>,
     pub(crate) workspace_mapping: Vec<LabWorkspaceMappingEntry>,
     pub(crate) path_materialization_plan: PathMaterializationPlan,
     pub(crate) source_snapshot: SourceSnapshot,
@@ -66,6 +68,7 @@ pub(crate) fn durable_workspace_stage_projection(
 ) -> serde_json::Value {
     serde_json::json!({
         "remote_cwd": stage.remote_cwd,
+        "review_subdirectory": stage.review_subdirectory,
         "sync_mode": stage.sync_mode,
         "sync": stage.synced,
         "changed_since": {
@@ -119,12 +122,19 @@ pub(crate) fn prepare_lab_offload_workspace_stage(
         request.durable_agent_task_plan,
         std::sync::Arc::new(|| false),
     );
+    let source = crate::lab_staging_controller::LabStagingSource::from_request(
+        request,
+        &contract,
+        Some(source_path),
+    )?
+    .expect("inline staging has a source path");
     prepare_lab_offload_workspace_stage_controlled(
         request,
         contract,
         plan,
         runner_id,
-        source_path,
+        &source.canonical_root,
+        source.review_subdirectory.as_deref(),
         command_prefix_argv,
         runner_workspace_root,
         run_isolation_token,
@@ -141,6 +151,7 @@ pub(crate) fn prepare_lab_offload_workspace_stage_controlled(
     plan: HomeboyPlan,
     runner_id: &str,
     source_path: &Path,
+    review_subdirectory: Option<&Path>,
     command_prefix_argv: &[String],
     runner_workspace_root: Option<&str>,
     run_isolation_token: Option<String>,
@@ -149,6 +160,10 @@ pub(crate) fn prepare_lab_offload_workspace_stage_controlled(
     control: &crate::workspace::WorkspaceControl,
 ) -> Result<LabOffloadWorkspaceStage> {
     control.checkpoint()?;
+    let scoped_args = review_subdirectory.map(|subdirectory| {
+        crate::lab_args::bind_review_test_path(lifecycle_args, &source_path.join(subdirectory))
+    });
+    let lifecycle_args = scoped_args.as_deref().unwrap_or(lifecycle_args);
     // Capture the orchestration facts known *before* staging so any
     // Lab-cannot-proceed error bubbling out of the pre-execution/dispatch path
     // names the selected runner, primary workspace, and ref/base, plus a
@@ -174,7 +189,21 @@ pub(crate) fn prepare_lab_offload_workspace_stage_controlled(
         preferred_attempt_run_id,
         control,
     )
+    .map(|mut stage| {
+        stage.review_subdirectory = review_subdirectory.map(Path::to_path_buf);
+        stage
+    })
     .map_err(|error| enrich_lab_cannot_proceed_error(error, &context))
+}
+
+pub(crate) fn workspace_command_cwd(workspace: &str, review_subdirectory: Option<&Path>) -> String {
+    match review_subdirectory {
+        Some(subdirectory) => Path::new(workspace)
+            .join(subdirectory)
+            .display()
+            .to_string(),
+        None => workspace.to_string(),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -291,7 +320,7 @@ fn prepare_lab_offload_workspace_stage_inner(
     // own checkout instead of borrowing a snapshot another job may reap.
     let requires_evidence_transfer = !declared_agent_task_evidence_inputs(&offload_args).is_empty();
     let mut batched_extras = None;
-    let synced = preflight_before_workspace_sync(
+    let mut synced = preflight_before_workspace_sync(
         requires_evidence_transfer,
         || lab_runner_file_transfer(runner_id).map(|_| ()),
         || {
@@ -341,6 +370,16 @@ fn prepare_lab_offload_workspace_stage_inner(
     let mut completed_extras = serde_json::Value::Null;
     (|| -> Result<LabOffloadWorkspaceStage> {
         control.checkpoint()?;
+        let mut source_snapshot =
+            snapshot_for_workspace_stage(runner_id, &transfer_source_path, &synced, &remote_cwd)?;
+        if replay_snapshot.is_some() {
+            // Keep the verified transfer identity, but do not persist the
+            // temporary copy as the checkout for path remapping or hydration.
+            let local_path = source_path.display().to_string();
+            synced.local_path = local_path.clone();
+            synced.current_workspace.local_path = local_path.clone();
+            source_snapshot.local_path = Some(local_path);
+        }
         let mut workspace_mapping = vec![workspace_mapping_entry("primary", &synced)];
         // The primary workspace sync materializes each declared dependency checkout
         // alongside the primary remote path (as a sibling) and reports them as
@@ -506,30 +545,6 @@ fn prepare_lab_offload_workspace_stage_inner(
             );
         }
 
-        let mut source_snapshot = homeboy_core::source_snapshot::collect_local_checked(
-            runner_id,
-            Path::new(&synced.local_path),
-            Some(&remote_cwd),
-            "lab_offload",
-        )?;
-        // The effective workspace filters define the bytes shipped to Lab and are
-        // carried to the runner for deterministic post-materialization verification.
-        source_snapshot.sync_excludes = synced.excludes.clone();
-        if sync_mode == RunnerWorkspaceSyncMode::Git {
-            // Git materialization retains repository metadata. It is not source
-            // snapshot state, and it must not be reported as excluded evidence.
-            source_snapshot
-                .sync_excludes
-                .retain(|exclude| exclude != ".git" && exclude != ".git/**");
-        }
-        source_snapshot.workspace_snapshot_identity = Some(synced.snapshot_identity.clone());
-        source_snapshot.synthetic_checkout_commit =
-            synced.current_workspace.synthetic_checkout_commit.clone();
-        source_snapshot.synthetic_checkout_ref =
-            synced.current_workspace.synthetic_checkout_ref.clone();
-        source_snapshot.synthetic_checkout_tree =
-            synced.current_workspace.synthetic_checkout_tree.clone();
-        validate_lab_source_snapshot_handoff(source_path, &synced, &source_snapshot)?;
         let mut workspace_snapshots = vec![source_snapshot.clone()];
         for extra in &synced_extra_workspaces {
             let mut snapshot = homeboy_core::source_snapshot::collect_local_checked(
@@ -763,6 +778,7 @@ fn prepare_lab_offload_workspace_stage_inner(
             changed_since_preflight,
             synced,
             remote_cwd,
+            review_subdirectory: None,
             workspace_mapping,
             path_materialization_plan,
             source_snapshot,
@@ -1352,6 +1368,32 @@ fn preflight_agent_task_secret_env_before_workspace_stage(
         &handoff.env_delta,
         &handoff.secret_env_plan,
     )
+}
+
+fn snapshot_for_workspace_stage(
+    runner_id: &str,
+    transfer_path: &Path,
+    synced: &RunnerWorkspaceSyncOutput,
+    remote_cwd: &str,
+) -> Result<SourceSnapshot> {
+    let mut snapshot = homeboy_core::source_snapshot::collect_local_checked(
+        runner_id,
+        Path::new(&synced.local_path),
+        Some(remote_cwd),
+        "lab_offload",
+    )?;
+    snapshot.sync_excludes = synced.excludes.clone();
+    if synced.sync_mode == RunnerWorkspaceSyncMode::Git {
+        snapshot
+            .sync_excludes
+            .retain(|exclude| exclude != ".git" && exclude != ".git/**");
+    }
+    snapshot.workspace_snapshot_identity = Some(synced.snapshot_identity.clone());
+    snapshot.synthetic_checkout_commit = synced.current_workspace.synthetic_checkout_commit.clone();
+    snapshot.synthetic_checkout_ref = synced.current_workspace.synthetic_checkout_ref.clone();
+    snapshot.synthetic_checkout_tree = synced.current_workspace.synthetic_checkout_tree.clone();
+    validate_lab_source_snapshot_handoff(transfer_path, synced, &snapshot)?;
+    Ok(snapshot)
 }
 
 pub(crate) fn validate_lab_source_snapshot_handoff(
@@ -3885,7 +3927,7 @@ fn materialize_replay_base_pins(
     Ok(())
 }
 
-fn prepare_replay_snapshot(
+pub(crate) fn prepare_replay_snapshot(
     runner: &crate::Runner,
     source_path: &Path,
     expected_identity: Option<&str>,

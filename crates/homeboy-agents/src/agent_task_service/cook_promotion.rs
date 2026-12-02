@@ -1179,8 +1179,8 @@ pub fn record_replacement_gate_proof(
     }
     if authorization.trim().is_empty() {
         return Err(Error::validation_invalid_argument(
-            "authorize_external_proof",
-            "externally produced replacement gate proof requires explicit operator authorization",
+            "reason",
+            "externally produced replacement gate proof requires explicit operator authorization (--reason)",
             Some(run_id.to_string()),
             None,
         ));
@@ -1539,11 +1539,9 @@ const REPLACEMENT_GATE_EXECUTION_FENCES_KEY: &str = "replacement_gate_execution_
 /// failing or unavailable run is returned (not raised) after it is persisted
 /// as the attempt's latest promotion, so status, diagnose and the Cook report
 /// show the new gate run while the promotion history keeps the earlier one.
-/// The regate spends no provider budget and the operator asked for exactly
-/// this rerun, so a start fence left by an interrupted earlier execution whose
-/// owner is gone is superseded with a recorded reason (and the operator's
-/// `interrupted_rerun_authorization`, when given) instead of blocking it
-/// (#18042, #18075). A live owner still vetoes the rerun.
+/// Rerunning an interrupted execution requires operator authorization. A
+/// finished Lab receipt can be adopted without rerunning the gate, but a
+/// live owner still vetoes recovery.
 pub(crate) fn regate_candidate_gates(
     cook_or_attempt_id: &str,
     gates: crate::agent_task_gate::VerifyGateOptions,
@@ -1720,17 +1718,25 @@ fn regate_candidate_gates_owned(
             Some(false) => true,
             None => false,
         };
-    // A regate re-runs the deterministic gates of a candidate that already
-    // exists and spends no provider budget, so the dead fence protects
-    // nothing the operator's `--regate` did not just ask for (#18042, #18075).
-    let superseded_fence = if recovering_interrupted_execution {
-        Some(supersede_interrupted_replacement_gate_fence(
-            lifecycle_store,
+    let rerun_refusal = (recovering_interrupted_execution
+        && interrupted_rerun_authorization.is_none())
+    .then(|| {
+        let mut error = Error::invalid_argument_for(
+            "reason",
+            "rerunning interrupted gate execution requires --reason",
             run_id,
-        )?)
-    } else {
-        None
-    };
+        );
+        error.details["next_command"] = Value::String(format!(
+            "homeboy agent-task recover {run_id} --regate --reason '<TEXT>'"
+        ));
+        error
+    });
+    if let Some(error) = rerun_refusal
+        .as_ref()
+        .filter(|_| adoptable_gate_jobs.is_empty())
+    {
+        return Err(error.clone());
+    }
     if !original.status.applied_without_passing_verdict() {
         return Err(Error::validation_invalid_argument(
             "cook_delivery.artifacts.promotion.status",
@@ -1811,6 +1817,14 @@ fn regate_candidate_gates_owned(
         })
     };
     let mut gate_job_adoptions = Vec::new();
+    let mut superseded_fence = if recovering_interrupted_execution && rerun_refusal.is_none() {
+        Some(supersede_interrupted_replacement_gate_fence(
+            lifecycle_store,
+            run_id,
+        )?)
+    } else {
+        None
+    };
     let replacement = crate::agent_task_promotion::with_gate_supervision(supervision, || {
         // Each runner job is recorded as soon as its daemon accepts it, so
         // recovery reads the daemon's start record for it even if this
@@ -1819,41 +1833,49 @@ fn regate_candidate_gates_owned(
             adoptable_gate_jobs,
             || {
                 crate::agent_task_gate::execution_start::with_job_submission(job_submission, || {
-                    resume_promoted_patch_replacement_gates_in_observation_store(
-                        AgentTaskPromotionRequest {
-                            source,
-                            source_run_id: Some(run_id.to_string()),
-                            source_path: None,
-                            // Candidate identity remains rooted at the persisted promotion target.
-                            source_worktree_path: None,
-                            base_ref: Some(verified_base.base.clone()),
-                            task_base_sha: inputs
-                                .and_then(|value| value.get("task_base_sha"))
-                                .and_then(Value::as_str)
-                                .map(str::to_string),
-                            candidate_ref: inputs
-                                .and_then(|value| value.get("candidate_ref"))
-                                .and_then(Value::as_str)
-                                .map(str::to_string),
-                            to_worktree: original.to_worktree.clone(),
-                            task_id: Some(original.source.task_id.clone()),
-                            artifact_id: None,
-                            dry_run: false,
-                            gates,
-                            provider_invocation: None,
-                            repository_integrity_evidence: original
-                                .repository_integrity_evidence
-                                .clone(),
-                        },
-                        &target_path,
-                        &original_value,
-                        &observation_store,
-                        {
-                            let lifecycle_store = lifecycle_store.clone();
-                            let run_id = run_id.to_string();
-                            move || {
-                                mark_replacement_gate_execution_started(&lifecycle_store, &run_id)
-                            }
+                    crate::agent_task_gate::execution_start::with_fresh_dispatch_guard(
+                        rerun_refusal,
+                        || {
+                            resume_promoted_patch_replacement_gates_in_observation_store(
+                                AgentTaskPromotionRequest {
+                                    source,
+                                    source_run_id: Some(run_id.to_string()),
+                                    source_path: None,
+                                    // Candidate identity remains rooted at the persisted promotion target.
+                                    source_worktree_path: None,
+                                    base_ref: Some(verified_base.base.clone()),
+                                    task_base_sha: inputs
+                                        .and_then(|value| value.get("task_base_sha"))
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string),
+                                    candidate_ref: inputs
+                                        .and_then(|value| value.get("candidate_ref"))
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string),
+                                    to_worktree: original.to_worktree.clone(),
+                                    task_id: Some(original.source.task_id.clone()),
+                                    artifact_id: None,
+                                    dry_run: false,
+                                    gates,
+                                    provider_invocation: None,
+                                    repository_integrity_evidence: original
+                                        .repository_integrity_evidence
+                                        .clone(),
+                                },
+                                &target_path,
+                                &original_value,
+                                &observation_store,
+                                {
+                                    let lifecycle_store = lifecycle_store.clone();
+                                    let run_id = run_id.to_string();
+                                    move || {
+                                        mark_replacement_gate_execution_started(
+                                            &lifecycle_store,
+                                            &run_id,
+                                        )
+                                    }
+                                },
+                            )
                         },
                     )
                 })
@@ -1878,6 +1900,20 @@ fn regate_candidate_gates_owned(
         return Err(stop);
     }
     let mut replacement = replacement?;
+    if recovering_interrupted_execution && superseded_fence.is_none() {
+        // All candidate gates were adopted (or already cached); none started.
+        superseded_fence = Some(supersede_interrupted_replacement_gate_fence(
+            lifecycle_store,
+            run_id,
+        )?);
+    }
+    if recovering_interrupted_execution {
+        lifecycle_store.mutate_record(run_id, |record| {
+            record.metadata[REPLACEMENT_GATE_EXECUTION_JOBS_KEY]
+                .as_object_mut()
+                .is_some_and(|jobs| jobs.remove("verify-replacement").is_some())
+        })?;
+    }
     let adopted_gate_jobs = gate_job_adoptions
         .iter()
         .filter(|outcome| outcome["adopted"] == true)
@@ -2318,9 +2354,8 @@ pub(crate) fn admitted_replacement_gate_job(run_id: &str) -> Option<Value> {
 
 /// Reconcile the local start fence with the daemon's start record of jobs a
 /// dead controller submitted: an admitted job becomes the fence it never
-/// wrote, and one still running vetoes a second execution. The submitted-job
-/// record is dropped once none of its jobs still runs; its finished jobs are
-/// returned so the gates can adopt their receipts (#18727).
+/// wrote, and one still running vetoes a second execution. Finished jobs
+/// remain available for adoption until recovery settles (#18727).
 fn reconcile_admitted_replacement_gate_jobs(
     lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
     run_id: &str,
@@ -2352,7 +2387,7 @@ fn reconcile_admitted_replacement_gate_jobs(
                 "runner_job": job.to_value(),
             });
         }
-        if running.is_none() {
+        if jobs.is_empty() {
             if let Some(entries) = metadata
                 .get_mut(REPLACEMENT_GATE_EXECUTION_JOBS_KEY)
                 .and_then(Value::as_object_mut)

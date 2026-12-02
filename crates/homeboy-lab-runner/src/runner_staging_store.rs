@@ -1299,6 +1299,7 @@ impl ProductionStagingProvider {
                     "submission_key": submission_key,
                     "staged_source_artifact": source_artifact,
                     "staged_workspace_materialization": workspace,
+                    "review_subdirectory": envelope.handoff.recipe.review_subdirectory,
                 });
                 execution.mutation_policy.capture_patch = envelope.handoff.recipe.capture_patch;
                 execution.secret_env = Some(

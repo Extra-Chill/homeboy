@@ -684,6 +684,7 @@ pub(super) fn run_gate_argv_local(
             Some(format!("contain deterministic gate {command}")),
         )
     })?;
+    execution_start::check_fresh_dispatch()?;
     execution_start::before_command_start()?;
     let resources_before = telemetry::children();
     let child = process.spawn().map_err(|error| {

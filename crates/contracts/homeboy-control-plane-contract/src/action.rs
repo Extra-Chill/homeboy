@@ -64,6 +64,9 @@ pub struct ControlPlaneRecoverParameters<G = Value, P = Value, R = Value> {
     /// recorded gate placement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_placement: Option<ControlPlaneGatePlacement>,
+    /// Bound on each wait for Lab admission or runner capacity before a gate starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission_timeout: Option<std::time::Duration>,
 }
 
 /// Where a recovery's deterministic gates execute.

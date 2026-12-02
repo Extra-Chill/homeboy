@@ -88,6 +88,19 @@ fn recover_help_lists_placement_but_not_lab_offload_flags() {
         .expect("recover command")
         .clone();
     let help = recover.render_long_help().to_string();
+    let public_help = Cli::command_with_scoped_lab_args()
+        .try_get_matches_from(["homeboy", "agent-task", "recover", "--help"])
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        public_help
+            .lines()
+            .filter(|line| line.starts_with("      --"))
+            .count(),
+        59, // The five consolidations remove nine net long options from 68.
+        "{public_help}"
+    );
+    assert!(help.contains("--wait[=<DURATION>]"), "{help}");
     assert!(help.contains("--placement <PLACEMENT>"), "{help}");
     assert!(help.contains("--placement local"), "{help}");
     assert!(!help.contains("--runner <RUNNER_ID>"), "{help}");

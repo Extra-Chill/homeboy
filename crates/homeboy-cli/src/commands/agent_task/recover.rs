@@ -31,9 +31,7 @@ pub(super) fn recover(args: RecoverArgs) -> CmdResult<Value> {
     // SIGINT/SIGTERM and the optional admission bound, and withdraws queued
     // gate work when it stops (#18042).
     let policy = homeboy::core::foreground_wait::ForegroundWaitPolicy {
-        admission_timeout: args
-            .wait_timeout_seconds
-            .map(std::time::Duration::from_secs),
+        admission_timeout: args.admission_timeout,
     };
     let id = args.id.clone();
     let (report, exit_code) =
@@ -64,7 +62,7 @@ pub(super) fn recover(args: RecoverArgs) -> CmdResult<Value> {
     ))
 }
 
-/// `--replace-step` whose stopped step has not finished yet admits nothing.
+/// `--replace` whose stopped step has not finished yet admits nothing.
 fn cancel_pending_refusal(mut receipt: Value) -> Value {
     let run_id = receipt["run_id"].as_str().unwrap_or_default().to_string();
     receipt["failure"] = serde_json::json!({
@@ -74,13 +72,13 @@ fn cancel_pending_refusal(mut receipt: Value) -> Value {
     });
     receipt["next_actions"] = serde_json::json!([
         format!("homeboy agent-task status {run_id} --watch"),
-        format!("homeboy agent-task recover {run_id} --replace-step <RECOVER FLAGS>"),
+        format!("homeboy agent-task recover {run_id} --replace --reason '<TEXT>' <RECOVER FLAGS>"),
     ]);
     receipt
 }
 
 /// A recovery the client stopped exits with the stop's conventional status:
-/// 124 for `--wait-timeout-seconds`, 128+N for signal N (#18042).
+/// 124 for `--admission-timeout`, 128+N for signal N (#18042).
 fn foreground_stop_exit_code(report: &Value) -> Option<i32> {
     [
         "/failure/details/foreground_wait/exit_code",
@@ -96,20 +94,28 @@ fn foreground_stop_exit_code(report: &Value) -> Option<i32> {
 fn recover_action(args: RecoverArgs) -> CmdResult<Value> {
     let wait = args.wait;
     let full = args.full;
-    let timeout = args.timeout.clone();
-    let duration = crate::commands::utils::watch::parse_duration(
-        "--timeout",
-        if timeout.is_empty() { "30m" } else { &timeout },
-    )?;
-    if !args.preflight {
-        let id = agent_task_service::resolve_cook_continuation_run_id(&args.id)
-            .unwrap_or_else(|_| args.id.clone());
-        if args.cancel_step || args.replace_step {
+    let id = args.id.clone();
+    let preflight = args.preflight;
+    let cancel_step = args.cancel_step;
+    let replace = args.replace;
+    let key = args
+        .idempotency_key
+        .clone()
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let candidate_ref = args.candidate_ref.clone();
+    let attempt = args.attempt;
+    let adoption_model = args.adoption_model.clone();
+    let reason = args.reason.clone();
+    let recovery = recovery_request(args)?;
+    if !preflight {
+        let id = agent_task_service::resolve_cook_continuation_run_id(&id)
+            .unwrap_or_else(|_| id.clone());
+        if cancel_step || replace {
             let receipt = agent_task_service::cancel_recovery_step(
                 &id,
                 agent_task_service::RECOVERY_STEP_CANCEL_WAIT,
             )?;
-            if args.cancel_step {
+            if cancel_step {
                 return Ok((receipt, 0));
             }
             if receipt["status"] == "cancel_pending" {
@@ -122,19 +128,8 @@ fn recover_action(args: RecoverArgs) -> CmdResult<Value> {
         }
     }
     use homeboy_control_plane_contract::*;
-    let id = args.id.clone();
-    let key = args
-        .idempotency_key
-        .clone()
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let candidate_ref = args.candidate_ref.clone();
-    let attempt = args.attempt;
-    let adoption_model = args.adoption_model.clone();
-    let replace_interrupted = args.replace_interrupted;
-    let reason = args.reason.clone();
     let command = "agent-task recover";
-    let preflight = args.preflight;
-    let recovery = recovery_request(args)?;
+    let replace_interrupted = replace && candidate_ref.is_some();
     let mut replayed = false;
     let parameters = homeboy::agents::recovery_action::RecoverParameters {
         preflight: recovery.preflight,
@@ -158,6 +153,7 @@ fn recover_action(args: RecoverArgs) -> CmdResult<Value> {
         gate_timeout_seconds: recovery.regate_inputs.gate_timeout_seconds,
         gate_no_progress_timeout_seconds: recovery.regate_inputs.gate_no_progress_timeout_seconds,
         gate_placement: recovery.regate_inputs.placement,
+        admission_timeout: recovery.regate_inputs.admission_timeout,
     };
 
     // A run with no lifecycle record (an unknown ID or a recipe-only Cook)
@@ -216,7 +212,7 @@ fn recover_action(args: RecoverArgs) -> CmdResult<Value> {
             reason.as_deref(),
         )?;
     }
-    if wait && report["admission"].is_object() {
+    if let Some(duration) = wait.filter(|_| report["admission"].is_object()) {
         homeboy::core::foreground_wait::observe_signals();
         let run_id = report["run_id"].as_str().unwrap().to_string();
         let (status, exit_code) = super::status::wait_for_recovery_status(&run_id, full, duration)?;
@@ -277,7 +273,11 @@ fn recovery_request(mut args: RecoverArgs) -> homeboy::core::Result<CookRecovery
     let regate_inputs = if args.regate {
         regate_inputs(&mut args)?
     } else {
-        CookRegateInputs::default()
+        CookRegateInputs {
+            interrupted_rerun_authorization: args.reason.clone(),
+            admission_timeout: args.admission_timeout,
+            ..Default::default()
+        }
     };
     // Without `--regate`, verification corrects the recipe of a pre-provider
     // failure; an applied candidate is re-verified through `--regate`.
@@ -294,12 +294,7 @@ fn recovery_request(mut args: RecoverArgs) -> homeboy::core::Result<CookRecovery
             .as_deref()
             .map(operator_evidence)
             .transpose()?,
-        review_form: super::review::supplied_review_form(
-            args.review_form.as_deref(),
-            args.review_form_tool.as_deref(),
-            args.review_form_model.as_deref(),
-            args.review_form_author.as_deref(),
-        )?,
+        review_form: super::review::supplied_review_form(args.review_form.as_deref())?,
         review_overrides: super::review::parse_review_overrides(&args.review_overrides)?,
         title: args
             .title
@@ -310,7 +305,7 @@ fn recovery_request(mut args: RecoverArgs) -> homeboy::core::Result<CookRecovery
         preflight: args.preflight,
         regate: args.regate,
         regate_inputs,
-        unblock: args.unblock,
+        unblock: args.replace,
         overrides,
         corrected_gates,
         publish,
@@ -345,12 +340,12 @@ fn operator_evidence(spec: &str) -> homeboy::core::Result<String> {
 /// out; an explicitly passed `--gate-timeout-seconds` or
 /// `--gate-no-progress-timeout-seconds` (`0` disables it) replaces the
 /// recorded per-gate budget, even when it equals the CLI default; `--promotion`
-/// with `--authorize-external-proof` records external candidate-bound proof
+/// with `--reason` records external candidate-bound proof
 /// instead of executing gates. Everything else keeps the recorded gate policy.
 fn regate_inputs(args: &mut RecoverArgs) -> homeboy::core::Result<CookRegateInputs> {
     let gate_timeout_seconds = args.gates.gate_timeout_seconds;
     let gate_no_progress_timeout_seconds = args.gates.gate_no_progress_timeout_seconds;
-    let external_proof = match (args.promotion.as_deref(), &args.authorize_external_proof) {
+    let external_proof = match (args.promotion.as_deref(), &args.reason) {
         (Some(_), _) if args.gates.has_deterministic_gate() => {
             return Err(homeboy::core::Error::validation_invalid_argument(
                 "promotion",
@@ -382,7 +377,8 @@ fn regate_inputs(args: &mut RecoverArgs) -> homeboy::core::Result<CookRegateInpu
             homeboy::runner::lab_runner_readiness()
         })?,
         external_proof,
-        interrupted_rerun_authorization: args.authorize_interrupted_rerun.clone(),
+        interrupted_rerun_authorization: args.reason.clone().filter(|_| args.promotion.is_none()),
+        admission_timeout: args.admission_timeout,
     })
 }
 
@@ -458,15 +454,34 @@ pub(crate) fn execute_admitted_step(
 ) -> homeboy::core::Result<(serde_json::Value, i32)> {
     // The daemon-owned step reports its waits to its log and stops on the
     // daemon's SIGTERM, withdrawing queued gate work (#18042).
-    homeboy::core::foreground_wait::with_foreground_wait(Default::default(), || {
-        execute_admitted_step_with(
+    let policy = homeboy::core::foreground_wait::ForegroundWaitPolicy {
+        admission_timeout: regate.admission_timeout,
+    };
+    homeboy::core::foreground_wait::with_foreground_wait(
+        policy,
+        || match execute_admitted_step_with(
             run_id,
             step,
             overrides,
             regate,
             super::run::run_cook_continuation,
-        )
-    })
+        ) {
+            Err(error) if error.details["foreground_wait"]["exit_code"].is_i64() => {
+                let code = error.details["foreground_wait"]["exit_code"]
+                    .as_i64()
+                    .unwrap_or(1) as i32;
+                Ok((
+                    serde_json::json!({"failure": {
+                        "code": error.code.as_str(),
+                        "message": error.message,
+                        "details": error.details,
+                    }}),
+                    code,
+                ))
+            }
+            result => result,
+        },
+    )
 }
 
 /// The admitted-step adapter with the Cook continuation handler it runs
@@ -648,16 +663,16 @@ mod tests {
     }
 
     #[test]
-    fn operator_publication_requires_evidence_and_snapshots_files() {
+    fn recover_operator_publication_snapshots_evidence_files() {
         let parse = |extra: &[&str]| {
             let mut argv = vec!["homeboy", "agent-task", "recover", "cook-1"];
             argv.extend_from_slice(extra);
             Cli::try_parse_from(argv)
         };
         for extra in [
-            vec!["--publish"],
-            vec!["--evidence", "passed"],
-            vec!["--publish", "--evidence", "passed", "--publish-partial"],
+            vec!["--evidence"],
+            vec!["--evidence", "passed", "--publish-partial"],
+            vec!["--title", "fix: x", "--evidence", "passed"],
             vec!["--title", "fix: x", "--publish-partial"],
         ] {
             assert!(parse(&extra).is_err());
@@ -675,8 +690,7 @@ mod tests {
         let file = temp.path().join("evidence.txt");
         std::fs::write(&file, "Live acceptance passed.").unwrap();
         let spec = format!("@{}", file.display());
-        let Commands::AgentTask(task) = parse(&["--publish", "--evidence", &spec]).unwrap().command
-        else {
+        let Commands::AgentTask(task) = parse(&["--evidence", &spec]).unwrap().command else {
             panic!("agent-task")
         };
         let AgentTaskCommand::Recover(args) = task.command else {
@@ -692,7 +706,7 @@ mod tests {
         assert!(super::operator_evidence(&spec).is_err());
     }
 
-    /// `--cancel-step` only stops the live step; `--replace-step` composes
+    /// `--cancel-step` only stops the live step; `--replace` composes
     /// with the recovery it admits in its place (#19576).
     #[test]
     fn recover_step_cancel_and_replace_flags_parse() {
@@ -703,18 +717,87 @@ mod tests {
         };
         assert!(parse(&["--cancel-step"]).is_ok());
         assert!(parse(&["--cancel-step", "--regate"]).is_err());
-        assert!(parse(&["--cancel-step", "--replace-step"]).is_err());
-        assert!(parse(&["--replace-step", "--preflight"]).is_err());
-        let Commands::AgentTask(task) = parse(&["--replace-step", "--regate", "--verify", "true"])
-            .unwrap()
-            .command
+        assert!(parse(&["--cancel-step", "--replace", "--reason", "stop"]).is_err());
+        assert!(parse(&["--replace", "--reason", "stop", "--preflight"]).is_err());
+        let Commands::AgentTask(task) = parse(&[
+            "--replace",
+            "--reason",
+            "stop",
+            "--regate",
+            "--verify",
+            "true",
+        ])
+        .unwrap()
+        .command
         else {
             panic!("agent-task")
         };
         let AgentTaskCommand::Recover(args) = task.command else {
             panic!("recover")
         };
-        assert!(args.replace_step && args.regate && !args.cancel_step);
+        assert!(args.replace && args.regate && !args.cancel_step);
+    }
+
+    #[test]
+    fn recover_consolidated_arguments_parse() {
+        for (extra, valid) in [
+            (
+                &["--regate", "--promotion", "{}", "--reason", "approved"][..],
+                true,
+            ),
+            (
+                &["--regate", "--reason", "retry the interrupted gate"][..],
+                true,
+            ),
+            (&["--regate", "--promotion", "{}"][..], false),
+            (&["--evidence", "accepted"][..], true),
+            (&["--review-form", "@form.json"][..], true),
+            (&["--wait"][..], true),
+            (&["--wait=45s", "--admission-timeout", "2m"][..], true),
+            (&["--wait=bad"][..], false),
+            (&["--admission-timeout", "bad"][..], false),
+            (&["--replace", "--reason", "blocker fixed"][..], true),
+            (
+                &[
+                    "--candidate-ref",
+                    "abc",
+                    "--replace",
+                    "--reason",
+                    "replace stale adoption",
+                ][..],
+                true,
+            ),
+            (&["--replace"][..], false),
+        ] {
+            let result = Cli::try_parse_from(
+                ["homeboy", "agent-task", "recover", "cook-1"]
+                    .into_iter()
+                    .chain(extra.iter().copied()),
+            );
+            assert_eq!(
+                result.is_ok(),
+                valid,
+                "{extra:?}: {:?}",
+                result.as_ref().err()
+            );
+            if let Ok(cli) = result {
+                let Commands::AgentTask(task) = cli.command else {
+                    panic!("agent-task")
+                };
+                let AgentTaskCommand::Recover(args) = task.command else {
+                    panic!("recover")
+                };
+                if extra[0] == "--wait" {
+                    assert_eq!(args.wait, Some(std::time::Duration::from_secs(1800)));
+                } else if extra[0] == "--wait=45s" {
+                    assert_eq!(args.wait, Some(std::time::Duration::from_secs(45)));
+                    assert_eq!(
+                        args.admission_timeout,
+                        Some(std::time::Duration::from_secs(120))
+                    );
+                }
+            }
+        }
     }
 
     /// An explicit budget always applies, even at the CLI default; without

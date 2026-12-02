@@ -386,7 +386,32 @@ fn private_at_file_snapshot_directory() -> std::io::Result<std::path::PathBuf> {
 }
 
 /// A staged job's source is runner-owned durable storage, not a controller path.
-/// Verify and extract it before the normal queue executor consumes the command.
+fn staged_review_cwd(root: &std::path::Path, metadata: &serde_json::Value) -> Result<String> {
+    let Some(scope) = metadata
+        .get("review_subdirectory")
+        .filter(|scope| !scope.is_null())
+    else {
+        return Ok(root.display().to_string());
+    };
+    let scope: std::path::PathBuf = serde_json::from_value(scope.clone()).map_err(|error| {
+        Error::validation_invalid_json(error, Some("review_subdirectory".to_string()), None)
+    })?;
+    crate::lab_staging_controller::validate_review_subdirectory(&scope)?;
+    let cwd = root.join(scope);
+    let canonical_root = root.canonicalize();
+    if !matches!((canonical_root, cwd.canonicalize()), (Ok(root), Ok(path)) if path.starts_with(&root) && path.is_dir())
+    {
+        return Err(Error::validation_invalid_argument(
+            "review_subdirectory",
+            "Lab review scope is not a directory within the materialized workspace",
+            Some(cwd.display().to_string()),
+            None,
+        ));
+    }
+    Ok(cwd.display().to_string())
+}
+
+/// Verify and extract staged source before the normal queue executor consumes the command.
 pub(crate) fn materialize_staged_source_artifact(
     runner_id: &str,
     job_id: &str,
@@ -424,6 +449,16 @@ pub(crate) fn materialize_staged_source_artifact(
             &workspace.remote_cwd,
         )?);
         verify_staged_workspace_path(&directory, &workspace.remote_cwd)?;
+        let cwd = staged_review_cwd(
+            std::path::Path::new(&workspace.remote_cwd),
+            &envelope.metadata,
+        )?;
+        #[cfg(unix)]
+        if cwd != workspace.remote_cwd {
+            directory.command_directory =
+                Some(open_staged_workspace_directory(std::path::Path::new(&cwd))?.directory);
+        }
+        envelope.dispatch.as_mut().expect("validated dispatch").cwd = Some(cwd);
         return Ok(Some(directory));
     }
     let Some(source) = envelope
@@ -455,13 +490,26 @@ pub(crate) fn materialize_staged_source_artifact(
         .dispatch
         .as_mut()
         .ok_or_else(|| Error::internal_unexpected("staged runner job has no execution dispatch"))?;
-    dispatch.cwd = Some(workspace.display().to_string());
-    Ok(Some(open_staged_workspace_directory(&workspace)?))
+    let cwd = staged_review_cwd(&workspace, &envelope.metadata)?;
+    if envelope
+        .metadata
+        .get("review_subdirectory")
+        .is_some_and(|scope| !scope.is_null())
+    {
+        dispatch.command =
+            crate::lab_args::bind_review_test_path(&dispatch.command, std::path::Path::new(&cwd));
+    }
+    dispatch.cwd = Some(cwd.clone());
+    Ok(Some(open_staged_workspace_directory(
+        std::path::Path::new(&cwd),
+    )?))
 }
 
 pub(crate) struct StagedWorkspaceDirectory {
     #[cfg(unix)]
     directory: File,
+    #[cfg(unix)]
+    command_directory: Option<File>,
     _private_plans: Option<PrivateAtFileCleanup>,
 }
 
@@ -570,7 +618,10 @@ fn bind_materialized_cook_workspace_identity(
 impl StagedWorkspaceDirectory {
     #[cfg(unix)]
     pub(crate) fn fd(&self) -> std::os::fd::RawFd {
-        self.directory.as_raw_fd()
+        self.command_directory
+            .as_ref()
+            .unwrap_or(&self.directory)
+            .as_raw_fd()
     }
 }
 
@@ -618,7 +669,11 @@ pub(crate) fn verify_staged_workspace_before_execution(
         Error::internal_unexpected("staged workspace authority was not retained until execution")
     })?;
     verify_controller_workspace(runner_id, &workspace, Some(authority))?;
-    Ok(())
+    let cwd = staged_review_cwd(
+        std::path::Path::new(&workspace.remote_cwd),
+        &envelope.metadata,
+    )?;
+    verify_staged_workspace_path(authority, &cwd)
 }
 
 #[cfg(unix)]
@@ -639,6 +694,7 @@ fn open_staged_workspace_directory(path: &std::path::Path) -> Result<StagedWorks
     })?;
     Ok(StagedWorkspaceDirectory {
         directory,
+        command_directory: None,
         _private_plans: None,
     })
 }
@@ -658,12 +714,17 @@ fn verify_staged_workspace_path(authority: &StagedWorkspaceDirectory, path: &str
     use std::os::unix::fs::MetadataExt;
 
     let current = open_staged_workspace_directory(std::path::Path::new(path))?;
-    let retained = authority.directory.metadata().map_err(|error| {
-        Error::internal_io(
-            error.to_string(),
-            Some("stat retained staged workspace".to_string()),
-        )
-    })?;
+    let retained = authority
+        .command_directory
+        .as_ref()
+        .unwrap_or(&authority.directory)
+        .metadata()
+        .map_err(|error| {
+            Error::internal_io(
+                error.to_string(),
+                Some("stat retained staged workspace".to_string()),
+            )
+        })?;
     let current = current.directory.metadata().map_err(|error| {
         Error::internal_io(
             error.to_string(),
@@ -796,6 +857,7 @@ fn verify_controller_workspace(
     }
     Ok(StagedWorkspaceDirectory {
         directory: opened,
+        command_directory: None,
         _private_plans: None,
     })
 }
