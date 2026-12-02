@@ -70,12 +70,18 @@ mod cook_recipe;
 mod cook_repro;
 mod cook_self_review;
 pub use cook_repro::{CookReproBaseEvidence, CookReproBaseResult};
+/// One row per in-flight Cook for `agent-task list --active`.
+mod cook_list;
 /// The one Cook recovery decision and its `agent-task recover` executor.
 mod cook_recovery;
 /// Detached Cook execution as a daemon `step` with an admitted environment.
 mod cook_step;
 /// Resource supervision of a running Cook against its declared budgets.
 mod cook_supervision;
+pub use cook_list::{
+    list_in_flight_cooks, InFlightCook, InFlightCookList, InFlightCookListOptions,
+    IN_FLIGHT_COOK_LIST_SCHEMA,
+};
 mod discovery;
 mod lab_admission;
 pub use lab_admission::{

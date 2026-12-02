@@ -1,0 +1,101 @@
+//! `agent-task list --active`: one row per in-flight Cook across repos, with
+//! attempts folded into their Cook (#19802).
+
+use super::support::*;
+use crate::cli_surface::{Cli, Commands};
+use clap::Parser;
+
+fn persist_run(run_id: &str, repo: &str, task_url: &str, minutes_ago: i64, metadata: Value) {
+    let mut plan = test_plan();
+    plan.group_key = Some(repo.to_string());
+    plan.tasks[0].workspace.task_url = Some(task_url.to_string());
+    agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("persist run");
+    let at = (chrono::Utc::now() - chrono::Duration::minutes(minutes_ago)).to_rfc3339();
+    agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
+        record.submitted_at = at.clone();
+        record.updated_at = Some(at.clone());
+        record.set_state_for_test(RunExecutionState::Running);
+        record.lifecycle.execution.state = RunExecutionState::Running.into();
+        for (key, value) in metadata.as_object().into_iter().flatten() {
+            record.metadata[key] = value.clone();
+        }
+    })
+    .expect("seed run");
+}
+
+fn list(args: &[&str]) -> crate::commands::CmdResult<Value> {
+    let cli = Cli::try_parse_from(
+        ["homeboy", "agent-task"]
+            .into_iter()
+            .chain(args.iter().copied()),
+    )
+    .expect("command parses");
+    let Commands::AgentTask(args) = cli.command else {
+        panic!("expected agent-task");
+    };
+    crate::commands::agent_task::run(args)
+}
+
+#[test]
+fn list_active_folds_attempts_into_one_row_per_cook_across_repos() {
+    with_isolated_home(|_| {
+        let alpha_url = "https://github.com/example/alpha/issues/1";
+        let beta_url = "https://github.com/example/beta/issues/2";
+        persist_run("cook-alpha", "alpha", alpha_url, 30, json!({}));
+        let now = chrono::Utc::now().to_rfc3339();
+        persist_run(
+            "cook-alpha-attempt-1",
+            "alpha",
+            alpha_url,
+            20,
+            json!({
+                "cook_id": "cook-alpha",
+                "promotion_progress": {
+                    "active": true, "phase": "gate", "gate": "cargo test",
+                    "phase_started_at": now, "updated_at": now,
+                },
+            }),
+        );
+        persist_run(
+            "cook-beta",
+            "beta",
+            beta_url,
+            10,
+            json!({"cook_progress": {"phase": "workspace_base_capture", "phase_started_at": now}}),
+        );
+
+        let (value, code) = list(&["list", "--active"]).expect("list succeeds");
+        assert_eq!(code, 0);
+        assert_eq!(value["count"], 2, "{value}");
+        let cooks = value["cooks"].as_array().unwrap();
+        assert_eq!(cooks[0]["cook_id"], "cook-beta");
+        assert_eq!(cooks[0]["repo"], "beta");
+        assert_eq!(cooks[0]["task_url"], beta_url);
+        assert_eq!(cooks[0]["phase"], "workspace_base_capture");
+        assert_eq!(cooks[0]["waiting_for"], "workspace_base_capture");
+        assert_eq!(cooks[1]["cook_id"], "cook-alpha");
+        assert_eq!(cooks[1]["repo"], "alpha");
+        assert_eq!(cooks[1]["phase"], "gating");
+        assert_eq!(cooks[1]["attempts"], json!(["cook-alpha-attempt-1"]));
+        let alpha_age = cooks[1]["age_seconds"].as_u64().unwrap();
+        assert!((30 * 60..31 * 60).contains(&alpha_age), "{alpha_age}");
+        assert!(cooks[1]["last_update_age_seconds"].as_u64().unwrap() < alpha_age);
+        let table = value["summary"].as_str().unwrap();
+        assert!(table.starts_with("COOK"), "{table}");
+        assert!(table.contains("gating") && table.contains("30m"), "{table}");
+
+        let (scoped, _) = list(&["list", "--active", "--repo", "alpha"]).unwrap();
+        assert_eq!(scoped["count"], 1);
+        assert_eq!(scoped["cooks"][0]["cook_id"], "cook-alpha");
+        let (scoped, _) = list(&["list", "--active", "--task-url", beta_url]).unwrap();
+        assert_eq!(scoped["count"], 1);
+        assert_eq!(scoped["cooks"][0]["cook_id"], "cook-beta");
+
+        let error = list(&["history"]).expect_err("history needs a task URL");
+        assert!(
+            error.message.contains("agent-task list --active"),
+            "{}",
+            error.message
+        );
+    });
+}
