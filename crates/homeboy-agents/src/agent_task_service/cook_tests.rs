@@ -10047,10 +10047,7 @@ impl AgentTaskPrFinalizationBackend for CaptureBackend {
             local_branch: head.to_string(),
             remote: "origin".to_string(),
             upstream_ref: format!("refs/remotes/origin/{head}"),
-            verified_remote_sha: self
-                .committed_sha
-                .clone()
-                .unwrap_or_else(|| "candidate-sha".to_string()),
+            verified_remote_sha: _commit_sha.to_string(),
         })
     }
     fn find_open_pr(
