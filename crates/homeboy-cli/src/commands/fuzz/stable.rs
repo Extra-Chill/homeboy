@@ -128,7 +128,7 @@ fn append_common_run_options(command: &mut Vec<String>, args: &FuzzStablePlanArg
         command.push("--artifact-root".to_string());
         command.push(artifact_root.to_string_lossy().to_string());
     }
-    if !args.detach_after_handoff {
+    if args.wait.is_some() {
         command.push("--wait".to_string());
     }
 }
@@ -362,7 +362,7 @@ mod tests {
             artifact_root: None,
             run_id_prefix: Some("stable-demo".to_string()),
             tracker_refs: vec!["issue:1".to_string()],
-            detach_after_handoff: false,
+            wait: Some(std::time::Duration::from_secs(1800)),
             component: Some("component-a".to_string()),
             since: "7d".to_string(),
             limit: 5,

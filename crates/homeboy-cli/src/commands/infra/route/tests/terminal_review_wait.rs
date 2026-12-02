@@ -140,7 +140,7 @@ fn runner_wait_step_pins_runner_wait_and_resolved_runner_environment() {
 fn ready_route_dispatches_without_deferral_independently_of_wait_policy() {
     for wait in [false, true] {
         let (cli, preflight) = review_preflight(wait, true, Path::new("."));
-        assert_eq!(cli.detach_after_handoff, !wait);
+        assert_eq!(cli.detach_after_handoff(), !wait);
         assert_eq!(
             preflight.deferred_workload,
             DeferredWorkloadDecision::NotApplicable

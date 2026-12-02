@@ -149,11 +149,9 @@ impl WaitStop {
     fn describe(&self) -> String {
         match self {
             Self::Signal(signal) => format!("interrupted by signal {}", signal_name(*signal)),
-            Self::AdmissionTimeout { waited, limit } => format!(
-                "admission wait timed out after {}s (--wait-timeout-seconds {})",
-                waited.as_secs(),
-                limit.as_secs()
-            ),
+            Self::AdmissionTimeout { waited, limit } => {
+                format!("admission wait timed out after {waited:?} (limit: {limit:?})")
+            }
         }
     }
 

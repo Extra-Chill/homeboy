@@ -404,7 +404,7 @@ format!(
         }
         return CookRecoveryStep::none(
 format!(
-            "The candidate's terminal continuation is already completed; inspect it with `homeboy agent-task diagnose {run}`, then publish it with `homeboy agent-task recover {run} --review-form @FORM.json --review-form-tool <TOOL> --review-form-model <MODEL> --review-form-author <IDENTITY>`.",
+            "The candidate's terminal continuation is already completed; inspect it with `homeboy agent-task diagnose {run}`, then publish it with `homeboy agent-task recover {run} --review-form @FORM.json` (include tool, model, and author in the document).",
             run = inputs.run_id
         ));
     }
@@ -619,7 +619,7 @@ impl CookRecoveryOverrides {
 #[serde(deny_unknown_fields)]
 pub struct CookExternalProof {
     pub promotion: Box<crate::agent_task_promotion::AgentTaskPromotionReport>,
-    /// Explicit operator authorization (`--authorize-external-proof`).
+    /// Explicit operator authorization (`--reason`).
     pub authorization: String,
 }
 
@@ -653,20 +653,28 @@ pub struct CookRegateInputs {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub external_proof: Option<CookExternalProof>,
     /// Operator authorization recorded when the regate reruns gates after an
-    /// interrupted execution (`--authorize-interrupted-rerun`). A live owner
+    /// interrupted execution (`--reason`). A live owner
     /// still vetoes the rerun.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interrupted_rerun_authorization: Option<String>,
+    /// Admission wait budget for a daemon-owned regate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admission_timeout: Option<std::time::Duration>,
 }
 
 impl CookRegateInputs {
     pub fn is_empty(&self) -> bool {
-        self.gates.is_none()
-            && self.gate_timeout_seconds.is_none()
-            && self.gate_no_progress_timeout_seconds.is_none()
-            && self.placement.is_none()
-            && self.external_proof.is_none()
+        !self.changes_gate_policy()
             && self.interrupted_rerun_authorization.is_none()
+            && self.admission_timeout.is_none()
+    }
+
+    fn changes_gate_policy(&self) -> bool {
+        self.gates.is_some()
+            || self.gate_timeout_seconds.is_some()
+            || self.gate_no_progress_timeout_seconds.is_some()
+            || self.placement.is_some()
+            || self.external_proof.is_some()
     }
 
     /// The gates a regate of `recipe` executes: the recorded gate policy with
@@ -1131,7 +1139,7 @@ fn finish_without_step(mut report: CookRecoveryReport) -> (CookRecoveryReport, i
     {
         if !attempts.is_empty() {
             let operator_action = format!(
-                "fix the blocker (or the gate that reports it), then run `homeboy agent-task recover {cook} --unblock`; re-gate with corrected gates via `homeboy agent-task recover {cook} --regate --verify '<COMMAND>'`; or cancel the Cook with `homeboy agent-task cancel {cook}`",
+                "fix the blocker (or the gate that reports it), then run `homeboy agent-task recover {cook} --replace --reason '<TEXT>'`; re-gate with corrected gates via `homeboy agent-task recover {cook} --regate --verify '<COMMAND>'`; or cancel the Cook with `homeboy agent-task cancel {cook}`",
                 cook = report.cook_id,
             );
             report.failure = Some(serde_json::json!({
@@ -1155,7 +1163,7 @@ fn finish_without_step(mut report: CookRecoveryReport) -> (CookRecoveryReport, i
         report.failure = Some(serde_json::json!({
             "code": "agent_task.recover_blocked",
             "message": format!(
-                "`recover` already performed `{repeated}` from this exact durable state and environment and it made no progress: {blocker}. Resolve that blocker, then run `homeboy agent-task recover {run} --unblock`, or supply explicit recovery inputs. Upgrading the controller or refreshing or reconnecting a runner retries it without `--unblock`.",
+                "`recover` already performed `{repeated}` from this exact durable state and environment and it made no progress: {blocker}. Resolve that blocker, then run `homeboy agent-task recover {run} --replace --reason '<TEXT>'`, or supply explicit recovery inputs. Upgrading the controller or refreshing or reconnecting a runner retries it without `--replace`.",
                 blocker = blocker.trim_end_matches('.'),
                 run = report.cook_id,
             ),
@@ -2067,7 +2075,7 @@ fn plan_recovery_step(
     // a repeat of the previous recovery's step.
     let explicit_inputs =
         regate || !overrides.is_empty() || corrected_gates.is_some() || !publish.is_empty();
-    if !regate && !regate_inputs.is_empty() {
+    if !regate && regate_inputs.changes_gate_policy() {
         return Err(Error::validation_invalid_argument(
             "regate",
             "replacement regate gates and gate budgets require --regate",
@@ -2876,7 +2884,7 @@ fn reproduced_blocker(
 /// durable state: this controller's build and each runner session it holds
 /// (the runner's build and when it connected). Upgrading the controller, or
 /// refreshing or reconnecting a runner, changes it, so a step blocked by the
-/// old environment is performed again without `--unblock` (#17873).
+/// old environment is performed again without `--replace` (#17873).
 fn recovery_environment() -> String {
     let mut facts = vec![format!(
         "controller {}",
