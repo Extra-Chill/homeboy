@@ -157,6 +157,8 @@ impl RuntimeTempOwner {
         let data_dir_env = crate::product_identity::PRODUCT_IDENTITY.env_var("DATA_DIR");
         let product_id = crate::product_identity::PRODUCT_IDENTITY.data_dirname;
         let alias_name = format!("{}.t", crate::engine::invocation::short_invocation_id());
+        let invocation_runtime_dir_env =
+            crate::engine::invocation::HOMEBOY_INVOCATION_RUNTIME_DIR_ENV;
 
         format!(
             r#"set -eu
@@ -171,7 +173,9 @@ else
 fi
 mkdir -p "$runtime_tmp_root"
 runtime_tmp_dir="$(mktemp -d "$runtime_tmp_root/homeboy-runner-tmp.XXXXXX")"
-if [ -d /tmp ] && [ -w /tmp ]; then
+if [ -n "${{{invocation_runtime_dir_env}:-}}" ]; then
+  runtime_tmp_alias_root="${invocation_runtime_dir_env}"
+elif [ -d /tmp ] && [ -w /tmp ]; then
   runtime_tmp_alias_root="/tmp/hb-$(id -u)"
 elif [ -n "${{XDG_RUNTIME_DIR:-}}" ]; then
   runtime_tmp_alias_root="$XDG_RUNTIME_DIR/hb"
@@ -2609,9 +2613,17 @@ mod tests {
                 "runner_execution",
                 Some("diagnostic-ssh-run-1"),
             );
+            // The alias lives in this test's own invocation runtime root, not
+            // the host-wide `/tmp/hb-<uid>` every other process shares.
+            let invocation_root = crate::engine::invocation::invocation_runtime_root()
+                .expect("invocation runtime root");
             let mut child = std::process::Command::new("sh")
                 .args(["-c", &wrapper])
                 .env(runtime_tmpdir_env(), runtime_root().expect("runtime root"))
+                .env(
+                    crate::engine::invocation::HOMEBOY_INVOCATION_RUNTIME_DIR_ENV,
+                    &invocation_root,
+                )
                 .spawn()
                 .expect("launch representative remote shell workload");
 
@@ -2625,6 +2637,7 @@ mod tests {
                 PathBuf::from(fs::read_to_string(&ready).expect("remote workload temp path"));
             let path = fs::canonicalize(&exported_path).expect("durable remote workload temp path");
             assert_ne!(exported_path, path);
+            assert!(exported_path.starts_with(&invocation_root));
 
             let mut options = bounded_options(true, Some("homeboy-runner-tmp"));
             options.managed_older_than_days = Some(0);
