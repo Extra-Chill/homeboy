@@ -2209,7 +2209,9 @@ mod failed_gate_workspace_tests {
 
 /// The text of every gate a promotion runs, so destination setup hydrates only
 /// the dependency roots those gates name (#16857).
-fn promotion_gate_commands(gates: &crate::agent_task_gate::VerifyGateOptions) -> Vec<String> {
+pub(crate) fn promotion_gate_commands(
+    gates: &crate::agent_task_gate::VerifyGateOptions,
+) -> Vec<String> {
     gates
         .test_execution_plan
         .iter()

@@ -15603,6 +15603,48 @@ fn dependency_tool_preflight_is_a_noop_without_dependencies() {
     });
 }
 
+#[test]
+fn lab_hydration_package_manager_does_not_probe_the_controller() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("homeboy.json"), r#"{"id":"fixture-deps","deps":{"provider":"pnpm","commands":{"install":{"argv":["pnpm","install"]}}}}"#).unwrap();
+        std::fs::write(
+            workspace.path().join("package.json"),
+            r#"{"name":"fixture","packageManager":"pnpm@12.22.0"}"#,
+        )
+        .unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let marker = bin.path().join("probed");
+        homeboy_test_support::write_executable(
+            &bin.path().join("pnpm"),
+            "#!/bin/sh\n: > \"${0%/*}/probed\"\necho 1.2.3\n",
+            0o755,
+        )
+        .unwrap();
+        let path = std::env::join_paths(std::iter::once(bin.path().to_path_buf()).chain(
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+        ))
+        .unwrap();
+        let _path = homeboy_core::test_support::EnvVarGuard::set("PATH", path);
+
+        let mut options = compile_options("dependency-tool-placement");
+        options.workspace.source_worktree_path = Some(workspace.path().to_path_buf());
+        options.gates.gate_environment.lab_runner = Some("fixture-lab".into());
+        assert!(super::dependency_tool_preflight_error(&options)
+            .unwrap()
+            .is_none());
+        assert!(!marker.exists());
+
+        options.gates.gate_environment.lab_runner = None;
+        let error = super::dependency_tool_preflight_error(&options)
+            .unwrap()
+            .expect("local version mismatch");
+        assert_eq!(error.code, homeboy_core::ErrorCode::DependencyStepFailed);
+        assert!(error.message.contains("pnpm 1.2.3"), "{error}");
+        assert!(marker.exists());
+    });
+}
+
 /// Gate setup failures retry a bounded number of times; a candidate rejection
 /// and a deterministic configuration failure (#16121: a Lab gate rejected in
 /// preflight for a missing runner `secret_env` ref) cannot change between
