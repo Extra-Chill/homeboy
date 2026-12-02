@@ -17,8 +17,8 @@ use adapters::*;
 pub(crate) use adapters::{
     artifacts, evidence, wait_for_recovery_status, wait_for_terminal_status,
 };
-pub(super) use diagnose::diagnose;
 use diagnose::*;
+pub(super) use diagnose::{attach_recorded_hydration_steps, diagnose};
 pub(crate) use diagnostics::failure_reasons_from_aggregate;
 use diagnostics::*;
 use projections::*;

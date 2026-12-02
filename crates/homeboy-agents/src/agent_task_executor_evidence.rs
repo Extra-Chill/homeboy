@@ -74,6 +74,7 @@ pub(crate) fn link_latest_executor_evidence(
         &request.request.executor.backend,
         &request.artifacts_path,
     );
+    let first_generated_ref = outcome.evidence_refs.len();
     let policy = RedactionPolicy::default();
     let dir = executor_evidence_dir(&request.artifact_store_root, run_id, &request.task_id);
     if fs::create_dir_all(&dir).is_err() {
@@ -109,6 +110,30 @@ pub(crate) fn link_latest_executor_evidence(
     }
 
     link_runtime_evidence(request, outcome, &dir, &policy);
+    if homeboy_core::resource_policy_context::lab_execution_runner_id().is_some() {
+        retain_generated_runner_evidence(outcome, first_generated_ref);
+    }
+}
+
+/// Save bounded redacted content while the producer still owns these files.
+/// Only refs linked by Homeboy above are opened, never provider-supplied refs.
+fn retain_generated_runner_evidence(outcome: &mut AgentTaskOutcome, first_generated_ref: usize) {
+    let snapshots: serde_json::Map<String, Value> = outcome.evidence_refs[first_generated_ref..]
+        .iter()
+        .take(32)
+        .filter_map(|reference| {
+            let key =
+                crate::agent_task_service::runner_evidence_digest(&reference.kind, &reference.uri);
+            let snapshot = crate::agent_task_service::snapshot_runner_evidence(&reference.uri)?;
+            Some((key, snapshot))
+        })
+        .collect();
+    if !snapshots.is_empty() {
+        if !outcome.metadata.is_object() {
+            outcome.metadata = json!({});
+        }
+        outcome.metadata["runner_evidence_projection"] = Value::Object(snapshots);
+    }
 }
 
 /// Link provider-neutral runtime evidence retained under the executor's owned

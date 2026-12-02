@@ -728,7 +728,14 @@ pub(super) fn attach_recorded_gate_and_hydration_evidence(
     if !failures.is_empty() {
         value["gate_failures"] = json!(failures);
     }
-    let steps = homeboy::runner::recorded_lab_hydration_steps(&record.run_id)
+    attach_recorded_hydration_steps(value, &record.run_id);
+}
+
+pub(in crate::commands::agent_task) fn attach_recorded_hydration_steps(
+    value: &mut Value,
+    run_id: &str,
+) {
+    let steps = homeboy::runner::recorded_lab_hydration_steps(run_id)
         .unwrap_or_default()
         .into_iter()
         .map(|step| {
@@ -741,7 +748,7 @@ pub(super) fn attach_recorded_gate_and_hydration_evidence(
         })
         .collect::<Vec<_>>();
     if !steps.is_empty() {
-        value["dependency_hydration_steps"] = json!(steps);
+        value["dependency_hydration_steps"] = homeboy::core::redaction::redact_json(&json!(steps));
     }
 }
 
