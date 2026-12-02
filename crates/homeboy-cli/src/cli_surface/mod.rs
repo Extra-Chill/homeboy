@@ -81,9 +81,10 @@ pub struct Cli {
     /// Observe eligible durable work until terminal completion and return its
     /// exit status. By default, return after verified durable controller handoff
     /// with run identity and inspection commands. Placement is independent.
-    #[arg(long = "wait", id = "wait", global = true, action = clap::ArgAction::SetFalse)]
-    // Keep the execution boundary's effective policy: --wait sets it to false.
-    pub detach_after_handoff: bool,
+    // Recover shadows this global option with a value-taking variant. Clap
+    // propagates matched values by ID, so both variants must use the same type.
+    #[arg(long, global = true, num_args = 0, default_missing_value = "30m", value_parser = crate::commands::utils::watch::parse_duration_arg)]
+    wait: Option<std::time::Duration>,
 
     /// Directory where persisted run artifacts are copied.
     /// Overrides HOMEBOY_ARTIFACT_ROOT and global config /artifact_root.
@@ -137,6 +138,10 @@ pub struct Cli {
 }
 
 impl Cli {
+    pub(crate) fn detach_after_handoff(&self) -> bool {
+        self.wait.is_none()
+    }
+
     /// Builds the user-facing command tree with Lab options shown only where
     /// the Lab portability contract can honor them.
     pub(crate) fn command_with_scoped_lab_args() -> Command {
@@ -1350,16 +1355,19 @@ mod tests {
                     .try_get_matches_from(&argv)
                     .unwrap();
                 let (cli, _) = Cli::from_registered_arg_matches(&matches).unwrap();
-                assert_eq!(cli.detach_after_handoff, !wait);
-                assert_eq!(matches.get_flag("wait"), !wait);
+                assert_eq!(cli.detach_after_handoff(), !wait);
+                assert_eq!(
+                    matches.get_one::<std::time::Duration>("wait").is_some(),
+                    wait
+                );
             }
         }
         let cli = Cli::try_parse_from(["homeboy", "--wait", "status"]).unwrap();
-        assert!(!cli.detach_after_handoff);
+        assert!(!cli.detach_after_handoff());
         let cli = Cli::try_parse_from(["homeboy", "runner", "exec", "lab", "--", "tool", "--wait"])
             .unwrap();
         assert!(
-            cli.detach_after_handoff,
+            cli.detach_after_handoff(),
             "forwarded --wait belongs to the tool"
         );
     }

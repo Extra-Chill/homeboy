@@ -42,7 +42,7 @@ backfilled.
 | Step | When | What `recover` does |
 | --- | --- | --- |
 | `Continue { rearm }` | A continuation is admitted (also a disconnected runner); `rearm` is true when the terminal continuation failed. | Re-enters the Cook spine from the durable recipe, rearming the failed continuation first when `rearm` is set. |
-| `Regate` | The candidate is ready to re-verify. | Re-runs the recorded gates on the existing candidate, then publishes. With operator gates (`--regate --verify …`) it re-verifies an applied candidate whose gates failed, deferred or timed out, recording the commands as the proof's operator authorization; with `--promotion` and `--authorize-external-proof` it records external candidate-bound proof instead. |
+| `Regate` | The candidate is ready to re-verify. | Re-runs the recorded gates on the existing candidate, then publishes. With operator gates (`--regate --verify …`) it re-verifies an applied candidate whose gates failed, deferred or timed out, recording the commands as the proof's operator authorization; with `--promotion` and `--reason` it records external candidate-bound proof instead. Rerunning interrupted gates also requires `--reason`; adopting a matching finished receipt does not. |
 | `Retry { replaces_checkpoint }` | Retry admission accepts a fresh attempt; `replaces_checkpoint` is true when the exact checkpoint no longer matches its destination. | Reserves and runs a successor attempt. A checkpoint replacement keeps the evidence and refuses continuation overrides. |
 | `Reconcile` | A promotion claim is still held. | Reconciles the claim first. |
 | `Publish` | A verified candidate is unpublished. | Publishes it from the durable record (as a draft without a usable review form). |
@@ -55,7 +55,7 @@ backfilled.
 For a green candidate whose agent declared `completion: incomplete`, run:
 
 ```sh
-homeboy agent-task recover <attempt> --publish --evidence @operator-acceptance.txt
+homeboy agent-task recover <attempt> --evidence @operator-acceptance.txt
 # Or retain incomplete status and track genuinely remaining work:
 homeboy agent-task recover <attempt> --publish-partial
 ```

@@ -1014,7 +1014,10 @@ pub(super) fn dispatch(
         // republish or other substrate transient where the gate never ran (#17776).
         let executed = match adopted {
             Some(receipt) => Ok(receipt),
-            None => execute_through_substrate_waits(cwd, request, supervision),
+            None => {
+                super::execution_start::check_fresh_dispatch()?;
+                execute_through_substrate_waits(cwd, request, supervision)
+            }
         };
         let result = match executed {
             Ok(receipt) => receipt,

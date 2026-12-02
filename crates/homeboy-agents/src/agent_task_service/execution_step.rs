@@ -510,7 +510,7 @@ fn step_in_flight_receipt(run_id: &str, intent_id: &str, job_id: Option<&str>) -
         "next_actions": [
             format!("homeboy agent-task status {run_id} --watch"),
             format!("homeboy agent-task recover {run_id} --cancel-step"),
-            format!("homeboy agent-task recover {run_id} --replace-step <RECOVER FLAGS>"),
+            format!("homeboy agent-task recover {run_id} --replace --reason '<TEXT>' <RECOVER FLAGS>"),
         ],
     })
 }

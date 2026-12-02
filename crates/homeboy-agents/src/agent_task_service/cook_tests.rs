@@ -460,7 +460,7 @@ fn test_review_form() -> crate::agent_task_review_dossier::AiFilledReviewForm {
 fn supplied_test_review_form() -> AgentTaskSuppliedReviewForm {
     AgentTaskSuppliedReviewForm {
         form: test_review_form(),
-        tool: "review-form-tool".to_string(),
+        tool: "review-fixture-tool".to_string(),
         model: "openai/gpt-5.6-sol".to_string(),
         operator: "fixture-operator".to_string(),
     }
@@ -11728,7 +11728,7 @@ fn recover_selects_regate_only_for_unjudged_complete_candidates() {
 /// #19788: a recovery step that reproduces the identical deterministic gate
 /// blocker on the identical candidate is not offered or admitted again.
 /// `recover` names the blocker, the attempts that repeated it and the operator
-/// action; status stops advertising `recover`; `--unblock` admits it once more.
+/// action; status stops advertising `recover`; `--replace --reason` admits it once more.
 #[test]
 fn recover_stops_when_recovery_reproduces_the_same_deterministic_blocker() {
     use crate::agent_task_service::{CookRecoveryRequest, CookRecoveryStep};
@@ -11801,7 +11801,7 @@ fn recover_stops_when_recovery_reproduces_the_same_deterministic_blocker() {
         assert!(failure["details"]["operator_action"]
             .as_str()
             .unwrap()
-            .contains("--unblock"));
+            .contains("--replace --reason"));
 
         let context =
             crate::agent_task_service::cook_failure_context(cook, Some(run), &second.status)
@@ -12259,11 +12259,9 @@ fn regate_local_placement_overrides_the_recorded_lab_runner() {
 }
 
 /// #18042 / #18075: an interrupted regate leaves a start fence whose owner is
-/// gone. The next `recover --regate` is admitted without interrupted-rerun or
-/// external-proof authorization, re-runs the recorded gates once, and records
-/// why the fence was superseded.
+/// gone. Require a reason before rerunning gates and keep it with the proof.
 #[test]
-fn regate_after_interrupted_regate_fence_runs_without_extra_authorization() {
+fn regate_after_interrupted_regate_fence_requires_reason() {
     with_corrected_gate_failure(false, |mut options, _| {
         let run_id = options.identity.initial_run_id.clone();
         persist_deferred_fixture(&run_id);
@@ -12292,15 +12290,16 @@ fn regate_after_interrupted_regate_fence_runs_without_extra_authorization() {
         })
         .unwrap();
 
-        let (report, exit) = crate::agent_task_service::recover_cook(
-            &run_id,
-            crate::agent_task_service::CookRecoveryRequest {
-                regate: true,
-                ..Default::default()
-            },
-            &ReplacementOnlyRecoveryPerformer,
-        )
-        .unwrap();
+        let (refused, exit) = recover_regate_with_reason(&run_id, false, None);
+        assert_ne!(exit, 0, "{refused:#?}");
+        assert!(refused.failure.unwrap()["message"]
+            .as_str()
+            .unwrap()
+            .contains("requires --reason"));
+        assert!(!ledger.exists());
+        assert!(!replacement_gate_fence(&run_id).is_null());
+        let (report, exit) =
+            recover_regate_with_reason(&run_id, false, Some("rerun interrupted gate"));
         assert_eq!(exit, 0, "{report:#?}");
         assert_eq!(
             report.step,
@@ -12317,6 +12316,10 @@ fn regate_after_interrupted_regate_fence_runs_without_extra_authorization() {
         assert_eq!(
             promotion.provenance["replacement_gate_execution_recovery"]["superseded_by"],
             "regate"
+        );
+        assert_eq!(
+            promotion.provenance["replacement_gate_execution_recovery"]["operator_authorization"],
+            "rerun interrupted gate"
         );
     });
 }
@@ -12390,7 +12393,12 @@ impl crate::agent_task_gate::placement::LabGateTransport for FakeLabRunner {
         let Some(finished) = self.finished_gate.lock().unwrap().clone() else {
             return Ok(None);
         };
-        let mut receipt = self.run_gate(cwd, request, None, Some(&finished.ledger))?;
+        // This local stand-in represents a receipt produced by the old daemon job,
+        // not a fresh dispatch by the recovering controller.
+        let mut receipt =
+            crate::agent_task_gate::execution_start::without_candidate_tracking(|| {
+                self.run_gate(cwd, request, None, Some(&finished.ledger))
+            })?;
         if finished.foreign_candidate {
             if let crate::agent_task_promotion::AgentTaskPromotionCandidate::Git { fingerprint } =
                 &mut receipt.candidate
@@ -12618,11 +12626,23 @@ fn recover_regate(
     run_id: &str,
     preflight: bool,
 ) -> (crate::agent_task_service::CookRecoveryReport, i32) {
+    recover_regate_with_reason(run_id, preflight, None)
+}
+
+fn recover_regate_with_reason(
+    run_id: &str,
+    preflight: bool,
+    reason: Option<&str>,
+) -> (crate::agent_task_service::CookRecoveryReport, i32) {
     crate::agent_task_service::recover_cook(
         run_id,
         crate::agent_task_service::CookRecoveryRequest {
             regate: true,
             preflight,
+            regate_inputs: crate::agent_task_service::CookRegateInputs {
+                interrupted_rerun_authorization: reason.map(str::to_owned),
+                ..Default::default()
+            },
             ..Default::default()
         },
         &ReplacementOnlyRecoveryPerformer,
@@ -12675,7 +12695,8 @@ fn regate_reports_a_gate_the_daemon_admitted_after_its_controller_died() {
         assert_eq!(job["status"], "succeeded");
         assert_eq!(job["running"], false);
 
-        let (report, exit) = recover_regate(&run_id, false);
+        let (report, exit) =
+            recover_regate_with_reason(&run_id, false, Some("receipt unavailable"));
         assert_eq!(exit, 0, "{report:#?}");
         assert_eq!(std::fs::read_to_string(&ledger).unwrap().lines().count(), 1);
         let record = test_lifecycle_store().read_record(&run_id).unwrap();
@@ -12736,7 +12757,11 @@ fn regate_reuses_a_finished_gate_job_only_for_the_same_candidate() {
                 assert!(!daemon_ledger.exists(), "preflight reads no receipt");
             }
 
-            let (report, exit) = recover_regate(&run_id, false);
+            let (report, exit) = recover_regate_with_reason(
+                &run_id,
+                false,
+                foreign_candidate.then_some("run against the recorded candidate"),
+            );
             assert_eq!(exit, 0, "{report:#?}");
             if foreign_candidate {
                 assert_eq!(std::fs::read_to_string(&ledger).unwrap().lines().count(), 1);
