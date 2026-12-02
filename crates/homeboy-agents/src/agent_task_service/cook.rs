@@ -62,9 +62,9 @@ pub(super) use super::cook_pre_execution::{
     CookExecutionPreparation, PreExecutionFailureDetails,
 };
 pub(super) use super::cook_promotion::{
-    attempt_needs_execution_with_store, finalize_or_load_cook_pr_with_stores,
-    persisted_promotion_for_attempt_in_store, pre_provider_diagnostic_cause,
-    promote_or_load_attempt_in_store, CookReportInput, CookStores,
+    attempt_needs_execution_with_store, persisted_promotion_for_attempt_in_store,
+    pre_provider_diagnostic_cause, promote_or_load_attempt_in_store, publish_cook_candidate,
+    CookPublication, CookReportInput, CookStores,
 };
 pub(super) use super::cook_recipe::{CookRecipeStore, InitialRecipeMaterialization};
 pub(super) use super::cook_recovery::CookRecoveryStep;
@@ -1500,45 +1500,6 @@ pub fn validate_reviewer_visible_gates(verify: &[String], cook_id: Option<&str>)
         cook_id.map(str::to_string),
         None,
     ))
-}
-
-/// Select from durable attempts, including attempts preceding a resumed invocation.
-/// An ungated provider result must never displace a gate-failed candidate.
-pub(super) fn publish_latest_incomplete_draft(
-    options: &CookRequest,
-    lifecycle_store: &AgentTaskLifecycleStore,
-) -> Result<()> {
-    if !options.finalization.publish_incomplete_draft || options.finalization.no_finalize {
-        return Ok(());
-    }
-    let recipes = super::cook_recipe::CookRecipeStore::from_environment()?;
-    let recipe = recipes.load_recipe(&options.identity.cook_id)?;
-    for attempt in recipe.attempts.iter().rev() {
-        let record = lifecycle_store.read_record(&attempt.run_id)?;
-        if let Some(promotion) = super::recorded_promotion_report(&record.metadata)? {
-            let promotion: AgentTaskPromotionReport =
-                serde_json::from_value(promotion).map_err(|error| {
-                    Error::git_command_failed(format!("invalid promotion: {error}"))
-                })?;
-            if promotion.status
-                == crate::agent_task_promotion::AgentTaskPromotionStatus::Gate(
-                    GateVerdict::GateFailed,
-                )
-                && !promotion.changed_files.is_empty()
-            {
-                return super::cook_promotion::finalize_or_load_cook_pr_with_backend_with_stores(
-                    &recipes,
-                    lifecycle_store,
-                    options,
-                    &attempt.run_id,
-                    &promotion,
-                    &mut crate::agent_task_finalization::RealAgentTaskPrFinalizationBackend,
-                )
-                .map(|_| ());
-            }
-        }
-    }
-    Ok(())
 }
 
 /// A held draft's title, in precedence order: the operator's `--title`, the

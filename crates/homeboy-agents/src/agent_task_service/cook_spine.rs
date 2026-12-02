@@ -1779,7 +1779,12 @@ pub(super) fn run_cook_spine(
         }
     }
 
-    publish_latest_incomplete_draft(&options, lifecycle_store)?;
+    publish_cook_candidate(
+        &cook_id,
+        CookPublication::ExhaustedDraft(&options),
+        &mut crate::agent_task_finalization::RealAgentTaskPrFinalizationBackend,
+        stores,
+    )?;
     Ok(stores.report(CookReportInput {
         cook_id,
         status: CookStatus::RetriesExhausted,
@@ -2387,7 +2392,12 @@ fn observe_cook_attempt(
             let replace_semantic_attempt =
                 phase == PreArtifactInterruptionPhase::BeforeProviderStart;
             if !replace_semantic_attempt && attempt >= attempt_limit {
-                publish_latest_incomplete_draft(&options, lifecycle_store)?;
+                publish_cook_candidate(
+                    &cook_id,
+                    CookPublication::ExhaustedDraft(options),
+                    &mut crate::agent_task_finalization::RealAgentTaskPrFinalizationBackend,
+                    stores,
+                )?;
                 return Ok(CookAttemptObservation::Settled(ControlFlow::Break(pre_artifact_interruption_report(stores,
                         cook_id,
                         attempts,
@@ -2688,7 +2698,12 @@ fn decide_cook_attempt(
         };
         let cancelled = status == CookStatus::Cancelled;
         if !cancelled && attempt >= attempt_limit {
-            publish_latest_incomplete_draft(&options, lifecycle_store)?;
+            publish_cook_candidate(
+                &cook_id,
+                CookPublication::ExhaustedDraft(options),
+                &mut crate::agent_task_finalization::RealAgentTaskPrFinalizationBackend,
+                stores,
+            )?;
         }
         let mut report = stores.report(CookReportInput {
             cook_id,
@@ -3073,7 +3088,12 @@ fn decide_cook_attempt(
         }
         AgentTaskCookLoopStatus::Gate(GateVerdict::NoChanges) => {
             if attempt >= attempt_limit {
-                publish_latest_incomplete_draft(&options, lifecycle_store)?;
+                publish_cook_candidate(
+                    &cook_id,
+                    CookPublication::ExhaustedDraft(options),
+                    &mut crate::agent_task_finalization::RealAgentTaskPrFinalizationBackend,
+                    stores,
+                )?;
             }
             return Ok(ControlFlow::Break(stores.report(CookReportInput {
                 cook_id,
@@ -3129,7 +3149,12 @@ fn decide_cook_attempt(
         }
         AgentTaskCookLoopStatus::Gate(GateVerdict::NoChangesGateFailed) => {
             if attempt >= attempt_limit {
-                publish_latest_incomplete_draft(&options, lifecycle_store)?;
+                publish_cook_candidate(
+                    &cook_id,
+                    CookPublication::ExhaustedDraft(options),
+                    &mut crate::agent_task_finalization::RealAgentTaskPrFinalizationBackend,
+                    stores,
+                )?;
             }
             return Ok(ControlFlow::Break(
                 stores.report(CookReportInput {
@@ -3289,7 +3314,12 @@ fn decide_cook_attempt(
             }
         }
         AgentTaskCookLoopStatus::RetriesExhausted => {
-            publish_latest_incomplete_draft(&options, lifecycle_store)?;
+            publish_cook_candidate(
+                &cook_id,
+                CookPublication::ExhaustedDraft(options),
+                &mut crate::agent_task_finalization::RealAgentTaskPrFinalizationBackend,
+                stores,
+            )?;
             return Ok(ControlFlow::Break(
                 stores.report(CookReportInput {
                     cook_id,

@@ -2,153 +2,75 @@
 
 use super::*;
 
-/// Complete an incomplete candidate only with operator evidence and green gates.
-pub(crate) fn publish_operator_verified_cook(
+/// Prepare the explicit scope and its receipt before invoking the shared publisher.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit scope and publication dependencies"
+)]
+pub(super) fn prepare_publication_scope(
     id: &str,
+    recipe: &super::super::AgentTaskCookRecipe,
     request: &super::super::CookPublishRequest,
     preflight: bool,
-) -> Result<(Value, i32)> {
-    publish_operator_verified_cook_with(
-        id,
-        request,
-        preflight,
-        &mut RealAgentTaskPrFinalizationBackend,
-    )
-}
-
-pub(crate) fn publish_operator_verified_cook_with<B: AgentTaskPrFinalizationBackend>(
-    id: &str,
-    request: &super::super::CookPublishRequest,
-    preflight: bool,
-    backend: &mut B,
-) -> Result<(Value, i32)> {
-    let invalid =
-        |message: &str| Error::validation_invalid_argument("evidence", message, None, None);
-    let evidence = request
-        .evidence
-        .as_deref()
-        .filter(|text| !text.trim().is_empty())
-        .ok_or_else(|| invalid("operator-verified publication requires non-empty evidence"))?;
-    if request.partial || request.review_form.is_some() || !request.review_overrides.is_empty() {
-        return Err(invalid("operator acceptance cannot be combined with partial publication or review form replacements"));
+    scope: RecoveryScope<'_>,
+    store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    proof: &super::super::CandidateProof,
+    publish: &mut impl FnMut(bool, Option<&RecoveryPublicationReceipt>) -> Result<Value>,
+) -> Result<Value> {
+    let field = if request.partial {
+        "publish-partial"
+    } else {
+        "evidence"
+    };
+    let invalid = |message: &str| Error::validation_invalid_argument(field, message, None, None);
+    if request.review_form.is_some() || !request.review_overrides.is_empty() {
+        return Err(invalid(
+            "explicit publication scope cannot be combined with review form replacements",
+        ));
     }
-    let id = super::super::resolve_cook_continuation_run_id(id)?;
-    let recipe = super::super::load_recipe_for_attempt(&id)?
-        .ok_or_else(|| invalid("a durable Cook recipe is required"))?;
-    let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
-    let proof = super::super::candidate_proof(&id)?;
-    let aggregate = store.read_aggregate(&id)?;
+    let aggregate = store.read_aggregate(id)?;
     let form = super::super::cook::review_form_from_aggregate(&aggregate)?
         .ok_or_else(|| invalid("a recorded review form is required"))?;
-    form.validate(title_policy_for_recipe(&recipe, &id))?;
+    form.validate(title_policy_for_recipe(recipe, id))?;
     let reason = form
         .incomplete_reason()
-        .ok_or_else(|| invalid("the agent must have declared incomplete acceptance"))?;
-    if proof.scope == super::super::CandidateScope::Partial {
-        return Err(invalid(
-            "an already partially published candidate cannot be attested as complete",
-        ));
+        .ok_or_else(|| invalid("the agent must declare incomplete with remaining scope"))?;
+    let record = store.read_record(id)?;
+    if let RecoveryScope::OperatorAccepted(evidence) = scope {
+        if proof.scope == super::super::CandidateScope::Partial {
+            return Err(invalid(
+                "an already partially published candidate cannot be attested as complete",
+            ));
+        }
+        let receipt = RecoveryPublicationReceipt {
+            key: "operator_acceptance",
+            excludes: "partial_delivery",
+            value: json!({
+                "evidence": evidence,
+                "remaining_scope": reason,
+                "promotion": proof.promotion,
+            }),
+        };
+        if record
+            .metadata
+            .get(receipt.key)
+            .is_some_and(|value| value != &receipt.value)
+        {
+            return Err(invalid(
+                "durable metadata already contains a different operator acceptance",
+            ));
+        }
+        let value = publish(preflight, Some(&receipt))?;
+        return Ok(if preflight && value["status"] == "validated" {
+            json!({"status": "validated", "operator_verified": true, "evidence": evidence})
+        } else {
+            value
+        });
     }
-    let record = store.read_record(&id)?;
-    let receipt = RecoveryPublicationReceipt {
-        run_id: id.clone(),
-        key: "operator_acceptance",
-        excludes: "partial_delivery",
-        value: json!({
-            "evidence": evidence,
-            "remaining_scope": reason,
-            "promotion": proof.promotion,
-        }),
+    let RecoveryScope::Partial(tracker) = scope else {
+        unreachable!("recorded scope does not prepare a new receipt");
     };
-    if record
-        .metadata
-        .get(receipt.key)
-        .is_some_and(|value| value != &receipt.value)
-    {
-        return Err(invalid(
-            "durable metadata already contains a different operator acceptance",
-        ));
-    }
-    let value = recover_cook_pr_with_receipt(
-        &id,
-        None,
-        Vec::new(),
-        None,
-        preflight,
-        backend,
-        Some(&receipt),
-    )?;
-    if preflight && value["status"] == "validated" {
-        return Ok((
-            json!({"status": "validated", "operator_verified": true, "evidence": evidence}),
-            0,
-        ));
-    }
-    let code = i32::from(!matches!(
-        value["status"].as_str(),
-        Some("review_ready" | "draft_published")
-    ));
-    Ok((value, code))
-}
-
-/// Explicit partial recovery preserves the provider verdict and records its remainder.
-pub(crate) fn publish_partial_cook(
-    id: &str,
-    request: &super::super::CookPublishRequest,
-    preflight: bool,
-) -> Result<(Value, i32)> {
-    publish_partial_cook_with(
-        id,
-        request,
-        preflight,
-        &mut RealAgentTaskPrFinalizationBackend,
-        &mut partial_tracker_command,
-    )
-}
-
-pub(crate) fn publish_partial_cook_with<B: AgentTaskPrFinalizationBackend>(
-    id: &str,
-    request: &super::super::CookPublishRequest,
-    preflight: bool,
-    backend: &mut B,
-    tracker: &mut dyn FnMut(&[&str]) -> Result<String>,
-) -> Result<(Value, i32)> {
-    if request.review_form.is_some() || !request.review_overrides.is_empty() {
-        return Err(Error::validation_invalid_argument(
-            "publish-partial",
-            "partial publication must retain the agent review form unchanged",
-            None,
-            None,
-        ));
-    }
-    let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
-    let recipe = super::super::load_recipe_for_attempt(id)?.ok_or_else(|| {
-        Error::validation_invalid_argument(
-            "publish-partial",
-            "a durable Cook recipe is required",
-            None,
-            None,
-        )
-    })?;
-    let proof = super::super::candidate_proof(id)?;
-    let aggregate = store.read_aggregate(id)?;
-    let form = super::super::cook::review_form_from_aggregate(&aggregate)?.ok_or_else(|| {
-        Error::validation_invalid_argument(
-            "publish-partial",
-            "a recorded review form is required",
-            None,
-            None,
-        )
-    })?;
-    form.validate(title_policy_for_recipe(&recipe, id))?;
-    let reason = form.incomplete_reason().ok_or_else(|| {
-        Error::validation_invalid_argument(
-            "publish-partial",
-            "the agent must declare incomplete with remaining scope",
-            None,
-            None,
-        )
-    })?;
+    // Partial publication preserves the agent's incomplete verdict.
     let source = recipe
         .source_refs
         .iter()
@@ -163,7 +85,6 @@ pub(crate) fn publish_partial_cook_with<B: AgentTaskPrFinalizationBackend>(
         })?;
     let issue = crate::agent_task_notify::tracker::github_issue_ref(source).unwrap();
     let repo = format!("{}/{}", issue.owner, issue.repo);
-    let record = store.read_record(id)?;
     if matches!(
         proof.scope,
         super::super::CandidateScope::OperatorAccepted { .. }
@@ -176,7 +97,6 @@ pub(crate) fn publish_partial_cook_with<B: AgentTaskPrFinalizationBackend>(
         ));
     }
     let receipt = |url: &str| RecoveryPublicationReceipt {
-        run_id: id.to_string(),
         key: "partial_delivery",
         excludes: "operator_acceptance",
         value: json!({"follow_up_url": url, "remaining_scope": reason, "source": source}),
@@ -184,23 +104,12 @@ pub(crate) fn publish_partial_cook_with<B: AgentTaskPrFinalizationBackend>(
     // Validate with the source URL as a stand-in before creating a follow-up.
     // The actual tracker URL is validated again as part of publication.
     if preflight || record.metadata.get("partial_delivery").is_none() {
-        let value = recover_cook_pr_with_receipt(
-            id,
-            None,
-            Vec::new(),
-            None,
-            true,
-            backend,
-            Some(&receipt(source)),
-        )?;
+        let value = publish(true, Some(&receipt(source)))?;
         if value["status"] != "validated" {
-            return Ok((value, 1));
+            return Ok(value);
         }
         if preflight {
-            return Ok((
-                json!({"status": "validated", "remaining_scope": reason, "source": source}),
-                0,
-            ));
+            return Ok(json!({"status": "validated", "remaining_scope": reason, "source": source}));
         }
     }
     let marker = format!("<!-- homeboy-partial:{id} -->");
@@ -253,15 +162,7 @@ pub(crate) fn publish_partial_cook_with<B: AgentTaskPrFinalizationBackend>(
             .to_string(),
         }
     };
-    let value = recover_cook_pr_with_receipt(
-        id,
-        None,
-        Vec::new(),
-        None,
-        false,
-        backend,
-        Some(&receipt(&follow_up)),
-    )?;
+    let value = publish(false, Some(&receipt(&follow_up)))?;
     let pr_url = value["pr_url"].as_str().ok_or_else(|| {
         Error::validation_invalid_argument(
             "publish-partial",
@@ -288,11 +189,7 @@ pub(crate) fn publish_partial_cook_with<B: AgentTaskPrFinalizationBackend>(
             tracker(&["issue", "comment", target, "--body", &comment])?;
         }
     }
-    let code = i32::from(!matches!(
-        value["status"].as_str(),
-        Some("succeeded_partial" | "review_ready" | "draft_published")
-    ));
-    Ok((value, code))
+    Ok(value)
 }
 
 fn partial_backlink(marker: &str, source: &str, pr: &str, follow_up: &str, reason: &str) -> String {
@@ -327,7 +224,7 @@ mod tests {
     }
 }
 
-fn partial_tracker_command(args: &[&str]) -> Result<String> {
+pub(in crate::agent_task_service) fn partial_tracker_command(args: &[&str]) -> Result<String> {
     let output = std::process::Command::new("gh")
         .args(args)
         .output()

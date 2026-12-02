@@ -552,12 +552,6 @@ fn settle_missing_launch_index(
     }
 }
 
-#[cfg(test)]
-pub(crate) fn finalize_detached_cook_attempt(cook_id: &str, _attempt_run_id: &str) -> Result<()> {
-    let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
-    super::finish_cook_terminal(&store, cook_id)
-}
-
 pub(super) fn last_failed_command_result(log_path: &Path) -> Option<Value> {
     let mut file = std::fs::File::open(log_path).ok()?;
     let length = file.metadata().ok()?.len();

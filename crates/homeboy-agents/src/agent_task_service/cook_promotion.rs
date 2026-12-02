@@ -4,7 +4,7 @@
 //! (`promotion_source_in_store`/`source_worktree_path`), the durable
 //! promote-or-load boundary (`promote_attempt`/`promote_or_load_attempt_in_store`/
 //! `persisted_promotion_for_attempt`), PR finalization
-//! (`finalize_or_load_cook_pr*` and the shared `publish_cook_finalization`), the
+//! (`publish_cook_candidate`), the
 //! `cook_report` builder, and small spec helpers. These sit downstream of a
 //! terminal provider result and publish controller-owned state; grouping them
 //! keeps the promote → finalize boundary in one place.
@@ -22,10 +22,11 @@ use homeboy_core::error::posix_quote_arg;
 use homeboy_engine_primitives::content_hash;
 use homeboy_engine_primitives::shell::quote_args;
 
+use super::candidate_proof::ReplacementGateProofKind;
 use crate::agent_task_finalization::{
     finalize_pr_with_checkpoint, preflight_pr_with_backend, AgentTaskPrEvidence,
     AgentTaskPrFinalizationBackend, AgentTaskPrFinalizationOptions, AgentTaskPrRuntimeGuardrails,
-    AgentTaskPrSourceRelationship, AgentTaskPrVerification, RealAgentTaskPrFinalizationBackend,
+    AgentTaskPrSourceRelationship, AgentTaskPrVerification,
 };
 use crate::agent_task_lifecycle;
 use crate::agent_task_promotion::{
@@ -1137,7 +1138,8 @@ pub(crate) fn applied_candidate_needs_replacement_gates(
 pub fn record_replacement_gate_proof(
     run_id: &str,
     mut replacement: AgentTaskPromotionReport,
-    external_authorization: Option<String>,
+    kind: ReplacementGateProofKind,
+    authorization: String,
 ) -> Result<AgentTaskPromotionReport> {
     let original = persisted_promotion_for_attempt(run_id)?.ok_or_else(|| {
         Error::validation_invalid_argument(
@@ -1175,10 +1177,7 @@ pub fn record_replacement_gate_proof(
             None,
         ));
     }
-    if external_authorization
-        .as_deref()
-        .is_none_or(|authorization| authorization.trim().is_empty())
-    {
+    if authorization.trim().is_empty() {
         return Err(Error::validation_invalid_argument(
             "authorize_external_proof",
             "externally produced replacement gate proof requires explicit operator authorization",
@@ -1262,7 +1261,8 @@ pub fn record_replacement_gate_proof(
             "sha256": original_digest,
         },
         "reason": reason,
-        "operator_authorization": external_authorization,
+        "kind": kind,
+        "operator_authorization": authorization,
         "externally_produced": true,
 
         // `Inherit` serializes as the default in gate reports; recording the
@@ -1547,7 +1547,7 @@ const REPLACEMENT_GATE_EXECUTION_FENCES_KEY: &str = "replacement_gate_execution_
 pub(crate) fn regate_candidate_gates(
     cook_or_attempt_id: &str,
     gates: crate::agent_task_gate::VerifyGateOptions,
-    authorization: String,
+    proof: (ReplacementGateProofKind, String),
     interrupted_rerun_authorization: Option<String>,
 ) -> Result<AgentTaskPromotionReport> {
     let run_id = super::cook_recipe::resolve_cook_continuation_run_id(cook_or_attempt_id)?;
@@ -1592,7 +1592,7 @@ pub(crate) fn regate_candidate_gates(
                 &lifecycle_store,
                 &run_id,
                 gates,
-                authorization,
+                proof,
                 interrupted_rerun_authorization,
             );
             // Gates that returned, green or failing, are finished, not interrupted.
@@ -1664,7 +1664,7 @@ fn regate_candidate_gates_owned(
     lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
     run_id: &str,
     gates: crate::agent_task_gate::VerifyGateOptions,
-    authorization: String,
+    (kind, authorization): (ReplacementGateProofKind, String),
     interrupted_rerun_authorization: Option<String>,
 ) -> Result<AgentTaskPromotionReport> {
     let mut gates = gates;
@@ -1939,7 +1939,7 @@ fn regate_candidate_gates_owned(
             &authorization,
         );
     }
-    record_replacement_gate_proof(run_id, replacement, Some(authorization))
+    record_replacement_gate_proof(run_id, replacement, kind, authorization)
 }
 
 const REGATE_SUPERSEDES_FENCE_REASON: &str = "recover --regate re-runs the deterministic gates of the already-produced candidate without provider work; the interrupted execution's owner is gone, so its start fence is superseded";
@@ -2457,42 +2457,6 @@ fn normalized_changed_files(files: &[String]) -> Vec<String> {
     files
 }
 
-pub(crate) fn finalize_or_load_cook_pr_with_stores(
-    store: &super::cook_recipe::CookRecipeStore,
-    lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
-    options: &CookRequest,
-    successful_run_id: &str,
-    promotion: &AgentTaskPromotionReport,
-) -> Result<Value> {
-    finalize_or_load_cook_pr_with_backend_with_stores(
-        store,
-        lifecycle_store,
-        options,
-        successful_run_id,
-        promotion,
-        &mut RealAgentTaskPrFinalizationBackend,
-    )
-}
-
-#[cfg(test)]
-pub(crate) fn finalize_or_load_cook_pr_with_backend<B: AgentTaskPrFinalizationBackend>(
-    options: &CookRequest,
-    successful_run_id: &str,
-    promotion: &AgentTaskPromotionReport,
-    backend: &mut B,
-) -> Result<Value> {
-    let store = super::cook_recipe::CookRecipeStore::from_current_data_root()?;
-    let lifecycle_store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
-    finalize_or_load_cook_pr_with_backend_with_stores(
-        &store,
-        &lifecycle_store,
-        options,
-        successful_run_id,
-        promotion,
-        backend,
-    )
-}
-
 /// The reviewer-visible gap that requires draft publication.
 /// Automatic finalization and `recover --preflight` read this one decision,
 /// so preflight never refuses a candidate `recover` publishes as a draft.
@@ -2601,45 +2565,6 @@ pub(super) fn blocking_self_review(
     recorded_self_review(lifecycle_store, run_id, promotion).filter(|review| review.blocks())
 }
 
-pub(crate) fn finalize_or_load_cook_pr_with_backend_with_stores<
-    B: AgentTaskPrFinalizationBackend + ?Sized,
->(
-    store: &super::cook_recipe::CookRecipeStore,
-    lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
-    options: &CookRequest,
-    successful_run_id: &str,
-    promotion: &AgentTaskPromotionReport,
-    backend: &mut B,
-) -> Result<Value> {
-    let mut promotion = promotion.clone();
-    promotion.normalize_gate_outcome();
-    let failed_draft = options.finalization.publish_incomplete_draft
-        && promotion.status
-            == crate::agent_task_promotion::AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
-        && !promotion.changed_files.is_empty();
-    if !failed_draft {
-        super::candidate_proof::candidate_gate_proof(successful_run_id, &promotion)?;
-    }
-    let finalization = cook_finalization_options_with_stores(
-        store,
-        lifecycle_store,
-        options,
-        successful_run_id,
-        &promotion,
-        Vec::new(),
-        None,
-    )?;
-    publish_cook_finalization(
-        lifecycle_store,
-        successful_run_id,
-        &promotion,
-        finalization,
-        backend,
-        false,
-        None,
-    )
-}
-
 /// The one finalize-and-record tail shared by automatic Cook finalization and
 /// `--recover`. Publication persists the promotion it publishes, runs the
 /// engine, and records the receipt on the attempt's Cook delivery; a preflight
@@ -2695,6 +2620,7 @@ pub(crate) fn cook_finalization_options(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn cook_finalization_options_with_stores(
     store: &super::cook_recipe::CookRecipeStore,
     lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
@@ -2717,7 +2643,6 @@ pub(crate) fn cook_finalization_options_with_stores(
 }
 
 struct RecoveryPublicationReceipt {
-    run_id: String,
     key: &'static str,
     excludes: &'static str,
     value: Value,
@@ -3013,11 +2938,7 @@ fn terminal_form_title(
 
 #[path = "cook_partial_publication.rs"]
 mod partial_publication;
-pub(super) use partial_publication::{publish_operator_verified_cook, publish_partial_cook};
-#[cfg(test)]
-pub(super) use partial_publication::{
-    publish_operator_verified_cook_with, publish_partial_cook_with,
-};
+pub(super) use partial_publication::partial_tracker_command;
 
 /// Auditable authorship for a review form supplied outside provider execution.
 /// The Cook controller owns the surrounding deterministic dossier, while this
@@ -3063,72 +2984,165 @@ impl AgentTaskSuppliedReviewForm {
     }
 }
 
-/// Recover publication using an operator-supplied form only when the immutable
-/// candidate's historical provider outcome did not retain one.
-pub fn recover_cook_pr_with_review_form(
-    run_or_cook_id: &str,
-    request: &super::CookPublishRequest,
-    preflight: bool,
-) -> Result<Value> {
-    recover_cook_pr_with_backend_and_review_form(
-        run_or_cook_id,
-        request,
-        preflight,
-        &mut RealAgentTaskPrFinalizationBackend,
-    )
+fn failed_draft_candidate(promotion: &AgentTaskPromotionReport) -> bool {
+    promotion.status == AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
+        && !promotion.changed_files.is_empty()
 }
 
-pub fn recover_cook_pr_with_backend<B: AgentTaskPrFinalizationBackend>(
-    run_or_cook_id: &str,
-    overrides: Vec<AgentTaskReviewOverride>,
-    preflight: bool,
-    backend: &mut B,
-) -> Result<Value> {
-    recover_cook_pr_with_backend_and_review_form(
-        run_or_cook_id,
-        &super::CookPublishRequest {
-            review_overrides: overrides,
-            ..Default::default()
-        },
-        preflight,
-        backend,
-    )
+pub(super) type PartialTracker<'a> = dyn FnMut(&[&str]) -> Result<String> + 'a;
+
+enum RecoveryScope<'a> {
+    Recorded,
+    OperatorAccepted(&'a str),
+    Partial(&'a mut PartialTracker<'a>),
 }
 
-/// Publish the verified candidate with the operator's recovery inputs: a
-/// supplied review form, reviewer overrides, and a `--title` that replaces the
-/// recorded publication title (#19749).
-pub(crate) fn recover_cook_pr_with_backend_and_review_form<B: AgentTaskPrFinalizationBackend>(
-    run_or_cook_id: &str,
-    request: &super::CookPublishRequest,
-    preflight: bool,
-    backend: &mut B,
-) -> Result<Value> {
-    recover_cook_pr_with_receipt(
-        run_or_cook_id,
-        request.review_form.clone(),
-        request.review_overrides.clone(),
-        request.title.as_deref(),
-        preflight,
-        backend,
-        None,
-    )
+pub(crate) enum CookPublication<'a> {
+    Automatic(&'a CookRequest, &'a AgentTaskPromotionReport),
+    ExhaustedDraft(&'a CookRequest),
+    Recovery {
+        request: &'a super::CookPublishRequest,
+        preflight: bool,
+        tracker: &'a mut PartialTracker<'a>,
+    },
 }
 
-fn recover_cook_pr_with_receipt<B: AgentTaskPrFinalizationBackend>(
+/// Derive the proof, build the dossier, and open or load the candidate's PR.
+pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>(
     run_or_cook_id: &str,
-    review_form: Option<AgentTaskSuppliedReviewForm>,
-    overrides: Vec<AgentTaskReviewOverride>,
-    title: Option<&str>,
-    preflight: bool,
+    scope_input: CookPublication<'_>,
     backend: &mut B,
-    receipt: Option<&RecoveryPublicationReceipt>,
+    stores: CookStores<'_>,
 ) -> Result<Value> {
-    let (recipe, recovered_retry) = if super::cook_recipe::recipe_exists(run_or_cook_id)? {
-        (super::cook_recipe::load_recipe(run_or_cook_id)?, false)
-    } else if let Some(recipe) = super::cook_recipe::load_recipe_for_attempt(run_or_cook_id)? {
+    let CookStores {
+        recipe: recipe_store,
+        lifecycle: lifecycle_store,
+    } = stores;
+    let mut finalize = |run_id: &str,
+                        options: &CookRequest,
+                        promotion: &AgentTaskPromotionReport,
+                        overrides,
+                        supplied_form: Option<&AgentTaskSuppliedReviewForm>,
+                        preflight,
+                        receipt: Option<&RecoveryPublicationReceipt>| {
+        let finalization = cook_finalization_options_with_receipt(
+            recipe_store,
+            lifecycle_store,
+            options,
+            run_id,
+            promotion,
+            overrides,
+            supplied_form,
+            receipt,
+        )?;
+        if let (false, Some(submission)) = (preflight, supplied_form) {
+            persist_supplied_recovery_review_form(
+                lifecycle_store,
+                run_id,
+                submission,
+                promotion,
+                options,
+            )?;
+        }
+        publish_cook_finalization(
+            lifecycle_store,
+            run_id,
+            promotion,
+            finalization,
+            backend,
+            preflight,
+            receipt,
+        )
+    };
+    let (request, preflight, tracker) = match scope_input {
+        CookPublication::Automatic(options, promotion) => {
+            let mut promotion = promotion.clone();
+            promotion.normalize_gate_outcome();
+            if !(options.finalization.publish_incomplete_draft
+                && failed_draft_candidate(&promotion))
+            {
+                super::candidate_proof::candidate_proof_in_store(
+                    run_or_cook_id,
+                    lifecycle_store,
+                    Some(&promotion),
+                )?;
+            }
+            return finalize(
+                run_or_cook_id,
+                options,
+                &promotion,
+                Vec::new(),
+                None,
+                false,
+                None,
+            );
+        }
+        CookPublication::ExhaustedDraft(options) => {
+            if options.finalization.publish_incomplete_draft && !options.finalization.no_finalize {
+                // Newer ungated attempts must not hide the latest gate-failed candidate.
+                let recipe = recipe_store.load_recipe(run_or_cook_id)?;
+                for attempt in recipe.attempts.iter().rev() {
+                    if let Some(promotion) =
+                        persisted_promotion_for_attempt_in_store(lifecycle_store, &attempt.run_id)?
+                            .filter(failed_draft_candidate)
+                    {
+                        return finalize(
+                            &attempt.run_id,
+                            options,
+                            &promotion,
+                            Vec::new(),
+                            None,
+                            false,
+                            None,
+                        );
+                    }
+                }
+            }
+            return Ok(Value::Null);
+        }
+        CookPublication::Recovery {
+            request,
+            preflight,
+            tracker,
+        } => (request, preflight, tracker),
+    };
+    let scope = if request.partial {
+        RecoveryScope::Partial(tracker)
+    } else if let Some(evidence) = request.evidence.as_deref() {
+        if evidence.trim().is_empty() {
+            return Err(Error::validation_invalid_argument(
+                "evidence",
+                "operator-verified publication requires non-empty evidence",
+                None,
+                None,
+            ));
+        }
+        RecoveryScope::OperatorAccepted(evidence)
+    } else {
+        RecoveryScope::Recorded
+    };
+    let explicit_scope = !matches!(scope, RecoveryScope::Recorded);
+    let exact_run;
+    let run_or_cook_id = if matches!(scope, RecoveryScope::OperatorAccepted(_)) {
+        exact_run = super::cook_recipe::resolve_cook_continuation_run_id_in_store(
+            recipe_store,
+            lifecycle_store,
+            run_or_cook_id,
+        )?;
+        exact_run.as_str()
+    } else {
+        run_or_cook_id
+    };
+    let review_form = &request.review_form;
+    let (recipe, recovered_retry) = if recipe_store.recipe_exists(run_or_cook_id) {
+        (recipe_store.load_recipe(run_or_cook_id)?, false)
+    } else if let Some(recipe) = recipe_store.load_recipe_for_attempt(run_or_cook_id)? {
         (recipe, false)
-    } else if let Some(recipe) = cook_recipe_for_retry_lineage(run_or_cook_id)? {
+    } else if let Some(recipe) = (!explicit_scope)
+        .then(|| cook_recipe_for_retry_lineage(run_or_cook_id))
+        .transpose()?
+        .flatten()
+    {
         (recipe, true)
     } else {
         return Err(Error::validation_invalid_argument(
@@ -3138,18 +3152,21 @@ fn recover_cook_pr_with_receipt<B: AgentTaskPrFinalizationBackend>(
             None,
         ));
     };
-    if let Some(form) = &review_form {
+    if let Some(form) = review_form {
         form.validate(title_policy_for_recipe(&recipe, run_or_cook_id))?;
     }
-    let completed = if recovered_retry {
+    let completed = if explicit_scope || recovered_retry {
         completed_finalization_receipt_for_run(run_or_cook_id)?
     } else {
         completed_finalization_receipt_for_recovery(&recipe, run_or_cook_id)?
     };
-    if let Some(receipt) = completed {
-        return Ok(receipt);
+    if !explicit_scope {
+        if let Some(receipt) = completed {
+            return Ok(receipt);
+        }
     }
-    let run_id = if recovered_retry
+    let run_id = if explicit_scope
+        || recovered_retry
         || recipe
             .attempts
             .iter()
@@ -3175,7 +3192,7 @@ fn recover_cook_pr_with_receipt<B: AgentTaskPrFinalizationBackend>(
     // candidate, not a replacement candidate. Recover the source promotion so
     // an exact `--recover <remediation>` cannot hide that applied promotion.
     let run_id = substantive_source_for_empty_remediation(&recipe, &run_id).unwrap_or(run_id);
-    if receipt.is_some_and(|receipt| receipt.run_id != run_id) {
+    if explicit_scope && run_id != run_or_cook_id {
         return Err(Error::validation_invalid_argument(
             "run_id",
             "publication receipt must bind to the exact candidate attempt",
@@ -3183,8 +3200,8 @@ fn recover_cook_pr_with_receipt<B: AgentTaskPrFinalizationBackend>(
             None,
         ));
     }
-    let timing_store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
-        .and_then(|store| store.open_observation_initialized())
+    let timing_store = lifecycle_store
+        .open_observation_initialized()
         .map_err(|error| {
             homeboy_core::log_status!("observe", "phase timing persistence failed: {}", error);
         })
@@ -3194,19 +3211,23 @@ fn recover_cook_pr_with_receipt<B: AgentTaskPrFinalizationBackend>(
             .phase_timer(&run_id)
             .into_guard("promote.recover.finalization")
     });
-    if persisted_promotion_for_attempt(&run_id)?.is_some_and(|promotion| {
-        promotion.status == AgentTaskPromotionStatus::VerifiedNoChanges
-            && promotion.changed_files.is_empty()
-    }) {
+    if !explicit_scope {
         if let Some(receipt) = recover_verified_no_change_finalization(&recipe, &run_id)? {
             return Ok(receipt);
         }
     }
-    let promotion = super::candidate_proof(&run_id)?.promotion;
+    let proof = super::candidate_proof::candidate_proof_in_store(&run_id, lifecycle_store, None)?;
+    let promotion = &proof.promotion;
     let mut options = super::cook_recipe::reconstruct_options_without_dispatcher(&recipe)?;
     // The operator's recovery `--title` is the operator title publication
     // already ranks first; the title policy still validates it.
-    if let Some(title) = title.map(str::trim).filter(|title| !title.is_empty()) {
+    if let Some(title) = request
+        .title
+        .as_deref()
+        .filter(|_| !explicit_scope)
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+    {
         options.finalization.title = title.to_string();
     }
     if recovered_retry {
@@ -3223,34 +3244,34 @@ fn recover_cook_pr_with_receipt<B: AgentTaskPrFinalizationBackend>(
     }
     // A supplied form replaces the agent's form whatever its state; the
     // agent's form is never consulted alongside it (#16441).
-    let supplied_review_form = resolve_supplied_recovery_review_form(&run_id, review_form)?;
-    let lifecycle_store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
-    let recipe_store = super::cook_recipe::CookRecipeStore::from_current_data_root()?;
-    let finalization = cook_finalization_options_with_receipt(
-        &recipe_store,
-        &lifecycle_store,
-        &options,
-        &run_id,
-        &promotion,
-        overrides,
-        supplied_review_form.as_ref(),
-        receipt,
-    )?;
-    if let (false, Some(submission)) = (preflight, &supplied_review_form) {
-        // Record the exact validated submission before publication. A retry
-        // reuses this immutable receipt rather than losing provenance after
-        // an interrupted finalization.
-        persist_supplied_recovery_review_form(&run_id, submission, &promotion, &options)?;
+    let mut publish = |preflight, receipt: Option<&RecoveryPublicationReceipt>| {
+        if let Some(value) = &completed {
+            return Ok(value.clone());
+        }
+        let supplied_form = resolve_supplied_recovery_review_form(&run_id, review_form.clone())?;
+        finalize(
+            &run_id,
+            &options,
+            promotion,
+            request.review_overrides.clone(),
+            supplied_form.as_ref(),
+            preflight,
+            receipt,
+        )
+    };
+    if explicit_scope {
+        return partial_publication::prepare_publication_scope(
+            &run_id,
+            &recipe,
+            request,
+            preflight,
+            scope,
+            lifecycle_store,
+            &proof,
+            &mut publish,
+        );
     }
-    publish_cook_finalization(
-        &lifecycle_store,
-        &run_id,
-        &promotion,
-        finalization,
-        backend,
-        preflight,
-        receipt,
-    )
+    publish(preflight, None)
 }
 
 fn resolve_supplied_recovery_review_form(
@@ -3287,12 +3308,12 @@ fn resolve_supplied_recovery_review_form(
 }
 
 fn persist_supplied_recovery_review_form(
+    lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
     run_id: &str,
     submission: &AgentTaskSuppliedReviewForm,
     promotion: &AgentTaskPromotionReport,
     options: &CookRequest,
 ) -> Result<()> {
-    let lifecycle_store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
     lifecycle_store.compare_and_set_metadata_value(
         run_id,
         "recovery_review_form",
@@ -3361,7 +3382,9 @@ fn recover_verified_no_change_finalization(
     let Some(promotion) = persisted_promotion_for_attempt(run_id)? else {
         return Ok(None);
     };
-    if promotion.status != AgentTaskPromotionStatus::VerifiedNoChanges {
+    if promotion.status != AgentTaskPromotionStatus::VerifiedNoChanges
+        || !promotion.changed_files.is_empty()
+    {
         return Ok(None);
     }
     let aggregate = agent_task_lifecycle::read_attempt_aggregate(run_id)?;
