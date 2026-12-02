@@ -3733,7 +3733,7 @@ impl CandidateTreeMismatch {
                 "candidate_sha": self.candidate_sha,
                 "candidate_tree": self.candidate_tree,
                 "destination_tree": self.destination_tree,
-                "recovery": { "action": "fork_replacement" },
+                "recovery": { "action": "replace_checkpoint" },
             }),
         )
         .with_retryable(false)

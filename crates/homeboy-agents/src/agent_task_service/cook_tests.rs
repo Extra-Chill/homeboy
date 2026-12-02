@@ -3896,7 +3896,9 @@ fn cleared_reserve_pressure_cook_context_offers_retry() {
         let context = report.failure_context.unwrap();
         assert_eq!(
             context.recovery_step,
-            Some(super::super::CookRecoveryStep::Retry)
+            Some(super::super::CookRecoveryStep::Retry {
+                replaces_checkpoint: false
+            })
         );
     });
 }
@@ -6354,7 +6356,7 @@ fn cook_recovery_operator_feedback_reaches_dispatch_and_survives_pre_execution_f
         ) -> Result<Option<Value>> {
             assert_eq!(
                 report.step,
-                crate::agent_task_service::CookRecoveryStep::Continue
+                crate::agent_task_service::CookRecoveryStep::Continue { rearm: false }
             );
             Ok(Some(serde_json::json!({"status": "admitted"})))
         }
@@ -6439,9 +6441,11 @@ fn cook_recovery_operator_feedback_reaches_dispatch_and_survives_pre_execution_f
             assert_eq!(
                 report.step,
                 if continue_attempt {
-                    crate::agent_task_service::CookRecoveryStep::Continue
+                    crate::agent_task_service::CookRecoveryStep::Continue { rearm: false }
                 } else {
-                    crate::agent_task_service::CookRecoveryStep::Retry
+                    crate::agent_task_service::CookRecoveryStep::Retry {
+                        replaces_checkpoint: false,
+                    }
                 }
             );
             if continue_attempt {
@@ -6545,10 +6549,7 @@ fn recover_finalizes_the_candidate_of_a_child_whose_handoff_parent_was_cancelled
                 .unwrap();
         assert_eq!(exit, 0, "{report:?}");
         assert!(
-            matches!(
-                report.step,
-                CookRecoveryStep::Continue | CookRecoveryStep::Rearm
-            ),
+            matches!(report.step, CookRecoveryStep::Continue { .. }),
             "{report:?}"
         );
         assert_eq!(report.run_id, attempt);
@@ -6653,7 +6654,12 @@ fn recover_removed_runner_settles_and_dispatches_in_one_call() {
         let (report, exit) =
             crate::agent_task_service::recover_cook(cook, Default::default(), &Recovery).unwrap();
         assert_eq!(exit, 0, "{report:?}");
-        assert_eq!(report.step, CookRecoveryStep::Retry);
+        assert_eq!(
+            report.step,
+            CookRecoveryStep::Retry {
+                replaces_checkpoint: false
+            }
+        );
         assert_ne!(report.run_id, *run);
         assert_eq!(
             agent_task_lifecycle::exact_record(&report.run_id)
@@ -6754,7 +6760,9 @@ esac
         assert_eq!(plan.status, "pre_execution_failure");
         assert_eq!(
             plan.step,
-            crate::agent_task_service::CookRecoveryStep::Retry
+            crate::agent_task_service::CookRecoveryStep::Retry {
+                replaces_checkpoint: false
+            }
         );
         let request = ControlPlaneActionRequest {
             schema: CONTROL_PLANE_ACTION_REQUEST_SCHEMA.into(),
@@ -7315,7 +7323,7 @@ fn recover_takes_over_abandoned_continuation_claims() {
             assert_eq!(exit, 0);
             assert_eq!(
                 report.step,
-                crate::agent_task_service::CookRecoveryStep::Continue
+                crate::agent_task_service::CookRecoveryStep::Continue { rearm: false }
             );
             assert!(
                 recipes
@@ -7336,12 +7344,16 @@ fn zero_execution_pre_execution_failure_recovers_by_retrying_its_recipe() {
         (
             "retryable substrate failure",
             true,
-            crate::agent_task_service::CookRecoveryStep::Retry,
+            crate::agent_task_service::CookRecoveryStep::Retry {
+                replaces_checkpoint: false,
+            },
         ),
         (
             "non-retryable materialization failure",
             false,
-            crate::agent_task_service::CookRecoveryStep::Retry,
+            crate::agent_task_service::CookRecoveryStep::Retry {
+                replaces_checkpoint: false,
+            },
         ),
     ] {
         homeboy_core::test_support::with_isolated_home(|_| {
@@ -7424,7 +7436,9 @@ fn lab_pre_execution_retry_preserves_admitted_placement_and_accepts_projected_st
 
         assert_eq!(
             recover_preflight_step(&options.identity.cook_id),
-            super::super::CookRecoveryStep::Retry
+            super::super::CookRecoveryStep::Retry {
+                replaces_checkpoint: false
+            }
         );
         crate::agent_task_service::retry_admission(&options.identity.initial_run_id).unwrap();
         let source = agent_task_lifecycle::exact_record(&options.identity.initial_run_id).unwrap();
@@ -11403,7 +11417,7 @@ fn recover_selects_regate_only_for_unjudged_complete_candidates() {
         (Gate::Unavailable, CookRecoveryStep::Regate),
         (Gate::Deferred, CookRecoveryStep::Regate),
         (Gate::Skipped, CookRecoveryStep::Regate),
-        (Gate::Failed, CookRecoveryStep::Continue),
+        (Gate::Failed, CookRecoveryStep::Continue { rearm: false }),
     ] {
         with_corrected_gate_failure(false, |options, _| {
             let run = &options.identity.initial_run_id;
@@ -11486,11 +11500,15 @@ fn recover_stops_when_recovery_reproduces_the_same_deterministic_blocker() {
 
         let (first, exit) = recover(CookRecoveryRequest::default()).unwrap();
         assert_eq!(exit, 0, "{first:#?}");
-        assert_eq!(first.step, CookRecoveryStep::Continue);
+        assert_eq!(first.step, CookRecoveryStep::Continue { rearm: false });
         assert_eq!(admitted(), 1);
         // Until the admitted step re-runs the gates, nothing was reproduced.
         let plan = crate::agent_task_service::plan_cook_recovery(cook).unwrap();
-        assert_eq!(plan.step, CookRecoveryStep::Continue, "{plan:?}");
+        assert_eq!(
+            plan.step,
+            CookRecoveryStep::Continue { rearm: false },
+            "{plan:?}"
+        );
 
         // The continuation gates the same candidate and fails the same gate.
         let mut promotion =
@@ -15041,7 +15059,7 @@ fn replay_failing_before_materialization_surfaces_its_cause_and_stays_recoverabl
         assert!(context.recovery_legal, "{context:#?}");
         assert_eq!(
             context.recovery_step,
-            Some(crate::agent_task_service::CookRecoveryStep::Continue)
+            Some(crate::agent_task_service::CookRecoveryStep::Continue { rearm: false })
         );
         assert!(
             !context.recovery_reason.contains("Start a fresh Cook"),
@@ -15067,7 +15085,7 @@ fn replay_failing_before_materialization_surfaces_its_cause_and_stays_recoverabl
         assert_eq!(plan.run_id, options.identity.initial_run_id);
         assert_eq!(
             plan.step,
-            crate::agent_task_service::CookRecoveryStep::Continue
+            crate::agent_task_service::CookRecoveryStep::Continue { rearm: false }
         );
 
         // The exact attempt materializes from the recipe alone.
@@ -15081,7 +15099,7 @@ fn replay_failing_before_materialization_surfaces_its_cause_and_stays_recoverabl
 }
 
 #[test]
-fn exact_checkpoint_destination_mismatch_projects_a_fork_replacement_response() {
+fn exact_checkpoint_destination_mismatch_projects_a_replace_checkpoint_response() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let cook_id = "cook-checkpoint-destination-mismatch";
         let options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
@@ -15127,7 +15145,7 @@ fn exact_checkpoint_destination_mismatch_projects_a_fork_replacement_response() 
                 "code": "ValidationInvalidArgument",
                 "details": {
                     "field": "promotion",
-                    "recovery": { "action": "fork_replacement" },
+                    "recovery": { "action": "replace_checkpoint" },
                 },
                 "deepest_cause": {
                     "code": "validation.invalid_argument",
@@ -15154,7 +15172,7 @@ fn exact_checkpoint_destination_mismatch_projects_a_fork_replacement_response() 
 
         assert_eq!(context.phase, "promotion");
         assert!(context.legal_actions.iter().any(|action| {
-            action.action == "fork_replacement"
+            action.action == "retry"
                 && action.command
                     == format!(
                         "homeboy agent-task recover {}",
@@ -16182,7 +16200,9 @@ fn recover_retries_a_runner_cancelled_cook_but_not_an_operator_cancelled_one() {
                 "cause": "runner_job_cancelled",
                 "reason": "runner job was cancelled",
             })),
-            Some(crate::agent_task_service::CookRecoveryStep::Retry),
+            Some(crate::agent_task_service::CookRecoveryStep::Retry {
+                replaces_checkpoint: false,
+            }),
         ),
         ("cook-operator-cancelled", None, None),
     ] {
@@ -17553,7 +17573,9 @@ fn cook_lab_workspace_stage_failure_advertises_runtime_refresh_and_retry() {
         // No provider ran, so the recipe replays the attempt once repaired.
         assert_eq!(
             context.recovery_step,
-            Some(crate::agent_task_service::CookRecoveryStep::Retry)
+            Some(crate::agent_task_service::CookRecoveryStep::Retry {
+                replaces_checkpoint: false
+            })
         );
         assert!(context
             .next_actions
