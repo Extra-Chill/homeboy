@@ -55,6 +55,7 @@ fn section_content(
     dossier: &AgentTaskReviewDossier,
     title: &str,
     verification_rendered: &mut bool,
+    relationships_rendered: &mut bool,
 ) -> Option<String> {
     let words = title.to_ascii_lowercase();
     let words = words
@@ -72,7 +73,12 @@ fn section_content(
                 .to_string()
         })
     } else if has(&["issue", "issues", "tracker", "links"]) {
-        let relationships = render_source_relationships(&dossier.source_relationships);
+        let relationships = if *relationships_rendered {
+            String::new()
+        } else {
+            *relationships_rendered = true;
+            render_source_relationships(&dossier.source_relationships)
+        };
         let links = render_evidence(
             &dossier
                 .evidence
@@ -114,40 +120,70 @@ fn section_content(
     }
 }
 
+fn checked_boxes(dossier: &AgentTaskReviewDossier, lines: &[&str]) -> Vec<String> {
+    static BOX: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"^\s*(?:[-*+]|\d+[.)])\s+\[[ xX]\]\s+(.+)$").expect("valid checkbox regex")
+    });
+    lines
+        .iter()
+        .filter_map(|line| {
+            let captures = BOX.captures(line)?;
+            let label = captures[1].trim();
+            let check = dossier
+                .template_checks
+                .iter()
+                .find(|check| check.label.trim() == label && !check.evidence.trim().is_empty())?;
+            let label = prose(label);
+            let evidence = prose(&single_line_prose(&check.evidence));
+            (!label.trim().is_empty() && !evidence.trim().is_empty())
+                .then(|| format!("- [x] {label} — {evidence}"))
+        })
+        .collect()
+}
+
 fn render_template(dossier: &AgentTaskReviewDossier, template: &str) -> String {
-    let unchecked =
-        Regex::new(r"(?m)^(\s*(?:[-*+]|\d+\.)\s+)\[[xX]\]").expect("valid checklist regex");
-    let template = unchecked.replace_all(template, "${1}[ ]");
+    let template = strip_html_comments(template);
     let lines = template.lines().collect::<Vec<_>>();
     let mut output = Vec::new();
     let mut verification_rendered = false;
+    let mut relationships_rendered = false;
     let mut index = 0;
     while index < lines.len() {
         let line = lines[index];
-        output.push(line.to_string());
-        index += 1;
-        let Some(title) = heading(line) else { continue };
+        let title = heading(line);
+        index += usize::from(title.is_some());
         let end = (index..lines.len())
             .find(|&i| heading(lines[i]).is_some())
             .unwrap_or(lines.len());
-        if let Some(content) = section_content(dossier, title, &mut verification_rendered)
-            .filter(|text| !text.trim().is_empty())
-        {
-            output.push(String::new());
-            output.push(content);
-            // Never claim a repository checklist has been completed, or drop it
-            // merely because it lives in an otherwise mapped section.
-            output.extend(
-                lines[index..end]
-                    .iter()
-                    .filter(|line| line.contains("[ ]"))
-                    .map(|line| line.to_string()),
-            );
-            output.push(String::new());
-        } else {
-            output.extend(lines[index..end].iter().map(|line| line.to_string()));
+        let content = title
+            .and_then(|title| {
+                section_content(
+                    dossier,
+                    title,
+                    &mut verification_rendered,
+                    &mut relationships_rendered,
+                )
+            })
+            .filter(|text| !text.trim().is_empty());
+        let checks = checked_boxes(dossier, &lines[index..end]);
+        if content.is_some() || !checks.is_empty() {
+            if title.is_some() {
+                output.extend([line.to_string(), String::new()]);
+            }
+            if let Some(content) = content {
+                output.extend([content, String::new()]);
+            }
+            if !checks.is_empty() {
+                output.extend([checks.join("\n"), String::new()]);
+            }
         }
         index = end;
+    }
+    if !relationships_rendered && !dossier.source_relationships.is_empty() {
+        output.extend([
+            render_source_relationships(&dossier.source_relationships),
+            String::new(),
+        ]);
     }
     // A template without a verification heading must still show actual gate
     // outcomes, not just the candidate identifiers in the Cook run block.

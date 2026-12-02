@@ -408,6 +408,7 @@ fn test_review_form() -> crate::agent_task_review_dossier::AiFilledReviewForm {
         used_for: String::new(),
         evidence: Vec::new(),
         evidence_required: false,
+        template_checks: Vec::new(),
         pr_title: "fix(agent-task): guard the reload render path".to_string(),
         summary: "Close the issue by guarding the reload path.".to_string(),
         what_changed: vec!["Add a null guard in the render path.".to_string()],
@@ -16098,13 +16099,15 @@ fn run_cook_preserves_prior_failed_candidate_before_detached_dispatch() {
 fn commit_message_finalization_options(
     commit_message: &str,
 ) -> crate::agent_task_finalization::AgentTaskPrFinalizationOptions {
-    finalization_options_for_task(commit_message, None, Vec::new())
+    finalization_options_for_task(commit_message, None, Vec::new(), None, None)
 }
 
 fn finalization_options_for_task(
     commit_message: &str,
     origin: Option<&str>,
     source_refs: Vec<String>,
+    prompt: Option<&str>,
+    task_body: Option<&str>,
 ) -> crate::agent_task_finalization::AgentTaskPrFinalizationOptions {
     let recipe_context = homeboy_core::test_support::HermeticTestContext::new();
     let lifecycle_context = homeboy_core::test_support::HermeticTestContext::new();
@@ -16121,6 +16124,16 @@ fn finalization_options_for_task(
     options.finalization.title.clear();
     options.finalization.commit_message = commit_message.to_string();
     options.workspace.source_refs = source_refs;
+    let task = &mut options.identity.initial_plan.tasks[0];
+    if let Some(prompt) = prompt {
+        task.instructions = prompt.to_string();
+    }
+    if let Some(body) = task_body {
+        crate::agent_task_prompt_template::merge_homeboy_facts(
+            task,
+            serde_json::json!({ "task_source": { "body": body } }),
+        );
+    }
     if let Some(origin) = origin {
         git_output(target.path(), &["init", "-q"]).expect("init destination checkout");
         git_output(target.path(), &["remote", "add", "origin", origin]).expect("add origin");
@@ -16154,6 +16167,60 @@ fn finalization_options_for_task(
         None,
     )
     .expect("build finalization options")
+}
+
+#[test]
+fn agent_task_review_dossier_keeps_explicit_closures_without_repro() {
+    use crate::agent_task_review_dossier::{
+        render_review_dossier_for_worktree, AgentTaskReviewRepro,
+    };
+
+    let issue = "https://github.com/Extra-Chill/homeboy/issues/7";
+    for (prompt, task_body, expected) in [
+        (
+            Some("Implement the change.\n\nCloses #7"),
+            None,
+            "Closes #7",
+        ),
+        (None, Some("Fixes #7."), "Closes #7"),
+        (
+            Some("Resolves https://github.com/Extra-Chill/homeboy/issues/7."),
+            None,
+            "Closes #7",
+        ),
+        (Some(issue), None, "Refs #7"),
+    ] {
+        let mut options = finalization_options_for_task(
+            "",
+            Some("https://github.com/Extra-Chill/homeboy.git"),
+            vec![issue.into()],
+            prompt,
+            task_body,
+        );
+        assert_eq!(
+            options.review_dossier.repro,
+            Some(AgentTaskReviewRepro::None)
+        );
+        assert!(crate::agent_task_finalization::settle_task_proof(
+            &mut options.review_dossier
+        ));
+        let worktree = tempfile::tempdir().unwrap();
+        std::fs::write(
+            worktree.path().join("PULL_REQUEST_TEMPLATE.md"),
+            "## Summary\n",
+        )
+        .unwrap();
+        let body = render_review_dossier_for_worktree(
+            &options.review_dossier,
+            &options.review_profile,
+            worktree.path(),
+        );
+        let issue_lines = body
+            .lines()
+            .filter(|line| line.ends_with(" #7"))
+            .collect::<Vec<_>>();
+        assert_eq!(issue_lines, [expected], "{body}");
+    }
 }
 
 #[test]

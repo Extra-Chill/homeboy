@@ -191,6 +191,8 @@ pub struct AgentTaskReviewDossier {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_relationships: Vec<AgentTaskReviewIssueRelationship>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub template_checks: Vec<AgentTaskReviewTemplateCheck>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overrides: Vec<AgentTaskReviewOverride>,
     /// Files a remediation attempt changed outside the original candidate's
     /// files and the conflict or gate-failure paths it was dispatched to fix.
@@ -295,6 +297,18 @@ pub enum AgentTaskReviewIssueRelationshipKind {
 pub struct AgentTaskReviewIssueRelationship {
     pub kind: AgentTaskReviewIssueRelationshipKind,
     pub reference: String,
+    /// An explicit closing instruction from the admitted task, not inferred from its URL.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub explicit_close: bool,
+}
+
+/// An agent-checked PR template box and the observation supporting it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentTaskReviewTemplateCheck {
+    #[serde(deserialize_with = "prose_field")]
+    pub label: String,
+    #[serde(deserialize_with = "prose_field")]
+    pub evidence: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -360,6 +374,11 @@ pub fn review_form_output_declaration(
                     }
                 } },
                 "evidence_required": { "type": "boolean" },
+                "template_checks": { "type": "array", "description": "Optional PR template boxes you actually checked. Use the exact box label (without the checkbox marker) and name the evidence you observed. Omit unchecked or unsupported boxes.", "items": {
+                    "type": "object", "required": ["label", "evidence"], "properties": {
+                        "label": { "type": "string" }, "evidence": { "type": "string" }
+                    }
+                } },
                 "summary": { "type": "string" },
                 "what_changed": {
                     "type": "array",
@@ -479,6 +498,8 @@ pub struct AiFilledReviewForm {
     pub evidence: Vec<AgentTaskReviewEvidence>,
     #[serde(default)]
     pub evidence_required: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub template_checks: Vec<AgentTaskReviewTemplateCheck>,
     /// Specific title of the verified change, rather than a task or repository label.
     #[serde(default)]
     pub pr_title: String,
@@ -2464,9 +2485,42 @@ pub fn task_issue_relationship(
             source_ref.to_string(),
         ),
     };
-    let relationship = AgentTaskReviewIssueRelationship { kind, reference };
+    let relationship = AgentTaskReviewIssueRelationship {
+        kind,
+        reference,
+        explicit_close: false,
+    };
     validate_issue_relationship(&relationship).ok()?;
     Some(relationship)
+}
+
+/// Extract closing directives from an admitted prompt or task body. URLs must
+/// resolve to issues in the publication repository; bare `#N` is local.
+pub(crate) fn explicit_task_closures<'a>(
+    instructions: &'a str,
+    destination: Option<&'a homeboy_core::git::release_download::GitHubRepo>,
+) -> impl Iterator<Item = AgentTaskReviewIssueRelationship> + 'a {
+    static CLOSING: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:closes|fixes|resolves)\s+`?(#[0-9]+\b|https://[^\s<>()`\]]+)")
+            .expect("valid task closing directive regex")
+    });
+    CLOSING
+        .captures_iter(instructions)
+        .filter_map(move |captures| {
+            let target = captures[1].trim_end_matches(['.', ',', ';', ':']);
+            if target.starts_with('#') {
+                return Some(AgentTaskReviewIssueRelationship {
+                    kind: AgentTaskReviewIssueRelationshipKind::Closes,
+                    reference: target.to_string(),
+                    explicit_close: true,
+                });
+            }
+            let mut relationship = task_issue_relationship(target, destination)?;
+            (relationship.kind == AgentTaskReviewIssueRelationshipKind::Closes).then(|| {
+                relationship.explicit_close = true;
+                relationship
+            })
+        })
 }
 
 /// Reconcile source relationships with the PR being updated. Its own source
@@ -2491,6 +2545,7 @@ pub fn reconcile_existing_pr_relationships(
         let relationship = AgentTaskReviewIssueRelationship {
             kind: AgentTaskReviewIssueRelationshipKind::Closes,
             reference: captures[1].to_string(),
+            explicit_close: false,
         };
         if validate_issue_relationship(&relationship).is_ok()
             && !relationships
@@ -2602,6 +2657,7 @@ mod tests {
         Some(AgentTaskReviewIssueRelationship {
             kind,
             reference: reference.into(),
+            explicit_close: false,
         })
     }
 
@@ -2722,6 +2778,7 @@ mod tests {
             validate_issue_relationship(&AgentTaskReviewIssueRelationship {
                 kind: AgentTaskReviewIssueRelationshipKind::Closes,
                 reference: "https://linear.app/team/issue/HB-1".into(),
+                explicit_close: false,
             })
             .is_err()
         );
@@ -2891,7 +2948,9 @@ mod tests {
             source_relationships: vec![AgentTaskReviewIssueRelationship {
                 kind: AgentTaskReviewIssueRelationshipKind::Closes,
                 reference: "#8058".into(),
+                explicit_close: false,
             }],
+            template_checks: Vec::new(),
             overrides: Vec::new(),
             out_of_scope_changes: Vec::new(),
             self_review: None,
@@ -2973,7 +3032,15 @@ mod tests {
                 .map(str::to_string)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(headings(&body), headings(fixture));
+        assert_eq!(
+            headings(&body),
+            [
+                "## Related issues",
+                "## How AI was used in this PR",
+                "## Proposed Changes",
+                "## Testing Instructions",
+            ]
+        );
         for expected in [
             "Closes #8058",
             "Implemented the rendering change",
@@ -2982,9 +3049,6 @@ mod tests {
             "Add dossier",
             "Changes output",
             "cargo test dossier",
-            "Keep this repository-specific prompt.",
-            "- [ ] Reviewed the change",
-            "- [ ] Updated documentation",
         ] {
             assert!(body.contains(expected), "missing {expected}: {body}");
         }
@@ -2992,6 +3056,8 @@ mod tests {
             "Publication identity:",
             "Measurement evidence is missing:",
             "- [x]",
+            "- [ ]",
+            "Keep this repository-specific prompt.",
             "wrong docs template",
             "wrong root template",
         ] {
@@ -3007,6 +3073,50 @@ mod tests {
             body,
             render_review_dossier_for_worktree(&value, &profile, worktree.path())
         );
+    }
+
+    #[test]
+    fn worktree_template_omits_placeholders_and_renders_only_evidenced_checks() {
+        let worktree = tempfile::tempdir().unwrap();
+        let mut value = dossier();
+        value.template_checks = serde_json::from_value(serde_json::json!([
+            {"label": "Rendered output", "evidence": "Compared the generated PR body."},
+            {"label": "Local CI", "evidence": "  "},
+            {"label": "Not in the template", "evidence": "Should not be published."}
+        ]))
+        .unwrap();
+        std::fs::write(
+            worktree.path().join("PULL_REQUEST_TEMPLATE.md"),
+            "<!-- top-level instructions -->\n\
+             ## Summary\n<!-- Describe this change. -->\n- [ ] Updated docs\n\
+             ## Empty section\n\n\
+             ## How I found it\n<!--\n## Hidden heading\nWrite how you found it.\n-->\n\
+             ## Type of change\n- [x] Bug fix\n- [ ] Feature\n\
+             ## Tested against\n- [ ] Rendered output\n- [ ] Local CI\n",
+        )
+        .unwrap();
+        let body = render_review_dossier_for_worktree(&value, &default_profile(), worktree.path());
+        assert!(body.contains("## Summary\n\nAdd dossier"), "{body}");
+        assert!(
+            body.contains(
+                "## Tested against\n\n- [x] Rendered output — Compared the generated PR body."
+            ),
+            "{body}"
+        );
+        for forbidden in [
+            "<!--",
+            "-->",
+            "Hidden heading",
+            "Empty section",
+            "How I found it",
+            "Type of change",
+            "Bug fix",
+            "Local CI",
+            "Should not be published",
+            "[ ]",
+        ] {
+            assert!(!body.contains(forbidden), "unexpected {forbidden}: {body}");
+        }
     }
 
     #[test]
@@ -3035,6 +3145,7 @@ mod tests {
             used_for: String::new(),
             evidence: Vec::new(),
             evidence_required: false,
+            template_checks: Vec::new(),
             pr_title: "fix(agent-task): guard the reload render path".into(),
             summary: "Fix the widget so it renders on reload.".into(),
             what_changed: vec!["Guard the null path in render().".into()],
@@ -3623,6 +3734,7 @@ mod tests {
         value.source_relationships = vec![AgentTaskReviewIssueRelationship {
             kind: AgentTaskReviewIssueRelationshipKind::Closes,
             reference: "#16247".into(),
+            explicit_close: false,
         }];
         value.summary = "Cook PR bodies now say `Closes #N` when the task URL is an issue in the destination repository, so GitHub closes it on merge.".into();
         value.what_changed = vec![
@@ -4077,6 +4189,7 @@ mod tests {
             .push(AgentTaskReviewIssueRelationship {
                 kind: AgentTaskReviewIssueRelationshipKind::RelatesTo,
                 reference: "owner/repo#9".into(),
+                explicit_close: false,
             });
         let body = render_review_dossier(&value, &default_profile());
         assert_eq!(body, render_review_dossier(&value, &default_profile()));

@@ -389,14 +389,17 @@ fn manual_finalization_options(
             .map(|reference| AgentTaskReviewIssueRelationship {
                 kind: AgentTaskReviewIssueRelationshipKind::Closes,
                 reference,
+                explicit_close: true,
             })
             .chain(args.relates_to.iter().cloned().map(|reference| {
                 AgentTaskReviewIssueRelationship {
                     kind: AgentTaskReviewIssueRelationshipKind::RelatesTo,
                     reference,
+                    explicit_close: false,
                 }
             }))
             .collect(),
+        template_checks: Vec::new(),
         overrides: args
             .review_overrides
             .iter()
