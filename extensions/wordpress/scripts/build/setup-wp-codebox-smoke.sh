@@ -74,6 +74,10 @@ cat > "${FAKE_BIN}/curl" <<SH
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [ -n "\${FAKE_CURL_PROBE_LOG:-}" ] && [ "\$#" -ge 2 ] && [ "\${1}" = "-fsIL" ]; then
+    printf '%s\n' "\${2}" >> "\${FAKE_CURL_PROBE_LOG}"
+fi
+
 if [ "\${FAKE_WP_CODEBOX_RELEASE_MISSING:-}" = "1" ]; then
     if [ "\$#" -ge 2 ] && [ "\${1}" = "-fsIL" ]; then
         exit 22
@@ -200,6 +204,47 @@ if [ "$("${wp_codebox_bin}")" != "wp-codebox release stub" ]; then
     echo "Expected wp-codebox wrapper to execute release artifact CLI" >&2
     exit 1
 fi
+
+# Release availability comes from the pinned release itself, not a platform
+# list: a published asset installs the release artifact; an absent one selects
+# the managed source ref before any download is attempted.
+PUBLISHED_PIN="$(jq -r '.wp_codebox.ref' "${ROOT_DIR}/wordpress.json")"
+for availability_case in published:release absent:source; do
+    availability="${availability_case%%:*}"
+    expected_stub="wp-codebox ${availability_case#*:} stub"
+    availability_dir="${TMPDIR}/availability-${availability}"
+    mkdir -p "${availability_dir}"
+    (
+        cd "${EXTENSION_DIR}"
+        export HOME="${availability_dir}/home"
+        export PATH="${FAKE_BIN}:${NODE_BIN_DIR}:/usr/bin:/bin:/usr/sbin:/sbin"
+        export GITHUB_ENV="${availability_dir}/github-env"
+        export HOMEBOY_WP_CODEBOX_INSTALL_DIR="${availability_dir}/install"
+        export FAKE_CURL_PROBE_LOG="${availability_dir}/probes"
+        export FAKE_WP_CODEBOX_VERSION="${PUBLISHED_PIN#v}"
+        export FAKE_WP_CODEBOX_SOURCE_VERSION="${PUBLISHED_PIN#v}"
+        if [ "${availability}" = "absent" ]; then
+            export FAKE_WP_CODEBOX_RELEASE_MISSING=1
+        fi
+        bash "${ROOT_DIR}/scripts/build/setup.sh" > "${availability_dir}/setup.out" 2>&1
+    )
+    availability_bin="$(grep '^HOMEBOY_WP_CODEBOX_BIN=' "${availability_dir}/github-env" | tail -n 1 | cut -d= -f2-)"
+    if [ "$(PATH="${FAKE_BIN}:${NODE_BIN_DIR}:/usr/bin:/bin:/usr/sbin:/sbin" "${availability_bin}")" != "${expected_stub}" ]; then
+        echo "Expected ${availability} release artifact to install '${expected_stub}'" >&2
+        cat "${availability_dir}/setup.out" >&2
+        exit 1
+    fi
+    if ! grep -q "^https://github.com/Automattic/wp-codebox/releases/download/${PUBLISHED_PIN}/wp-codebox-cli-.*\.tar\.gz$" "${availability_dir}/probes"; then
+        echo "Expected setup to probe the pinned release asset for availability" >&2
+        cat "${availability_dir}/probes" >&2
+        exit 1
+    fi
+    if [ "${availability}" = "absent" ] && ! grep -q "WP Codebox publishes no release artifact for .*; using managed source ref ${PUBLISHED_PIN}" "${availability_dir}/setup.out"; then
+        echo "Expected an absent release artifact to select the managed source ref" >&2
+        cat "${availability_dir}/setup.out" >&2
+        exit 1
+    fi
+done
 
 # A runnable global workspace package must not shadow an already-current
 # managed release, and the no-op path must not contact the release authority.
