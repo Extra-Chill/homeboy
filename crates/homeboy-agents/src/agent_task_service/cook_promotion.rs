@@ -5599,7 +5599,7 @@ pub(crate) fn cook_failure_context_with_probe_policy(
 /// Project the first failed controller-owned gate into the Cook-wide bounded
 /// cause. Provider output is evidence of candidate production, not the cause
 /// after promotion has reached deterministic verification.
-fn gate_failure_diagnostic(promotion: &Value, run_id: &str) -> Option<Value> {
+pub(super) fn gate_failure_diagnostic(promotion: &Value, run_id: &str) -> Option<Value> {
     let gate = promotion
         .get("deterministic_gates")
         .or_else(|| promotion.get("gate_results"))
