@@ -417,6 +417,7 @@
     ]
   },
   "test": {
+    "no_tests_applicable": {},
     "portable_env": {
       "keys": [
         "HOMEBOY_TEST_INVENTORY_ONLY",
