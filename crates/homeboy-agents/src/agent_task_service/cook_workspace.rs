@@ -644,7 +644,7 @@ pub(super) fn preflight_cook_workspace_base_ancestry_with_provider(
     let native_owned = matches!(
         native_cook_destination_record(options)?,
         Some(record)
-            if record.state == homeboy_core::worktree::TaskWorktreeState::Active
+            if record.state.holds_checkout()
                 && std::fs::canonicalize(&record.worktree_path).ok().as_deref()
                     == std::fs::canonicalize(target).ok().as_deref()
     );

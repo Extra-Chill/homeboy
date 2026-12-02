@@ -16,9 +16,9 @@ use std::path::Path;
 use super::reaping;
 use super::store_ops::{remove_with_store_until, workspace_claim_store_for_worktrees};
 use super::types::{
-    TaskWorktreeRecord, TaskWorktreeState, WorktreeReclaimCandidate, WorktreeReclaimCounts,
-    WorktreeReclaimOptions, WorktreeReclaimOutput, WorktreeReclaimRemoved, WorktreeReclaimSkipped,
-    WorktreeRemoveOptions, WorktreeStaleLeaseRelease,
+    TaskWorktreeRecord, WorktreeReclaimCandidate, WorktreeReclaimCounts, WorktreeReclaimOptions,
+    WorktreeReclaimOutput, WorktreeReclaimRemoved, WorktreeReclaimSkipped, WorktreeRemoveOptions,
+    WorktreeStaleLeaseRelease,
 };
 use crate::error::Result;
 
@@ -117,7 +117,7 @@ pub(super) fn reclaim_with_store(
     let records: Vec<TaskWorktreeRecord> = super::list_with_store(store_dir)?
         .worktrees
         .into_iter()
-        .filter(|record| record.state == TaskWorktreeState::Active)
+        .filter(|record| record.state.holds_checkout())
         .take(options.limit.max(1))
         .collect();
 

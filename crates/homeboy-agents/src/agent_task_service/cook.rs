@@ -700,7 +700,7 @@ pub(super) fn finalize_cook_destination_worktree(
     let Some(owner) = record
         .run_id
         .clone()
-        .filter(|_| record.state == homeboy_core::worktree::TaskWorktreeState::Active)
+        .filter(|_| record.state.holds_checkout())
     else {
         return Ok(());
     };

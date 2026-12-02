@@ -73,7 +73,7 @@ fn foreign_destination_owner(
     else {
         return Ok(None);
     };
-    if record.id != handle || record.state != homeboy_core::worktree::TaskWorktreeState::Active {
+    if record.id != handle || !record.state.holds_checkout() {
         return Ok(None);
     }
     let Some(owner) = record

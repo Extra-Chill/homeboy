@@ -1401,7 +1401,7 @@ fn native_worktree_path(path: &Path) -> Result<Option<homeboy_core::worktree::Ta
         .worktrees
         .into_iter()
         .find(|record| {
-            record.state == homeboy_core::worktree::TaskWorktreeState::Active
+            record.state.holds_checkout()
                 && Path::new(&record.worktree_path)
                     .canonicalize()
                     .unwrap_or_else(|_| PathBuf::from(&record.worktree_path))
