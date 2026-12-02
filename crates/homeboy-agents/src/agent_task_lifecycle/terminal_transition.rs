@@ -110,6 +110,12 @@ pub enum AgentTaskAdvance {
     ExecutionPlacement,
     /// Hand promotion custody to this process with its progress.
     PromotionProgress,
+    /// Reserve provider execution or hand its custody to the child process.
+    ProviderExecution,
+    /// Claim, supersede or release a replacement gate fence and its custody.
+    ReplacementGate,
+    /// Start, interrupt or close adoption without changing run state.
+    CandidateAdoption,
 }
 
 impl AgentTaskAdvance {
@@ -127,6 +133,9 @@ impl AgentTaskAdvance {
             Self::CookContinuation => "cook_continuation",
             Self::ExecutionPlacement => "execution_placement",
             Self::PromotionProgress => "promotion_progress",
+            Self::ProviderExecution => "provider_execution",
+            Self::ReplacementGate => "replacement_gate",
+            Self::CandidateAdoption => "candidate_adoption",
         }
     }
 
@@ -226,7 +235,12 @@ impl AgentTaskAdvance {
                 || prepared.state() != stored.state()
                 || handoff_state(prepared) != Some(AgentTaskLabHandoffState::Expired))
             .then_some("only a cancelled run's Lab handoff can expire"),
-            Self::CookContinuation | Self::ExecutionPlacement | Self::PromotionProgress => {
+            Self::CookContinuation
+            | Self::ExecutionPlacement
+            | Self::PromotionProgress
+            | Self::ProviderExecution
+            | Self::ReplacementGate
+            | Self::CandidateAdoption => {
                 ownership_change(stored, prepared)
                     .is_some()
                     .then_some("this transition cannot change run state or ownership")

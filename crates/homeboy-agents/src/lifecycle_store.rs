@@ -52,7 +52,7 @@ impl Drop for LifecycleLockGuard {
 /// `mutate_record` or `commit_record` caller cannot change those fields.
 pub(crate) struct SealedWrite(());
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl SealedWrite {
     /// Seeds fixtures directly; production code gets one only from a typed
     /// transition.

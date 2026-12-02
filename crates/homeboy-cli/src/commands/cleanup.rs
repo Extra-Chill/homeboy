@@ -36,7 +36,7 @@ pub use homeboy_command_contract::cleanup::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::runs::{runs_resources, RunsOutput, RunsResourcesArgs, RunsResourcesOutput};
+use super::runs::{cleanup_executor_evidence, ExecutorEvidenceCleanup};
 use super::utils::response::{CommandActionableMetadata, CommandNextAction, CommandNextActionKind};
 use super::CmdResult;
 
@@ -2690,19 +2690,7 @@ fn run_cleanup_category(
                             terminal_only: true,
                         },
                     )?;
-                    let resources = runs_resources(RunsResourcesArgs {
-                        cleanup_plan: true,
-                        apply: false,
-                        cleanup_root: None,
-                        limit: 1000,
-                        ..RunsResourcesArgs::default()
-                    })?
-                    .0;
-                    let RunsOutput::Resources(resources) = resources else {
-                        return Err(homeboy::core::Error::internal_unexpected(
-                            "runs resources returned unexpected output",
-                        ));
-                    };
+                    let resources = cleanup_executor_evidence(apply, policy.scan_limit())?;
                     persisted_artifacts_category(persisted, resources, apply)
                         .map(|category| vec![category])
                 },
@@ -4857,56 +4845,30 @@ fn task_worktrees_category(
 
 fn persisted_artifacts_category(
     persisted: runs_service::PersistedArtifactCleanupOutcome,
-    resources: RunsResourcesOutput,
+    resources: ExecutorEvidenceCleanup,
     apply: bool,
 ) -> homeboy::core::Result<CleanupInventoryCategory> {
-    let resource_cleanup_candidates = resources
-        .cleanup
-        .as_ref()
-        .map(|cleanup| cleanup.candidate_count)
-        .unwrap_or(0);
     // The full index grows with every run (thousands of records); the sweep
     // carries counts and the command that lists them, keeping category
     // evidence bounded.
-    let output = serde_json::json!({
-        "persisted_artifacts": persisted,
-        "resource_lifecycle": {
-            "resource_count": resources.resource_count,
-            "actionable_count": resources.actionable_count,
-            "cleanup_eligible_count": resources.cleanup_eligible_count,
-            "cleanup_candidate_count": resource_cleanup_candidates,
-            "detail_command": "homeboy runs resources --cleanup-plan --cleanup-eligible",
-        },
-    });
-    Ok(CleanupInventoryCategory {
-        category: PERSISTED_RUN_ARTIFACTS_METADATA.category.to_string(),
-        canonical_cleanup_command: PERSISTED_RUN_ARTIFACTS_METADATA
-            .canonical_cleanup_command(apply),
-        specialist_command: PERSISTED_RUN_ARTIFACTS_METADATA
-            .specialist_command(apply)
-            .to_string(),
-        included: true,
-        skipped: false,
-        skip_reason: None,
-        failure: None,
-        outcome: "completed".to_string(),
-        inventory_completeness: "complete".to_string(),
-        timeout_ms: 0,
-        last_progress: None,
-        continuation_command: PERSISTED_RUN_ARTIFACTS_METADATA
-            .specialist_command(apply)
-            .to_string(),
-        cleanup_run_ref: None,
-        candidate_count: persisted.planned_record_count + resource_cleanup_candidates,
-        applied_count: persisted.removed_record_count,
-        skipped_count: persisted.skipped_count,
-        reconciliation_blocker_count: 0,
-        reconciliation_command: None,
-        unsatisfied_native_contract_count: 0,
+    let metrics = CleanupCategoryMetrics {
+        candidate_count: persisted.planned_record_count + resources.cleanup_candidate_count,
+        applied_count: persisted.removed_record_count + resources.applied_count,
+        skipped_count: persisted.skipped_count + resources.skipped_count,
         estimated_bytes: persisted.totals.planned_size_bytes,
         reclaimed_bytes: persisted.totals.removed_size_bytes,
-        output,
-    })
+    };
+    let mut category = category_from_output(
+        PERSISTED_RUN_ARTIFACTS_METADATA,
+        apply,
+        metrics,
+        serde_json::json!({
+            "persisted_artifacts": persisted,
+            "resource_lifecycle": resources,
+        }),
+    )?;
+    category.continuation_command = category.canonical_cleanup_command.clone();
+    Ok(category)
 }
 
 fn save_remote_workspace_cursors(
@@ -5669,59 +5631,81 @@ mod tests {
 
     use super::*;
 
-    /// The Lab's resource index (5,692 records) made this category's evidence
-    /// 6 MB, past the 4 MiB category output cap, so every retention pass
-    /// failed to parse it. Evidence stays the same size as the index grows.
     #[test]
-    fn persisted_artifacts_category_evidence_is_independent_of_index_size() {
-        let record: homeboy::core::resource_lifecycle_index::ResourceLifecycleRecord =
-            serde_json::from_value(json!({
-                "owner": "agent-task.executor-evidence", "run_id": "run-1",
-                "kind": "executor_evidence_directory", "path": "/tmp/run-1",
-                "root_bound": "/tmp", "status": "cleanup_pending",
-                "cleanup_policy": "delete_after_ttl", "evidence_retention": "metadata",
-                "ttl": "P30D", "cleanup_intent": "dry_run",
-            }))
-            .expect("resource record");
-        let evidence = |count: usize| {
-            let category = persisted_artifacts_category(
-                runs_service::PersistedArtifactCleanupOutcome {
-                    dry_run: false,
-                    artifact_root: "/tmp".into(),
-                    older_than_days: 30,
-                    totals: homeboy::core::engine::temp::CleanupSizeTotals {
-                        inspected_count: 0,
-                        planned_size_bytes: 0,
-                        removed_size_bytes: 0,
-                    },
-                    planned_record_count: 0,
-                    planned_file_count: 0,
-                    planned_directory_count: 0,
-                    removed_record_count: 0,
-                    removed_file_count: 0,
-                    removed_directory_count: 0,
-                    skipped_count: 0,
-                    rows: Vec::new(),
-                },
-                RunsResourcesOutput {
-                    command: "runs.resources",
-                    schema: "homeboy/resource-lifecycle-index/v1",
-                    mode: serde_json::from_value(json!("dry_run")).unwrap(),
-                    source_count: 1,
-                    resource_count: count,
-                    actionable_count: count,
-                    cleanup_eligible_count: count,
-                    sources: Vec::new(),
-                    resources: vec![record.clone(); count],
-                    diagnostics: Vec::new(),
-                    cleanup: None,
-                },
-                true,
-            )
-            .expect("category");
-            serde_json::to_vec(&category.output).unwrap().len()
-        };
-        assert!(evidence(10_000) < 1024, "{} bytes", evidence(10_000));
+    fn cleanup_apply_respects_executor_evidence_ttl_and_run_status() {
+        use homeboy::core::observation::{NewRunRecord, ObservationStore, RunStatus};
+
+        homeboy::test_support::with_isolated_home(|_| {
+            let store = ObservationStore::open_initialized().expect("observation store");
+            let start_run = || {
+                store
+                    .start_run(NewRunRecord::builder("agent-task").build())
+                    .expect("start run")
+            };
+            let expired = start_run();
+            let fresh = start_run();
+            let active = start_run();
+            for run in [&expired, &fresh] {
+                store
+                    .finish_run(&run.id, RunStatus::Pass, None)
+                    .expect("finish run");
+            }
+            let evidence_root = homeboy::core::artifacts::root()
+                .expect("artifact root")
+                .join("agent-task/executor-evidence");
+            let evidence = |run_id: &str, days_old: u64| {
+                let dir = evidence_root.join(run_id);
+                std::fs::create_dir_all(dir.join("task")).expect("create evidence directory");
+                std::fs::write(dir.join("task/executor-result.json"), "{}")
+                    .expect("write evidence");
+                std::fs::File::open(&dir)
+                    .expect("open evidence directory")
+                    .set_modified(SystemTime::now() - Duration::from_secs(days_old * 86_400))
+                    .expect("age evidence directory");
+                dir
+            };
+            let expired = evidence(&expired.id, 31);
+            let orphaned = evidence("orphaned-run", 31);
+            let active = evidence(&active.id, 31);
+            let fresh = evidence(&fresh.id, 29);
+
+            for apply in [false, true] {
+                let result = cleanup_inventory(CleanupArgs {
+                    apply,
+                    include: vec![CleanupCategoryArg::PersistedRunArtifacts],
+                    exclude: Vec::new(),
+                    include_untagged: false,
+                    older_than_days: None,
+                    runtime_tmp_managed_older_than_days: None,
+                    limit: None,
+                    full: false,
+                    cursor: None,
+                    command: None,
+                })
+                .expect("cleanup inventory");
+                assert_eq!(result.exit_code, 0, "{:#}", result.output);
+                let category = &result.output["categories"][0];
+                assert_eq!(category["category"], "persisted_run_artifacts");
+                assert_eq!(category["candidate_count"], 2, "{category:#}");
+                assert_eq!(
+                    category["applied_count"],
+                    if apply { 2 } else { 0 },
+                    "{category:#}"
+                );
+                // The resource lifecycle report carries counts, not the full index.
+                let lifecycle = &category["output"]["resource_lifecycle"];
+                assert_eq!(lifecycle["resource_count"], 4);
+                assert!(!lifecycle
+                    .as_object()
+                    .expect("resource lifecycle")
+                    .values()
+                    .any(Value::is_array));
+                assert_eq!(expired.exists(), !apply);
+                assert_eq!(orphaned.exists(), !apply);
+                assert!(active.join("task/executor-result.json").is_file());
+                assert!(fresh.join("task/executor-result.json").is_file());
+            }
+        });
     }
 
     /// A runtime-tmp pass that stopped with inventory left must say so. The

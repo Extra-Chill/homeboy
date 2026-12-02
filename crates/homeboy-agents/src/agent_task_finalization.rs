@@ -548,7 +548,7 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
         draft
     };
 
-    let binding = read_publication_head(&options.run_id, commit_sha, || {
+    let binding = read_publication_head(&options.run_id, &head, commit_sha, || {
         backend.verify_publication_binding(
             &options.path,
             &options.base,
@@ -558,10 +558,6 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
             &pr,
         )
     })?;
-    // The PR head can lag or be served from a cache; the remote branch is
-    // the published work, so it is read back again once the PR exists.
-    ensure_published_on_remote(&head, commit_sha, Some(&binding.remote_sha))?;
-
     let mut report = report(
         &options,
         intent,
@@ -1228,15 +1224,20 @@ pub(crate) fn ensure_published_on_remote(
 
 fn read_publication_head(
     run_id: &str,
+    head: &str,
     published_sha: &str,
     mut observe: impl FnMut() -> Result<AgentTaskPublicationBinding>,
 ) -> Result<AgentTaskPublicationBinding> {
     let mut diagnostic = String::new();
     for attempt in 0..3 {
         match observe() {
-            Ok(binding) if binding.pr_head_sha == published_sha => return Ok(binding),
             Ok(binding) => {
-                diagnostic = format!("expected {published_sha}, observed {}", binding.pr_head_sha)
+                // GitHub's PR head may lag; a mismatched remote ref is not PR lag.
+                ensure_published_on_remote(head, published_sha, Some(&binding.remote_sha))?;
+                if binding.pr_head_sha == published_sha {
+                    return Ok(binding);
+                }
+                diagnostic = format!("expected {published_sha}, observed {}", binding.pr_head_sha);
             }
             Err(error) => diagnostic = error.message,
         }

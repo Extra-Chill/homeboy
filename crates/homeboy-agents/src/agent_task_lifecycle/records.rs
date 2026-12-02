@@ -507,7 +507,6 @@ pub struct AgentTaskCandidateAdoptionAttempt {
     pub active_gate: String,
     pub started_at: String,
     pub updated_at: String,
-    pub owner_pid: u32,
     pub heartbeat_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_process_group: Option<u32>,
@@ -1299,9 +1298,13 @@ impl AgentTaskRunRecord {
         write: &SealedWrite,
         role: super::RunOwnerRole,
     ) {
-        self.release_run_owner(write, role);
-        self.run_owners
-            .push(super::StoredRunOwner::current_process(role));
+        self.hand_run_owner(write, super::StoredRunOwner::current_process(role));
+    }
+
+    /// Hand `owner.role` to `owner`, replacing that role's previous owner.
+    pub(crate) fn hand_run_owner(&mut self, write: &SealedWrite, owner: super::StoredRunOwner) {
+        self.release_run_owner(write, owner.role);
+        self.run_owners.push(owner);
     }
 
     /// Release `role`: its previous owner is no longer evidence about the run.
@@ -1312,8 +1315,7 @@ impl AgentTaskRunRecord {
     /// Replace the owner of `owner.role`.
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_run_owner_for_test(&mut self, owner: super::StoredRunOwner) {
-        self.run_owners.retain(|stored| stored.role != owner.role);
-        self.run_owners.push(owner);
+        self.hand_run_owner(&SealedWrite::for_test(), owner);
     }
 
     /// A runner owner recorded without start evidence.

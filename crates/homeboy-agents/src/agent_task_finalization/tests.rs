@@ -618,6 +618,28 @@ fn push_that_leaves_remote_branch_unchanged_fails_publication() {
 }
 
 #[test]
+fn stale_pr_head_cannot_mask_a_remote_ref_mismatch_after_push() {
+    let mut backend = MockBackend {
+        changed_files: vec!["src/lib.rs".into()],
+        publication_binding: Some(AgentTaskPublicationBinding {
+            candidate_sha: "candidate-sha".into(),
+            candidate_tree: "candidate-tree".into(),
+            remote_sha: "advanced-sha".into(),
+            pr_head_sha: "old-cache-sha".into(),
+            repository: "Extra-Chill/homeboy".into(),
+            head_repository: "Extra-Chill/homeboy".into(),
+            changed_files: vec!["src/lib.rs".into()],
+        }),
+        ..Default::default()
+    };
+    let error = finalize_pr_with_backend(options(), &mut backend).unwrap_err();
+    assert_eq!(error.details["blocker"]["expected_sha"], "candidate-sha");
+    assert_eq!(error.details["blocker"]["observed_sha"], "advanced-sha");
+    assert!(backend.created);
+    assert_eq!(backend.publication_binding_calls, 1);
+}
+
+#[test]
 fn adopts_a_pr_a_concurrent_publication_created_after_the_lookup() {
     let mut backend = MockBackend {
         changed_files: vec!["src/lib.rs".to_string()],

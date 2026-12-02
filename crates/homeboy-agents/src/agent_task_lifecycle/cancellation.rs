@@ -696,17 +696,22 @@ fn cancel_resolved_run_in_store(
             }
         }
         let now = now_timestamp();
-        record = annotate_stored_record(lifecycle_store, &record.run_id, |stored| {
-            if let Some(attempt) = stored.candidate_adoption.as_mut() {
-                attempt.state = "cancelled".to_string();
-                attempt.phase = "terminal".to_string();
-                attempt.terminal_error = Some(reason);
-                attempt.completed_at = Some(now.clone());
-                attempt.updated_at = now.clone();
-                attempt.heartbeat_at = now.clone();
-            }
-            stored.updated_at = Some(now);
-        })?;
+        let kind = super::AgentTaskAdvance::CandidateAdoption;
+        record = lifecycle_store
+            .advance_when(&record.run_id, kind, |stored, write| {
+                if let Some(attempt) = stored.candidate_adoption.as_mut() {
+                    attempt.state = "cancelled".to_string();
+                    attempt.phase = "terminal".to_string();
+                    attempt.terminal_error = Some(reason.clone());
+                    attempt.completed_at = Some(now.clone());
+                    attempt.updated_at = now.clone();
+                    attempt.heartbeat_at = now.clone();
+                }
+                stored.release_run_owner(write, super::RunOwnerRole::CandidateAdoption);
+                stored.updated_at = Some(now.clone());
+                true
+            })?
+            .expect("adoption cancellation always prepares a transition");
         return Ok(CancelResolvedOutcome::Cancelled(record));
     }
     if record.state() == RunExecutionState::Cancelled {

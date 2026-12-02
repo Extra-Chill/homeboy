@@ -308,13 +308,18 @@ impl RunnerFileTransfer {
         operation: &str,
         mut upload: impl FnMut(&str) -> CommandOutput,
     ) -> Result<(String, usize)> {
+        // Keep the remote POSIX directory prefix for the atomic rename, but
+        // don't carry the destination basename into the temporary name.
+        let directory_prefix = remote_path
+            .rfind('/')
+            .map_or("", |end| &remote_path[..=end]);
         for (index, delay) in PRIVATE_UPLOAD_BACKOFF
             .into_iter()
             .map(Some)
             .chain([None])
             .enumerate()
         {
-            let temp_path = format!("{remote_path}.{}.tmp", uuid::Uuid::new_v4());
+            let temp_path = format!("{directory_prefix}.homeboy-{}.tmp", uuid::Uuid::new_v4());
             let output = upload(&temp_path);
             let attempts = index + 1;
             if output.success
@@ -1050,6 +1055,28 @@ mod tests {
             tempfile::tempdir().unwrap(),
             RunnerFileTransfer::for_runner(&host).expect("co-located transfer"),
         )
+    }
+
+    #[test]
+    fn private_evidence_upload_stages_a_250_byte_basename() {
+        let (root, transfer) = private_upload_fixture();
+        let basename = "a".repeat(250);
+        let source = root.path().join(&basename);
+        let destination = root.path().join("evidence");
+        fs::create_dir(&destination).unwrap();
+        let remote = destination.join(&basename);
+        let content = b"private evidence";
+        fs::write(&source, content).unwrap();
+
+        transfer
+            .upload_private_evidence_atomic(
+                source.to_str().unwrap(),
+                remote.to_str().unwrap(),
+                &content_hash::sha256_hex(content),
+                content.len() as u64,
+            )
+            .expect("a legal destination basename must stage successfully");
+        assert_eq!(fs::read(&remote).unwrap(), content);
     }
 
     #[test]

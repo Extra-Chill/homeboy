@@ -10040,6 +10040,7 @@ struct CaptureBackend {
     synthetic_gate_proof: Option<AgentTaskPromotionReport>,
     commit_error: bool,
     commit_real: bool,
+    push_real: bool,
 }
 
 impl AgentTaskPrFinalizationBackend for CaptureBackend {
@@ -10075,15 +10076,20 @@ impl AgentTaskPrFinalizationBackend for CaptureBackend {
         if self.commit_real {
             let sha = RealAgentTaskPrFinalizationBackend
                 .publish_tree(_path, _candidate, _parent, _message, _dates)?;
-            homeboy_core::git::run_git(
-                std::path::Path::new(_path),
-                &["update-ref", "HEAD", &sha],
-                "track published candidate",
-            )?;
+            if !self.push_real {
+                homeboy_core::git::run_git(
+                    std::path::Path::new(_path),
+                    &["update-ref", "HEAD", &sha],
+                    "track published candidate",
+                )?;
+            }
             self.committed_sha = Some(sha.clone());
             return Ok(sha);
         }
-        Ok("candidate-sha".into())
+        Ok(self
+            .committed_sha
+            .clone()
+            .unwrap_or_else(|| "candidate-sha".into()))
     }
 
     fn hydrate_run_in_store(
@@ -10168,6 +10174,9 @@ impl AgentTaskPrFinalizationBackend for CaptureBackend {
     ) -> Result<AgentTaskPublicationGitTracking> {
         self.pushed = true;
         self.pushed_sha = Some(_commit_sha.to_string());
+        if self.push_real {
+            return RealAgentTaskPrFinalizationBackend.push_branch(_path, _commit_sha, head);
+        }
         Ok(AgentTaskPublicationGitTracking {
             local_branch: head.to_string(),
             remote: "origin".to_string(),
@@ -10249,7 +10258,18 @@ impl AgentTaskPrFinalizationBackend for CaptureBackend {
                     "candidate-tree".to_string()
                 }
             },
-            remote_sha: candidate_sha.to_string(),
+            remote_sha: if self.push_real {
+                homeboy_core::git::run_git_trimmed(
+                    Path::new(_path),
+                    &["ls-remote", "origin", &format!("refs/heads/{_head}")],
+                )?
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_string()
+            } else {
+                candidate_sha.to_string()
+            },
             pr_head_sha: candidate_sha.to_string(),
             repository: "Extra-Chill/homeboy".to_string(),
             head_repository: "Extra-Chill/homeboy".to_string(),
@@ -12224,8 +12244,7 @@ fn regate_after_interrupted_regate_fence_requires_reason() {
         let store = test_lifecycle_store();
         mark_replacement_gate_execution_started(&store, &run_id).unwrap();
         agent_task_lifecycle::rewrite_record_for_test(&run_id, |record| {
-            record.metadata["replacement_gate_execution_fences"]["verify-replacement"]
-                ["owner_pid"] = serde_json::json!(u32::MAX);
+            set_replacement_gate_owner(record, u32::MAX);
         })
         .unwrap();
 
@@ -12249,7 +12268,7 @@ fn regate_after_interrupted_regate_fence_requires_reason() {
         let record = store.read_record(&run_id).unwrap();
         let supersession = &record.metadata["replacement_gate_execution_fence_supersessions"][0];
         assert_eq!(supersession["superseded_by"], "regate");
-        assert_eq!(supersession["fence"]["owner_pid"], u32::MAX);
+        assert_eq!(supersession["owner"]["pid"], u32::MAX);
         let promotion = persisted_promotion_for_attempt(&run_id).unwrap().unwrap();
         assert_eq!(promotion.status, AgentTaskPromotionStatus::Applied);
         assert_eq!(
@@ -12555,10 +12574,18 @@ fn submitted_gate_job_of_dead_controller(run_id: &str, job_id: &str) {
     )
     .unwrap();
     agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-        record.metadata["replacement_gate_execution_jobs"]["verify-replacement"]["owner_pid"] =
-            serde_json::json!(u32::MAX);
+        set_replacement_gate_owner(record, u32::MAX);
     })
     .unwrap();
+}
+
+/// Hand the replacement gates to `pid`, recorded without start evidence.
+fn set_replacement_gate_owner(record: &mut agent_task_lifecycle::AgentTaskRunRecord, pid: u32) {
+    record.set_run_owner_for_test(agent_task_lifecycle::StoredRunOwner::for_test(
+        agent_task_lifecycle::RunOwnerRole::ReplacementGate,
+        pid,
+        None,
+    ));
 }
 
 fn recover_regate(
@@ -13672,8 +13699,7 @@ fn live_replacement_gate_fence_owner_vetoes_regate_without_rerunning() {
             .expect("persist start fence");
         let set_owner = |pid: u32| {
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-                record.metadata["replacement_gate_execution_fences"]["verify-replacement"]
-                    ["owner_pid"] = serde_json::json!(pid);
+                set_replacement_gate_owner(record, pid);
             })
             .expect("set fence owner");
         };
