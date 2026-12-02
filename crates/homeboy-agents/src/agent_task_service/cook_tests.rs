@@ -11416,6 +11416,65 @@ fn corrected_replacement_gates(run_id: &str, verify: &str) -> Result<AgentTaskPr
     )
 }
 
+#[test]
+fn gate_feedback_refused_successor_leaves_cook_regateable() {
+    use crate::agent_task_service::{recover_cook, CookRecoveryRequest, CookRecoveryStep};
+    with_corrected_gate_failure(false, |options, _| {
+        let store = test_lifecycle_store();
+        let recipes = CookRecipeStore::for_lifecycle_store(&store);
+        let cook = &options.identity.cook_id;
+        let source = &options.identity.initial_run_id;
+        let retry = "refused-gate-feedback";
+        let mut plan = options.identity.initial_plan.clone();
+        plan.tasks[0].metadata["cook_loop"] =
+            serde_json::json!({"kind": "deterministic-gate-feedback"});
+        recipes
+            .record_recipe_attempt(cook, 2, retry, &plan)
+            .unwrap();
+        store
+            .submit_plan_with_runtime_admission(&plan, retry, |_| Ok(serde_json::json!({})))
+            .unwrap();
+        store.record_cook_attempt(cook, 2, retry).unwrap();
+        let mut failed = review_form_aggregate(&plan);
+        failed.totals.succeeded = 0;
+        failed.totals.failed = 1;
+        failed.outcomes[0] = crate::agent_task::AgentTaskOutcome {
+            task_id: plan.tasks[0].task_id.clone(),
+            status: crate::agent_task::AgentTaskOutcomeStatus::Failed,
+            evidence_refs: vec![crate::agent_task::AgentTaskEvidenceRef {
+                kind: "scheduler".into(),
+                uri: "homeboy://agent-task/committed-harvest-preflight".into(),
+                label: None,
+            }],
+            ..Default::default()
+        };
+        store.record_run_aggregate(retry, &plan, &failed).unwrap();
+        let recovery = crate::agent_task_service::plan_cook_recovery(cook).unwrap();
+        assert_eq!(&recovery.run_id, source);
+        assert_eq!(recovery.step, CookRecoveryStep::Regate);
+        let (report, exit) = recover_cook(
+            cook,
+            CookRecoveryRequest {
+                preflight: true,
+                regate: true,
+                ..Default::default()
+            },
+            &ReplacementOnlyRecoveryPerformer,
+        )
+        .unwrap();
+        assert_eq!(exit, 0, "{report:#?}");
+        assert_eq!(&report.run_id, source);
+        assert_eq!(report.step, CookRecoveryStep::Regate);
+        assert_eq!(
+            store
+                .read_record(retry)
+                .unwrap()
+                .provider_executions_consumed(),
+            0
+        );
+    });
+}
+
 fn persist_deferred_fixture(run_id: &str) {
     let mut promotion = persisted_promotion_for_attempt(run_id).unwrap().unwrap();
     promotion.status = AgentTaskPromotionStatus::Gate(GateVerdict::GateEnvironmentUnavailable);

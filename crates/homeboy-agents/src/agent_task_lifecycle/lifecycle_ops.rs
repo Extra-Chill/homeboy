@@ -7136,19 +7136,24 @@ pub(crate) fn attempt_preserves_candidate_or_gate(
     let Ok(record) = lifecycle_store.read_record_bounded(run_id) else {
         return false;
     };
+    if record.candidate.is_some() {
+        return true;
+    }
     if let Some(evidence) = &record.latest_executor_evidence {
         let setup_failure = lifecycle_store
             .read_aggregate(run_id)
             .is_ok_and(|aggregate| {
                 aggregate.outcomes.iter().any(|outcome| {
                     outcome.task_id == evidence.task_id
-                        && outcome.metadata["environment_setup_failure"] == true
+                        && (outcome.metadata["environment_setup_failure"] == true
+                            || outcome.evidence_refs.iter().any(|reference| {
+                                reference.uri == "homeboy://agent-task/committed-harvest-preflight"
+                            }))
                 })
             });
-        if setup_failure && record.candidate.is_none() {
-            return false;
+        if !setup_failure {
+            return true;
         }
-        return true;
     }
     use crate::agent_task_promotion::AgentTaskPromotionStatus as Status;
     let Some(delivery) =

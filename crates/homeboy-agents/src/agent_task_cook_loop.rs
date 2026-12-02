@@ -307,7 +307,12 @@ pub fn evaluate_cook_loop(options: AgentTaskCookLoopOptions) -> AgentTaskCookLoo
             gate.gate_id, gate.summary, options.source_request.task_id, options.source_request.task_id
         );
     }
+    let known_flaky_candidate = options.promotion_report.candidate.is_some()
+        && crate::agent_task_service::promotion_blocked_only_by_known_flakes(
+            &options.promotion_report,
+        );
     let should_retry = environment_failure.is_none()
+        && !known_flaky_candidate
         && !gate_budget_exceeded
         && options.promotion_report.status == AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
         && !failed_gates.is_empty()
@@ -417,6 +422,8 @@ pub fn evaluate_cook_loop(options: AgentTaskCookLoopOptions) -> AgentTaskCookLoo
         AgentTaskCookLoopStatus::BaselineRed
     } else if baseline_red {
         // The inherited failure is evidence, not the verdict on a later regression.
+        AgentTaskCookLoopStatus::Gate(GateVerdict::GateFailed)
+    } else if known_flaky_candidate {
         AgentTaskCookLoopStatus::Gate(GateVerdict::GateFailed)
     } else if !failed_gates.is_empty() {
         AgentTaskCookLoopStatus::RetriesExhausted
@@ -3045,6 +3052,49 @@ mod tests {
                 next_command: None,
             },
         }
+    }
+
+    #[test]
+    fn gate_feedback_does_not_dispatch_for_known_flakes_only() {
+        use crate::agent_task_gate::{AgentTaskGateFailureAttribution, AgentTaskGateFailureOrigin};
+
+        let mut gate = failed_gate();
+        gate.stdout = "test suite::flaky ... FAILED\n".into();
+        gate.baseline_comparison
+            .as_mut()
+            .unwrap()
+            .failure_attribution = Some(AgentTaskGateFailureAttribution {
+            classification: AgentTaskGateFailureOrigin::CandidateBrokeGate,
+            base_failures: vec![],
+            head_failures: vec!["test:suite::flaky".into()],
+            inherited_failures: vec![],
+            new_failures: vec!["test:suite::flaky".into()],
+            flaky_failures: vec!["test:suite::flaky".into()],
+        });
+        let evaluate = |gate| {
+            evaluate_cook_loop(AgentTaskCookLoopOptions {
+                source_request: source_request(),
+                promotion_report: promotion_report(
+                    AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed),
+                    vec![gate],
+                ),
+                attempt: 1,
+                max_attempts: 2,
+                source_run_id: Some("agent-task-run-1".into()),
+                current_diff: String::new(),
+                review_form: None,
+                metadata: Value::Null,
+            })
+        };
+        let flaky = evaluate(gate.clone());
+        assert_eq!(
+            flaky.status,
+            AgentTaskCookLoopStatus::Gate(GateVerdict::GateFailed)
+        );
+        assert!(flaky.follow_up_request.is_none());
+
+        gate.stdout.push_str("test suite::regression ... FAILED\n");
+        assert!(evaluate(gate).follow_up_request.is_some());
     }
 
     fn failed_gate() -> AgentTaskGateReport {

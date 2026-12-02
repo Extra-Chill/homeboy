@@ -5466,7 +5466,28 @@ pub(crate) fn cook_failure_context_with_probe_policy(
                     .as_ref()
                     .is_some_and(cancelled_without_operator_request);
             let retry_refusal = retry_refusal.flatten();
-            let delivered_candidate = delivered_candidate_facts(record.as_ref(), delivery.as_ref());
+            let mut delivered_candidate =
+                delivered_candidate_facts(record.as_ref(), delivery.as_ref());
+            // Recovery has fallen back to the previous candidate. Replaying
+            // its continuation would revisit the refused successor, not run
+            // fresh gates on the retained candidate.
+            if delivered_candidate.applied_gate_failure
+                && selection.as_ref().is_some_and(|selection| {
+                    let latest = &selection.latest_attempt_run_id;
+                    latest != record_run_id
+                        && lifecycle_store
+                            .read_record_bounded(latest)
+                            .is_ok_and(|record| {
+                                record.state().is_terminal() && !record.has_cook_agent_progress()
+                            })
+                        && !agent_task_lifecycle::attempt_preserves_candidate_or_gate(
+                            lifecycle_store,
+                            latest,
+                        )
+                })
+            {
+                delivered_candidate.regate_ready = true;
+            }
             // The adopt observation only matters for a terminal `no_changes`
             // attempt; skip the worktree inspection for every other state.
             let adoptable_candidate_ref = (live_probes && status == "no_changes")
@@ -6078,6 +6099,9 @@ struct DeliveredCandidateFacts {
     /// replacement proof.
     applied_gate_failure: bool,
     regate_ready: bool,
+    /// An applied immutable candidate can be checked out even when regate
+    /// refuses because the destination no longer matches the checkpoint.
+    failed_candidate_checkout: bool,
     /// Verified, unpublished candidate.
     verified_unpublished: bool,
 }
@@ -6176,17 +6200,19 @@ fn delivered_candidate_facts(
     // An agent-declared incomplete form does not hide regate: an unjudged
     // candidate is re-gated first, and the review-form path stays open (#17802).
     let regate_ready = applied_gate_failure
-        && promotion.finalization_blocking_gates().all(|gate| {
-            matches!(
-                gate.status,
-                crate::agent_task_gate::AgentTaskGateStatus::Deferred
-                    | crate::agent_task_gate::AgentTaskGateStatus::Unavailable
-                    | crate::agent_task_gate::AgentTaskGateStatus::Skipped
-            )
-        });
+        && (super::promotion_blocked_only_by_known_flakes(&promotion)
+            || promotion.finalization_blocking_gates().all(|gate| {
+                matches!(
+                    gate.status,
+                    crate::agent_task_gate::AgentTaskGateStatus::Deferred
+                        | crate::agent_task_gate::AgentTaskGateStatus::Unavailable
+                        | crate::agent_task_gate::AgentTaskGateStatus::Skipped
+                )
+            }));
     DeliveredCandidateFacts {
         applied_gate_failure,
         regate_ready,
+        failed_candidate_checkout: applied_gate_failure && promotion.candidate.is_some(),
         verified_unpublished,
     }
 }
@@ -6414,7 +6440,11 @@ fn cook_recovery_actions_with_prefix(
     // A gate-green candidate is never stranded behind `status, diagnose`
     // (#19592): when `recover` has no step for it, the candidate itself is
     // still the way forward, checked out into a clean worktree.
-    if delivered_candidate.verified_unpublished && step.action_name().is_none() && !live_driver {
+    if !live_driver
+        && ((delivered_candidate.verified_unpublished && step.action_name().is_none())
+            || (delivered_candidate.failed_candidate_checkout
+                && step == super::CookRecoveryStep::Regate))
+    {
         actions.push(super::AgentTaskCookRecoveryAction {
             action: "candidate_checkout".to_string(),
             command: format!(
