@@ -2183,7 +2183,7 @@ pub fn enqueue_terminal_continuation(cook_id: &str, run_id: &str) -> Result<bool
     default_store()?.enqueue_terminal_continuation(cook_id, run_id)
 }
 
-const MAX_CONTINUATION_RETRIES: u32 = 3;
+pub(crate) const MAX_CONTINUATION_RETRIES: u32 = 3;
 const CONTINUATION_RETRY_BACKOFF_BASE_SECS: i64 = 60;
 const CONTINUATION_RETRY_BACKOFF_MAX_SECS: i64 = 600;
 
@@ -2660,6 +2660,7 @@ fn claim_lifecycle_record(
             work.stage = CookContinuationStage::Claimed {
                 claim_identity: claim_identity.clone(),
                 owner_pid: std::process::id(),
+                cancel_requested: false,
             };
             claimed = true;
             true
@@ -2714,6 +2715,11 @@ fn transition_lifecycle_continuation(
                 CookContinuationStage::Claimed { claim_identity: held, .. } if held == claim_identity
             ) {
                 return false;
+            }
+            if work.cancel_requested() {
+                apply_continuation_decision(work, ContinuationDecision::Fail("Cook continuation cancelled by operator".into()));
+                transitioned = true;
+                return true;
             }
             match transition {
                 LifecycleContinuationTransition::Complete => {
@@ -2917,6 +2923,7 @@ pub fn claim_continuation_for_recovery_and_clear_failure_in_store(
             work.stage = CookContinuationStage::Claimed {
                 claim_identity: claim_identity.clone(),
                 owner_pid: std::process::id(),
+                cancel_requested: false,
             };
             work.retries = 0;
             true
@@ -3087,7 +3094,9 @@ fn continuation_source_run_id(
     let Ok(latest) = lifecycle_store.read_record(&latest_run_id) else {
         return latest_run_id;
     };
-    if agent_task_lifecycle::disconnected_runner_recovery_available(&latest) {
+    if agent_task_lifecycle::CookRunState::is_live_attempt_in_store(lifecycle_store, &latest)
+        || agent_task_lifecycle::disconnected_runner_recovery_available(&latest)
+    {
         return latest_run_id;
     }
     let empty_terminal_attempt =
@@ -3461,7 +3470,11 @@ fn consume_claimed_with_dispatcher_policy(
         return execution.map(|(code, _)| code);
     };
     let current = lifecycle_store.read_record(&run_id)?;
-    let decision = continuation_decision(&current, &execution);
+    let decision = if homeboy_core::foreground_wait::stop_requested().is_some() {
+        ContinuationDecision::Fail("Cook continuation interrupted by cancellation".into())
+    } else {
+        continuation_decision(&current, &execution)
+    };
     // Preserve the controller's structured cause for the supervising work job.
     let controller_error = execution
         .as_ref()
@@ -3973,6 +3986,7 @@ mod tests {
                                     stage: CookContinuationStage::Claimed {
                                         claim_identity: "dead".into(),
                                         owner_pid: u32::MAX,
+                                        cancel_requested: false,
                                     },
                                     retries: 0,
                                     generation: 0,
@@ -5392,6 +5406,7 @@ mod tests {
             CookContinuationStage::Claimed {
                 claim_identity: "dead".into(),
                 owner_pid: u32::MAX,
+                cancel_requested: false,
             },
         ] {
             store
@@ -6040,6 +6055,7 @@ mod tests {
                     c.work.as_mut().expect("continuation").stage = CookContinuationStage::Claimed {
                         claim_identity: "dead".into(),
                         owner_pid: u32::MAX,
+                        cancel_requested: false,
                     };
                 });
                 true

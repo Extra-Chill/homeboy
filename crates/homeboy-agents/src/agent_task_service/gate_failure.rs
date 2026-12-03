@@ -66,15 +66,18 @@ pub fn gate_failure_summaries(promotion: &Value) -> Vec<Value> {
                     .saturating_sub(GATE_FAILURE_SUMMARY_TAIL_CHARS);
                 tail.chars().skip(skip).collect::<String>()
             });
-            json!({
+            let mut output = json!({
                 "gate": failure["gate"],
                 "reason": failure["reason"],
                 "command": failure["command"],
-                "exit_code": failure["exit_code"],
                 "message": failure["message"],
                 "output_tail": tail,
                 "artifact": failure["artifact"],
-            })
+            });
+            if let Some(code) = failure.get("exit_code") {
+                output["exit_code"] = code.clone();
+            }
+            output
         })
         .collect()
 }
@@ -224,12 +227,11 @@ fn project_gate(
     let test_counts = revealed
         .then(|| nested.as_ref().and_then(|nested| nested.counts.clone()))
         .flatten();
-    json!({
+    let mut failure = json!({
         "gate": gate_name,
         "command": command,
         "failed_tests": failed_tests,
         "test_counts": test_counts,
-        "exit_code": gate.get("exit_code").or_else(|| gate.pointer("/lab_receipt/exit_code")).or_else(|| gate.pointer("/failure_evidence/exit_code")),
         "error_code": transport.and_then(|cause| cause["code"].as_str()),
         "message": message,
         "cancellation": cancelled,
@@ -238,7 +240,20 @@ fn project_gate(
         "reason": reason,
         "output_tail": output_tail,
         "artifact": gate.pointer("/lab_receipt/artifact_ref").or_else(|| gate.get("artifact_ref")),
-    })
+    });
+    if !unavailable && gate.pointer("/lab_receipt/executed") != Some(&Value::Bool(false)) {
+        if let Some(code) = [
+            "/exit_code",
+            "/lab_receipt/exit_code",
+            "/failure_evidence/exit_code",
+        ]
+        .iter()
+        .find_map(|path| gate.pointer(path).and_then(Value::as_i64))
+        {
+            failure["exit_code"] = json!(code);
+        }
+    }
+    failure
 }
 
 /// Maximum failing test ids surfaced on the failure projection.
@@ -430,6 +445,7 @@ mod tests {
             .unwrap()
             .contains("not_connected"));
         assert_eq!(failure["reason"], "gate_environment_unavailable");
+        assert!(failure.get("exit_code").is_none());
     }
 
     /// Raw output that is not a parseable envelope still loses escaped and

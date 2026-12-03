@@ -67,6 +67,10 @@ pub struct CookLivePhase {
     pub owner_live: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runner_job_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continuation_retry: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continuation_retry_limit: Option<u32>,
 }
 
 /// Why a continuation reads as stalled.
@@ -116,7 +120,8 @@ pub fn cook_live_phase_at(
         .metadata
         .get("cook_progress")
         .filter(|progress| progress.is_object());
-    let source = promotion.or(cook)?;
+    let empty = Value::Null;
+    let source = promotion.or(cook).or(continuation_owner.map(|_| &empty))?;
     let text = |progress: &Value, key: &str| {
         progress[key]
             .as_str()
@@ -124,7 +129,7 @@ pub fn cook_live_phase_at(
             .filter(|value| !value.is_empty())
             .map(str::to_string)
     };
-    let raw_phase = text(source, "phase")?;
+    let raw_phase = text(source, "phase").unwrap_or_else(|| "continuing".into());
     let phase = match (promotion.is_some(), raw_phase.as_str()) {
         (true, "gate") => "gating".to_string(),
         (true, "hydration" | "gate_materialization") => "preparing_gates".to_string(),
@@ -180,7 +185,18 @@ pub fn cook_live_phase_at(
         last_progress_at,
         owner_pid,
         owner_live,
-        runner_job_id: record.runner_job_id().map(str::to_string),
+        runner_job_id: if let Some(progress) = promotion {
+            text(progress, "runner_job_id")
+        } else if continuation_owner.is_none() {
+            record.runner_job_id().map(str::to_string)
+        } else {
+            None
+        },
+        continuation_retry: continuation_owner
+            .and_then(|_| record.cook_continuation_work())
+            .map(|work| work.retries),
+        continuation_retry_limit: continuation_owner
+            .map(|_| crate::agent_task_service::MAX_CONTINUATION_RETRIES),
     })
 }
 

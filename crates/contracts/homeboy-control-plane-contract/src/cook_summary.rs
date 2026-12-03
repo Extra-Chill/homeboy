@@ -115,8 +115,8 @@ pub struct CookSummary {
     /// `candidate_recoverable`, `succeeded`, `partial_failure`, `failed`,
     /// `cancelled`, `unknown`).
     pub phase: String,
-    /// The run's execution ended. A `continuing` run is terminal but still
-    /// carried by its continuation owner.
+    /// The Cook has settled. This stays false while a live continuation
+    /// owns the attempt, even if the provider execution has ended.
     pub terminal: bool,
     /// The candidate (or published) commit.
     pub head_sha: Option<String>,

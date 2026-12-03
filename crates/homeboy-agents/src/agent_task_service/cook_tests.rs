@@ -7364,6 +7364,7 @@ fn recover_takes_over_abandoned_continuation_claims() {
                         agent_task_lifecycle::CookContinuationStage::Claimed {
                             claim_identity: "abandoned".into(),
                             owner_pid: owner,
+                            cancel_requested: false,
                         };
                     record.set_cook_continuation_for_test(Some(continuation));
                 },

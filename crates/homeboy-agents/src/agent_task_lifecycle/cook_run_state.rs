@@ -564,12 +564,14 @@ impl CookRunState {
             execution_phase,
             CookRunPhase::Queued | CookRunPhase::Running
         );
-        let phase =
-            if terminal && crate::agent_task_service::live_cook_continuation(record).is_some() {
-                CookRunPhase::Continuing
-            } else {
-                execution_phase
-            };
+        // Pending work is not an owner. A settled execution keeps its
+        // recovery path until a live continuation actually claims it.
+        let live_continuation = crate::agent_task_service::live_cook_continuation(record).is_some();
+        let phase = if terminal && live_continuation {
+            CookRunPhase::Continuing
+        } else {
+            execution_phase
+        };
         let status = match phase {
             CookRunPhase::Queued | CookRunPhase::Running | CookRunPhase::Continuing => {
                 CookRunStatus::of_phase(phase)
@@ -587,10 +589,29 @@ impl CookRunState {
             ),
             recoverable: phase == CookRunPhase::CandidateRecoverable,
             fenced: false,
-            live_owner: record.owner_process_is_running() || live_gate.is_some(),
+            live_owner: live_continuation
+                || record.owner_process_is_running()
+                || live_gate.is_some(),
             live_gate,
             status,
         }
+    }
+
+    /// The attempt's execution verdict is not yet the Cook's outcome.
+    pub fn is_provisional(&self) -> bool {
+        self.phase.is_in_flight() || self.live_gate.is_some()
+    }
+
+    /// Only owned, in-flight work overrides settled candidate arbitration.
+    pub(crate) fn is_live_attempt_in_store(
+        store: &super::AgentTaskLifecycleStore,
+        record: &AgentTaskRunRecord,
+    ) -> bool {
+        let state = Self::of(record);
+        state.is_provisional()
+            && (state.live_owner
+                || record.has_live_execution_step_owner()
+                || crate::agent_task_service::cook_driver_owns_unspawned_attempt(store, record))
     }
 
     /// Apply an event, refusing an illegal edge.
