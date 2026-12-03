@@ -335,7 +335,9 @@ under `artifacts/agent-task/executor-evidence`, measured from each run directory
 modification time. Only terminal or orphaned evidence is eligible; a run with a
 non-terminal or unrecognized status keeps its evidence regardless of age. This
 applies to both `cleanup --apply` and `cleanup automatic-retention`;
-`--older-than-days` does not override this TTL.
+`--older-than-days` does not override this TTL. The category and sweep totals
+include the logical file bytes in successfully deleted evidence directories as
+`reclaimed_bytes`, measured before deletion without following symlinks.
 
 ### Why the specialists still exist
 

@@ -4864,7 +4864,10 @@ fn persisted_artifacts_category(
         applied_count: persisted.removed_record_count + resources.applied_count,
         skipped_count: persisted.skipped_count + resources.skipped_count,
         estimated_bytes: persisted.totals.planned_size_bytes,
-        reclaimed_bytes: persisted.totals.removed_size_bytes,
+        reclaimed_bytes: persisted
+            .totals
+            .removed_size_bytes
+            .saturating_add(resources.reclaimed_bytes),
     };
     let mut category = category_from_output(
         PERSISTED_RUN_ARTIFACTS_METADATA,
@@ -5663,10 +5666,11 @@ mod tests {
             let evidence_root = homeboy::core::artifacts::root()
                 .expect("artifact root")
                 .join("agent-task/executor-evidence");
+            let payload = b"{\"result\":\"pass\"}";
             let evidence = |run_id: &str, days_old: u64| {
                 let dir = evidence_root.join(run_id);
                 std::fs::create_dir_all(dir.join("task")).expect("create evidence directory");
-                std::fs::write(dir.join("task/executor-result.json"), "{}")
+                std::fs::write(dir.join("task/executor-result.json"), payload)
                     .expect("write evidence");
                 std::fs::File::open(&dir)
                     .expect("open evidence directory")
@@ -5702,9 +5706,13 @@ mod tests {
                     if apply { 2 } else { 0 },
                     "{category:#}"
                 );
-                // The resource lifecycle report carries counts, not the full index.
+                let expected_bytes = if apply { 2 * payload.len() as u64 } else { 0 };
+                assert_eq!(category["reclaimed_bytes"], expected_bytes);
+                assert_eq!(result.output["reclaimed_bytes"], expected_bytes);
+                // The resource lifecycle report carries a summary, not the full index.
                 let lifecycle = &category["output"]["resource_lifecycle"];
                 assert_eq!(lifecycle["resource_count"], 4);
+                assert_eq!(lifecycle["reclaimed_bytes"], expected_bytes);
                 assert!(!lifecycle
                     .as_object()
                     .expect("resource lifecycle")
