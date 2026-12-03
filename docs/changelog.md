@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.519.7] - 2026-12-03
+
+### Fixed
+- share package cache keys across exact-ref source modes
+- stabilize manual preflight, Lab prune, and baseline tests
+
 ## [0.519.6] - 2026-12-03
 
 ### Fixed
