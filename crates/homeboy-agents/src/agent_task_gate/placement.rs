@@ -2445,6 +2445,7 @@ mod tests {
                         id: "fixture".into(),
                         source: source.path().display().to_string(),
                         identity: None,
+                        sealed_manifest: None,
                     }],
                     ..Default::default()
                 },
