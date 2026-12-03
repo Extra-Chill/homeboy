@@ -1152,6 +1152,9 @@ pub(super) fn ensure_verified(
         return Ok(ControlFlow::Break(report));
     }
     ctx.progress("promotion", None)?;
+    // A regate the operator starts on an already-cancelled mission may
+    // publish; a cancel that lands during this promotion ends it unpublished.
+    let fenced_at_start = mission_fenced(lifecycle_store, cook_id);
     let mut promotion = match promote_with_gate_setup_retries(
         ctx.side_effects,
         lifecycle_store,
@@ -1230,6 +1233,16 @@ pub(super) fn ensure_verified(
             return Ok(ControlFlow::Break(report));
         }
     };
+    if !fenced_at_start && mission_fenced(lifecycle_store, cook_id) {
+        ctx.push_attempt(record, Some(promotion));
+        let report = ctx.report(
+            CookStatus::Cancelled,
+            None,
+            Some("Cook was cancelled during promotion; its candidate is preserved and was not published"),
+            1,
+        );
+        return Ok(ControlFlow::Break(report));
+    }
     compare_failed_gates_to_verified_base(lifecycle_store, options, run_id, &mut promotion)?;
     Ok(ControlFlow::Continue(promotion))
 }
