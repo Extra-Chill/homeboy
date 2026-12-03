@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [3.58.17] - 2026-12-03
+
+### Fixed
+- tolerate slow WP Codebox version probes and report the real cause
+
 ## [3.58.16] - 2026-12-03
 
 ### Fixed
