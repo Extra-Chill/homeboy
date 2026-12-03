@@ -1670,10 +1670,9 @@ mod tests {
             run_git(repo.path(), &["add", "."]);
             run_git(repo.path(), &["commit", "-qm", "requested packages"]);
             let sha = homeboy_test_support::git::output(repo.path(), &["rev-parse", "HEAD"]);
-            run_git(
-                repo.path(),
-                &["commit", "--allow-empty", "-qm", "advance checkout"],
-            );
+            // Force a disposable checkout without changing any component bytes.
+            let untracked = repo.path().join("untracked.txt");
+            std::fs::write(&untracked, "outside every component").unwrap();
             let project = project_with_component_dirs(&[
                 ("changed", &repo.path().join("changed")),
                 ("matching", &repo.path().join("matching")),
@@ -1733,6 +1732,37 @@ mod tests {
                 std::fs::read_to_string(&build_log).unwrap(),
                 "build\nbuild\n"
             );
+            // The clean checkout now builds in place. Its preview must use the
+            // same cache entries even though planning resolved the artifact paths.
+            let local_package = repo.path().join("changed/build/plugin.zip");
+            assert!(
+                !local_package.exists(),
+                "snapshot leaves the checkout untouched"
+            );
+            std::fs::remove_file(untracked).unwrap();
+            let PreparedDeployment::Complete(in_place) = prepare(&config, &mut Default::default())
+            else {
+                panic!("preview must not apply");
+            };
+            assert!(
+                local_package.is_file(),
+                "the clean checkout is used in place"
+            );
+            let in_place = serde_json::to_value(in_place.results).unwrap();
+            for row in rows {
+                let local = in_place
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|local| local["id"] == row["id"])
+                    .unwrap();
+                assert_eq!(local["content_key"], row["content_key"]);
+            }
+            assert_eq!(
+                std::fs::read_to_string(&build_log).unwrap(),
+                "build\nbuild\n"
+            );
+
             config.dry_run = false;
             let mut artifacts = crate::preparation::DeploymentArtifactStore::default();
             let PreparedDeployment::Apply(plan) = prepare(&config, &mut artifacts) else {
