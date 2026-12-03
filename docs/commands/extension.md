@@ -8,6 +8,10 @@ homeboy extension <COMMAND>
 
 ## Subcommands
 
+### `contract`
+
+Inspect, export, validate, and normalize Homeboy JSON contracts. See [extension contract](extension-contract.md).
+
 ### `list`
 
 ```sh

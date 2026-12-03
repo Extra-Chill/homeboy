@@ -23,7 +23,7 @@ pub(crate) fn generated_command_index(command: &Command) -> String {
     out.push_str(
         "\nRun `homeboy <command> --help` for the current argument and subcommand surface. \
          Machine-readable safety, documentation, output, and Lab metadata are available from \
-         `homeboy contract manifest`.\n",
+         `homeboy extension contract manifest`.\n",
     );
     out
 }

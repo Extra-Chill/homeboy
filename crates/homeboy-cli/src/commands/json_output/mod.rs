@@ -5,8 +5,8 @@ use crate::command_contract::CommandSpec;
 
 use super::agent_task_summary::{agent_task_summary_kind, render_agent_task_summary};
 use super::output_runtime::{CommandPresentation, CommandRun};
+use super::runner;
 use super::utils::release_failure::ReleaseFailure;
-use super::{adapter, runner};
 
 type JsonRun = (homeboy::core::Result<Value>, i32);
 
@@ -248,15 +248,6 @@ pub(crate) fn run_command_output(
         }
         Commands::Runner(args) if runner::refresh_homeboy_uses_bounded_output(&args) => {
             refresh_homeboy_command_run(args, output_file)
-        }
-        Commands::Ssh(args)
-            if matches!(
-                args.subcommand,
-                Some(super::ssh::SshSubcommand::List { full: false })
-            ) =>
-        {
-            let result = dispatch(Commands::Ssh(args), spec, placement);
-            super::ssh::compact_list_command_run(result.0, result.1)
         }
         Commands::Runner(args) if runner::is_compact_doctor_stdout(&args) => {
             let result = dispatch(Commands::Runner(args), spec, placement);
@@ -919,14 +910,6 @@ fn dispatch(
             crate::commands::cleanup::run(args, placement),
         );
     }
-    let command = match adapter::command_adapter(
-        command,
-        crate::command_contract::CommandOutputFileMode::None,
-    ) {
-        Ok(adapter) => return adapter.run(),
-        Err(command) => *command,
-    };
-
     if let Commands::AgentTask(args) = command {
         return crate::commands::utils::response::map_cmd_result_to_json(
             crate::commands::agent_task::run_with_placement(args, placement),
@@ -1099,13 +1082,12 @@ mod tests {
     }
     #[test]
     fn manifest_dispatches_as_json_workspace_output() {
+        use clap::Parser;
+        let cli =
+            crate::cli_surface::Cli::parse_from(["homeboy", "extension", "contract", "manifest"]);
         let (result, exit_code) = dispatch(
-            Commands::Contract(crate::commands::contract::ContractArgs {
-                command: crate::commands::contract::ContractCommand::Manifest(
-                    crate::commands::manifest::ManifestArgs {},
-                ),
-            }),
-            crate::command_contract::registered_command("contract").unwrap(),
+            cli.command,
+            crate::command_contract::registered_command("extension").unwrap(),
             Placement::Auto,
         );
 

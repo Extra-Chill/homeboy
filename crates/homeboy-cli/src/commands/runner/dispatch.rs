@@ -34,6 +34,17 @@ fn record_runner_intervention(
 
 pub fn run(args: RunnerArgs) -> CmdResult<RunnerCommandOutput> {
     match args.command {
+        RunnerCommand::SourcePackage { path } => {
+            let verdict =
+                homeboy::runner::runner_staging_operation::scan_source_package(&path).verdict;
+            let exit_code = i32::from(!verdict.valid);
+            Ok((
+                RunnerCommandOutput::SourcePackage {
+                    source_package: Box::new(verdict),
+                },
+                exit_code,
+            ))
+        }
         RunnerCommand::Add {
             json,
             skip_existing,

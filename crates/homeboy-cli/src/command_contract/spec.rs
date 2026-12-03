@@ -333,7 +333,6 @@ const RELEASE_DANGEROUS_FLAGS: &[&str] = &[
 const UPGRADE_DANGEROUS_FLAGS: &[&str] = &["--force", "--upgrade-runner"];
 const WORKLOAD_DANGEROUS_FLAGS: &[&str] = &["--allow-destructive"];
 const CLEANUP_DANGEROUS_FLAGS: &[&str] = &["--apply"];
-const REFACTOR_DANGEROUS_FLAGS: &[&str] = &["--write"];
 
 const fn mutating_safety() -> CommandSafetySpec {
     CommandSafetySpec {
@@ -420,7 +419,6 @@ const fn paths_safety_without_notes(
     }
 }
 
-const DEPS_MUTATING_PATHS: &[&str] = &["install", "update", "stack apply"];
 const SERVER_OPERATOR_PATHS: &[&str] = &[
     "create",
     "set",
@@ -469,12 +467,6 @@ const SCRATCH_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[
     ),
 ];
 
-const DEPS_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[paths_safety(
-    DEPS_MUTATING_PATHS,
-    mutating_safety(),
-    "mutates dependency manifests, lockfiles, or installed dependency trees",
-)];
-
 const SERVER_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[paths_safety_without_notes(
     SERVER_OPERATOR_PATHS,
     operator_safety(None, &[]),
@@ -487,7 +479,22 @@ const PROJECT_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[paths_safety_witho
     PROJECT_MUTATING_PATHS,
     mutating_safety(),
 )];
+const DEPLOY_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[paths_safety(
+    &["recover-effects"],
+    mutating_safety(),
+    "reconciles authoritative provider-effect recovery evidence without invoking the provider again",
+)];
 const COMPONENT_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[
+    paths_safety(
+        &[
+            "deps install",
+            "deps update",
+            "deps stack apply",
+            "deps stack refresh",
+        ],
+        mutating_safety(),
+        "mutates dependency manifests, lockfiles, or installed dependency trees",
+    ),
     paths_safety_without_notes(COMPONENT_MUTATING_PATHS, mutating_safety()),
     paths_safety(
         COMPONENT_GUARDED_PATHS,
@@ -683,12 +690,6 @@ const GIT_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[
     ),
 ];
 
-const REFACTOR_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[paths_safety(
-    &["rename"],
-    guarded_mutating_safety(REFACTOR_DANGEROUS_FLAGS),
-    "reports a plan by default; pass --write to rewrite source files",
-)];
-
 const AGENT_TASK_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[
     paths_safety(
         &["recover"],
@@ -812,12 +813,6 @@ const CLEANUP_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[paths_safety(
     &["artifacts"],
     guarded_mutating_safety(CLEANUP_DANGEROUS_FLAGS),
     "default output is a non-mutating cleanup plan; pass --apply to remove artifacts",
-)];
-
-const UPGRADE_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[paths_safety(
-    &["status"],
-    CommandSafetySpec::read_only(),
-    "inspects a persisted upgrade operation without mutating the controller",
 )];
 
 const SELF_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[paths_safety(

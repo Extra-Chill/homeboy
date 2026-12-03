@@ -1,41 +1,15 @@
-use clap::{Args, Subcommand};
+use clap::Args;
 use homeboy_extension_contract::api::v1::{
     ExtensionApiDeploymentProviderReconcileRequest,
     ExtensionApiDeploymentProviderReconcileResponse,
     EXTENSION_API_DEPLOYMENT_PROVIDER_RECONCILE_REQUEST_SCHEMA, EXTENSION_API_V1,
 };
 
-use super::utils::args::MutationArgs;
 use super::CmdResult;
-
-/// Canonical control-plane operations that are not owned by an agent-task run.
-#[derive(Args)]
-pub struct ControlPlaneArgs {
-    #[command(subcommand)]
-    command: ControlPlaneCommand,
-}
-
-#[derive(Subcommand)]
-enum ControlPlaneCommand {
-    /// Reconcile deployment-provider effect state from authoritative evidence
-    #[command(name = "provider-effects")]
-    ProviderEffects(ProviderEffectsArgs),
-}
+use crate::commands::utils::args::MutationArgs;
 
 #[derive(Args)]
-struct ProviderEffectsArgs {
-    #[command(subcommand)]
-    command: ProviderEffectsCommand,
-}
-
-#[derive(Subcommand)]
-enum ProviderEffectsCommand {
-    /// Terminalize one ambiguous effect without invoking its provider again
-    Reconcile(ProviderEffectReconcileArgs),
-}
-
-#[derive(Args)]
-struct ProviderEffectReconcileArgs {
+pub struct RecoverEffectsArgs {
     /// Canonical control-plane effect ID
     #[arg(long)]
     effect_id: String,
@@ -56,16 +30,8 @@ struct ProviderEffectReconcileArgs {
     mutation: MutationArgs,
 }
 
-pub fn run(args: ControlPlaneArgs) -> CmdResult<ExtensionApiDeploymentProviderReconcileResponse> {
-    match args.command {
-        ControlPlaneCommand::ProviderEffects(args) => match args.command {
-            ProviderEffectsCommand::Reconcile(args) => reconcile(args),
-        },
-    }
-}
-
-fn reconcile(
-    args: ProviderEffectReconcileArgs,
+pub(super) fn run(
+    args: RecoverEffectsArgs,
 ) -> CmdResult<ExtensionApiDeploymentProviderReconcileResponse> {
     if !args.mutation.is_apply() {
         return Err(homeboy::core::Error::validation_invalid_argument(
@@ -77,7 +43,7 @@ fn reconcile(
     }
     let result = parse_json("terminal_result", &args.terminal_result)?;
     let authoritative_evidence =
-        parse_json_value("authoritative_evidence", &args.authoritative_evidence)?;
+        parse_json("authoritative_evidence", &args.authoritative_evidence)?;
     let request = ExtensionApiDeploymentProviderReconcileRequest {
         schema: EXTENSION_API_DEPLOYMENT_PROVIDER_RECONCILE_REQUEST_SCHEMA.to_string(),
         api_version: EXTENSION_API_V1,
@@ -102,10 +68,6 @@ fn parse_json<T: serde::de::DeserializeOwned>(
     })
 }
 
-fn parse_json_value(name: &'static str, source: &str) -> homeboy::core::Result<serde_json::Value> {
-    parse_json(name, source)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,19 +85,14 @@ mod tests {
         request_digest: &str,
         recovery_fence: u64,
         apply: bool,
-    ) -> ControlPlaneArgs {
-        ControlPlaneArgs {
-            command: ControlPlaneCommand::ProviderEffects(ProviderEffectsArgs {
-                command: ProviderEffectsCommand::Reconcile(ProviderEffectReconcileArgs {
-                    effect_id: effect_id.to_string(),
-                    request_digest: request_digest.to_string(),
-                    recovery_fence,
-                    terminal_result: r#"{"exit_code":0,"evidence":{"provider":"verified"}}"#
-                        .to_string(),
-                    authoritative_evidence: r#"{"provider_job":"verified-42"}"#.to_string(),
-                    mutation: MutationArgs::from(apply),
-                }),
-            }),
+    ) -> RecoverEffectsArgs {
+        RecoverEffectsArgs {
+            effect_id: effect_id.to_string(),
+            request_digest: request_digest.to_string(),
+            recovery_fence,
+            terminal_result: r#"{"exit_code":0,"evidence":{"provider":"verified"}}"#.to_string(),
+            authoritative_evidence: r#"{"provider_job":"verified-42"}"#.to_string(),
+            mutation: MutationArgs::from(apply),
         }
     }
 

@@ -68,7 +68,7 @@ fn detached_planless_handoff_persists_explicit_bench_label_idempotently() {
             let args = args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
             let source = tempfile::tempdir().expect("source workspace");
             let decision = fixture_preflight_decision(
-                &Cli::parse_from(["homeboy", "status"]),
+                &Cli::parse_from(["homeboy", "project", "status"]),
                 Some("homeboy-lab"),
                 "bench",
                 Some(source.path()),
@@ -459,7 +459,7 @@ fn lab_cook_dispatcher_recipe_round_trips_exact_transport() {
     let dispatcher = LabCookAttemptDispatcher {
         runner_id: "homeboy-lab".to_string(),
         placement_decision: fixture_preflight_decision(
-            &Cli::parse_from(["homeboy", "status"]),
+            &Cli::parse_from(["homeboy", "project", "status"]),
             Some("homeboy-lab"),
             "test-cook-dispatch",
             None,
@@ -504,7 +504,7 @@ fn lab_cook_dispatcher_recipe_round_trips_exact_transport() {
 
 #[test]
 fn unchanged_attempt_inputs_preserve_the_canonical_decision() {
-    let cli = Cli::parse_from(["homeboy", "--runner", "homeboy-lab", "status"]);
+    let cli = Cli::parse_from(["homeboy", "--runner", "homeboy-lab", "project", "status"]);
     let first = tempdir().expect("first child workspace");
     let initial =
         fixture_preflight_decision(&cli, Some("homeboy-lab"), "child-a", Some(first.path()))
@@ -537,7 +537,7 @@ fn durable_placement_identity_survives_workspace_exception_retry_continuation_an
         let replacement_workspace = replacement_parent.path().join("candidate");
         std::fs::create_dir(&workspace).expect("workspace");
         std::fs::create_dir(&replacement_workspace).expect("replacement workspace");
-        let cli = Cli::parse_from(["homeboy", "--runner", "homeboy-lab", "status"]);
+        let cli = Cli::parse_from(["homeboy", "--runner", "homeboy-lab", "project", "status"]);
         let initial = fixture_preflight_decision(
             &cli,
             Some("homeboy-lab"),
@@ -767,7 +767,7 @@ fn cook_dispatch_stages_runner_identity_without_starting_handoff_lease() {
         let dispatcher = LabCookAttemptDispatcher {
             runner_id: "missing-homeboy-lab".to_string(),
             placement_decision: fixture_preflight_decision(
-                &Cli::parse_from(["homeboy", "status"]),
+                &Cli::parse_from(["homeboy", "project", "status"]),
                 Some("missing-homeboy-lab"),
                 "task",
                 None,
@@ -1549,7 +1549,7 @@ fn cook_lab_source_uses_the_recorded_execution_worktree_not_controller_context()
         let dispatcher = LabCookAttemptDispatcher {
             runner_id: "missing-homeboy-lab".to_string(),
             placement_decision: fixture_preflight_decision(
-                &Cli::parse_from(["homeboy", "status"]),
+                &Cli::parse_from(["homeboy", "project", "status"]),
                 Some("missing-homeboy-lab"),
                 "task",
                 Some(controller.path()),

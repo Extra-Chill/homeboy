@@ -6,7 +6,7 @@ Desktop now has two layers of CLI parity:
 - **Guided workflow UI** for common command families with safer forms, previews, and focused output.
 - **Command Browser** for full command-surface discoverability, help output, copyable invocations, and explicit raw CLI execution.
 
-Source of truth checked for this pass: `homeboy --help` and `homeboy contract manifest` from installed `homeboy` 0.421.0.
+Source of truth checked for this pass: `homeboy --help` and `homeboy extension contract manifest` from installed `homeboy` 0.421.0.
 
 ## Status Legend
 
@@ -31,11 +31,10 @@ Source of truth checked for this pass: `homeboy --help` and `homeboy contract ma
 | `homeboy config` | intentionally CLI-only | App settings expose focused project/server/component fields, not raw global config mutation. | Keep raw global config editing in the CLI. | Matrix only |
 | `homeboy daemon` | intentionally CLI-only | No daemon management UI. | Desktop consumes CLI/API behavior; it should not manage the local daemon lifecycle unless a future diagnostic screen needs it. | Matrix only |
 | `homeboy extension` | supported first-pass UI | Extension manager and dynamic extension views under `Homeboy/Core/Extensions/` and `Homeboy/Views/Extensions/`. | Extension install/setup/run exists as app infrastructure. Advanced extension authoring stays CLI/docs-driven. | Matrix only |
-| `homeboy status` | supported first-pass UI | Workspace discovery now uses `status --full` in `Homeboy/Core/CLI/HomeboyCLI+WorkspaceCommands.swift`. | Primary app bootstrap path is current. A richer top-level status dashboard can wait for product need. | Matrix only |
+| `homeboy project status` | supported first-pass UI | Workspace discovery now uses `status --full` in `Homeboy/Core/CLI/HomeboyCLI+WorkspaceCommands.swift`. | Primary app bootstrap path is current. A richer top-level status dashboard can wait for product need. | Matrix only |
 | `homeboy git` | read-only UI | Git workspace in `Homeboy/Extensions/GitOperations/`; `gitStatus()` wrapper plus GitHub issue/PR navigation. | Read-only `git status` is supported. `commit`, `push`, `pull`, `rebase`, `cherry-pick`, `tag`, `issue`, and `pr` writes stay CLI-only until confirmation UX exists. | Matrix only |
 | `homeboy release` | read-only UI | Release workspace runs `homeboy release <component> --dry-run`, `homeboy release changes`, and `homeboy release version show`. | Dry-run planning is supported. Mutating release execution, recover, deploy-after-release, skip checks/publish, and GitHub release controls remain CLI-only. | Matrix only |
 | `homeboy review` | supported first-pass UI | Quality workspace runs `homeboy review --summary`, with lint and test deep-dives via `homeboy review lint` and `homeboy review test`. Release planning runs `homeboy review build`. | Read-only summary and stage runs are supported with scope controls. PR-comment output, baselines, and ratchets remain CLI-only. | Matrix only |
-| `homeboy refactor rename` | intentionally CLI-only | The supported rename wrapper lives in `Homeboy/Core/CLI/HomeboyCLI+QualityCommands.swift`. | Keep mutating renames in the CLI until confirmation UX exists. | Matrix only |
 | `homeboy rig` | supported first-pass UI | Rigs workspace in `Homeboy/Views/Rigs/`; wrappers in `Homeboy/Core/CLI/HomeboyCLI+RigBenchReleaseCommands.swift`. | Supports list/show/status/check plus confirmed `up`/`down`. `install`, `update`, `sources`, `sync`, and `app` lifecycle commands remain CLI-only. | Matrix only |
 | `homeboy upgrade` | supported first-pass UI | CLI update UI in `Homeboy/Views/Settings/GeneralSettingsTab.swift` and launch-time update sheet now use `homeboy upgrade --check` / `homeboy upgrade`. | Install help still shows the Homebrew path, but update execution is no longer Homebrew-specific. | Matrix only |
 | `homeboy cargo` | intentionally CLI-only | No Cargo passthrough UI. | Keep as CLI-only extension convenience. | Matrix only |

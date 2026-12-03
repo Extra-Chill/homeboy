@@ -14,7 +14,7 @@ fn parsed_command(args: &[&str]) -> Commands {
 #[test]
 fn commands_without_workloads_have_no_lab_route_contract() {
     for args in [
-        ["homeboy", "status"].as_slice(),
+        ["homeboy", "project", "status"].as_slice(),
         // trace observe stays local to the observed target.
         [
             "homeboy",

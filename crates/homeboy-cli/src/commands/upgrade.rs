@@ -1,4 +1,4 @@
-use clap::{Args, Subcommand};
+use clap::Args;
 use homeboy_upgrade::upgrade;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -43,28 +43,9 @@ pub struct UpgradeArgs {
     /// Pin a published release tag; infers --method binary when omitted
     #[arg(long = "version", value_name = "TAG", conflicts_with = "check")]
     pub pin_version: Option<String>,
-
-    #[command(subcommand)]
-    pub command: Option<UpgradeCommand>,
-}
-
-#[derive(Subcommand)]
-pub enum UpgradeCommand {
-    /// Inspect a persisted upgrade operation
-    Status {
-        /// Operation id from a previous `homeboy upgrade`. Defaults to the latest upgrade run.
-        id: Option<String>,
-    },
 }
 
 pub fn run(args: UpgradeArgs) -> CmdResult<Value> {
-    if let Some(UpgradeCommand::Status { id }) = args.command.as_ref() {
-        let result = upgrade::load_upgrade_operation_status(id.as_deref())?;
-        let json = serde_json::to_value(result)
-            .map_err(|e| homeboy::core::Error::internal_json(e.to_string(), None))?;
-        return Ok((json, 0));
-    }
-
     if args.check {
         // With runner selection the check also reports each selected runner's
         // selected binary and runner-service binaries, read-only (#15733).

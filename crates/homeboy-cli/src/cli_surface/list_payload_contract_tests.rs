@@ -39,7 +39,7 @@ const EXEMPT_LIST_COMMANDS: &[(&str, &str)] = &[
         "per-component workload discovery report (scenarios, profiles, rig package)",
     ),
     (
-        "contract list",
+        "extension contract list",
         "contract catalog keyed by kind, not a registry of entities",
     ),
     (
@@ -78,10 +78,6 @@ const EXEMPT_LIST_COMMANDS: &[(&str, &str)] = &[
     (
         "runs list",
         "report-shaped observation runs, schema-versioned lifecycle discovery with --kind agent-task, or daemon workflow instances with --kind workflow",
-    ),
-    (
-        "ssh list",
-        "own versioned schema (homeboy/ssh-list/v1) with operator summary and truncation",
     ),
     (
         "workload list",

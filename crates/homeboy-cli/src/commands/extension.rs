@@ -1,3 +1,5 @@
+mod contract;
+
 use clap::{Args, Subcommand};
 use homeboy_core::extension;
 use homeboy_engine_primitives::shell::shell_arg;
@@ -51,6 +53,8 @@ pub struct ExtensionArgs {
 
 #[derive(Subcommand)]
 enum ExtensionCommand {
+    /// Inspect, export, validate, and normalize Homeboy contract metadata
+    Contract(contract::ContractArgs),
     /// Show available extensions with compatibility status
     List {
         /// Project ID to filter compatible extensions
@@ -233,8 +237,26 @@ enum ExtensionCommand {
     },
 }
 
-pub fn run(args: ExtensionArgs) -> CmdResult<ExtensionOutput> {
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum Output {
+    Extension(Box<ExtensionOutput>),
+    Contract(Box<contract::ContractOutput>),
+}
+
+pub fn run(args: ExtensionArgs) -> CmdResult<Output> {
     match args.command {
+        ExtensionCommand::Contract(args) => {
+            contract::run(args).map(|(output, code)| (Output::Contract(Box::new(output)), code))
+        }
+        command => run_extension_command(command)
+            .map(|(output, code)| (Output::Extension(Box::new(output)), code)),
+    }
+}
+
+fn run_extension_command(command: ExtensionCommand) -> CmdResult<ExtensionOutput> {
+    match command {
+        ExtensionCommand::Contract(_) => unreachable!("handled by run"),
         ExtensionCommand::List {
             project,
             live_readiness,
@@ -2833,11 +2855,14 @@ mod tests {
                 },
             })
             .expect("refresh from nested declared root");
+            let Output::Extension(first) = first else {
+                panic!("expected extension output")
+            };
             let ExtensionOutput::Refresh {
                 linked,
                 source: recorded,
                 ..
-            } = first
+            } = *first
             else {
                 panic!("expected refresh output")
             };
@@ -2855,7 +2880,10 @@ mod tests {
                     },
                 })
                 .expect("diff installed");
-                let ExtensionOutput::DiffInstalled { mut extensions, .. } = output else {
+                let Output::Extension(output) = output else {
+                    panic!("expected extension output")
+                };
+                let ExtensionOutput::DiffInstalled { mut extensions, .. } = *output else {
                     panic!("expected diff output")
                 };
                 extensions.pop().expect("installed extension")

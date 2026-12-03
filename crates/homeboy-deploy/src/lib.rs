@@ -43,7 +43,7 @@ pub use types::{
     MultiDeployResult, MultiDeploySummary, PreparedDeployArtifact, PreparedDeployProjection,
     ProjectDeployResult, ReleaseState, ReleaseStateStatus,
 };
-// `homeboy status` classifies a component's release state from cached git data.
+// `homeboy project status` classifies a component's release state from cached git data.
 pub use planning::calculate_release_state;
 pub use version_overrides::RemoteVersionProbeResult;
 

@@ -150,17 +150,6 @@ pub struct ComponentVersionSnapshot {
     pub targets: Vec<VersionTargetInfo>,
 }
 
-/// Compact per-component deploy status, surfaced to core's fleet/project status
-/// mechanics by the release provider (so they don't depend on the full deploy
-/// result type). Mirrors the fields those mechanics actually read.
-#[derive(Debug, Clone)]
-pub struct ComponentDeployStatus {
-    pub id: String,
-    pub component_status: Option<ComponentStatus>,
-    pub local_version: Option<String>,
-    pub remote_version: Option<String>,
-}
-
 /// A component's most recent finalized release, as read from its changelog.
 #[derive(Debug, Clone)]
 pub struct FinalizedReleaseSnapshot {

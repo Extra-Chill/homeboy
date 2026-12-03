@@ -106,7 +106,7 @@ pub(crate) use planner::plan;
 // The component tag-naming contract moved to `homeboy-version` alongside
 // `scope`. Deploy resolves release tags too (tag-gap detection, ref checkout),
 // so the contract has to sit below both subsystems rather than inside release.
-// `homeboy status` derives its tag prefix through this re-export.
+// `homeboy project status` derives its tag prefix through this re-export.
 pub use homeboy_version::component_tag_prefix;
 
 /// Whether this component would normally get a reviewer-facing GitHub Release

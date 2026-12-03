@@ -25,7 +25,7 @@ const {
 function exportedHomeboyContract(contractId) {
   const exportRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'homeboy-contract-export-'));
   try {
-    const result = spawnSync('homeboy', ['contract', 'export', '--dir', exportRoot], { encoding: 'utf8' });
+    const result = spawnSync('homeboy', ['extension', 'contract', 'export', '--dir', exportRoot], { encoding: 'utf8' });
     if (result.status !== 0) {
       return undefined;
     }

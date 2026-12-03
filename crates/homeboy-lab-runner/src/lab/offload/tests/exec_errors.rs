@@ -495,10 +495,10 @@ fn lab_request_for<'a>(args: &'a [String], explicit_runner: bool) -> LabOffloadR
 #[test]
 fn lab_routing_refuses_commands_without_a_lab_contract() {
     for (argv, explicit_runner) in [
-        (["homeboy", "status"], false),
-        (["homeboy", "unsupported-command"], true),
+        (["homeboy", "project", "status"].as_slice(), false),
+        (["homeboy", "unsupported-command"].as_slice(), true),
     ] {
-        let args = argv.map(str::to_string);
+        let args: Vec<_> = argv.iter().map(ToString::to_string).collect();
         let Err(err) = execute_lab_offload(lab_request_for(&args, explicit_runner)) else {
             panic!("{argv:?} must not run locally under Lab routing");
         };
@@ -726,7 +726,7 @@ fn lab_cannot_proceed_error_names_runner_workspace_ref_dependency_and_fix_comman
         hints
             .iter()
             .any(|hint| hint.contains("homeboy runner status homeboy-lab")
-                && hint.contains("homeboy deps install")),
+                && hint.contains("homeboy component deps install")),
         "missing concrete Homeboy fix command: {hints:?}"
     );
 }

@@ -53,14 +53,4 @@ extension HomeboyCLI {
         }
     }
 
-    func refactorRename(componentId: String, from: String, to: String, write: Bool = false) async throws -> RefactorResult {
-        var args = HomeboyCommandRegistry.arguments(
-            "refactor rename",
-            appending: ["--from", from, "--to", to, "--component", componentId]
-        )
-        if write {
-            args.append("--write")
-        }
-        return try await cli.executeCommand(args, dataType: RefactorResult.self, source: "Refactor Rename", timeout: 120)
-    }
 }

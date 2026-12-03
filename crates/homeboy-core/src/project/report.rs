@@ -3,22 +3,13 @@ use serde::Serialize;
 use crate::error::Result;
 use crate::output::{CreateOutput, EntityCrudOutput, EntityRows, MergeOutput, RemoveResult};
 
-use super::{calculate_deploy_readiness, collect_status, list, load, Project};
+use super::{calculate_deploy_readiness, list, load, Project};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ProjectListItem {
     pub id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ProjectComponentVersion {
-    pub component_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub version: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub version_source: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -36,14 +27,6 @@ pub struct ProjectListReport {
     pub projects: Vec<ProjectListItem>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ProjectStatusReport {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub health: Option<crate::server::health::ServerHealth>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub component_versions: Option<Vec<ProjectComponentVersion>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -73,10 +56,6 @@ pub struct ProjectReportExtra {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deploy_blockers: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub health: Option<crate::server::health::ServerHealth>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub component_versions: Option<Vec<ProjectComponentVersion>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub path_resolution: Option<ProjectPathResolutionReport>,
 }
 
@@ -95,7 +74,7 @@ pub fn list_report() -> Result<ProjectListReport> {
 
     let hint = if items.is_empty() {
         Some(
-            "No projects configured. Run 'homeboy status --full' to see project context"
+            "No projects configured. Run 'homeboy project status --full' to see project context"
                 .to_string(),
         )
     } else {
@@ -127,27 +106,6 @@ pub fn show_report(project_id: &str) -> Result<ProjectShowReport> {
         hint,
         deploy_ready,
         deploy_blockers,
-    })
-}
-
-pub fn status_report(project_id: &str, health_only: bool) -> Result<ProjectStatusReport> {
-    load(project_id)?;
-
-    let snapshot = collect_status(project_id, health_only);
-    let component_versions = snapshot.component_versions.map(|versions| {
-        versions
-            .into_iter()
-            .map(|version| ProjectComponentVersion {
-                component_id: version.component_id,
-                version: version.version,
-                version_source: version.version_source,
-            })
-            .collect()
-    });
-
-    Ok(ProjectStatusReport {
-        health: snapshot.health,
-        component_versions,
     })
 }
 
@@ -298,19 +256,6 @@ pub fn build_pin_output(
     }
 }
 
-pub fn build_status_output(project_id: &str, report: ProjectStatusReport) -> ProjectReportOutput {
-    ProjectReportOutput {
-        command: "project.status".to_string(),
-        id: Some(project_id.to_string()),
-        extra: ProjectReportExtra {
-            health: report.health,
-            component_versions: report.component_versions,
-            ..Default::default()
-        },
-        ..Default::default()
-    }
-}
-
 pub fn build_path_resolution_output(report: ProjectPathResolutionReport) -> ProjectReportOutput {
     ProjectReportOutput {
         command: "project.resolve-path".to_string(),
@@ -409,44 +354,6 @@ mod tests {
             let json = serde_json::to_value(output).expect("serialize show output");
             assert_eq!(json["deploy_ready"], false);
             assert!(json.get("deploy_blockers").is_none());
-        });
-    }
-
-    #[test]
-    fn status_report_marks_an_unprobed_server_backed_zero_component_project_not_checked() {
-        with_isolated_home(|_| {
-            crate::server::save(&crate::server::Server {
-                id: "sandbox".to_string(),
-                host: "sandbox.example.test".to_string(),
-                user: "tester".to_string(),
-                port: 22,
-                identity_file: Some("/missing/homeboy-test-key".to_string()),
-                aliases: Vec::new(),
-                kind: None,
-                auth: None,
-                env: Default::default(),
-                runner: None,
-            })
-            .expect("save server");
-            crate::project::save(&Project {
-                id: "sandbox-project".to_string(),
-                server_id: Some("sandbox".to_string()),
-                ..Project::default()
-            })
-            .expect("save project");
-
-            let report = status_report("sandbox-project", true).expect("status report");
-            let health = report.health.expect("configured server health");
-
-            assert_eq!(
-                health.state,
-                crate::server::health::ServerHealthState::NotChecked
-            );
-            assert_eq!(
-                health.next_action.as_deref(),
-                Some("homeboy server status sandbox")
-            );
-            assert!(report.component_versions.is_none());
         });
     }
 }

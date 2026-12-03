@@ -538,11 +538,11 @@ pub(crate) fn enrich_lab_cannot_proceed_error(
     // only — no ecosystem tooling) so the core-agnostic-source gate stays green.
     if let Some(runner_id) = &context.runner_id {
         error = error.with_hint(format!(
-            "Fix runner state and retry: `homeboy runner status {runner_id}`, then re-materialize dependencies with `homeboy deps install` and re-run the Lab command."
+            "Fix runner state and retry: `homeboy runner status {runner_id}`, then re-materialize dependencies with `homeboy component deps install` and re-run the Lab command."
         ));
     } else {
         error = error.with_hint(
-            "Fix runner state and retry: select an available runner with `homeboy runner status`, re-materialize dependencies with `homeboy deps install`, and re-run the Lab command."
+            "Fix runner state and retry: select an available runner with `homeboy runner status`, re-materialize dependencies with `homeboy component deps install`, and re-run the Lab command."
                 .to_string(),
         );
     }

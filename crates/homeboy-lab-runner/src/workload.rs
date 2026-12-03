@@ -1096,7 +1096,7 @@ mod tests {
                 workload(),
                 "lab-a",
                 "/srv/homeboy/work",
-                argv(&["homeboy", "status"]),
+                argv(&["homeboy", "project", "status"]),
                 "runner_workload.kind.command_label",
             ),
             (

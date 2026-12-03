@@ -12,12 +12,11 @@
 //! gracefully rather than failing.
 
 use crate::release_state::{
-    ChangelogSnapshotData, ComponentDeployStatus, ComponentVersionSnapshot,
-    FinalizedReleaseSnapshot, ReleaseState, ReleaseStateBuckets, ReleaseStateStatus,
+    ChangelogSnapshotData, ComponentVersionSnapshot, FinalizedReleaseSnapshot, ReleaseState,
+    ReleaseStateBuckets, ReleaseStateStatus,
 };
 
 use crate::component::Component;
-use crate::Result;
 
 /// A component paired with its (optional) already-computed release state, for
 /// bucketing. Mirrors what `context` passes into `bucket_release_states`.
@@ -35,9 +34,6 @@ pub struct ChangelogInfoData {
 
 /// Supplies release/deploy behavior to core's status mechanics.
 pub trait ReleaseProvider: Send + Sync {
-    /// Per-component deploy status for a project (wraps a no-pull deploy check).
-    fn deploy_component_statuses(&self, project_id: &str) -> Result<Vec<ComponentDeployStatus>>;
-
     /// Compute a component's release state (commits since last version tag).
     fn calculate_release_state(&self, component: &Component) -> Option<ReleaseState>;
 
@@ -89,9 +85,6 @@ pub trait ReleaseProvider: Send + Sync {
 struct NoopProvider;
 
 impl ReleaseProvider for NoopProvider {
-    fn deploy_component_statuses(&self, _project_id: &str) -> Result<Vec<ComponentDeployStatus>> {
-        Ok(Vec::new())
-    }
     fn calculate_release_state(&self, _component: &Component) -> Option<ReleaseState> {
         None
     }
@@ -148,10 +141,6 @@ homeboy_engine_primitives::provider_registry! {
     /// Run `f` against the registered provider, or the no-op provider if none
     /// is registered.
     with: fn with_provider,
-}
-
-pub(crate) fn deploy_component_statuses(project_id: &str) -> Result<Vec<ComponentDeployStatus>> {
-    with_provider(|p| p.deploy_component_statuses(project_id))
 }
 
 pub(crate) fn calculate_release_state(component: &Component) -> Option<ReleaseState> {

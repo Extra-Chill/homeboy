@@ -272,7 +272,7 @@ If Homeboy cannot find config directory:
 
 1. Verify config directory location for your platform
 2. Create directory manually: `mkdir -p ~/.config/homeboy`
-3. Run `homeboy status --full` to inspect current Homeboy context
+3. Run `homeboy project status --full` to inspect current Homeboy context
 
 ### Corrupt Configuration
 
@@ -283,7 +283,7 @@ If configuration file is invalid:
 
 ## Related
 
-- [Status command](../../commands/status.md) - Inspect current Homeboy context and component state
+- [Status command](../../commands/project.md#status-dashboard) - Inspect current Homeboy context and component state
 - [Config command](../../commands/config.md) - Manage global configuration
 - [Project command](../../commands/project.md) - Manage project configurations
 - [Server command](../../commands/server.md) - Manage server configurations
