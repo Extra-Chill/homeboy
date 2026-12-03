@@ -44,14 +44,15 @@ pub use types::{
     WorktreeInventoryCrossTab, WorktreeInventoryLocalEvidence, WorktreeInventoryOptions,
     WorktreeInventoryOutput, WorktreeInventoryRecord, WorktreeLeaseActivity,
     WorktreeListDiagnostic, WorktreeListOptions, WorktreeListOutput, WorktreeLivenessAuthority,
-    WorktreeOwnershipProbe, WorktreeQueueCreateFailure, WorktreeQueueCreateOptions,
-    WorktreeQueueCreateOutput, WorktreeQueueCreateRequest, WorktreeQueueCreateRow,
-    WorktreeQueueCreateStatus, WorktreeQueueLockHolder, WorktreeReclaimCandidate,
-    WorktreeReclaimCounts, WorktreeReclaimOptions, WorktreeReclaimOutput, WorktreeReclaimRemoved,
-    WorktreeReclaimSkipped, WorktreeReconciliationAction, WorktreeReconciliationAuthority,
-    WorktreeReconciliationResult, WorktreeRemoveOptions, WorktreeRemoveOutput,
-    WorktreeSafetyReport, WorktreeStaleLeaseRelease, WorktreeStatusOutput,
-    TERMINAL_WORKSPACE_AUTHORITY_CAPABILITY, TERMINAL_WORKSPACE_AUTHORITY_SCHEMA,
+    WorktreeOrphanAction, WorktreeOrphanDisposition, WorktreeOwnershipProbe,
+    WorktreeQueueCreateFailure, WorktreeQueueCreateOptions, WorktreeQueueCreateOutput,
+    WorktreeQueueCreateRequest, WorktreeQueueCreateRow, WorktreeQueueCreateStatus,
+    WorktreeQueueLockHolder, WorktreeReclaimCandidate, WorktreeReclaimCounts,
+    WorktreeReclaimOptions, WorktreeReclaimOutput, WorktreeReclaimRemoved, WorktreeReclaimSkipped,
+    WorktreeReconciliationAction, WorktreeReconciliationAuthority, WorktreeReconciliationResult,
+    WorktreeRemoveOptions, WorktreeRemoveOutput, WorktreeSafetyReport, WorktreeStaleLeaseRelease,
+    WorktreeStatusOutput, TERMINAL_WORKSPACE_AUTHORITY_CAPABILITY,
+    TERMINAL_WORKSPACE_AUTHORITY_SCHEMA,
 };
 pub use unrecorded::{remove_linked_checkout, UNRECORDED_WORKTREE_LIVENESS};
 

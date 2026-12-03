@@ -4946,6 +4946,77 @@ fn orphan_worktree_record_missing_worktree_with_existing_source_keeps_current_be
 
 /// A primary checkout with an `origin` remote and an unrecorded linked
 /// worktree on `task` holding one local commit (#16310).
+#[test]
+fn create_clears_an_unrecorded_checkout_at_its_path_and_preserves_its_work() {
+    for dirty in [false, true] {
+        crate::test_support::with_isolated_home(|home| {
+            let (source, options) = registered_create_fixture(home.path(), "orphan-admit");
+            let bare = home.path().join("origin.git");
+            run_git(
+                &source,
+                &["clone", "--bare", "-q", ".", &bare.to_string_lossy()],
+            );
+            run_git(
+                &source,
+                &["remote", "add", "origin", &bare.to_string_lossy()],
+            );
+            run_git(&source, &["fetch", "-q", "origin"]);
+            // A checkout left at the task path with no Homeboy record.
+            let path = source
+                .parent()
+                .unwrap()
+                .join(format!("orphan-admit@{}", branch_slug(&options.branch)));
+            run_git(
+                &source,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    &options.branch,
+                    &path.to_string_lossy(),
+                ],
+            );
+            if dirty {
+                fs::write(path.join("README.md"), "edited\n").unwrap();
+                fs::write(path.join("wip.txt"), "unsaved\n").unwrap();
+            }
+
+            let created = create(options).expect("admission proceeds over an orphan");
+
+            let orphan = created.orphan.expect("orphan disposition is reported");
+            assert_eq!(
+                PathBuf::from(&orphan.path),
+                path.canonicalize().unwrap(),
+                "{orphan:?}"
+            );
+            assert_eq!(PathBuf::from(&created.record.worktree_path), path);
+            assert!(!path.join("wip.txt").exists(), "fresh checkout");
+            if dirty {
+                assert_eq!(orphan.action, WorktreeOrphanAction::Preserved);
+                assert!(orphan
+                    .reasons
+                    .iter()
+                    .any(|reason| reason == "dirty worktree"));
+                let preserved = orphan.preserved_ref.expect("preserved ref");
+                let show = |file: &str| {
+                    crate::test_support::git_command_output(
+                        &source,
+                        &["show", &format!("{preserved}:{file}")],
+                    )
+                    .trim()
+                    .to_string()
+                };
+                assert_eq!(show("wip.txt"), "unsaved");
+                assert_eq!(show("README.md"), "edited");
+            } else {
+                assert_eq!(orphan.action, WorktreeOrphanAction::Reclaimed);
+                assert!(orphan.preserved_ref.is_none() && orphan.reasons.is_empty());
+            }
+        });
+    }
+}
+
 fn unrecorded_worktree_fixture() -> (tempfile::TempDir, tempfile::TempDir, PathBuf) {
     let source = git_repo();
     let remote = tempfile::tempdir().unwrap();

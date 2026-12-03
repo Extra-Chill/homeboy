@@ -791,6 +791,7 @@ mod tests {
         WorktreeOutput::Create(WorktreeCreateOutput {
             record: record(),
             reconciliation,
+            orphan: None,
             handoff_freshness: None,
         })
     }
