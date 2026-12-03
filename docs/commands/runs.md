@@ -216,7 +216,7 @@ over 1 MiB and shortens output lines to 300 characters.
 
 `homeboy runs artifact cleanup-persisted` plans cleanup for persisted local run artifacts and their database records. By default it is a dry run; pass `--apply` to delete planned artifact files/directories and remove their database rows. `--older-than-days` and `--limit` default to the configured `retention.terminal_run_days` and `retention.limit` rather than to command-local literals, so this specialist and `homeboy cleanup --include persisted-run-artifacts` always apply the same window; the resolved policy is echoed as `retention` in the JSON output. Artifacts owned by a run that is still active or whose lifecycle state cannot be read are never released, and no flag widens that.
 
-`homeboy runs retention` was removed. It carried no argument the aggregate could not express, so `homeboy cleanup --include terminal-runs [--older-than-days <days>] [--limit <n>] [--apply]` is now the only surface for terminal observation-record retention. See [Cleanup Retention Scope](../cleanup-retention.md).
+Use `homeboy cleanup --include terminal-runs [--older-than-days <days>] [--limit <n>] [--apply]` for terminal observation-record retention. See [Cleanup Retention Scope](../cleanup-retention.md).
 
 `homeboy runs artifact postprocess <PLAN>` runs a generic artifact postprocess plan over declared persisted artifact roots and emits the artifact-postprocess result contract. The plan can be a JSON file, `@file` spec, or `-` for stdin. Use `--artifact-root-id` and `--input-root-id` to select named roots from the plan, `--result <path>` to write the bare result contract, and `--run-id <id>` when a Lab invocation must persist produced artifacts as resolvable run evidence.
 
