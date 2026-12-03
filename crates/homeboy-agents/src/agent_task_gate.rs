@@ -963,6 +963,9 @@ pub struct AgentTaskGateReport {
     /// adoption needs to distinguish inherited failures from regressions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_comparison: Option<AgentTaskGateBaselineComparison>,
+    /// Why no new primary baseline run was needed for this gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_status: Option<String>,
     /// Immutable checkout identity used for this gate when verification runs
     /// against a materialized candidate rather than the promotion destination.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1769,6 +1772,7 @@ impl AgentTaskGateReport {
             cargo_selection: None,
             skip_reason: None,
             baseline_comparison: None,
+            baseline_status: None,
             candidate_checkout: None,
             environment,
             setup: Vec::new(),
@@ -1843,6 +1847,7 @@ impl AgentTaskGateReport {
             cargo_selection: None,
             skip_reason: Some(skip_reason),
             baseline_comparison: None,
+            baseline_status: None,
             candidate_checkout: None,
             environment: AgentTaskGateEnvironment::default(),
             setup: Vec::new(),
