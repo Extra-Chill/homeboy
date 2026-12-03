@@ -51,8 +51,7 @@ pub(crate) fn preview_cook(
         })?;
     let mut gates = cook_requested_gates(&args);
     gates.select_extension_inputs()?;
-    gates.validate_extension_inputs()?;
-    args.gates.gate_extension_inputs = gates.gate_environment.extension_inputs;
+    args.gates.gate_extension_inputs = gates.gate_environment.extension_inputs.clone();
     project_preview_dirty_admission(&mut provision);
     let capacity_path = provision.get("path").and_then(Value::as_str).or_else(|| {
         args.repository_identity
@@ -99,6 +98,8 @@ pub(crate) fn preview_cook(
     }
     record_preview_phase(&mut progress, "placement_projection");
     let placement = preview_placement_policy_with_admission(&replay.argv);
+    apply_preview_gate_runner(&mut gates, &placement);
+    gates.preflight_gate_environment_features()?;
     let notification_resolution = homeboy::core::notification_route::current_resolution();
     reject_gates_unexecutable_under_resolved_placement(
         args.gates
@@ -294,20 +295,26 @@ fn cook_requested_gates(
     gates
 }
 
-/// Preview defers gate preflight to submission, except the reviewer: one
-/// that cannot run at the Cook's placement is refused here (#19613).
+/// Preview defers executing gate probes, except for the self-review reviewer (#19613).
 fn preview_self_review_preflight(
     args: &AgentTaskCookArgs,
     placement: &Value,
 ) -> homeboy::core::Result<()> {
     let (mut gates, workspace) = cook_preflight_gates(args)?;
+    apply_preview_gate_runner(&mut gates, placement);
+    gates.preflight_self_review(&workspace)
+}
+
+fn apply_preview_gate_runner(
+    gates: &mut homeboy::agents::agent_task_gate::VerifyGateOptions,
+    placement: &Value,
+) {
     if placement["selected"] == "lab" {
         gates.gate_environment.lab_runner = placement["selected_runner"]
             .as_str()
             .map(str::to_owned)
-            .or(gates.gate_environment.lab_runner);
+            .or_else(|| gates.gate_environment.lab_runner.clone());
     }
-    gates.preflight_self_review(&workspace)
 }
 
 pub(super) fn cook_gate_preflight_workspace(

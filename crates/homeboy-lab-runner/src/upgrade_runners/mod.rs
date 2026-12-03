@@ -94,6 +94,10 @@ impl RunnerUpgradeProvider for RunnerUpgrade {
         )
     }
 
+    fn configured_runner_ids(&self) -> Result<Vec<String>> {
+        Ok(crate::list()?.into_iter().map(|runner| runner.id).collect())
+    }
+
     fn check_configured_runners(
         &self,
         runner_targets: &[String],

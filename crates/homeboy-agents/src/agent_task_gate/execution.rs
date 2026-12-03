@@ -484,6 +484,9 @@ pub(super) fn run_gate_argv(
             visibility,
             reveal_policy,
             environment: with_controller_extension_sources(gate_environment, cwd),
+            required_environment_features: placement::required_environment_features(
+                gate_environment,
+            )?,
             package_artifacts: package_artifacts.to_vec(),
             declared_plan: declared_plan.cloned(),
             timeout_seconds,

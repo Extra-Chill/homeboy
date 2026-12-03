@@ -145,6 +145,9 @@ pub fn required_lab_handoff_capabilities() -> Vec<LabCapabilityVersion> {
 /// Optional readiness contract: resolve an executable without invoking a probe.
 pub const GATE_READINESS_RESOLVE_ONLY_CAPABILITY: &str = "gate-readiness-resolve-only";
 
+/// Gate resource handling preserves validated in-tree relative symlinks.
+pub const GATE_EXTENSION_RELATIVE_SYMLINKS: &str = "extension_inputs.relative_symlinks";
+
 /// Daemon-owned before/after resource evidence on managed Lab jobs.
 pub const LAB_HOST_TELEMETRY_CAPABILITY: &str = "lab-host-telemetry";
 pub const LAB_HOST_TELEMETRY_KEY: &str = "lab_host_telemetry";
@@ -168,10 +171,16 @@ pub fn lab_workspace_artifact_dir(workspace: &str) -> String {
 
 /// Conditionally negotiated runner contracts, not universal handoff requirements.
 pub fn runner_optional_capabilities() -> Vec<LabCapabilityVersion> {
-    vec![LabCapabilityVersion {
-        id: GATE_READINESS_RESOLVE_ONLY_CAPABILITY.to_string(),
+    [
+        GATE_READINESS_RESOLVE_ONLY_CAPABILITY,
+        GATE_EXTENSION_RELATIVE_SYMLINKS,
+    ]
+    .into_iter()
+    .map(|id| LabCapabilityVersion {
+        id: id.to_string(),
         version: 1,
-    }]
+    })
+    .collect()
 }
 
 /// Capability id for `daemon ensure-running --replacement-operation-id`.

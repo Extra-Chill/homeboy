@@ -2581,6 +2581,7 @@ mod tests {
                     )]),
                     ..Default::default()
                 },
+                required_environment_features: vec![],
                 package_artifacts: vec![],
                 declared_plan: None,
                 timeout_seconds: 30,

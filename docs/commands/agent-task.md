@@ -79,7 +79,10 @@ uses the sources recorded in the Cook recipe. If the extension is not installed
 on the controller, install it or supply an explicit `--gate-extension-input`;
 an explicit input for the same ID takes precedence. Extension inputs preserve
 relative symlinks that resolve within their input tree. Preview and execution
-both reject absolute, unresolved, and escaping links.
+both reject absolute, unresolved, and escaping links. For Lab gates, Cook and
+`cook --preview` also require the selected runner to advertise
+`extension_inputs.relative_symlinks` before provider work. If it does not, the
+error names the runner and the runner-only upgrade command.
 
 `--gate-input-source` records provenance for already-snapshotted verification
 programs. Neither flag supplies a shared gate/provider file.

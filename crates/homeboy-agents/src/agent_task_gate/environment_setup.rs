@@ -493,8 +493,8 @@ pub(super) fn materialize_extension_inputs(
     report: &mut AgentTaskGateEnvironment,
     home: &Path,
     inputs: &[AgentTaskGateExtensionInput],
-) -> Result<()> {
-    let report_inputs = inspect_extension_inputs(home, inputs)?;
+) -> Result<bool> {
+    let (report_inputs, has_relative_symlinks) = inspect_extension_inputs(home, inputs)?;
     // Reused invocation roots must not retain files or links written by an earlier gate.
     let config = home.join(".config/homeboy");
     if !inputs.is_empty() {
@@ -541,7 +541,7 @@ pub(super) fn materialize_extension_inputs(
         }
         report.extension_inputs.push(input);
     }
-    Ok(())
+    Ok(has_relative_symlinks)
 }
 
 pub(super) fn extension_inputs_require_isolated_home() -> Error {
@@ -561,12 +561,15 @@ pub(super) fn validate_extension_input_id(id: &str) -> Result<()> {
     Ok(())
 }
 
+type InspectedExtensionInput = (AgentTaskGateExtensionInputProvenance, PathBuf, String);
+
 pub(super) fn inspect_extension_inputs(
     home: &Path,
     inputs: &[AgentTaskGateExtensionInput],
-) -> Result<Vec<(AgentTaskGateExtensionInputProvenance, PathBuf, String)>> {
+) -> Result<(Vec<InspectedExtensionInput>, bool)> {
     let extensions = home.join(".config/homeboy/extensions");
     let mut inspected = Vec::new();
+    let mut has_relative_symlinks = false;
     let mut ids = std::collections::BTreeSet::new();
     let mut shared_targets: BTreeMap<PathBuf, String> = BTreeMap::new();
     for input in inputs {
@@ -591,7 +594,8 @@ pub(super) fn inspect_extension_inputs(
         let resolved_source = source
             .canonicalize()
             .map_err(|error| Error::internal_io(error.to_string(), Some(input.source.clone())))?;
-        let extension_identity = extension_tree_identity(&resolved_source)?;
+        let (extension_identity, has_links) = inspect_extension_tree(&resolved_source)?;
+        has_relative_symlinks |= has_links;
         let mut shared_assets = Vec::new();
         for (path, asset_source) in
             homeboy_core::extension::lifecycle::shared_assets_for_extension_source(source)
@@ -615,7 +619,8 @@ pub(super) fn inspect_extension_inputs(
                     Some(format!("resolve declared shared asset {path}")),
                 )
             })?;
-            let identity = extension_tree_identity(&asset_source)?;
+            let (identity, has_links) = inspect_extension_tree(&asset_source)?;
+            has_relative_symlinks |= has_links;
             if shared_targets.iter().any(|(existing, expected)| {
                 (target.starts_with(existing) || existing.starts_with(&target))
                     && (existing != &target || expected != &identity)
@@ -683,10 +688,14 @@ pub(super) fn inspect_extension_inputs(
             extension_identity,
         ));
     }
-    Ok(inspected)
+    Ok((inspected, has_relative_symlinks))
 }
 
 pub(super) fn extension_tree_identity(source: &Path) -> Result<String> {
+    inspect_extension_tree(source).map(|(identity, _)| identity)
+}
+
+fn inspect_extension_tree(source: &Path) -> Result<(String, bool)> {
     fn visit(root: &Path, path: &Path, entries: &mut Vec<(PathBuf, bool, Vec<u8>)>) -> Result<()> {
         for entry in fs::read_dir(path).map_err(|error| {
             Error::internal_io(
@@ -749,7 +758,7 @@ pub(super) fn extension_tree_identity(source: &Path) -> Result<String> {
         }
         hasher.update(bytes);
     }
-    Ok(format!("sha256:{:x}", hasher.finalize()))
+    Ok((format!("sha256:{:x}", hasher.finalize()), has_links))
 }
 
 fn extension_symlink_target(root: &Path, path: &Path) -> Result<PathBuf> {
