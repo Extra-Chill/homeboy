@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.521.0] - 2026-12-03
+
+### Changed
+- make fuzz an extension-declared workload
+
 ## [0.520.3] - 2026-12-03
 
 ### Changed
