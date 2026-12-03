@@ -1470,6 +1470,8 @@ pub struct AgentTaskGateLiveStatus {
     pub reveal_policy: AgentTaskGateRevealPolicy,
     pub elapsed_ms: u128,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_progress_ms_ago: Option<u128>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<homeboy_engine_primitives::command::CommandProgress>,

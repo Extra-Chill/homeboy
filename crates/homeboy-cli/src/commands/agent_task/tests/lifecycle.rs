@@ -8001,12 +8001,23 @@ fn cook_status_follows_recovery_attempt_instead_of_historical_candidate() {
             )
             .unwrap();
         }
+        for (run, sha) in [(first, "a".repeat(40)), (second, "b".repeat(40))] {
+            agent_task_lifecycle::rewrite_record_for_test(run, |record| {
+                record.candidate = Some(homeboy::agents::agent_task::AgentTaskCandidate {
+                    base_sha: "c".repeat(40),
+                    candidate_sha: sha.clone(),
+                    tree_sha: "d".repeat(40),
+                });
+            })
+            .unwrap();
+        }
         agent_task_lifecycle::rewrite_record_for_test(first, |record| {
             record.set_state_for_test(RunExecutionState::CandidateRecoverable);
         })
         .unwrap();
         agent_task_lifecycle::rewrite_record_for_test(second, |record| {
             record.set_state_for_test(RunExecutionState::Running);
+            record.set_runner_pid_for_test(std::process::id());
         })
         .unwrap();
         let read = || {
@@ -8032,7 +8043,56 @@ fn cook_status_follows_recovery_attempt_instead_of_historical_candidate() {
             "{summary}"
         );
         assert!(summary.contains("--watch"), "{summary}");
+        for state in [
+            RunExecutionState::Succeeded,
+            RunExecutionState::CandidateRecoverable,
+        ] {
+            agent_task_lifecycle::rewrite_record_for_test(second, |record| {
+                record.set_state_for_test(state);
+                record.set_cook_continuation_for_test(Some(
+                    agent_task_lifecycle::CookContinuation::claimed_by_this_process_for_test(cook),
+                ));
+                let now = chrono::Utc::now().to_rfc3339();
+                record.metadata["promotion_progress"] = json!({
+                    "phase": "gate", "active": true, "started_at": now, "updated_at": now,
+                    "runner_job_id": "lab-gate-attempt-2"
+                });
+            })
+            .unwrap();
+            let status = read();
+            assert_eq!(status["run"], second);
+            assert_eq!(status["state"], "running");
+            assert_eq!(status["phase"], "gating");
+            assert_eq!(status["cook_summary"]["terminal"], false);
+            assert_eq!(status["live_phase"]["runner_job_id"], "lab-gate-attempt-2");
+            let (diagnosis, _) = diagnose(DiagnoseArgs {
+                run_id: cook.into(),
+                full: false,
+            })
+            .unwrap();
+            assert_eq!(diagnosis["run_id"], second);
+            assert_eq!(diagnosis["state"], "running");
+            assert!(diagnosis["failure"].is_null());
+            assert!(!diagnosis["next_commands"].to_string().contains(first));
+            for observation in [&status, &diagnosis] {
+                assert_eq!(observation["provisional"], true);
+                assert_eq!(observation["cook_summary"]["head_sha"], "b".repeat(40));
+            }
+        }
+        let receipt = homeboy::agents::agent_task_service::cancel_recovery_step(
+            second,
+            std::time::Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(receipt["status"], "cancel_pending");
+        assert_eq!(receipt["job_id"], "lab-gate-attempt-2");
         agent_task_lifecycle::rewrite_record_for_test(second, |record| {
+            record.set_cook_continuation_for_test(None);
+            record
+                .metadata
+                .as_object_mut()
+                .unwrap()
+                .remove("promotion_progress");
             record.set_state_for_test(RunExecutionState::Succeeded);
         })
         .unwrap();

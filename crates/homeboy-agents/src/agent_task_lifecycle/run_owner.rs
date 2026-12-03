@@ -208,8 +208,7 @@ impl From<homeboy_core::api_jobs::JobStatus> for OwnerLiveness {
 impl DaemonJobOwner {
     pub(crate) fn ledger_liveness(&self, path: std::path::PathBuf) -> OwnerLiveness {
         let status = self.job_id.parse().ok().and_then(|id| {
-            let store = homeboy_core::api_jobs::JobStore::open_without_reconciliation(path).ok()?;
-            let job = store.get(id).ok()?;
+            let job = homeboy_core::api_jobs::JobStore::job_at_path(&path, id).ok()??;
             self.lease_id
                 .as_ref()
                 .is_none_or(|lease| job.daemon_lease_id.as_ref() == Some(lease))

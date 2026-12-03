@@ -921,6 +921,18 @@ impl JobStore {
         sql_store::sql_store_initialized(path).unwrap_or(false)
     }
 
+    /// Read one durable job without loading the live mirror, opening a writer,
+    /// or reading events. An uninitialized ledger has no jobs.
+    pub fn job_at_path(path: &Path, job_id: Uuid) -> Result<Option<Job>> {
+        let Some(connection) = sql_store::open_sql_store_readonly(path)? else {
+            return Ok(None);
+        };
+        Ok(
+            sql_store::read_job_readonly(&connection, path, job_id, false)?
+                .map(|stored| stored.job),
+        )
+    }
+
     /// Exact private controller authorization, read without migration or writes.
     pub fn controller_checkpoint_at_path(
         path: &Path,

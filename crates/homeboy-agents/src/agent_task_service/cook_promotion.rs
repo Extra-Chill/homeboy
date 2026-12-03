@@ -614,17 +614,10 @@ fn cook_gate_supervision(
             let run_id = run_id.clone();
             let gate_store = gate_store.clone();
             move |status| {
-                agent_task_lifecycle::record_promotion_progress_in_store(
+                agent_task_lifecycle::record_promotion_gate_heartbeat_in_store(
                     &gate_store,
                     &run_id,
-                    "gate",
-                    None,
-                    Some(&format!(
-                        "gate elapsed={}ms last-progress={}ms",
-                        status.elapsed_ms,
-                        status.last_progress_ms_ago.unwrap_or(status.elapsed_ms),
-                    )),
-                    Some(&status.output_tail),
+                    &status,
                 )
             }
         }),
@@ -640,6 +633,8 @@ fn cook_gate_supervision(
             // does not: regating a preserved candidate is the path that
             // mission cancellation keeps open.
             let fenced_at_start = fenced();
+            let cancel_store = lifecycle_store.clone();
+            let run_id = run_id.clone();
             // A signalled terminal continuation worker stops its gates too
             // (#19844). The scope is captured because gate supervision may be
             // polled off this thread.
@@ -649,6 +644,7 @@ fn cook_gate_supervision(
                     .as_ref()
                     .is_some_and(|scope| scope.stop_requested().is_some())
                     || (!fenced_at_start && fenced())
+                    || super::cook_gate_setup::promotion_cancel_requested(&cancel_store, &run_id)
             }
         }),
     }

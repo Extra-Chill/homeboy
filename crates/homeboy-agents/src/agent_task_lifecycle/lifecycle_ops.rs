@@ -7055,12 +7055,12 @@ pub fn resolve_run_id_prefix_in_store(
     }
 }
 
-/// Resolve a Cook ID to the attempt that owns the replayable candidate.
+/// Resolve a Cook ID to its latest owned attempt, or its replayable candidate
+/// when no live work takes precedence.
 ///
-/// Aggregate-backed selection stays authoritative. When a run has no
-/// aggregate, the indexed substantive attempt is kept if its record still has
-/// the exact candidate or gate evidence, so a newer submit-only attempt cannot
-/// hide it.
+/// For a settled Cook, an indexed substantive attempt can still supply exact
+/// candidate or gate evidence when no aggregate exists. An unowned submit-only
+/// attempt must not hide that candidate.
 pub fn resolve_cook_reader_run_id_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     run_id: &str,
@@ -7093,6 +7093,17 @@ pub fn resolve_cook_reader_target_in_store(
         });
     }
     let index = lifecycle_store.read_cook_index(&requested)?;
+    // Candidate arbitration is a settled read, not a live-work selector.
+    // An owned retry may not have an aggregate yet.
+    if lifecycle_store
+        .read_record_bounded(&index.latest_run_id)
+        .is_ok_and(|record| CookRunState::is_live_attempt_in_store(lifecycle_store, &record))
+    {
+        return Ok(AgentTaskCookReaderTarget {
+            run_id: index.latest_run_id,
+            selection: None,
+        });
+    }
     let mut selection =
         select_cook_candidate_from_index(&requested, index.clone(), Some(lifecycle_store))?;
     if selection.incomplete || selection.run_id.is_empty() {

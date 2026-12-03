@@ -475,6 +475,9 @@ pub fn recovery_step_in_flight(run_id: &str) -> Result<Option<Value>> {
         Ok(record) => record,
         Err(_) => return Ok(None),
     };
+    if super::live_cook_continuation(&record).is_some() {
+        return Ok(Some(continuation_step_receipt(&record, "step_in_flight")));
+    }
     Ok(open_recovery_step(&store, &record)?
         .filter(|step| !step.finished)
         .map(|step| step_in_flight_receipt(run_id, &step.intent_id, step.job_id.as_deref())))
@@ -512,6 +515,19 @@ fn open_recovery_step(
     }))
 }
 
+fn continuation_step_receipt(record: &AgentTaskRunRecord, status: &str) -> Value {
+    let run_id = &record.run_id;
+    let id = homeboy_core::error::posix_quote_arg(run_id);
+    json!({
+        "status": status,
+        "run_id": run_id,
+        "step": "terminal_continuation",
+        "job_id": crate::agent_task_lifecycle::cook_live_phase(record).and_then(|phase| phase.runner_job_id),
+        "status_command": format!("homeboy agent-task status {id} --watch"),
+        "next_actions": [format!("homeboy agent-task recover {id} --cancel-step")],
+    })
+}
+
 /// The `step_in_flight` refusal: the live step, how to watch it, and the
 /// verbs that stop or replace it (#19576).
 fn step_in_flight_receipt(run_id: &str, intent_id: &str, job_id: Option<&str>) -> Value {
@@ -543,6 +559,20 @@ pub fn cancel_recovery_step(run_id: &str, wait: std::time::Duration) -> Result<V
     let Some(receipt) = recovery_step_in_flight(run_id)? else {
         return Ok(json!({"status": "no_step_in_flight", "run_id": run_id}));
     };
+    if receipt["step"] == "terminal_continuation" {
+        let record = store.read_record(run_id)?;
+        if crate::agent_task_lifecycle::request_cook_continuation_cancel(&store, run_id)? {
+            let deadline = std::time::Instant::now() + wait;
+            while super::live_cook_continuation(&store.read_record(run_id)?).is_some() {
+                if std::time::Instant::now() >= deadline {
+                    return Ok(continuation_step_receipt(&record, "cancel_pending"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            return Ok(continuation_step_receipt(&record, "step_cancelled"));
+        }
+        return Ok(json!({"status": "no_step_in_flight", "run_id": run_id}));
+    }
     let intent_id = receipt["intent_id"]
         .as_str()
         .unwrap_or_default()
@@ -734,7 +764,7 @@ pub fn recovery_step_exit_code(run_id: &str) -> Result<Option<i32>> {
         .then(|| step_job::recorded_step_exit_code(&job.job_id).unwrap_or(1)))
 }
 
-fn recovery_step_owner(
+pub(crate) fn recovery_step_owner(
     record: &AgentTaskRunRecord,
 ) -> Option<&crate::agent_task_lifecycle::DaemonJobOwner> {
     let job = record.daemon_run_owner(crate::agent_task_lifecycle::RunOwnerRole::RecoveryStep)?;

@@ -1089,17 +1089,21 @@ fn execute_owned(
         }
     }
     let started = std::time::Instant::now();
-    let last_heartbeat = std::cell::Cell::new(started);
+    let last_heartbeat = std::cell::Cell::new(None::<std::time::Instant>);
     let heartbeat_error = std::cell::RefCell::new(None);
     let stop_requested = std::cell::Cell::new(false);
     let cancelled = || {
         if let Some(policy) = supervision {
-            if last_heartbeat.get().elapsed() >= policy.heartbeat_interval {
-                last_heartbeat.set(std::time::Instant::now());
+            if last_heartbeat
+                .get()
+                .is_none_or(|last| last.elapsed() >= policy.heartbeat_interval)
+            {
+                last_heartbeat.set(Some(std::time::Instant::now()));
                 let status = homeboy_agents::agent_task_gate::AgentTaskGateLiveStatus {
                     visibility: request.visibility,
                     reveal_policy: request.reveal_policy,
                     elapsed_ms: started.elapsed().as_millis(),
+                    runner_job_id: Some(job_id.to_string()),
                     last_progress_ms_ago: None,
                     progress: None,
                     output_tail: format!(

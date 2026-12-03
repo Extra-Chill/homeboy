@@ -246,6 +246,29 @@ pub fn record_promotion_progress_in_store(
         detail,
         output_tail,
         None,
+        None,
+    )
+}
+
+/// Record a gate heartbeat with its accepted Lab job, if any.
+pub(crate) fn record_promotion_gate_heartbeat_in_store(
+    store: &AgentTaskLifecycleStore,
+    run_id: &str,
+    status: &crate::agent_task_gate::AgentTaskGateLiveStatus,
+) -> Result<()> {
+    write_promotion_progress_in_store(
+        store,
+        run_id,
+        "gate",
+        None,
+        Some(&format!(
+            "gate elapsed={}ms last-progress={}ms",
+            status.elapsed_ms,
+            status.last_progress_ms_ago.unwrap_or(status.elapsed_ms)
+        )),
+        Some(&status.output_tail),
+        None,
+        status.runner_job_id.as_deref(),
     )
 }
 
@@ -265,9 +288,11 @@ pub fn record_promotion_gate_start_in_store(
         Some("gate process started"),
         None,
         Some(position),
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_promotion_progress_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     run_id: &str,
@@ -276,6 +301,7 @@ fn write_promotion_progress_in_store(
     detail: Option<&str>,
     output_tail: Option<&str>,
     position: Option<PromotionGatePosition>,
+    runner_job_id: Option<&str>,
 ) -> Result<()> {
     let output_tail = output_tail.map(bound_promotion_progress_output);
     let record = lifecycle_store
@@ -342,6 +368,7 @@ fn write_promotion_progress_in_store(
                     "phase": phase,
                     "gate": gate,
                     "gate_position": position,
+                    "runner_job_id": runner_job_id,
                     "last_progress": detail,
                     "detail": detail,
                     "output_tail": output_tail,

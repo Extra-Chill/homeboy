@@ -238,7 +238,7 @@ fn summary_lists_every_attempt_with_sha_gates_and_disposition() {
     assert_eq!(
         summary.attempts,
         vec![
-            "attempt 1: patch-1 · gates cargo-test=failed · superseded",
+            "attempt 1: patch-1 · gates cargo-test=failed · superseded (gate_failed)",
             "attempt 2: none · gates none · discarded",
             "attempt 3: patch-1 · gates cargo-test=succeeded · published",
         ]
