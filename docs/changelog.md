@@ -4,6 +4,13 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.519.18] - 2026-12-03
+
+### Fixed
+- record how a killed step child ended instead of 'exit status unknown'
+- reject gate-environment feature skew at admission and converge lagging runners
+- name the orphaned task worktree path in the admission error
+
 ## [0.519.17] - 2026-12-03
 
 ### Changed
