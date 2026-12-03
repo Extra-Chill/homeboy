@@ -1,6 +1,6 @@
 {
   "name": "WordPress",
-  "version": "3.58.12",
+  "version": "3.58.13",
   "source_url": "https://github.com/Extra-Chill/homeboy",
   "icon": "w.circle.fill",
   "description": "WordPress project type with WP-CLI integration",
@@ -792,7 +792,7 @@
       "label": "WP Codebox PHPUnit project bootstrap",
       "type": "string",
       "default": "",
-      "description": "Optional component-relative PHPUnit bootstrap path for wp_codebox_phpunit_bootstrap_mode=project. When empty, the runner reads the bootstrap attribute from phpunit.xml or phpunit.xml.dist."
+      "description": "Optional component-relative PHPUnit bootstrap path for wp_codebox_phpunit_bootstrap_mode=project. When empty, the runner reads the bootstrap attribute from the selected PHPUnit config."
     },
     {
       "id": "wp_codebox_phpunit_test_root",
@@ -806,7 +806,7 @@
       "label": "WP Codebox PHPUnit config",
       "type": "string",
       "default": "",
-      "description": "Optional sandbox path to phpunit.xml or phpunit.xml.dist for wordpress.phpunit discovery. Leave empty for the mounted component phpunit.xml.dist. For a component whose tests span several configs, declare wp_codebox_phpunit_suites instead."
+      "description": "Optional sandbox path to a PHPUnit config for wordpress.phpunit discovery. Leave empty to discover phpunit.xml, phpunit.xml.dist, or the highest compatible versioned config in the mounted component. For a component whose tests span several configs, declare wp_codebox_phpunit_suites instead."
     },
     {
       "id": "wp_codebox_phpunit_suites",

@@ -91,14 +91,14 @@ fn recover_gates_formless_candidate_before_requiring_publication_title() {
                 }]);
             })
             .unwrap();
-            use homeboy_test_support::git::output as git;
-            git(&target, &["reset", "--hard", &base]);
-            git(&target, &["branch", "-M", "main"]);
-            git(&target, &["checkout", "-b", "fix/8058"]);
-            git(
+            homeboy_core::git::run_git_trimmed(&target, &["reset", "--hard", &base]).unwrap();
+            homeboy_core::git::run_git_trimmed(&target, &["branch", "-M", "main"]).unwrap();
+            homeboy_core::git::run_git_trimmed(&target, &["checkout", "-b", "fix/8058"]).unwrap();
+            homeboy_core::git::run_git_trimmed(
                 &target,
                 &["remote", "add", "origin", target.to_str().unwrap()],
-            );
+            )
+            .unwrap();
             let origin = publication_origin(&target);
             let recipes = CookRecipeStore::from_current_data_root().unwrap();
             recipes.enqueue_terminal_continuation(cook, run).unwrap();

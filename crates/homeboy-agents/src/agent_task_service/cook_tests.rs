@@ -15674,6 +15674,73 @@ fn promotion_setup_retry_policy() {
     }
 }
 
+/// A cancel that lands while a promotion's gates run ends the promotion: the
+/// gate it stopped does not re-gate the cancelled mission. A regate started on
+/// an already-cancelled mission still runs its declared re-gates.
+#[test]
+fn cancel_during_promotion_stops_regating_but_a_fenced_regate_retries() {
+    fn unavailable(run_id: &str) -> AgentTaskPromotionReport {
+        let mut report = promotion(run_id);
+        report.status = AgentTaskPromotionStatus::Gate(GateVerdict::GateEnvironmentUnavailable);
+        report.deterministic_gates[0].status =
+            crate::agent_task_gate::AgentTaskGateStatus::Unavailable;
+        report
+    }
+    for (case, fenced_before, expected_calls) in [
+        ("cancel during gating", false, 1),
+        (
+            "regate of a cancelled mission",
+            true,
+            1 + super::GATE_UNAVAILABLE_REGATES,
+        ),
+    ] {
+        let context = homeboy_core::test_support::HermeticTestContext::new();
+        let store = AgentTaskLifecycleStore::new(context.path_roots());
+        let options = compile_options("cancel-during-promotion");
+        let cook_id = options.identity.cook_id.clone();
+        agent_task_lifecycle::submit_plan_in_store(
+            &store,
+            &options.identity.initial_plan,
+            Some("cancel-run"),
+        )
+        .unwrap();
+        store
+            .record_cook_attempt(&cook_id, 1, "cancel-run")
+            .unwrap();
+        let fence = |store: &AgentTaskLifecycleStore| {
+            store
+                .update_cook_index(&cook_id, |index| {
+                    index.cancellation_fence = Some(serde_json::json!({"state": "cancelled"}));
+                    true
+                })
+                .unwrap()
+                .unwrap();
+        };
+        if fenced_before {
+            fence(&store);
+        }
+        let calls = std::cell::Cell::new(0);
+        let mut effects = CookSideEffects::for_test(
+            |_, _, run_id| {
+                calls.set(calls.get() + 1);
+                fence(&store);
+                Ok(unavailable(run_id))
+            },
+            |_, _, _, _| Ok(Value::Null),
+        );
+        let report = super::promote_with_gate_setup_retries(
+            &mut effects,
+            &store,
+            &options,
+            "cancel-run",
+            |_, _, _, _| {},
+        )
+        .unwrap();
+        assert!(report.status.gate_deferred(), "{case}");
+        assert_eq!(calls.get(), expected_calls, "{case}");
+    }
+}
+
 /// #19792: a wall-clock timeout on a contended host is infrastructure
 /// contention, so its re-gate runs with a scaled budget instead of identical
 /// conditions; the same timeout repeating on a quiet host under the same
