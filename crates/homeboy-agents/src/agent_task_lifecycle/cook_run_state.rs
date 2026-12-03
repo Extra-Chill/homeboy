@@ -633,7 +633,9 @@ impl CookRunState {
     /// project this instead of re-deriving it from delivery facts. `None`
     /// while an owner may still publish.
     pub fn no_pull_request_reason(&self) -> Option<&'static str> {
-        if !self.terminal {
+        // A finished provider attempt whose controller is still alive has not
+        // run its gates yet; it is neither verified nor declined publication.
+        if !self.terminal || (self.phase == CookRunPhase::Succeeded && self.live_owner) {
             return None;
         }
         Some(match self.phase {
@@ -931,6 +933,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A provider-succeeded attempt whose controller is still alive has not
+    /// been gated, so it must not read as verified (#20030).
+    #[test]
+    fn succeeded_attempt_reads_verified_only_after_its_controller_exits() {
+        assert_eq!(
+            state(P::Succeeded, false, true).no_pull_request_reason(),
+            None
+        );
+        assert_eq!(
+            state(P::Succeeded, false, false).no_pull_request_reason(),
+            Some("candidate verified; publication not requested")
+        );
     }
 
     /// The exhaustive transition table. Every (phase, event) pair is listed,
