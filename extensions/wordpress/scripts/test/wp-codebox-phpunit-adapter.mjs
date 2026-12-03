@@ -25,7 +25,7 @@ import { createPhpunitSuiteResults, readPhpunitSuiteResults } from '../lib/phpun
 
 const recordSuiteResults = createPhpunitSuiteResults(process.env.HOMEBOY_TEST_RESULTS_FILE);
 const require = createRequire(import.meta.url);
-const { preflightWpCodeboxCommand } = require('../../lib/wp-codebox-runtime-selection.js');
+const { formatWpCodeboxPreflightFailure, preflightWpCodeboxCommand } = require('../../lib/wp-codebox-runtime-selection.js');
 
 // Diagnostic codes that describe a managed runtime service which never became
 // usable, so nothing downstream of it could have run. `teardown-failed` is
@@ -279,7 +279,7 @@ Object.assign(options, phpunitAutoloadOptions(phpunitBootstrap.mode));
 try {
   const runtimePreflight = preflightWpCodeboxCommand(wpCodeboxCommand());
   if (!runtimePreflight.ready) {
-    throw new Error(`WP Codebox runtime preflight failed: ${runtimePreflight.reason}; required >=${runtimePreflight.required_version}, observed ${runtimePreflight.selected.version || 'unavailable'} at ${runtimePreflight.selected.path || 'no executable'}. Run homeboy extension setup wordpress.`);
+    throw new Error(formatWpCodeboxPreflightFailure(runtimePreflight, 'runtime'));
   }
   // Every other WordPress test backend announces itself (standalone-php,
   // node-test, package-script, and the core-dev wp-codebox runner). ca924281
