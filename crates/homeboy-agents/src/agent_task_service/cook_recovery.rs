@@ -726,7 +726,12 @@ impl CookRegateInputs {
             &mut recorded,
             &recipe.promotion_transport["attempt_dispatch"],
         );
-        Ok(self.apply(recorded))
+        let mut gates = self.apply(recorded);
+        if self.gates.is_some() {
+            gates.select_extension_inputs()?;
+            gates.validate_extension_inputs()?;
+        }
+        Ok(gates)
     }
 
     /// The gates a regate executes: the recorded policy with these operator
@@ -3075,7 +3080,7 @@ fn reproduced_blocker(
         return None;
     }
     let mut attempts = ledger.attempts;
-    if !attempts.iter().any(|attempt| *attempt == record.run_id) {
+    if !attempts.contains(&record.run_id) {
         attempts.push(record.run_id.clone());
     }
     Some(CookRecoveryNoProgress {

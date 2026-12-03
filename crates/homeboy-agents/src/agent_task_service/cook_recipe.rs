@@ -1162,6 +1162,7 @@ pub(super) fn admitted_gate_policy(
             .map(str::to_owned);
     }
     gates.include_repro_in_candidate_gates();
+    gates.select_extension_inputs()?;
     default_gate_lab_runner_from_attempt_dispatch(&mut gates, &durable_attempt_dispatch(options)?);
     Ok(gates)
 }
@@ -1169,6 +1170,7 @@ pub(super) fn admitted_gate_policy(
 fn initial_recipe(options: &CookRequest) -> Result<AgentTaskCookRecipe> {
     let attempt_dispatch = durable_attempt_dispatch(options)?;
     let gates = admitted_gate_policy(options)?;
+    gates.validate_extension_inputs()?;
     let defaulted_gate_runner = options.gates.gate_environment.lab_runner.is_none()
         && gates.gate_environment.lab_runner.is_some();
     let recipe = AgentTaskCookRecipe {
@@ -5053,6 +5055,71 @@ mod tests {
         request.provider_transport.attempt_dispatcher = Some(Arc::new(LabLikeDispatcher));
         let local_default = initial_recipe(&request).expect("admission recipe");
         assert!(local_default.gate_policy["gate_environment"]["lab_runner"].is_null());
+    }
+
+    #[test]
+    fn cook_gate_extension_is_sealed_with_shared_assets_and_explicit_source_wins() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let source = homeboy_core::paths::extension("wordpress").unwrap();
+            let shared = source.with_file_name("scripts");
+            fs::create_dir_all(&shared).unwrap();
+            fs::create_dir_all(&source).unwrap();
+            fs::write(
+                source.join("wordpress.json"),
+                r#"{"name":"WordPress","version":"1.0.0"}"#,
+            )
+            .unwrap();
+            fs::write(
+                source.join(".homeboy-extension-root.json"),
+                r#"{"shared_assets":["scripts"]}"#,
+            )
+            .unwrap();
+            fs::write(shared.join("test-result-adapters.sh"), "helper").unwrap();
+
+            let mut request = reconstruct_options_without_dispatcher(&recipe()).unwrap();
+            request.gates.gate_environment.isolate_home = true;
+            request.gates.verify =
+                vec!["homeboy review test --path x --extension wordpress --skip-lint".into()];
+            request.gates.private_verify =
+                vec!["homeboy review test --path x --extension='wordpress'".into()];
+            let persisted = initial_recipe(&request).unwrap();
+            let replay = reconstruct_options_without_dispatcher(&persisted).unwrap();
+            let inputs = &replay.gates.gate_environment.extension_inputs;
+            assert_eq!(inputs.len(), 1);
+            assert_eq!(inputs[0].source, source.to_str().unwrap());
+            let seal = tempfile::tempdir().unwrap();
+            let (sealed, provenance) =
+                crate::agent_task_gate::placement::seal_extension_resources(seal.path(), inputs)
+                    .unwrap();
+            let packaged = Path::new(&sealed[0].source);
+            assert!(packaged.join("wordpress.json").is_file());
+            assert_eq!(provenance[0].shared_assets[0].path, "scripts");
+            assert!(packaged
+                .with_file_name("scripts")
+                .join("test-result-adapters.sh")
+                .is_file());
+
+            let explicit = tempfile::tempdir().unwrap();
+            request.gates.gate_environment.extension_inputs =
+                vec![crate::agent_task_gate::AgentTaskGateExtensionInput {
+                    id: "wordpress".into(),
+                    source: explicit.path().display().to_string(),
+                    identity: None,
+                }];
+            let persisted = initial_recipe(&request).unwrap();
+            let replay = reconstruct_options_without_dispatcher(&persisted).unwrap();
+            assert_eq!(
+                replay.gates.gate_environment.extension_inputs,
+                request.gates.gate_environment.extension_inputs
+            );
+
+            request.gates.gate_environment.extension_inputs.clear();
+            fs::remove_dir_all(source).unwrap();
+            let err = initial_recipe(&request).expect_err("missing controller install");
+            assert!(err
+                .message
+                .contains("gate extension 'wordpress' is not installed on the controller"));
+        });
     }
 
     #[test]

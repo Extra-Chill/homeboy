@@ -186,7 +186,9 @@ fn cook_batch(mut args: AgentTaskFanoutCookBatchArgs, placement: Placement) -> C
             )
         })?;
     let mut gates = visible.into();
+    repro.apply_to(&mut gates);
     super::run::preflight_resolved_cook_gates(&mut gates, Path::new(&workspace))?;
+    args.cook.gates.gate_extension_inputs = gates.gate_environment.extension_inputs;
     let definition = compile(&args, placement, bundle_runner.as_deref())?;
     super::super::workflow::validate(&definition)?;
     let instance = definition.instance_id(&BTreeMap::new(), args.fanout_id.as_deref());
@@ -732,7 +734,7 @@ pub(crate) fn batch_status_view(view: &Value) -> Value {
         "children": children,
         "workflow_command": format!("homeboy workflow status {instance}"),
     });
-    if cook["items"].as_array().map_or(true, Vec::is_empty) {
+    if cook["items"].as_array().is_none_or(Vec::is_empty) {
         rollup["children_reason"] = json!(if terminal {
             format!("the batch ended before it declared its children: {batch_reason}")
         } else {

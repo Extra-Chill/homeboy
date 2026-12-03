@@ -72,9 +72,17 @@ assume the host path exists in its workspace. Only explicitly declared files are
 forwarded. The matching workflow `cook` key is `"gate-file"` (an array of JSON
 strings for repeated inputs), derived from the live command tree.
 
-`--gate-extension-input` only copies extension directories into isolated HOME;
+An isolated Cook gate that directly invokes `homeboy` with `--extension ID`
+(or `--extension=ID`) receives that controller-installed extension and its
+manifest-declared shared assets. Preview lists the selected inputs, and recovery
+uses the sources recorded in the Cook recipe. If the extension is not installed
+on the controller, install it or supply an explicit `--gate-extension-input`;
+an explicit input for the same ID takes precedence. Extension inputs preserve
+relative symlinks that resolve within their input tree. Preview and execution
+both reject absolute, unresolved, and escaping links.
+
 `--gate-input-source` records provenance for already-snapshotted verification
-programs. Neither supplies a shared gate/provider file.
+programs. Neither flag supplies a shared gate/provider file.
 
 With `--isolate-gate-home` or `--isolate-gate-xdg`, Homeboy puts the isolated
 roots under the gate's temporary directory and sets `TMPDIR`, `TMP`, and `TEMP`
