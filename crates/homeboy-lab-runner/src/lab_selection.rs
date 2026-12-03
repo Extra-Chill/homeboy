@@ -1174,9 +1174,18 @@ pub(super) fn lab_runner_availability_error(
     // instead of `invalid_input` (#19733).
     let transient =
         homeboy_core::substrate_wait::reasons_are_transient(reasons.iter().map(String::as_str));
+    let capacity = transient && reasons.iter().any(|reason| reason == "capacity_reached");
+    let (code, headline) = if capacity {
+        (ErrorCode::RunnerCapacityBusy, message.clone())
+    } else {
+        (
+            ErrorCode::ValidationInvalidArgument,
+            format!("Invalid argument 'runner': {message}"),
+        )
+    };
     let mut error = Error::new(
-        ErrorCode::ValidationInvalidArgument,
-        format!("Invalid argument 'runner': {message}"),
+        code,
+        headline,
         serde_json::json!({
             "field": "runner",
             "problem": message,
@@ -1779,6 +1788,7 @@ mod daemon_repair_step_tests {
             capacity.details["runner_availability"]["reasons"],
             serde_json::json!(["capacity_reached"])
         );
+        assert_eq!(capacity.code, ErrorCode::RunnerCapacityBusy);
         assert_eq!(capacity.retryable, Some(true));
         assert!(homeboy_core::substrate_wait::is_transient_error(&capacity));
 

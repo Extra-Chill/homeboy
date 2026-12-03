@@ -148,7 +148,12 @@ pub(super) fn pre_provider_retry(
     error: &Error,
     failure: &PreExecutionFailureDetails,
 ) -> PreProviderRetry {
-    if homeboy_runner_contract::find_resource_guard_stop(&error.details).is_some() {
+    if homeboy_runner_contract::find_resource_guard_stop(&error.details).is_some()
+        || (homeboy_core::substrate_wait::capacity_refusal(&error.details)
+            && error.details["substrate_waited_seconds"].is_number())
+    {
+        // The handoff already used the admission wait; do not give a full
+        // runner another deadline by replacing this attempt automatically.
         PreProviderRetry::Stop
     } else if transient_infrastructure_failure(error) {
         PreProviderRetry::Wait
