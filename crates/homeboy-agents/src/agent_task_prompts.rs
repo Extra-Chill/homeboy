@@ -1,3 +1,4 @@
+use homeboy_engine_primitives::bounded_io::{read_bounded, CaptureMode};
 use serde::Serialize;
 use std::fs;
 use std::io::Read;
@@ -253,7 +254,7 @@ pub fn read_prompt_input_bounded(spec: &str, timeout: Duration) -> Result<String
 
 fn read_prompt_source_bounded(spec: &str, timeout: Duration) -> Result<String> {
     if spec.trim() == "-" {
-        return read_bounded("stdin", timeout, || read_limited(std::io::stdin()));
+        return read_before_deadline("stdin", timeout, || read_limited(std::io::stdin()));
     }
     if let Some(prompt) = resolve_stored_prompt_ref(spec)? {
         return Ok(prompt);
@@ -284,7 +285,7 @@ fn read_prompt_source_bounded(spec: &str, timeout: Duration) -> Result<String> {
         return Err(prompt_size_error(&path.display().to_string()));
     }
     let label = path.display().to_string();
-    read_bounded(&label, timeout, move || {
+    read_before_deadline(&label, timeout, move || {
         let file = fs::File::open(&path).map_err(|error| {
             Error::internal_io(error.to_string(), Some(path.display().to_string()))
         })?;
@@ -292,19 +293,15 @@ fn read_prompt_source_bounded(spec: &str, timeout: Duration) -> Result<String> {
     })
 }
 
-fn read_limited(mut reader: impl Read) -> Result<String> {
-    let mut bytes = Vec::new();
-    reader
-        .by_ref()
-        .take(MAX_PROMPT_INPUT_BYTES + 1)
-        .read_to_end(&mut bytes)
+fn read_limited(reader: impl Read) -> Result<String> {
+    let capture = read_bounded(reader, MAX_PROMPT_INPUT_BYTES as usize, CaptureMode::Prefix)
         .map_err(|error| {
             Error::internal_io(error.to_string(), Some("read prompt input".to_string()))
         })?;
-    if bytes.len() as u64 > MAX_PROMPT_INPUT_BYTES {
+    if capture.truncated {
         return Err(prompt_size_error("input"));
     }
-    String::from_utf8(bytes).map_err(|error| {
+    String::from_utf8(capture.bytes).map_err(|error| {
         Error::validation_invalid_argument(
             "prompt",
             format!("prompt input is not valid UTF-8: {error}"),
@@ -314,7 +311,7 @@ fn read_limited(mut reader: impl Read) -> Result<String> {
     })
 }
 
-fn read_bounded(
+fn read_before_deadline(
     label: &str,
     timeout: Duration,
     operation: impl FnOnce() -> Result<String> + Send + 'static,
@@ -418,7 +415,7 @@ mod tests {
 
     #[test]
     fn bounded_reader_has_a_portable_open_stdin_timeout_contract() {
-        let error = read_bounded("stdin", Duration::from_millis(10), || {
+        let error = read_before_deadline("stdin", Duration::from_millis(10), || {
             std::thread::sleep(Duration::from_secs(1));
             Ok("late".to_string())
         })

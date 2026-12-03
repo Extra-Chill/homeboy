@@ -308,7 +308,7 @@ fn static_git_checkout(path: &Path) -> Option<StaticGitCheckout> {
         if !git_dir.is_dir() || !git_dir.join("HEAD").is_file() {
             return None;
         }
-        let common_dir = bounded_text_file(&git_dir.join("commondir"))
+        let common_dir = read_small_git_metadata(&git_dir.join("commondir"))
             .map(|value| {
                 let common = PathBuf::from(value.trim());
                 if common.is_absolute() {
@@ -320,14 +320,14 @@ fn static_git_checkout(path: &Path) -> Option<StaticGitCheckout> {
             .unwrap_or(git_dir);
         return Some(StaticGitCheckout {
             root: root.to_path_buf(),
-            remote: bounded_text_file(&common_dir.join("config"))
+            remote: read_small_git_metadata(&common_dir.join("config"))
                 .and_then(|config| origin_url_from_git_config(&config)),
         });
     }
     None
 }
 
-fn bounded_text_file(path: &Path) -> Option<String> {
+fn read_small_git_metadata(path: &Path) -> Option<String> {
     let metadata = std::fs::symlink_metadata(path).ok()?;
     if !metadata.is_file() || metadata.len() > MAX_STATIC_GIT_METADATA_BYTES {
         return None;

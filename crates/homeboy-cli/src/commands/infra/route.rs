@@ -4856,7 +4856,7 @@ fn placement_outcome_target<'a>(
 mod local_detach;
 mod rig_source;
 use rig_source::*;
-fn is_runs_list_runner_option(args: &[String]) -> bool {
+pub(crate) fn is_runs_list_runner_option(args: &[String]) -> bool {
     let Some(runs_index) = args.iter().position(|arg| arg == "runs") else {
         return false;
     };

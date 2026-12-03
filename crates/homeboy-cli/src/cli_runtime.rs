@@ -3805,7 +3805,7 @@ fn is_interactive_shell() -> bool {
 }
 
 fn normalize_runs_runner_options(cli: &mut Cli, normalized_args: &[String]) {
-    if is_runs_list_runner_option(normalized_args)
+    if crate::commands::route::is_runs_list_runner_option(normalized_args)
         || matches!(&cli.command, Commands::Runs(args) if args.is_artifacts())
         || is_runs_artifact_get_runner_option(normalized_args)
         || matches!(&cli.command, Commands::Runs(args) if args.is_artifact_get())
@@ -3848,20 +3848,6 @@ fn explicit_runner_from_args(args: &[String]) -> Option<String> {
         }
     }
     None
-}
-
-fn is_runs_list_runner_option(args: &[String]) -> bool {
-    let Some(runs_index) = args.iter().position(|arg| arg == "runs") else {
-        return false;
-    };
-    let Some(list_index) = args.iter().position(|arg| arg == "list") else {
-        return false;
-    };
-
-    list_index > runs_index
-        && args.iter().enumerate().any(|(index, arg)| {
-            index > list_index && (arg == "--runner" || arg.starts_with("--runner="))
-        })
 }
 
 fn is_runs_artifact_get_runner_option(args: &[String]) -> bool {

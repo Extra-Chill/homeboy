@@ -1,3 +1,4 @@
+use homeboy_engine_primitives::text::truncate_chars;
 use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsStr;
@@ -289,10 +290,10 @@ fn compact_projection(report: &RunnerDoctorOutput) -> serde_json::Value {
         .take(COMPACT_CHECK_LIMIT)
         .map(|check| {
             serde_json::json!({
-                "id": bounded_text(&check.id),
+                "id": truncate_chars(&check.id, COMPACT_TEXT_LIMIT, "..."),
                 "status": check.status,
-                "message": bounded_text(&check.message),
-                "remediation": check.remediation.as_deref().map(bounded_text),
+                "message": truncate_chars(&check.message, COMPACT_TEXT_LIMIT, "..."),
+                "remediation": check.remediation.as_deref().map(|value| truncate_chars(value, COMPACT_TEXT_LIMIT, "...")),
                 "remediation_action": compact_remediation_action(check.remediation_action.as_ref()),
             })
         })
@@ -306,40 +307,40 @@ fn compact_projection(report: &RunnerDoctorOutput) -> serde_json::Value {
                         .ready_for
                         .iter()
                         .take(COMPACT_PROVIDER_LIMIT)
-                        .map(|value| bounded_text(value))
+                        .map(|value| truncate_chars(value, COMPACT_TEXT_LIMIT, "..."))
                         .collect::<Vec<_>>(),
                     readiness
                         .blocked_for
                         .iter()
                         .take(COMPACT_PROVIDER_LIMIT)
-                        .map(|value| bounded_text(value))
+                        .map(|value| truncate_chars(value, COMPACT_TEXT_LIMIT, "..."))
                         .collect::<Vec<_>>(),
                     readiness
                         .unverified_for
                         .iter()
                         .take(COMPACT_PROVIDER_LIMIT)
-                        .map(|value| bounded_text(value))
+                        .map(|value| truncate_chars(value, COMPACT_TEXT_LIMIT, "..."))
                         .collect::<Vec<_>>(),
                     readiness
                         .unverified_remediation
                         .as_deref()
-                        .map(bounded_text),
+                        .map(|value| truncate_chars(value, COMPACT_TEXT_LIMIT, "...")),
                 )
             },
         );
     let provider_total = report.provider_readiness.as_ref().map_or(0, |readiness| {
         readiness.ready_for.len() + readiness.blocked_for.len() + readiness.unverified_for.len()
     });
-    let runner_id = bounded_text(&report.runner_id);
+    let runner_id = truncate_chars(&report.runner_id, COMPACT_TEXT_LIMIT, "...");
     let failed_repairs = report
         .repairs
         .iter()
         .filter(|repair| repair.status != RunnerDoctorStatus::Ok)
         .map(|repair| serde_json::json!({
-            "id": bounded_text(&repair.id),
+            "id": truncate_chars(&repair.id, COMPACT_TEXT_LIMIT, "..."),
             "status": repair.status,
-            "message": bounded_text(&repair.message),
-            "commands": repair.commands.iter().take(1).map(|command| bounded_text(command)).collect::<Vec<_>>(),
+            "message": truncate_chars(&repair.message, COMPACT_TEXT_LIMIT, "..."),
+            "commands": repair.commands.iter().take(1).map(|command| truncate_chars(command, COMPACT_TEXT_LIMIT, "...")).collect::<Vec<_>>(),
         }))
         .collect::<Vec<_>>();
     let projection = serde_json::json!({
@@ -361,8 +362,8 @@ fn compact_projection(report: &RunnerDoctorOutput) -> serde_json::Value {
         },
         "capabilities": report.capabilities,
         "resources": {
-            "homeboy": { "version": bounded_text(&report.resources.homeboy.version) },
-            "system": { "os": bounded_text(&report.resources.system.os), "arch": bounded_text(&report.resources.system.arch) },
+            "homeboy": { "version": truncate_chars(&report.resources.homeboy.version, COMPACT_TEXT_LIMIT, "...") },
+            "system": { "os": truncate_chars(&report.resources.system.os, COMPACT_TEXT_LIMIT, "..."), "arch": truncate_chars(&report.resources.system.arch, COMPACT_TEXT_LIMIT, "...") },
             "cpu": { "count": report.resources.cpu.count },
         },
         "pressure": report.pressure.as_ref().map(compact_pressure),
@@ -404,7 +405,7 @@ fn compact_pressure(
         "memory": pressure.memory,
         "load_per_cpu": pressure.load.as_ref().map(|load| load.load_per_cpu),
         "roots": pressure.roots.iter().map(|root| serde_json::json!({
-            "name": bounded_text(&root.name),
+            "name": truncate_chars(&root.name, COMPACT_TEXT_LIMIT, "..."),
             "bytes": root.bytes,
             "entries": root.entries,
             "measurement": root.measurement,
@@ -428,13 +429,17 @@ fn ensure_failure(report: &mut RunnerDoctorOutput) {
         report.failure = Some(types::RunnerDoctorFailure {
             code: "runner.doctor.readiness_error".to_string(),
             message: "Runner doctor reported an error without a failed check".to_string(),
-            details: BTreeMap::from([("runner_id".to_string(), bounded_text(&report.runner_id))]),
+            details: BTreeMap::from([(
+                "runner_id".to_string(),
+                truncate_chars(&report.runner_id, COMPACT_TEXT_LIMIT, "..."),
+            )]),
             next_actions: vec![crate::commands::utils::response::CommandNextAction::new(
                 "inspect runner doctor evidence",
-                bounded_text(&format!(
-                    "homeboy runner doctor {} --full",
-                    report.runner_id
-                )),
+                truncate_chars(
+                    &format!("homeboy runner doctor {} --full", report.runner_id),
+                    COMPACT_TEXT_LIMIT,
+                    "...",
+                ),
             )
             .with_kind(crate::commands::utils::response::CommandNextActionKind::Show)],
             retryable: None,
@@ -550,12 +555,12 @@ fn failure_code_segment(value: &str) -> String {
 
 fn compact_failure(failure: &types::RunnerDoctorFailure) -> serde_json::Value {
     serde_json::json!({
-        "code": bounded_text(&failure.code),
-        "message": bounded_text(&failure.message),
-        "details": failure.details.iter().take(8).map(|(key, value)| (bounded_text(key), bounded_text(value))).collect::<BTreeMap<_, _>>(),
+        "code": truncate_chars(&failure.code, COMPACT_TEXT_LIMIT, "..."),
+        "message": truncate_chars(&failure.message, COMPACT_TEXT_LIMIT, "..."),
+        "details": failure.details.iter().take(8).map(|(key, value)| (truncate_chars(key, COMPACT_TEXT_LIMIT, "..."), truncate_chars(value, COMPACT_TEXT_LIMIT, "..."))).collect::<BTreeMap<_, _>>(),
         "next_actions": failure.next_actions.iter().take(1).map(|action| serde_json::json!({
-            "label": bounded_text(&action.label),
-            "command": bounded_text(&action.command),
+            "label": truncate_chars(&action.label, COMPACT_TEXT_LIMIT, "..."),
+            "command": truncate_chars(&action.command, COMPACT_TEXT_LIMIT, "..."),
             "kind": action.kind.as_ref(),
         })).collect::<Vec<_>>(),
         "retryable": failure.retryable,
@@ -569,7 +574,7 @@ fn compact_remediation_action(action: Option<&types::RunnerRepairAction>) -> ser
             allow_downgrade,
         }) => serde_json::json!({
             "action": "refresh_homeboy",
-            "git_ref": git_ref.as_deref().map(bounded_text),
+            "git_ref": git_ref.as_deref().map(|value| truncate_chars(value, COMPACT_TEXT_LIMIT, "...")),
             "allow_downgrade": allow_downgrade,
         }),
         Some(types::RunnerRepairAction::Reconnect) => serde_json::json!({ "action": "reconnect" }),
@@ -581,11 +586,11 @@ fn compact_runner_summary(runner: &types::RunnerTargetSummary) -> serde_json::Va
     serde_json::json!({
         "type": runner.target_type,
         "registry": runner.registry.as_ref().map(|registry| serde_json::json!({
-            "id": bounded_text(&registry.id), "kind": registry.kind,
+            "id": truncate_chars(&registry.id, COMPACT_TEXT_LIMIT, "..."), "kind": registry.kind,
         })),
         "server": runner.server.as_ref().map(|server| serde_json::json!({
-            "id": bounded_text(&server.id), "host": bounded_text(&server.host),
-            "user": bounded_text(&server.user), "port": server.port,
+            "id": truncate_chars(&server.id, COMPACT_TEXT_LIMIT, "..."), "host": truncate_chars(&server.host, COMPACT_TEXT_LIMIT, "..."),
+            "user": truncate_chars(&server.user, COMPACT_TEXT_LIMIT, "..."), "port": server.port,
             "is_localhost": server.is_localhost,
         })),
     })
@@ -709,10 +714,6 @@ pub(crate) fn compact_command_run(
             stderr: None,
         },
     )
-}
-
-fn bounded_text(value: &str) -> String {
-    homeboy_engine_primitives::text::truncate_chars(value, COMPACT_TEXT_LIMIT, "...")
 }
 
 pub(crate) fn render_summary(payload: &serde_json::Value) -> Option<String> {

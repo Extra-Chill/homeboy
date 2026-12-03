@@ -3,7 +3,7 @@ use super::super::dispatch::{
 };
 use super::super::exec::{
     exec_workspace_context, execute, prepare_runner_exec_command, prepare_runner_exec_env,
-    prepare_runner_exec_secret_env_plan, read_bounded, read_runner_exec_script,
+    prepare_runner_exec_secret_env_plan, read_runner_exec_script,
     read_runner_exec_script_from_reader, validate_runner_exec_invocation_shape,
     validate_runner_exec_public_env, RunnerExecInput, RUNNER_EXEC_SCRIPT_LIMIT_BYTES,
 };
@@ -619,19 +619,6 @@ fn hydration_prerequisite_failure_terminalizes_the_durable_run() {
     });
 }
 
-#[test]
-fn read_bounded_retains_up_to_the_limit_and_marks_truncation() {
-    let (bytes, capture) = read_bounded(&b"echo hi"[..], 1024).expect("read bounded");
-    assert_eq!(bytes, b"echo hi");
-    assert_eq!(capture.seen_bytes, 7);
-    assert!(!capture.truncated);
-
-    let (bytes, capture) = read_bounded(&[b'x'; 16][..], 4).expect("read bounded");
-    assert_eq!(bytes.len(), 4);
-    assert_eq!(capture.retained_bytes, 4);
-    assert!(capture.seen_bytes > capture.retained_bytes);
-    assert!(capture.truncated);
-}
 #[test]
 fn read_runner_exec_script_rejects_oversized_script() {
     use std::io::Write;

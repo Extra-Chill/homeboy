@@ -9,6 +9,7 @@
 
 pub mod artifact_ref_scheme;
 pub mod baseline;
+pub mod bounded_io;
 pub mod canonical_json;
 pub mod cargo_target;
 pub mod clock;

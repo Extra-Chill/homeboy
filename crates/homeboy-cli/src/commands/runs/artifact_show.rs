@@ -1,4 +1,5 @@
 //! Bounded, read-only inspection of recorded artifact contents.
+use homeboy_engine_primitives::bounded_io::{read_bounded, CaptureMode};
 use std::io::Read;
 
 use homeboy::core::observation::{runs_service, ArtifactRecord, ObservationStore};
@@ -72,10 +73,10 @@ pub(crate) fn read_artifact(artifact: &ArtifactRecord, max_bytes: u64) -> Result
             let file = std::fs::File::open(&artifact.path).map_err(|error| {
                 Error::internal_io(error.to_string(), Some("open artifact".into()))
             })?;
-            read_bounded(file, max_bytes)
+            read_artifact_bytes(file, max_bytes)
         }
         ArtifactStorage::PublicUrl => {
-            read_bounded(runs_service::open_public_artifact(artifact)?, max_bytes)
+            read_artifact_bytes(runs_service::open_public_artifact(artifact)?, max_bytes)
         }
         ArtifactStorage::Remote => {
             homeboy_lab_runner::read_remote_artifact(&artifact.path, max_bytes)
@@ -87,17 +88,18 @@ pub(crate) fn read_artifact(artifact: &ArtifactRecord, max_bytes: u64) -> Result
     }
 }
 
-fn read_bounded(reader: impl Read, max_bytes: u64) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    reader
-        .take(max_bytes + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| Error::internal_io(error.to_string(), Some("read artifact".into())))?;
-    if bytes.len() as u64 > max_bytes {
+fn read_artifact_bytes(reader: impl Read, max_bytes: u64) -> Result<Vec<u8>> {
+    let capture = read_bounded(
+        reader,
+        usize::try_from(max_bytes).unwrap_or(usize::MAX),
+        CaptureMode::Prefix,
+    )
+    .map_err(|error| Error::internal_io(error.to_string(), Some("read artifact".into())))?;
+    if capture.truncated {
         return Err(Error::invalid_argument(
             "artifact_id",
             format!("artifact exceeds the {max_bytes} byte read limit"),
         ));
     }
-    Ok(bytes)
+    Ok(capture.bytes)
 }

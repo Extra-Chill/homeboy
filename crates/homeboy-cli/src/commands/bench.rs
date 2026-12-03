@@ -984,7 +984,7 @@ fn run_list(args: &BenchListArgs) -> CmdResult<BenchOutput> {
     });
     let component_override = rig_spec
         .as_ref()
-        .and_then(|spec| matrix::rig_component_for_bench(spec, &effective_id));
+        .and_then(|spec| homeboy::rig::resolve_workload_component(spec, &effective_id));
 
     let mut resolve_options = ResolveOptions::with_capability_and_json(
         &effective_id,

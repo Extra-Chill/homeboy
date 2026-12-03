@@ -249,6 +249,7 @@ mod tests {
         refresh, register_component_install_runner, shared_assets_for_extension_source,
         source_metadata, uninstall, update,
     };
+    use crate::test_support::write_shared_asset_manifest;
 
     use homeboy_core::component;
     use homeboy_core::test_support::{
@@ -319,26 +320,6 @@ mod tests {
             ),
         )
         .expect("component config");
-    }
-
-    fn write_shared_asset_manifest(root: &Path, paths: &[&str]) {
-        let shared_assets = paths
-            .iter()
-            .map(|path| format!(r#"    {{ "path": "{}" }}"#, path))
-            .collect::<Vec<_>>()
-            .join(",\n");
-        fs::write(
-            root.join("homeboy-extension-root.json"),
-            format!(
-                r#"{{
-  "shared_assets": [
-{}
-  ]
-}}"#,
-                shared_assets
-            ),
-        )
-        .expect("extension root manifest");
     }
 
     fn write_declared_runtime_shared_assets(root: &Path) {

@@ -5,8 +5,8 @@ use crate::component::{
 };
 use crate::error::{Error, Result};
 use crate::project;
+use homeboy_engine_primitives::bounded_io::{read_bounded, CaptureMode};
 use std::collections::HashSet;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const MAX_BASE_REGISTRATION_BYTES: u64 = 1024 * 1024;
@@ -232,7 +232,7 @@ fn standalone_base_at(config_root: Option<&Path>) -> Result<Vec<Component>> {
             let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
                 continue;
             };
-            let Some(content) = read_bounded_base_registration(&path) else {
+            let Some(content) = read_base_registration(&path) else {
                 continue;
             };
             let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) else {
@@ -248,7 +248,7 @@ fn standalone_base_at(config_root: Option<&Path>) -> Result<Vec<Component>> {
     Ok(components)
 }
 
-fn read_bounded_base_registration(path: &Path) -> Option<String> {
+fn read_base_registration(path: &Path) -> Option<String> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -261,14 +261,16 @@ fn read_bounded_base_registration(path: &Path) -> Option<String> {
     if !metadata.is_file() || metadata.len() > MAX_BASE_REGISTRATION_BYTES {
         return None;
     }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(MAX_BASE_REGISTRATION_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > MAX_BASE_REGISTRATION_BYTES {
+    let capture = read_bounded(
+        file,
+        MAX_BASE_REGISTRATION_BYTES as usize,
+        CaptureMode::Prefix,
+    )
+    .ok()?;
+    if capture.truncated {
         return None;
     }
-    String::from_utf8(bytes).ok()
+    String::from_utf8(capture.bytes).ok()
 }
 
 /// Resolve one persisted component without reconstructing the full inventory.
