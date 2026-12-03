@@ -734,6 +734,8 @@ fn gate_failure_paths(failed_gates: &[AgentTaskCookLoopGateFailure]) -> Vec<Stri
         .collect()
 }
 
+pub(crate) const OPERATOR_FEEDBACK_KIND: &str = "operator-feedback";
+
 /// Build a follow-up attempt that applies pending operator feedback to a green
 /// candidate (#17611). The candidate workspace and task instructions are kept;
 /// the feedback itself is attached at the provider dispatch boundary.
@@ -793,7 +795,7 @@ fn build_operator_feedback_follow_up_request(
         &mut request,
         json!({
             "cook_loop": {
-                "kind": "operator-feedback",
+                "kind": OPERATOR_FEEDBACK_KIND,
                 "attempt": next_attempt,
                 "previous_attempt": options.attempt,
                 "max_attempts": options.max_attempts,
@@ -929,7 +931,7 @@ fn gate_failure_prompt_section(
 
 /// Instructions without a remediation section (gate failure output or base
 /// conflict) left by an earlier attempt, so they never accumulate across retries.
-fn strip_gate_failure_prompt_section(instructions: &str) -> &str {
+pub(crate) fn strip_gate_failure_prompt_section(instructions: &str) -> &str {
     instructions
         .find(GATE_FAILURE_PROMPT_HEADING_PREFIX)
         .map(|index| instructions[..index].trim_end())
