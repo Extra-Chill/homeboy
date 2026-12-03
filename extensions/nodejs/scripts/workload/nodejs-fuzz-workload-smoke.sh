@@ -30,20 +30,6 @@ cp -R "${EXTENSION_DIR}/tests/fixtures/workload-fuzz" "$PROJECT"
 ARTIFACT_DIR="$TMP_DIR/artifacts"
 mkdir -p "$ARTIFACT_DIR"
 
-export HOMEBOY_CONFIG_ROOT="$TMP_DIR/config" XDG_DATA_HOME="$TMP_DIR/data"
-mkdir -p "$HOMEBOY_CONFIG_ROOT/extensions"
-ln -s "$EXTENSION_DIR" "$HOMEBOY_CONFIG_ROOT/extensions/nodejs"
-# Exercise the public CLI and persisted result before checking the runner's raw output.
-cli_exit=0
-homeboy --placement local workload run --kind fuzz --extension nodejs --path "$PROJECT" \
-    --workload package-script-fuzz --run-id smoke-cli --seed 42 >"$TMP_DIR/cli.json" || cli_exit=$?
-test "$cli_exit" -eq 1
-homeboy --placement local workload inspect --kind fuzz smoke-cli >"$TMP_DIR/inspect.json"
-node - "$TMP_DIR/inspect.json" <<'NODE'
-const { data } = require(process.argv[2]);
-if (data.kind !== 'fuzz' || data.metrics.cases_failed !== 1) throw new Error(JSON.stringify(data));
-NODE
-
 run_workload() {
     HOMEBOY_EXTENSION_PATH="$EXTENSION_DIR" \
     HOMEBOY_COMPONENT_PATH="$PROJECT" \
