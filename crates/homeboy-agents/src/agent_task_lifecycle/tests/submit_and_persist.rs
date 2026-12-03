@@ -2174,7 +2174,7 @@ fn run_outcome_siblings_record_placement_and_acceptance() {
     assert_eq!(
         persisted
             .run_owner(RunOwnerRole::Provider)
-            .map(|owner| owner.process.pid),
+            .and_then(|owner| owner.pid()),
         Some(515_151)
     );
     let acceptance = persisted

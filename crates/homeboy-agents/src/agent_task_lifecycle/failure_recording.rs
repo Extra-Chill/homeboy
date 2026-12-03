@@ -141,7 +141,7 @@ pub fn record_interrupted_local_owner_in_store(
 /// promotion releases, so losing the launcher is not an owner death.
 fn is_queued_behind_runtime_admission(record: &AgentTaskRunRecord) -> bool {
     record.state() == RunExecutionState::Queued
-        && record.metadata["cook_runtime_admission"]["state"] == "queued"
+        && record.metadata["execution_scheduling"]["runtime_deferred"] == true
         && record.metadata["execution_scheduling"]["current_intent_id"].is_string()
 }
 

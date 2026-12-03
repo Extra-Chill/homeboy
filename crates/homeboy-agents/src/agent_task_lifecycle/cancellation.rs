@@ -222,7 +222,7 @@ fn retire_cook_continuation_claims_in_store(
         if lifecycle_store.read_record(&attempt.run_id).is_err() {
             continue;
         }
-        lifecycle_store.advance_cook_continuation(&attempt.run_id, |_, continuation| {
+        lifecycle_store.advance_cook_continuation(&attempt.run_id, |_, continuation, _| {
             let Some(work) = continuation.work.as_mut() else {
                 return false;
             };
@@ -596,7 +596,7 @@ fn cancel_resolved_run_in_store(
                 None,
             ));
         }
-        match super::run_owner::process_observation(&child.observed_owner()) {
+        match child.observation() {
             homeboy_core::process::ProcessIdentityState::Live => {
                 let termination = homeboy_core::process::terminate_process_tree(
                     pid,
@@ -975,7 +975,7 @@ fn cancel_resolved_run_in_store(
                     metadata.insert(
                         "live_cancellation".to_string(),
                         json!({
-                            "owner_pid": termination.owner_pid,
+                            (crate::agent_task_lifecycle::run_owner::OWNER_PID_DETAIL): termination.owner_pid,
                             "descendant_pids": termination.descendant_pids,
                             "signalled_pids": termination.signalled_pids,
                             "signal": termination.signal,
@@ -1002,7 +1002,7 @@ fn cancel_resolved_run_in_store(
                         "live_cancellation_unsupported".to_string(),
                         json!({
                             "reason": unsupported.reason,
-                            "owner_pid": unsupported.owner_pid,
+                            (crate::agent_task_lifecycle::run_owner::OWNER_PID_DETAIL): unsupported.owner_pid,
                             "runner_id": unsupported.runner_id,
                             "runner_job_id": unsupported.runner_job_id,
                             "recovery_commands": unsupported.recovery_commands,

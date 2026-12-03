@@ -22,9 +22,7 @@ use homeboy_lifecycle_contract::RunExecutionState;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::run_owner::{
-    live_run_owner_pid, run_owner_liveness, OwnerLiveness, RunOwner, RunOwnerRole, SupervisorJobs,
-};
+use super::run_owner::{live_run_owner_pid, RunOwnerRole, SupervisorJobs};
 use super::AgentTaskRunRecord;
 use crate::agent_task_service::AgentTaskLiveness;
 
@@ -195,8 +193,7 @@ pub(crate) fn classify_liveness(
     if record.owner_process_is_running()
         || crate::agent_task_service::live_cook_continuation(record).is_some()
         || record.has_live_execution_step_owner()
-        || RunOwner::execution_supervisor(record, live)
-            .is_some_and(|owner| run_owner_liveness(&owner) == OwnerLiveness::Live)
+        || live.has_live_supervisor(record)
     {
         return AgentTaskLiveness::Active;
     }

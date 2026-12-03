@@ -46,15 +46,9 @@ pub(crate) fn recover_reserved_lab_runner_job_in_store(
         return Ok(false);
     };
     if record
-        .metadata
-        .pointer("/lab_admission_reservation/state")
-        .and_then(Value::as_str)
-        != Some("reserved")
-        || record
-            .metadata
-            .pointer("/lab_admission_reservation/runner_id")
-            .and_then(Value::as_str)
-            != Some(runner_id.as_str())
+        .daemon_run_owner(RunOwnerRole::LabAdmission)
+        .and_then(|job| job.scope.as_deref())
+        != Some(runner_id.as_str())
     {
         return Ok(false);
     }

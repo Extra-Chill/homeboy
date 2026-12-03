@@ -266,7 +266,7 @@ fn detached_process_is_live(
     handoff: &DetachedHandoff,
     now: chrono::DateTime<chrono::Utc>,
 ) -> bool {
-    super::run_owner::detached_process_liveness(owner.map(ProcessOwner::observed_owner))
+    super::run_owner::detached_process_liveness(owner)
         .unwrap_or_else(|| handoff.deadline.is_some_and(|deadline| deadline > now))
 }
 
@@ -2958,86 +2958,63 @@ fn advance_detached_handoff_with_execution_intent(
     failure.map_or(Ok(record), Err)
 }
 
-/// Return a materialized Cook attempt to the durable queue when runtime
-/// promotion admission is unavailable before provider work begins. This keeps
-/// the attempt identity and provider budget intact; queued execution claims it
-/// through the normal fenced lifecycle transition on a later daemon tick.
-pub fn defer_cook_runtime_admission_in_store(
+/// Requeue the same zero-provider attempt after admission stalls or its step
+/// is interrupted. Interrupted steps share the attempt's recovery budget.
+pub(crate) fn defer_cook_runtime_admission_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     run_id: &str,
-    owner: Value,
-) -> Result<bool> {
-    defer_cook_admission_in_store(lifecycle_store, run_id, owner, None)
-}
-
-/// Recover a lost execution child only while its zero-provider attempt still
-/// lacks a successor owner. The failure count travels with the attempt, not
-/// the handoff parent, so subsequent queued executions share the same budget.
-pub(crate) fn defer_interrupted_cook_execution_in_store(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    run_id: &str,
-    owner: Value,
-    recovery_limit: u64,
-) -> Result<bool> {
-    defer_cook_admission_in_store(lifecycle_store, run_id, owner, Some(recovery_limit))
-}
-
-fn defer_cook_admission_in_store(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    run_id: &str,
-    owner: Value,
-    recovery_limit: Option<u64>,
+    interruption: Option<(
+        &homeboy_core::daemon::step_job::StepTerminalDelivery,
+        u64,
+        u64,
+    )>,
 ) -> Result<bool> {
     let run_id = sanitize_run_id(run_id);
     let now = now_timestamp();
     let mut intent_error = None;
-    let deferred = lifecycle_store.transition_when(&run_id, |stored, write| {
-        let mut prepared = stored.clone();
-        let record = &mut prepared;
-        if !matches!(
-            record.state(),
-            RunExecutionState::Queued | RunExecutionState::Running
-        ) || !crate::agent_task_service::has_unambiguous_zero_execution(record)
-        {
-            return None;
-        }
-        if let Some(limit) = recovery_limit {
-            let key = record.metadata["execution_scheduling"]["current_intent_id"].as_str();
-            let failures = record.metadata["execution_scheduling"]["recovery_failures"]
-                .as_u64()
-                .unwrap_or(0)
-                .max(owner["recovery_failures"].as_u64().unwrap_or(0));
-            if key.is_some_and(|key| Some(key) != owner["step_key"].as_str())
-                || failures + 1 >= limit
+    let deferred =
+        lifecycle_store.advance_when(&run_id, AgentTaskAdvance::Requeue, |record, write| {
+            if !matches!(
+                record.state(),
+                RunExecutionState::Queued | RunExecutionState::Running
+            ) || !crate::agent_task_service::has_unambiguous_zero_execution(record)
             {
-                return None;
+                return false;
             }
-            record.metadata["execution_scheduling"]["recovery_failures"] = json!(failures + 1);
-        }
-        record.metadata["cook_runtime_admission"] = json!({
-            "schema": "homeboy/cook-runtime-admission/v1",
-            "state": "queued",
-            "owner": owner,
-        });
-        if recovery_limit.is_some() {
-            record.metadata["cook_runtime_admission"]["reason"] =
-                json!("execution_step_interrupted");
-            record.metadata["cook_runtime_admission"]["job_id"] = owner["job_id"].clone();
-        }
-        record.updated_at = Some(now.clone());
-        reset_for_requeue(record, write);
-        let not_before = Some((chrono::Utc::now() + chrono::Duration::seconds(2)).to_rfc3339());
-        if let Err(error) =
-            crate::agent_task_service::prepare_execution_intent(lifecycle_store, record, not_before)
-        {
-            intent_error = Some(error);
-            return None;
-        }
-        Some(AgentTaskTransition::Advance {
-            kind: AgentTaskAdvance::Requeue,
-            prepared: Box::new(prepared),
-        })
-    })?;
+            if let Some((delivery, recovery_failures, limit)) = interruption {
+                let key = record.metadata["execution_scheduling"]["current_intent_id"].as_str();
+                let failures = record.metadata["execution_scheduling"]["recovery_failures"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .max(recovery_failures);
+                if key.is_some_and(|key| key != delivery.key) || failures + 1 >= limit {
+                    return false;
+                }
+                record.metadata["execution_scheduling"]["recovery_failures"] = json!(failures + 1);
+                record.hand_run_owner(
+                    write,
+                    super::StoredRunOwner::job(
+                        super::RunOwnerRole::RuntimeAdmission,
+                        super::DaemonJobOwner::new(delivery.job_id.clone()),
+                    ),
+                );
+            } else {
+                record.release_run_owner(write, super::RunOwnerRole::RuntimeAdmission);
+            }
+            record.updated_at = Some(now.clone());
+            reset_for_requeue(record, write);
+            let not_before = Some((chrono::Utc::now() + chrono::Duration::seconds(2)).to_rfc3339());
+            if let Err(error) = crate::agent_task_service::prepare_execution_intent(
+                lifecycle_store,
+                record,
+                not_before,
+            ) {
+                intent_error = Some(error);
+                return false;
+            }
+            record.metadata["execution_scheduling"]["runtime_deferred"] = json!(true);
+            true
+        })?;
     if let Some(error) = intent_error {
         return Err(error);
     }
@@ -4047,7 +4024,8 @@ pub(crate) fn annotate_local_provider_ownership(
     }
     let identity_state = record
         .run_owner(super::RunOwnerRole::Provider)
-        .map(|owner| super::run_owner::process_observation(&owner.process.observed_owner()));
+        .and_then(super::StoredRunOwner::process_owner)
+        .map(ProcessOwner::observation);
     let runner_live = record.local_owner_liveness() == LocalOwnerLiveness::Live;
     let Some(executions) = record
         .metadata
@@ -4842,12 +4820,27 @@ pub(crate) fn reconcile_terminal_cook_provider_result_in_store(
         let receipt = schedule(&request)?;
         if receipt["scheduled"] == true {
             if let Some(job_id) = receipt["job_id"].as_str() {
-                record_continuation_scheduler(
-                    lifecycle_store,
+                lifecycle_store.advance_cook_continuation(
                     run_id,
-                    Some(super::CookContinuationScheduler::Scheduled {
-                        job_id: job_id.to_string(),
-                    }),
+                    |record, continuation, write| {
+                        if !continuation.work.as_ref().is_some_and(|work| {
+                            work.generation == *generation
+                                && matches!(
+                                    work.stage,
+                                    super::CookContinuationStage::Pending { .. }
+                                )
+                        }) {
+                            return false;
+                        }
+                        record.hand_run_owner(
+                            write,
+                            super::StoredRunOwner::job(
+                                super::RunOwnerRole::ContinuationScheduler,
+                                super::DaemonJobOwner::new(job_id),
+                            ),
+                        );
+                        true
+                    },
                 )?;
             }
         }
@@ -5182,11 +5175,13 @@ fn record_continuation_scheduler(
     run_id: &str,
     scheduler: Option<super::CookContinuationScheduler>,
 ) -> Result<AgentTaskRunRecord> {
-    lifecycle_store.advance_cook_continuation(run_id, |_, continuation| {
-        if continuation.scheduler == scheduler {
+    let role = super::RunOwnerRole::ContinuationScheduler;
+    lifecycle_store.advance_cook_continuation(run_id, |record, continuation, write| {
+        if continuation.scheduler == scheduler && record.run_owner(role).is_none() {
             return false;
         }
-        continuation.scheduler = scheduler;
+        record.release_run_owner(write, role);
+        continuation.scheduler.clone_from(&scheduler);
         true
     })?;
     lifecycle_store.read_record(run_id)

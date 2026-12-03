@@ -298,9 +298,7 @@ pub struct AgentTaskRunRecord {
     execution_custody: Option<ExecutionCustody>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     detached_handoff: Option<DetachedHandoff>,
-    /// The processes holding this run, at most one per role (#19767). Handing
-    /// a role on replaces its owner; liveness is read only through
-    /// `run_owner_liveness`.
+    /// The owners holding this run, at most one per role (#19767).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     run_owners: Vec<super::StoredRunOwner>,
     /// Continuation a terminal Cook attempt owes; changes only through
@@ -1285,11 +1283,15 @@ impl AgentTaskRunRecord {
 
     pub(crate) fn owner_pid(&self) -> Option<u32> {
         self.run_owner(super::RunOwnerRole::Runner)
-            .map(|owner| owner.process.pid)
+            .and_then(super::StoredRunOwner::pid)
     }
 
     pub fn run_owner(&self, role: super::RunOwnerRole) -> Option<&super::StoredRunOwner> {
         self.run_owners.iter().find(|owner| owner.role == role)
+    }
+
+    pub fn daemon_run_owner(&self, role: super::RunOwnerRole) -> Option<&super::DaemonJobOwner> {
+        self.run_owner(role)?.job_owner()
     }
 
     /// Hand `role` to this process, replacing that role's previous owner.

@@ -630,7 +630,7 @@ fn workflow_cook_restart_case(restarts: usize) {
         .run_owner(RunOwnerRole::Provider)
         .expect("held run must record the provider subprocess owner");
     assert!(
-        !pid_alive(i64::from(owner.process.pid)),
+        !pid_alive(i64::from(owner.pid().unwrap())),
         "provider subprocess must have exited: {owner:?}"
     );
     for _ in 0..restarts {

@@ -2483,7 +2483,7 @@ fn executed_attempt_waits_out_short_runtime_owner_instead_of_failing_at_zero_ms(
             "the executed attempt is pinned, not deferred"
         );
         let record = lifecycle_store.read_record(&run_id).expect("read record");
-        assert!(record.metadata.get("cook_runtime_admission").is_none());
+        assert!(record.metadata["execution_scheduling"]["runtime_deferred"].is_null());
 
         releaser.join().expect("release thread joins");
         owner.wait().expect("runtime owner exits");
@@ -17197,7 +17197,10 @@ fn materialized_cook_queues_same_attempt_then_dispatches_once_after_upgrade_rele
         assert_eq!(preparations.load(Ordering::SeqCst), 0);
         let record = agent_task_lifecycle::exact_record(&run_id).expect("durable queued attempt");
         assert_eq!(record.state(), RunExecutionState::Queued);
-        assert_eq!(record.metadata["cook_runtime_admission"]["state"], "queued");
+        assert_eq!(
+            record.metadata["execution_scheduling"]["runtime_deferred"],
+            true
+        );
         assert_eq!(record.metadata["execution_scheduling"]["epoch"], 1);
         assert_eq!(record.provider_executions_consumed(), 0);
 
@@ -17343,7 +17346,10 @@ fn launch_exit_after_runtime_admission_deferral_keeps_attempt_queued_until_relea
 
         let queued = lifecycle.read_record(&run_id).expect("queued attempt");
         assert_eq!(queued.state(), RunExecutionState::Queued, "{queued:?}");
-        assert_eq!(queued.metadata["cook_runtime_admission"]["state"], "queued");
+        assert_eq!(
+            queued.metadata["execution_scheduling"]["runtime_deferred"],
+            true
+        );
         assert!(queued.metadata.get("interrupted_owner").is_none());
         assert!(queued.metadata.get("terminal_phase").is_none());
         assert_eq!(queued.provider_executions_consumed(), 0);
@@ -17462,7 +17468,10 @@ fn deferred_lab_cook_attempt_resumes_with_runner_placement_without_local_probe()
             .expect("Lab Cook defers behind the runtime owner");
         assert_eq!(deferred.exit_code, 75, "deferred Cook result: {deferred:?}");
         let record = agent_task_lifecycle::exact_record(&run_id).expect("deferred attempt");
-        assert_eq!(record.metadata["cook_runtime_admission"]["state"], "queued");
+        assert_eq!(
+            record.metadata["execution_scheduling"]["runtime_deferred"],
+            true
+        );
 
         let release = homeboy_core::paths::runtime_promotion_dir()
             .expect("runtime promotion directory")

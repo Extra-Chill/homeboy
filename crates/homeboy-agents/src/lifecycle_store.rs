@@ -1583,28 +1583,30 @@ impl AgentTaskLifecycleStore {
     /// stored continuation (empty when it has none). It changes the
     /// continuation and may annotate metadata beside it; returning `false`
     /// writes nothing. The commit is a typed
-    /// [`AgentTaskAdvance::CookContinuation`], so it cannot change run state or
-    /// ownership.
+    /// [`AgentTaskAdvance::CookContinuation`]. The scheduler binding can be
+    /// updated in the same transaction as the continuation decision.
     pub(crate) fn advance_cook_continuation(
         &self,
         run_id: &str,
-        decide: impl FnOnce(&mut AgentTaskRunRecord, &mut super::CookContinuation) -> bool,
+        mut decide: impl FnMut(
+            &mut AgentTaskRunRecord,
+            &mut super::CookContinuation,
+            &SealedWrite,
+        ) -> bool,
     ) -> Result<Option<AgentTaskRunRecord>> {
-        let committed = self.with_store_lock(|| {
-            let mut record = self.read_record(run_id)?;
-            let mut continuation = record.cook_continuation().cloned().unwrap_or_default();
-            if !decide(&mut record, &mut continuation) {
-                return Ok(None);
-            }
-            record.set_cook_continuation(&SealedWrite(()), Some(continuation));
-            record.updated_at = Some(super::now_timestamp());
-            self.commit_prepared_locked(&record, Some(AgentTaskAdvance::CookContinuation), true)
-                .map(Some)
-        })?;
-        if let Some(record) = committed.as_ref() {
-            self.project_terminal_record_after_unlock(&record.run_id)?;
-        }
-        Ok(committed)
+        self.advance_when(
+            run_id,
+            AgentTaskAdvance::CookContinuation,
+            |record, write| {
+                let mut continuation = record.cook_continuation().cloned().unwrap_or_default();
+                if !decide(record, &mut continuation, write) {
+                    return false;
+                }
+                record.set_cook_continuation(write, Some(continuation));
+                record.updated_at = Some(super::now_timestamp());
+                true
+            },
+        )
     }
 
     pub fn mutate_record(
