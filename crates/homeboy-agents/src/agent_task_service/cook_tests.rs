@@ -4781,6 +4781,12 @@ fn concurrent_base_observation_does_not_block_dispatch_and_attributes_red_base()
         )
         .unwrap();
         releaser.join().unwrap();
+        // The comparison wakes when the observation records its result, just
+        // before the observation thread exits.
+        let exited = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !observation.is_finished() && std::time::Instant::now() < exited {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert!(observation.is_finished());
         assert_eq!(
             runs(),
