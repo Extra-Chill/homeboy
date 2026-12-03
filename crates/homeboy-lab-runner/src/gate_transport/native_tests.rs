@@ -147,6 +147,7 @@ fn full_native_transport() {
             id: "fixture".to_string(),
             source: assets.join("fixture").display().to_string(),
             identity: None,
+            sealed_manifest: None,
         }],
         ..Default::default()
     };
@@ -431,6 +432,7 @@ fn full_native_transport() {
         id: "rust".to_string(),
         source: std::env::var("HOMEBOY_NATIVE_GATE_RUST_SOURCE").unwrap(),
         identity: None,
+        sealed_manifest: None,
     }];
     let cargo = Command::new("rustup")
         .args(["which", "cargo"])

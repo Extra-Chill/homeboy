@@ -139,28 +139,15 @@ pub fn sync_workspace(
         )
     })?;
     validate_absolute_path("workspace_root", workspace_root)?;
+    if options.exact_snapshot && options.mode != RunnerWorkspaceSyncMode::Snapshot {
+        return Err(Error::invalid_argument(
+            "exact_snapshot",
+            "requires snapshot mode",
+        ));
+    }
     if options.mode == RunnerWorkspaceSyncMode::Git {
         require_runner_workspace_disk_headroom(&runner, workspace_root)?;
     }
-
-    let mut excludes = super::types::default_excludes_for(&local_path);
-    for pattern in &runner.policy.snapshot_excludes {
-        if !excludes.contains(pattern) {
-            excludes.push(pattern.clone());
-        }
-    }
-    for pattern in homeboy_core::source_snapshot::policy_for_path(&local_path).sync_excludes {
-        if !excludes.contains(&pattern) {
-            excludes.push(pattern);
-        }
-    }
-    let mut includes = runner.policy.snapshot_includes.clone();
-    for pattern in &options.snapshot_includes {
-        if !includes.contains(pattern) {
-            includes.push(pattern.clone());
-        }
-    }
-    let excludes = effective_snapshot_excludes(excludes, &includes);
 
     match options.mode {
         RunnerWorkspaceSyncMode::Snapshot | RunnerWorkspaceSyncMode::SnapshotGit => {
@@ -174,6 +161,23 @@ pub fn sync_workspace(
             Ok((output, 0))
         }
         RunnerWorkspaceSyncMode::Git => {
+            let mut excludes = super::types::default_excludes_for(&local_path);
+            for pattern in
+                runner.policy.snapshot_excludes.iter().cloned().chain(
+                    homeboy_core::source_snapshot::policy_for_path(&local_path).sync_excludes,
+                )
+            {
+                if !excludes.contains(&pattern) {
+                    excludes.push(pattern);
+                }
+            }
+            let mut includes = runner.policy.snapshot_includes.clone();
+            for pattern in &options.snapshot_includes {
+                if !includes.contains(pattern) {
+                    includes.push(pattern.clone());
+                }
+            }
+            let excludes = effective_snapshot_excludes(excludes, &includes);
             let git = match git_snapshot_controlled(
                 &local_path,
                 options.changed_since_base.as_deref(),
@@ -4574,6 +4578,7 @@ mod tests {
                         changed_since_base: None,
                         git_fetch_refs: Vec::new(),
                         snapshot_includes: Vec::new(),
+                        exact_snapshot: false,
                         allow_dirty_lab_workspace: false,
                         validation_dependency_ids: None,
                         run_isolation_token: None,
