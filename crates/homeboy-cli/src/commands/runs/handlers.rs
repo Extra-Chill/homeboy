@@ -1282,6 +1282,9 @@ pub fn artifact_command(store: &ObservationStore, args: RunsArtifactArgs) -> Cmd
     match args.command {
         RunsArtifactCommand::Attach(args) => remote_artifact::attach(store, args),
         RunsArtifactCommand::Get(args) => artifact_get(store, args),
+        RunsArtifactCommand::Show(_) => Err(Error::internal_unexpected(
+            "artifact show requires raw output",
+        )),
         RunsArtifactCommand::GetHandle(args) => artifact_get_handle(store, args),
         RunsArtifactCommand::Preview(args) => remote_artifact::preview(store, args),
         RunsArtifactCommand::PreviewHandle(args) => artifact_preview_handle(store, args),

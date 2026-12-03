@@ -53,8 +53,10 @@ mod watch;
 use super::CmdResult;
 
 // Public command-layer API consumed by routing, raw/json output, rig, and bench.
+pub(crate) mod artifact_show;
 pub(crate) use dispatch::{global_runner_error, run, run_markdown, RunsMarkdown};
 pub use handlers::list_runs;
+pub(crate) use types::RunsArtifactShowArgs;
 pub use types::{RunsArgs, RunsOutput, HOSTED_BLUEPRINT_VIEWER};
 #[cfg(test)]
 pub(crate) use watch::poll_once_for_test;

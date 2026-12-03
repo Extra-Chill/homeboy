@@ -58,6 +58,7 @@ homeboy runs artifacts <run-id> [--runner <runner-id>] [--pull] [--pull-dir <dir
 homeboy runs refs [--kind bench] [--component <id>] [--rig <id>] [--status <status>] [--since 24h] [--artifact-kind <kind>] [--aggregate-artifact-kind <kind>]
 homeboy runs artifact attach <run-id> --runner <runner-id> --path <runner-path> --name <artifact-name>
 homeboy runs artifact get <run-id> <artifact-id-or-name> [--runner <runner-id>] [--to <path>]
+homeboy runs artifact show <run-id> <artifact-id-or-name> [--tail N | --grep PATTERN]
 homeboy runs artifact get-handle <opaque-handle> [--to <path>]
 homeboy runs artifact preview-handle <opaque-handle> [--port <port>]
 homeboy runs artifact postprocess [OPTIONS] <PLAN>
@@ -188,14 +189,22 @@ for generic runner, static HTML, and matrix examples.
 
 `homeboy runs artifact get` accepts storage IDs, producer artifact IDs, and unique
 artifact names through the same resolver. `--to <path>` (also `-o`)
-selects the destination file. Without it the file is named after the artifact in
-the current directory, never after a temporary source filename. JSON always
-reports an absolute `output_path`. The same destination flags apply to `get-handle`.
+selects the destination file. Without it, the file goes under Homeboy's download
+cache (`<artifact-root>/runner/<runner-id>/<run-id>`, with `controller` for local
+and public artifacts), not in the current directory. These operator pulls are
+retained by `cleanup-downloads`. JSON reports the absolute `output_path`.
+The same destination flags apply to `get-handle`.
 `--output <file>` is reserved for the global structured JSON result, not artifact
 bytes; replace the former artifact `--output` spelling with `--to` or `-o`.
 Both files can be requested together, but an explicit artifact destination must
 be different from the JSON output path. For example:
 `homeboy runs artifact get-handle <handle> -o ./artifact.txt --output ./result.json`.
+
+`homeboy runs artifact show <run-id> <artifact-id-or-name>` prints a UTF-8 text
+excerpt directly to stdout without saving a download. It prints the last 40
+lines by default. Use `--tail N` for up to 200 lines, or `--grep PATTERN` for
+up to 200 case-sensitive literal matches, in source order. It rejects inputs
+over 1 MiB and shortens output lines to 300 characters.
 
 `homeboy runs artifacts <run-id> --runner <runner-id>` queries a connected runner daemon for the run's artifact records from the controller machine. `homeboy runs artifact get <run-id> <artifact-id> --runner <runner-id>` pulls selected runner-side artifact bytes through that connection into a named local file, or into `--to` when provided, and reports the runner id plus source content path in JSON output. The Lab-oriented wrapper form `homeboy --runner <runner-id> runs artifact get <run-id> <artifact-id>` is accepted for the same fetch path. Use these commands when a controller-side agent has a run id and artifact id but should not SSH into the runner or know runner filesystem paths.
 

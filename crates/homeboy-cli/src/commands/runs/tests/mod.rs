@@ -1549,10 +1549,22 @@ fn artifact_get_accepts_listed_tokens_and_names_the_default_destination() {
             panic!("get")
         };
         let path = std::path::Path::new(&output.output_path);
-        assert!(path.is_absolute());
-        assert_eq!(path.file_name().unwrap(), "candidate.bundle");
+        let root = homeboy::core::paths::PathRoots::from_environment().unwrap();
+        assert_eq!(
+            path,
+            root.artifacts()
+                .join("runner/controller")
+                .join(&output.run_id)
+                .join("candidate.bundle")
+        );
         assert_eq!(std::fs::read(path).unwrap(), b"candidate");
-        std::fs::remove_file(path).unwrap();
+        use homeboy::core::runner_download_cache::{
+            read_download_ownership, RunnerDownloadIntent, RunnerDownloadOwnership,
+        };
+        assert_eq!(
+            read_download_ownership(path.parent().unwrap()),
+            RunnerDownloadOwnership::Tagged(RunnerDownloadIntent::OperatorPull)
+        );
     });
 }
 

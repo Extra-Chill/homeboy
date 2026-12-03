@@ -1404,6 +1404,14 @@ fn render_status_summary(payload: &Value) -> Option<String> {
 /// dependency installs that ran, as `status` records them (#19838).
 fn recorded_gate_and_hydration_lines(payload: &Value) -> Vec<String> {
     let mut lines = Vec::new();
+    let setup = &payload["failure"]["dependency_setup"];
+    if let Some(message) = string_value(setup, &["message"]) {
+        lines.push(message.to_string());
+        if let Some(tail) = string_value(setup, &["stderr_tail"]).filter(|tail| !tail.is_empty()) {
+            lines.push("Stderr tail:".to_string());
+            lines.extend(tail.lines().map(|line| format!("  {line}")));
+        }
+    }
     for failure in payload
         .get("gate_failures")
         .and_then(Value::as_array)
