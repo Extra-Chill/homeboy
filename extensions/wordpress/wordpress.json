@@ -14,6 +14,10 @@
   },
   "provides": {
     "file_extensions": ["php", "css", "ts", "tsx", "js", "jsx", "json"],
+    "test_package_markers": [
+      { "header": { "file": "*.php", "name": "Plugin Name" } },
+      { "json_field": { "file": "composer.json", "key": "type", "value": "wordpress-plugin" } }
+    ],
     "discovery_markers": [
       { "all": ["*.php"] },
       { "all": ["style.css", "functions.php"] }

@@ -1587,12 +1587,14 @@ impl CliRuntime {
             }
         }
 
-        if let Commands::AgentTask(agent_task) = &cli.command {
-            if let crate::commands::agent_task::AgentTaskCommand::Cook(cook) = &agent_task.command {
+        if let Commands::AgentTask(agent_task) = &mut cli.command {
+            if let crate::commands::agent_task::AgentTaskCommand::Cook(cook) =
+                &mut agent_task.command
+            {
                 cook.export_lab_admission();
                 if !cook.preview {
                     if let Err(err) =
-                        crate::commands::agent_task::run::validate_cook_request_with_provenance(
+                        crate::commands::agent_task::run::validate_cook_routing_request(
                             cook,
                             Some(&command_provenance),
                         )
@@ -1604,6 +1606,17 @@ impl CliRuntime {
                             &command_identity,
                         );
                         return std::process::ExitCode::from(2);
+                    }
+                    if !cook.gates.inferred_test_gates.is_empty() {
+                        let owned =
+                            crate::command_capability::homeboy_owned_args(&normalized).len();
+                        normalized.splice(
+                            owned..owned,
+                            cook.gates
+                                .verify
+                                .iter()
+                                .flat_map(|gate| ["--verify".to_string(), gate.clone()]),
+                        );
                     }
                 }
             }

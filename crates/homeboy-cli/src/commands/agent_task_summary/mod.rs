@@ -828,6 +828,18 @@ fn render_cook_preview_summary(payload: &Value) -> Option<String> {
             ),
         );
     }
+    if let Some(inferred) = resolved
+        .pointer("/gates/inferred_tests")
+        .and_then(Value::as_array)
+    {
+        for gate in inferred {
+            if let (Some(command), Some(reason)) =
+                (gate["command"].as_str(), gate["reason"].as_str())
+            {
+                lines.push(format!("Inferred test gate: {command} ({reason})"));
+            }
+        }
+    }
     if let Some(deferred) = resolved
         .pointer("/gate_contract_validation/deferred_public")
         .and_then(Value::as_array)

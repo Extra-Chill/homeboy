@@ -875,11 +875,13 @@ pub(super) use super::run_execution::resolved_dispatch_args_for_cook;
 pub(crate) use super::run_execution::snapshot_cook_prompt;
 pub(super) use super::run_execution::snapshot_cook_prompt_bounded;
 pub(super) use super::run_execution::validate_cook_provider_execution_plan;
-pub(crate) use super::run_execution::validate_cook_request_with_provenance;
 pub(super) use super::run_execution::validate_cook_source_authority;
 #[cfg(test)]
 pub(super) use super::run_execution::validate_cook_subjects;
 pub(crate) use super::run_execution::{run_cook, CookEntryContext};
+pub(crate) use super::run_execution::{
+    validate_cook_request_with_provenance, validate_cook_routing_request,
+};
 #[cfg(test)]
 pub(super) use super::run_preview::append_preview_lifecycle_replay_argv;
 #[cfg(test)]
