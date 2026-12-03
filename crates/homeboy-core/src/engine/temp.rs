@@ -9,9 +9,9 @@ pub(crate) use implementation::{
     retain_failed_run_dir, socket_safe_run_temp_dir, RuntimeTempPin, TempPlacement,
 };
 pub use implementation::{
-    cleanup_runtime_tmp, cleanup_runtime_tmp_bounded, present_runtime_temp_cleanup,
-    runtime_temp_dir, runtime_tmp_root, unique_name, CleanupSizeTotals, RuntimeTempCleanupOptions,
-    RuntimeTempCleanupOutput, RuntimeTempCleanupRow, RuntimeTempOwner,
+    cleanup_runtime_tmp, cleanup_runtime_tmp_bounded, runtime_temp_dir, runtime_tmp_root,
+    unique_name, CleanupSizeTotals, RuntimeTempCleanupOptions, RuntimeTempCleanupOutput,
+    RuntimeTempCleanupRow, RuntimeTempOwner,
 };
 
 // Keep implementation references scoped to the engine-owned sibling modules.
