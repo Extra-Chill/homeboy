@@ -2961,6 +2961,80 @@ fn recover_public_entry_returns_before_blocking_gate_and_records_daemon_result()
 }
 
 #[test]
+fn recover_readmits_a_recovery_step_whose_job_finished_before_its_delivery() {
+    use homeboy::agents::agent_task_service as service;
+    use homeboy::core::daemon::step_job::StepJobDriver;
+    use homeboy::core::test_support::ControllerJobHarness;
+    with_temp_home(|| {
+        let cook_id = "cook-finished-recover";
+        let run_id = "cook-finished-recover-attempt-1";
+        persist_candidateless_cook(cook_id, run_id, None);
+        let gate = json!({"id": "gate-1", "status": "deferred", "command": ["sh", "-c", "true"], "exit_code": 1});
+        test_lifecycle_store()
+            .record_promotion(
+                run_id,
+                json!({
+                    "status": "gate_environment_unavailable", "source": {"kind": "run", "task_id": "provider", "run_id": run_id},
+                    "to_worktree": "fixture@recover", "target": {"worktree": "fixture@recover"},
+                    "candidate": null, "deterministic_gates": [gate],
+                    "operator_notification": {"status": "blocked", "message": "gate_environment_unavailable"}
+                }),
+            )
+            .unwrap();
+        service::register_execution_step_hooks();
+        let ledger = homeboy::core::paths::observation_db().unwrap();
+        let jobs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recover = || {
+            let (jobs, ledger) = (jobs.clone(), ledger.clone());
+            service::with_scheduling_daemon_start(
+                || Ok(()),
+                || {
+                    service::with_recovery_step_submit_for_test(
+                        move |intent| {
+                            let mut request = intent.step.clone();
+                            request.program = "/bin/sh".into();
+                            request.args = vec!["-c".into(), "exit 7".into()];
+                            let mut jobs = jobs.lock().unwrap();
+                            let owned = ControllerJobHarness::durable_queued(
+                                Arc::new(StepJobDriver),
+                                serde_json::to_value(request).unwrap(),
+                                &ledger,
+                                &format!("recover-finished-{}", jobs.len()),
+                            )?;
+                            let id = owned.job()?.id.to_string();
+                            jobs.push(owned);
+                            Ok(id)
+                        },
+                        || {
+                            let cli =
+                                Cli::try_parse_from(["homeboy", "agent-task", "recover", run_id])
+                                    .unwrap();
+                            let Commands::AgentTask(args) = cli.command else {
+                                panic!("agent-task")
+                            };
+                            let (report, code) = super::super::run(args).unwrap();
+                            assert_eq!(code, 0, "{report:#}");
+                            report
+                        },
+                    )
+                },
+            )
+        };
+        let first = recover();
+        assert_eq!(first["status"], "admitted", "{first:#}");
+        {
+            let jobs = jobs.lock().unwrap();
+            jobs[0].start_via_controller_boundary().unwrap();
+            jobs[0].wait_until_terminal().unwrap();
+        }
+        // The step's job finished; its terminal delivery has not landed yet.
+        let second = recover();
+        assert_eq!(second["status"], "admitted", "{second:#}");
+        assert_ne!(second["admission"]["job_id"], first["admission"]["job_id"]);
+    });
+}
+
+#[test]
 fn diagnose_and_recover_share_the_gate_recovery_step() {
     // Exercise the public command path with the CLI's production stack budget.
     std::thread::Builder::new()

@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use homeboy_agents::agent_task_gate::placement::{
+    require_environment_features, seal_extension_resources_with_features, GateRunnerCapabilities,
     LabGateAdmission, LabGateFreshness, LabGateJobState, LabGateReceipt, LabGateRequest,
     LabGateSubmittedJob, LabGateTransport, RunnerBuildSkew,
 };
@@ -38,6 +39,10 @@ impl LabGateTransport for NativeLabGateTransport {
         job: &LabGateSubmittedJob,
     ) -> Result<Option<LabGateReceipt>> {
         finished_gate_job_receipt(request, job)
+    }
+    fn gate_runner_capabilities(&self, runner_id: &str) -> Result<GateRunnerCapabilities> {
+        let status = crate::connection::persisted_status(runner_id)?;
+        Ok(observe_gate_runner_capabilities(status.session.as_ref()))
     }
     fn build_skew(&self, runner_id: &str) -> Result<Option<RunnerBuildSkew>> {
         let controller = crate::controller_identity::compatibility_controller_identity().version;
@@ -551,22 +556,15 @@ impl GateWorkspace {
 fn materialize_gate_workspace(
     runner_id: &str,
     path: &Path,
-    mode: crate::RunnerWorkspaceSyncMode,
     run_id: &str,
-    base: Option<&str>,
+    options: crate::RunnerWorkspaceSyncOptions,
 ) -> Result<GateWorkspace> {
     let (sync, _) = crate::sync_workspace(
         runner_id,
         crate::RunnerWorkspaceSyncOptions {
             path: path.display().to_string(),
-            mode,
-            controller_routed_git: false,
-            changed_since_base: base.map(str::to_string),
-            git_fetch_refs: vec![],
-            snapshot_includes: vec![],
-            allow_dirty_lab_workspace: false,
-            validation_dependency_ids: None,
             run_isolation_token: Some(run_id.to_string()),
+            ..options
         },
         &crate::WorkspaceControl::default(),
     )?;
@@ -577,6 +575,19 @@ fn materialize_gate_workspace(
         crate::WorkspaceCleanupPolicy::DeleteAlways,
     );
     Ok(GateWorkspace { sync, handle })
+}
+
+fn materialize_gate_resources(runner_id: &str, path: &Path, run_id: &str) -> Result<GateWorkspace> {
+    materialize_gate_workspace(
+        runner_id,
+        path,
+        run_id,
+        crate::RunnerWorkspaceSyncOptions {
+            mode: crate::RunnerWorkspaceSyncMode::Snapshot,
+            exact_snapshot: true,
+            ..Default::default()
+        },
+    )
 }
 
 /// Observe the runner once and project the gate admission from it. Whether
@@ -703,21 +714,40 @@ pub(crate) fn materialize_gate_inputs(
     Ok(Some((root, evidence)))
 }
 
+fn observe_gate_runner_capabilities(
+    session: Option<&crate::RunnerSession>,
+) -> GateRunnerCapabilities {
+    let body = session
+        .and_then(|session| session.local_url.as_deref())
+        .and_then(|url| crate::connection::daemon_version_body(url).ok());
+    let mut advertised = gate_runner_capabilities(body.as_ref());
+    if advertised.version.is_none() {
+        advertised.version = session.map(|session| session.homeboy_version.clone());
+    }
+    advertised
+}
+
+fn gate_runner_capabilities(body: Option<&serde_json::Value>) -> GateRunnerCapabilities {
+    let data = body.map(|body| body.get("data").unwrap_or(body));
+    GateRunnerCapabilities {
+        version: data
+            .and_then(|data| data["version"].as_str())
+            .map(str::to_owned),
+        optional: data
+            .and_then(|data| data.get("runner_optional_capabilities"))
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .unwrap_or_default(),
+    }
+}
+
 /// Fail closed before staging or sending readiness contracts (#18051).
 fn require_resolve_only_capability(
     runner_id: &str,
-    body: Option<&serde_json::Value>,
+    advertised: &GateRunnerCapabilities,
 ) -> Result<()> {
-    let capabilities = body
-        .map(|body| body.get("data").unwrap_or(body))
-        .and_then(|data| data.get("runner_optional_capabilities"))
-        .and_then(|value| {
-            serde_json::from_value::<Vec<homeboy_lab_contract::LabCapabilityVersion>>(value.clone())
-                .ok()
-        })
-        .unwrap_or_default();
     let id = homeboy_lab_contract::GATE_READINESS_RESOLVE_ONLY_CAPABILITY;
-    if capabilities
+    if advertised
+        .optional
         .iter()
         .any(|capability| capability.id == id && capability.version >= 1)
     {
@@ -726,11 +756,7 @@ fn require_resolve_only_capability(
     let command = format!("homeboy runner refresh-homeboy {runner_id}");
     // `controller_version`/`runner_version` mark this as runner build skew,
     // so the gate waits for convergence (#18477) instead of failing the Cook.
-    let runner_version = body
-        .map(|body| body.get("data").unwrap_or(body))
-        .and_then(|data| data.get("version"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("unknown");
+    let runner_version = advertised.version.as_deref().unwrap_or("unknown");
     Err(Error::new(
         homeboy_core::ErrorCode::RunnerVersionSkew,
         format!("runner `{runner_id}` does not advertise `{id}` v1; run `{command}`"),
@@ -788,21 +814,21 @@ fn execute_owned(
         return Err(admission.refusal(&request.runner_id, None));
     }
     let status = &snapshot.status;
-    if request
-        .toolchains
-        .iter()
-        .any(|requirement| requirement.resolve_only)
-    {
-        // Observe the executing daemon, not the installed CLI or a cached
-        // compatible version: older daemons cannot interpret this contract.
-        let body = status
-            .session
-            .as_ref()
-            .and_then(|session| session.local_url.as_deref())
-            .and_then(|url| crate::connection::daemon_version_body(url).ok());
-        require_resolve_only_capability(&request.runner_id, body.as_ref())?;
+    let resolve_only = request.toolchains.iter().any(|tool| tool.resolve_only);
+    let mut advertised = None;
+    if resolve_only || !request.required_environment_features.is_empty() {
+        // Observe the executing daemon, not the installed CLI or a cached version.
+        let capabilities = observe_gate_runner_capabilities(status.session.as_ref());
+        require_environment_features(
+            &request.runner_id,
+            &request.required_environment_features,
+            &capabilities,
+        )?;
+        if resolve_only {
+            require_resolve_only_capability(&request.runner_id, &capabilities)?;
+        }
+        advertised = Some(capabilities);
     }
-    let input_store = materialize_gate_inputs(&runner, &request.environment.data_inputs)?;
     let resource_run = homeboy_core::engine::run_dir::RunDir::create()?;
     let resource_invocation = homeboy_core::engine::invocation::InvocationGuard::acquire(
         &resource_run,
@@ -814,27 +840,30 @@ fn execute_owned(
         .join("declared-gate-resources");
     std::fs::create_dir_all(&resource_root)
         .map_err(|error| Error::internal_io(error.to_string(), None))?;
-    let (sealed, sealed_provenance) =
-        homeboy_agents::agent_task_gate::placement::seal_extension_resources(
-            &resource_root,
-            &request.environment.extension_inputs,
-        )
-        .map_err(|mut error| {
-            error.details["stage"] = serde_json::json!("extension_materialization");
-            error
-        })?;
+    let sealed = seal_extension_resources_with_features(
+        &resource_root,
+        &request.environment.extension_inputs,
+    )
+    .map_err(|mut error| {
+        error.details["stage"] = serde_json::json!("extension_materialization");
+        error
+    })?;
+    // Recheck the actual sealed closure before sending it, even for callers
+    // that did not declare requirements or whose sources changed after admission.
+    if !sealed.required_features.is_empty() {
+        let advertised =
+            advertised.unwrap_or_else(|| observe_gate_runner_capabilities(status.session.as_ref()));
+        require_environment_features(&request.runner_id, &sealed.required_features, &advertised)?;
+    }
+    let sealed_provenance = sealed.provenance;
+    let input_store = materialize_gate_inputs(&runner, &request.environment.data_inputs)?;
     // This non-secret descriptor makes an empty closure a normal owned
     // snapshot too. Private request files are never put in the source tree.
     std::fs::write(resource_root.join("resources.json"), b"{}")
         .map_err(|error| Error::internal_io(error.to_string(), None))?;
-    let mut resources = sealed.clone();
-    let mut snapshot_workspace = materialize_gate_workspace(
-        &request.runner_id,
-        &resource_root,
-        crate::RunnerWorkspaceSyncMode::Snapshot,
-        run_id,
-        None,
-    )?;
+    let mut resources = sealed.inputs;
+    let mut snapshot_workspace =
+        materialize_gate_resources(&request.runner_id, &resource_root, run_id)?;
     let snapshot = snapshot_workspace.sync.clone();
     for resource in &mut resources {
         let relative = Path::new(&resource.source)
@@ -856,9 +885,15 @@ fn execute_owned(
     let mut candidate_workspace = materialize_gate_workspace(
         &request.runner_id,
         &candidate_root,
-        crate::RunnerWorkspaceSyncMode::SnapshotGit,
         run_id,
-        homeboy_agents::agent_task_gate::component_lint_base(&request.label),
+        crate::RunnerWorkspaceSyncOptions {
+            mode: crate::RunnerWorkspaceSyncMode::SnapshotGit,
+            changed_since_base: homeboy_agents::agent_task_gate::component_lint_base(
+                &request.label,
+            )
+            .map(str::to_owned),
+            ..Default::default()
+        },
     )?;
     let candidate = candidate_workspace.sync.clone();
     let binary = runner.settings.homeboy_path.as_deref().ok_or_else(|| {
@@ -1710,7 +1745,8 @@ mod resolve_only_capability_tests {
             None,
             Some(serde_json::json!({"data": {"version": "0.1.0"}})),
         ] {
-            let error = super::require_resolve_only_capability("lab", body.as_ref())
+            let advertised = super::gate_runner_capabilities(body.as_ref());
+            let error = super::require_resolve_only_capability("lab", &advertised)
                 .expect_err("old runner must not receive resolve_only");
             assert_eq!(error.code, homeboy_core::ErrorCode::RunnerVersionSkew);
             assert_eq!(error.details["gate_disposition"], "unavailable");
@@ -1726,7 +1762,8 @@ mod resolve_only_capability_tests {
         let current = serde_json::json!({"data": {
             "runner_optional_capabilities": homeboy_lab_contract::runner_optional_capabilities(),
         }});
-        super::require_resolve_only_capability("lab", Some(&current)).unwrap();
+        let advertised = super::gate_runner_capabilities(Some(&current));
+        super::require_resolve_only_capability("lab", &advertised).unwrap();
     }
 }
 

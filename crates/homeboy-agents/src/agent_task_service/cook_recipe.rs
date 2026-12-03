@@ -5119,6 +5119,7 @@ mod tests {
                     id: "wordpress".into(),
                     source: explicit.path().display().to_string(),
                     identity: None,
+                    sealed_manifest: None,
                 }];
             let persisted = initial_recipe(&request).unwrap();
             let replay = reconstruct_options_without_dispatcher(&persisted).unwrap();

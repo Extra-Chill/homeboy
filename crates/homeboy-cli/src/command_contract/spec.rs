@@ -865,6 +865,10 @@ pub const COMMAND_DOC_REGISTRY: &[CommandDocSpec] = &[
         kind: CommandDocKind::RuntimeExtensionCommand,
     },
     CommandDocSpec {
+        slug: "wp",
+        kind: CommandDocKind::RuntimeExtensionCommand,
+    },
+    CommandDocSpec {
         slug: "commands-index",
         kind: CommandDocKind::Support,
     },

@@ -2426,6 +2426,7 @@ fn run_promotion_gates_inner(
                             .as_ref()
                             .map(|hydration| hydration.environment())
                             .unwrap_or_default(),
+                        ..Default::default()
                     };
                     // Detached gate workspaces have no submodules until initialized
                     // (#15355). Recorded with the setup evidence; a failure here does not

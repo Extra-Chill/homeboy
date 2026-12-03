@@ -675,7 +675,7 @@ pub fn run(mut args: ReviewArgs) -> CmdResult<Value> {
                 .filter(|head| !head.is_empty());
             lint_args.changed.lab.since.precomputed_changed_files =
                 guarded_review_lint_scope(&component, &lint_args, diff_head.as_deref())?;
-            let result = prepare_local_review_dependencies(&component, &None, deadline)
+            let result = prepare_local_review_dependencies(&component, &None, deadline, false)
                 .and_then(|()| lint::run(review_lint_args(lint_args)));
             to_value_with_readiness_provenance(
                 result,
@@ -688,8 +688,13 @@ pub fn run(mut args: ReviewArgs) -> CmdResult<Value> {
             let deadline = ReviewPreflightDeadline::start();
             let requested_source = test_args.release_readiness_source.clone();
             let component = load_component_with_deadline(&test_args.comp, deadline)?;
-            let result = prepare_local_review_dependencies(&component, &None, deadline)
-                .and_then(|()| test::run(test_args));
+            let result = prepare_local_review_dependencies(
+                &component,
+                &None,
+                deadline,
+                test_args.comp.path.is_some(),
+            )
+            .and_then(|()| test::run(test_args));
             to_value_with_readiness_provenance(
                 result,
                 &component,
@@ -1018,13 +1023,8 @@ pub(crate) fn run_umbrella(args: ReviewArgs) -> CmdResult<ReviewCommandOutput> {
         observation::finish_error(review_observation, &error);
         return Err(error);
     }
-    progress(
-        &review_observation,
-        "dependency_setup",
-        "dependencies",
-        "running",
-    );
-    if let Err(error) = prepare_local_review_dependencies(&component, &review_observation, deadline)
+    if let Err(error) =
+        prepare_local_review_dependencies(&component, &review_observation, deadline, false)
     {
         observation::finish_error(review_observation, &error);
         return Err(error);
@@ -1341,9 +1341,15 @@ fn prepare_local_review_dependencies(
     component: &homeboy::core::component::Component,
     observation: &Option<observation::ReviewObservation>,
     deadline: ReviewPreflightDeadline,
+    restrict_to_target: bool,
 ) -> homeboy::core::Result<()> {
+    if crate::commands::skip_deps_hydration() {
+        progress(observation, "dependency_setup", "dependencies", "skipped");
+        return Ok(());
+    }
     let policy = homeboy::core::deps::DependencyHydrationPolicy {
         timeout: deadline.remaining("dependency hydration")?,
+        restrict_to_target,
         ..Default::default()
     };
     let deadline_ms = policy.timeout.as_millis();

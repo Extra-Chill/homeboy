@@ -251,6 +251,26 @@ fn parse_version_range(spec: &str) -> Option<Vec<semver::VersionReq>> {
         .collect()
 }
 
+/// Corepack's shim only accepts exact versions in `packageManager`. For a
+/// pnpm range, use the host's provisioned pnpm without that shim lookup.
+/// Leave exact pins (including integrity suffixes) under Corepack control.
+pub(crate) fn pnpm_uses_package_manager_range(root: &Path) -> bool {
+    let Some(manifest) = std::fs::read_to_string(root.join("package.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+    else {
+        return false;
+    };
+    manifest["packageManager"]
+        .as_str()
+        .and_then(|spec| spec.strip_prefix("pnpm@"))
+        .is_some_and(|version| {
+            semver::Version::parse(version).is_err() && parse_version_range(version).is_some()
+        })
+}
+
+pub(crate) const PNPM_RANGE_COREPACK_OVERRIDE: &str = "COREPACK_ENABLE_PROJECT_SPEC=0 ";
+
 /// The program an install command needs. Adapter commands are shell strings
 /// run as `sh -c "<command>"` by contract, so the tool is the first word of
 /// that string (`pnpm install --frozen-lockfile` → `pnpm`). Commands that
@@ -261,7 +281,11 @@ pub(crate) fn required_program(program: &str, args: &[String]) -> Option<String>
     if !(shell && args.first().map(String::as_str) == Some("-c")) {
         return Some(program.to_string());
     }
-    let first = args.get(1)?.split_whitespace().next()?;
+    let script = args.get(1)?;
+    let script = script
+        .strip_prefix(PNPM_RANGE_COREPACK_OVERRIDE)
+        .unwrap_or(script);
+    let first = script.split_whitespace().next()?;
     let plain = first
         .chars()
         .all(|character| character.is_ascii_alphanumeric() || "._-/+".contains(character));

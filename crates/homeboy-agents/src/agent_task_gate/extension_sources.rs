@@ -48,6 +48,7 @@ pub(super) fn select_command_extension_inputs(gates: &mut VerifyGateOptions) -> 
             id,
             source: source.display().to_string(),
             identity: None,
+            sealed_manifest: None,
         });
     }
     Ok(())

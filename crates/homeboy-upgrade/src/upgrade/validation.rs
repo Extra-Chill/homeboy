@@ -64,14 +64,61 @@ pub fn check_for_updates_with_runners(
     runner_only: bool,
 ) -> Result<VersionCheck> {
     let mut check = check_for_updates()?;
-    if runner_targets.is_empty() {
-        return Ok(check);
-    }
     let target = runner_check_target_version(&check, runner_only);
-    check.runners = super::with_runner_upgrade(|provider| {
-        provider.check_configured_runners(runner_targets, &target)
-    })?;
+    if runner_targets.is_empty() {
+        if !check.update_available {
+            let (runners, advisory) = current_controller_runner_skew(&target)?;
+            check.runners = runners;
+            if let Some(advisory) = advisory {
+                let notice = check.notice.get_or_insert_with(String::new);
+                if !notice.is_empty() {
+                    notice.push_str("; ");
+                }
+                notice.push_str(&advisory);
+            }
+        }
+    } else {
+        check.runners = super::with_runner_upgrade(|provider| {
+            provider.check_configured_runners(runner_targets, &target)
+        })?;
+    }
     Ok(check)
+}
+
+/// Runner mutation remains opt-in. Use the existing read-only upgrade checks
+/// to report positive evidence of skew, not unknown or newer runner versions.
+pub(super) fn current_controller_runner_skew(
+    target: &str,
+) -> Result<(Vec<super::types::RunnerCheckEntry>, Option<String>)> {
+    let checks = super::with_runner_upgrade(|provider| {
+        let ids = provider.configured_runner_ids()?;
+        provider.check_configured_runners(&ids, target)
+    })?;
+    let mut behind = Vec::new();
+    let mut advisories = Vec::new();
+    for check in checks {
+        let versions = check.selected_binary_version.iter().chain(
+            check
+                .service_binaries
+                .iter()
+                .flat_map(|unit| unit.binary_version.iter().chain(&unit.running_version)),
+        );
+        let stale: std::collections::BTreeSet<_> = versions
+            .filter(|version| build_identity::is_newer(target, version))
+            .map(String::as_str)
+            .collect();
+        if !stale.is_empty() {
+            let runner = &check.runner_id;
+            let versions = stale.into_iter().collect::<Vec<_>>().join(", ");
+            advisories.push(format!(
+                "runner {runner} ({versions}) is behind controller {target}; run homeboy upgrade --runner-only --upgrade-runner {}",
+                homeboy_core::error::posix_quote_arg(runner),
+            ));
+            behind.push(check);
+        }
+    }
+    let advisory = (!advisories.is_empty()).then(|| advisories.join("; "));
+    Ok((behind, advisory))
 }
 
 /// Runners converge to the controller identity. `--runner-only` leaves the
