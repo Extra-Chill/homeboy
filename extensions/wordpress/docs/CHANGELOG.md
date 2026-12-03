@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [3.58.14] - 2026-12-03
+
+### Fixed
+- skip dependency reinstalls on unchanged setup
+
 ## [3.58.13] - 2026-12-02
 
 ### Fixed
