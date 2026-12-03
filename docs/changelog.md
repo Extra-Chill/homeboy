@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.519.6] - 2026-12-03
+
+### Fixed
+- a cancel during promotion ends it without re-gating or publishing
+- resume automatic repo-artifact retention across passes
+- use the core Git API in the pre-apply Cook recovery test
+- gate recovered Cook candidates before requiring a title
+
 ## [0.519.5] - 2026-12-02
 
 ### Fixed
