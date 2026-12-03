@@ -1352,7 +1352,9 @@ pub fn recovers_as_run(id: &str) -> Result<bool> {
     };
     let terminal_admission = record.state().is_terminal()
         && agent_task_lifecycle::is_unmaterialized_cook_admission(&record);
-    Ok(!terminal_admission && cook_recovery_delegation(id).is_none())
+    Ok(!terminal_admission
+        && !capacity_stopped_cook(&record)
+        && cook_recovery_delegation(id).is_none())
 }
 
 pub fn plan_cook_recovery(id: &str) -> Result<CookRecoveryPlan> {
@@ -1378,6 +1380,19 @@ fn plan_cook_recovery_with_probe_policy(id: &str, live_probes: bool) -> Result<C
         if let Some(plan) = unmaterialized_cook_recovery_plan(&record) {
             return Ok(plan);
         }
+        if capacity_stopped_cook(&record)
+            && !super::recipe_exists(id)?
+            && super::load_recipe_for_attempt(id)?.is_none()
+        {
+            return Ok(CookRecoveryPlan {
+                cook_id: record.metadata["cook_id"].as_str().unwrap_or(id).to_string(),
+                run_id: record.run_id.clone(),
+                status: "pre_execution_failure".into(),
+                step: CookRecoveryStep::none(
+                    "Lab runner capacity stopped this Cook before provider dispatch. Its durable Cook recipe is missing, so recovery cannot re-admit it; rerun the original Cook command.",
+                ),
+            });
+        }
     }
     if let Ok(index) = store.read_cook_index(id) {
         if index.cancellation_fence.is_some()
@@ -1389,6 +1404,14 @@ fn plan_cook_recovery_with_probe_policy(id: &str, live_probes: bool) -> Result<C
         }
     }
     plan_cook_recovery_for_cook(id, live_probes)
+}
+
+fn capacity_stopped_cook(record: &agent_task_lifecycle::AgentTaskRunRecord) -> bool {
+    record.state() == homeboy_lifecycle_contract::RunExecutionState::Failed
+        && record.metadata["cook_id"].is_string()
+        && homeboy_core::substrate_wait::capacity_refusal(
+            &record.metadata["pre_execution_failure"]["details"],
+        )
 }
 
 /// A fenced mission still reaches a candidate it already produced: the
@@ -1558,6 +1581,18 @@ fn plan_cook_recovery_for_cook(id: &str, live_probes: bool) -> Result<CookRecove
         .unwrap_or_else(|| {
             CookRecoveryStep::none("The Cook recipe or its recovery context could not be read.")
         })
+    };
+    let step = match step {
+        CookRecoveryStep::None { reason }
+            if homeboy_core::substrate_wait::capacity_refusal(
+                &record.metadata["pre_execution_failure"]["details"],
+            ) =>
+        {
+            CookRecoveryStep::none(format!(
+                "Lab runner capacity stopped this Cook before provider dispatch. {reason}"
+            ))
+        }
+        step => step,
     };
     // A failed review-rework successor retries inside the same rework budget
     // and against the same open PR as the feedback that started it.
@@ -4228,6 +4263,40 @@ mod tests {
             serde_json::json!({"run_id": id, "failure": {"message": ack.message}})
         };
         (ensure_recover_failure_contract(report, code, id), code)
+    }
+
+    #[test]
+    fn recover_capacity_stopped_cook_explains_missing_recipe() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment().unwrap();
+            let run_id = "capacity-stopped-attempt";
+            let plan = crate::agent_task_schedule::AgentTaskPlan::new(run_id, Vec::new());
+            agent_task_lifecycle::submit_plan(&plan, Some(run_id)).unwrap();
+            store.record_pre_execution_failure(run_id, &plan, "transport_dispatcher_prepare", &Error::new(
+                homeboy_core::ErrorCode::ValidationInvalidArgument,
+                "Lab runner at capacity (capacity_reached)",
+                serde_json::json!({"runner_availability": {"reasons": ["capacity_reached"]}}),
+            )).unwrap();
+            store
+                .mutate_record(run_id, |record| {
+                    record.metadata["cook_id"] = serde_json::json!("capacity-stopped-cook");
+                    // Simulate a failure written by the old controller.
+                    record.metadata["pre_execution_failure"]["retryable"] =
+                        serde_json::json!(false);
+                    record.metadata["pre_execution_failure"]["failure_classification"] =
+                        serde_json::json!("invalid_input");
+                    true
+                })
+                .unwrap();
+            let (report, code) = control_plane_recover(run_id);
+            assert_ne!(code, 0, "{report:#}");
+            assert_recover_contract(run_id, &report, code);
+            let message = report["failure"]["message"].as_str().unwrap();
+            assert!(
+                message.contains("capacity") && message.contains("recipe is missing"),
+                "{report:#}"
+            );
+        });
     }
 
     fn assert_recover_contract(context: &str, report: &Value, code: i32) {

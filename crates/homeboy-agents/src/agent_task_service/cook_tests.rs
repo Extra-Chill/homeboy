@@ -8569,6 +8569,79 @@ fn cook_transport_preparation_failure_is_durable_and_resumes_after_runner_recove
 }
 
 #[test]
+fn cook_dispatch_capacity_waits_without_terminalizing_the_attempt() {
+    #[derive(Debug)]
+    struct BusyOnce {
+        probes: AtomicUsize,
+        run_id: String,
+    }
+    impl AgentTaskCookAttemptDispatcher for BusyOnce {
+        fn durable_recipe(&self) -> Result<Value> {
+            Ok(serde_json::json!({"kind": "fixture"}))
+        }
+
+        fn prepare_for_cook(&self) -> Result<()> {
+            if self.probes.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(Error::new(
+                    homeboy_core::ErrorCode::ValidationInvalidArgument,
+                    "Lab runner cannot accept jobs (capacity_reached)",
+                    serde_json::json!({"runner_availability": {"reasons": ["capacity_reached"]}}),
+                ));
+            }
+            let record = agent_task_lifecycle::exact_record(&self.run_id)?;
+            assert_eq!(
+                record.state(),
+                homeboy_lifecycle_contract::RunExecutionState::Queued
+            );
+            assert_eq!(
+                record.metadata["lab_admission_wait"]["status"],
+                "pending_resource_admission"
+            );
+            assert!(record.metadata["pre_execution_failure"].is_null());
+            Ok(())
+        }
+
+        fn pre_execution_failure_phase(&self) -> &'static str {
+            "transport_dispatcher_prepare"
+        }
+
+        fn dispatch_attempt(
+            &self,
+            plan: AgentTaskPlan,
+            run_id: &str,
+            baseline: Option<&DerivedCookBaselineCapability>,
+        ) -> Result<()> {
+            FlakyPreparationDispatcher {
+                failures_remaining: AtomicUsize::new(0),
+            }
+            .dispatch_attempt(plan, run_id, baseline)
+        }
+    }
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let cook_id = "cook-dispatch-capacity";
+        let dispatcher = Arc::new(BusyOnce {
+            probes: AtomicUsize::new(0),
+            run_id: format!("{cook_id}-run"),
+        });
+        let mut options = batch_cook_options(cook_id, dispatcher.clone());
+        options.provider_transport.provider_invocation =
+            Some(homeboy_core::command_invocation::CommandInvocation {
+                argv: vec!["fixture-provider".to_string()],
+                ..Default::default()
+            });
+        let lifecycle = AgentTaskLifecycleStore::from_environment().unwrap();
+        let recipes = CookRecipeStore::from_current_data_root().unwrap();
+        let result = CookService::run(
+            options,
+            CookRuntime::production(Arc::new(UnusedExecutor), &recipes, &lifecycle),
+        )
+        .unwrap();
+        assert_eq!(result.value.status.as_str(), "in_flight");
+        assert_eq!(dispatcher.probes.load(Ordering::SeqCst), 2);
+    });
+}
+
+#[test]
 fn cook_pins_runtime_generation_before_preparing_transport() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let observed_pin = Arc::new(AtomicBool::new(false));
