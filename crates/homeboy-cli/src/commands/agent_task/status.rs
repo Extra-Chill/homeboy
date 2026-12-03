@@ -1452,7 +1452,7 @@ mod gate_failure_projection_tests {
                 Some(&fence),
                 "cancelled",
                 "cancelled",
-                "gate npm test#1: cancelled: cancelled by operator at 2026-01-02T00:33:32Z (exit 0)"
+                "gate npm test#1: cancelled: cancelled by operator at 2026-01-02T00:33:32Z;"
                     .to_string(),
             ),
             (
@@ -1461,7 +1461,7 @@ mod gate_failure_projection_tests {
                 None,
                 "gate_environment_unavailable",
                 "unavailable",
-                "gate npm test#1: unavailable (exit 0)".to_string(),
+                "gate npm test#1: unavailable;".to_string(),
             ),
         ] {
             let report = json!({"deterministic_gates": [gate]});
