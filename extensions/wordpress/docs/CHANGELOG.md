@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [3.58.16] - 2026-12-03
+
+### Fixed
+- reject non-object wp_config_defines and other object settings
+
 ## [3.58.15] - 2026-12-03
 
 ### Fixed
