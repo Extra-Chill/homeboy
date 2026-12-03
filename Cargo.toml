@@ -23,7 +23,7 @@ exclude = ["extensions"]
 
 [package]
 name = "homeboy"
-version = "0.520.2"
+version = "0.520.3"
 edition = "2021"
 default-run = "homeboy"
 license = "MIT"
