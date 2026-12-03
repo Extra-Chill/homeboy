@@ -1261,7 +1261,7 @@ fn fail_for_workspace_mutation(
         mutation.differing_paths.join(", ")
     };
     let explanation = format!(
-        "the gate modified tracked files: {paths}; Lab gates must leave the candidate tree unchanged"
+        "the gate modified tracked files: {paths}; Lab gates must leave the candidate tree unchanged (build outputs the repository marks `linguist-generated` in .gitattributes are restored after each gate)"
     );
     report.stderr = if report.stderr.is_empty() {
         explanation.clone()
