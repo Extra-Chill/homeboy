@@ -726,14 +726,41 @@ mod tests {
     {
         let request = request("token");
         let output = signed_output(&request);
+        // Dropping the directory releases the descendant after the assertions,
+        // including on panic, without depending on a PID or a fixed lifetime.
+        let hold_open = tempfile::tempdir().unwrap();
         let file = script(&format!(
-            "perl -MPOSIX -e 'exit 0 if fork; POSIX::setsid() or die $!; sleep 1'\nprintf '%s' '{}'\nexit 0",
+            r#"perl -MPOSIX -e '
+                pipe(my $ready_read, my $ready_write) or die $!;
+                my $pid = fork();
+                defined $pid or die $!;
+                if ($pid) {{
+                    close $ready_write;
+                    sysread($ready_read, my $ready, 1) or die "descendant did not signal readiness";
+                    exit 0;
+                }}
+                close $ready_read;
+                POSIX::setsid() or die $!;
+                close STDIN or die $!;
+                close STDOUT or die $!;
+                # Signal the parent only once stderr is the sole verifier pipe held open.
+                syswrite($ready_write, "1") or die $!;
+                close $ready_write;
+                while (-d $ARGV[0]) {{ select(undef, undef, undef, 0.01); }}
+            ' "$1" || exit 1
+            printf '%s' '{}'"#,
             output.replace('\'', "'\\''")
         ));
         let started = Instant::now();
-        let error = verifier(vec![file.display().to_string()], 10_000)
-            .verify_acceptance(&request)
-            .unwrap_err();
+        let error = verifier(
+            vec![
+                file.display().to_string(),
+                hold_open.path().to_str().unwrap().to_owned(),
+            ],
+            10_000,
+        )
+        .verify_acceptance(&request)
+        .unwrap_err();
         assert!(
             error.message.contains("output capture was incomplete"),
             "unexpected verification error: {}",
